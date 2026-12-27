@@ -108,7 +108,7 @@ Chromium 支持读写分区 Cookie。Firefox 的 Juggler 以及 Windows 和 Linu
 
 `context.storageState()` 默认导出 Cookie 和本地存储。添加 `{indexedDB: true, opfs: true}` 可保存数据库和网站私有文件系统。CLI 用 `state-save state.json --indexed-db --opfs`。MCP 的 `browser_storage_state` 支持同名布尔选项。即使已经换站或关页，独立浏览器也能从当前上下文访问过的顶层网站读取数据。扩展只读取授权的当前标签。
 
-导出已关闭页面的存储时，CyberHand 在相同浏览器上下文新建临时页面，本地拦截导航并核对来源和页面标记。WebKit 的非持久上下文没有可用的私有文件系统。向这些上下文恢复包含非空 `opfs` 的状态时，会在替换已有数据前返回错误。
+导出已关闭页面的存储时，CyberHand 在相同浏览器上下文新建临时页面，本地拦截导航并核对来源和页面标记。WebKit 的非持久上下文没有可用的私有文件系统，IndexedDB 也不能写入 Blob 或 File。向这些上下文恢复包含非空 `opfs` 或这两类记录的状态时，会在替换已有数据前返回错误。
 
 ```js
 const state = await page.context().storageState({indexedDB: true, opfs: true})

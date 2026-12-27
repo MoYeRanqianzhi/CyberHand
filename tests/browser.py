@@ -241,7 +241,7 @@ def check_browser_root(cli, root, tab):
     print("Script workspace, uploads, state roundtrip, traversal and no-clobber checks passed.")
 
 
-def check_origin_storage(cli, tab):
+def check_origin_storage(cli, tab, engine=None):
     """Exercise a closed site, a live copy and replacement of the original."""
     result=cli("run-code",r"""async page=>{
         const ctx=await browser.newContext({name:"seed"})
@@ -278,7 +278,7 @@ def check_origin_storage(cli, tab):
         const p=await ctx.newPage(origin)
         const b=await other.newPage(origin)
         const before=[await files(p),await files(b)]
-        await ctx.credentials.create("localhost")
+        if(args.credentials)await ctx.credentials.create("localhost")
         let rejected=0
         for(const path of ["../host","a\\b","/absolute","a/..","a//b"]){
             try{
@@ -291,7 +291,7 @@ def check_origin_storage(cli, tab):
         const after=[await files(p),await files(b)]
         const actual=await ctx.storageState(opts)
         const still=await other.storageState(opts)
-        const count=(await ctx.credentials.get()).length
+        const count=args.credentials?(await ctx.credentials.get()).length:0
         const hidden=await other.request.storageState()
         const bytes=await b.evaluate(async()=>{
             const root=await navigator.storage.getDirectory()
@@ -304,7 +304,7 @@ def check_origin_storage(cli, tab):
         await other.close()
         await ctx.close()
         return [before,after,actual.origins,state.origins,saved.origins,still.origins,rejected,intact,count,hidden.origins,bytes,newer.origins]
-    }""")["result"]
+    }""","--arg="+json.dumps({"credentials":engine is None}))["result"]
     before,after,actual,original,saved,still,rejected,intact,count,hidden,data,newer=result
     initial=["isolated=test","source",["file-data"],["fixture"]]
     assert before==[initial,initial] and after==[["",None,[],[]],initial],result
@@ -530,12 +530,12 @@ def check_page_storage(cli, tab):
     print("Web Storage handles, cookie filters, partitions and context user agents passed.")
 
 
-def check_database_state(cli, tab):
+def check_database_state(cli, tab, engine=None):
     """Preserve structured values, old files and empty databases across restores."""
     result=cli("run-code", r"""async page=>{
         const ctx=await browser.newContext({name:"records"})
         const p=await ctx.newPage("/first")
-        await p.evaluate(async()=>{
+        await p.evaluate(async files=>{
             const db=await new Promise((yes,no)=>{
                 const open=indexedDB.open("records",3)
                 open.onupgradeneeded=()=>{
@@ -547,7 +547,7 @@ def check_database_state(cli, tab):
                     const map=new Map([["dates",dates]])
                     const graph={map,dates,set:new Set([3,5,7]),large:53n,pattern:/[a-z]+/iu,zero:-0,
                         nan:NaN,parts:new Int32Array([11,12,13]).subarray(1),
-                        file:new File(["contents"],"local.txt",{type:"text/plain",lastModified:7100})}
+                        file:files?new File(["contents"],"local.txt",{type:"text/plain",lastModified:7100}):null}
                     graph.self=graph
                     graph.same=graph.set
                     graph["other"]={["__proto__"]:{safe:1}}
@@ -564,7 +564,7 @@ def check_database_state(cli, tab):
                 open.onerror=()=>no(open.error)
             })
             db.close()
-        })
+        },args.files)
         const state=await ctx.storageState({indexedDB:true})
         const dbs=state.origins[0].indexedDB
         const schema=dbs[0].stores.find(s=>s.name==="users")
@@ -594,7 +594,7 @@ def check_database_state(cli, tab):
                     graph.map.get("dates")===graph.dates,graph.dates[0].getTime(),Object.is(graph.zero,-0),
                     Number.isNaN(graph.nan),graph.large===53n,graph.pattern.flags,Array.from(graph.parts),
                     Object.hasOwn(graph.other,"__proto__") && graph.other.__proto__.safe===1,
-                    graph.file.name,await graph.file.text(),graph.file.lastModified,
+                    graph.file?.name??null,graph.file?await graph.file.text():null,graph.file?.lastModified??null,
                     vals[0]==="" && vals[1]===false && vals[2]===null && vals[3]===undefined && vals[4]===Infinity && vals[5]===-Infinity,
                     arrays.length===(globalThis.Float16Array?12:11),arrays.every(a=>a.length===2 && Number(a[0])===2 && Number(a[1])===3)]
             })
@@ -604,6 +604,16 @@ def check_database_state(cli, tab):
         invalid.origins[0].indexedDB[0].stores[0].records=[{key:"wrong",valueEncoded:{ref:987}}]
         let rejected=false
         try{await copy.setStorageState(invalid)}catch{rejected=true}
+        if(!args.files){
+            // WebKit can open this schema but cannot persist binary
+            // objects in ephemeral stores. Reject them before clearing.
+            for(const blob of [{b:"AQI="},{b:"AwQ=",name:"text.txt",lastModified:0}]){
+                invalid.origins[0].indexedDB[0].stores[0].records=[{key:"file",valueEncoded:["a",{blob}]}]
+                let refused=false
+                try{await copy.setStorageState(invalid)}catch(e){refused=String(e).includes("Blob and File")}
+                if(!refused)throw Error("missing WebKit binary object validation")
+            }
+        }
         const intact=await inspect(b)
         await ctx.setStorageState(state)
         const after=await inspect(p)
@@ -649,9 +659,12 @@ def check_database_state(cli, tab):
         await ctx.close()
         await copy.close()
         return [before,intact,after,rejected,JSON.stringify(state)===JSON.stringify(snapshot),keys,empty,encoded[0],imported]
-    }""")["result"]
+    }""", "--arg="+json.dumps({"files":engine!="webkit"}))["result"]
     expected=[0,[1,2,3],True,True,True,87000,True,True,True,
               "iu",[12,13],True,"local.txt","contents",7100,True,True,True]
+    if engine=="webkit":
+        # Nonpersistent WebKit object stores reject Blob/File writes.
+        expected[12:15]=[None]*3
     assert result==[expected,expected,expected,True,True,[["site","id"],["alias","site"]],
                     {"name":"empty","version":8,"stores":[]},"o",[True]*4],result
     cli("tab-select",tab)
@@ -989,7 +1002,7 @@ def check_storage_copy(cli, tab, engine):
     print("Closed origins, Service Worker isolation and independent login copies passed.")
 
 
-def check_context_cookies(cli, engine):
+def check_context_cookies(cli, engine, tab):
     """Observe the browser jar, the document and the Rust client separately."""
     result=cli("run-code", r"""async page=>{
         const origin=await page.evaluate(()=>location.origin)
@@ -1026,10 +1039,11 @@ def check_context_cookies(cli, engine):
     assert result[:8] == [2,True,True,"session=test",["other","test"],True,False,True],result
     unsupported=engine=="firefox" or (engine=="webkit" and sys.platform!="darwin")
     assert result[8:] == ([True,[]] if unsupported else [False,["https://localhost"]]),result
+    cli("tab-select",tab)
     print("Cookie expiry, URL selection, HttpOnly, exact deletion and partition boundaries passed.")
 
 
-def check_http_auth(cli):
+def check_http_auth(cli, tab):
     """Use two distinct browser origins and fresh, private context stores."""
     auth = cli("run-code", """async page=>{
         const one=page.url().split("/first")[0]
@@ -1069,6 +1083,7 @@ def check_http_auth(cli):
         return statuses
     }""")["result"]
     assert auth == [200,"local",200,200,"other",200,401,200,401,401,200,200], auth
+    cli("tab-select",tab)
     print("Origin-scoped HTTP credentials, first match, context isolation and replacement passed.")
 
 
@@ -1093,7 +1108,7 @@ def check_network_idle(cli):
     print("Navigation and load waits track child and outstanding requests through a quiet interval.")
 
 
-def check_network(cli, origin):
+def check_network(cli, origin, tab):
     """Run identical requests and interception cases in each native engine."""
     cursor = cli("event-cursor")["result"]
     cli("eval", "console.log('cursor-check')")
@@ -1231,7 +1246,7 @@ def check_network(cli, origin):
     assert sockets==["hi","hi",[0,255,4],[0,255,4],True],sockets
     print("Binary POST, WebSocket identity, text, binary frames and close passed.")
     check_network_idle(cli)
-    check_http_auth(cli)
+    check_http_auth(cli, tab)
 
 
 def check_inspector(cli, root, tab):
@@ -1314,9 +1329,12 @@ def check(folder, binary, server, engine=None):
             a = cli("open", "/first", "--config=browser.json")
             check_inspector(cli, root, a["tab"])
             check_download_stream(cli, root, a["tab"])
-            check_network(cli, origin)
-            check_context_cookies(cli, engine)
+            check_network(cli, origin, a["tab"])
+            check_context_cookies(cli, engine, a["tab"])
             check_storage_copy(cli, a["tab"], engine)
+            check_database_state(cli, a["tab"], engine)
+            if engine=="firefox":
+                check_origin_storage(cli, a["tab"], engine)
             return
         standalone=cli("""
             const api=await request.newContext({baseURL:args.origin,extraHTTPHeaders:{"x-context":"api"}})
@@ -1369,8 +1387,8 @@ def check(folder, binary, server, engine=None):
         check_database_state(cli, a["tab"])
         check_browser_root(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
-        check_network(cli, origin)
-        check_context_cookies(cli, engine)
+        check_network(cli, origin, a["tab"])
+        check_context_cookies(cli, engine, a["tab"])
         check_storage_copy(cli, a["tab"], engine)
         api = cli("run-code", """async page=>{
             const api=page.request

@@ -46,12 +46,14 @@ async (origin, entries, remaining) => {
                 const file=await handle.getFile()
                 remaining.bytes-=Math.ceil(file.size/3)*4
                 if(remaining.bytes<0)throw Error("Origin files exceed 16 MiB of base64 data")
-                const bytes=new Uint8Array(await file.arrayBuffer())
-                let base64=""
-                // Encode blocks of complete triples to avoid padding in
-                // the middle and large calls to String.fromCharCode.
-                for(let i=0;i<bytes.length;i+=24576)
-                    base64+=btoa(String.fromCharCode(...bytes.subarray(i,i+24576)))
+                // A file may cross a Firefox realm boundary. Ask the
+                // browser to encode it without indexing a wrapped view.
+                const base64=await new Promise((resolve,reject)=>{
+                    const reader=new FileReader()
+                    reader.onload=()=>resolve(reader.result.slice(reader.result.indexOf(",")+1))
+                    reader.onerror=()=>reject(reader.error)
+                    reader.readAsDataURL(file)
+                })
                 output.push({type:"file",path,base64})
             }
         }

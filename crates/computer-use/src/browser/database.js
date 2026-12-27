@@ -1,7 +1,7 @@
 // IndexedDB stores structured clones. Keep JSON values readable and use
 // tagged records only when JSON would drop a type or duplicate a reference.
 // All decoding runs in the site's isolated world, without dynamic code.
-async (restore, origin, validateOnly=false) => {
+async (restore, origin, validateOnly, allowBlobs) => {
   if (!validateOnly && location.origin!==origin) throw Error("Storage origin changed")
   const types=new Map([
     ["i8",Int8Array],["ui8",Uint8Array],["ui8c",Uint8ClampedArray],
@@ -82,7 +82,12 @@ async (restore, origin, validateOnly=false) => {
         if(Object.getPrototypeOf(v)!==Object.prototype && Object.getPrototypeOf(v)!==null)
           fail("unsupported structured clone type")
         result.push("o")
-        for(const key of Object.keys(v))result.push(key,next(v[key]))
+        for(const key of Object.keys(v)){
+          // The protocol's ordinary JSON object conversion can treat
+          // this data property as the prototype setter.
+          if(key==="__proto__")special=true
+          result.push(key,next(v[key]))
+        }
       }
       return result
     }
@@ -118,6 +123,7 @@ async (restore, origin, validateOnly=false) => {
         return new ctor(decodeBytes(v.ta.b))
       }
       if(v.blob){
+        if(!allowBlobs)fail("Blob and File records are unavailable in this WebKit context")
         const bytes=decodeBytes(v.blob.b)
         return typeof v.blob.name==="string" ? new File([bytes],v.blob.name,v.blob) : new Blob([bytes],v.blob)
       }
@@ -263,6 +269,13 @@ async (restore, origin, validateOnly=false) => {
       }
     }finally{db.close()}
   }
-  for(const [item,blob] of blobs)item.b=encodeBytes(new Uint8Array(await blob.arrayBuffer()))
+  // Let the browser encode the bytes. A Blob's ArrayBuffer can belong
+  // to a different realm whose typed array indices Firefox protects.
+  for(const [item,blob] of blobs)item.b=await new Promise((resolve,reject)=>{
+    const reader=new FileReader()
+    reader.onload=()=>resolve(reader.result.slice(reader.result.indexOf(",")+1))
+    reader.onerror=()=>reject(reader.error)
+    reader.readAsDataURL(blob)
+  })
   return restore?null:output
 }

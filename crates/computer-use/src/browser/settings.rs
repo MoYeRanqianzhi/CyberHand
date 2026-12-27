@@ -601,7 +601,7 @@ impl Page<'_> {
         validate: bool,
     ) -> Result<Value> {
         let params = json!({"executionContextId":self.world(false).await?,"returnByValue":true,"awaitPromise":true,
-            "functionDeclaration":include_str!("database.js"),"arguments":[{"value":restore},{"value":origin},{"value":validate}]});
+            "functionDeclaration":include_str!("database.js"),"arguments":[{"value":restore},{"value":origin},{"value":validate},{"value":self.origin_files_available()?}]});
         super::value(self.call("Runtime.callFunctionOn", params).await?)
     }
 
