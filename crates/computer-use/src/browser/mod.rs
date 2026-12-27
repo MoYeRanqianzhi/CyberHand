@@ -469,8 +469,17 @@ impl Browser {
     }
 
     async fn wait_initialized(&self, id: &str) -> Result<()> {
+        // On Windows the WebKit renderer can spend several seconds per
+        // IPC handle in OpenProcess before it serves Page.enable. Allow
+        // the same budget as a process-swapping navigation, without
+        // extending the deadlines of subsequent actions on this page.
+        let seconds = if cfg!(windows) && self.engine() == Engine::WebKit {
+            30
+        } else {
+            10
+        };
         timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(seconds),
             self.wire.wait(|s| {
                 let Some(t) = s.targets.iter().find(|t| t.info.id == id) else {
                     return Some(Err(anyhow::anyhow!("page closed during initialization")));
