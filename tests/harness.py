@@ -179,6 +179,37 @@ class Xvfb:
         assert abs(width - 624 * scale) <= 1
         return str(x + width - round(65 * scale)), str(y + round(60 * scale))
 
+    def browser_viewers(self):
+        """Read top-level X titles without focusing the application."""
+        x, d = self.lib, self.display
+        root, parent = c.c_ulong(), c.c_ulong()
+        children = c.POINTER(c.c_ulong)()
+        count = c.c_uint()
+        assert x.XQueryTree(d, x.XDefaultRootWindow(d), c.byref(root), c.byref(parent),
+                            c.byref(children), c.byref(count))
+        # Chromium publishes the UTF-8 title in _NET_WM_NAME even when
+        # its legacy WM_NAME is absent. A window may vanish mid-query.
+        title = c.c_ulong(x.XInternAtom(d, b"_NET_WM_NAME", False))
+        names = []
+        try:
+            for i in range(count.value):
+                kind, size, length, left = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong()
+                value = c.c_void_p()
+                status = x.XGetWindowProperty(
+                    d, c.c_ulong(children[i]), title, 0, 256, False, 0, c.byref(kind),
+                    c.byref(size), c.byref(length), c.byref(left), c.byref(value))
+                if value:
+                    try:
+                        if not status and size.value == 8:
+                            name = c.string_at(value, length.value)
+                            if b"Browser review" in name:
+                                names.append(name)
+                    finally:
+                        x.XFree(value)
+        finally:
+            x.XFree(children)
+        return names
+
     def selection(self, receiver, text, kind=b"UTF8_STRING", returned_type=None):
         """Serve PRIMARY from this test application's own window on Xvfb."""
         x, d = self.lib, self.display
@@ -537,6 +568,85 @@ def exercise_run(control, pending):
     assert not control("status")["waiting_for_reply"]
     turn.finish("stopped only the script")
     log(run="workflow stop, question replacement, task tree and individual stop")
+
+
+def exercise_browser(control, desk, pending, root, enter, gesture, focused, settled):
+    """Use the editor's Tasks palette and the remote API on one paused script."""
+    (root / "browser.json").write_text(json.dumps({
+        "presets": {"reader": {"executable": os.environ["CH_TEST_BROWSER"]}}
+    }))
+    control("send", "Pause a browser and inspect it")
+    pending.get(timeout=12).call("run", code="""
+        await browser.open({preset:"reader", url:"data:text/html,<title>Review target</title><input>"})
+        await page.pause()
+        return await page.title()
+    """)
+
+    def task():
+        browsers = control("tasks")["browsers"]
+        assert len(browsers) <= 1
+        return browsers[0] if browsers else {}
+
+    def paused():
+        row = task()
+        if row.get("debug", {}).get("paused"):
+            return row
+        if not pending.empty():
+            raise AssertionError(pending.get().payload["messages"][-1])
+
+    first = until(paused, "browser did not pause", 30)
+    target = first["id"]
+    assert first["controller"].startswith(control("status")["browser_controller"])
+    assert first["preset"] == "reader" and first["review"] == "closed"
+    assert "Review target" not in json.dumps(first)
+    control("browser-show", str(uuid.uuid4()), error="unknown_browser_review")
+    control("browser-resume", target, "wrong", error="unknown_browser_pause")
+    control("focus")
+    until(focused, "editor could not focus while paused")
+    enter("/tasks")
+    # The active run precedes Resume and Step. Choose Step with real input.
+    assert len(control("tasks")["tasks"]) == 1
+    for key in ("down", "down", "enter"):
+        gesture("press", key)
+    first_id = first["debug"]["pauseId"]
+
+    def stepped():
+        row = paused()
+        if row and row["debug"]["pauseId"] != first_id:
+            return row
+
+    second = until(stepped, "palette did not step the selected script")
+    control("hide")
+    control("browser-resume", target, first_id, error="unknown_browser_pause")
+    control("browser-resume", target, second["debug"]["pauseId"])
+    final = pending.get(timeout=12)
+    assert "Review target" in final.text
+    final.finish("Browser resumed")
+    settled()
+
+    def opened():
+        row = task()
+        assert row.get("review") != "failed", row
+        return row.get("review") == "open" and len(desk.browser_viewers()) == 1
+
+    # In idle state the session survives without a running tool. Its
+    # first row now opens a viewer, leaving the original browser alive.
+    control("focus")
+    until(focused, "idle editor could not focus")
+    enter("/tasks")
+    gesture("press", "enter")
+    until(opened, "private review window did not open", 30)
+    control("browser-show", target)
+    control("browser-show", target, "--close")
+    until(lambda: task().get("review") == "closed" and not desk.browser_viewers(),
+          "closing the viewer retired the target or left an extra window")
+    control("hide")
+    control("browser-show", target)
+    until(opened, "remote control did not open the viewer", 30)
+    control("stop", target)
+    until(lambda: not task() and not desk.browser_viewers(), "browser stop left the review window open")
+    control("browser-show", target, error="unknown_browser_review")
+    log(browser="pause, step, resume, idle dashboard and exact viewer shutdown")
 
 
 def exercise_pipeline(control, pending, pid):
@@ -1464,6 +1574,17 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         settled()
         exercise_pipeline(control, server.pending, proc.pid)
         settled()
+        if isinstance(desk, Xvfb) and os.getenv("CH_TEST_BROWSER"):
+            exercise_browser(control, desk, server.pending, root, enter, gesture, focused, settled)
+            # With no window manager, closing Chromium can leave X11's
+            # root focused instead of PointerRoot. Verify no client owns
+            # focus before restoring the test server's original mode.
+            root_window = desk.lib.XDefaultRootWindow(desk.display)
+            until(lambda: restored() or desk.foreground() == root_window,
+                  "browser viewer kept focus after shutdown")
+            if desk.foreground() == root_window:
+                desk.lib.XSetInputFocus(desk.display, desk.baseline, 1, 0)
+                assert restored()
 
         # Nothing edits the line between an attachment arriving while
         # hidden and sampling the card. A placeholder can have the right

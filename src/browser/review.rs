@@ -41,10 +41,17 @@ const HANDOFF: Duration = Duration::from_secs(10);
 /// An input lease belongs to a specific viewer window and tab. Closing a
 /// window or losing its connection releases every held key and button.
 pub(super) struct Control {
+    debugger: super::debug::Debugger,
     window: Weak<()>,
     viewer: Uuid,
     tab: String,
     until: Instant,
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.debugger.manual(false);
+    }
 }
 
 impl Instance {
@@ -238,6 +245,7 @@ impl Panels {
             summary["browserId"] = json!(key)
         }
         let panel = Panel {
+            opened: None,
             _registration: registration,
             listener,
             url,
@@ -346,6 +354,7 @@ impl Frozen {
 }
 
 pub(super) struct Panel {
+    opened: Option<tokio::sync::oneshot::Sender<()>>,
     _registration: Registration,
     listener: TcpListener,
     browser: Option<Browser>,
@@ -368,6 +377,14 @@ struct Site {
 }
 
 impl Panel {
+    /// The host can request a graceful close without learning the link.
+    /// A window is ready only after its own page has loaded.
+    pub fn monitor(&mut self, opened: tokio::sync::oneshot::Sender<()>) -> watch::Sender<bool> {
+        self.opened = Some(opened);
+        self._registration.registry.running.borrow()[&self._registration.id]
+            .stop
+            .clone()
+    }
     // Poll HTTP and initial navigation together. The viewer itself is
     // a disposable browser outside every target's controller namespace.
     pub async fn run(mut self) -> Result<Value> {
@@ -376,6 +393,9 @@ impl Panel {
                 if let Some(browser) = &self.browser {
                     let page = browser.page(None)?;
                     timeout(Duration::from_secs(15), page.goto(&self.url)).await??;
+                    if let Some(opened) = self.opened.take() {
+                        let _ = opened.send(());
+                    }
                     page.wait_closed().await;
                     if self.site.frozen.is_some() {
                         bail!("review window closed before submission")
@@ -691,7 +711,9 @@ impl Site {
             if !owned {
                 page.release_input();
                 let until = Instant::now() + HANDOFF;
+                entry.debugger.manual(true);
                 entry.control = Some(Control {
+                    debugger: entry.debugger.clone(),
                     window: Rc::downgrade(&self.window),
                     viewer,
                     tab: tab.to_owned(),

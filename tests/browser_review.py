@@ -140,6 +140,12 @@ def check(binary, root, origin):
                 break
             time.sleep(.02)
         assert dbg["paused"]
+        live("take")
+        assert cli("debug-status")["result"]["manual"]
+        live("resume",409,pauseId=dbg["pauseId"])
+        cli("resume","--pause-id="+dbg["pauseId"],fail=True)
+        live("release")
+        assert not cli("debug-status")["result"].get("manual")
         live("resume",409,pauseId="old")
         live("step-over",pauseId=dbg["pauseId"])
         for _ in range(100):

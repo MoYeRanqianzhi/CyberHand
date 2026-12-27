@@ -11,6 +11,7 @@ use uuid::Uuid;
 pub(super) struct Debugger(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
+    manual: bool,
     stop: Option<Breakpoint>,
     paused: Option<Paused>,
 }
@@ -63,12 +64,24 @@ fn location(input: &str) -> Result<(String, u32)> {
 }
 
 impl Debugger {
+    // A Harness can resume from its own UI thread. Serialize the
+    // takeover with resume, even while the browser loop is busy.
+    pub fn manual(&self, active: bool) {
+        self.0.lock().unwrap().manual = active;
+    }
     pub fn status(&self) -> Value {
         let state = self.0.lock().unwrap();
         if let Some(paused) = &state.paused {
-            return paused.info.clone();
+            let mut status = paused.info.clone();
+            if state.manual {
+                status["manual"] = json!(true);
+            }
+            return status;
         }
         let mut info = json!({"paused":false});
+        if state.manual {
+            info["manual"] = json!(true);
+        }
         if let Some(bp) = &state.stop {
             info["next"] = bp
                 .at
@@ -106,6 +119,10 @@ impl Debugger {
         ensure!(!step || at.is_none(), "choose step or location");
         ensure!(action != "pause-at" || at.is_some(), "provide file:line");
         let mut state = self.0.lock().unwrap();
+        ensure!(
+            !state.manual,
+            "release manual browser control before resuming"
+        );
         let paused = state.paused.as_ref();
         ensure!(
             paused.is_some() || matches!(action, "pause-at" | "pause-next" | "clear-breakpoint"),

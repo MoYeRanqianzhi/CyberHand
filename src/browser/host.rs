@@ -18,6 +18,12 @@ use tokio::{
 use uuid::Uuid;
 
 enum Job {
+    Review {
+        owner: Controller,
+        session: String,
+        id: String,
+        cancel: watch::Receiver<bool>,
+    },
     Stop {
         owner: Controller,
         session: String,
@@ -57,9 +63,11 @@ pub struct BrowserTask {
     pub preset: Option<String>,
     pub persistent: bool,
     pub debug: Value,
+    pub review: &'static str,
 }
 
 struct Live {
+    review: Option<watch::Sender<bool>>,
     info: BrowserTask,
     debugger: super::debug::Debugger,
     owner: Controller,
@@ -93,12 +101,14 @@ impl Directory {
             preset: profile.name.clone(),
             persistent: profile.launch.profile.is_some(),
             debug: Value::Null,
+            review: "closed",
         };
         let id = info.id.clone();
         let (stop, stopped) = watch::channel(false);
         self.0.lock().unwrap().insert(
             id.clone(),
             Live {
+                review: None,
                 info,
                 debugger,
                 owner: owner.clone(),
@@ -168,6 +178,44 @@ impl Browsers {
                     .control("resume", &json!({"pauseId":pause,"step":step}))
                     .is_ok()
         })
+    }
+
+    /// Open at most one private, headed viewer for this exact browser.
+    /// Tasks publish the window state, never the private control link.
+    pub fn review(&self, id: &str, open: bool) -> bool {
+        let job = {
+            let mut directory = self.0.directory.0.lock().unwrap();
+            let Some(live) = directory.get_mut(id) else {
+                return false;
+            };
+            if *live.stop.borrow() {
+                return false;
+            }
+            if let Some(close) = &live.review {
+                if !open {
+                    live.info.review = "closing";
+                    close.send_replace(true);
+                }
+                return !open || !*close.borrow();
+            }
+            if !open {
+                return false;
+            }
+            let (close, cancel) = watch::channel(false);
+            live.review = Some(close);
+            live.info.review = "opening";
+            Job::Review {
+                owner: live.owner.clone(),
+                session: live.info.session.clone(),
+                id: id.to_owned(),
+                cancel,
+            }
+        };
+        if self.submit(job).is_ok() {
+            return true;
+        }
+        self.0.directory.review_finished(id, true);
+        false
     }
 
     /// Request cancellation without waiting on a slow web page. Both the
@@ -296,6 +344,58 @@ impl Client {
     }
 }
 
+impl Directory {
+    fn review_finished(&self, id: &str, failed: bool) {
+        if let Some(live) = self.0.lock().unwrap().get_mut(id) {
+            live.review = None;
+            live.info.review = if failed { "failed" } else { "closed" };
+        }
+    }
+
+    async fn show(
+        &self,
+        pool: &Pool,
+        panels: &super::review::Panels,
+        owner: &Controller,
+        session: &str,
+        id: &str,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let options = json!({"session":session,"browserId":id});
+        let (mut panel, _) = tokio::select! {
+            biased;
+            _=cancel.changed()=>return Ok(()),
+            result=Box::pin(panels.start(pool,owner,&options))=>result?,
+        };
+        let (opened, loaded) = oneshot::channel();
+        let close = panel.monitor(opened);
+        let monitor = async {
+            let loaded = tokio::select! {
+                _=cancel.changed()=>return,
+                result=loaded=>result.is_ok(),
+            };
+            if loaded
+                && let Some(live) = self.0.lock().unwrap().get_mut(id)
+                && live.info.review == "opening"
+            {
+                live.info.review = "open";
+            }
+            let _ = cancel.changed().await;
+        };
+        // Removing the target also drops its sender. New browsers with
+        // the old name cannot retain or reuse this viewer's authority.
+        let running = panel.run();
+        tokio::pin!(running);
+        tokio::select! {
+            result=&mut running=>result.map(|_|()),
+            _=monitor=>{
+                close.send_replace(true);
+                running.await.map(|_|())
+            }
+        }
+    }
+}
+
 async fn serve(service: std::sync::Weak<Service>, mut rx: mpsc::UnboundedReceiver<Job>) {
     let pool = Pool(
         Default::default(),
@@ -303,6 +403,7 @@ async fn serve(service: std::sync::Weak<Service>, mut rx: mpsc::UnboundedReceive
         Default::default(),
     );
     let mut jobs = JoinSet::new();
+    let panels = super::review::Panels::default();
     loop {
         let idle = pool.empty() && jobs.is_empty();
         let deadline = if idle {
@@ -314,8 +415,14 @@ async fn serve(service: std::sync::Weak<Service>, mut rx: mpsc::UnboundedReceive
             value=rx.recv()=>{
                 let Some(value)=value else{break};
                 let pool=pool.clone();
+                let panels=panels.clone();
                 jobs.spawn_local(async move{
                     match value{
+                        Job::Review{owner,session,id,cancel}=>{
+                            let directory=pool.1.as_ref().unwrap();
+                            let result=Box::pin(directory.show(&pool,&panels,&owner,&session,&id,cancel)).await;
+                            directory.review_finished(&id,result.is_err());
+                        }
                         Job::Stop{owner,session,id}=>{
                             let _=pool.call(Path::new(""),&owner,Access::Tool,json!({"action":"close","session":session,"browserId":id})).await;
                         }
@@ -389,6 +496,9 @@ mod tests {
         assert!(one["controller"].as_str().unwrap().starts_with(&a.label()));
         assert_eq!(a.tasks()[0].preset.as_deref(), Some("small"));
         assert!(!a.tasks()[0].persistent);
+        assert_eq!(a.tasks()[0].review, "closed");
+        assert!(!b.review(one["browserId"].as_str().unwrap(), true));
+        assert!(!a.review(two["browserId"].as_str().unwrap(), false));
         for client in [&first, &second] {
             assert_eq!(
                 client.call(json!({"action":"cookie-list"}), None).await?["result"][0]["value"],
@@ -444,6 +554,13 @@ mod tests {
                         assert_eq!(task.debug["location"], "inline.js:12");
                         assert!(!b.resume(&task.id, id, false));
                         assert!(!a.resume(&task.id, "old", false));
+                        // The editor has a direct path to the pause. It
+                        // must also respect the viewer's input lease.
+                        let debugger = a.0.directory.0.lock().unwrap()[&task.id].debugger.clone();
+                        debugger.manual(true);
+                        assert_eq!(a.tasks()[0].debug["manual"], true);
+                        assert!(!a.resume(&task.id, id, true));
+                        debugger.manual(false);
                         assert!(a.resume(&task.id, id, false));
                         assert!(!a.resume(&task.id, id, false));
                         break;

@@ -242,6 +242,13 @@ Without a pin the current Harness instance keeps a separate temporary drawing."
     Continue,
     /// List active child, shell, desktop and browser instance IDs.
     Tasks,
+    /// Open the selected browser's private review window.
+    BrowserShow {
+        id: String,
+        /// Close the review window and leave the selected browser running.
+        #[arg(long)]
+        close: bool,
+    },
     /// Resume exactly one browser script pause reported by tasks.
     BrowserResume {
         id: String,
@@ -1421,6 +1428,11 @@ impl App {
                 };
                 if self.change_pin(target).is_err() {
                     return error("session_unavailable");
+                }
+            }
+            BrowserShow { id, close } => {
+                if !self.engine.browsers.review(&id, !close) {
+                    return error("unknown_browser_review");
                 }
             }
             BrowserResume { id, pause_id, step } => {

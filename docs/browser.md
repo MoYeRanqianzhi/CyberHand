@@ -135,6 +135,8 @@ ch browser --controller review -s work show --annotate --filename=feedback.png
 ch browser --controller review show --kill
 ```
 
+Harness 的浏览器在浮窗里管理。用 `/tasks` 选择「审阅」，或用 `chh browser-show 实例UUID`。同一实例只开一个审阅窗口。`chh browser-show 实例UUID --close` 只关闭窗口，停止该浏览器也会关闭对应窗口。接管期间 `chh tasks` 显示 `debug.manual`，释放后才能继续脚本。
+
 `show --annotate` 冻结当前标签的截图和无障碍树，等待你画框、加箭头或写意见。提交后返回带批注的 PNG、结构化标记、文字和原始无障碍树。只使用批注链接无法操作页面。加 `--timeout=毫秒` 可限制等待时间。关闭窗口或取消不会提交意见。`show --kill` 仅停止本控制者的审阅界面，可加 `--review-id=UUID` 选择一个。
 
 面板仅在本机回环地址提供服务。`show --no-open` 返回私有链接，`show --port=端口` 在前台等待并将链接写到标准错误。批注模式使用 `--no-open` 时也写到标准错误。不要把链接发给网页、模型或无关人员。30 分钟没有有效请求时服务自动关闭。

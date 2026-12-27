@@ -231,6 +231,10 @@ pub enum Command {
     Stop,
     Tasks,
     StopTask(String),
+    ReviewBrowser {
+        id: String,
+        open: bool,
+    },
     ResumeBrowser {
         id: String,
         pause: String,

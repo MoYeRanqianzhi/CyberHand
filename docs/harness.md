@@ -262,6 +262,7 @@ chh tasks
 | `sessions`、`new`、`resume UUID`、`pin UUID` | 列出最近的会话 ID，新建并固定会话，或切换固定会话 |
 | `tasks`、`stop [ID]`、`force-stop` | 列出任务，停止单项或整组，或强制中断 |
 | `browser-resume ID PAUSE_ID [--step]` | 按 `tasks` 中浏览器的 `id` 和 `debug.pauseId` 继续或单步执行浏览器脚本 |
+| `browser-show ID [--close]` | 打开或关闭指定实例的[审阅窗口](browser.md#人工接管与批注)。`tasks` 的 `review` 显示窗口状态，`debug.manual` 表示用户正在接管 |
 | `continue`、`retry` | 在原会话中继续已停止的任务，保留未发送的草稿 |
 | `context`、`usage`、`compact [重点]` | 查询上下文与用量，或请求压缩 |
 

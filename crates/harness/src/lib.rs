@@ -2273,7 +2273,9 @@ impl App {
                                 // Include both IDs in each action to prevent a
                                 // stale selection from advancing the next pause.
                                 let mut items = Vec::new();
-                                if let Some(pause) = browser.debug["pauseId"].as_str() {
+                                if let Some(pause) = browser.debug["pauseId"].as_str()
+                                    && browser.debug["manual"] != true
+                                {
                                     let at = browser.debug["location"].as_str().unwrap_or_default();
                                     for (verb, step) in [
                                         (c.tr("继续", "Resume"), false),
@@ -2292,6 +2294,23 @@ impl App {
                                         })
                                     }
                                 }
+                                let (verb, open) = match browser.review {
+                                    "open" | "opening" | "closing" => {
+                                        (c.tr("关闭审阅", "Close viewer"), false)
+                                    }
+                                    "failed" => (c.tr("重试审阅", "Retry viewer"), true),
+                                    _ => (c.tr("审阅", "Review"), true),
+                                };
+                                items.push(Item {
+                                    hint: browser.id.clone(),
+                                    ..Item::new(
+                                        format!("{verb}  {label}"),
+                                        ReviewBrowser {
+                                            id: browser.id.clone(),
+                                            open,
+                                        },
+                                    )
+                                });
                                 items.push(Item {
                                     hint: browser.id.clone(),
                                     ..Item::new(
@@ -2315,6 +2334,16 @@ impl App {
                     )
                 };
                 self.panel(events, panel)?;
+            }
+            ReviewBrowser { id, open } => {
+                let notice = if !self.engine.browsers.review(&id, open) {
+                    c.tr("浏览器或审阅窗口已关闭", "Browser or viewer closed")
+                } else if open {
+                    c.tr("正在打开审阅窗口", "Opening browser viewer")
+                } else {
+                    c.tr("正在关闭审阅窗口", "Closing browser viewer")
+                };
+                self.panel(events, Panel::notice(notice))?;
             }
             ResumeBrowser { id, pause, step } => {
                 let notice = if self.engine.browsers.resume(&id, &pause, step) {
