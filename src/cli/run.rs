@@ -2,6 +2,7 @@
 //! script. An ordinary computation can finish without opening a desktop.
 use crate::{
     annotations,
+    browser::ipc::ScriptClient,
     config::{DesktopSettings, Input},
     desktop::{StopToken, Takeover},
     direct::{self, Direct},
@@ -19,6 +20,8 @@ pub(super) const HELP: &str = r#"Examples
   cyberhand run 'return (await tools.computer_use({observe:"list-displays"})).data'
   cyberhand run --file inspect.js --args '{"label":"Save"}'
   cyberhand run --file -     Read UTF-8 JavaScript on stdin
+  cyberhand run 'await browser.open({url:args.url}); return await page.title()' --args '{"url":"https://example.org"}'
+  cyberhand run 'await page.getByRole("button", {name:"Save"}).click(); return await page.snapshot()'
 
 Use top-level await and return a JSON value. args holds the optional JSON input.
   await tools.computer_use({observe:"snapshot", window_id:args.window})
@@ -94,9 +97,24 @@ impl Args {
             }
         };
         let args = serde_json::from_str(&self.args).context("--args requires JSON")?;
-        let mut script = Script::new(code, args, vec!["computer_use", "annotate"])?;
+        let mut script = Script::new(code, args, vec!["computer_use", "annotate", "browser"])?;
         *out = json!({"calls":0,"executed":0});
-        let result = match script.next().await {
+        let mut browser = ScriptClient::default();
+        // Initial web automation must also work on a headless machine.
+        // Acquire the desktop listener only once input actually needs it.
+        let first = loop {
+            match script.next().await {
+                Event::Call(call) if call.name == "browser" => {
+                    out["calls"] = json!(out["calls"].as_u64().unwrap() + 1);
+                    let response = browser.execute(&home, call.args).await;
+                    let _ = call
+                        .reply
+                        .send(response.map_err(|error| json!({"error":format!("{error:#}")})));
+                }
+                event => break event,
+            }
+        };
+        let result = match first {
             Event::Done(result) => result,
             Event::Call(first) => {
                 let settings = DesktopSettings::read(&home)?;
@@ -108,6 +126,7 @@ impl Args {
                     token: &token,
                     options: self,
                     home,
+                    browser,
                     screenshot: None,
                 };
                 let result = tokio::select! {
@@ -141,6 +160,7 @@ impl Args {
 }
 
 struct Desktop<'a> {
+    browser: ScriptClient,
     computer: &'a Computer,
     settings: &'a DesktopSettings,
     token: &'a StopToken,
@@ -156,7 +176,7 @@ impl Desktop<'_> {
         mut call: script::Call,
         out: &mut Value,
     ) -> Result<Value> {
-        let mut calls = 0;
+        let mut calls = out["calls"].as_u64().unwrap_or(0);
         loop {
             // Release the executor for pending stop notifications, even
             // across a chain of entirely synchronous desktop queries.
@@ -165,12 +185,17 @@ impl Desktop<'_> {
             calls += 1;
             out["calls"] = json!(calls);
             let result = match call.name {
-                "computer_use" => self.desktop(call.args, out).await?,
-                "annotate" => self.annotate(call.args, out).await?,
-                _ => unreachable!("only desktop operations are installed"),
+                "computer_use" => Ok(self.desktop(call.args, out).await?),
+                "annotate" => Ok(self.annotate(call.args, out).await?),
+                "browser" => self
+                    .browser
+                    .execute(&self.home, call.args)
+                    .await
+                    .map_err(|error| json!({"error":format!("{error:#}")})),
+                _ => unreachable!("only registered operations are installed"),
             };
             self.token.check()?;
-            let _ = call.reply.send(Ok(result));
+            let _ = call.reply.send(result);
             match script.next().await {
                 Event::Call(next) => call = next,
                 Event::Done(value) => return value,

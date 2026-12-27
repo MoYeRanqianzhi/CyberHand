@@ -1,0 +1,346 @@
+// Script handles contain data and a single host function. They do not
+// carry a debugger socket or any authority over a sibling's browser.
+// Capture the ID returned by the first operation on a session or a tab
+// so later selections cannot silently redirect an existing handle.
+function __browserAPI(host) {
+    const list = value => Array.isArray(value) ? value : [value]
+    const pattern = value => value instanceof RegExp ? {regex:value.source, flags:value.flags} : value
+    const source = fn => typeof fn === "function" ? fn.toString() : String(fn)
+    const call = (fn,arg) => typeof fn === "function" ? {function:true, code:source(fn), arg:arg??null} : {code:source(fn)}
+    const init = (fn,arg) => typeof fn === "function" ? "(" + source(fn) + ")(" + JSON.stringify(arg ?? null) + ")" : fn.content ?? String(fn)
+    const sessions = new Map()
+    let nextContext = 0
+    let nextSession = 0
+
+    function session(name) {
+        if (sessions.has(name)) return sessions.get(name)
+        let id, timeout, navigationTimeout
+        const pages = new Map()
+        const contexts = new Map()
+        const nativeContexts = new Map()
+        async function send(action, params = {}) {
+            const options = {...params, action}
+            if (name !== undefined) options.session = name
+            if (id && action !== "open" && action !== "attach") options.browserId = id
+            const limit = ["goto","reload","go-back","go-forward","wait-for-url"].includes(action)
+                ? navigationTimeout ?? timeout : timeout
+            if (limit !== undefined && options.timeout === undefined) options.timeout = limit
+            let row
+            try { row = await host(options) }
+            catch (error) { throw new Error(error.error || error.message || String(error)) }
+            if (row.browserId) id = row.browserId
+            if (action === "close" || action === "detach") {
+                sessions.delete(name)
+                for (const state of pages.values()) state.closed=true
+                pages.clear()
+            }
+            if (["open","attach","info","tab-list"].includes(action)) {
+                for (const key of Object.keys(row.result.contexts || {})) nativeContexts.set(row.result.contexts[key],key)
+                const current = row.result.tabs
+                for (const [key, state] of pages) {
+                    if (!current.some(t => t.id === key)) { state.closed = true; pages.delete(key) }
+                }
+                for (const tab of current) {
+                    const state = bind(tab.id,nativeContexts.get(tab.context))
+                    state.url = tab.url
+                    state.opener = tab.opener
+                }
+            }
+            return row
+        }
+        function bind(tab,ctx) {
+            if (tab && pages.has(tab)) return pages.get(tab)
+            const state = {tab,ctx,closed:false}
+            if (tab) pages.set(tab,state)
+            state.page = makePage(state,[])
+            return state
+        }
+        function context(key, options={}) {
+            if (contexts.has(key)) return contexts.get(key)
+            const members = () => Array.from(pages.values()).filter(s => s.ctx===key && !s.closed)
+            const ctx = {
+                name:key, browser:()=>api,
+                pages:()=>members().map(s=>s.page),
+                async newPage(url) {
+                    const params={}
+                    if (key !== undefined) params.context = key
+                    if (url !== undefined) params.url = url
+                    const row = await send("tab-new",params)
+                    const state=bind(row.tab,key)
+                    state.url=row.url || url || "about:blank"
+                    state.viewport=options.viewport
+                    return state.page
+                },
+                async close() {
+                    if (key === undefined) return api.close()
+                    await send("context-close",{name:key})
+                    for (const s of members()) {s.closed=true;pages.delete(s.tab)}
+                    contexts.delete(key)
+                },
+                setDefaultTimeout(ms) { options.timeout=ms },
+                setDefaultNavigationTimeout(ms) { options.navigationTimeout=ms },
+                async _run(action, params={}) {
+                    const page=ctx.pages()[0] || await ctx.newPage()
+                    return page._run(action,params)
+                },
+                async _each(action, params) {
+                    if (!ctx.pages().length) await ctx.newPage()
+                    for (const page of ctx.pages()) await page._run(action,params)
+                },
+                cookies:urls=>ctx._run("cookie-list", urls===undefined?{}:{urls:list(urls)}),
+                addCookies:cookies=>ctx._run("cookie-add",{cookies}),
+                clearCookies:filter=>ctx._run("cookie-clear",filter),
+                storageState:opts=>ctx._run("state-save",opts),
+                setStorageState:state=>ctx._run("state-load",{state}),
+                grantPermissions:(permissions,opts)=>ctx._run("grant-permissions",{...opts,permissions}),
+                clearPermissions:()=>ctx._run("clear-permissions"),
+                setExtraHTTPHeaders:headers=>ctx._each("set-headers",{headers}),
+                setOffline:offline=>ctx._each("network-state-set",{state:offline?"offline":"online"}),
+                setGeolocation:geo=>ctx._each(geo?"set-geolocation":"clear-geolocation",geo||{}),
+                addInitScript:(fn,arg)=>ctx._each("add-init-script",{code:init(fn,arg)}),
+                _options:options
+            }
+            contexts.set(key,ctx)
+            return ctx
+        }
+        function makePage(state,frames) {
+            async function run(action, params={}) {
+                if (state.closed) throw new Error("Page was closed")
+                const p={...params,frames}
+                if (state.tab) p.tab=state.tab
+                const opts=context(state.ctx)._options
+                const nav=["goto","reload","go-back","go-forward","wait-for-url"].includes(action)
+                const limit=(nav ? state.navigationTimeout ?? opts.navigationTimeout : undefined) ?? state.timeout ?? opts.timeout
+                if (limit !== undefined && p.timeout===undefined) p.timeout=limit
+                const row=await send(action,p)
+                if (!state.tab && row.tab && action!=="tab-close") {
+                    state.tab=row.tab
+                    pages.set(row.tab,state)
+                }
+                if (row.url) state.url=row.url
+                if (action==="tab-close") { state.closed=true;pages.delete(state.tab) }
+                return row.result
+            }
+            // Locator descriptors serialize regular expressions and nested
+            // filters as data, including when page strings contain quotes.
+            function steps(selector) {
+                if (selector && selector._steps) return selector._steps
+                if (Array.isArray(selector)) return selector
+                if (typeof selector!=="string") throw new TypeError("Expected a selector or locator")
+                if (/^e[0-9a-f]{8}_[0-9]+$/.test(selector)) return [{by:"ref",value:selector}]
+                for (const [prefix,by] of [["xpath=","xpath"],["text=","text"],["css=","css"],["data-testid=","testId"]])
+                    if (selector.startsWith(prefix)) return [{by,value:selector.slice(prefix.length)}]
+                return [{by:/^(\/\/|\.\.)/.test(selector)?"xpath":"css",value:selector}]
+            }
+            function filter(opts) {
+                const v={...opts}
+                for (const key of ["has","hasNot"]) if (v[key]) v[key]=steps(v[key])
+                for (const key of ["hasText","hasNotText"]) if (v[key] !== undefined) v[key]=pattern(v[key])
+                return {by:"filter",value:v}
+            }
+            function lookup(prefix) {
+                const methods = {
+                    locator:(selector,opts)=>loc(prefix.concat(steps(selector),opts?[filter(opts)]:[])),
+                    frameLocator:selector=>makePage(state,frames.concat([prefix.concat(steps(selector))]))
+                }
+                for (const by of ["role","text","label","placeholder","altText","title","testId","ref"]) {
+                    const method="getBy"+by[0].toUpperCase()+by.slice(1)
+                    methods[method]=(value,options={})=>{
+                        const opts={...options}
+                        if (opts.name!==undefined) opts.name=pattern(opts.name)
+                        return loc(prefix.concat([{by,value:pattern(value),options:opts}]))
+                    }
+                }
+                return methods
+            }
+            function loc(target) {
+                const op=(action,params)=>run(action,{...params,target})
+                const nested=step=>loc(target.concat([step]))
+                const locator={
+                    ...lookup(target), _steps:target, _run:op,
+                    page:()=>state.page, first:()=>locator.nth(0), last:()=>locator.nth(-1),
+                    nth:i=>nested({by:"nth",value:i}), filter:opts=>nested(filter(opts)),
+                    and:other=>nested({by:"and",value:steps(other)}),
+                    or:other=>nested({by:"or",value:steps(other)}),
+                    contentFrame:()=>makePage(state,frames.concat([target])),
+                    async all(){return Array.from({length:await locator.count()},(_,i)=>locator.nth(i))},
+                    allInnerTexts:()=>op("texts",{inner:true}),
+                    allTextContents:()=>op("texts"),
+                    fill:(text,opts)=>op("fill",{...opts,text}),
+                    press:(key,opts)=>op("press",{...opts,key}),
+                    pressSequentially:(text,opts)=>op("type",{...opts,text}),
+                    type:(text,opts)=>op("type",{...opts,text}),
+                    getAttribute:(name,opts)=>op("attribute",{...opts,name}),
+                    setChecked:(checked,opts)=>op(checked?"check":"uncheck",opts),
+                    selectOption:(values,opts)=>op("select",{...opts,values:values??[]}),
+                    setInputFiles:(files,opts)=>op("upload",{...opts,files:list(files)}),
+                    dragTo:(to,opts)=>op("drag",{...opts,to:steps(to)}),
+                    dispatchEvent:(type,eventInit,opts)=>op("dispatch",{...opts,type,init:eventInit}),
+                    evaluate:(fn,arg,opts)=>op("eval",{...opts,...call(fn,arg)}),
+                    describe:description=>({...locator,description:()=>description}),
+                    description:()=>null,
+                    toString:()=>JSON.stringify(target)
+                }
+                const actions={click:"click",dblclick:"dblclick",tap:"tap",hover:"hover",check:"check",uncheck:"uncheck",focus:"focus",
+                    blur:"blur",clear:"clear",selectText:"select-text",scrollIntoViewIfNeeded:"scroll",highlight:"highlight",
+                    count:"count",innerText:"inner-text",innerHTML:"inner-html",textContent:"text-content",inputValue:"input-value",
+                    isVisible:"visible",isHidden:"hidden",isEnabled:"enabled",isDisabled:"disabled",isEditable:"editable",
+                    isChecked:"checked",boundingBox:"bounding-box",screenshot:"screenshot",waitFor:"wait-for",ariaSnapshot:"snapshot",
+                    read:"read",generateLocator:"generate-locator"}
+                for (const k of Object.keys(actions)) locator[k]=opts=>op(actions[k],opts)
+                return locator
+            }
+            const page={
+                ...lookup([]), _run:run, context:()=>context(state.ctx), id:()=>state.tab,
+                goto:(url,opts)=>run("goto",{...opts,url}),
+                title:()=>run("title"),url:()=>state.url, currentURL:()=>run("url"),
+                content:()=>run("content"),setContent:(html,opts)=>run("set-content",{...opts,html}),
+                reload:opts=>run("reload",opts),goBack:opts=>run("go-back",opts),goForward:opts=>run("go-forward",opts),
+                close:()=>run("tab-close"),isClosed:()=>state.closed,
+                opener:async()=>pages.get(state.opener)?.page ?? null,
+                bringToFront:()=>run("tab-select"),mainFrame:()=>state.page,
+                evaluate:(fn,arg)=>run("eval",call(fn,arg)),
+                addScriptTag:opts=>run("add-script",opts),addStyleTag:opts=>run("add-style",opts),
+                addInitScript:(fn,arg)=>run("add-init-script",{code:init(fn,arg)}),
+                setDefaultTimeout(ms){state.timeout=ms},setDefaultNavigationTimeout(ms){state.navigationTimeout=ms},
+                async setViewportSize(size){await run("resize",size);state.viewport=size},
+                viewportSize:()=>state.viewport ?? null,emulateMedia:opts=>run("emulate-media",opts),
+                setExtraHTTPHeaders:headers=>run("set-headers",{headers}),
+                screenshot:opts=>run("screenshot",opts),pdf:opts=>run("pdf",opts),
+                snapshot:opts=>run("snapshot",opts),ariaSnapshot:opts=>run("snapshot",opts),find:(query,opts)=>run("find",{...opts,query}),
+                waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:ms+1000}),
+                waitForURL:(url,opts)=>run("wait-for-url",{...opts,url:pattern(url)}),
+                waitForFunction:(fn,arg,opts)=>run("wait-for-function",{...opts,code:typeof fn==="string"?"()=>("+fn+")":source(fn),arg:arg??null}),
+                waitForLoadState:(state="load",opts)=>run("wait-for-load-state",{...opts,state}),
+                async waitForSelector(selector,opts){const l=page.locator(selector);await l.waitFor(opts);return ["hidden","detached"].includes(opts?.state)?null:l},
+                requestGC:()=>run("request-gc"),dragAndDrop:(from,to,opts)=>page.locator(from).dragTo(to,opts),
+                keyboard:{
+                    press:(key,opts)=>run("press",{...opts,key}),down:key=>run("keydown",{key}),up:key=>run("keyup",{key}),
+                    type:(text,opts)=>run("type",{...opts,text}),insertText:text=>run("insert-text",{text})
+                },
+                mouse:{
+                    move:(x,y,opts)=>run("mousemove",{...opts,x,y}),down:opts=>run("mousedown",opts),up:opts=>run("mouseup",opts),
+                    wheel:(dx,dy)=>run("mousewheel",{dx,dy}),click:(x,y,opts)=>run("click",{...opts,x,y}),
+                    dblclick:(x,y,opts)=>run("dblclick",{...opts,x,y})
+                },
+                touchscreen:{tap:(x,y)=>run("tap",{x,y})}
+            }
+            for (const action of ["click","dblclick","tap","hover","check","uncheck","focus","fill","press","type","getAttribute",
+                "setChecked","selectOption","setInputFiles","dispatchEvent","innerText","innerHTML","textContent","inputValue",
+                "isVisible","isHidden","isEnabled","isDisabled","isEditable","isChecked"])
+                page[action]=(selector,...args)=>page.locator(selector)[action](...args)
+            return page
+        }
+        const api={
+            session, id:()=>id, name, page:tab=>bind(tab).page,
+            async open(opts={}) {await send("open",typeof opts==="string"?{url:opts}:opts);return api},
+            async attach(opts={}) {await send("attach",opts);return api},
+            async info(){return (await send("info")).result},
+            async list(){return (await send("list")).sessions},
+            async close(){await send("close")},async detach(){await send("detach")},
+            async newContext(opts={}) {
+                const key=opts.name || "context-"+(++nextContext)
+                const row=await send("context-new",{name:key,options:opts})
+                nativeContexts.set(row.result,key)
+                return context(key,opts)
+            },
+            async newPage(options={}) {
+                if (typeof options==="string") return context().newPage(options)
+                return (await api.newContext(options)).newPage()
+            },
+            contexts:()=>Array.from(contexts.values()),context,
+            async pages(){await api.info();return Array.from(pages.values(),s=>s.page)},
+            async action(action,params){return (await send(action,params)).result},
+            setDefaultTimeout(ms){timeout=ms},setDefaultNavigationTimeout(ms){navigationTimeout=ms}
+        }
+        sessions.set(name,api)
+        return api
+    }
+    const engine=browser=>({
+        name:()=>browser,
+        launch:(options={})=>session(options.session || "launch-"+(++nextSession)).open({...options,browser})
+    })
+    const browser=session()
+    return {browser,page:browser.page(),chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit"),expect:__chExpect}
+}
+
+// Auto-retry the observation, never the user's preceding action. A failed
+// assertion reports only the matcher, not credentials or page contents.
+function __chExpect(actual, message) {
+    const normalize = s => typeof s === "string" ? s.replace(/\s+/g," ").trim() : s
+    function same(a,b) {
+        if (Object.is(a,b)) return true
+        if (b instanceof RegExp) return typeof a==="string" && b.test(a)
+        if (!a || !b || typeof a!=="object" || typeof b!=="object" || Array.isArray(a)!==Array.isArray(b)) return false
+        return Object.keys(a).length===Object.keys(b).length && Object.keys(b).every(k=>Object.prototype.hasOwnProperty.call(a,k)&&same(a[k],b[k]))
+    }
+    function matches(a,b) { return b instanceof RegExp ? b.test(a) : normalize(a)===normalize(b) }
+    function checks(negated) {
+        const verify=(pass,name)=>{
+            if (Boolean(pass)===negated) throw new Error((message?message+": ":"")+"expect"+(negated?".not":"")+"."+name+" failed")
+        }
+        const result={
+            toBe:v=>verify(Object.is(actual,v),"toBe"),toEqual:v=>verify(same(actual,v),"toEqual"),
+            toStrictEqual:v=>verify(same(actual,v),"toStrictEqual"),toMatch:v=>verify(v instanceof RegExp?v.test(actual):actual.includes(v),"toMatch"),
+            toBeTruthy:()=>verify(actual,"toBeTruthy"),toBeFalsy:()=>verify(!actual,"toBeFalsy"),
+            toBeNull:()=>verify(actual===null,"toBeNull"),toBeDefined:()=>verify(actual!==undefined,"toBeDefined"),
+            toBeUndefined:()=>verify(actual===undefined,"toBeUndefined"),toBeNaN:()=>verify(Number.isNaN(actual),"toBeNaN"),
+            toHaveLength:n=>verify(actual.length===n,"toHaveLength"),toContain:v=>verify(actual.includes(v),"toContain"),
+            toContainEqual:v=>verify(actual.some(a=>same(a,v)),"toContainEqual"),
+            toBeGreaterThan:n=>verify(actual>n,"toBeGreaterThan"),toBeGreaterThanOrEqual:n=>verify(actual>=n,"toBeGreaterThanOrEqual"),
+            toBeLessThan:n=>verify(actual<n,"toBeLessThan"),toBeLessThanOrEqual:n=>verify(actual<=n,"toBeLessThanOrEqual"),
+            toBeCloseTo:(n,d=2)=>verify(Math.abs(actual-n)<.5*Math.pow(10,-d),"toBeCloseTo"),
+            toHaveProperty:(key,...v)=>verify(key in actual && (!v.length||same(actual[key],v[0])),"toHaveProperty"),
+            toMatchObject:v=>verify(Object.keys(v).every(k=>same(actual[k],v[k])),"toMatchObject"),
+            toThrow:expected=>{let thrown;try{actual()}catch(e){thrown=e}verify(thrown!==undefined && (!expected||(expected instanceof RegExp?expected.test(thrown.message):String(thrown.message).includes(expected))),"toThrow")}
+        }
+        if (actual && actual._run) {
+            async function retry(test,name,opts={}) {
+                const timeout = opts.timeout ?? 5000
+                const end = Date.now() + timeout
+                for (;;) {
+                    const left=Math.max(1,end-Date.now())
+                    const ok=await test(left)
+                    if (Boolean(ok)!==negated) return
+                    if (Date.now()>=end) return verify(ok,name)
+                    await actual._run("wait-for-timeout",{ms:Math.min(75,left)})
+                }
+            }
+            const states={toBeVisible:"visible",toBeHidden:"hidden",toBeEnabled:"enabled",toBeDisabled:"disabled",toBeEditable:"editable",
+                toBeChecked:"checked",toBeAttached:"attached",toBeFocused:"focused"}
+            for (const name of Object.keys(states)) {
+                const action=states[name]
+                result[name]=(opts={})=>retry(async timeout=>(await actual._run(action,{timeout}))===(opts[action]??true),name,opts)
+            }
+            const reads={toHaveCount:"count",toHaveValue:"input-value",toHaveTitle:"title",toHaveURL:"url",toHaveAccessibleName:"accessible-name",toHaveRole:"role"}
+            for (const name of Object.keys(reads)) result[name]=(expected,opts)=>retry(async timeout=>matches(await actual._run(reads[name],{timeout}),expected),name,opts)
+            for (const name of ["toHaveText","toContainText"]) {
+                result[name]=(expected,opts={})=>retry(async timeout=>{
+                    const contain=name==="toContainText"
+                    const match=(value,want)=>contain && typeof want==="string"?normalize(value).includes(normalize(want)):matches(value,want)
+                    if (!Array.isArray(expected)) return match(await actual._run(opts.useInnerText?"inner-text":"text-content",{timeout}),expected)
+                    const texts=await actual._run("texts",{inner:!!opts.useInnerText,timeout})
+                    let i=0
+                    for (const text of texts) if (i<expected.length && match(text,expected[i])) ++i
+                    return i===expected.length && (contain||texts.length===i)
+                },name,opts)
+            }
+            result.toHaveAttribute=(name,v,opts)=>retry(async timeout=>{
+                const value=await actual._run("attribute",{name,timeout})
+                return v===undefined ? value!==null : matches(value,v)
+            },"toHaveAttribute",opts)
+            result.toHaveClass=(v,opts)=>result.toHaveAttribute("class",v,opts)
+            result.toHaveId=(v,opts)=>result.toHaveAttribute("id",v,opts)
+            result.toHaveCSS=(name,v,opts)=>retry(async timeout=>matches(await actual._run("css",{name,timeout}),v),"toHaveCSS",opts)
+            result.toHaveJSProperty=(name,v,opts)=>retry(async timeout=>same(await actual.evaluate((el,k)=>el[k],name,{timeout}),v),"toHaveJSProperty",opts)
+            result.toBeEmpty=opts=>retry(async timeout=>!(await actual.evaluate(el=>el.value??el.textContent,null,{timeout})),"toBeEmpty",opts)
+            result.toBeInViewport=(opts={})=>retry(async timeout=>await actual.evaluate((el,ratio)=>{
+                const b=el.getBoundingClientRect()
+                const area=Math.max(0,Math.min(innerWidth,b.right)-Math.max(0,b.left))*Math.max(0,Math.min(innerHeight,b.bottom)-Math.max(0,b.top))
+                return area>0&&area>=b.width*b.height*ratio
+            },opts.ratio||0,{timeout}),"toBeInViewport",opts)
+        }
+        return result
+    }
+    return {...checks(false),not:checks(true)}
+}

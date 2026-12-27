@@ -95,6 +95,14 @@ impl Browser {
             }
         };
         let mut response = json!({"browserId":self.id,"tab":tab});
+        if let Some(url) = self.wire.state(|s| {
+            s.targets
+                .iter()
+                .find(|t| t.info.id == tab)
+                .map(|t| t.info.url.clone())
+        }) {
+            response["url"] = json!(url);
+        }
         response["result"] = result;
         if let Some(dialog) = self.wire.state(|s| {
             s.targets

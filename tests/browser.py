@@ -69,6 +69,34 @@ def check(folder, binary, server):
         open_args = ["open", "/first", "--config=browser.json"]
         a = cli(*open_args)
         assert cli("eval", "window.first")["result"] == [877, None]
+        # The embedded interpreter speaks only to the Rust host. Keep a
+        # live page handle across a selection change in a second context.
+        result = cli("run-code", """async page=>{
+            const message=page.getByRole("textbox",{name:/message/i})
+            await message.fill("before")
+            await expect(message).toHaveValue("before")
+            const ctx=await browser.newContext({viewport:{width:712,height:500}})
+            const second=await ctx.newPage("/second")
+            await second.getByLabel("Message").fill("different")
+            const values=[await message.inputValue(),await second.locator("input").inputValue(),
+                          await second.evaluate((arg)=>innerWidth+arg,1),page.url()]
+            await ctx.close()
+            await page.bringToFront()
+            return values
+        }""")
+        assert result["result"] == ["before", "different", 713, origin+"/first"], result
+        simple = cli("""await expect(page).toHaveTitle("Local only")
+            const buttons = await page.getByRole("button").allTextContents()
+            return [buttons, await page.evaluate(()=>window.first[0])]""", entry="run")
+        assert simple["result"] == [["Submit"], 877], simple
+        cli('return await tools.browser({action:"upload",files:["unapproved"]})', entry="run", fail=True)
+        cli('return await tools.browser({action:"open",session:"forbidden",executable:"x"})', entry="run", fail=True)
+        cli("run-code", """async page=>{
+            await page.evaluate(()=>{window.up=false;window.addEventListener("keyup",()=>window.up=true)})
+            await page.keyboard.down("Shift")
+            throw new Error("interrupt")
+        }""", fail=True)
+        assert cli("wait-for-function", "()=>window.up", "--timeout=1500")["result"]
         cli("localstorage-set", "token", "alpha")
         cli("cookie-set", "id", "alpha")
         b = cli(*open_args, owner="beta")

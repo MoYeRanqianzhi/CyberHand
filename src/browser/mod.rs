@@ -107,6 +107,18 @@ impl Instance {
 }
 
 impl Pool {
+    pub async fn release(&self, owner: &Controller, name: &str) {
+        let slot = self
+            .0
+            .borrow()
+            .get(&(owner.key.clone(), name.to_owned()))
+            .cloned();
+        if let Some(slot) = slot
+            && let Some(instance) = slot.lock().await.as_ref()
+        {
+            instance.browser.release_input();
+        }
+    }
     fn list(&self, controller: &Controller, all: bool) -> Value {
         let mut sessions = Vec::new();
         for ((owner, name), slot) in self.0.borrow().iter() {

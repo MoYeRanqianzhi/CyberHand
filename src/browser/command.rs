@@ -44,6 +44,7 @@ Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              press KEY  keydown KEY  keyup KEY  type TEXT  insert-text TEXT
              mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
 Scripting    eval EXPRESSION  eval FUNCTION TARGET  wait-for TEXT  wait-for-url URL
+             run-code 'async page => await page.title()' or run-code --filename=task.js
 Storage      state-save [FILE]  state-load FILE  cookie-list|get|set|delete|clear
              localstorage-list|get|set|delete|clear  sessionstorage-list|get|set|delete|clear
 Emulation    resize WIDTH HEIGHT  set-color-scheme  set-media  set-reduced-motion
@@ -485,7 +486,40 @@ impl Args {
         let path = prepare(&mut p)?;
         let base64 = p["base64"] == true;
         let raw = p["raw"] == true;
-        let mut out = ipc::call(&home, p, Access::Direct).await?;
+        let mut out = if action == "run-code" {
+            let mut client = ipc::ScriptClient::for_session(&p);
+            let mut info = client.execute(&home, json!({"action":"info"})).await?;
+            client.browser_id = info["browserId"].as_str().map(String::from);
+            let code = p["code"]
+                .as_str()
+                .context("run-code needs a page function")?;
+            let mut program = crate::script::Script::new(
+                format!(
+                    "const initial=await browser.info();return await ({code}\n)(browser.page(initial.selected))"
+                ),
+                p["arg"].clone(),
+                vec!["browser"],
+            )?;
+            let mut calls = 0usize;
+            loop {
+                match program.next().await {
+                    crate::script::Event::Done(result) => {
+                        info["result"] = result?;
+                        info["calls"] = json!(calls);
+                        break info;
+                    }
+                    crate::script::Event::Call(call) => {
+                        calls += 1;
+                        let response = client.execute(&home, call.args).await;
+                        let _ = call
+                            .reply
+                            .send(response.map_err(|e| json!({"error":format!("{e:#}")})));
+                    }
+                }
+            }
+        } else {
+            ipc::call(&home, p, Access::Direct).await?
+        };
         deliver(&mut out, path.as_deref(), &action, base64)?;
         if raw {
             let value = out.get("result").unwrap_or(&out);

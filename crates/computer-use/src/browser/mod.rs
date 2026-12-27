@@ -137,6 +137,15 @@ impl Browser {
     pub fn connected(&self) -> bool {
         self.wire.state(|s| s.disconnected.is_none())
     }
+    /// Release keys and buttons held by explicit down operations across
+    /// every attached page, including background tabs.
+    pub fn release_input(&self) {
+        for tab in self.tabs() {
+            if let Ok(page) = self.page(Some(&tab.id)) {
+                page.release_input();
+            }
+        }
+    }
 
     pub fn tabs(&self) -> Vec<Tab> {
         self.wire.state(|s| {

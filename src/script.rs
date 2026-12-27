@@ -17,6 +17,9 @@ pub(crate) const SOURCE_BYTES: usize = 128 << 10;
 const CALLS: usize = 4096;
 pub(crate) const PENDING: usize = 64;
 const WORKFLOW: &str = include_str!("workflow.js");
+const BROWSER: &str = include_str!("browser/api.js");
+const PRELUDE: &str =
+    "const {browser,page,chromium,firefox,webkit,expect}=__browserAPI(tools.browser);{\n";
 
 /// Workflow identity is captured in Rust closures, never read from JS
 /// arguments. A retained method cannot reopen a finished group.
@@ -223,6 +226,14 @@ impl Script {
         let budget = Arc::new(Budget::default());
         let functions = budget.clone();
         let lines = code.lines().count() as u32;
+        let browser = tools.contains(&"browser");
+        if browser {
+            // Keep the library outside the user's lexical block. A script
+            // can shadow page or browser with a handle to another session.
+            code.insert_str(0, PRELUDE);
+            code.push_str("\n}\n");
+            code.push_str(BROWSER);
+        }
         if slots > 0 {
             // The helper is a hoisted declaration. Appending it leaves
             // every user line and column unchanged, including line one.
@@ -234,7 +245,9 @@ impl Script {
             // suspends while waiting on Rust. Keep the desktop listener
             // responsive even if the program never calls the host.
             .limits(Limits {
-                max_source_bytes: Some(SOURCE_BYTES + WORKFLOW.len() + 1),
+                max_source_bytes: Some(
+                    SOURCE_BYTES + WORKFLOW.len() + BROWSER.len() + PRELUDE.len() + 4,
+                ),
                 max_heap_bytes: Some(32 << 20),
                 max_output_bytes: Some(4096),
                 max_result_bytes: Some(60 << 10),
@@ -244,7 +257,7 @@ impl Script {
                 slice_ms: Some(1500),
                 ..Limits::default()
             })
-            .program_lines(1, lines)
+            .program_lines(1 + u32::from(browser), lines + u32::from(browser))
             .globals(move |_| {
                 let mut names = tools.clone();
                 if slots > 0 {
@@ -270,7 +283,9 @@ impl Script {
             let value = output.json().map_err(|error| {
                 let site = error
                     .location
-                    .map(|(line, col)| format!(" at {line}:{col}"))
+                    .map(|(line, col)| {
+                        format!(" at {}:{col}", line.saturating_sub(u32::from(browser)))
+                    })
                     .unwrap_or_default();
                 let message = error.message_lossy();
                 anyhow!(

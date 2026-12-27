@@ -56,7 +56,8 @@ function workflow(body) {
     async function execute() {
         let outcome
         try {
-            const value = await body({tools:native.tools, agent:native.agent, pipeline, parallel})
+            const api = native.tools.browser ? __browserAPI(native.tools.browser) : {}
+            const value = await body({...api, tools:native.tools, agent:native.agent, pipeline, parallel})
             outcome = {value}
         } catch (error) {
             outcome = {error}

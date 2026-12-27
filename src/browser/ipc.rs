@@ -37,11 +37,14 @@ async fn receive(pipe: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Va
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-pub(crate) async fn call(home: &Path, p: Value, access: Access) -> Result<Value> {
+trait Channel: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> Channel for T {}
+
+async fn connect(home: &Path, p: &Value) -> Result<Option<Box<dyn Channel>>> {
     let mut pipe = LocalListener::connect(home, CHANNEL).await?;
     if pipe.is_none() {
         if p["action"] == "list" || p["action"] == "close-all" {
-            return Ok(json!({"sessions":[]}));
+            return Ok(None);
         }
         ensure!(
             matches!(p["action"].as_str(), Some("open" | "attach")),
@@ -66,15 +69,88 @@ pub(crate) async fn call(home: &Path, p: Value, access: Access) -> Result<Value>
             delay = (delay * 2).min(Duration::from_millis(100));
         }
     }
-    let mut pipe = pipe.unwrap();
+    Ok(pipe.map(|p| Box::new(p) as Box<dyn Channel>))
+}
+
+pub(crate) async fn call(home: &Path, p: Value, access: Access) -> Result<Value> {
+    let Some(mut pipe) = connect(home, &p).await? else {
+        return Ok(json!({"sessions":[]}));
+    };
+    request(&mut pipe, p, access).await
+}
+
+async fn request(pipe: &mut Box<dyn Channel>, p: Value, access: Access) -> Result<Value> {
     let mut envelope = json!({"owner":Controller::cli(),"direct":access==Access::Direct});
     envelope["request"] = p;
-    timeout(Duration::from_secs(10), send(&mut pipe, &envelope, REQUEST)).await??;
-    let mut response = timeout(Duration::from_secs(360), receive(&mut pipe, RESPONSE)).await??;
+    timeout(Duration::from_secs(10), send(pipe, &envelope, REQUEST)).await??;
+    let mut response = timeout(Duration::from_secs(360), receive(pipe, RESPONSE)).await??;
     if let Some(error) = response["error"].as_str() {
         bail!("{error}")
     }
     Ok(response["reply"].take())
+}
+
+/// One transport for the lifetime of a script. Closing it (also on
+/// Ctrl+C or an interpreter error between calls) releases held input.
+#[derive(Default)]
+pub(crate) struct ScriptClient {
+    pipe: Option<Box<dyn Channel>>,
+    pub session: Option<String>,
+    pub browser_id: Option<String>,
+}
+
+impl ScriptClient {
+    pub fn for_session(p: &Value) -> Self {
+        Self {
+            pipe: None,
+            session: p["session"].as_str().map(String::from),
+            browser_id: p["browserId"].as_str().map(String::from),
+        }
+    }
+    pub async fn execute(&mut self, home: &Path, mut p: Value) -> Result<Value> {
+        if p.get("session").is_none() {
+            if let Some(name) = self
+                .session
+                .clone()
+                .or_else(|| std::env::var("CYBERHAND_BROWSER_SESSION").ok())
+            {
+                p["session"] = json!(name);
+            }
+            if let Some(id) = &self.browser_id {
+                ensure!(
+                    p.get("browserId").is_none_or(|v| v == id),
+                    "different browser instance supplied"
+                );
+                p["browserId"] = json!(id);
+            }
+        }
+        let action = p["action"]
+            .as_str()
+            .context("expected browser action")?
+            .to_owned();
+        ensure!(
+            p.get("filename").is_none() && p.get("path").is_none(),
+            "only the host may select files. Use the returned artifact."
+        );
+        if self.pipe.is_none() {
+            self.pipe = connect(home, &p).await?;
+        }
+        let Some(pipe) = self.pipe.as_mut() else {
+            return Ok(json!({"sessions":[]}));
+        };
+        let mut row = request(pipe, p, Access::Tool).await?;
+        if matches!(
+            action.as_str(),
+            "screenshot" | "pdf" | "download-save" | "video-stop" | "tracing-stop"
+        ) {
+            super::command::deliver(&mut row, None, &action, false)?;
+        }
+        ensure!(
+            row.to_string().len() <= 4 << 20,
+            "browser result exceeds 4 MiB. Narrow the query"
+        );
+        Ok(row)
+    }
 }
 
 async fn exchange(
@@ -93,28 +169,47 @@ async fn exchange(
     } else {
         Access::Tool
     };
-    let mut response = tokio::select! {
-        biased;
-        _=pipe.read_u8()=>return Ok(()),
-        result=pool.call(home,&owner,access,envelope["request"].take())=>{
-            match result{
-                Ok(value)=>{let mut reply=json!({});reply["reply"]=value;reply}
-                Err(e)=>json!({"error":format!("{e:#}")}),
+    let mut held = std::collections::BTreeSet::new();
+    let result = async {
+        loop {
+            let p = envelope["request"].take();
+            if access == Access::Tool
+                && matches!(p["action"].as_str(), Some("keydown" | "mousedown"))
+            {
+                held.insert(super::session_name(&p)?.to_owned());
             }
+            let mut response = tokio::select! {
+                biased;
+                _=pipe.read_u8()=>return Ok(()),
+                result=pool.call(home,&owner,access,p)=>{
+                    match result{
+                        Ok(value)=>{let mut reply=json!({});reply["reply"]=value;reply}
+                        Err(e)=>json!({"error":format!("{e:#}")}),
+                    }
+                }
+            };
+            if response["reply"]["result"]["base64"]
+                .as_str()
+                .is_some_and(|s| s.len() > RESPONSE - 65536)
+            {
+                response = json!({"error":"browser artifact too large for the connection"});
+            }
+            timeout(
+                Duration::from_secs(15),
+                send(&mut pipe, &response, RESPONSE),
+            )
+            .await??;
+            if access == Access::Direct {
+                return Ok(());
+            }
+            envelope = receive(&mut pipe, REQUEST).await?;
         }
-    };
-    if response["reply"]["result"]["base64"]
-        .as_str()
-        .is_some_and(|s| s.len() > RESPONSE - 65536)
-    {
-        response = json!({"error":"browser artifact too large for the connection"});
     }
-    timeout(
-        Duration::from_secs(15),
-        send(&mut pipe, &response, RESPONSE),
-    )
-    .await??;
-    Ok(())
+    .await;
+    for name in held {
+        pool.release(&owner, &name).await;
+    }
+    result
 }
 
 pub(crate) async fn serve() -> Result<()> {

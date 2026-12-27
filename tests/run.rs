@@ -48,7 +48,7 @@ fn scripts_share_one_json_protocol_and_do_not_interpolate_inputs() -> Result<()>
         assert!(output.status.success(), "{value}");
         assert_eq!(
             value,
-            json!({"status":"ok","result":[input["label"],["annotate","computer_use"],"undefined"],"calls":0,"executed":0})
+            json!({"status":"ok","result":[input["label"],["annotate","browser","computer_use"],"undefined"],"calls":0,"executed":0})
         );
     }
     assert!(!root.path().join("sessions").exists());
