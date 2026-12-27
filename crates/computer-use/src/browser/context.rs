@@ -62,15 +62,20 @@ impl Defaults {
                 enable(method, params.clone());
             }
         }
-        if self.routes.active()
+        if (self.routes.active() || self.routes.needs_webkit_auth())
             && matches!(
                 target.info.kind.as_str(),
                 "page" | "iframe" | "service_worker"
             )
         {
             target.routes.inherit(&self.routes);
-            enable("Fetch.enable", target.routes.enable());
-            enable("Network.setCacheDisabled", json!({"cacheDisabled":true}));
+            if target.routes.needs_webkit_auth() {
+                enable("Inspector.auth", target.routes.webkit_auth());
+            }
+            if target.routes.active() {
+                enable("Fetch.enable", target.routes.enable());
+                enable("Network.setCacheDisabled", json!({"cacheDisabled":true}));
+            }
         }
     }
 }

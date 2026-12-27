@@ -84,6 +84,20 @@ class Page(BaseHTTPRequestHandler):
         if self.path.startswith("/echo") and self.headers.get("Upgrade", "").lower() == "websocket":
             self.echo_socket()
             return
+        if self.path == "/protected":
+            # Never include an incoming Authorization field in the response.
+            local = self.headers["Host"].startswith("127.0.0.1:")
+            expected = b"local:one" if local else b"other:two"
+            if self.headers.get("Authorization") != "Basic " + base64.b64encode(expected).decode():
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="fixture"')
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<title>local</title>" if local else b"<title>other</title>")
+            return
         if self.path == "/api-login":
             self.send_response(200)
             self.send_header("Set-Cookie","secret=one; HttpOnly; Path=/")
@@ -908,6 +922,49 @@ def check_coverage(cli, root, first):
     print("Coverage counts, CSS ranges, navigation, tabs and script cleanup passed.")
 
 
+def check_http_auth(cli):
+    """Use two distinct browser origins and fresh, private context stores."""
+    auth = cli("run-code", """async page=>{
+        const one=page.url().split("/first")[0]
+        const two=one.replace("127.0.0.1","localhost")
+        const credentials=[
+            {origin:one,username:"local",password:"one"},
+            {origin:two,username:"other",password:"two"},
+            {origin:two,username:"unused",password:"wrong"}
+        ]
+        const ctx=await browser.newContext({httpCredentials:credentials})
+        const p=await ctx.newPage()
+        p.setDefaultNavigationTimeout(10000)
+        const statuses=[]
+        for (const url of [one,two]) {
+            const response=await p.goto(url+"/protected")
+            statuses.push(response.status(),await p.title())
+            statuses.push((await ctx.request.get(url+"/protected")).status())
+        }
+        await ctx.close()
+        const sibling=await browser.newContext()
+        const before=await sibling.request.get(one+"/protected")
+        statuses.push(before.status())
+        const q=await sibling.newPage()
+        let bad=false
+        try { await sibling.setHTTPCredentials({...credentials[0],origin:12}) } catch { bad=true }
+        if (!bad) throw Error("invalid origin accepted")
+        await sibling.setHTTPCredentials({...credentials[0],origin:one.toUpperCase()})
+        statuses.push((await q.goto(one+"/protected")).status())
+        statuses.push((await sibling.request.get(two+"/protected")).status())
+        await sibling.setHTTPCredentials(null)
+        statuses.push((await sibling.request.get(one+"/protected")).status())
+        await sibling.close()
+        const api=await request.newContext({httpCredentials:credentials})
+        statuses.push((await api.get(one+"/protected")).status())
+        statuses.push((await api.get(two+"/protected")).status())
+        await api.dispose()
+        return statuses
+    }""")["result"]
+    assert auth == [200,"local",200,200,"other",200,401,200,401,401,200,200], auth
+    print("Origin-scoped HTTP credentials, first match, context isolation and replacement passed.")
+
+
 def check_network_idle(cli):
     """The quiet interval starts after the last response, including in a child."""
     times = cli("run-code", """async page=>{
@@ -1067,6 +1124,7 @@ def check_network(cli, origin):
     assert sockets==["hi","hi",[0,255,4],[0,255,4],True],sockets
     print("Binary POST, WebSocket identity, text, binary frames and close passed.")
     check_network_idle(cli)
+    check_http_auth(cli)
 
 
 def check_inspector(cli, root, tab):

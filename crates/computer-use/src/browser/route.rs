@@ -35,12 +35,72 @@ struct Paused {
     bytes: usize,
 }
 
+// Origins are canonicalized once at the host boundary. A malformed
+// restriction must never become a credential usable by every origin.
 #[derive(Clone)]
 struct Credentials {
-    origin: Option<String>,
-    username: String,
-    password: String,
-    proxy: bool,
+    engine: super::Engine,
+    entries: Arc<[Login]>,
+}
+
+pub(super) struct Login {
+    pub origin: Option<String>,
+    pub username: String,
+    pub password: String,
+    pub proxy: bool,
+    pub always: bool,
+}
+
+impl Login {
+    pub fn parse(options: &Value) -> Result<Vec<Self>> {
+        if options.is_null() {
+            return Ok(Vec::new());
+        }
+        let items = options
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(options));
+        ensure!(items.len() <= 256, "too many HTTP credentials");
+        items
+            .iter()
+            .map(|c| {
+                let scope = c
+                    .get("origin")
+                    .map(|v| {
+                        let url = origin(v.as_str().context("expected HTTP credential origin")?)?;
+                        ensure!(
+                            url.path() == "/" && url.query().is_none() && url.fragment().is_none(),
+                            "an HTTP credential origin cannot include a path, query or fragment"
+                        );
+                        Ok::<_, anyhow::Error>(url.origin().ascii_serialization())
+                    })
+                    .transpose()?;
+                ensure!(
+                    c.get("proxy").is_none_or(Value::is_boolean),
+                    "invalid proxy selection"
+                );
+                ensure!(
+                    c.get("send")
+                        .is_none_or(|v| v == "always" || v == "unauthorized"),
+                    "invalid HTTP credentials send option"
+                );
+                Ok(Self {
+                    origin: scope,
+                    username: text(c, "username")?.to_owned(),
+                    password: text(c, "password")?.to_owned(),
+                    proxy: c["proxy"] == true,
+                    always: c["send"] == "always",
+                })
+            })
+            .collect()
+    }
+    fn value(&self) -> Value {
+        let mut entry = json!({"username":self.username,"password":self.password});
+        if let Some(origin) = &self.origin {
+            entry["origin"] = json!(origin);
+        }
+        entry
+    }
 }
 
 struct Rule {
@@ -625,10 +685,10 @@ impl Routes {
     }
 
     pub fn active(&self) -> bool {
-        self.credentials().is_some() || !self.rules.is_empty()
+        self.handles_challenges() || !self.rules.is_empty()
     }
     pub fn enable(&self) -> Value {
-        json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}],"handleAuthRequests":self.credentials().is_some()})
+        json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}],"handleAuthRequests":self.handles_challenges()})
     }
 
     pub fn handle(&mut self, session: &str, method: &str, p: &Value) -> Option<Effect> {
@@ -642,8 +702,12 @@ impl Routes {
                 .credentials
                 .as_ref()
                 .or(self.inherited_credentials.as_ref())
-                && c.proxy == (challenge["source"] == "Proxy")
-                && c.origin.as_ref().is_none_or(|v| challenge["origin"] == *v)
+                .and_then(|set| {
+                    set.entries.iter().find(|c| {
+                        c.proxy == (challenge["source"] == "Proxy")
+                            && c.origin.as_ref().is_none_or(|v| challenge["origin"] == *v)
+                    })
+                })
                 && self.attempted.insert(id.into())
             {
                 json!({"response":"ProvideCredentials","username":c.username,"password":c.password})
@@ -731,15 +795,50 @@ impl Routes {
         self.inherited_credentials.clone_from(&from.credentials);
     }
 
+    // Only Chromium answers individual Fetch challenges. The other
+    // engines have native credential stores separate from HTTP routing.
+    fn handles_challenges(&self) -> bool {
+        self.credentials().is_some_and(|c| !c.engine.inspector())
+    }
+
+    fn servers(&self) -> impl Iterator<Item = &Login> {
+        self.credentials()
+            .into_iter()
+            .flat_map(|c| c.entries.iter())
+            .filter(|e| !e.proxy)
+    }
+
     pub fn api_credentials(&self) -> Value {
-        let Some(c) = self.credentials().filter(|c| !c.proxy) else {
-            return Value::Null;
-        };
-        let mut value = json!({"username":c.username,"password":c.password});
-        if let Some(origin) = &c.origin {
-            value["origin"] = json!(origin)
+        Value::Array(
+            self.servers()
+                .map(|c| {
+                    let mut value = c.value();
+                    if c.always {
+                        value["send"] = json!("always")
+                    }
+                    value
+                })
+                .collect(),
+        )
+    }
+
+    // WebKit authenticates the page proxy, including its first request
+    // and any new renderer created during cross-site navigation.
+    pub fn webkit_auth(&self) -> Value {
+        let mut options =
+            json!({"credentials": self.servers().map(Login::value).collect::<Vec<_>>()});
+        if let Some(c) = self
+            .credentials()
+            .and_then(|c| c.entries.iter().find(|e| e.proxy))
+        {
+            options["proxyCredentials"] = c.value()
         }
-        value
+        options
+    }
+
+    pub fn needs_webkit_auth(&self) -> bool {
+        self.credentials()
+            .is_some_and(|c| c.engine == super::Engine::WebKit)
     }
 
     fn credentials(&self) -> Option<&Credentials> {
@@ -849,16 +948,28 @@ impl super::Browser {
             .transpose()?
             .map(Arc::new);
         let added = rule.as_ref().map(|r| r.id);
-        let credentials = if action == "set-http-credentials" && !p["credentials"].is_null() {
-            let options = &p["credentials"];
-            Some(Credentials {
-                origin: options["origin"]
-                    .as_str()
-                    .map(|v| Ok::<_, anyhow::Error>(origin(v)?.origin().ascii_serialization()))
-                    .transpose()?,
-                username: text(options, "username")?.to_owned(),
-                password: text(options, "password")?.to_owned(),
-                proxy: options["proxy"] == true,
+        let engine = self.engine();
+        let auth = action == "set-http-credentials";
+        let credentials = if auth {
+            ensure!(
+                engine != super::Engine::Firefox || wide,
+                "Firefox HTTP credentials require a browser context"
+            );
+            let entries = Login::parse(&p["credentials"])?;
+            if engine.inspector() {
+                let mut proxies = entries.iter().filter(|c| c.proxy);
+                if let Some(proxy) = proxies.next() {
+                    ensure!(
+                        engine == super::Engine::WebKit
+                            && proxy.origin.is_none()
+                            && proxies.next().is_none(),
+                        "unsupported proxy credential scope for this browser"
+                    );
+                }
+            }
+            (!entries.is_empty()).then(|| Credentials {
+                engine,
+                entries: entries.into(),
             })
         } else {
             None
@@ -875,6 +986,13 @@ impl super::Browser {
                 result = defaults.change(action, p, rule.clone(), credentials.clone())?;
             }
             let mut effects = Vec::new();
+            if auth && engine == super::Engine::Firefox {
+                let mut params = json!({"credentials": defaults.credentials().map(|_| defaults.servers().map(Login::value).collect::<Vec<_>>())});
+                if !context.is_empty() {
+                    params["browserContextId"] = json!(context);
+                }
+                effects.push((String::new(), "Inspector.auth", params));
+            }
             for t in s.targets.iter_mut().filter(|t| {
                 !t.storage_document
                     && if wide {
@@ -885,7 +1003,7 @@ impl super::Browser {
                     }
             }) {
                 let routes = &mut t.routes;
-                let before = (routes.active(), routes.credentials().is_some());
+                let before = (routes.active(), routes.handles_challenges());
                 if wide {
                     routes.inherit(defaults);
                     if action == "set-http-credentials" {
@@ -895,7 +1013,10 @@ impl super::Browser {
                     previous = routes.credentials.clone();
                     result = routes.change(action, p, rule.clone(), credentials.clone())?;
                 }
-                let after = (routes.active(), routes.credentials().is_some());
+                if auth && engine == super::Engine::WebKit {
+                    effects.push((t.session.clone(), "Inspector.auth", routes.webkit_auth()));
+                }
+                let after = (routes.active(), routes.handles_challenges());
                 if before == after {
                     continue;
                 }
@@ -917,7 +1038,7 @@ impl super::Browser {
         })?;
         for (session, method, params) in effects {
             if let Err(e) = wire.call(&session, method, params).await {
-                if wire.state(|s| s.find(&session).is_none()) && wide {
+                if !session.is_empty() && wide && wire.state(|s| s.find(&session).is_none()) {
                     continue;
                 }
                 wire.state(|s| {

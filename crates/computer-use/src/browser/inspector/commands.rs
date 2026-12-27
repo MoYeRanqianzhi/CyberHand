@@ -116,6 +116,7 @@ impl Client {
                 )
             }
             "Target.setAutoAttach" => self.enable().await,
+            "Inspector.auth" if ff => self.root("Browser.setHTTPCredentials", p.clone()).await,
             "Target.createBrowserContext" => {
                 let data = if ff {
                     self.root(
@@ -285,6 +286,7 @@ impl Client {
         let ff = self.firefox;
         match method {
             "Inspector.initialize" => self.initialize(sid).await,
+            "Inspector.auth" if !ff => self.proxy(sid, "Emulation.setAuthCredentials", p.clone()).await,
             "Inspector.provisional" => {
                 let target = text(p, "targetId")?;
                 if let Err(error) = self.webkit_target(sid, target, true).await {

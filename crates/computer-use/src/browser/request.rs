@@ -364,11 +364,8 @@ impl ApiRequestContext {
         fields(&mut headers, &self.options["extraHTTPHeaders"])?;
         fields(&mut headers, &options["headers"])?;
         let mut body = payload(options, &mut headers)?;
-        let credentials = &self.options["httpCredentials"];
-        let auth_origin = match credentials.get("origin") {
-            Some(value) => origin(value.as_str().context("expected credential origin")?)?.origin(),
-            None => url.origin(),
-        };
+        let credentials = super::route::Login::parse(&self.options["httpCredentials"])?;
+        let first_origin = url.origin();
         let mut auth_sent = false;
         let mut challenges = false;
         let mut hops = 0;
@@ -400,16 +397,21 @@ impl ApiRequestContext {
                     fields.insert(header::COOKIE, HeaderValue::from_str(&value)?);
                 }
             }
-            if credentials.is_object()
-                && auth_origin == url.origin()
+            // Re-select for every redirect. Unscoped API credentials can
+            // only authenticate the initially requested origin.
+            let current = url.origin();
+            let credential = credentials.iter().find(|c| {
+                !c.proxy
+                    && match &c.origin {
+                        Some(origin) => current.ascii_serialization() == *origin,
+                        None => current == first_origin,
+                    }
+            });
+            if let Some(c) = credential
                 && !fields.contains_key(header::AUTHORIZATION)
-                && (challenges || credentials["send"] == "always")
+                && (challenges || c.always)
             {
-                let auth = STANDARD.encode(format!(
-                    "{}:{}",
-                    text(credentials, "username")?,
-                    text(credentials, "password")?
-                ));
+                let auth = STANDARD.encode(format!("{}:{}", c.username, c.password));
                 fields.insert(
                     header::AUTHORIZATION,
                     HeaderValue::from_str(&format!("Basic {auth}"))?,
@@ -452,8 +454,7 @@ impl ApiRequestContext {
                 }
             }
             if status == StatusCode::UNAUTHORIZED
-                && credentials.is_object()
-                && auth_origin == url.origin()
+                && credential.is_some()
                 && !auth_sent
                 && !headers.contains_key(header::AUTHORIZATION)
                 && fields.get_all(header::WWW_AUTHENTICATE).iter().any(|v| {
