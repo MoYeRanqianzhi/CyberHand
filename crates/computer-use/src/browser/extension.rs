@@ -315,6 +315,27 @@ mod tests {
         });
         first.goto(&url).await?;
         assert_eq!(first.title().await?, "Granted");
+        // Exercise the same page-scoped collection through each
+        // approved bridge without a browser-wide debugger connection.
+        use crate::browser::{CoverageKind, CoverageReport};
+        first
+            .start_coverage(CoverageKind::Css, Default::default())
+            .await?;
+        first
+            .evaluate(
+                r#"(() => {const s = document.createElement('style');
+            s.textContent = 'body{color:red} /*# sourceURL=granted.css */';
+            document.head.append(s);return getComputedStyle(document.body).color})()"#,
+            )
+            .await?;
+        let CoverageReport::Css(styles) = first.stop_coverage(CoverageKind::Css).await? else {
+            unreachable!()
+        };
+        assert!(
+            styles
+                .iter()
+                .any(|s| s.url == "granted.css" && !s.ranges.is_empty())
+        );
         let original = first.id().to_owned();
         let new_id = browser.new_page(None).await?;
         assert_ne!(original, new_id);

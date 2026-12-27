@@ -21,7 +21,7 @@ const operations = new Set(["WebMCP.enable","WebMCP.invokeTool","WebMCP.cancelIn
   "Page.removeScriptToEvaluateOnNewDocument","Page.createIsolatedWorld","Page.stopLoading","Page.setBypassCSP",
   "DOM.resolveNode","DOM.requestNode","DOM.focus","DOM.scrollIntoViewIfNeeded","DOM.setInspectedNode",
   "DOM.getFrameOwner","Target.setAutoAttach","HeapProfiler.collectGarbage","Debugger.enable","Debugger.disable",
-  "Debugger.pause","Debugger.resume","Debugger.stepOver","Debugger.getScriptSource","CSS.enable","CSS.disable",
+  "Debugger.pause","Debugger.resume","Debugger.stepOver","Debugger.getScriptSource","Debugger.setSkipAllPauses","CSS.enable","CSS.disable",
   "CSS.startRuleUsageTracking","CSS.stopRuleUsageTracking","CSS.getStyleSheetText","CSS.takeCoverageDelta"])
 const networking = new Set(["Network.enable","Network.disable","Network.configureDurableMessages","Network.getResponseBody","Network.getRequestPostData",
   "Network.setCacheDisabled","Network.setExtraHTTPHeaders","Network.emulateNetworkConditions",

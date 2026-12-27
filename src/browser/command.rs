@@ -39,6 +39,8 @@ Observation  snapshot [TARGET] [--since=ID]  find TEXT [--regex]  read TARGET
              count  all  texts  visible  checked  bounding-box  generate-locator
              inner-text  inner-html  text-content  input-value  attribute TARGET NAME
              screenshot [TARGET]  pdf  --filename=NEW_FILE  --base64
+             coverage-start js|css [--reset-on-navigation=false] [--report-anonymous-scripts]
+             coverage-stop js|css [FILE]
 Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              fill TARGET TEXT  clear TARGET  select TARGET VALUE  drag FROM TO
              upload PATH... [--target=SELECTOR]  drop TARGET --path=FILE
@@ -193,6 +195,8 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
 fn positionals(action: &str) -> &'static [&'static str] {
     match action {
         "open" | "goto" | "tab-new" | "wait-for-url" => &["url"],
+        "coverage-start" => &["kind"],
+        "coverage-stop" => &["kind", "filename"],
         "context-new" | "context-close" | "cookie-get" | "cookie-delete" | "webmcp-call" => {
             &["name"]
         }
@@ -323,6 +327,8 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "annotate"
                     | "kill"
                     | "noOpen"
+                    | "reportAnonymousScripts"
+                    | "resetOnNavigation"
                     | "step"
                     | "json"
             );

@@ -41,6 +41,7 @@ impl ScriptCommands {
             cleanup.extend(s.targets.iter_mut().flat_map(|t| {
                 let mut effects = t.routes.release(&t.session, run);
                 t.cancel_video(run, &mut effects);
+                t.coverage.release(&t.session, run, &mut effects);
                 effects.extend(t.handles.release(&t.session, run));
                 effects
             }));

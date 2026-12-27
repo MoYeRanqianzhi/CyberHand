@@ -36,6 +36,8 @@ Full screenshots default to the primary display. Pointer actions use desktop pix
 
 ## Browser automation
 
+Use `coverage-start js` or `coverage-start css` on a Chromium tab, perform the interaction, then run `coverage-stop js counts.json` or `coverage-stop css ranges.json` on that same tab. Navigation resets the report unless started with `--reset-on-navigation=false`. Reports can include private source code.
+
 For debugging, call `await page.pause()` or arm `pause-at FILE:LINE`. Run `debug-status` from the same controller and session. Pin `--browser-id=UUID --pause-id=UUID` when issuing `resume` or `step-over` so an old request cannot release a new pause. Inline code uses `run.js`.
 
 For a human review, use `cyberhand browser -s work show` or `show --annotate --filename=feedback.png`. The latter waits for comments on a frozen image. The MCP equivalent is `browser_annotate`. Keep private review links out of model inputs and logs. Respect manual control until the user releases it. `show --kill` closes the current controller's review windows.

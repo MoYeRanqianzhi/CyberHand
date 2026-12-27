@@ -46,6 +46,18 @@ const TOOLS: &[Spec] = &[
     ),
     ("sessions", "List this conversation's browsers", "", ""),
     (
+        "coverage_start",
+        "Collect JavaScript or CSS execution coverage on the selected tab",
+        "kind",
+        "reportAnonymousScripts resetOnNavigation",
+    ),
+    (
+        "coverage_stop",
+        "Return JavaScript function counts or CSS source ranges",
+        "kind",
+        "filename",
+    ),
+    (
         "annotate",
         "Ask the user to annotate a frozen page and return the annotated PNG, accessibility tree and notes",
         "",
@@ -481,11 +493,33 @@ fn property(key: &str) -> Value {
         }
         "time" | "latency" | "download" | "upload" | "x" | "y" | "startX" | "startY" | "endX"
         | "endY" | "deltaX" | "deltaY" | "expires" => json!({"type":"number"}),
-        "all" | "clear" | "static" | "accept" | "headed" | "webmcp" | "fullPage"
-        | "omitBackground" | "doubleClick" | "slowly" | "submit" | "interactive" | "boxes"
-        | "indexedDB" | "sessionStorage" | "httpOnly" | "secure" | "landscape"
-        | "printBackground" | "omitContent" | "screenshots" | "snapshots" | "ariaSnapshots"
-        | "screenSnapshots" | "step" => json!({"type":"boolean"}),
+        "all"
+        | "clear"
+        | "static"
+        | "accept"
+        | "headed"
+        | "webmcp"
+        | "fullPage"
+        | "omitBackground"
+        | "doubleClick"
+        | "slowly"
+        | "submit"
+        | "interactive"
+        | "boxes"
+        | "indexedDB"
+        | "sessionStorage"
+        | "httpOnly"
+        | "secure"
+        | "landscape"
+        | "printBackground"
+        | "omitContent"
+        | "screenshots"
+        | "snapshots"
+        | "ariaSnapshots"
+        | "screenSnapshots"
+        | "step"
+        | "reportAnonymousScripts"
+        | "resetOnNavigation" => json!({"type":"boolean"}),
         "paths" | "items" | "values" | "modifiers" | "headers" => {
             json!({"type":"array","items":{"type":"string"}})
         }
@@ -505,6 +539,9 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
             (
                 k.to_owned(),
                 match (spec.0, k) {
+                    ("coverage_start" | "coverage_stop", "kind") => {
+                        json!({"type":"string","enum":["js","css"]})
+                    }
                     ("start_video", "cursor") => json!({"type":"boolean"}),
                     ("video_show_actions", "style") => json!({"type":"object"}),
                     _ => property(k),

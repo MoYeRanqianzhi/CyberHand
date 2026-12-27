@@ -18,6 +18,7 @@ mod binding;
 mod callbacks;
 mod context;
 mod cookies;
+mod coverage;
 mod download;
 mod events;
 mod extension;
@@ -42,6 +43,10 @@ mod wire;
 pub use actions::ReviewFrame;
 use anyhow::{Context, Result, bail, ensure};
 pub use callbacks::ScriptCommands;
+pub use coverage::{
+    CoverageKind, CoverageOptions, CoverageReport, ExecutionCount, FunctionCoverage,
+    ScriptCoverage, StyleCoverage, UsedRange,
+};
 pub use download::Download;
 pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};

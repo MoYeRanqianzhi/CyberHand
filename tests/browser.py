@@ -157,6 +157,87 @@ class Page(BaseHTTPRequestHandler):
         pass
 
 
+def check_coverage(cli, root, first):
+    """The two collectors have independent, tab-local lifetimes."""
+    cli("coverage-stop", "js", fail=True)
+    cli("coverage-start", "js")
+    cli("coverage-start", "js", fail=True)
+    cli("run-code", "async page => page.coverage.stopJSCoverage()", fail=True)
+    cli("coverage-start", "css", "--reset-on-navigation=false")
+    cli("coverage-start", "css", fail=True)
+    cli("eval", r"""(() => {
+        const css = [
+            "@media screen { body{color:red} .unused{color:blue} } /*# sourceURL=media.css */",
+            ".unused{color:red} /*# sourceURL=never.css */",
+            "body{margin:20px}"
+        ]
+        for (const rule of css) {
+            const sheet = document.createElement("style")
+            sheet.textContent = rule
+            document.head.append(sheet)
+        }
+        eval("debugger;function testPath(n){return n ? 1 : 2};testPath(true)\n//# sourceURL=fixture.js")
+        return getComputedStyle(document.body).margin
+    })()""")
+    cli("tab-new", "/other-tab")
+    cli("coverage-stop", "js", fail=True)
+    cli("coverage-stop", "css", fail=True)
+    cli("coverage-start", "js")
+    cli("eval", r'eval("document.title\n//# sourceURL=other.js")')
+    other = cli("coverage-stop", "js")["result"]
+    assert any(s["url"] == "other.js" for s in other)
+    assert not any(s["url"] == "fixture.js" for s in other)
+    cli("tab-close")
+    cli("tab-select", first)
+    receipt = cli("coverage-stop", "js", "counts.json")["result"]
+    file = root / "counts.json"
+    assert receipt["bytes"] == file.stat().st_size and receipt["mime"] == "application/json"
+    scripts = json.loads(file.read_bytes())
+    assert all(s["url"] not in ("", "other.js") for s in scripts)
+    script, = [s for s in scripts if s["url"] == "fixture.js"]
+    assert script["scriptId"] and "testPath(true)" in script["source"]
+    fn, = [f for f in script["functions"] if f["functionName"] == "testPath"]
+    assert fn["isBlockCoverage"] and [r["count"] for r in fn["ranges"]] == [1, 0], fn
+
+    cli("goto", "/new-document")
+    sheets = cli("coverage-stop", "css")["result"]
+    assert {s["url"] for s in sheets} == {"never.css", "media.css"}, sheets
+    for sheet in sheets:
+        values = [sheet["text"][r["start"]:r["end"]] for r in sheet["ranges"]]
+        assert values == (["screen ", "body{color:red}"] if sheet["url"] == "media.css" else []), sheet
+
+    # Page eval and locator implementation details must not pollute
+    # reports even when the site's anonymous scripts are requested.
+    report = cli("run-code", r"""async page => {
+        const c = page.coverage
+        await c.startJSCoverage({reportAnonymousScripts:true})
+        await c.startCSSCoverage()
+        await page.evaluate(() => {
+            eval("function visited(){return 7};visited()")
+            const style = document.createElement("style")
+            style.textContent = "body{margin:7px} /*# sourceURL=transient.css */"
+            document.head.append(style)
+        })
+        await page.locator("button").count()
+        const scripts = await c.stopJSCoverage()
+        await c.startJSCoverage()
+        await page.evaluate(() => eval("void 0\n//# sourceURL=old.js"))
+        await page.goto("/first")
+        const css = await c.stopCSSCoverage()
+        const js = await c.stopJSCoverage()
+        await c.startJSCoverage()
+        await c.startCSSCoverage()
+        return [scripts.filter(s => !s.url).map(s => s.source), css, js.map(s => s.url)]
+    }""")["result"]
+    assert report[:2] == [["function visited(){return 7};visited()"], []], report
+    assert len(report[2]) == 1 and report[2][0].endswith("/first"), report
+    for kind in ("js", "css"):
+        cli("coverage-start", kind)
+        cli("coverage-stop", kind, "counts.json", fail=True)
+        cli("coverage-stop", kind)
+    print("Coverage counts, CSS ranges, navigation, tabs and script cleanup passed.")
+
+
 def check(folder, binary, server):
     root = Path(folder)
     executable = root / binary.name
@@ -230,6 +311,7 @@ def check(folder, binary, server):
         print("Independent API cookies, requests, cross-origin redirect, payloads and disposal passed.")
         open_args = ["open", "/first", "--config=browser.json"]
         a = cli(*open_args, "--webmcp")
+        check_coverage(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
         cursor = cli("event-cursor")["result"]
         cli("eval", "console.log('cursor-check')")

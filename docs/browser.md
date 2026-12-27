@@ -156,6 +156,22 @@ ch browser run-code --filename=replay.js --arg-file=inputs.json
 
 导出结果的 `inputs` 列出需要补充的参数名。识别为密码、验证码的输入、上传文件和部分带敏感参数的网址会用占位符代替。按参数名准备 JSON 对象，例如 `{"secret1":"测试值"}`。没有参数时可省略 `--arg-file`。参数不全时回放会在执行操作前报错。普通表单、网址和元素文字仍可能含有隐私信息，分享或回放前应检查代码。若 `truncated` 为真，请分段录制。回放会实际操作网页。
 
+### JavaScript 和 CSS 覆盖率
+
+在同一标签中启动和停止采集。Chromium 可以同时采集两种报告。需要跨命令定位标签时，每次都带上 `--browser-id=实例UUID --tab=标签ID`。
+
+```sh
+ch browser coverage-start js --report-anonymous-scripts
+ch browser coverage-start css --reset-on-navigation=false
+ch browser reload
+ch browser coverage-stop js scripts.json
+ch browser coverage-stop css styles.json
+```
+
+脚本在一次运行内使用 `page.coverage.startJSCoverage({reportAnonymousScripts:true})`、`startCSSCoverage({resetOnNavigation:false})` 和对应的 `stopJSCoverage()`、`stopCSSCoverage()`。脚本退出或取消会清理它启动的采集。MCP 用 `browser_coverage_start` 和 `browser_coverage_stop`，传入 `kind` 为 `js` 或 `css`。不传文件名时直接返回数组。
+
+默认导航后重新统计。关闭重置时会尽量保留之前的数据，渲染进程切换仍可能丢失执行计数。JavaScript 报告按函数和分支给出次数，默认跳过没有 URL 的脚本。CSS 报告包含未使用的样式表，跳过未命名的动态样式。区间按 UTF-16 计数，含起点、不含终点，可用 `text.slice(start, end)` 取出原文。源文件不可用或超出缓存上限时可能只有区间。报告可能含有页面的私有源码。
+
 ### 追踪和离线查看
 
 在同一个浏览器上下文中开始和停止追踪。CLI 和 MCP 默认在操作前后截屏、采集 DOM 结构并记录网络活动。用 `--aria-snapshots` 增加无障碍树，`--screen-snapshots` 将截图明确标记到相应操作的前后阶段。解压 ZIP 后直接打开其中的 `index.html`，可按操作筛选，查看截图、结构、失败原因、请求和控制台消息。

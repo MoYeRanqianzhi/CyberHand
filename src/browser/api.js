@@ -464,6 +464,12 @@ function __browserAPI(host) {
                     delete:()=>transfer("page-video-delete")
                 }
             }
+            page.coverage={
+                startJSCoverage:opts=>run("coverage-start",{...opts,kind:"js"}),
+                stopJSCoverage:()=>run("coverage-stop",{kind:"js"}),
+                startCSSCoverage:opts=>run("coverage-start",{...opts,kind:"css"}),
+                stopCSSCoverage:()=>run("coverage-stop",{kind:"css"})
+            }
             page.screencast={
                 async start(opts={}){
                     const {onFrame,...options}=opts

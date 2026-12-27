@@ -37,6 +37,7 @@ pub(super) struct Target {
     pub sockets: std::collections::HashSet<String>,
     pub handles: super::handles::Handles,
     pub cache: super::snapshot::Cache,
+    pub coverage: super::coverage::Coverage,
     pub input: super::input::Input,
     pub settings: super::settings::Settings,
     pub video: Option<super::video::Video>,
@@ -173,6 +174,7 @@ impl State {
                     sockets: Default::default(),
                     handles: Default::default(),
                     cache: Default::default(),
+                    coverage: Default::default(),
                     input: Default::default(),
                     settings: Default::default(),
                     video: None,
@@ -391,6 +393,7 @@ impl State {
                         return effects;
                     }
                     "Runtime.executionContextsCleared" => {
+                        t.coverage.navigate();
                         self.calls.destroyed(session, None);
                         t.worlds.clear();
                         t.record_worlds.clear();
@@ -409,7 +412,10 @@ impl State {
                         t.handles.clear(p["executionContextId"].as_i64());
                         return effects;
                     }
-                    "Network.dataReceived"
+                    "Debugger.scriptParsed"
+                    | "CSS.styleSheetAdded"
+                    | "DOM.setChildNodes"
+                    | "Network.dataReceived"
                     | "Network.requestWillBeSentExtraInfo"
                     | "Network.responseReceivedExtraInfo" => return effects,
                     _ => {}

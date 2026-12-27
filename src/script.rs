@@ -136,6 +136,8 @@ impl Budget {
                                 | "expose-binding"
                                 | "route-websocket"
                                 | "recording-start"
+                                | "coverage-start"
+                                | "coverage-stop"
                                 | "tracing-start"
                                 | "video-start"
                                 | "video-stop"

@@ -247,6 +247,7 @@ impl Page<'_> {
         }
         match action {
             name if name.starts_with("video-") => return Box::pin(self.video(p)).await,
+            "coverage-start" | "coverage-stop" => return Box::pin(self.coverage(p)).await,
             "goto" => {
                 let result = self.navigate(text(p, "url")?, until).await?;
                 if p["response"] == true {

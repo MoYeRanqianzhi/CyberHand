@@ -91,6 +91,20 @@ def exercise(binary, root, origin, *options):
         second = browser("navigate", "b", url=origin+"/other")
         assert (main["browserId"] != second["browserId"]
                 and main["controller"] != second["controller"])
+        assert {"browser_coverage_start", "browser_coverage_stop"} <= names
+        browser("coverage_start", kind="html", fail=True)
+        browser("coverage_start", kind="js", reportAnonymousScripts=True)
+        browser("coverage_stop", "b", kind="js", fail=True)
+        browser("evaluate", function="()=>eval('window.coverageFlag = 19')")
+        browser("coverage_stop", kind="js", filename="../outside.json", fail=True)
+        if "--browser-root" in options:
+            browser("coverage_stop", kind="js", filename="profile.json")
+            scripts = json.loads((root / "workspace" / "profile.json").read_bytes())
+        else:
+            browser("coverage_stop", kind="js", filename="profile.json", fail=True)
+            scripts = browser("coverage_stop", kind="js")["result"]
+        assert any(s.get("source") == "window.coverageFlag = 19" for s in scripts), scripts
+        assert not (root / "outside.json").exists()
         # The link is delivered only to the host on stderr. The tool
         # neither accepts a target web server nor returns the private URL.
         assert "browser_annotate" in names
@@ -261,11 +275,19 @@ def exercise(binary, root, origin, *options):
         browser("resume",pauseId=pause(4))
         assert json.loads(read(8)["result"]["content"][0]["text"])["result"]==3
         send("tools/call", {"name":"browser_run","_meta":{"threadId":"a"},"arguments":{
-            "code":"await page.pause();await page.evaluate(()=>window.count=10)"}},9)
+            "code":"await page.coverage.startCSSCoverage();await page.pause();await page.evaluate(()=>window.count=10)"}},9)
         cancelled=pause(1)
+        # Regular calls for one owner queue behind the paused run.
+        # Cancel before awaiting this one. The run's CSS tracker must
+        # have been retired by the time the queued call is dispatched.
+        send("tools/call", {"name":"browser_coverage_stop", "_meta":{"threadId":"a"},
+                            "arguments":{"kind":"css"}}, 10)
         send("notifications/cancelled", {"requestId":9})
+        assert read(10)["result"]["isError"]
         assert browser("evaluate",function="()=>window.count")["result"]==3
         browser("resume",pauseId=cancelled,fail=True)
+        browser("coverage_start", kind="css")
+        browser("coverage_stop", kind="css")
         # Cancel while a page command is suspended inside a JavaScript
         # handler. The unrelated static route must survive that run.
         before = Page.visits.count("/entered")

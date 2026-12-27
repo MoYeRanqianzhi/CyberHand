@@ -2,7 +2,9 @@
 //! No account, access to the user's running browser or external site is
 //! needed. Set CH_TEST_BROWSER to test a particular installed executable.
 use anyhow::Result;
-use cyberhand_computer_use::browser::{Browser, Launch, VideoOptions, VideoSize};
+use cyberhand_computer_use::browser::{
+    Browser, CoverageKind, CoverageReport, Launch, VideoOptions, VideoSize,
+};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -11,6 +13,49 @@ fn launch() -> Launch {
         executable: std::env::var_os("CH_TEST_BROWSER").map(PathBuf::from),
         ..Launch::default()
     }
+}
+
+#[tokio::test]
+#[ignore = "needs a Chromium browser"]
+async fn dropped_collectors_release_only_their_own_domains() -> Result<()> {
+    let browser = Browser::launch(launch()).await?;
+    let page = browser.page(None)?;
+    let js = CoverageKind::Js;
+    let css = CoverageKind::Css;
+    page.start_coverage(css, Default::default()).await?;
+    // Poll once on the single-thread runtime to cancel after enqueue,
+    // before the renderer can answer. Neither drop may reset CSS.
+    {
+        let mut start = Box::pin(page.start_coverage(js, Default::default()));
+        assert!(futures_util::poll!(&mut start).is_pending());
+    }
+    page.start_coverage(js, Default::default()).await?;
+    {
+        let mut stop = Box::pin(page.stop_coverage(js));
+        assert!(futures_util::poll!(&mut stop).is_pending());
+    }
+    page.start_coverage(js, Default::default()).await?;
+    page.goto("data:text/html,<style>div{width:44px}</style><div></div><script>function once(){return 5}once()</script>").await?;
+    assert_eq!(
+        page.evaluate("document.querySelector('div').offsetWidth")
+            .await?,
+        44
+    );
+    let CoverageReport::Js(scripts) = page.stop_coverage(js).await? else {
+        unreachable!()
+    };
+    assert!(
+        scripts
+            .iter()
+            .flat_map(|s| &s.functions)
+            .any(|f| f.function_name == "once" && f.ranges[0].count == 1)
+    );
+    let CoverageReport::Css(styles) = page.stop_coverage(css).await? else {
+        unreachable!()
+    };
+    assert_eq!(styles.len(), 1);
+    assert_eq!(styles[0].ranges[0].end, 15);
+    browser.close().await
 }
 
 #[tokio::test]

@@ -34,7 +34,17 @@ pub(super) struct Wire {
     changed: watch::Receiver<u64>,
 }
 
-fn message(session: &str, method: &str, params: Value) -> Value {
+fn message(session: &str, method: &str, mut params: Value) -> Value {
+    // These declarations are our transport wrappers and locator helpers.
+    // Give them a distinct name in developer tools. A page's own eval()
+    // still receives its original source URL or no URL at all.
+    if method == "Runtime.callFunctionOn"
+        && let Value::String(function) = &mut params["functionDeclaration"]
+    {
+        function.push_str("\n//# sourceURL=");
+        function.push_str(super::coverage::HELPER_URL);
+        function.push('\n');
+    }
     let mut command = json!({"method":method,"params":params});
     if !session.is_empty() {
         command["sessionId"] = json!(session);
@@ -164,6 +174,7 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
     let mut sequence = 0u64;
     let mut pending = HashMap::<u64, Response>::new();
     let mut scripts = HashMap::<u64, (String, Uuid)>::new();
+    let mut sources = HashMap::<u64, super::coverage::Source>::new();
     // Unsolicited attachments do not have a waiting caller. Track
     // initialization replies here so a first navigation can wait for
     // installation without blocking the reader on its own response.
@@ -172,7 +183,19 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
         let mut commands = Vec::new();
         tokio::select! {
             command = rx.recv() => match command {
-                Some(Work::One(command)) => commands.push(command),
+                Some(Work::One(command)) => {
+                    // Send the delta first, before even a data: navigation
+                    // can discard rule usage in the previous renderer.
+                    let msg = &command.0;
+                    if matches!(msg["method"].as_str(),Some("Page.navigate"|"Page.reload"|"Page.navigateToHistoryEntry"))
+                        && let Some(sid) = msg["sessionId"].as_str()
+                        && let Some(mut source) = super::coverage::Source::checkpoint(&mut state.lock().unwrap(), sid)
+                    {
+                        commands.push((message(sid,source.method,source.params.take()),None,None));
+                        sources.insert(sequence,source);
+                    }
+                    commands.push(command);
+                },
                 Some(Work::Cleanup(effects))=>commands.extend(effects.into_iter()
                     .map(|(session,method,params)|(message(&session,method,params),None,None))),
                 None => {
@@ -190,6 +213,11 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                 };
                 let mut data: Value = serde_json::from_str(&text).context("invalid browser message")?;
                 if let Some(id) = data["id"].as_u64() {
+                    if let Some(source)=sources.remove(&id) {
+                        source.complete(&mut state.lock().unwrap(),&mut data);
+                        update.send_modify(|v| *v=v.wrapping_add(1));
+                        continue;
+                    }
                     if let Some((session,key))=scripts.remove(&id)
                         && let Some(native)=data["result"]["identifier"].as_str()
                         && let Some((sid,method,params))=state.lock().unwrap().script_ready(&session,key,native) {
@@ -216,8 +244,15 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                     let attaching=data["method"]=="Target.attachedToTarget";
                     let detaching=data["method"]=="Target.detachedFromTarget";
                     let attached=attaching.then(||data["params"]["sessionId"].as_str().unwrap_or_default().to_owned());
+                    // Fetch metadata on the original session while the
+                    // renderer can still answer. The reader keeps moving.
+                    if let Some(mut source)=super::coverage::Source::discover(&mut shared,&data,sources.len()<64){
+                        commands.push((message(&source.session,source.method,source.params.take()),None,None));
+                        sources.insert(sequence,source);
+                    }
                     let effects=shared.event(data);
                     if detaching {
+                        sources.retain(|_,source|shared.find(&source.session).is_some());
                         initializing.retain(|_,(sid,_)|shared.find(sid).is_some());
                         scripts.retain(|_,(sid,_)|shared.find(sid).is_some());
                     }
