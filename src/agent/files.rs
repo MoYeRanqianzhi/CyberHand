@@ -302,11 +302,14 @@ pub(super) fn browser_output(root: &Path, access: FileAccess, name: &str) -> Res
 /// even a late popup uses the same workspace policy as an explicit save.
 pub(super) fn browser_directory(root: &Path, access: FileAccess, name: &str) -> Result<PathBuf> {
     let dir = resolve(&workspace(root)?, access, &[], name, true)?;
-    if !dir.try_exists()? {
-        fs::create_dir(&dir)?
+    if !dir.try_exists()?
+        && let Err(error) = fs::create_dir(&dir)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error.into());
     }
     let actual = resolve(&workspace(root)?, access, &[], name, true)?;
-    ensure!(actual.is_dir(), "expected a video directory");
+    ensure!(actual.is_dir(), "expected a browser artifact directory");
     Ok(actual)
 }
 

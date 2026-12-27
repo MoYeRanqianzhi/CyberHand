@@ -24,6 +24,8 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/aria.js"),
     "\n",
+    include_str!("browser/snapshots.js"),
+    "\n",
     include_str!("browser/events.js"),
     "\n",
     include_str!("browser/request.js"),
@@ -185,7 +187,27 @@ impl Budget {
                 [value @ HostValue::Object(_)] => value.to_json().expect("plain object"),
                 _ => return fail("supply one argument object"),
             };
-            if args.to_string().len() > SOURCE_BYTES {
+            // The synchronous snapshot matcher suspends this interpreter
+            // until the host answers. Only one such payload can be in
+            // flight, so larger image bytes cannot fill the tool queue.
+            let snapshot = name == "browser" && args["action"] == "compare-snapshot";
+            if snapshot {
+                let mut bytes = 0;
+                for (key, v) in args.as_object().unwrap() {
+                    if matches!(key.as_str(), "base64" | "previous" | "text")
+                        && let Some(data) = v.as_str()
+                    {
+                        if data.len() > 16 << 20 {
+                            return fail("snapshot input too large");
+                        }
+                    } else {
+                        bytes += key.len() + v.to_string().len();
+                    }
+                }
+                if bytes > SOURCE_BYTES {
+                    return fail("snapshot options exceed 128 KiB");
+                }
+            } else if args.to_string().len() > SOURCE_BYTES {
                 return fail("arguments exceed 128 KiB");
             }
             if name == "browser" {
@@ -275,7 +297,7 @@ impl Budget {
             if !control {
                 budget.pending.fetch_add(1, Ordering::Relaxed);
             }
-            Returned::Pending(Box::pin(async move {
+            let reply = async move {
                 let receipt = rx.await.map_err(|_| HostValue::Interrupt)?;
                 if control {
                     return Ok(HostValue::Bool(abandoned));
@@ -288,7 +310,12 @@ impl Budget {
                     .as_ref()
                     .map(HostValue::from_json)
                     .map_err(HostValue::from_json)
-            }))
+            };
+            if snapshot {
+                Returned::Block(Box::pin(reply))
+            } else {
+                Returned::Pending(Box::pin(reply))
+            }
         })
         .into()
     }

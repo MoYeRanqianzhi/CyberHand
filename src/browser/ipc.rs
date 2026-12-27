@@ -138,6 +138,17 @@ impl ScriptClient {
         })
     }
     pub async fn execute(&mut self, home: &Path, mut p: Value) -> Result<Value> {
+        // Assertions need only the local root. Comparing an in-memory
+        // value must not create a browser service or send the baseline
+        // through a pipe shared with an unrelated tab.
+        if p["action"] == "compare-snapshot" {
+            return crate::agent::browser::snapshot(
+                self.root.as_deref(),
+                crate::config::FileAccess::Workspace,
+                p,
+            )
+            .await;
+        }
         if p.get("session").is_none() {
             if let Some(name) = self
                 .session

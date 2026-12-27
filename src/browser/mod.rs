@@ -311,6 +311,9 @@ impl Pool {
             p.get("params").is_none() || action == "webmcp-call",
             "unexpected nested arguments"
         );
+        if action == "compare-snapshot" {
+            return agent::browser::snapshot(root, FileAccess::Workspace, p).await;
+        }
         let scripted = command::return_contents(&p);
         let (p, transfer, out) = if agent::browser::needs_files(&p) {
             let dir = root

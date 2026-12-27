@@ -487,7 +487,7 @@ function __browserAPI(host,delay=__chDelay) {
             // A mask may target a different frame of the same page. Pass
             // its own frame chain, never the opaque JS object or a tab
             // index that could change while awaiting the screenshot.
-            async function screenshot(op,opts={}) {
+            async function screenshotData(op,opts={}) {
                 const options={...opts,_bytes:true}
                 if(options.mask!==undefined) {
                     if(!Array.isArray(options.mask))throw new TypeError("Expected mask locators")
@@ -498,7 +498,7 @@ function __browserAPI(host,delay=__chDelay) {
                         return {frameId,frames,target:locator._steps}
                     })
                 }
-                return __chBytes(await op("screenshot",options))
+                return await op("screenshot",options)
             }
             function loc(target) {
                 const op=(action,params)=>run(action,{...params,target})
@@ -511,7 +511,8 @@ function __browserAPI(host,delay=__chDelay) {
                     or:other=>nested({by:"or",value:steps(other)}),
                     within:parent=>loc(steps(parent).concat([{by:"within",value:target}])),
                     contentFrame:()=>makePage(state,frames.concat([target]),frame),
-                    screenshot:opts=>screenshot(op,opts),
+                    _screenshotData:opts=>screenshotData(op,opts),
+                    async screenshot(opts){return __chBytes(await screenshotData(op,opts))},
                     async all(){return Array.from({length:await locator.count()},(_,i)=>locator.nth(i))},
                     allInnerTexts:()=>op("texts",{inner:true}),
                     allTextContents:()=>op("texts"),
@@ -585,7 +586,8 @@ function __browserAPI(host,delay=__chDelay) {
                 async setViewportSize(size){await run("resize",size)},
                 viewportSize:()=>state.viewport ? {...state.viewport} : null,emulateMedia:opts=>run("emulate-media",opts),
                 setExtraHTTPHeaders:headers=>run("set-headers",{headers}),
-                screenshot:opts=>screenshot(run,opts),
+                _screenshotData:opts=>screenshotData(run,opts),
+                async screenshot(opts){return __chBytes(await screenshotData(run,opts))},
                 async pdf(opts){return __chBytes(await run("pdf",{...opts,_bytes:true}))},
                 snapshot:opts=>run("snapshot",opts),ariaSnapshot:opts=>run("aria-snapshot",opts),
                 ariaSnapshotJSON:opts=>run("aria-snapshot-json",opts),find:(query,opts)=>run("find",{...opts,query}),
@@ -791,7 +793,7 @@ function __browserAPI(host,delay=__chDelay) {
     })
     const engines={chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit")}
     const browser=session()
-    return {browser,page:browser.page(),request:__chRequestFactory(host),...engines,expect:__chExpect(delay),selectors,devices}
+    return {browser,page:browser.page(),request:__chRequestFactory(host),...engines,expect:__chExpect(delay,host),selectors,devices}
 }
 
 // Registrations are private to the live page object in this interpreter.

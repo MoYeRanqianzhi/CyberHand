@@ -429,8 +429,16 @@ def exercise(binary, root, origin, *options):
         browser("download_save", id=handle, filename="../remote.bin", fail=True)
         allowed = "--browser-root" in options
         browser("download_save", id=handle, filename="approved.bin", fail=not allowed)
+        browser("run",code='expect("test").toMatchSnapshot("../bad.txt")',fail=True)
+        browser("run",code='expect("test").toMatchSnapshot("first.txt")',fail=True)
         if allowed:
             assert (root / "workspace" / "approved.bin").read_bytes() == bytes(range(256))
+            assert (root / "workspace" / "first.txt").read_bytes()==b"test"
+            browser("run",code='expect("test").toMatchSnapshot("first.txt")')
+            browser("run",code='expect("other").toMatchSnapshot("first.txt")',fail=True)
+            assert (root / "workspace" / "first.txt").read_bytes()==b"test"
+        else:
+            assert not (root / "workspace" / "first.txt").exists()
         browser("download_delete", id=handle)
         browser("download_read",id=handle,offset=0,fail=True)
         browser("download", id=handle, fail=True)

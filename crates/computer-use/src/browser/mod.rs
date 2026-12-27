@@ -19,6 +19,7 @@ mod binding;
 mod callbacks;
 mod capture;
 mod clock;
+mod comparison;
 mod context;
 mod cookies;
 mod coverage;
@@ -57,6 +58,7 @@ pub use capture::{
     ScreenshotOptions, ScreenshotScale,
 };
 pub use clock::{ClockAction, ClockReading};
+pub use comparison::{PixelTolerance, ScreenshotDifference};
 pub use coverage::{
     CoverageKind, CoverageOptions, CoverageReport, ExecutionCount, FunctionCoverage,
     ScriptCoverage, StyleCoverage, UsedRange,

@@ -266,6 +266,26 @@ await expect(page).toMatchAriaSnapshot(`
 
 引用可交给 `page.getByRef(ref)` 或 CLI 的目标参数。引用只在所属标签和文档中使用，元素移除后需要重新获取。CLI 使用 `ch browser aria-snapshot` 或 `ch browser aria-snapshot-json --mode=ai --boxes`。MCP 的 `browser_snapshot` 可以指定 `format` 为 `yaml` 或 `json`。原生 `snapshot` 的增量游标独立保留。
 
+## 文件快照断言
+
+用 `--browser-root` 指定基准所在目录。Harness 使用当前工作区的文件权限。只比较字符串或二进制时，普通 `run` 不需要打开浏览器。
+
+```js
+expect("ready").toMatchSnapshot(["messages", "ready.txt"])
+const cart = page.getByRole("article").first()
+await expect(cart).toMatchAriaSnapshot({name: "cart.aria.yml"})
+await expect(cart).toHaveScreenshot("cart.png", {
+  mask: [cart.locator("time")], maxDiffPixels: 10, maxDiffPixelRatio: 0.001
+})
+expect(await cart.screenshot()).toMatchSnapshot("device.png")
+```
+
+名称是相对路径，也可传入路径分段数组。省略名称时会按本次脚本的调用顺序生成 `snapshot-1.png` 等名称。并行脚本或工作流可用 `expect.configure({snapshotDir: "desktop"})` 选择不同子目录。
+
+首次匹配缺失的基准会创建文件并报告失败。核对内容后重跑。只检查已有基准时用 `expect.configure({updateSnapshots: "none"})`。否定断言不会创建基准。已有文件始终保留，失败时会在同目录另存实际内容和可用的差异图。基准和失败产物可能包含页面中的个人信息。
+
+`toHaveScreenshot` 默认隐藏光标、禁用动画并按 CSS 像素截图。它等待两次连续的观察稳定后比较 PNG 或无损 WebP，还可指定 `stylePath`。`toMatchSnapshot` 同步比较字符串或字节，不重新截图。图像阈值 `threshold` 默认为 0.2，取值 0 到 1。只要尺寸不同就会失败。默认不允许有差异像素，同时设置数量和比例时必须两项都满足。Rust 可用 `PixelTolerance::compare` 直接比较两份编码图像。
+
 ## 脚本断言
 
 `ch run`、`browser run-code` 和 Harness 可以使用 `expect`。普通值同步检查，页面、定位器、请求结果、Promise 和轮询断言需要 `await`。

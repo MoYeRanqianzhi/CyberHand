@@ -1,0 +1,242 @@
+//! File snapshots use the host's normal workspace policy. A name selects
+//! a baseline, never a command or an arbitrary output directory. Opening a
+//! baseline and publishing a new one are separate, exclusive operations.
+use super::{Engine as _, FileAccess, Path, PathBuf, Read, STANDARD, Value, files, json};
+use anyhow::{Context, Result, bail, ensure};
+use cyberhand_computer_use::browser::PixelTolerance;
+use std::{
+    io::{ErrorKind, Write},
+    path::Component,
+};
+
+const MAX_BYTES: usize = 12 << 20;
+
+pub(crate) async fn snapshot(root: Option<&Path>, access: FileAccess, p: Value) -> Result<Value> {
+    ensure!(p.get("_site").is_some(), "snapshots require a script");
+    let dir = root
+        .context("snapshot files require --browser-root")?
+        .to_owned();
+    // Image decoding and compression cannot occupy the async thread
+    // responsible for stopping the workflow and dispatching input.
+    let check = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut staged = vec![];
+        let result = compare(&dir, access, &p, &mut staged)?;
+        Ok((result, staged))
+    });
+    let (result, staged) = check.await??;
+    // A blocking decoder can finish after its client has disconnected.
+    // Only the still-live request may publish a prepared file. Dropping
+    // the receiver instead drops all private temporary files.
+    for (file, path) in staged {
+        file.persist_noclobber(path)?;
+    }
+    let mut row = json!({});
+    row["result"] = result;
+    Ok(row)
+}
+
+type Staged = Vec<(tempfile::NamedTempFile, PathBuf)>;
+
+struct Baseline<'a> {
+    root: &'a Path,
+    access: FileAccess,
+    name: &'a str,
+    staged: &'a mut Staged,
+}
+
+impl Baseline<'_> {
+    fn read(&self) -> Result<Option<Vec<u8>>> {
+        let (_, file) = match files::browser_input(self.root, self.access, self.name) {
+            Ok(input) => input,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        ensure!(
+            file.metadata()?.len() <= MAX_BYTES as u64,
+            "snapshot too large"
+        );
+        let mut bytes = vec![];
+        file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= MAX_BYTES, "snapshot too large");
+        Ok(Some(bytes))
+    }
+
+    fn create(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        // Resolve each parent before creating the next, including when
+        // another worker races to create the same snapshot hierarchy.
+        if let Some(parent) = Path::new(name).parent() {
+            let mut path = PathBuf::new();
+            for dir in parent.components() {
+                path.push(dir);
+                files::browser_directory(
+                    self.root,
+                    self.access,
+                    path.to_str().context("invalid snapshot directory")?,
+                )?;
+            }
+        }
+        let dest = files::browser_output(self.root, self.access, name)?;
+        let mut pending =
+            tempfile::NamedTempFile::new_in(dest.parent().context("missing snapshot directory")?)?;
+        pending.write_all(bytes)?;
+        pending.flush()?;
+        self.staged.push((pending, dest));
+        Ok(())
+    }
+
+    fn artifact(&mut self, kind: &str, bytes: &[u8]) -> Result<String> {
+        let base = Path::new(self.name);
+        let stem = base
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("invalid snapshot file name")?;
+        let suffix = if kind == "diff" {
+            ".png".to_owned()
+        } else {
+            base.extension()
+                .and_then(|s| s.to_str())
+                .map_or_else(String::new, |ext| format!(".{ext}"))
+        };
+        // Diagnostics never overwrite a prior failure or a baseline,
+        // even when parallel cases have been given the same name.
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let name = base.with_file_name(format!("{stem}-{}-{kind}{suffix}", &id[..12]));
+        let name = name.to_str().context("invalid snapshot path")?;
+        self.create(name, bytes)?;
+        Ok(name.into())
+    }
+}
+
+fn compare(root: &Path, access: FileAccess, p: &Value, staged: &mut Staged) -> Result<Value> {
+    let name = files::string(p, "name")?;
+    let path = Path::new(name);
+    ensure!(
+        path.file_name().is_some()
+            && !name.ends_with(['/', '\\'])
+            && path.components().count() <= 32
+            && path
+                .components()
+                .all(|item| matches!(item, Component::Normal(_) | Component::CurDir)),
+        "expected a relative snapshot name within the workspace"
+    );
+    let mut base = Baseline {
+        root,
+        access,
+        name,
+        staged,
+    };
+    let kind = files::string(p, "kind")?;
+    let aria = kind == "aria";
+    let ext = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let image = matches!(ext.as_str(), "png" | "webp" | "jpeg" | "jpg")
+        && matches!(kind, "bytes" | "screenshot");
+    if kind == "screenshot" {
+        ensure!(
+            matches!(ext.as_str(), "png" | "webp"),
+            "expected a .png or .webp screenshot name"
+        )
+    }
+    if aria {
+        ensure!(
+            name.ends_with(".aria.yml"),
+            "expected a .aria.yml snapshot name"
+        );
+        if p["read"] == true {
+            return match base.read()? {
+                Some(bytes) => {
+                    ensure!(bytes.len() <= 4 << 20, "ARIA template exceeds 4 MiB");
+                    Ok(json!({"template":String::from_utf8(bytes)?}))
+                }
+                None => Ok(json!({"missing":true})),
+            };
+        }
+    }
+    let tolerance: PixelTolerance =
+        serde_json::from_value(p.get("tolerance").cloned().unwrap_or_else(|| json!({})))?;
+    tolerance.validate()?;
+    let actual = match kind {
+        "bytes" | "screenshot" => STANDARD.decode(files::string(p, "base64")?)?,
+        "text" | "aria" => files::string(p, "text")?.as_bytes().to_vec(),
+        _ => bail!("invalid snapshot type"),
+    };
+    ensure!(actual.len() <= MAX_BYTES, "snapshot exceeds 12 MiB");
+    let final_attempt = p["final"] == true || kind != "screenshot";
+    let negate = p["negated"] == true;
+    let stable = if kind == "screenshot"
+        && let Some(previous) = p["previous"].as_str()
+    {
+        tolerance
+            .compare(&STANDARD.decode(previous)?, &actual, false)?
+            .matches
+    } else {
+        p["unstable"] != true
+    };
+    if !stable {
+        let mut result = json!({"stable":false});
+        if final_attempt {
+            result["actual"] = json!(base.artifact("actual", &actual)?);
+        }
+        return Ok(result);
+    }
+    let Some(expected) = base.read()? else {
+        ensure!(
+            !negate,
+            "missing baseline for a negated snapshot assertion: {name}"
+        );
+        if image {
+            tolerance.compare(&actual, &actual, false)?;
+        }
+        let create = p["update"] != "none";
+        if create {
+            base.create(name, &actual)?;
+        }
+        return Ok(json!({"missing":true,"created":create}));
+    };
+    let mut result = json!({"stable":true});
+    let mut diff = None;
+    let pass = if image {
+        let summary = tolerance.compare(&expected, &actual, final_attempt && !negate)?;
+        result["pixels"] = json!(summary.pixels);
+        result["ratio"] = json!(summary.ratio);
+        result["expectedSize"] = json!(summary.expected);
+        result["actualSize"] = json!(summary.actual);
+        diff = summary.png;
+        summary.matches
+    } else if aria {
+        // The script has already compared the parsed template against
+        // the live accessibility tree. Do not reinterpret its regular
+        // expressions as literal YAML when saving failure diagnostics.
+        false
+    } else {
+        result["expectedBytes"] = json!(expected.len());
+        result["actualBytes"] = json!(actual.len());
+        if actual != expected {
+            result["offset"] = json!(
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            );
+        }
+        actual == expected
+    };
+    result["pass"] = json!(pass);
+    if final_attempt && (aria || pass == negate) {
+        result["actual"] = json!(base.artifact("actual", &actual)?);
+        if let Some(diff) = diff {
+            result["diff"] = json!(base.artifact("diff", &diff)?);
+        }
+    }
+    Ok(result)
+}

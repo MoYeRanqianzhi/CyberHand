@@ -9,7 +9,9 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cyberhand_model_api::Tool;
+mod snapshots;
 use serde_json::{Value, json};
+pub(crate) use snapshots::snapshot;
 use std::{
     fs,
     io::Read,
@@ -224,6 +226,9 @@ pub(super) async fn execute(
     access: FileAccess,
     args: Value,
 ) -> Result<Output> {
+    if args["action"] == "compare-snapshot" {
+        return snapshot(Some(&root), access, args).await.map(Output::data);
+    }
     let (p, transfer, path) = if needs_files(&args) || args.get("params").is_some() {
         let dir = root.clone();
         tokio::task::spawn_blocking(move || prepare(&dir, access, args)).await??

@@ -5947,6 +5947,12 @@ async fn harness_browser_tools_workflows_and_workspace_are_isolated() -> Result<
             expect(Array.from(bytes.slice(0,4))).toEqual([137,80,78,71])
             const field=await page.locator("input").screenshot()
             expect(field[0]).toBe(137)
+            expect(bytes).toMatchSnapshot("proof.png")
+            expect(read).toMatchSnapshot("sample.txt")
+            await workflow(async w=>{
+                w.expect("private sample").toMatchSnapshot("sample.txt")
+                w.expect("other").not.toMatchSnapshot("sample.txt")
+            }).wait()
             return [read,protectedPath,inner[0],inner[1]!==sessions[0].browserId,sessions.length,await page.title()]
         "#;
         let origin = format!("http://{}", peer.server.local_addr()?);

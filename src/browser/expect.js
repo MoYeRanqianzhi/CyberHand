@@ -1,6 +1,7 @@
 // Each script or workflow owns its defaults, extensions and soft failures.
 // Match failures name the assertion without printing page or request data.
-function __chExpect(delay) {
+function __chExpect(delay,host) {
+    const snapshots=__chSnapshots(host,delay)
     const failures=[]
     const own=(obj,key)=>Object.prototype.hasOwnProperty.call(obj,key)
     const pattern=(text,re)=>typeof text==="string" && new RegExp(re.source,re.flags).test(text)
@@ -146,6 +147,7 @@ function __chExpect(delay) {
                     return negated?new Error("expect.not.toPass failed"):null
                 },{...options.toPass,...opts},0)
             }
+            snapshots(actual,result,verify,negated,options,retry)
             if(!(actual instanceof Promise) && actual?._run)__chWebAssertions(actual,result,verify,negated,same,options,retry)
             for(const [name,matcher] of Object.entries(custom)){
                 result[name]=(...args)=>{
@@ -256,13 +258,6 @@ function __chWebAssertions(actual,result,verify,negated,same,options,retryProbe)
         const ratio=opts.ratio??0
         if(!Number.isFinite(ratio)||ratio<0||ratio>1)throw new TypeError("Expected ratio from 0 to 1")
         return observe("toBeInViewport","intersection",opts,value=>value>0 && value+1e-9>=ratio,{},false)
-    }
-    result.toMatchAriaSnapshot=(template,opts={})=>{
-        const compiled=__chAriaTemplate(template,opts.children??options.toMatchAriaSnapshot?.children)
-        return retry("toMatchAriaSnapshot",opts,async timeout=>{
-            const tree=await actual._run("aria-snapshot-json",{_expect:true,timeout,boxes:compiled.boxes,mode:compiled.mode})
-            return tree===null?negated:compiled.test(tree)
-        })
     }
     result.toHaveCount=(wanted,opts)=>retry("toHaveCount",opts,async timeout=>
         await actual._run("count",{timeout,_expect:true})===wanted)

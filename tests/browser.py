@@ -2559,6 +2559,107 @@ def check_screenshots(cli, root, engine):
     print("CSS and device scales, finite and infinite animations, style files and artifact publishing passed.")
 
 
+def check_file_assertions(cli, root):
+    """Compare actual output in the approved root and preserve prior files on every failure."""
+    folder=root/"snapshots"
+    folder.mkdir()
+    (folder/"abc.txt").write_text("abc")
+    (folder/"raw.bin").write_bytes(bytes([0,255,55,127]))
+    (folder/"aria.aria.yml").write_text('- heading /Cart \\d+/\n- button "Pay"')
+    opts=["--browser-root=snapshots"]
+    r=cli("run-code",r"""async page=>{
+        const errors=[]
+        expect("abc").toMatchSnapshot("abc.txt")
+        try{expect("xyz").toMatchSnapshot("abc.txt")}catch(e){errors.push(e.message)}
+        expect("xyz").not.toMatchSnapshot({name:"abc.txt"})
+        expect(new Uint8Array([0,255,55,127])).toMatchSnapshot("raw.bin")
+        try{expect("new").toMatchSnapshot(["nested","new.txt"])}catch(e){errors.push(e.message)}
+        expect("new").toMatchSnapshot(["nested","new.txt"])
+        const p=await page.context().newPage("/snap")
+        await p.setContent('<h1>Cart 4</h1><button>Pay</button><div style="background:#fff;position:absolute;left:0;top:150px;width:100px;height:50px"><i style="display:block;width:10px;height:10px"></i></div>')
+        const check=expect.configure({timeout:2500})
+        await check(p).toMatchAriaSnapshot({name:"aria.aria.yml"})
+        try{await check(p.locator("button")).toMatchAriaSnapshot({name:"missing.aria.yml"})}catch(e){errors.push(e.message)}
+        await check(p.locator("button")).toMatchAriaSnapshot({name:"missing.aria.yml"})
+        const box=p.locator("div")
+        try{await check(box).toHaveScreenshot("box.png")}catch(e){errors.push(e.message)}
+        await check(box).toHaveScreenshot("box.png")
+        const actual=await box.screenshot()
+        expect(actual).toMatchSnapshot("box.png")
+        await box.locator("i").evaluate(el=>el.style.background="black")
+        await check(box).not.toHaveScreenshot("box.png")
+        await check(box).toHaveScreenshot("box.png",{maxDiffPixels:100,maxDiffPixelRatio:0.02})
+        try{await check(box).toHaveScreenshot("box.png",{maxDiffPixels:100,maxDiffPixelRatio:0.019,timeout:950})}catch(e){errors.push(e.message)}
+        await p.close()
+        await page.bringToFront()
+        return errors
+    }""",*opts)["result"]
+    assert len(r)==5 and "at byte 0" in r[0] and all("was missing" in line for line in r[1:4]),r
+    assert "100 pixels" in r[-1] and "0.02" in r[-1],r
+    assert (folder/"abc.txt").read_text()=="abc" and (folder/"nested/new.txt").read_bytes()==b"new"
+    assert (folder/"missing.aria.yml").read_text()=='- button "Pay"'
+    for suffix in ["actual","diff"]:
+        artifacts=list(folder.glob("box-*-"+suffix+".png"))
+        assert len(artifacts)==1 and artifacts[0].read_bytes().startswith(b"\x89PNG"),artifacts
+    print("Synchronous text and binary matches, ARIA files, screenshot tolerance and failure artifacts passed.")
+
+    d=root/"baselines"
+    d.mkdir()
+    opts=["--browser-root=baselines"]
+    (d/"reference.txt").write_text("keep",encoding="utf8")
+    (d/"1.css").write_text("#square{background:lime!important}")
+    cli('expect("ok").toMatchSnapshot("new.txt")',entry="run",fail=True)
+    cli('expect("ok").toMatchSnapshot("../bad.txt")',*opts,entry="run",fail=True)
+    cli('expect("ok").not.toMatchSnapshot("absent.txt")',*opts,entry="run",fail=True)
+    cli('expect("ok").toMatchSnapshot({name:"none.txt",updateSnapshots:"none"})',*opts,entry="run",fail=True)
+    cli('expect.soft("no").toMatchSnapshot("reference.txt");return 42',*opts,entry="run",fail=True)
+    assert not any((d/n).exists() for n in ["new.txt","absent.txt","none.txt"]) and not (root/"bad.txt").exists()
+    assert (d/"reference.txt").read_text()=="keep"
+    r=cli(r"""
+        const errors=[]
+        const check=expect.configure({snapshotDir:"generated"})
+        for(const v of ["hello",new Uint8Array(200000)]){
+            try{check(v).toMatchSnapshot()}catch(e){errors.push(e.message)}
+        }
+        expect("hello").toMatchSnapshot(["generated","snapshot-1.txt"])
+        expect(new Uint8Array(200000)).toMatchSnapshot(["generated","snapshot-2.bin"])
+        return errors
+    """,*opts,entry="run",owner="no-browser")["result"]
+    assert len(r)==2 and (d/"generated/snapshot-2.bin").stat().st_size==200000
+    r=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage("/snap")
+        await p.setContent('<h1>Heading</h1><div id=square style="position:absolute;left:0;top:50px;width:100px;height:50px;background:red"></div>')
+        const opts={clip:{x:0,y:50,width:100,height:50},stylePath:"1.css"}
+        const check=expect.configure({timeout:1700})
+        const errors=[]
+        try{await check(p).toHaveScreenshot({name:"square.webp",...opts})}catch(e){errors.push(e.message)}
+        await check(p).toHaveScreenshot("square.webp",opts)
+        const square=p.locator("#square")
+        await square.evaluate(el=>setTimeout(()=>el.style.background="lime",220))
+        await check(square).toHaveScreenshot(["square.webp"])
+        const current=await square.screenshot()
+        expect(current).toMatchSnapshot("square.webp")
+        await check(p).not.toHaveScreenshot("square.webp",{...opts,mask:[square]})
+        for(const invalid of [{name:"box.jpeg"},{threshold:-0.1},{maxDiffPixels:3.1},{maxDiffPixelRatio:2},{name:"../bad.png"}]){
+            try{await check(square).toHaveScreenshot(invalid)}catch(e){errors.push(e.message)}
+        }
+        try{await check(p).toMatchAriaSnapshot()}catch(e){errors.push(e.message)}
+        await check(p).toMatchAriaSnapshot({name:"snapshot-1.aria.yml"})
+        await p.locator("h1").evaluate(el=>el.textContent="New")
+        try{await check(p).toMatchAriaSnapshot({name:"snapshot-1.aria.yml",timeout:160})}catch(e){errors.push(e.message)}
+        await check(p).not.toMatchAriaSnapshot({name:"snapshot-1.aria.yml"})
+        await p.close()
+        await page.bringToFront()
+        return errors
+    }""",*opts)["result"]
+    assert len(r)==8 and "differs" in r[-1],r
+    assert not (root/"bad.png").exists()
+    assert (d/"square.webp").read_bytes()[8:12]==b"WEBP"
+    assert (d/"snapshot-1.aria.yml").read_text()=='- heading "Heading" [level=1]'
+    assert 'New' in next(d.glob("snapshot-1.aria-*-actual.yml")).read_text()
+    print("Named and generated baselines, standalone bytes, retries, soft and negative matches and file scopes passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -2600,6 +2701,7 @@ def check(folder, binary, server, engine=None):
             check_locator_handlers(cli)
             check_aria_snapshots(cli)
             check_screenshots(cli, root, engine or "chromium")
+            check_file_assertions(cli, root)
             check_selector_engines(cli, root)
             check_permissions(cli)
             if engine=="webkit":
@@ -2666,6 +2768,7 @@ def check(folder, binary, server, engine=None):
         check_locator_handlers(cli)
         check_aria_snapshots(cli)
         check_screenshots(cli, root, engine or "chromium")
+        check_file_assertions(cli, root)
         check_selector_engines(cli, root)
         check_permissions(cli)
         check_emulation(cli)
