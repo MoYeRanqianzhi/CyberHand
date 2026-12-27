@@ -2,6 +2,7 @@
 //! in a web origin, so a page cannot replace fetch, read API credentials,
 //! or recursively intercept a request made by its own route callback.
 pub(super) mod connection;
+mod headers;
 
 use super::{
     ApiTracing, Browser,
@@ -455,7 +456,8 @@ impl ApiRequestContext {
                     return Err(err.context("HTTP request failed"));
                 }
             };
-            exchange.headers(&response);
+            let (status_text, metadata) = connection::metadata(&response);
+            exchange.headers(&response, &status_text, &metadata);
             let status = response.status();
             let fields = response.headers();
             let cookies = fields
@@ -527,15 +529,6 @@ impl ApiRequestContext {
                 url = next;
                 continue;
             }
-            let metadata = fields
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.to_string(),
-                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                    )
-                })
-                .collect();
             let encoding = fields
                 .get(header::CONTENT_ENCODING)
                 .map(|v| v.to_str())
@@ -567,7 +560,7 @@ impl ApiRequestContext {
                 timing: hop.time.take(),
                 url,
                 status: status.as_u16(),
-                status_text: status.canonical_reason().unwrap_or("").into(),
+                status_text,
                 headers: metadata,
                 body,
             });

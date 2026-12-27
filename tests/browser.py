@@ -110,6 +110,20 @@ class Page(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"<title>local</title>" if local else b"<title>other</title>")
             return
+        if self.path.startswith("/wire-headers"):
+            self.protocol_version="HTTP/1.1"
+            self.close_connection=False
+            self.wfile.write(b"HTTP/1.1 103 Early Hints\r\nX-Early: no\r\n\r\n")
+            self.send_response(202,"Fixture accepted")
+            self.send_header("X-FiElD","first:one")
+            self.send_header("x-OTHER","separate")
+            self.send_header("x-fIeld","last")
+            self.send_header("Content-Type","application/json")
+            body=json.dumps(list(self.headers.raw_items())).encode()
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/api-keepalive":
             self.protocol_version = "HTTP/1.1"
             self.close_connection = False
@@ -3202,6 +3216,31 @@ def check_dialog_isolation(cli, tab):
     print("Simultaneous dialogs stayed bound to their own tabs.")
 
 
+def check_http_headers(cli, root, origin):
+    info=cli("run-code",r"""async page=>{
+        const api=await request.newContext({baseURL:args})
+        const recording=await api.tracing.startHar("fields.har")
+        const results=[]
+        for(let i=0;i<2;i++){
+            const response=await api.get("/wire-headers",{headers:{"X-sEnT":"custom"}})
+            results.push([response.statusText(),response.headersArray(),response.headers(),await response.json(),response.timing()])
+        }
+        await recording.dispose()
+        await api.dispose()
+        return results
+    }""","--arg="+json.dumps(origin),"--browser-root=.")["result"]
+    archive=json.loads((root/"fields.har").read_bytes())["log"]["entries"]
+    assert len(archive)==2
+    expected=[{"name":"X-FiElD","value":"first:one"},{"name":"x-OTHER","value":"separate"},{"name":"x-fIeld","value":"last"}]
+    for (reason,raw,combined,sent,timing),entry in zip(info,archive):
+        assert reason==entry["response"]["statusText"]=="Fixture accepted",reason
+        assert [h for h in raw if h["name"].lower().startswith("x-")]==expected,raw
+        assert raw==entry["response"]["headers"],entry
+        assert combined["x-field"]=="first:one, last" and "x-early" not in combined,combined
+    assert info[1][4]["connectStart"]==-1
+    print("API status phrase, ordered mixed-case response headers and HAR on a reused socket passed.")
+
+
 def check_trace_files(cli,root,origin):
     """Read an active trace as a concurrent viewer and compare it with the export."""
     folder=root/"trace-output"
@@ -4437,6 +4476,7 @@ def check(folder, binary, server, engine=None):
                 check_origin_storage(cli, a["tab"], engine)
             return
         check_request_timing(cli, origin)
+        check_http_headers(cli,root,origin)
         standalone=cli("""
             const api=await request.newContext({baseURL:args.origin,extraHTTPHeaders:{"x-context":"api"}})
             const login=await api.get("/api-login")
@@ -4448,7 +4488,7 @@ def check(folder, binary, server, engine=None):
             const qs=await api.get("/query?old=1",{params:{search:"one two",n:7}})
             const multi=await api.post("/echo",{multipart:{f:{name:"x.txt",mimeType:"text/plain",buffer:new TextEncoder().encode("test file")}}})
             const body=await multi.text()
-            const headers=login.headersArray().filter(p=>p.name==="set-cookie")
+            const headers=login.headersArray().filter(p=>p.name==="Set-Cookie")
             const state=await api.storageState()
             await api.clearCookies({name:"secret"})
             const changed=await api.cookies()

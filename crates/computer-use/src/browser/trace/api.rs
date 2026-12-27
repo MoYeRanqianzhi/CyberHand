@@ -271,7 +271,12 @@ pub(in crate::browser) struct Exchange<'a> {
 }
 
 impl Exchange<'_> {
-    pub fn headers<B>(&mut self, response: &hyper::Response<B>) {
+    pub fn headers<B>(
+        &mut self,
+        response: &hyper::Response<B>,
+        reason: &str,
+        raw: &[(String, String)],
+    ) {
         self.hop.headers(response);
         let Some(row) = self.entry.as_mut() else {
             return;
@@ -280,9 +285,13 @@ impl Exchange<'_> {
         let status = response.status();
         let res = &mut row["response"];
         res["status"] = json!(status.as_u16());
-        res["statusText"] = json!(status.canonical_reason().unwrap_or(""));
+        res["statusText"] = json!(reason);
         res["httpVersion"] = json!(format!("{:?}", response.version()));
-        res["headers"] = json!(pairs(fields));
+        res["headers"] = Value::Array(
+            raw.iter()
+                .map(|(name, value)| json!({"name":name,"value":value}))
+                .collect(),
+        );
         res["redirectURL"] = json!(header_value(fields, &header::LOCATION));
         res["content"]["mimeType"] = json!(header_value(fields, &header::CONTENT_TYPE));
     }

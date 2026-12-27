@@ -288,7 +288,7 @@ impl Pool {
                 .iter()
                 .filter(|(k, _)| {
                     !matches!(
-                        k.as_str(),
+                        k.to_ascii_lowercase().as_str(),
                         "content-length"
                             | "content-encoding"
                             | "transfer-encoding"

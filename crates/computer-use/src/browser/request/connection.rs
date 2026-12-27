@@ -123,11 +123,65 @@ struct ConnectedAt {
     tcp: Instant,
     ready: Instant,
     security: Option<Value>,
+    names: std::sync::Mutex<Arc<[String]>>,
+}
+
+// The pool copies connection extras into each response just before it
+// releases the socket. Freeze the names at that boundary. For a 204 the
+// next request can finish on another thread before the first caller
+// even starts processing the response.
+enum HeaderNames {
+    Connection(Arc<ConnectedAt>),
+    Response(Arc<[String]>),
+}
+impl Clone for HeaderNames {
+    fn clone(&self) -> Self {
+        Self::Response(match self {
+            Self::Connection(info) => info.names.lock().unwrap().clone(),
+            Self::Response(names) => names.clone(),
+        })
+    }
+}
+
+struct HttpIo {
+    socket: TokioIo<MaybeHttpsStream<Socket>>,
+    incoming: super::headers::Incoming,
+    meta: Arc<ConnectedAt>,
+}
+
+impl tokio::io::AsyncRead for HttpIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        std::task::ready!(Pin::new(&mut self.socket).poll_read(cx, buf))?;
+        if let Some(names) = self.incoming.observe(&buf.filled()[before..]) {
+            *self.meta.names.lock().unwrap() = names.into();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+impl tokio::io::AsyncWrite for HttpIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.incoming.begin();
+        Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
 }
 
 pub(in crate::browser) struct Stream {
-    socket: MaybeHttpsStream<Socket>,
-    metadata: Arc<ConnectedAt>,
+    socket: TokioIo<HttpIo>,
 }
 impl Service<Uri> for Connector {
     type Response = Stream;
@@ -147,13 +201,18 @@ impl Service<Uri> for Connector {
                 MaybeHttpsStream::Http(_) => None,
                 MaybeHttpsStream::Https(stream) => security(stream.inner().get_ref().1),
             };
+            let meta = Arc::new(ConnectedAt {
+                dns: phases.dns.get().copied(),
+                tcp: *phases.tcp.get().unwrap(),
+                ready,
+                security,
+                names: Default::default(),
+            });
             Ok(Stream {
-                socket,
-                metadata: Arc::new(ConnectedAt {
-                    dns: phases.dns.get().copied(),
-                    tcp: *phases.tcp.get().unwrap(),
-                    ready,
-                    security,
+                socket: TokioIo::new(HttpIo {
+                    socket: TokioIo::new(socket),
+                    incoming: Default::default(),
+                    meta,
                 }),
             })
         })
@@ -161,7 +220,12 @@ impl Service<Uri> for Connector {
 }
 impl Connection for Stream {
     fn connected(&self) -> Connected {
-        self.socket.connected().extra(self.metadata.clone())
+        let io = self.socket.inner();
+        io.socket
+            .inner()
+            .connected()
+            .extra(io.meta.clone())
+            .extra(HeaderNames::Connection(io.meta.clone()))
     }
 }
 
@@ -188,16 +252,25 @@ impl Write for Stream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.socket).poll_shutdown(cx)
     }
-    fn is_write_vectored(&self) -> bool {
-        self.socket.is_write_vectored()
-    }
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.socket).poll_write_vectored(cx, buf)
-    }
+}
+
+// Even identical status codes can have distinct application-specific
+// reason phrases. Only use names captured with this response.
+pub(super) fn metadata<B>(response: &hyper::Response<B>) -> (String, Vec<(String, String)>) {
+    let names = response
+        .extensions()
+        .get::<HeaderNames>()
+        .and_then(|names| match names {
+            HeaderNames::Response(raw) => Some(raw.as_ref()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let reason = response
+        .extensions()
+        .get::<hyper::ext::ReasonPhrase>()
+        .map(|r| String::from_utf8_lossy(r.as_bytes()).into_owned())
+        .unwrap_or_else(|| response.status().canonical_reason().unwrap_or("").into());
+    (reason, super::headers::ordered(response.headers(), names))
 }
 
 pub(in crate::browser) struct Hop {
