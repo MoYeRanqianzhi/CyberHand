@@ -341,6 +341,7 @@ impl Profile {
             ("locale", "set-locale", "locale"),
             ("timezoneId", "set-timezone", "timezoneId"),
             ("extraHTTPHeaders", "set-headers", "headers"),
+            ("httpCredentials", "set-http-credentials", "credentials"),
             ("userAgent", "set-user-agent", "userAgent"),
             ("javaScriptEnabled", "javascript", "enabled"),
             ("bypassCSP", "bypass-csp", "enabled"),
@@ -371,7 +372,6 @@ impl Profile {
         for (field, action, param) in [
             ("acceptDownloads", "accept-downloads", "enabled"),
             ("permissions", "grant-permissions", "permissions"),
-            ("httpCredentials", "set-http-credentials", "credentials"),
             ("storageState", "state-load", "state"),
         ] {
             if let Some(value) = self.context.get(field) {

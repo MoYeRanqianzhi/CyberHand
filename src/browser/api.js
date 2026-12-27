@@ -82,6 +82,29 @@ function __browserAPI(host) {
             state.page = makePage(state,[])
             return state
         }
+        function routing(owner,raw) {
+            owner.routeFromHAR=(har,opts)=>raw("route-from-har",typeof har==="string"?{...opts,filename:har}:{...opts,har})
+            owner.route=async(match,fn,opts={})=>{
+                if(typeof fn!=="function")throw new TypeError("Expected a route handler")
+                const rule=await raw("route",{...opts,pattern:typeof match==="function"?"**/*":pattern(match),handler:true})
+                handlers.set(rule.id,{match,fn,owner,invoke:async item=>{
+                    const req=__chTraffic(pages.get(item.tab)?.page??owner,raw)(item.request).request
+                    const answer=(decision,options)=>raw("route-answer",{ticket:item.ticket,decision,options})
+                    return __chRoute(fn,req,answer,typeof match==="function"?match:null)
+                }})
+            }
+            owner.unroute=async(match,fn)=>{
+                if(fn===undefined && typeof match!=="function")await raw("unroute",match!==undefined?{pattern:pattern(match)}:{})
+                for(const [key,item] of handlers){
+                    if(item.owner!==owner || (fn!==undefined && fn!==item.fn))continue
+                    if(match!==undefined && match!==item.match &&
+                       (!(match instanceof RegExp) || String(match)!==String(item.match)))continue
+                    if(fn!==undefined || typeof match==="function")await raw("unroute",{id:key})
+                    handlers.delete(key)
+                }
+            }
+            owner.unrouteAll=()=>owner.unroute()
+        }
         function context(key, options={}) {
             if (contexts.has(key)) return contexts.get(key)
             const members = () => Array.from(pages.values()).filter(s => s.ctx===key && !s.closed)
@@ -136,6 +159,8 @@ function __browserAPI(host) {
                 addInitScript:(fn,arg)=>wide("add-init-script",{code:init(fn,arg)}),
                 _options:options
             }
+            routing(ctx,wide)
+            ctx.setHTTPCredentials=credentials=>wide("set-http-credentials",{credentials})
             ctx._events=__chEmitter(ctx,wide,async row=>{
                 const target=bind(row.tab,key)
                 return target.page._decode(row)
@@ -267,27 +292,6 @@ function __browserAPI(host) {
                 },
                 consoleMessages:opts=>run("console",opts),pageErrors:opts=>run("page-errors",opts),
                 clearConsoleMessages:()=>run("console",{clear:true}),clearPageErrors:()=>run("page-errors",{clear:true}),
-                routeFromHAR:(har,opts)=>run("route-from-har",typeof har==="string"?{...opts,filename:har}:{...opts,har}),
-                async route(match,fn,opts={}) {
-                    if(typeof fn!=="function")throw new TypeError("Expected a route handler")
-                    const rule=await raw("route",{...opts,pattern:typeof match==="function"?"**/*":pattern(match),handler:true})
-                    handlers.set(rule.id,{match,fn,page,invoke:async item=>{
-                        const req=traffic(item.request).request
-                        const answer=(decision,options)=>raw("route-answer",{ticket:item.ticket,decision,options})
-                        return __chRoute(fn,req,answer,typeof match==="function"?match:null)
-                    }})
-                },
-                async unroute(match,fn){
-                    if(fn===undefined && typeof match!=="function")await raw("unroute",match!==undefined?{pattern:pattern(match)}:{})
-                    for(const [key,item] of handlers){
-                        if(item.page!==page || (fn!==undefined && fn!==item.fn))continue
-                        if(match!==undefined && match!==item.match &&
-                           (!(match instanceof RegExp) || String(match)!==String(item.match)))continue
-                        if(fn!==undefined || typeof match==="function")await raw("unroute",{id:key})
-                        handlers.delete(key)
-                    }
-                },
-                unrouteAll:()=>page.unroute(),
                 waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:ms+1000}),
                 waitForURL:(url,opts)=>run("wait-for-url",{...opts,url:pattern(url)}),
                 waitForFunction:(fn,arg,opts)=>run("wait-for-function",{...opts,code:typeof fn==="string"?"()=>("+fn+")":source(fn),arg:arg??null}),
@@ -305,6 +309,7 @@ function __browserAPI(host) {
                 },
                 touchscreen:{tap:(x,y)=>run("tap",{x,y})}
             }
+            routing(page,raw)
             const traffic=__chTraffic(page,raw)
             async function navigate(action,opts){
                 const data=await run(action,{...opts,response:true})

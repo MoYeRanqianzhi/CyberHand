@@ -41,6 +41,12 @@ impl Browser {
             .transpose()?;
         let mut tab = selected.unwrap_or(&self.selected).to_owned();
         let result = match action.as_str() {
+            "route"
+            | "route-answer"
+            | "route-from-har"
+            | "route-list"
+            | "unroute"
+            | "set-http-credentials" => self.routing(&tab, &action, &request).await?,
             "events" | "event-cursor" | "wait-for-event" => {
                 self.event_command(&tab, &action, &request).await?
             }
@@ -487,14 +493,7 @@ impl Page<'_> {
             "webmcp-list" | "webmcp-call" => return self.webmcp(action, p).await,
             "request-metadata" => return self.request_metadata(p).await,
             "har-save" | "har-start" | "har-stop" => return self.har(action, p).await,
-            "route"
-            | "route-answer"
-            | "route-from-har"
-            | "route-list"
-            | "unroute"
-            | "set-http-credentials" => {
-                return self.route(action, p).await;
-            }
+
             "requests" | "request" | "request-headers" | "request-body" | "response-headers"
             | "response-body" | "response-base64" | "console" | "page-errors" | "websockets" => {
                 return self.network(action, p).await;

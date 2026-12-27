@@ -32,6 +32,9 @@ impl ScriptCommands {
         self.pending
             .retain(|_, p| run.is_some_and(|id| p.run != id));
         let effects = browser.wire.state(|s| {
+            for defaults in s.defaults.values_mut() {
+                defaults.routes.release("", run);
+            }
             s.targets
                 .iter_mut()
                 .flat_map(|t| t.routes.release(&t.session, run))

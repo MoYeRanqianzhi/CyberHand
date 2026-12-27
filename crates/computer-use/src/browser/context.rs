@@ -16,6 +16,7 @@ pub(super) struct Defaults {
     commands: BTreeMap<&'static str, Value>,
     scripts: Vec<Value>,
     settings: Settings,
+    pub routes: super::route::Routes,
 }
 
 const HEADERS: &str = "Network.setExtraHTTPHeaders";
@@ -43,6 +44,16 @@ impl Defaults {
             if applicable(&target.info.kind, method) {
                 enable(method, params.clone());
             }
+        }
+        if self.routes.active()
+            && matches!(
+                target.info.kind.as_str(),
+                "page" | "iframe" | "service_worker"
+            )
+        {
+            target.routes.inherit(&self.routes);
+            enable("Fetch.enable", target.routes.enable());
+            enable("Network.setCacheDisabled", json!({"cacheDisabled":true}));
         }
         if applicable(&target.info.kind, INIT) {
             for script in &self.scripts {

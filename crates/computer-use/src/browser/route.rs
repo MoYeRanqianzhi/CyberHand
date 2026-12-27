@@ -1,18 +1,23 @@
 //! Request interception runs on the event pump. In particular a document
 //! navigation must be able to finish while the host waits for Page.load.
 //! No URL, header or HTTP response body is interpreted as host code.
-use super::{Page, actions::text, events::Effect};
+use super::{actions::text, events::Effect};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use url::Url;
 use uuid::Uuid;
 
 #[derive(Default)]
 pub(super) struct Routes {
-    rules: Vec<Rule>,
+    rules: Vec<Arc<Rule>>,
+    inherited_credentials: Option<Credentials>,
     credentials: Option<Credentials>,
     attempted: BTreeSet<String>,
     cors: BTreeMap<String, String>,
@@ -30,6 +35,7 @@ struct Paused {
     bytes: usize,
 }
 
+#[derive(Clone)]
 struct Credentials {
     origin: Option<String>,
     username: String,
@@ -38,6 +44,7 @@ struct Credentials {
 }
 
 struct Rule {
+    wide: bool,
     handler: Option<Uuid>,
     archive: Option<Archive>,
     id: Uuid,
@@ -45,7 +52,7 @@ struct Rule {
     pattern: Regex,
     resource: Option<String>,
     method: Option<String>,
-    hits: u64,
+    hits: AtomicU64,
     limit: u64,
     response: Option<Value>,
     reason: Option<&'static str>,
@@ -374,7 +381,8 @@ impl Rule {
             pattern,
             method: p["method"].as_str().map(String::from),
             resource: p["resourceType"].as_str().map(String::from),
-            hits: 0,
+            hits: AtomicU64::new(0),
+            wide: p["contextWide"] == true,
             limit,
             response,
             reason,
@@ -389,7 +397,7 @@ impl Rule {
     }
 
     fn matches(&self, p: &Value) -> bool {
-        self.hits < self.limit
+        self.hits.load(Ordering::Relaxed) < self.limit
             && self
                 .archive
                 .as_ref()
@@ -410,6 +418,7 @@ impl Rule {
     }
 
     fn describe(&self) -> Value {
+        let hits = self.hits.load(Ordering::Relaxed);
         let mode = if self.handler.is_some() {
             "handler"
         } else if self.archive.is_some() {
@@ -423,8 +432,8 @@ impl Rule {
         } else {
             "continue"
         };
-        json!({"id":self.id.to_string(),"pattern":self.source,"resourceType":self.resource,"method":self.method,"hits":self.hits,"mode":mode,
-            "remaining":(self.limit!=u64::MAX).then_some(self.limit-self.hits)})
+        json!({"id":self.id.to_string(),"pattern":self.source,"resourceType":self.resource,"method":self.method,"hits":hits,"contextWide":self.wide,"mode":mode,
+            "remaining":(self.limit!=u64::MAX).then_some(self.limit-hits)})
     }
 
     fn decision(&self, p: &Value) -> (&'static str, Value) {
@@ -475,7 +484,7 @@ impl Routes {
     // Fallback changes the next handler's view of the request, but URL
     // matching still uses the original URL. Carry forward the CDP edits
     // too, so a final continue with no options keeps earlier changes.
-    fn inherit(p: &Value, args: &mut Value) {
+    fn inherit_edits(p: &Value, args: &mut Value) {
         for key in ["headers", "url", "method", "postData"] {
             if args.get(key).is_none()
                 && let Some(value) = p["overrides"].get(key)
@@ -575,7 +584,7 @@ impl Routes {
         let network = item.request["networkId"].clone();
         let (method, mut args) = rule.decision(&item.request);
         if method == "Fetch.continueRequest" {
-            Self::inherit(&item.request, &mut args)
+            Self::inherit_edits(&item.request, &mut args)
         }
         if decision == "fallback" {
             let before = self
@@ -612,10 +621,10 @@ impl Routes {
     }
 
     pub fn active(&self) -> bool {
-        self.credentials.is_some() || !self.rules.is_empty()
+        self.credentials().is_some() || !self.rules.is_empty()
     }
     pub fn enable(&self) -> Value {
-        json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}],"handleAuthRequests":self.credentials.is_some()})
+        json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}],"handleAuthRequests":self.credentials().is_some()})
     }
 
     pub fn handle(&mut self, session: &str, method: &str, p: &Value) -> Option<Effect> {
@@ -625,7 +634,10 @@ impl Routes {
             if self.attempted.len() >= 1024 {
                 self.attempted.clear();
             }
-            let reply = if let Some(c) = &self.credentials
+            let reply = if let Some(c) = self
+                .credentials
+                .as_ref()
+                .or(self.inherited_credentials.as_ref())
                 && c.proxy == (challenge["source"] == "Proxy")
                 && c.origin.as_ref().is_none_or(|v| challenge["origin"] == *v)
                 && self.attempted.insert(id.into())
@@ -665,7 +677,7 @@ impl Routes {
         let id = p["requestId"].as_str().unwrap_or_default();
         let (command, mut args) =
             if let Some(rule) = self.rules[..before].iter_mut().rev().find(|r| r.matches(p)) {
-                rule.hits += 1;
+                rule.hits.fetch_add(1, Ordering::Relaxed);
                 if let Some(run) = rule.handler {
                     let bytes = p.to_string().len();
                     if self.paused.len() >= 64
@@ -698,128 +710,225 @@ impl Routes {
                 ("Fetch.continueRequest", json!({}))
             };
         if command == "Fetch.continueRequest" {
-            Self::inherit(p, &mut args)
+            Self::inherit_edits(p, &mut args)
         }
         args["requestId"] = json!(id);
         Some((session.to_owned(), command, args))
     }
 }
 
-impl Page<'_> {
-    pub(super) async fn route(&self, action: &str, p: &Value) -> Result<Value> {
-        let wire = &self.browser.wire;
+impl Routes {
+    /// A policy shares the immutable matching and response data. Counters
+    /// belong to the rule, while tickets and authentication attempts always
+    /// belong to a specific target.
+    pub fn inherit(&mut self, from: &Self) {
+        self.rules.retain(|r| !r.wide);
+        self.rules.splice(0..0, from.rules.iter().cloned());
+        self.inherited_credentials.clone_from(&from.credentials);
+    }
+
+    fn credentials(&self) -> Option<&Credentials> {
+        self.credentials
+            .as_ref()
+            .or(self.inherited_credentials.as_ref())
+    }
+
+    fn change(
+        &mut self,
+        action: &str,
+        p: &Value,
+        rule: Option<Arc<Rule>>,
+        credentials: Option<Credentials>,
+    ) -> Result<Value> {
+        match action {
+            "route" | "route-from-har" => {
+                let r = rule.unwrap();
+                ensure!(
+                    self.rules.len() < 256
+                        && self.rules.iter().map(|r| r.bytes).sum::<usize>() + r.bytes <= 32 << 20,
+                    "route budget exceeded"
+                );
+                let result = r.describe();
+                self.rules.push(r);
+                Ok(result)
+            }
+            "unroute" => {
+                let old = self.rules.len();
+                self.rules.retain(|r| {
+                    r.wide != (p["contextWide"] == true)
+                        || p.get("pattern").is_some_and(|v| *v != r.source)
+                        || p.get("id").is_some_and(|id| *id != r.id.to_string())
+                });
+                Ok(json!({"removed":old-self.rules.len()}))
+            }
+            "set-http-credentials" => {
+                self.credentials = credentials;
+                self.attempted.clear();
+                Ok(Value::Null)
+            }
+            _ => bail!("invalid route change"),
+        }
+    }
+}
+
+impl super::Browser {
+    pub(super) async fn routing(&self, tab: &str, action: &str, p: &Value) -> Result<Value> {
+        let wire = &self.wire;
         if action == "route-answer" {
+            let ticket = Uuid::parse_str(text(p, "ticket")?)?;
+            let run = super::callbacks::run_id(p)?;
             let effect = wire.state(|s| -> Result<_> {
                 let t = s
                     .targets
                     .iter_mut()
-                    .find(|t| t.session == self.session)
-                    .context("page closed")?;
-                let (network, effect) = t.routes.answer(&self.session, p)?;
+                    .find(|t| {
+                        t.routes
+                            .paused
+                            .iter()
+                            .any(|q| q.ticket == ticket && q.run == run)
+                    })
+                    .context("request was already handled or belongs to another run")?;
+                let (network, effect) = t.routes.answer(&t.session, p)?;
                 if let Some((_, "Fetch.fulfillRequest", args)) = &effect {
-                    s.traffic.synthetic(&self.session, &network, &args["body"]);
+                    s.traffic.synthetic(&t.session, &network, &args["body"]);
                 }
                 Ok(effect)
             })?;
-            if let Some((_, method, args)) = effect {
-                self.call(method, args).await?;
+            if let Some((session, method, args)) = effect {
+                wire.call(&session, method, args).await?;
             }
             return Ok(Value::Null);
         }
+        let wide = p["contextWide"] == true;
+        ensure!(
+            !wide || self.extension.is_none(),
+            "context routes require a browser-wide connection"
+        );
+        let context = if wide {
+            self.setting_context(tab, p)?
+        } else {
+            self.page(Some(tab))?.context_id()?
+        };
         if action == "route-list" {
-            return self.attached(|t| {
-                json!(
-                    t.routes
+            return wire.state(|s| -> Result<_> {
+                let routes = if wide {
+                    &s.defaults.entry(context).or_default().routes
+                } else {
+                    &s.targets
+                        .iter()
+                        .find(|t| t.info.id == tab)
+                        .context("page closed")?
+                        .routes
+                };
+                Ok(json!(
+                    routes
                         .rules
                         .iter()
-                        .map(Rule::describe)
+                        .map(|r| r.describe())
                         .collect::<Vec<_>>()
-                )
+                ))
             });
         }
-        let mut rule = matches!(action, "route" | "route-from-har")
+        let rule = matches!(action, "route" | "route-from-har")
             .then(|| Rule::parse(p))
-            .transpose()?;
+            .transpose()?
+            .map(Arc::new);
         let added = rule.as_ref().map(|r| r.id);
-        let mut credentials = if action == "set-http-credentials" {
+        let credentials = if action == "set-http-credentials" && !p["credentials"].is_null() {
             let options = &p["credentials"];
-            if options.is_null() {
-                None
-            } else {
-                Some(Credentials {
-                    origin: options["origin"]
-                        .as_str()
-                        .map(|v| Ok::<_, anyhow::Error>(origin(v)?.origin().ascii_serialization()))
-                        .transpose()?,
-                    username: text(options, "username")?.to_owned(),
-                    password: text(options, "password")?.to_owned(),
-                    proxy: options["proxy"] == true,
-                })
-            }
+            Some(Credentials {
+                origin: options["origin"]
+                    .as_str()
+                    .map(|v| Ok::<_, anyhow::Error>(origin(v)?.origin().ascii_serialization()))
+                    .transpose()?,
+                username: text(options, "username")?.to_owned(),
+                password: text(options, "password")?.to_owned(),
+                proxy: options["proxy"] == true,
+            })
         } else {
             None
         };
-        let (method, params, result, previous) = wire.state(|s| -> Result<_> {
-            let routes = &mut s
-                .targets
-                .iter_mut()
-                .find(|t| t.session == self.session)
-                .context("page closed")?
-                .routes;
+        // Apply rules to existing and future targets under the same lock.
+        // This prevents a popup from missing the rule or consuming a fresh
+        // count of its own. Page rules are always searched first.
+        let (result, effects, previous) = wire.state(|s| -> Result<_> {
+            let defaults = &mut s.defaults.entry(context.clone()).or_default().routes;
+            let mut result = Value::Null;
             let mut previous = None;
-            let result = match action {
-                "route" | "route-from-har" => {
-                    let r = rule.take().unwrap();
-                    ensure!(
-                        routes.rules.len() < 256
-                            && routes.rules.iter().map(|r| r.bytes).sum::<usize>() + r.bytes
-                                <= 32 << 20,
-                        "route budget exceeded"
-                    );
-                    let value = r.describe();
-                    routes.rules.push(r);
-                    value
-                }
-                "unroute" => {
-                    let old = routes.rules.len();
-                    routes.rules.retain(|r| {
-                        p.get("pattern").is_some_and(|v| *v != r.source)
-                            || p.get("id").is_some_and(|id| *id != r.id.to_string())
-                    });
-                    json!({"removed":old-routes.rules.len()})
-                }
-                _ => {
-                    previous = routes.credentials.take();
-                    routes.credentials = credentials.take();
-                    routes.attempted.clear();
-                    Value::Null
-                }
-            };
-            let (method, params) = if routes.active() {
-                ("Fetch.enable", routes.enable())
-            } else {
-                ("Fetch.disable", json!({}))
-            };
-            Ok((method, params, result, previous))
-        })?;
-        if let Err(e) = self.call(method, params).await {
-            wire.state(|s| {
-                if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
-                    if let Some(id) = added {
-                        t.routes.rules.retain(|r| r.id != id);
+            if wide {
+                previous = defaults.credentials.clone();
+                result = defaults.change(action, p, rule.clone(), credentials.clone())?;
+            }
+            let mut effects = Vec::new();
+            for t in s.targets.iter_mut().filter(|t| {
+                !t.storage_document
+                    && if wide {
+                        t.info.context == context
+                            && matches!(t.info.kind.as_str(), "page" | "iframe" | "service_worker")
+                    } else {
+                        t.info.id == tab
                     }
+            }) {
+                let routes = &mut t.routes;
+                let before = (routes.active(), routes.credentials().is_some());
+                if wide {
+                    routes.inherit(defaults);
                     if action == "set-http-credentials" {
-                        t.routes.credentials = previous;
+                        routes.attempted.clear();
                     }
+                } else {
+                    previous = routes.credentials.clone();
+                    result = routes.change(action, p, rule.clone(), credentials.clone())?;
                 }
-            });
-            return Err(e);
+                let after = (routes.active(), routes.credentials().is_some());
+                if before == after {
+                    continue;
+                }
+                let (method, params) = if after.0 {
+                    ("Fetch.enable", routes.enable())
+                } else {
+                    ("Fetch.disable", json!({}))
+                };
+                effects.push((t.session.clone(), method, params));
+                if before.0 != after.0 {
+                    effects.push((
+                        t.session.clone(),
+                        "Network.setCacheDisabled",
+                        json!({"cacheDisabled":after.0}),
+                    ));
+                }
+            }
+            Ok((result, effects, previous))
+        })?;
+        for (session, method, params) in effects {
+            if let Err(e) = wire.call(&session, method, params).await {
+                if wire.state(|s| s.find(&session).is_none()) && wide {
+                    continue;
+                }
+                wire.state(|s| {
+                    let defaults = &mut s.defaults.entry(context.clone()).or_default().routes;
+                    let undo = |routes: &mut Routes| {
+                        if let Some(id) = added {
+                            routes.rules.retain(|r| r.id != id)
+                        }
+                        if action == "set-http-credentials" {
+                            routes.credentials.clone_from(&previous)
+                        }
+                    };
+                    if wide {
+                        undo(defaults)
+                    }
+                    for t in &mut s.targets {
+                        if wide && t.info.context == context {
+                            t.routes.inherit(defaults)
+                        } else if !wide && t.info.id == tab {
+                            undo(&mut t.routes)
+                        }
+                    }
+                });
+                return Err(e);
+            }
         }
-        self.call(
-            "Network.setCacheDisabled",
-            json!({"cacheDisabled":method=="Fetch.enable"}),
-        )
-        .await?;
         Ok(result)
     }
 }

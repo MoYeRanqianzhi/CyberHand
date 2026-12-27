@@ -256,6 +256,34 @@ def check(folder, binary, server):
         }""")["result"]
         assert inheritance==["local","shared","changed","changed",[657,"early"],[657,"early"],[657,"early"],[877,None]],inheritance
         print("Context overrides, first document scripts and popup inheritance passed.")
+        rules=cli("run-code", """async page=>{
+            const ctx=await browser.newContext()
+            let count=0
+            const rule=r=>r.fulfill({contentType:"text/html",body:"<title>context-"+(++count)+"</title>"})
+            await ctx.route("**/scope",rule,{times:2})
+            const a=await ctx.newPage("/scope")
+            const titles=[await a.title()]
+            await a.route("**/scope",r=>r.fulfill({contentType:"text/html",body:"<title>page</title>"}))
+            await a.goto("/scope")
+            titles.push(await a.title())
+            await a.unrouteAll()
+            const b=await ctx.newPage("/scope")
+            titles.push(await b.title())
+            await a.goto("/scope")
+            titles.push(await a.title())
+            await ctx.route("**/scope",rule)
+            await b.route("**/scope",r=>r.fallback())
+            await b.goto("/scope")
+            titles.push(await b.title())
+            await ctx.unroute("**/scope",rule)
+            await b.goto("/scope")
+            titles.push(await b.title())
+            await ctx.close()
+            await page.bringToFront()
+            return titles
+        }""")["result"]
+        assert rules==["context-1","page","context-2","Local only","context-3","Local only"],rules
+        print("Shared context rule limits, precedence, cross-scope fallback and unroute passed.")
         simple = cli("""await expect(page).toHaveTitle("Local only")
             const buttons = await page.getByRole("button").allTextContents()
             return [buttons, await page.evaluate(()=>window.first[0])]""", entry="run")
