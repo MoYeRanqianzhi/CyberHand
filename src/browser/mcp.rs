@@ -22,6 +22,9 @@ pub(crate) struct Options {
     /// Settings name from browser.jsonc for new isolated browsers.
     #[arg(long, requires = "browser", value_name = "NAME")]
     browser_preset: Option<String>,
+    /// Print a private annotation link to host stderr instead of opening a window.
+    #[arg(long, requires = "browser")]
+    browser_review_stdio: bool,
 }
 
 // One definition drives both discovery and the closed input boundary.
@@ -42,6 +45,12 @@ const TOOLS: &[Spec] = &[
         "browser extension",
     ),
     ("sessions", "List this conversation's browsers", "", ""),
+    (
+        "annotate",
+        "Ask the user to annotate a frozen page and return the annotated PNG, accessibility tree and notes",
+        "",
+        "",
+    ),
     (
         "debug_status",
         "Inspect the current browser's script pause or pending breakpoint",
@@ -508,7 +517,7 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
 pub(crate) fn catalog() -> Vec<Value> {
     TOOLS.iter().map(|spec|{
         let name=spec.0;
-        let read=matches!(name,"snapshot"|"find"|"get_config"|"route_list"|"sessions"|"debug_status"|"webmcp_list"|"generate_locator")||name.starts_with("verify_");
+        let read=matches!(name,"snapshot"|"find"|"get_config"|"route_list"|"sessions"|"debug_status"|"webmcp_list"|"generate_locator"|"annotate")||name.starts_with("verify_");
         json!({"name":format!("browser_{name}"),"description":spec.1,
             "inputSchema":{"type":"object","additionalProperties":false,"properties":properties(spec),"required":spec.2.split_whitespace().collect::<Vec<_>>()},
             "annotations":{"readOnlyHint":read&&!spec.3.contains("filename"),"openWorldHint":true}})
@@ -750,6 +759,7 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
 
 #[derive(Clone)]
 pub(crate) struct Gateway {
+    review_stdio: bool,
     pool: Pool,
     home: PathBuf,
     root: Option<PathBuf>,
@@ -767,6 +777,7 @@ impl Gateway {
             "expected an existing browser workspace"
         );
         Ok(Self {
+            review_stdio: options.browser_review_stdio,
             pool: Pool::default(),
             home,
             root,
@@ -963,6 +974,18 @@ impl Gateway {
 
     async fn execute(&self, owner: &Controller, name: &str, p: Value) -> Result<Value> {
         let mut p = parse(name, p)?;
+        if name == "annotate" {
+            // Only a trusted host may choose how to deliver the private
+            // URL. Model arguments cannot redirect it into tool output.
+            p["annotate"] = json!(true);
+            p["noOpen"] = json!(self.review_stdio);
+            let panels = super::review::Panels::default();
+            let (panel, summary) = Box::pin(panels.start(&self.pool, owner, &p)).await?;
+            if self.review_stdio {
+                eprintln!("{}", summary["url"].as_str().unwrap());
+            }
+            return Box::pin(panel.run()).await;
+        }
         if matches!(name, "run" | "run_code_unsafe") {
             let output = self.script(owner, p).await;
             self.release(owner).await;
@@ -1053,7 +1076,8 @@ impl Gateway {
     pub async fn content(&self, owner: &Controller, name: &str, p: Value) -> Value {
         let result = self.execute(owner, name, p).await.and_then(|mut row| {
             let mut blocks = Vec::new();
-            if name == "take_screenshot" && row["result"]["base64"].is_string() {
+            if matches!(name, "take_screenshot" | "annotate") && row["result"]["base64"].is_string()
+            {
                 let data = row["result"]["base64"].take();
                 ensure!(
                     data.as_str().unwrap().len() <= 44 << 20,

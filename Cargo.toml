@@ -68,6 +68,9 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 globset = { version = "0.4", default-features = false }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 openh264 = "0.9.10"
 psychoscript = { version = "0.10.3", default-features = false, features = ["compiler"] }
 regex = "1"

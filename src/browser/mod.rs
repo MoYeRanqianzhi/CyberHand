@@ -22,6 +22,7 @@ pub(crate) mod ipc;
 pub(crate) mod mcp;
 mod profile;
 mod request;
+mod review;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Controller {
@@ -79,6 +80,7 @@ pub(crate) enum Access {
 }
 
 struct Instance {
+    control: Option<review::Control>,
     debugger: debug::Debugger,
     registration: Option<host::Registration>,
     scripts: cyberhand_computer_use::browser::ScriptCommands,
@@ -175,7 +177,9 @@ impl Pool {
         {
             instance.scripts.release(&instance.browser, run);
             instance.debugger.release(run);
-            instance.browser.release_input();
+            if !instance.human_control() {
+                instance.browser.release_input();
+            }
         }
     }
     fn list(&self, controller: &Controller, all: bool) -> Value {
@@ -380,6 +384,7 @@ impl Pool {
             }
             let debugger = debug::Debugger::default();
             *state = Some(Instance {
+                control: None,
                 scripts: Default::default(),
                 registration: self.1.as_ref().map(|directory| {
                     directory.register(
@@ -436,6 +441,13 @@ impl Pool {
                 "wrong or expired browser instance. List sessions again"
             );
         }
+        ensure!(
+            matches!(
+                action.as_str(),
+                "info" | "tab-list" | "debug-status" | "close" | "detach"
+            ) || !entry.human_control(),
+            "browser is under human control. Release it in the dashboard before continuing"
+        );
         if matches!(
             action.as_str(),
             "debug-status"
@@ -463,8 +475,9 @@ impl Pool {
             drop(state);
             wait.resume().await?;
             state = slot.lock().await;
-            let live = state.as_ref().context("paused browser was closed")?;
+            let live = state.as_mut().context("paused browser was closed")?;
             ensure!(live.browser.id() == id, "paused browser was replaced");
+            ensure!(!live.human_control(), "browser is under human control");
             if action == "pause" {
                 return Ok(
                     json!({"browserId":id,"controller":live.label,"session":name,"tab":tab,"result":null}),

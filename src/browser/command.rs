@@ -29,6 +29,7 @@ pub(crate) const HELP: &str = r##"Examples
   ch browser call '{"action":"snapshot","interactive":true}'
 
 Session      open [URL]  attach  list [--all]  info  get-config  close  detach  close-all
+Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  show --kill
              --headed  --persistent  --profile=DIR  --config=FILE  --idle-timeout=MS
              --browser-id=ID rejects a session that has since been replaced
 Pages        goto URL  go-back  go-forward  reload  title  url  content  set-content HTML
@@ -177,7 +178,7 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
         }
         "index" | "depth" | "limit" | "timeout" | "width" | "height" | "idleTimeout" | "delay"
         | "after" | "waitMs" | "quality" | "steps" | "ms" | "clickCount" | "status" | "fps"
-        | "duration" | "times" => {
+        | "duration" | "times" | "port" => {
             json!(raw.parse::<u64>()?)
         }
         "params" | "stateJson" | "headers" | "modifiers" | "arg" | "fields" | "init"
@@ -320,6 +321,8 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "cursor"
                     | "raw"
                     | "annotate"
+                    | "kill"
+                    | "noOpen"
                     | "step"
                     | "json"
             );
@@ -472,6 +475,16 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
     if action == "screenshot" && p["hires"] != true && p.get("scale").is_none() {
         p["scale"] = json!("css");
     }
+    if action == "show" {
+        ensure!(
+            p["annotate"] == true || p.get("filename").is_none(),
+            "--filename requires --annotate"
+        );
+        ensure!(
+            p["kill"] != true || p["annotate"] != true,
+            "choose --kill or --annotate"
+        );
+    }
     if action == "tracing-start" {
         let obj = p.as_object_mut().unwrap();
         obj.entry("screenshots").or_insert(json!(true));
@@ -496,17 +509,18 @@ pub(crate) fn deliver(
     action: &str,
     base64: bool,
 ) -> Result<()> {
-    let artifact = matches!(
-        action,
-        "screenshot"
-            | "pdf"
-            | "video-stop"
-            | "page-video-save"
-            | "tracing-stop"
-            | "tracing-stop-chunk"
-            | "response-body"
-            | "download-save"
-    );
+    let artifact = (action == "show" && out["result"]["base64"].is_string())
+        || matches!(
+            action,
+            "screenshot"
+                | "pdf"
+                | "video-stop"
+                | "page-video-save"
+                | "tracing-stop"
+                | "tracing-stop-chunk"
+                | "response-body"
+                | "download-save"
+        );
     if artifact && (out["result"].is_null() || out["result"]["pending"] == true) {
         return Ok(());
     }
@@ -572,6 +586,11 @@ pub(crate) fn deliver(
         file.keep()?.1
     };
     let mut receipt = json!({"path":dest,"bytes":bytes.len(),"mime":mime});
+    if action == "show" {
+        for key in ["snapshot", "annotations", "notes"] {
+            receipt[key] = out["result"][key].take();
+        }
+    }
     if action == "recording-stop" {
         for key in ["inputs", "actions", "truncated"] {
             receipt[key] = out["result"][key].take();

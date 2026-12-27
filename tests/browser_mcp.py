@@ -11,12 +11,13 @@ import time
 import zipfile
 from http.server import ThreadingHTTPServer
 from browser import Page
+from browser_review import Review
 
 
 def exercise(binary, root, origin, *options):
     env = dict(os.environ, PATH="", CYBERHAND_HOME=str(root))
     with subprocess.Popen([binary, "mcp", *options], env=env, cwd=root,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         def send(method, params, number=None):
             row = dict(jsonrpc="2.0", method=method, params=params)
             if number is not None:
@@ -90,6 +91,32 @@ def exercise(binary, root, origin, *options):
         second = browser("navigate", "b", url=origin+"/other")
         assert (main["browserId"] != second["browserId"]
                 and main["controller"] != second["controller"])
+        # The link is delivered only to the host on stderr. The tool
+        # neither accepts a target web server nor returns the private URL.
+        assert "browser_annotate" in names
+        browser("annotate",browserId=second["browserId"],fail=True)
+        browser("annotate",noOpen=True,fail=True)
+        for number in (601,602):
+            send("tools/call",{"name":"browser_annotate","arguments":{"timeout":15000},
+                               "_meta":{"threadId":"a"}},number)
+            panel=Review(process.stderr.readline().decode().strip())
+            image=panel.call("list")
+            assert image["browserId"]==main["browserId"] and image["annotate"]
+            assert browser("evaluate","b",function="()=>location.pathname")["result"]=="/other"
+            if number==601:
+                send("notifications/cancelled",{"requestId":number})
+                assert browser("evaluate",function="()=>location.pathname")["result"]=="/main"
+            else:
+                panel.call("submit",annotations=[dict(type="arrow",points=[[43,77],[111,128]])],notes="Check here")
+                answer=read(number)["result"]
+                assert not answer["isError"] and panel.url.fragment not in json.dumps(answer)
+                png,caption=answer["content"]
+                assert png["type"]=="image" and png["mimeType"]=="image/png" and png["data"]!=image["base64"]
+                report=json.loads(caption["text"])["result"]
+                assert report["notes"]=="Check here" and report["annotations"][0]["type"]=="arrow"
+                assert report["snapshot"]["nodes"] and "base64" not in report
+            panel.closed()
+        print("Review delivery, annotated image, isolated conversation and cancellation passed.")
         assert browser("run",code='await page.request.get(args.origin+"/api-login");return await page.evaluate(()=>document.cookie)',args={"origin":origin})["result"]=="other=two"
         assert browser("evaluate","b",function="()=>document.cookie")["result"]==""
         browser("run",code="await page.request.clearCookies()")
@@ -328,7 +355,7 @@ if __name__ == "__main__":
                 (root / "browser.json").write_text(json.dumps(
                     {"presets": {"testing": {"executable": os.environ["CH_TEST_BROWSER"]}}}))
                 exercise(executable, root, url)
-                args = ["--browser", "--browser-preset", "testing"]
+                args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
                 exercise(executable, root, url, *args)
                 exercise(executable, root, url, *args, "--browser-root", str(root / "workspace"))
         finally:

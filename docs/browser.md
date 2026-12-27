@@ -125,6 +125,22 @@ ch browser -s work run-code --filename=checkout.js
 
 Harness 的 `/tasks` 支持继续、单步和停止。命令行用 `chh tasks` 查看浏览器的 `id` 和 `debug.pauseId`，再用 `chh browser-resume 实例UUID 暂停UUID [--step]`。MCP 从同一对话并发发送 `browser_debug_status`、`browser_resume`。恢复工具可传 `pauseId`，再按需选用 `step` 或 `location`。
 
+### 人工接管与批注
+
+`ch browser show` 在新的临时浏览器里打开当前 CLI 控制者的会话网格。指定 `-s work` 可锁定这次打开的实例。同名会话重开后，旧面板无法操作新实例。选择卡片和标签，点击画面即可接管键鼠。按 Escape 或切出窗口释放。接管期间该实例会拒绝自动操作，建议先用「Pause next」在下一次脚本调用前暂停。释放后可在面板上单步或继续。
+
+```sh
+ch browser --controller review -s work show
+ch browser --controller review -s work show --annotate --filename=feedback.png
+ch browser --controller review show --kill
+```
+
+`show --annotate` 冻结当前标签的截图和无障碍树，等待你画框、加箭头或写意见。提交后返回带批注的 PNG、结构化标记、文字和原始无障碍树。只使用批注链接无法操作页面。加 `--timeout=毫秒` 可限制等待时间。关闭窗口或取消不会提交意见。`show --kill` 仅停止本控制者的审阅界面，可加 `--review-id=UUID` 选择一个。
+
+面板仅在本机回环地址提供服务。`show --no-open` 返回私有链接，`show --port=端口` 在前台等待并将链接写到标准错误。批注模式使用 `--no-open` 时也写到标准错误。不要把链接发给网页、模型或无关人员。30 分钟没有有效请求时服务自动关闭。
+
+启用了 `mcp --browser` 的客户端可用 `browser_annotate` 请求人工批注。无图形界面的宿主可在启动时加 `--browser-review-stdio`，从私有标准错误读取本地链接。取消 MCP 请求会让链接失效。
+
 ### 录制和回放
 
 在需要演示的标签上执行 `recording-start`，操作页面后用 `recording-read` 检查步骤。用 `recording-stop` 获取页面函数，或指定一个新文件保存。录制会忽略网页合成的点击，浏览器接收的自动化输入也会被录入。脚本中的 `page.recording.start()`、`read()`、`stop()` 也使用这一机制，脚本启动的录制最迟在该次运行结束时释放。

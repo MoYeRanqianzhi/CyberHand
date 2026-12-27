@@ -1,7 +1,7 @@
 //! One authenticated local connection per browser command. Closing the
 //! pipe cancels the command. Different browser instances are independent,
 //! including during a slow navigation or a pending approval in the UI.
-use super::{Access, Controller, Pool};
+use super::{Access, Controller, Pool, review::Panels};
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_computer_use::ipc::LocalListener;
 use serde_json::{Value, json};
@@ -43,7 +43,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Channel for T {}
 async fn connect(home: &Path, p: &Value) -> Result<Option<Box<dyn Channel>>> {
     let mut pipe = LocalListener::connect(home, CHANNEL).await?;
     if pipe.is_none() {
-        if p["action"] == "list" || p["action"] == "close-all" {
+        if p["action"] == "list"
+            || p["action"] == "close-all"
+            || (p["action"] == "show" && p["kill"] == true)
+        {
             return Ok(None);
         }
         ensure!(
@@ -74,6 +77,9 @@ async fn connect(home: &Path, p: &Value) -> Result<Option<Box<dyn Channel>>> {
 
 pub(crate) async fn call(home: &Path, p: Value, owner: &Controller) -> Result<Value> {
     let Some(mut pipe) = connect(home, &p).await? else {
+        if p["action"] == "show" {
+            return Ok(json!({"result":{"stopped":0}}));
+        }
         return Ok(json!({"sessions":[]}));
     };
     request(&mut pipe, p, Access::Direct, owner).await
@@ -85,7 +91,8 @@ async fn request(
     access: Access,
     owner: &Controller,
 ) -> Result<Value> {
-    let interactive = p.get("_site").is_some();
+    let review = access == Access::Direct && p["action"] == "show";
+    let interactive = p.get("_site").is_some() || review;
     let mut envelope = json!({"owner":owner,"direct":access==Access::Direct});
     envelope["request"] = p;
     timeout(Duration::from_secs(10), send(pipe, &envelope, REQUEST)).await??;
@@ -96,6 +103,10 @@ async fn request(
     } else {
         timeout(Duration::from_secs(360), receive(pipe, RESPONSE)).await??
     };
+    if review && let Some(link) = response["review"].as_str() {
+        eprintln!("{link}");
+        response = receive(pipe, RESPONSE).await?;
+    }
     if let Some(error) = response["error"].as_str() {
         bail!("{error}")
     }
@@ -176,6 +187,7 @@ async fn exchange(
     mut pipe: impl AsyncWrite + AsyncRead + Unpin,
     home: &Path,
     pool: Pool,
+    panels: Panels,
 ) -> Result<()> {
     let mut envelope = timeout(Duration::from_secs(10), receive(&mut pipe, REQUEST)).await??;
     let owner: Controller = serde_json::from_value(envelope["owner"].take())?;
@@ -205,10 +217,32 @@ async fn exchange(
                 );
                 scripts.insert(name, run);
             }
+            // A human review is available only to the local CLI. The
+            // script pipe never receives a review URL or an input lease.
+            let foreground=access==Access::Direct && p["action"]=="show" && p["kill"]!=true;
+            let panel=if foreground {
+                match panels.start(&pool,&owner,&p).await {
+                    Err(e)=>return send(&mut pipe,&json!({"error":format!("{e:#}")}),RESPONSE).await,
+                    Ok((panel,summary))=>{
+                        if p["annotate"]!=true && p.get("port").is_none(){
+                            tokio::task::spawn_local(async move {let _=panel.run().await;});
+                            return send(&mut pipe,&json!({"reply":{"result":summary}}),RESPONSE).await
+                        }
+                        if p["noOpen"]==true || p.get("port").is_some(){
+                            send(&mut pipe,&json!({"review":summary["url"]}),RESPONSE).await?;
+                        }
+                        Some(panel)
+                    }
+                }
+            }else{None};
             let mut response = tokio::select! {
                 biased;
                 _=pipe.read_u8()=>return Ok(()),
-                result=pool.call(home,&owner,access,p)=>{
+                result=async {
+                    if let Some(panel)=panel {Box::pin(panel.run()).await}
+                    else if p["action"]=="show" && access==Access::Direct {panels.stop(&owner,&p).await}
+                    else {pool.call(home,&owner,access,p).await}
+                }=>{
                     match result{
                         Ok(value)=>{let mut reply=json!({});reply["reply"]=value;reply}
                         Err(e)=>json!({"error":format!("{e:#}")}),
@@ -246,15 +280,18 @@ pub(crate) async fn serve() -> Result<()> {
     local.run_until(async move {
         let mut tasks=JoinSet::new();
         let pool=Pool::default();
+        let panels=Panels::default();
         loop {
-            let empty=pool.empty()&&tasks.is_empty();
+            let empty=pool.empty()&&tasks.is_empty()&&panels.empty();
             let idle=if empty {Some(Instant::now()+Duration::from_secs(4))}else{pool.deadline()};
             tokio::select! {
                 Ok(pipe)=listener.accept(), if tasks.len()<64=>{
                     let pool=pool.clone();
                     let home=home.clone();
-                    tasks.spawn_local(async move{let _=exchange(pipe,&home,pool).await;});
+                    let panels=panels.clone();
+                    tasks.spawn_local(async move{let _=exchange(pipe,&home,pool,panels).await;});
                 }
+                _=panels.changed.notified()=>pool.reap().await,
                 _=tasks.join_next(),if !tasks.is_empty()=>{pool.reap().await;}
                 _=async {if let Some(deadline)=idle{sleep_until(deadline).await}else{std::future::pending::<()>().await}}=>{
                     if empty {return Ok(())}

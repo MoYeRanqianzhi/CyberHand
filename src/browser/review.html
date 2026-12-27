@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CyberHand · Browser review</title>
+<link rel="stylesheet" href="/review.css">
+<script src="/review.js" defer></script>
+</head>
+<body>
+<header>
+  <button id="home" hidden>← Sessions</button>
+  <strong>CyberHand</strong>
+  <span id="owner"></span>
+  <span class="spacer"></span>
+  <span id="status" role="status">Connecting…</span>
+  <button id="exit">Close review</button>
+</header>
+<main>
+  <section id="overview" hidden>
+    <div class="intro"><h1>Browser sessions</h1><span id="count"></span></div>
+    <div id="grid"></div>
+  </section>
+  <section id="detail" hidden>
+    <div id="tabs" class="bar" role="group" aria-label="Choose a tab"></div>
+    <form id="navigation" class="bar">
+      <button type="button" data-nav="go-back" aria-label="Back">←</button>
+      <button type="button" data-nav="go-forward" aria-label="Forward">→</button>
+      <button type="button" data-nav="reload" aria-label="Reload">↻</button>
+      <input id="address" type="url" autocomplete="off" spellcheck="false" aria-label="Address" required>
+      <button type="submit">Go</button>
+      <button type="button" id="control" class="primary">Take control</button>
+    </form>
+    <div id="debug" class="bar">
+      <span id="position"></span>
+      <span class="spacer"></span>
+      <button data-debug="pause-next">Pause next</button>
+      <button data-debug="step-over">Step over</button>
+      <button data-debug="resume">Resume</button>
+      <button id="close" class="danger">Close session</button>
+    </div>
+    <div id="live" class="surface">
+      <img id="screen" alt="Remote page" tabindex="0" draggable="false">
+    </div>
+    <footer id="hint">Click inside the page to take control. Press Escape to release.</footer>
+  </section>
+  <section id="annotate" hidden>
+    <div class="bar" id="tools" role="group" aria-label="Drawing tools">
+      <button data-tool="rect" aria-pressed="true">Rectangle</button>
+      <button data-tool="ellipse">Ellipse</button>
+      <button data-tool="arrow">Arrow</button>
+      <button data-tool="path">Pen</button>
+      <button data-tool="text">Text</button>
+      <input id="color" aria-label="Ink color" type="color" value="#e33a48">
+      <button id="undo" disabled>Undo</button>
+      <button id="redo" disabled>Redo</button>
+      <span class="spacer"></span>
+      <button id="submit" class="primary">Submit review</button>
+    </div>
+    <div class="surface"><canvas id="drawing" aria-label="Draw on the frozen screenshot"></canvas></div>
+    <label id="feedback">Notes<textarea id="notes" rows="2" maxlength="2048" placeholder="What should change?"></textarea></label>
+  </section>
+</main>
+<template id="card">
+  <button class="card">
+    <span class="bar"><b></b><span class="spacer"></span><small></small></span>
+    <img alt="Page preview" draggable="false">
+    <strong></strong>
+    <span class="url"></span>
+  </button>
+</template>
+</body>
+</html>
