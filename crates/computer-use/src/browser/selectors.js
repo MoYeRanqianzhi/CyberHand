@@ -108,6 +108,14 @@ function (steps, operation, options, ...refs) {
   }
   function query(root,step) {
     const {by,value:v,options:opt={}}=step
+    if(by==="custom"){
+      const engine=refs[step.engine]
+      if(typeof engine?.queryAll!=="function")throw Error("A selector engine needs queryAll(root, selector)")
+      const matches=Array.from(engine.queryAll(root,v))
+      for(const node of matches)if(node?.nodeType!==1 || node.ownerDocument!==document)
+        throw Error("Selector engines must return elements from the current document")
+      return matches
+    }
     if (by==="ref") {
       const node=refs[v]
       if (!node || !node.isConnected) throw new Error("Stale element reference")
@@ -138,7 +146,10 @@ function (steps, operation, options, ...refs) {
         return elements.filter(el=>contains(el)&&!Array.from(el.children).some(contains))
       }
       case "label": return elements.filter(el=>(el.labels?.length || el.hasAttribute("aria-labelledby") || el.hasAttribute("aria-label")) && match(label(el),v,opt.exact))
-      case "testId": return elements.filter(el=>match(el.getAttribute(opt.attribute||"data-testid"),v,true))
+      case "testId": {
+        const names=(opt.attribute||"data-testid").split(",").map(name=>name.trim())
+        return elements.filter(el=>names.some(name=>match(el.getAttribute(name),v,true)))
+      }
       case "altText": case "placeholder": case "title": return elements.filter(el=>match(el.getAttribute(by==="altText"?"alt":by),v,opt.exact))
       default: throw new Error("Unknown selector type: "+by)
     }

@@ -333,7 +333,21 @@ await marks.dispose()
 return values
 ```
 
-测试 ID 属性只影响本次脚本或工作流中之后创建的 `getByTestId()` 定位器。用 `locator.hideHighlight()` 清除匹配元素的高亮，或用 `page.hideHighlight()` 清除当前文档中的全部高亮。释放旧句柄会保留后来覆盖在同一元素上的新标记。
+测试 ID 属性只影响本次脚本或工作流中之后创建的 `getByTestId()` 定位器。用 `selectors.setTestIdAttribute("data-qa,data-test")` 同时匹配两个属性。用 `locator.hideHighlight()` 清除匹配元素的高亮，或用 `page.hideHighlight()` 清除当前文档中的全部高亮。释放旧句柄会保留后来覆盖在同一元素上的新标记。
+
+注册的选择器引擎只在当前脚本或工作流中生效。工厂在浏览器里执行，不能引用脚本外层变量。默认可以读取页面自己的 JavaScript 对象，`contentScript: true` 选择隔离环境。混合使用两种引擎的同一条定位器会在页面环境求值。引擎可保留同一文档内的状态，导航后重新创建。
+
+```js
+await selectors.register("field", () => ({
+    queryAll(root, key) {
+        return Array.from(root.querySelectorAll("[data-field]"))
+            .filter(el => el.dataset.field === key)
+    }
+}), {contentScript: true})
+await page.locator("field=email").fill("buyer@example.org")
+```
+
+也可以传入工厂源码、`{content: source}` 或 `{path: "selector.js"}`。文件必须在已授权目录内。只注册可信代码，选择器参数会作为独立的文本传递。
 
 ### 断点、单步和恢复
 

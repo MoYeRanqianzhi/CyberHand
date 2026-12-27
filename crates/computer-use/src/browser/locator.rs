@@ -11,6 +11,13 @@ use tokio::time::{Instant, sleep};
 
 const QUERY: &str = include_str!("selectors.js");
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SelectorSource {
+    pub code: String,
+    pub content_script: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Locator(Vec<Value>);
@@ -188,7 +195,8 @@ impl<'b> Page<'b> {
         options: &Value,
     ) -> Result<Value> {
         let mut steps = locator.0.clone();
-        let world = self.world(false).await?;
+        let mut main = false;
+        let mut references = vec![];
         let group = Group {
             page: self,
             name: uuid::Uuid::new_v4().to_string(),
@@ -229,7 +237,33 @@ impl<'b> Page<'b> {
                 }
                 _ => {}
             }
-            if step["by"] == "ref" || step["by"] == "handle" {
+            if step["by"] == "custom" {
+                let name = step["engine"]
+                    .as_str()
+                    .context("expected selector engine")?;
+                let source = self
+                    .engines
+                    .as_ref()
+                    .and_then(|engines| engines.get(name))
+                    .context("unregistered selector engine")?;
+                main |= !source.content_script;
+                references.push(step);
+            } else if step["by"] == "ref" || step["by"] == "handle" {
+                references.push(step);
+            }
+        }
+        // The complete composite must run atomically in a single world.
+        // Only an explicit page-world factory moves it out of isolation.
+        let world = self.world(main).await?;
+        for step in references {
+            if step["by"] == "custom" {
+                let name = step["engine"].as_str().unwrap();
+                let engine = self
+                    .selector_engine(world, name, &self.engines.as_ref().unwrap()[name])
+                    .await?;
+                step["engine"] = json!(args.len() - 3);
+                args.push(engine);
+            } else {
                 let name = step["value"]
                     .as_str()
                     .context("expected snapshot reference")?;

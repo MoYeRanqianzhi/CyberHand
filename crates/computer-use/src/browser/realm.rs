@@ -350,6 +350,7 @@ impl<'a> Page<'a> {
             .context("owner page closed")?;
         let mut page = self.browser.page(Some(&root))?;
         page.run = self.run;
+        page.engines = self.engines.clone();
         for key in path.into_iter().rev() {
             let backend = page.owner_backend(key).await?;
             let group = super::locator::Group {

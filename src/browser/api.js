@@ -29,11 +29,51 @@ function __browserAPI(host,delay=__chDelay) {
     // Each run and workflow has its own selector configuration. A
     // retained locator keeps the attribute it was constructed with.
     let testIdAttribute="data-testid"
+    const registered=new Map()
     const selectors={
+        async register(name,factory,{contentScript=false}={}){
+            if(typeof name!=="string" || !/^[a-zA-Z0-9_]+$/.test(name))
+                throw new TypeError("Invalid selector engine name")
+            if(registered.has(name) || ["css","text","xpath","id","role","nth","visible","internal","control","has","hasnot",
+                "leftof","rightof","above","below","near","react","vue","_react","_vue"].includes(name))
+                throw new Error("Selector engine already registered or reserved: "+name)
+            let code
+            if(typeof factory==="function" || typeof factory==="string")code=source(factory)
+            else if(factory?.path!==undefined){
+                if(factory.content!==undefined)throw new TypeError("Choose a selector script path or content")
+                const row=await host({action:"selector-source",filename:factory.path})
+                code=row.result
+            }else code=factory?.content
+            if(typeof code!=="string" || !code.trim())throw new TypeError("Expected a selector factory")
+            if(registered.has(name))throw new Error("Selector engine already registered: "+name)
+            registered.set(name,{code,contentScript:!!contentScript})
+        },
         setTestIdAttribute(name){
-            if(typeof name!=="string"||!name||/[\s"'<>/=]/.test(name))
+            const names=typeof name==="string"?name.split(",").map(v=>v.trim()):[]
+            if(!names.length || names.some(n=>!n || /[\s"'<>/=]/.test(n)))
                 throw new TypeError("Expected a test ID attribute name")
-            testIdAttribute=name
+            testIdAttribute=names.join(",")
+        }
+    }
+    // Resolve factories only for registered steps. Never infer code from
+    // a selector string, DOM property or serialized locator supplied by a page.
+    function withEngines(options){
+        if(!registered.size)return
+        const paths=[options.target,options.to,...(options.frames||[])]
+        const used=new Map()
+        for(const path of paths){
+            if(!Array.isArray(path))continue
+            for(const step of path){
+                if(step.by==="custom"){
+                    if(!registered.has(step.engine))throw new Error("Unregistered selector engine")
+                    used.set(step.engine,registered.get(step.engine))
+                }else if(["and","or","within"].includes(step.by))paths.push(step.value)
+                else if(step.by==="filter")paths.push(step.value.has,step.value.hasNot)
+            }
+        }
+        if(used.size){
+            options._selectorEngines=Object.fromEntries(used)
+            options._handles=true
         }
     }
     function pageError(data) {
@@ -100,6 +140,7 @@ function __browserAPI(host,delay=__chDelay) {
         }
         async function send(action, params = {}, overlays) {
             const options = {...params, action, _realms:true}
+            withEngines(options)
             if(action==="handle-eval" || action==="handle-wait")options._cooperative=true
             if(action.startsWith("handle-"))usedHandles=true
             if(usedHandles)options._handles=true
@@ -411,6 +452,8 @@ function __browserAPI(host,delay=__chDelay) {
                 }
                 if (Array.isArray(selector)) return selector
                 if (typeof selector!=="string") throw new TypeError("Expected a selector or locator")
+                const attr=/^([a-zA-Z0-9_]+)=/.exec(selector)
+                if(attr && registered.has(attr[1]))return [{by:"custom",engine:attr[1],value:selector.slice(attr[0].length)}]
                 if (/^e[0-9a-f]{8}_[0-9]+$/.test(selector)) return [{by:"ref",value:selector}]
                 for (const [prefix,by] of [["xpath=","xpath"],["text=","text"],["css=","css"],["data-testid=","testId"]])
                     if (selector.startsWith(prefix)) return [{by,value:selector.slice(prefix.length)}]

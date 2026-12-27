@@ -387,6 +387,15 @@ impl Pool {
         if action == "devices" {
             return profile::device_info(&p);
         }
+        // Registration can precede browser startup. File authorization
+        // and UTF-8 validation happen at the host workspace boundary.
+        if action == "selector-source" {
+            ensure!(
+                access == Access::HostTool && p.get("_site").is_some(),
+                "selector files require script file access"
+            );
+            return Ok(json!({"result":p["code"]}));
+        }
         if action == "list" {
             return Ok(self.list(owner, access == Access::Direct && p["all"] == true));
         }

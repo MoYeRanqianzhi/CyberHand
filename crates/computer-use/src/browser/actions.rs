@@ -164,6 +164,13 @@ impl Browser {
                 let mut page = self.page(Some(&tab))?;
                 if request.get("_script").is_some() {
                     page.run = Some(super::callbacks::run_id(&request)?);
+                    // Keep executable factories separate from the plain
+                    // selector steps and from options visible to the page.
+                    if let Some(sources) =
+                        request.as_object_mut().unwrap().remove("_selectorEngines")
+                    {
+                        page.engines = Some(std::sync::Arc::new(serde_json::from_value(sources)?));
+                    }
                 }
                 if let Some(id) = request["worker"].as_str() {
                     ensure!(

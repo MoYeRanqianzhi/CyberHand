@@ -23,15 +23,22 @@ pub(super) struct Remote {
 #[derive(Default)]
 pub(super) struct Handles {
     objects: HashMap<Uuid, Remote>,
+    // One instance per interpreter, world and registration. Using a
+    // remote reference keeps mutable factory state out of page globals.
+    engines: HashMap<(Uuid, i64, String), Value>,
     groups: HashSet<Uuid>,
 }
 
 impl Handles {
     pub fn clear(&mut self, world: Option<i64>) {
+        self.engines
+            .retain(|(_, w, _), _| world.is_some_and(|id| *w != id));
         self.objects
             .retain(|_, r| world.is_some_and(|w| r.world != w))
     }
     pub fn release(&mut self, session: &str, run: Option<Uuid>) -> Vec<Effect> {
+        self.engines
+            .retain(|(owner, _, _), _| run.is_some_and(|id| *owner != id));
         self.objects
             .retain(|_, r| run.is_some_and(|id| r.run != id));
         let mut commands = Vec::new();
@@ -63,6 +70,56 @@ fn argument(data: &Value) -> Value {
 }
 
 impl Page<'_> {
+    pub(super) async fn selector_engine(
+        &self,
+        world: i64,
+        name: &str,
+        source: &super::locator::SelectorSource,
+    ) -> Result<Value> {
+        let run = self
+            .run
+            .context("selector engines require a running script")?;
+        let key = (run, world, name.to_owned());
+        if let Some(arg) = self.attached(|t| t.handles.engines.get(&key).cloned())? {
+            return Ok(arg);
+        }
+        self.register_group(run)?;
+        ensure!(
+            self.attached(|t| t.handles.engines.len())? < 512,
+            "too many selector engines in this tab"
+        );
+        // Only the explicitly registered script is executable. The
+        // selector body is always a separate argument to the query.
+        let code = source.code.trim().trim_end_matches(';');
+        let factory = format!(
+            "function(){{const engine=({code}\n); return typeof engine==='function'?engine():engine}}"
+        );
+        let reply = self
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "executionContextId":world, "functionDeclaration":factory,
+                    "objectGroup":run.to_string(),"returnByValue":false,"awaitPromise":true
+                }),
+            )
+            .await?;
+        if reply.get("exceptionDetails").is_some() {
+            return value(reply);
+        }
+        let data = &reply["result"];
+        ensure!(
+            data["objectId"].is_string(),
+            "selector factory must return an object"
+        );
+        let arg = argument(data);
+        self.browser.wire.state(|s| {
+            if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
+                t.handles.engines.insert(key, arg.clone());
+            }
+        });
+        Ok(arg)
+    }
+
     pub(super) async fn remote(&self, id: &str) -> Result<Remote> {
         let id = Uuid::parse_str(id)?;
         let remote = self
@@ -133,6 +190,22 @@ impl Page<'_> {
         Ok(object["object"].clone())
     }
 
+    fn register_group(&self, run: Uuid) -> Result<()> {
+        self.browser.wire.state(|s| {
+            let t = s
+                .targets
+                .iter_mut()
+                .find(|t| t.session == self.session)
+                .context("page closed")?;
+            ensure!(
+                t.handles.groups.len() < 128 || t.handles.groups.contains(&run),
+                "too many handle owners"
+            );
+            t.handles.groups.insert(run);
+            Ok(())
+        })
+    }
+
     pub(super) async fn handle(&self, action: &str, p: &Value) -> Result<Value> {
         let run = self.run.context("handles require a running script")?;
         let group = run.to_string();
@@ -158,19 +231,7 @@ impl Page<'_> {
             return Ok(Value::Null);
         }
         let world = self.world(true).await?;
-        self.browser.wire.state(|s| -> Result<_> {
-            let t = s
-                .targets
-                .iter_mut()
-                .find(|t| t.session == self.session)
-                .context("page closed")?;
-            ensure!(
-                t.handles.groups.len() < 128 || t.handles.groups.contains(&run),
-                "too many handle owners"
-            );
-            t.handles.groups.insert(run);
-            Ok(())
-        })?;
+        self.register_group(run)?;
         let owner = if p.get("handle").is_some() {
             Some(self.remote(text(p, "handle")?).await?)
         } else {

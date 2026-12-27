@@ -2267,6 +2267,68 @@ def check_locator_handlers(cli):
     print("Handler deadlines, pending promises, detached frames and tab ownership passed.")
 
 
+def check_selector_engines(cli, root):
+    """Keep selector source, lookup arguments and mutable document state separate."""
+    code=r"""async page=>{
+        const txt="a 'b\"() / \\\\ ;"
+        const make=()=>({
+            queryAll(root,text) {
+                return Array.from(root.querySelectorAll("[data-key]")).filter(el=>el.dataset.key===text)
+            }
+        })
+        await selectors.register("key",make)
+        await selectors.register("pageOnly",()=>({
+            queryAll(root,selector){return window.marker===37?root.querySelectorAll(selector):[]}
+        }))
+        await selectors.register("isolated",()=>({
+            queryAll(root,selector){return window.marker===undefined?root.querySelectorAll(selector):[]}
+        }),{contentScript:true})
+        await selectors.register("file",{path:"probe-selector.js"})
+        await selectors.register("changing",{content:'{queryAll(root,q){const a=root.querySelectorAll(q);queueMicrotask(()=>a[0].textContent="changed");return a}}'})
+        let errors=0
+        for(const name of ["css","x y","key","_react"]){
+            try{await selectors.register(name,make)}catch(e){errors++}
+        }
+        const p=await page.context().newPage("/select")
+        await p.setContent('<main><button data-a="a">Pay</button><button data-b="b">Cancel</button></main><p>original</p><iframe srcdoc="<button>More</button>"></iframe>')
+        await p.evaluate(key=>{
+            window.marker=37
+            const button=document.querySelector("button")
+            button.dataset.key=key
+            button.onclick=()=>document.querySelector("main").dataset.chosen="ok"
+        },txt)
+        selectors.setTestIdAttribute("data-a, data-b")
+        await expect(p.getByTestId(/[ab]/)).toHaveCount(2)
+        const button=p.locator("key="+txt)
+        await button.click()
+        await expect(p.locator("main").filter({has:button})).toHaveAttribute("data-chosen","ok")
+        await expect(p.locator("pageOnly=button").and(button)).toHaveText("Pay")
+        await expect(p.locator("isolated=main").getByText("Cancel")).toHaveCount(1)
+        await expect(p.frameLocator("file=iframe").locator("file=button")).toHaveText("More")
+        await expect(p.locator("file=main").locator("file=button")).toHaveCount(2)
+        expect(await p.locator("changing=p").textContent()).toBe("original")
+        await expect(p.locator("p")).toHaveText("changed")
+        await selectors.register("counter",()=>{
+            let n=0
+            return {queryAll(root,selector){return root.querySelectorAll(selector).item(n++)?[root.querySelectorAll(selector).item(n-1)]:[]}}
+        })
+        const labels=await p.locator("counter=button").textContent()
+        const next=await p.locator("counter=button").textContent()
+        await p.goto("/next")
+        await p.setContent("<button>Again</button>")
+        const final=await p.locator("counter=button").textContent({timeout:500})
+        await p.close()
+        await page.bringToFront()
+        return [errors,labels,next,final]
+    }"""
+    (root/"probe-selector.js").write_text("() => ({queryAll(root,s){return root.querySelectorAll(s)}});",encoding="utf-8")
+    row=cli("run-code",code,"--browser-root=.")
+    assert row["result"]==[4,"Pay","Cancel","Again"],row
+    cli("run-code",code,fail=True)
+    cli("run-code","async page=>page.locator('file=button').count()",fail=True)
+    print("Registered selector worlds, state, frame scope, atomic reads, IDs and file authorization passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -2306,6 +2368,7 @@ def check(folder, binary, server, engine=None):
             check_targeted_input(cli)
             check_web_assertions(cli)
             check_locator_handlers(cli)
+            check_selector_engines(cli, root)
             check_permissions(cli)
             if engine=="webkit":
                 check_location_revocation(cli)
@@ -2369,6 +2432,7 @@ def check(folder, binary, server, engine=None):
         check_targeted_input(cli)
         check_web_assertions(cli)
         check_locator_handlers(cli)
+        check_selector_engines(cli, root)
         check_permissions(cli)
         check_emulation(cli)
         check_media(cli, a["tab"], engine)

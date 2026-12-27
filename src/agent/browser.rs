@@ -150,17 +150,22 @@ pub(crate) fn prepare(
         .or_else(|| p.get("path").filter(|_| file_path(&action)));
     if let Some(name) = name {
         let path = name.as_str().context("expected file name")?;
-        if action == "add-init-script" {
+        if matches!(action.as_str(), "add-init-script" | "selector-source") {
             ensure!(
                 p.get("code").is_none(),
                 "supply either a file or inline code"
             );
             let (_, file) = files::browser_input(root, access, path)?;
             let mut source = String::new();
-            file.take((4 << 20) + 1).read_to_string(&mut source)?;
+            let limit = if action == "selector-source" {
+                crate::script::SOURCE_BYTES
+            } else {
+                4 << 20
+            };
+            file.take(limit as u64 + 1).read_to_string(&mut source)?;
             ensure!(
-                source.len() <= 4 << 20,
-                "initialization script exceeds 4 MiB"
+                source.len() <= limit,
+                "browser script exceeds {limit} bytes"
             );
             p["code"] = json!(source);
             p.as_object_mut().unwrap().remove("filename");
