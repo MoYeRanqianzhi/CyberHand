@@ -3,9 +3,134 @@
 //! or manipulate another origin through an unselected browser target.
 use super::{Browser, Page, actions::text};
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
+
+pub(super) const ORIGIN_LIMIT: usize = 512;
+
+/// Extra data to include in a snapshot. Session storage is tab-local.
+/// A snapshot containing virtual credentials includes test private keys.
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StorageOptions {
+    #[serde(rename = "indexedDB")]
+    pub indexed_db: bool,
+    pub opfs: bool,
+    pub session_storage: bool,
+    pub credentials: bool,
+}
+
+/// A snapshot can be cloned and seeded into multiple independent contexts.
+/// Cookies retain native attributes such as partition keys.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct StorageState {
+    pub cookies: Vec<Value>,
+    pub origins: Vec<OriginStorage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Vec<super::VirtualCredential>>,
+}
+
+/// All entries are keyed to one exact HTTP origin, including its port.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OriginStorage {
+    pub origin: String,
+    pub local_storage: Vec<OriginEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_storage: Option<Vec<OriginEntry>>,
+    #[serde(rename = "indexedDB", skip_serializing_if = "Option::is_none")]
+    pub indexed_db: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opfs: Option<Vec<OriginFile>>,
+}
+
+/// A DOM storage item. Names and values can be empty.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OriginEntry {
+    pub name: String,
+    pub value: String,
+}
+
+/// Paths are slash-separated components under the site's private root.
+/// They are never resolved against the host filesystem.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum OriginFile {
+    Directory { path: String },
+    File { path: String, base64: String },
+}
+
+impl StorageState {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.origins.len() <= ORIGIN_LIMIT,
+            "storage state exceeds {ORIGIN_LIMIT} origins"
+        );
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0;
+        let mut entries = 0;
+        for cookie in &self.cookies {
+            text(cookie, "name")?;
+            text(cookie, "value")?;
+        }
+        for entry in &self.origins {
+            let url = Url::parse(&entry.origin)?;
+            ensure!(
+                matches!(url.scheme(), "https" | "http")
+                    && url.origin().ascii_serialization() == entry.origin
+                    && seen.insert(&entry.origin),
+                "expected a unique HTTP origin"
+            );
+            let mut paths = BTreeMap::new();
+            for item in entry.opfs.iter().flatten() {
+                entries += 1;
+                ensure!(entries <= 16384, "too many origin file entries");
+                let path = match item {
+                    OriginFile::Directory { path } => path,
+                    OriginFile::File { path, base64 } => {
+                        bytes += base64.len();
+                        ensure!(
+                            bytes <= 16 << 20,
+                            "origin files exceed 16 MiB of base64 data"
+                        );
+                        STANDARD
+                            .decode(base64)
+                            .context("invalid origin file data")?;
+                        path
+                    }
+                };
+                ensure!(
+                    path.len() <= 4096
+                        && path.split('/').count() <= 64
+                        && path
+                            .split('/')
+                            .all(|part| !matches!(part, "" | "." | "..")
+                                && !part.contains(['\\', '\0'])),
+                    "expected a relative origin file path"
+                );
+                ensure!(
+                    paths
+                        .insert(path.as_str(), matches!(item, OriginFile::Directory { .. }))
+                        .is_none(),
+                    "duplicate origin file path"
+                );
+            }
+            for mut path in paths.keys().copied() {
+                while let Some((parent, _)) = path.rsplit_once('/') {
+                    ensure!(
+                        paths.get(parent) != Some(&false),
+                        "origin file cannot contain another file"
+                    );
+                    path = parent;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default, Clone)]
 pub(super) struct Settings {
@@ -33,6 +158,36 @@ impl Drop for StorageDocument<'_> {
 }
 
 impl Browser {
+    /// Read all visited origins, including sites whose tabs have closed.
+    /// The context name is local to this browser instance.
+    pub async fn storage_state(
+        &self,
+        context: Option<&str>,
+        options: StorageOptions,
+    ) -> Result<StorageState> {
+        let mut params = json!(options);
+        params["context"] = json!(context.unwrap_or(""));
+        Ok(serde_json::from_value(
+            self.context_storage("", "state-save", &params).await?,
+        )?)
+    }
+
+    /// Replace cookies, DOM storage, IndexedDB, OPFS and test fixtures in
+    /// this context. Validation precedes removal of existing state.
+    pub async fn set_storage_state(
+        &self,
+        context: Option<&str>,
+        state: &StorageState,
+    ) -> Result<()> {
+        self.context_storage(
+            "",
+            "state-load",
+            &json!({"context":context.unwrap_or(""),"state":state}),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn storage_document(
         &self,
         context: &str,
@@ -249,41 +404,94 @@ impl Page<'_> {
         })).await?)
     }
 
-    async fn state(&self, p: &Value) -> Result<Value> {
-        let context = self.context_id()?;
-        let urls = self.browser.wire.state(|s| {
-            s.targets
-                .iter()
-                .filter(|t| {
-                    t.info.context == context
-                        && !t.storage_document
-                        && t.info.kind == "page"
-                        && (self.browser.extension.is_none() || t.session == self.session)
-                })
-                .map(|t| t.info.id.clone())
-                .collect::<Vec<_>>()
-        });
-        let mut origins = BTreeMap::new();
-        for id in urls {
-            let page = self.browser.page(Some(&id))?;
-            let origin = Url::parse(&page.url().await?)?
-                .origin()
-                .ascii_serialization();
-            if origin == "null" || origins.contains_key(&origin) {
-                continue;
+    // Prefer the selected tab's session storage when two tabs share an
+    // origin. Extensions can inspect only the tab the user selected.
+    fn storage_pages(&self, context: &str) -> Result<BTreeMap<String, Page<'_>>> {
+        let mut pages = BTreeMap::new();
+        for t in self.browser.tabs().into_iter().filter(|t| {
+            t.context == context && (self.browser.extension.is_none() || t.id == self.id)
+        }) {
+            if let Ok(url) = Url::parse(&t.url)
+                && matches!(url.scheme(), "http" | "https")
+            {
+                let origin = url.origin().ascii_serialization();
+                if !pages.contains_key(&origin) || t.id == self.id {
+                    pages.insert(origin, self.browser.page(Some(&t.id))?);
+                }
             }
-            let values = page.storage("localstorage-list", &json!({})).await?;
-            let mut entry = json!({"origin":origin,"localStorage":values});
-            if p["sessionStorage"] == true {
-                entry["sessionStorage"] = page.storage("sessionstorage-list", &json!({})).await?;
-            }
-            if p["indexedDB"] == true {
-                entry["indexedDB"] = page.database(None).await?;
-            }
-            origins.insert(origin, entry);
         }
-        let mut state = json!({"cookies":self.cookies(&json!({})).await?,"origins":origins.into_values().collect::<Vec<_>>()});
-        if p["credentials"] == true {
+        Ok(pages)
+    }
+
+    fn visited(&self, context: &str) -> Result<BTreeSet<String>> {
+        if self.browser.extension.is_some() {
+            return Ok(Default::default());
+        }
+        let origins = self.browser.wire.state(|s| {
+            s.defaults
+                .get(context)
+                .map(|d| d.origins.clone())
+                .unwrap_or_default()
+        });
+        ensure!(
+            origins.len() <= ORIGIN_LIMIT,
+            "more than {ORIGIN_LIMIT} visited origins in this context"
+        );
+        Ok(origins)
+    }
+
+    async fn state(&self, p: &Value) -> Result<Value> {
+        let options: StorageOptions = serde_json::from_value(p.clone())?;
+        let context = self.context_id()?;
+        let pages = self.storage_pages(&context)?;
+        let mut visited = self.visited(&context)?;
+        visited.extend(pages.keys().cloned());
+        let mut origins = Vec::new();
+        let (mut bytes, mut entries) = (16usize << 20, 16384usize);
+        for origin in visited {
+            let doc;
+            let page = if let Some(live) = pages.get(&origin) {
+                live
+            } else {
+                doc = self
+                    .browser
+                    .storage_document(&context, Some(&origin))
+                    .await?;
+                &doc.1
+            };
+            // The same isolated realm checks the origin and reads the
+            // values. A navigation in between cannot relabel site data.
+            let params = json!({"executionContextId":page.world(false).await?,"returnByValue":true,
+                "functionDeclaration":r#"(origin,session)=>{
+                    if(location.origin!==origin)throw Error("Storage origin changed")
+                    const read=store=>Object.keys(store).sort().map(name=>({name,value:store.getItem(name)}))
+                    const data={origin,localStorage:read(localStorage)}
+                    if(session)data.sessionStorage=read(sessionStorage)
+                    return data
+                }"#,"arguments":[{"value":origin},{"value":options.session_storage}]});
+            let mut item = super::value(page.call("Runtime.callFunctionOn", params).await?)?;
+            if options.indexed_db {
+                item["indexedDB"] = page.database(&origin, None).await?;
+            }
+            if options.opfs {
+                let files = page.opfs(&origin, None, bytes, entries).await?;
+                for file in files.as_array().context("invalid origin files")? {
+                    bytes = bytes
+                        .checked_sub(file["base64"].as_str().map_or(0, str::len))
+                        .context("origin files too large")?;
+                    entries = entries.checked_sub(1).context("too many origin files")?;
+                }
+                item["opfs"] = files;
+            }
+            if ["localStorage", "sessionStorage", "indexedDB", "opfs"]
+                .iter()
+                .any(|key| item[key].as_array().is_some_and(|v| !v.is_empty()))
+            {
+                origins.push(item);
+            }
+        }
+        let mut state = json!({"cookies":self.cookies(&json!({})).await?,"origins":origins});
+        if options.credentials {
             state["credentials"] = json!(
                 self.browser
                     .virtual_credentials(context)?
@@ -294,66 +502,151 @@ impl Page<'_> {
         Ok(state)
     }
 
-    async fn database(&self, restore: Option<&Value>) -> Result<Value> {
+    async fn database(&self, origin: &str, restore: Option<&Value>) -> Result<Value> {
         let params = json!({"executionContextId":self.world(false).await?,"returnByValue":true,"awaitPromise":true,
-            "functionDeclaration":include_str!("database.js"),"arguments":[{"value":restore}]});
+            "functionDeclaration":include_str!("database.js"),"arguments":[{"value":restore},{"value":origin}]});
         super::value(self.call("Runtime.callFunctionOn", params).await?)
     }
 
-    // Validate the complete list before changing the cookie jar. Only
-    // values cross into the isolated storage world, never executable code.
-    async fn restore(&self, state: &Value) -> Result<()> {
+    async fn opfs(
+        &self,
+        origin: &str,
+        restore: Option<&Value>,
+        bytes: usize,
+        entries: usize,
+    ) -> Result<Value> {
+        let params = json!({"executionContextId":self.world(false).await?,"returnByValue":true,"awaitPromise":true,
+            "functionDeclaration":include_str!("opfs.js"),"arguments":[{"value":origin},{"value":restore},{"value":{"bytes":bytes,"entries":entries}}]});
+        super::value(self.call("Runtime.callFunctionOn", params).await?)
+    }
+
+    // Session storage belongs to a particular tab. Install a one-use
+    // initializer in an isolated world, then remove it on navigation.
+    async fn seed_session(&self, origin: &str, values: &Value) -> Result<()> {
+        let source = format!(
+            "if(self===top && location.origin==={})for(const pair of JSON.parse({}))sessionStorage.setItem(pair.name,pair.value)",
+            json!(origin),
+            json!(values.to_string())
+        );
+        let script = self
+            .call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"source":source,"worldName":"CyberHand"}),
+            )
+            .await?;
+        let id = text(&script, "identifier")?.to_owned();
+        if let Some(old) = self.browser.wire.state(|s| {
+            s.targets
+                .iter_mut()
+                .find(|t| t.session == self.session)?
+                .settings
+                .session_scripts
+                .insert(origin.to_owned(), id)
+        }) {
+            self.call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({"identifier":old}),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn seed_pending_session(&self) -> Result<()> {
+        let context = self.context_id()?;
+        let pending = self
+            .browser
+            .wire
+            .state(|s| {
+                s.defaults
+                    .get_mut(&context)
+                    .map(|d| std::mem::take(&mut d.pending_sessions))
+            })
+            .unwrap_or_default();
+        for (origin, values) in pending {
+            self.seed_session(&origin, &values).await?;
+        }
+        Ok(())
+    }
+
+    async fn restore(&self, state: &Value, replace: bool) -> Result<()> {
         ensure!(
             self.browser.extension.is_none(),
             "cannot import profile state through an extension"
         );
-        let origins = state["origins"]
-            .as_array()
-            .context("expected origins array")?;
-        let cookies = state["cookies"]
-            .as_array()
-            .context("expected cookies array")?;
+        let snapshot: StorageState =
+            serde_json::from_value(state.clone()).context("invalid browser storage state")?;
+        snapshot.validate()?;
         let context = self.context_id()?;
-        let mut pages = BTreeMap::new();
-        for tab in self
-            .browser
-            .tabs()
-            .into_iter()
-            .filter(|t| t.context == context)
-        {
-            let page = self.browser.page(Some(&tab.id))?;
-            let origin = Url::parse(&page.url().await?)?
-                .origin()
-                .ascii_serialization();
-            pages.insert(origin, page);
-        }
-        for entry in origins {
-            let origin = text(entry, "origin")?;
-            let url = Url::parse(origin)?;
-            ensure!(
-                matches!(url.scheme(), "https" | "http")
-                    && url.origin().ascii_serialization() == origin,
-                "expected an HTTP origin"
-            );
-            for key in ["localStorage", "sessionStorage"] {
-                if key == "sessionStorage" && entry.get(key).is_none() {
-                    continue;
-                }
-                for pair in entry[key].as_array().context("expected storage array")? {
-                    text(pair, "name")?;
-                    text(pair, "value")?;
-                }
-            }
-        }
-        if let Some(entries) = state.get("credentials") {
+        let pages = self.storage_pages(&context)?;
+        let mut visited = self.visited(&context)?;
+        visited.extend(pages.keys().cloned());
+        visited.extend(snapshot.origins.iter().map(|entry| entry.origin.clone()));
+        ensure!(visited.len() <= ORIGIN_LIMIT, "too many origins to restore");
+        if let Some(entries) = snapshot.credentials {
             self.browser
                 .virtual_credentials(context.clone())?
-                .restore(serde_json::from_value(entries.clone())?)
+                .restore(entries)
+                .await?;
+        } else if replace
+            && self
+                .browser
+                .wire
+                .state(|s| s.credentials.contains_key(&context))
+        {
+            self.browser
+                .virtual_credentials(context.clone())?
+                .clear()
                 .await?;
         }
-        self.set_cookies(cookies).await?;
-        for entry in origins {
+        if replace {
+            // Send each command to a page in this partition. Using the
+            // browser root would clear a different context's live data.
+            for origin in &visited {
+                self.call(
+                    "Storage.clearDataForOrigin",
+                    json!({"origin":origin,
+                    "storageTypes":"local_storage,indexeddb,file_systems"}),
+                )
+                .await?;
+            }
+            self.context_command("Storage.clearCookies", json!({}))
+                .await?;
+            let previous = self.browser.wire.state(|s| {
+                let defaults = s.defaults.entry(context.clone()).or_default();
+                defaults.pending_sessions.clear();
+                defaults.origins.clear();
+                s.targets
+                    .iter_mut()
+                    .filter(|t| t.info.context == context)
+                    .flat_map(|t| {
+                        std::mem::take(&mut t.settings.session_scripts)
+                            .into_values()
+                            .map(|id| (t.session.clone(), id))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for (session, id) in previous {
+                self.browser
+                    .wire
+                    .call(
+                        &session,
+                        "Page.removeScriptToEvaluateOnNewDocument",
+                        json!({"identifier":id}),
+                    )
+                    .await?;
+            }
+        }
+        self.set_cookies(&snapshot.cookies).await?;
+        let hidden = self.attached(|t| t.storage_document)?;
+        for entry in state["origins"].as_array().unwrap() {
             let origin = text(entry, "origin")?;
+            self.browser.wire.state(|s| {
+                s.defaults
+                    .entry(context.clone())
+                    .or_default()
+                    .visited(origin.into())
+            });
             let doc;
             let page = if let Some(page) = pages.get(origin) {
                 page
@@ -365,51 +658,37 @@ impl Page<'_> {
                 &doc.1
             };
             let session = if pages.contains_key(origin) {
-                entry["sessionStorage"].clone()
+                &entry["sessionStorage"]
             } else {
-                Value::Null
+                &Value::Null
             };
             super::value(page.call("Runtime.callFunctionOn",json!({
-                "executionContextId":page.world(false).await?,
+                "executionContextId":page.world(false).await?,"returnByValue":true,
                 "functionDeclaration":"(origin,local,session)=>{if(location.origin!==origin)throw Error('origin changed');for(const pair of local)localStorage.setItem(pair.name,pair.value);for(const pair of session||[])sessionStorage.setItem(pair.name,pair.value)}",
-                "arguments":[{"value":origin},{"value":entry["localStorage"]},{"value":session}],"returnByValue":true
+                "arguments":[{"value":origin},{"value":entry["localStorage"]},{"value":session}]
             })).await?)?;
             if !pages.contains_key(origin)
                 && entry["sessionStorage"]
                     .as_array()
                     .is_some_and(|a| !a.is_empty())
             {
-                // sessionStorage belongs to the destination tab. Install a
-                // one-navigation initializer in that tab's isolated world.
-                let source = format!(
-                    "if(self===top && location.origin==={})for(const pair of JSON.parse({}))sessionStorage.setItem(pair.name,pair.value)",
-                    json!(origin),
-                    json!(entry["sessionStorage"].to_string())
-                );
-                let script = self
-                    .call(
-                        "Page.addScriptToEvaluateOnNewDocument",
-                        json!({"source":source,"worldName":"CyberHand"}),
-                    )
-                    .await?;
-                let id = text(&script, "identifier")?.to_owned();
-                if let Some(old) = self.browser.wire.state(|s| {
-                    s.targets
-                        .iter_mut()
-                        .find(|t| t.session == self.session)?
-                        .settings
-                        .session_scripts
-                        .insert(origin.to_owned(), id)
-                }) {
-                    self.call(
-                        "Page.removeScriptToEvaluateOnNewDocument",
-                        json!({"identifier":old}),
-                    )
-                    .await?;
+                if hidden {
+                    self.browser.wire.state(|s| {
+                        s.defaults
+                            .entry(context.clone())
+                            .or_default()
+                            .pending_sessions
+                            .insert(origin.into(), entry["sessionStorage"].clone())
+                    });
+                } else {
+                    self.seed_session(origin, &entry["sessionStorage"]).await?;
                 }
             }
             if let Some(db) = entry.get("indexedDB") {
-                page.database(Some(db)).await?;
+                page.database(origin, Some(db)).await?;
+            }
+            if let Some(files) = entry.get("opfs") {
+                page.opfs(origin, Some(files), 0, 0).await?;
             }
         }
         Ok(())
@@ -459,8 +738,8 @@ impl Page<'_> {
             a if a.starts_with("localstorage-") || a.starts_with("sessionstorage-") => {
                 return self.storage(action, p).await;
             }
-            "state-save" => return self.state(p).await,
-            "state-load" => self.restore(&p["state"]).await?,
+            "state-save" => return Box::pin(self.state(p)).await,
+            "state-load" => Box::pin(self.restore(&p["state"], p["merge"] != true)).await?,
             "viewport" => return self
                 .evaluate(
                     "({width:innerWidth,height:innerHeight,deviceScaleFactor:devicePixelRatio})",

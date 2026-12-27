@@ -552,6 +552,16 @@ impl VirtualCredentials<'_> {
         })
         .await
     }
+
+    /// Remove synthetic credentials without enabling interception in
+    /// a context where only the fixture store has been used.
+    pub async fn clear(&self) -> Result<()> {
+        self.change(|store| {
+            store.entries.clear();
+            Ok(())
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

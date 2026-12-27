@@ -327,24 +327,19 @@ impl Profile {
         Ok(())
     }
 
-    // Install defaults when a context is created. Storage and permissions
-    // are seeded once a live tab exists. Reopening a tab must not restore
-    // a previous sign-in or undo dynamic context changes.
-    pub async fn configure(&self, browser: &mut Browser, name: Option<&str>) -> Result<()> {
+    // Seed the complete context before it can be observed by API
+    // requests or a script. A second tab must never undo a logout.
+    pub async fn configure(
+        &self,
+        browser: &mut Browser,
+        name: Option<&str>,
+        initialize: bool,
+    ) -> Result<()> {
         let ctx = &self.context;
-        // Named contexts can use their virtual fixtures before any page
-        // exists. Load once so deleting a fixture before newPage sticks.
-        if name.is_some()
-            && let Some(entries) = ctx["storageState"].get("credentials")
-        {
-            Box::pin(
-                browser
-                    .credentials(name)?
-                    .restore(serde_json::from_value(entries.clone())?),
-            )
-            .await?;
-        }
         let mut operations = Vec::new();
+        if initialize && let Some(state) = ctx.get("storageState") {
+            operations.push(json!({"action":"state-load","state":state,"merge":true}));
+        }
         if let Some(view) = ctx.get("viewport").filter(|v| !v.is_null()) {
             operations.push(json!({"action":"resize","width":view["width"],"height":view["height"],"deviceScaleFactor":ctx["deviceScaleFactor"],
                 "isMobile":ctx["isMobile"],"hasTouch":ctx["hasTouch"],"screen":ctx["screen"]}));
@@ -375,16 +370,6 @@ impl Profile {
         if ctx["offline"] == true {
             operations.push(json!({"action":"network-state-set","state":"offline"}));
         }
-        // A named context can perform API calls before its first tab
-        // opens. Seed its cookie jar now, exactly once.
-        if name.is_some()
-            && ctx["storageState"]["cookies"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-        {
-            operations
-                .push(json!({"action":"cookie-add","cookies":ctx["storageState"]["cookies"]}));
-        }
         for mut op in operations {
             if browser.owned() || name.is_some() {
                 op["contextWide"] = json!(true);
@@ -414,19 +399,14 @@ impl Profile {
         Ok(())
     }
 
-    pub async fn seed(&self, browser: &mut Browser, cookies_seeded: bool) -> Result<()> {
+    // Download policy and permission grants need a visible target.
+    pub async fn seed(&self, browser: &mut Browser) -> Result<()> {
         for (field, action, param) in [
             ("acceptDownloads", "accept-downloads", "enabled"),
             ("permissions", "grant-permissions", "permissions"),
-            ("storageState", "state-load", "state"),
         ] {
             if let Some(value) = self.context.get(field) {
-                let mut data = value.clone();
-                if cookies_seeded && field == "storageState" {
-                    data.as_object_mut().unwrap().remove("credentials");
-                    data["cookies"] = json!([])
-                }
-                Box::pin(browser.execute(json!({"action":action,(param):data}))).await?;
+                Box::pin(browser.execute(json!({"action":action,(param):value}))).await?;
             }
         }
         Ok(())

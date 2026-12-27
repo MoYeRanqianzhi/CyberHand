@@ -81,6 +81,23 @@ ch browser -s docs close
 - `--config=文件` 直接接收预设的内容，外层无需 `presets`。配置中的相对路径按所在文件的目录解析。命令行参数中的路径按当前工作目录解析。可在 `launchOptions.executablePath` 指定浏览器路径。
 - 登录态、HAR、网络日志和页面内容可能含有凭据。预设中的登录态会提供给能够选用该预设的调用者。请保管好配置目录和导出文件，避免把密钥放在命令行、控制者名称或模型消息中。
 
+### 复用网站存储
+
+`context.storageState()` 默认导出 Cookie 和本地存储。添加 `{indexedDB: true, opfs: true}` 可保存数据库和网站私有文件系统。CLI 用 `state-save state.json --indexed-db --opfs`。MCP 的 `browser_storage_state` 支持同名布尔选项。即使已经换站或关页，独立浏览器也能从当前上下文访问过的顶层网站读取数据。扩展只读取授权的当前标签。
+
+```js
+const state = await page.context().storageState({indexedDB: true, opfs: true})
+const copy = await browser.newContext({storageState: state})
+const initial = await copy.storageState({opfs: true})
+await copy.setStorageState({cookies: [], origins: []})
+await copy.close()
+return initial.origins.length
+```
+
+新上下文会在返回前载入独立副本。显式调用 `setStorageState(state)` 或 `state-load FILE` 会替换上下文的 Cookie、已知网站的本地存储、IndexedDB、私有文件和虚拟测试凭据。不要在需要保留当前状态时调用。浏览器在恢复过程中出现错误时，部分数据可能已变更。可选的 `sessionStorage` 按标签恢复到首次访问相应网站的页面。
+
+网站私有目录的路径只在浏览器中解析。每次导出支持最多 512 个来源、16384 个目录或文件和 16 MiB 的 Base64 文件内容，脚本回执和文件传输另受各入口的大小限制。Rust 嵌入者可使用 `Browser::storage_state`、`Browser::set_storage_state` 和 `StorageOptions`。
+
 ### 虚拟 WebAuthn 测试
 
 仅在 CyberHand 启动的临时隔离浏览器中可用。持久目录、外部调试连接和扩展均拒绝此操作。用 `context.credentials.create("localhost")` 生成 P-256 测试凭据。调用 `install()` 前，页面仍使用原生环境。安装后，当前上下文的标签和后续弹窗使用虚拟认证器，注册测试通行密钥时应将对应页面置于前台。

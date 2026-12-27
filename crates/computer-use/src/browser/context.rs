@@ -13,6 +13,10 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct Defaults {
+    // A site can leave data behind after all its tabs close. Track only
+    // committed top-level origins, independently for each context.
+    pub origins: std::collections::BTreeSet<String>,
+    pub pending_sessions: BTreeMap<String, Value>,
     commands: BTreeMap<&'static str, Value>,
     settings: Settings,
     pub routes: super::route::Routes,
@@ -36,6 +40,13 @@ fn applicable(kind: &str, method: &str) -> bool {
 }
 
 impl Defaults {
+    pub fn visited(&mut self, origin: String) {
+        // One extra entry signals an incomplete index. An export must
+        // report that condition rather than silently losing data.
+        if self.origins.len() <= super::settings::ORIGIN_LIMIT {
+            self.origins.insert(origin);
+        }
+    }
     pub fn request_options(&self) -> Value {
         let mut options = json!({"extraHTTPHeaders":self.settings.headers,"httpCredentials":self.routes.api_credentials()});
         if let Some(ua) = self.commands.get("Emulation.setUserAgentOverride") {

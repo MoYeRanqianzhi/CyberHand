@@ -157,6 +157,86 @@ class Page(BaseHTTPRequestHandler):
         pass
 
 
+def check_origin_storage(cli, tab):
+    """Exercise a closed site, a live copy and replacement of the original."""
+    result=cli("run-code",r"""async page=>{
+        const ctx=await browser.newContext({name:"seed"})
+        const tab=await ctx.newPage("/first")
+        const origin=await tab.evaluate(()=>location.origin)
+        const alt=origin.replace("127.0.0.1","localhost")
+        const files=async p=>p.evaluate(async()=>{
+            const root=await navigator.storage.getDirectory()
+            const out=[]
+            for await(const name of root.keys())out.push(name)
+            return [document.cookie,localStorage.getItem("fixture"),out.sort(),(await indexedDB.databases()).map(x=>x.name)]
+        })
+        await tab.evaluate(async()=>{
+            localStorage.setItem("fixture","source")
+            document.cookie="isolated=test; path=/"
+            const root=await navigator.storage.getDirectory()
+            const dir=await root.getDirectoryHandle("file-data",{create:true})
+            await dir.getDirectoryHandle("empty",{create:true})
+            const stream=await (await dir.getFileHandle("test.bin",{create:true})).createWritable()
+            await stream.write(new Uint8Array([0,255,0,55]))
+            await stream.close()
+            const r=indexedDB.open("fixture",1)
+            r.onupgradeneeded=()=>r.result.createObjectStore("cache").put({n:1},"key")
+            await new Promise((yes,no)=>{r.onsuccess=yes;r.onerror=no})
+            r.result.close()
+        })
+        await tab.goto(alt+"/second")
+        await tab.evaluate(()=>localStorage.setItem("other","visited"))
+        await tab.close()
+        const opts={opfs:true,indexedDB:true}
+        const state=await ctx.storageState(opts)
+        const other=await browser.newContext({storageState:state,name:"clone"})
+        const saved=await other.storageState(opts)
+        const p=await ctx.newPage(origin)
+        const b=await other.newPage(origin)
+        const before=[await files(p),await files(b)]
+        await ctx.credentials.create("localhost")
+        let rejected=0
+        for(const path of ["../host","a\\b","/absolute","a/..","a//b"]){
+            try{
+                await ctx.setStorageState({cookies:[],origins:[{origin,localStorage:[],opfs:[{type:"directory",path}]}]})
+            }catch{rejected++}
+        }
+        const intact=await files(p)
+        const changed={cookies:[],origins:[{origin,localStorage:[{name:"only",value:"new"}]}]}
+        await ctx.setStorageState(changed)
+        const after=[await files(p),await files(b)]
+        const actual=await ctx.storageState(opts)
+        const still=await other.storageState(opts)
+        const count=(await ctx.credentials.get()).length
+        const hidden=await other.request.storageState()
+        const bytes=await b.evaluate(async()=>{
+            const root=await navigator.storage.getDirectory()
+            const dir=await root.getDirectoryHandle("file-data")
+            return Array.from(new Uint8Array(await (await (await dir.getFileHandle("test.bin")).getFile()).arrayBuffer()))
+        })
+        const replacement={cookies:[],origins:[{origin,localStorage:[{name:"replaced",value:"ok"}]}]}
+        await other.setStorageState(replacement)
+        const newer=await other.storageState()
+        await other.close()
+        await ctx.close()
+        return [before,after,actual.origins,state.origins,saved.origins,still.origins,rejected,intact,count,hidden.origins,bytes,newer.origins]
+    }""")["result"]
+    before,after,actual,original,saved,still,rejected,intact,count,hidden,data,newer=result
+    initial=["isolated=test","source",["file-data"],["fixture"]]
+    assert before==[initial,initial] and after==[["",None,[],[]],initial],result
+    assert len(actual)==1 and actual[0]["localStorage"]==[{"name":"only","value":"new"}]
+    assert len(original)==2 and original==saved==still
+    assert original[0]["opfs"]==[
+        {"type":"directory","path":"file-data"},
+        {"type":"directory","path":"file-data/empty"},
+        {"type":"file","path":"file-data/test.bin","base64":"AP8ANw=="}]
+    assert data==[0,255,0,55] and rejected==5 and intact==initial and count==0
+    assert all("opfs" not in o and "indexedDB" not in o for o in hidden)
+    assert len(newer)==1 and newer[0]["localStorage"]==[{"name":"replaced","value":"ok"}]
+    cli("tab-select",tab)
+    print("Visited origins, OPFS copies, pre-page state, replacement and sibling isolation passed.")
+
+
 def check_credentials(cli, root, tab):
     """Only loopback and temporary test contexts participate in registration."""
     cli("credentials-create", "localhost", "--options={\"signCount\":-1}", fail=True)
@@ -509,6 +589,7 @@ def check(folder, binary, server):
         check_coverage(cli, root, a["tab"])
         check_clock(cli, a["tab"])
         check_credentials(cli, root, a["tab"])
+        check_origin_storage(cli, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
         cursor = cli("event-cursor")["result"]
         cli("eval", "console.log('cursor-check')")

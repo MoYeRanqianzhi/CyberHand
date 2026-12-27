@@ -494,6 +494,26 @@ async fn storage_emulation_and_artifacts() -> Result<()> {
         .execute(json!({"action":"state-save","sessionStorage":true,"indexedDB":true}))
         .await?;
     assert_eq!(state["result"]["cookies"][0]["name"], "fixture");
+    let snapshot = b
+        .storage_state(
+            None,
+            cyberhand_computer_use::browser::StorageOptions {
+                session_storage: true,
+                indexed_db: true,
+                opfs: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    b.new_context("preseed").await?;
+    b.set_storage_state(Some("preseed"), &snapshot).await?;
+    let exported = b.storage_state(Some("preseed"), Default::default()).await?;
+    assert_eq!(exported.origins[0].local_storage[0].value, "中文");
+    let seeded = b.new_page(Some("preseed")).await?;
+    let page = b.page(Some(&seeded))?;
+    page.goto(&url).await?;
+    assert_eq!(page.evaluate("sessionStorage.step").await?, "next");
+    b.close_context("preseed").await?;
     b.execute(json!({"action":"tab-new","url":url,"context":"isolated"}))
         .await?;
     assert_eq!(

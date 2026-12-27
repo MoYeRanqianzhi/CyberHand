@@ -386,8 +386,8 @@ impl Pool {
                 Box::pin(Browser::launch(profile.launch.clone())).await?
             };
             let initial=async {
-                profile.configure(&mut browser,None).await?;
-                profile.seed(&mut browser,false).await?;
+                profile.configure(&mut browser,None,true).await?;
+                profile.seed(&mut browser).await?;
                 if p.get("url").is_some() {
                     profile.resolve_url(&mut p)?;
                     Box::pin(browser.execute(json!({"action":"goto","url":p["url"],"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))).await?;
@@ -603,7 +603,10 @@ impl Instance {
                     .to_owned();
                 let profile = self.profile.context(&p["options"])?;
                 let result = Box::pin(self.browser.execute(p)).await?;
-                if let Err(e) = profile.configure(&mut self.browser, Some(&name)).await {
+                if let Err(e) = profile
+                    .configure(&mut self.browser, Some(&name), true)
+                    .await
+                {
                     let _ = self.browser.close_context(&name).await;
                     return Err(e);
                 }
@@ -636,9 +639,9 @@ impl Instance {
                 let configured=async {
                     let first=!self.initialized.contains(&name);
                     if !self.contexts.contains_key(&name) && (first || self.attached) {
-                        profile.configure(&mut self.browser,(!name.is_empty()).then_some(name.as_str())).await?;
+                        profile.configure(&mut self.browser,(!name.is_empty()).then_some(name.as_str()),first).await?;
                     }
-                    if first {profile.seed(&mut self.browser,self.contexts.contains_key(&name)).await?;}
+                    if first {profile.seed(&mut self.browser).await?;}
                     self.initialized.insert(name);
                     if let Some(url)=url{
                         Box::pin(self.browser.execute(json!({"action":"goto","url":url,"tab":id,"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))).await?;

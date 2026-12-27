@@ -1,6 +1,7 @@
 // Work in the isolated document realm. A transaction is not durable just
 // because its last request succeeded, so wait for the commit on restore.
-async (restore) => {
+async (restore, origin) => {
+  if (location.origin!==origin) throw Error("Storage origin changed")
   const read = request => new Promise((resolve,reject)=>{
     request.onsuccess=()=>resolve(request.result)
     request.onerror=()=>reject(request.error)

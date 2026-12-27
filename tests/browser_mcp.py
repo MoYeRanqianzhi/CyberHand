@@ -100,7 +100,7 @@ def exercise(binary, root, origin, *options):
         public = browser("run",code="return await page.context().credentials.get()")["result"]
         assert public == [fixture]
         if "--browser-root" in options:
-            browser("storage_state",credentials=True,filename="fixtures.json")
+            browser("storage_state",credentials=True,opfs=True,filename="fixtures.json")
             exported=json.loads((root/"workspace"/"fixtures.json").read_bytes())
             assert exported["credentials"][0]["privateKey"]
         browser("credentials",operation="delete",id=fixture["id"])

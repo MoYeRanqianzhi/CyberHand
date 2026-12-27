@@ -60,6 +60,7 @@ pub use observe::{BrowserEvent, EventBatch};
 pub use realm::Frame;
 pub use request::{ApiRequestContext, ApiResponse};
 use serde_json::{Value, json};
+pub use settings::{OriginEntry, OriginFile, OriginStorage, StorageOptions, StorageState};
 pub use snapshot::{Snapshot, SnapshotOptions};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::timeout;
@@ -363,6 +364,10 @@ impl Browser {
         .context("browser context initialization timed out")
         .and_then(|v| v)
         .and_then(|v| v);
+        let result = match result {
+            Ok(()) => Box::pin(self.page(Some(&id))?.seed_pending_session()).await,
+            Err(error) => Err(error),
+        };
         if let Err(e) = result {
             self.wire
                 .release("", "Target.closeTarget", json!({"targetId":native}));

@@ -351,6 +351,15 @@ impl State {
                         }
                         if let Ok(url) = url::Url::parse(&t.info.url) {
                             let origin = url.origin().ascii_serialization();
+                            if !t.storage_document
+                                && t.info.kind == "page"
+                                && matches!(url.scheme(), "https" | "http")
+                            {
+                                self.defaults
+                                    .entry(t.info.context.clone())
+                                    .or_default()
+                                    .visited(origin.clone());
+                            }
                             if let Some(identifier) = t.settings.session_scripts.remove(&origin) {
                                 effects.push((
                                     session.to_owned(),

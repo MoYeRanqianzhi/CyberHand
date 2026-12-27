@@ -246,7 +246,7 @@ function __browserAPI(host) {
                 addCookies:cookies=>ctx._run("cookie-add",{cookies}),
                 clearCookies:filter=>ctx._run("cookie-clear",filter),
                 storageState:opts=>ctx._run("state-save",opts),
-                setStorageState:state=>ctx._run("state-load",{state}),
+                setStorageState:state=>ctx._run("state-load",typeof state==="string"?{filename:state}:{state}),
                 grantPermissions:(permissions,opts)=>ctx._run("grant-permissions",{...opts,permissions}),
                 clearPermissions:()=>ctx._run("clear-permissions"),
                 setExtraHTTPHeaders:headers=>wide("set-headers",{headers}),

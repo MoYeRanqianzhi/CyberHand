@@ -402,7 +402,7 @@ const TOOLS: &[Spec] = &[
         "storage_state",
         "Export cookies and storage",
         "",
-        "filename indexedDB sessionStorage credentials",
+        "filename indexedDB opfs sessionStorage credentials",
     ),
     (
         "credentials",
@@ -519,6 +519,7 @@ fn property(key: &str) -> Value {
         | "interactive"
         | "boxes"
         | "indexedDB"
+        | "opfs"
         | "credentials"
         | "sessionStorage"
         | "httpOnly"

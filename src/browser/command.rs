@@ -70,7 +70,8 @@ Network      requests [--filter=REGEX] [--static] [--all]  request INDEX  websoc
              route-list  unroute [PATTERN]  --resource-type=fetch  --times=N
              har-start  har-stop [FILE]  har-save [FILE]  route-from-har FILE
              open --webmcp  webmcp-list  webmcp-call NAME --params=JSON [--frame=ID]
-Storage      state-save [FILE] [--credentials]  state-load FILE  cookie-list|get|set|delete|clear
+Storage      state-save [FILE] [--indexed-db] [--opfs] [--credentials]  state-load FILE
+             cookie-list|get|set|delete|clear
              localstorage-list|get|set|delete|clear  sessionstorage-list|get|set|delete|clear
 WebAuthn     credentials-install  credentials-create RP  credentials-get [RP]  credentials-delete ID
 Emulation    resize WIDTH HEIGHT  set-color-scheme  set-media  set-reduced-motion
@@ -324,6 +325,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "static"
                     | "omitContent"
                     | "indexedDB"
+                    | "opfs"
                     | "sessionStorage"
                     | "hires"
                     | "landscape"
