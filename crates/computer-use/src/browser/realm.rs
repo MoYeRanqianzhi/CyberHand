@@ -53,6 +53,32 @@ impl Frame {
 }
 
 impl Target {
+    // A process swap leaves a slot in the parent frame tree. Chromium
+    // can retire the remote renderer on navigation without sending a
+    // second frameDetached for that slot. A new document cannot contain
+    // any descendant from its predecessor, even if it reuses the root.
+    fn retire_children(&mut self, id: &str) {
+        if id == self.native {
+            self.frames.retain(|f| f.id == id);
+        } else if self
+            .frames
+            .iter()
+            .any(|f| f.parent_id.as_deref() == Some(id))
+        {
+            // Parents arrive before their children, both in attachment
+            // events and when walking Page.getFrameTree.
+            let mut retired = std::collections::HashSet::from([id.to_owned()]);
+            self.frames.retain(|f| {
+                if f.parent_id.as_ref().is_some_and(|p| retired.contains(p)) {
+                    retired.insert(f.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
     pub fn frame_info(&mut self, id: &str) -> &mut Frame {
         if let Some(i) = self.frames.iter().position(|f| f.id == id) {
             return &mut self.frames[i];
@@ -69,16 +95,51 @@ impl Target {
             "Page.frameNavigated" => {
                 let f = &p["frame"];
                 if let Some(id) = f["id"].as_str() {
+                    self.retire_children(id);
                     self.frame_info(id).update(f);
                 }
             }
             "Page.navigatedWithinDocument" => self.frame_info(id).update(p),
             "Page.frameDetached" if p["reason"] != "swap" => {
+                self.retire_children(id);
                 self.frames.retain(|f| f.id != id);
             }
             _ => {}
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_swap_survives_only_in_its_own_document() {
+    let mut state = State::default();
+    state.event(json!({"method":"Target.attachedToTarget","params":{
+        "sessionId":"s","targetInfo":{"type":"page","targetId":"root"}
+    }}));
+    let target = &mut state.targets[0];
+    for (child, parent) in [("local", "root"), ("remote", "local"), ("sibling", "root")] {
+        target.frame_event(
+            "Page.frameAttached",
+            &json!({"frameId":child,"parentFrameId":parent}),
+        );
+    }
+    target.frame_event(
+        "Page.frameDetached",
+        &json!({"frameId":"remote","reason":"swap"}),
+    );
+    target.frame_event(
+        "Page.navigatedWithinDocument",
+        &json!({"frameId":"root","url":"about:blank#same"}),
+    );
+    assert_eq!(target.frames.len(), 4);
+    target.frame_event(
+        "Page.frameNavigated",
+        &json!({"frame":{"id":"local","parentId":"root"}}),
+    );
+    assert_eq!(target.frames.len(), 3);
+    assert!(!target.frames.iter().any(|f| f.id == "remote"));
+    target.frame_event("Page.frameNavigated", &json!({"frame":{"id":"root"}}));
+    assert_eq!(state.frames_for("s").len(), 1);
 }
 
 impl State {
