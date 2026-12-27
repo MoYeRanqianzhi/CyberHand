@@ -119,7 +119,11 @@ impl State {
     }
 
     pub fn script_ready(&mut self, session: &str, id: Uuid, native: &str) -> Option<Effect> {
-        self.find(session)?;
+        // A hidden target can be identified after attachment but before
+        // its bootstrap acknowledgement. It has a private script list.
+        if self.find(session)?.storage_document {
+            return None;
+        }
         if let Some(script) = self.scripts.iter_mut().find(|r| r.id == id) {
             // Reinstalling keeps the public handle. Remove the old
             // native registration only after its replacement succeeded.
@@ -142,6 +146,16 @@ impl State {
                 .as_ref()
                 .is_none_or(|id| self.targets.iter().any(|t| t.info.id == *id))
         });
+    }
+
+    // A temporary inspector page inherits scripts when it attaches.
+    // Its blank bootstrap is replaced before the storage navigation and
+    // close is asynchronous. Never issue a second removal to a renderer
+    // whose destructor has already requested that it be closed.
+    pub fn isolate_storage_scripts(&mut self, session: &str) {
+        for registration in &mut self.scripts {
+            registration.installed.remove(session);
+        }
     }
     pub fn forget_scripts(&mut self, context: &str) {
         self.scripts.retain(|r| r.context != context);
@@ -473,4 +487,37 @@ impl Browser {
         installing.id = None;
         Ok(())
     }
+}
+
+#[test]
+fn storage_documents_are_not_live_script_destinations() {
+    let mut state = State::default();
+    let id = Uuid::new_v4();
+    state.scripts.push(Registration {
+        id,
+        context: String::new(),
+        tab: None,
+        source: String::new(),
+        binding: None,
+        clock: None,
+        recording: None,
+        installed: HashMap::new(),
+    });
+    for sid in ["regular", "early", "late"] {
+        state.event(json!({"method":"Target.attachedToTarget","params":{
+            "sessionId":sid,"targetInfo":{"type":"page","targetId":sid}
+        }}));
+        if sid != "late" {
+            assert!(state.script_ready(sid, id, "native").is_none());
+        }
+        if sid != "regular" {
+            state.targets.last_mut().unwrap().storage_document = true;
+            state.isolate_storage_scripts(sid);
+        }
+    }
+    assert!(state.script_ready("late", id, "native").is_none());
+    assert_eq!(
+        state.remove_script(id),
+        vec![("regular".to_owned(), REMOVE, json!({"identifier":"native"}))]
+    );
 }

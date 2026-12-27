@@ -257,6 +257,8 @@ impl Browser {
                 s.recordings.discard(&t.info.id);
                 t.info.kind = "page".into();
                 s.journal.forget(&t.info.id);
+                let session = t.session.clone();
+                s.isolate_storage_scripts(&session);
             }
         });
         if self.inspector() {
