@@ -63,6 +63,14 @@ class Page(BaseHTTPRequestHandler):
 
     def do_GET(self):
         Page.visits.append(self.path)
+        if self.path=="/movie" and hasattr(self.server,"movie"):
+            body=self.server.movie.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type","video/"+self.server.movie.suffix[1:])
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if (self.path=="/viewer/index.html" or re.fullmatch(r"/viewer/resources/[a-f0-9]{64}\.jpg",self.path)) and hasattr(self.server,"viewer"):
             body=(self.server.viewer / self.path.removeprefix("/viewer/")).read_bytes()
             self.send_response(200)
@@ -851,6 +859,113 @@ def check(folder, binary, server):
         assert observed[0] and injection in observed[1] and "/bytes" in observed[2],observed
         cli("goto","/first")
         print("Trace chunks, errors, network bodies, snapshot cursors, context boundaries and offline viewer passed.")
+        cli("goto","/first")
+        for ext in ("webm","mp4"):
+            path=root/("clip."+ext)
+            capture=cli("video-start",path.name,"--size=320x192","--fps=15")["result"]
+            assert not path.exists()
+            cli("video-start",fail=True)
+            cli("tab-new","/other","--isolated-context=quiet")
+            cli("video-stop",fail=True)
+            cli("context-close","quiet")
+            cli("tab-select",a["tab"])
+            cli("video-show-actions","--cursor=none","--position=bottom-left","--duration=320","--highlight-style=outline: 2px solid red")
+            cli("fill","input","visible")
+            cli("click","button")
+            cli("video-chapter","Review <script>","--duration=310","--description=Only here")
+            cli("video-hide-actions")
+            cli("eval","document.body.style.backgroundColor='rgb(254,0,0)'")
+            cli("wait-for-timeout","200")
+            saved=cli("video-stop")["result"]
+            assert capture["mime"]==saved["mime"]
+            assert saved["mime"]=="video/"+ext and saved["frames"]>=3 and saved["duration"]>=500
+            assert saved["width"]==320 and saved["height"]==192 and saved["bytes"]==path.stat().st_size
+            assert (b"V_VP9" if ext=="webm" else b"av01") in path.read_bytes()
+            cli("video-start",path.name,fail=True)
+            server.movie=path
+            decoded=cli("run-code",r"""async page=>await page.evaluate(async url=>{
+                const video=document.createElement("video")
+                video.preload="auto"
+                video.muted=true
+                const content=await (await fetch(url)).blob()
+                video.src=URL.createObjectURL(content)
+                await new Promise((yes,no)=>{video.onloadeddata=yes;video.onerror=()=>no(new Error(video.error.message))})
+                const canvas=document.createElement("canvas")
+                canvas.width=video.videoWidth
+                canvas.height=video.videoHeight
+                const ctx=canvas.getContext("2d")
+                const sample=()=>{ctx.drawImage(video,0,0);return [...ctx.getImageData(158,95,1,1).data]}
+                const first=sample()
+                await new Promise((yes,no)=>{
+                    video.onseeked=yes
+                    video.onerror=()=>no(new Error(video.error.message))
+                    video.currentTime=video.duration-0.08
+                })
+                const end=sample()
+                URL.revokeObjectURL(video.src)
+                return [video.videoWidth,video.videoHeight,video.duration,first,end]
+            },"/movie")""")["result"]
+            assert decoded[:2]==[320,192] and abs(decoded[2]-saved["duration"]/1000)<.12,decoded
+            assert min(decoded[3][:3])>215 and decoded[4][0]>200 and decoded[4][1]<40,decoded
+            cli("goto","/first")
+        print("Real browser decoded and sought through VP9 WebM and AV1 MP4 recordings.")
+        captured=cli("run-code",r"""async page=>{
+            const frames=[]
+            const layers=()=>page.evaluate(()=>document.documentElement.childElementCount)
+            const base=await layers()
+            const cast=await page.screencast.start({size:{width:320,height:180},fps:15,onFrame:async f=>{
+                if(!frames.length)await page.title()
+                frames.push([f.data[0],f.data[1],f.timestamp>1000000000000,f.viewportWidth,f.viewportHeight])
+            }})
+            const overlay=await page.screencast.showOverlay('<div style="color:red">caption</div><script>window.bad=1</script>')
+            const added=await layers()
+            await page.screencast.hideOverlays()
+            const hidden=await page.evaluate(()=>getComputedStyle(document.documentElement.lastElementChild).visibility)
+            await page.screencast.showOverlays()
+            const visible=await page.evaluate(()=>getComputedStyle(document.documentElement.lastElementChild).visibility)
+            await page.screencast.showChapter("Test",{duration:240})
+            await overlay.dispose()
+            const marker=await page.screencast.showActions({cursor:"pointer",duration:200})
+            await page.locator("button").click()
+            await marker.dispose()
+            await page.waitForTimeout(300)
+            await cast.dispose()
+            return [frames.length,frames[0],added-base,hidden,visible,(await layers())-base,await page.evaluate(()=>window.bad===undefined)]
+        }""")["result"]
+        assert captured[0]>=2 and captured[1:]==[[255,216,True,877,533],1,"hidden","visible",0,True],captured
+        cli("run-code", """async page=>{
+            await page.screencast.start({onFrame:()=>{}})
+            await page.screencast.showOverlay("<b>Temporary</b>")
+            throw new Error("stop")
+        }""",fail=True)
+        cli("video-stop",fail=True)
+        assert cli("eval","document.documentElement.childElementCount")["result"]==2
+        print("Screencast frames, reentrant calls, animation, overlays and interruption passed.")
+        moved=cli("run-code",r"""async page=>{
+            const marker=await page.screencast.showActions({cursor:"pointer"})
+            await page.evaluate(()=>{
+                window.n=0
+                const button=document.querySelector("button")
+                const twin=button.cloneNode(true)
+                twin.id="second"
+                button.id="first"
+                button.after(twin)
+                document.addEventListener("click",()=>window.n++)
+                const observer=new MutationObserver(()=>{
+                    if(document.documentElement.childElementCount>2){
+                        observer.disconnect()
+                        button.before(twin)
+                    }
+                })
+                observer.observe(document.documentElement,{childList:true})
+            })
+            let rejected=false
+            try{await page.locator("#first").click()}catch(e){rejected=e.message.includes("target moved")}
+            await marker.dispose()
+            return [rejected,await page.evaluate(()=>window.n)]
+        }""")["result"]
+        assert moved==[True,0],moved
+        cli("goto","/first")
         simple = cli("""await expect(page).toHaveTitle("Local only")
             const buttons = await page.getByRole("button").allTextContents()
             return [buttons, await page.evaluate(()=>window.first[0])]""", entry="run")

@@ -103,6 +103,7 @@ pub(crate) fn prepare(
                     | "tracing-stop-chunk"
                     | "recording-stop"
                     | "video-stop"
+                    | "video-start"
             )
         })
     });
@@ -132,6 +133,9 @@ pub(crate) fn prepare(
             }] = serde_json::from_reader(file.take((16 << 20) + 1))?;
         } else {
             out = Some(files::browser_output(root, access, path)?);
+            if action == "video-start" {
+                out = None
+            }
         }
     }
     Ok((p, transfer, out))
@@ -149,13 +153,15 @@ pub(super) async fn execute(
         || args.get("bodyFile").is_some()
         || args.get("path").is_some()
     {
-        tokio::task::spawn_blocking(move || prepare(&root, access, args)).await??
+        let dir = root.clone();
+        tokio::task::spawn_blocking(move || prepare(&dir, access, args)).await??
     } else {
         (args, None, None)
     };
     let action = files::string(&p, "action")?.to_owned();
     let mut data = client.call(p, transfer).await?;
     let mut media = Vec::new();
+    let path = video_output(&root, access, path, &action, &data)?;
     if let Some(path) = path {
         command::deliver(&mut data, Some(&path), &action, false)?;
     } else if action == "screenshot" {
@@ -173,4 +179,22 @@ pub(super) async fn execute(
         "large browser result. Specify a filename or narrow the query"
     );
     Ok(Output { data, media })
+}
+
+// Resolve again when publishing. The workspace, its symbolic links or
+// the file policy may have changed during an interactive recording.
+pub(crate) fn video_output(
+    root: &Path,
+    access: FileAccess,
+    path: Option<PathBuf>,
+    action: &str,
+    data: &Value,
+) -> Result<Option<PathBuf>> {
+    if action == "video-stop"
+        && path.is_none()
+        && let Some(name) = data["videoFilename"].as_str()
+    {
+        return Ok(Some(files::browser_output(root, access, name)?));
+    }
+    Ok(path)
 }

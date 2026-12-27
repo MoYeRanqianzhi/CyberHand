@@ -206,7 +206,29 @@ impl Page<'_> {
             .or_else(|| p.get("selector"))
             .is_some();
         let delay = p["delay"].as_u64().unwrap_or(0);
+        if matches!(
+            action,
+            "fill"
+                | "type"
+                | "press"
+                | "clear"
+                | "focus"
+                | "blur"
+                | "select"
+                | "upload"
+                | "mousewheel"
+                | "mousedown"
+                | "mouseup"
+                | "insert-text"
+                | "keydown"
+                | "keyup"
+                | "scroll"
+                | "fill-form"
+        ) {
+            Box::pin(self.decorate(action, None, &Value::Null)).await?;
+        }
         match action {
+            name if name.starts_with("video-") => return Box::pin(self.video(p)).await,
             "goto" => {
                 let result = self.navigate(text(p, "url")?, until).await?;
                 if p["response"] == true {

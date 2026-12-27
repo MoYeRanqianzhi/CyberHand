@@ -144,6 +144,23 @@ ch browser tracing-stop checkout.zip
 
 追踪可能包含表单、截图、网络凭据、页面文字和响应正文。脚本显式指定 `sources:true` 时还会附带执行的脚本。响应正文从原连接读取，标签关闭或缓存回收后可能缺失。每段保留的数据有上限，导出结果中 `truncated:true` 表示记录不完整。DOM 仅用于检查结构，不会执行其中的脚本。
 
+### 视频和帧流
+
+在要录制的标签上执行以下命令。开始时指定文件名，停止时才写入文件。`.webm` 使用 VP9，`.mp4` 使用 AV1。录制使用浏览器的页面帧，不包含桌面、地址栏和音频。浏览器静止时保留上一帧的显示时长。过载时回执中的 `droppedFrames` 会报告编码队列丢弃的帧数。
+
+```sh
+ch browser video-start demo.webm --size=1280x720 --fps=25
+ch browser video-chapter "商品搜索" --duration=1200
+ch browser video-show-actions --position=bottom-right --highlight-style="outline: 2px solid #30a"
+ch browser click "button"
+ch browser video-hide-actions
+ch browser video-stop
+```
+
+动作标注和章节会显示在当前页面。动画指针在点击前移动约 800 毫秒，定位器目标移动后操作会报错。使用 `video-show-actions --cursor=none` 可关闭指针动画。录制的宽高向下取偶数，保持页面比例并填充黑边。关闭标签前请先停止录制。
+
+脚本使用 `page.screencast.start({format:"webm", size:{width:800,height:600}})` 和 `stop()`。只需观察时可以传入 `{onFrame: async ({data, timestamp, viewportWidth, viewportHeight}) => { … }}`，`data` 是 JPEG 字节。回调在脚本等待浏览器操作时运行，繁忙时只保留最新一帧。脚本也可以调用 `showChapter`、`showActions`、`hideActions`、`showOverlay`、`hideOverlays` 和 `showOverlays`。自定义叠层支持基本文字标签及部分样式，无外部资源或脚本。
+
 ### 框架、Worker 和页面回调
 
 按元素定位框架时使用 `page.frameLocator("iframe").getByRole("button")`。需要操作整个文档时，用 `page.frame("名称")`、`page.frame({url: /checkout/})` 或 `page.frames()`。同一个框架跨源导航后仍可使用，原文档的元素句柄会失效。`page.workers()` 列出页面的专用 Worker。创建事件可能早于 Worker 脚本的执行，需要等待应用自己的就绪信号。

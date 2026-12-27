@@ -447,6 +447,21 @@ impl Page<'_> {
             return Ok(());
         }
         let (x, y) = self.point(&start)?;
+        if Box::pin(self.decorate(action, Some((x, y)), &start["box"])).await?
+            && let Some(locator) = target
+        {
+            // A moving decoration adds time for a reflow or overlay. Run
+            // hit testing again before sending any trusted pointer input.
+            let current = self.query(locator, action, options.clone()).await?;
+            let (cx, cy) = self.point(&current)?;
+            ensure!(
+                (x - cx).abs() < 0.5 && (y - cy).abs() < 0.5,
+                "target moved during cursor animation"
+            );
+            if check.is_some_and(|v| current["checked"] == v) {
+                return Ok(());
+            }
+        }
         if action == "tap" {
             return self.tap(x, y).await;
         }

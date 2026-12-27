@@ -47,6 +47,9 @@ Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              tracing-start [--title=NAME] [--aria-snapshots]  tracing-stop [FILE]
              tracing-start-chunk [TITLE]  tracing-stop-chunk [FILE]
              tracing-group NAME  tracing-group-end
+             video-start [FILE.webm|FILE.mp4] [--size=WIDTHxHEIGHT] [--fps=25] [--cursor]
+             video-chapter TITLE [--description=TEXT] [--duration=MS]  video-stop [FILE]
+             video-show-actions [--position=top-right] [--cursor=none]  video-hide-actions
              dialog  dialog-accept [TEXT]  dialog-dismiss  highlight  hide-highlight
              press KEY  keydown KEY  keyup KEY  type TEXT  insert-text TEXT
              mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
@@ -317,7 +320,20 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
             if key == "json" && action != "call" && v.is_none() {
                 continue;
             }
-            let value = if key == "json" && action == "route" {
+            let value = if action == "video-show-actions"
+                && matches!(
+                    key,
+                    "position" | "cursor" | "highlightStyle" | "titleStyle" | "pointStyle"
+                ) {
+                let raw = v
+                    .or_else(|| args.next().map(String::as_str))
+                    .context("expected annotation option")?;
+                if let Some(name) = key.strip_suffix("Style") {
+                    p["style"][name] = json!(raw);
+                    continue;
+                }
+                json!(raw)
+            } else if key == "json" && action == "route" {
                 serde_json::from_str(v.context("expected JSON")?)?
             } else if boolean {
                 json!(v.map(str::parse::<bool>).transpose()?.unwrap_or(true))
@@ -458,6 +474,10 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
     let output = p["filename"].as_str().map(PathBuf::from);
     if let Some(path) = &output {
         ensure!(!path.try_exists()?, "output already exists");
+        if action == "video-start" {
+            p["filename"] = json!(std::path::absolute(path)?);
+            return Ok(None);
+        }
     }
     Ok(output)
 }
@@ -555,6 +575,18 @@ pub(crate) fn deliver(
             receipt[key] = out["result"][key].take();
         }
     }
+    if action == "video-stop" {
+        for key in [
+            "width",
+            "height",
+            "duration",
+            "frames",
+            "droppedFrames",
+            "fps",
+        ] {
+            receipt[key] = out["result"][key].take();
+        }
+    }
     out["result"] = receipt;
     Ok(())
 }
@@ -622,6 +654,11 @@ impl Args {
         } else {
             ipc::call(&home, p, &owner).await?
         };
+        let path = path.or_else(|| {
+            (action == "video-stop")
+                .then(|| out["videoFilename"].as_str().map(PathBuf::from))
+                .flatten()
+        });
         deliver(&mut out, path.as_deref(), &action, base64)?;
         if raw {
             let value = out.get("result").unwrap_or(&out);

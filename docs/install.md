@@ -149,11 +149,11 @@ npx skills sync -a universal -y
 
 在仓库根目录构建 CLI、Harness 或合装包需要 Rust 1.99.1 或更高版本。单独嵌入[桌面核心库](../crates/computer-use/README.md)仍支持 Rust 1.95。
 
-准备好目标平台的 C 与 C++ 工具链和 CMake。x86 与 x86-64 还必须安装 NASM 并加入 `PATH`，用于编译 JPEG 的 SIMD 路径。libjpeg-turbo、OpenH264 与 SQLite 都随程序一起编译，运行时不需要这些构建工具。
+准备好目标平台的 C 与 C++ 工具链、CMake 和 Perl。编译 AV1 编码器需要 Perl，Windows 可以把 Git 安装目录中的 `usr/bin` 追加到构建进程的 `PATH`。x86 与 x86-64 还必须安装 NASM 并加入 `PATH`。libjpeg-turbo、OpenH264、libaom、Rust VP9 编码器与 SQLite 都随程序一起编译，运行时不需要这些构建工具。
 
 **Windows**　使用 Visual Studio 的 C++ 桌面开发工具和配套的 CMake。CI 与发布包保留 `x86_64-pc-windows-msvc` 目标和静态 C 运行库，原生 C 与 C++ 代码用 `clang-cl` 编译，JPEG 使用 Ninja 和 NASM。用 Clang 复现发布构建、改用 MinGW-w64 GCC，以及宿主的链接设置，见[核心库文档](../crates/computer-use/README.md)。本机也可以使用 MSVC 的 `cl.exe`；若 `PATH` 中的 CMake 识别不了当前的 Visual Studio，可以把 `CMAKE` 指向配套的 `cmake.exe`。
 
-**Linux x86-64 GNU**　需要能提供静态 `libstdc++.a` 的 C++ 工具链。CI 与发布包用 Clang 编译原生代码，CLI 内置 X11、Wayland、D-Bus 和 PipeWire 的协议客户端。在 Ubuntu 上，可以安装 `build-essential clang cmake nasm`，再用下面的命令复现：
+**Linux x86-64 GNU**　需要能提供静态 `libstdc++.a` 的 C++ 工具链。CI 与发布包用 Clang 编译原生代码，CLI 内置 X11、Wayland、D-Bus 和 PipeWire 的协议客户端。在 Ubuntu 上，可以安装 `build-essential clang cmake nasm perl`，再用下面的命令复现：
 
 ```sh
 CC=clang CXX=clang++ cargo build --release --locked --target-dir target/clang-release --bin cyberhand

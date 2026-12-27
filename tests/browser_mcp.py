@@ -67,6 +67,12 @@ def exercise(binary, root, origin, *options):
         main = browser("navigate", url=origin+"/main")
         assert main["snapshot"]["nodes"]
         field = next(n["ref"] for n in main["snapshot"]["nodes"] if n.get("name") == "Message")
+        styles = {item["name"]:item["inputSchema"]["properties"]["style"]["type"]
+                  for item in tools if "style" in item["inputSchema"]["properties"]}
+        assert styles["browser_highlight"] == "string" and styles["browser_video_show_actions"] == "object"
+        browser("highlight",target=field,style="outline: 2px solid red")
+        browser("hide_highlight",target=field)
+        browser("highlight",target=field,style={},fail=True)
         browser("start_recording")
         browser("type", target=field, text="one")
         preview=browser("read_recording")["result"]
@@ -130,6 +136,32 @@ def exercise(binary, root, origin, *options):
             assert base64.b64decode(trace["base64"]).startswith(b"PK")
         assert browser("run_code_unsafe", code="async page=>page.getByLabel('Message').inputValue()")["result"] == "one"
         browser("run_code_unsafe", code="async page=>require('node:fs')", fail=True)
+        browser("start_video",filename="../video.mp4",fail=True)
+        browser("start_video",filename="video.mp4",size={"width":320,"height":180},fps=10,
+                fail="--browser-root" not in options)
+        if "--browser-root" in options:
+            browser("stop_video","b",fail=True)
+            browser("video_show_actions",cursor="none",style={"title":"font-size: 17px"})
+            browser("click",target="button")
+            browser("video_hide_actions")
+            browser("video_chapter",title="Saved",duration=280)
+            saved=browser("stop_video")["result"]
+            assert saved["frames"]>=2 and saved["mime"]=="video/mp4"
+            assert b"av01" in (root/"workspace"/"video.mp4").read_bytes()
+            frames=browser("run",code="""
+                let count=0
+                await page.route("**/never", route=>route.abort())
+                await page.screencast.start({path:"callback.webm",size:{width:192,height:128},onFrame:()=>count++})
+                const movie=await page.screencast.stop()
+                return [count,movie.mime]
+            """)["result"]
+            assert frames[0]>0 and frames[1]=="video/webm",frames
+            assert b"V_VP9" in (root/"workspace"/"callback.webm").read_bytes()
+        else:
+            browser("start_video",size={"width":192,"height":128})
+            browser("video_chapter",title="Temporary",duration=220)
+            movie=browser("stop_video")["result"]
+            assert b"av01" in base64.b64decode(movie["base64"])
         browser("run", code="return await tools.browser({action:'open',session:'s',executable:'x'})", fail=True)
         browser("run", code="return await tools.browser({action:'upload',files:['../host']})", fail=True)
         browser("route", pattern="**/mcp", status=200, body="local-only")

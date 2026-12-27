@@ -443,6 +443,49 @@ function __browserAPI(host) {
                 }
             }
             const events=__chEmitter(page,raw,decode,false,()=>state.timeout??context(state.ctx)._options.timeout??timeout)
+            page.screencast={
+                async start(opts={}){
+                    const {onFrame,...options}=opts
+                    if(onFrame!==undefined && typeof onFrame!=="function")throw new TypeError("Expected an onFrame callback")
+                    const info=await run("video-start",{...options,onFrame:!!onFrame,framesOnly:!!onFrame&&!options.path&&!options.format})
+                    if(onFrame)handlers.set(info.handler,{invoke:async frame=>{
+                        const {timestamp,viewportWidth,viewportHeight}=frame
+                        await onFrame({data:__chBytes(frame),timestamp,viewportWidth,viewportHeight})
+                    }})
+                    state.screencast=info
+                    let done
+                    return {dispose:()=>done??=(state.screencast===info?page.screencast.stop():Promise.resolve())}
+                },
+                async stop(opts){
+                    const info=state.screencast
+                    try{
+                        if(info?.handler){
+                            const last=await run("video-drain")
+                            if(last)await handlers.get(info.handler).invoke(last)
+                            if(state.screencast!==info)return
+                        }
+                        return await run("video-stop",opts)
+                    }
+                    finally{
+                        if(info?.handler)handlers.delete(info.handler)
+                        if(state.screencast===info)state.screencast=undefined
+                    }
+                },
+                async showActions(opts){
+                    await run("video-show-actions",opts)
+                    let done
+                    return {dispose:()=>done??=page.screencast.hideActions()}
+                },
+                hideActions:()=>run("video-hide-actions"),
+                showChapter:(title,opts)=>run("video-chapter",{...opts,title,timeout:(opts?.duration??2000)+5000}),
+                async showOverlay(html,opts){
+                    const identifier=await run("video-overlay",{...opts,html})
+                    let done
+                    return {dispose:()=>done??=run("video-remove-overlay",{identifier})}
+                },
+                showOverlays:()=>run("video-overlays",{visible:true}),
+                hideOverlays:()=>run("video-overlays",{visible:false})
+            }
             page._events=events
             page._decode=decode
             page.waitForRequest=(match,opts)=>page.waitForEvent("request",{...opts,predicate:__chMatchURL(match)})

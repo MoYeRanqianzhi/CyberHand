@@ -43,6 +43,31 @@ const TOOLS: &[Spec] = &[
     ),
     ("sessions", "List this conversation's browsers", "", ""),
     (
+        "start_video",
+        "Record this tab to WebM (VP9) or MP4 (AV1)",
+        "",
+        "filename size fps cursor",
+    ),
+    (
+        "stop_video",
+        "Stop recording and return the movie",
+        "",
+        "filename",
+    ),
+    (
+        "video_chapter",
+        "Show a chapter card over a blurred backdrop",
+        "title",
+        "description duration",
+    ),
+    (
+        "video_show_actions",
+        "Annotate interactions and pointer positions",
+        "",
+        "position duration cursor style",
+    ),
+    ("video_hide_actions", "Remove action decorations", "", ""),
+    (
         "start_tracing",
         "Start a trace of actions in this browser context",
         "",
@@ -430,7 +455,7 @@ fn property(key: &str) -> Value {
         }
         "tab" => json!({"type":"string","description":"Stable tab ID, independent of selection."}),
         "timeout" | "clickCount" | "delay" | "times" | "maxResults" | "status" | "index"
-        | "limit" | "after" | "waitMs" | "depth" | "width" | "height" => {
+        | "limit" | "after" | "waitMs" | "depth" | "width" | "height" | "duration" | "fps" => {
             json!({"type":"integer","minimum":0})
         }
         "time" | "latency" | "download" | "upload" | "x" | "y" | "startX" | "startY" | "endX"
@@ -446,7 +471,7 @@ fn property(key: &str) -> Value {
         "fields" => {
             json!({"type":"array","items":{"type":"object","required":["type","target","value"],"properties":{"type":{"type":"string"},"name":{"type":"string"},"target":{"type":"string"},"value":{"type":"string"}}}})
         }
-        "data" | "args" | "params" => json!({"type":"object"}),
+        "data" | "args" | "params" | "size" => json!({"type":"object"}),
         _ => json!({"type":"string"}),
     }
 }
@@ -455,7 +480,16 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
     [COMMON, spec.2, spec.3]
         .into_iter()
         .flat_map(str::split_whitespace)
-        .map(|k| (k.to_owned(), property(k)))
+        .map(|k| {
+            (
+                k.to_owned(),
+                match (spec.0, k) {
+                    ("start_video", "cursor") => json!({"type":"boolean"}),
+                    ("video_show_actions", "style") => json!({"type":"object"}),
+                    _ => property(k),
+                },
+            )
+        })
         .collect()
 }
 
@@ -515,6 +549,8 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
             action = format!("tab-{verb}");
         }
         "navigate" => action = "goto".into(),
+        "start_video" => action = "video-start".into(),
+        "stop_video" => action = "video-stop".into(),
         "start_tracing" => {
             action = "tracing-start".into();
             let obj = p.as_object_mut().unwrap();
@@ -764,6 +800,7 @@ impl Gateway {
                         | "har-save"
                         | "route-from-har"
                         | "video-stop"
+                        | "video-start"
                         | "tracing-stop"
                         | "tracing-stop-chunk"
                         | "recording-stop"
@@ -821,6 +858,11 @@ impl Gateway {
                     .transfer(&self.home, owner, Access::HostTool, p, transfer),
             )
             .await?;
+        let out = if let Some(root) = &self.root {
+            agent::browser::video_output(root, FileAccess::Workspace, out, &action, &answer)?
+        } else {
+            out
+        };
         if let Some(path) = out {
             command::deliver(&mut answer, Some(&path), &action, false)?;
         }

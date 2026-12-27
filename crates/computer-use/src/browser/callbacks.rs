@@ -14,6 +14,7 @@ pub(super) fn run_id(p: &Value) -> Result<Uuid> {
 
 struct Pending {
     run: Uuid,
+    frame: Option<Uuid>,
     browser: String,
     future: Pin<Box<dyn Future<Output = Result<Value>> + Send>>,
 }
@@ -39,6 +40,7 @@ impl ScriptCommands {
             s.traces.retain(|_, trace| trace.retain(run));
             cleanup.extend(s.targets.iter_mut().flat_map(|t| {
                 let mut effects = t.routes.release(&t.session, run);
+                t.cancel_video(run, &mut effects);
                 effects.extend(t.handles.release(&t.session, run));
                 effects
             }));
@@ -60,7 +62,14 @@ impl ScriptCommands {
                     .is_some_and(|w| w.run == run && w.browser == browser.id),
                 "expired browser continuation"
             );
-            let work = self.pending.remove(&id).unwrap();
+            let mut work = self.pending.remove(&id).unwrap();
+            if let Some(id) = work.frame.take() {
+                browser.wire.state(|s| {
+                    for t in &mut s.targets {
+                        t.frame_done(id)
+                    }
+                });
+            }
             if action == "abandon-operation" {
                 self.release(browser, Some(run));
                 return Ok(json!({"browserId":browser.id,"result":null}));
@@ -81,6 +90,11 @@ impl ScriptCommands {
                         | "binding-answer"
                         | "expose-binding"
                         | "route-websocket"
+                        | "video-start"
+                        // The host commits the chosen file on this reply.
+                        // Deliver any queued callback separately beforehand.
+                        | "video-drain"
+                        | "video-stop"
                         | "remove-init-script"
                         | "unroute"
                         | "route"
@@ -104,6 +118,7 @@ impl ScriptCommands {
             };
             Pending {
                 run,
+                frame: None,
                 browser: browser.id.clone(),
                 future: Box::pin(async move { view.execute(p).await }),
             }
@@ -121,6 +136,14 @@ impl ScriptCommands {
                 Ok(json!({"browserId":browser.id,"tab":task["tab"],"callback":task,"continuation":key.to_string()}))
             }
             result=&mut work.future=>result,
+            ready=browser.wire.wait(|s|s.targets.iter().any(|t|t.frame_waiting(run)).then_some(()))=>{
+                ready?;
+                let (id,task)=browser.wire.state(|s|s.targets.iter_mut().find_map(|t|t.take_frame(run))).context("screencast was stopped")?;
+                let key=Uuid::new_v4();
+                work.frame=Some(id);
+                self.pending.insert(key,work);
+                Ok(json!({"browserId":browser.id,"tab":task["tab"],"callback":task,"continuation":key.to_string()}))
+            }
         }
     }
 }

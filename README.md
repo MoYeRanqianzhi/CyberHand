@@ -24,7 +24,7 @@
 
 ## 为什么是 CyberHand
 
-- **单文件，零依赖**　读屏（Windows GDI 与 DXGI、X11 MIT-SHM、Wayland PipeWire 与 wlroots 协议）、键鼠注入、UI Automation 与 AT-SPI 全部由 CyberHand 自行实现，libjpeg-turbo（含 NASM SIMD）、OpenH264 与 SQLite 一并编入程序。每个程序都能独立运行，无需另装桌面自动化工具、FFmpeg 或其他编解码库；CI 会检查可执行文件的动态依赖，并在空 `PATH` 下单独启动 CLI。
+- **单文件，零依赖**　读屏（Windows GDI 与 DXGI、X11 MIT-SHM、Wayland PipeWire 与 wlroots 协议）、键鼠注入、UI Automation 与 AT-SPI 全部由 CyberHand 自行实现，libjpeg-turbo（含 NASM SIMD）、OpenH264、libaom、Rust VP9 编码器与 SQLite 一并编入程序。每个程序都能独立运行，无需另装桌面自动化工具、FFmpeg 或其他编解码库；CI 会检查可执行文件的动态依赖，并在空 `PATH` 下单独启动 CLI。
 - **静如处子，动如脱兔**　空闲时全由系统事件驱动，不抓屏，也不轮询指针。一旦动手，复用长连接后，Windows 2560×1600 整屏截图（含 JPEG 编码与写盘）的中位耗时只需 20.38 ms，Linux X11 1280×800 只需 1.30 ms，Windows 指针查询更是低至 0.08 ms。大图按 16 行切段，由多个线程并行编码。
 - **天下大事，必作于细**　为了让静止画面的 JPEG 分段不必重复编码，我们给像素校验写了 AVX2 向量化路径，又在 15 种场景、19,800 帧上逐帧对照手写汇编与 Rust 内建函数。手写版没能稳定胜出，于是保留了 Rust 版；关键路径上的汇编尝试仍会继续。[完整报告](docs/jpeg-avx2.md)记下了每一组数据。
 - **坐标与无障碍，双管齐下**　坐标通道驱动真实的键盘和鼠标，支持修饰键组合、长按，以及最多 2,048 个点的连续笔画；无障碍通道直连 Windows UI Automation 与 Linux AT-SPI，按控件语义操作，既不抢鼠标，也不会退化成坐标点击。多个任务可以同时操作互不相干的控件，各用一枚不同颜色的光标标出目标，各司其职；坐标任务则共用一把输入锁，依次进行。

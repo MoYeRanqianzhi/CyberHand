@@ -35,6 +35,7 @@ mod route;
 mod settings;
 mod snapshot;
 mod trace;
+mod video;
 mod webmcp;
 mod wire;
 

@@ -131,6 +131,13 @@ impl Budget {
                                 | "route-websocket"
                                 | "recording-start"
                                 | "tracing-start"
+                                | "video-start"
+                                | "video-stop"
+                                | "video-show-actions"
+                                | "video-overlay"
+                                | "video-remove-overlay"
+                                | "video-overlays"
+                                | "video-chapter"
                                 | "resume-operation"
                                 | "abandon-operation"
                         )

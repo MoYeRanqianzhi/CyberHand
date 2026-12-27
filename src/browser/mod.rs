@@ -90,6 +90,9 @@ struct Instance {
     initialized: BTreeSet<String>,
     contexts: BTreeMap<String, profile::Profile>,
     uploads: Vec<tempfile::TempDir>,
+    // A destination is only a hint to the same host which authorized
+    // the recording. The browser and extension never handle file paths.
+    video_names: BTreeMap<String, (Access, String)>,
 }
 
 type Slot = Rc<Mutex<Option<Instance>>>;
@@ -376,6 +379,7 @@ impl Pool {
                 initialized: BTreeSet::from([String::new()]),
                 contexts: BTreeMap::new(),
                 uploads: Vec::new(),
+                video_names: BTreeMap::new(),
             });
             let entry = state.as_ref().unwrap();
             let mut row = entry.describe(&name);
@@ -417,6 +421,32 @@ impl Pool {
         }
         entry.last = Instant::now();
         let script_info = p["_realms"] == true && action == "info";
+        let video_name = if action == "video-start" {
+            let hint = p
+                .get("filename")
+                .or_else(|| p.get("path"))
+                .map(|v| v.as_str().context("invalid output path").map(str::to_owned))
+                .transpose()?;
+            if let Some(path) = &hint {
+                ensure!(
+                    access != Access::Tool,
+                    "video paths require the host's file access"
+                );
+                let ext = Path::new(path)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .context("video needs .webm or .mp4")?
+                    .to_ascii_lowercase();
+                ensure!(
+                    p.get("format").is_none_or(|v| v == &ext),
+                    "format does not match filename"
+                );
+                p["format"] = json!(ext)
+            }
+            hint
+        } else {
+            None
+        };
         if let Some(files) = upload {
             ensure!(
                 entry.uploads.len() < 64,
@@ -438,6 +468,23 @@ impl Pool {
         };
         entry.last = Instant::now();
         let mut result = response?;
+        if matches!(action.as_str(), "video-start" | "video-stop")
+            && let Some(tab) = result["tab"].as_str().map(str::to_owned)
+        {
+            let prior = entry.video_names.remove(&tab);
+            if let Some(path) = video_name {
+                let tabs = entry.browser.tabs();
+                entry
+                    .video_names
+                    .retain(|id, _| tabs.iter().any(|t| &t.id == id));
+                entry.video_names.insert(tab, (access, path));
+            } else if action == "video-stop"
+                && let Some((source, path)) = prior
+                && source == access
+            {
+                result["videoFilename"] = json!(path);
+            }
+        }
         if script_info {
             result["baseURL"] = json!(entry.profile.base_url())
         }

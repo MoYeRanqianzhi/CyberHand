@@ -39,6 +39,9 @@ pub(super) struct Target {
     pub cache: super::snapshot::Cache,
     pub input: super::input::Input,
     pub settings: super::settings::Settings,
+    pub video: Option<super::video::Video>,
+    pub decorations: Option<super::video::Decorations>,
+    pub overlay_worlds: HashMap<Uuid, i64>,
     // A navigation may overtake installation in a cold renderer even
     // when the protocol messages were written in the correct order.
     pub initializing: usize,
@@ -98,6 +101,18 @@ impl State {
         let field = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_owned();
         self.sequence += 1;
         match method {
+            "Page.screencastFrame" => {
+                if let Some(t) = self.targets.iter_mut().find(|t| t.session == session) {
+                    t.screencast(p);
+                    effects.push((
+                        session.to_owned(),
+                        "Page.screencastFrameAck",
+                        json!({"sessionId":p["sessionId"]}),
+                    ));
+                }
+                // Encoded frames do not belong in the event history.
+                return effects;
+            }
             "Runtime.bindingCalled"
                 if p["name"]
                     .as_str()
@@ -155,6 +170,9 @@ impl State {
                     cache: Default::default(),
                     input: Default::default(),
                     settings: Default::default(),
+                    video: None,
+                    decorations: None,
+                    overlay_worlds: HashMap::new(),
                     initializing: 0,
                     initialization_error: None,
                     storage_document: false,
@@ -356,6 +374,7 @@ impl State {
                         self.calls.destroyed(session, None);
                         t.worlds.clear();
                         t.record_worlds.clear();
+                        t.overlay_worlds.clear();
                         t.handles.clear(None);
                         return effects;
                     }
@@ -365,6 +384,8 @@ impl State {
                         t.worlds.retain(|_, id| p["executionContextId"] != *id);
                         t.record_worlds
                             .retain(|id, _| p["executionContextId"] != *id);
+                        t.overlay_worlds
+                            .retain(|_, world| p["executionContextId"] != *world);
                         t.handles.clear(p["executionContextId"].as_i64());
                         return effects;
                     }

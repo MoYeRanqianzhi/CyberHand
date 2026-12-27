@@ -4,7 +4,7 @@
 
 C 或其他语言宿主可以单独构建 [C ABI、头文件和示例](https://github.com/MoYeRanqianzhi/CyberHand/tree/main/crates/computer-use-ffi)。该接口直接调用本库，支持内存截图、连续取帧以及从另一个线程取消操作。
 
-从源码构建需要 Rust 1.95 或更高版本、C 编译器和 CMake。在 x86、x86_64 上还需要 NASM 编译 SIMD 指令。请将这些工具加入 `PATH`，并确保 CMake 支持本机工具链。默认静态链接随包构建的 libjpeg-turbo，运行时无需单独安装 JPEG 编解码器。
+从源码构建需要 Rust 1.95 或更高版本、C 和 C++ 编译器、CMake 和 Perl。在 x86、x86_64 上还需要 NASM 编译 SIMD 指令。请将这些工具加入 `PATH`，并确保 CMake 支持本机工具链。Windows 可以使用 Git 自带的 Perl。libjpeg-turbo、libaom 和 Rust VP9 编码器静态链接，运行时无需另装编解码器。
 
 用 MSVC 将本库嵌入其他项目时，请在宿主工作区的 `.cargo/config.toml` 中让 Rust 与 libjpeg-turbo 使用相同的静态 C 运行库，避免链接器报告 `LNK4098`。下面的 x64 配置还会在 CMake 自动选择 Visual Studio 且缺少优化参数时，为 JPEG 的 Release 构建补上速度优化。已有自定义工具链的项目可在自己的工具链中核对这些参数。
 
