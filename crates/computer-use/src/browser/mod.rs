@@ -137,7 +137,18 @@ pub struct Browser {
 
 impl Browser {
     pub async fn launch(options: Launch) -> Result<Self> {
-        let mut browser = Self::start(&options).await?;
+        let browser = Box::pin(Self::launch_ready(&options)).await?;
+        if let Some(proxy) = options.proxy {
+            let proxy = std::sync::Arc::new(proxy);
+            browser.wire.state(|s| s.launch_proxy = Some(proxy.clone()));
+            let id = browser.setting_context(&browser.selected, &json!({"context":""}))?;
+            browser.install_proxy(&id, proxy).await?;
+        }
+        Ok(browser)
+    }
+
+    async fn launch_ready(options: &Launch) -> Result<Self> {
+        let mut browser = Self::start(options).await?;
         if !browser.inspector() {
             return Ok(browser);
         }
@@ -165,7 +176,7 @@ impl Browser {
                 }
                 Err(_) => {
                     Box::pin(browser.close()).await?;
-                    browser = Self::start(&options)
+                    browser = Self::start(options)
                         .await
                         .context("restarting Firefox before its first document")?;
                     browser
@@ -373,6 +384,16 @@ impl Browser {
     /// A context has its own cookie jar, caches and storage. Only contexts
     /// created by this controller can be disposed through this interface.
     pub async fn new_context(&mut self, name: &str) -> Result<String> {
+        self.new_context_with_proxy(name, None).await
+    }
+
+    /// Create an isolated context with its own proxy. Omit the override
+    /// to inherit the launch proxy, including for context API requests.
+    pub async fn new_context_with_proxy(
+        &mut self,
+        name: &str,
+        proxy: Option<Proxy>,
+    ) -> Result<String> {
         ensure!(
             self.extension.is_none(),
             "extensions cannot create browser-wide contexts"
@@ -381,19 +402,31 @@ impl Browser {
             !name.is_empty() && name.len() <= 128 && !self.contexts.contains_key(name),
             "provide a new context name"
         );
+        let proxy = proxy
+            .map(std::sync::Arc::new)
+            .or_else(|| self.wire.state(|s| s.launch_proxy.clone()));
+        let mut options = json!({"disposeOnDetach":true});
+        if let Some(proxy) = &proxy {
+            proxy.context_options(self.engine(), &mut options);
+        }
         let result = self
             .wire
-            .call(
-                "",
-                "Target.createBrowserContext",
-                json!({"disposeOnDetach":true}),
-            )
+            .call("", "Target.createBrowserContext", options)
             .await?;
         let id = result["browserContextId"]
             .as_str()
             .context("no new browser context")?
             .to_owned();
-        if let Err(e) = self.init_downloads(&id).await {
+        let initialize = async {
+            if let Some(proxy) = proxy {
+                self.install_proxy(&id, proxy).await?;
+            }
+            self.init_downloads(&id).await
+        };
+        if let Err(e) = Box::pin(initialize).await {
+            self.wire.state(|s| {
+                s.defaults.remove(&id);
+            });
             self.wire.release(
                 "",
                 "Target.disposeBrowserContext",

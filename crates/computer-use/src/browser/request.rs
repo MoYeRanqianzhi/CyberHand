@@ -666,7 +666,10 @@ impl Browser {
             (
                 defaults
                     .http
-                    .get_or_insert_with(|| Transport::new(Connector::new()))
+                    .get_or_insert_with(|| {
+                        let proxy = defaults.routes.proxy.as_ref().map(|(_, p)| p.clone());
+                        Transport::new(Connector::new().with_proxy(proxy))
+                    })
                     .clone(),
                 options,
             )

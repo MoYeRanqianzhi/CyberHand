@@ -12,6 +12,8 @@ mod recorder;
 mod runtime;
 mod screencast;
 mod scripts;
+#[cfg(windows)]
+mod webkit_process;
 mod worker;
 
 use super::{Engine, Launch, pipe::Pipe, wire::Transport};
@@ -28,7 +30,10 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(super) struct Inspector {
     client: Client,
+    #[cfg(not(windows))]
     input: mpsc::Receiver<Result<Value>>,
+    #[cfg(windows)]
+    input: webkit_process::Input,
     work: FuturesUnordered<BoxFuture<'static, Value>>,
     // Attachment effects arrive as a contiguous batch ending in resume.
     // Keep only this batch ordered, leaving user calls concurrent.
@@ -39,13 +44,17 @@ pub(super) struct Inspector {
 struct Client {
     firefox: bool,
     renderer: Option<String>,
-    proxy: Option<String>,
+    proxy: Option<super::Proxy>,
     output: mpsc::Sender<Value>,
+    #[cfg(windows)]
+    launcher: Arc<webkit_process::Launcher>,
     state: Arc<Mutex<State>>,
 }
 
 #[derive(Default)]
 struct State {
+    #[cfg(windows)]
+    children: HashMap<u64, webkit_process::Child>,
     sequence: u64,
     world_id: i64,
     // The map belongs to a single private pipe, never to a process-wide
@@ -59,6 +68,8 @@ struct State {
 }
 
 struct Pending {
+    #[cfg(windows)]
+    child: Option<u64>,
     session: String,
     renderer: String,
     reply: oneshot::Sender<Result<Value>>,
@@ -155,15 +166,23 @@ enum Scope<'a> {
 
 impl Inspector {
     pub(super) fn new(pipe: Pipe, options: &Launch) -> Self {
+        let state = Arc::default();
+        #[cfg(windows)]
+        let (launcher, input) = webkit_process::Input::new(options, pipe.input, Arc::clone(&state));
         Self {
             client: Client {
                 firefox: options.browser == Engine::Firefox,
                 renderer: None,
                 proxy: options.proxy.clone(),
                 output: pipe.output,
-                state: Arc::default(),
+                #[cfg(windows)]
+                launcher,
+                state,
             },
+            #[cfg(not(windows))]
             input: pipe.input,
+            #[cfg(windows)]
+            input,
             work: FuturesUnordered::new(),
             startup: HashMap::new(),
         }
@@ -347,6 +366,8 @@ impl Client {
             s.pending.insert(
                 id,
                 Pending {
+                    #[cfg(windows)]
+                    child: None,
                     session: session.into(),
                     renderer: renderer.into(),
                     reply: tx,
@@ -373,7 +394,11 @@ impl Client {
             }
         }
         let reply = async {
-            self.output
+            #[cfg(windows)]
+            let output = self.destination(id, &mut data)?;
+            #[cfg(not(windows))]
+            let output = &self.output;
+            output
                 .send(data)
                 .await
                 .map_err(|_| anyhow::anyhow!("browser pipe closed"))?;

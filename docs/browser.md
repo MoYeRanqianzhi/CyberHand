@@ -98,6 +98,8 @@ ch browser -s docs close
 - `--config=文件` 直接接收预设的内容，外层无需 `presets`。配置中的相对路径按所在文件的目录解析。命令行参数中的路径按当前工作目录解析。可在 `launchOptions.executablePath` 指定浏览器路径。
 - 登录态、HAR、网络日志和页面内容可能含有凭据。预设中的登录态会提供给能够选用该预设的调用者。请保管好配置目录和导出文件，避免把密钥放在命令行、控制者名称或模型消息中。
 
+在宿主预设的 `launchOptions.proxy` 中填写 `{"server":"localhost:3128","bypass":"localhost,127.0.0.1"}`，也可单独提供 `username` 和 `password`。新建的上下文继承启动代理。要单独设置一个上下文，使用 `browser.newContext({proxy: {server: "localhost:8080"}})`。页面和 `context.request` 使用同一份代理配置，页面的直连列表由浏览器解释。接入已有浏览器时只能为新建上下文设置代理。Windows WebKit 会在进程中共享网络代理，因此每个带代理的新上下文使用一个独立的 WebKit 进程，关闭上下文时释放。
+
 ### 在脚本中复用浏览器资料
 
 `chromium`、`firefox` 和 `webkit` 都提供 `launchPersistentContext()`。关闭返回的上下文会关闭这次启动的浏览器。每次启动的实例 UUID 都不同。

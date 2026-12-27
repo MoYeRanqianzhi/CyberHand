@@ -398,6 +398,7 @@ async fn pump(
                     }
                 } else {
                     let mut shared=state.lock().unwrap();
+                    super::proxy::filter_headers(&mut data);
                     if shared.session_event(&mut data) {
                         update.send_modify(|v| *v=v.wrapping_add(1));
                         continue;

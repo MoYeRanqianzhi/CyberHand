@@ -19,7 +19,10 @@ pub(super) struct Routes {
     rules: Vec<Arc<Rule>>,
     inherited_credentials: Option<Credentials>,
     credentials: Option<Credentials>,
-    attempted: BTreeSet<String>,
+    // Proxy and origin can challenge the same request independently.
+    // Updating the site's credentials keeps its network path intact.
+    pub proxy: Option<(super::Engine, Arc<super::Proxy>)>,
+    attempted: BTreeSet<(String, bool)>,
     cors: BTreeMap<String, String>,
     paused: Vec<Paused>,
     // Filled only while walking a single intercepted request. The
@@ -911,19 +914,32 @@ impl Routes {
             if self.attempted.len() >= 1024 {
                 self.attempted.clear();
             }
-            let reply = if let Some(c) = self
-                .credentials
-                .as_ref()
-                .or(self.inherited_credentials.as_ref())
+            let is_proxy = challenge["source"] == "Proxy";
+            let credentials = self
+                .credentials()
                 .and_then(|set| {
                     set.entries.iter().find(|c| {
-                        c.proxy == (challenge["source"] == "Proxy")
+                        c.proxy == is_proxy
                             && c.origin.as_ref().is_none_or(|v| challenge["origin"] == *v)
                     })
                 })
-                && self.attempted.insert(id.into())
+                .map(|c| json!({"username":c.username,"password":c.password}))
+                .or_else(|| {
+                    if !is_proxy {
+                        return None;
+                    }
+                    let (_, proxy) = self.proxy.as_ref()?;
+                    let expected = Url::parse(&proxy.server).ok()?;
+                    let actual = Url::parse(challenge["origin"].as_str()?).ok()?;
+                    (actual.origin() == expected.origin())
+                        .then(|| proxy.auth())
+                        .flatten()
+                });
+            let reply = if let Some(mut value) = credentials
+                && self.attempted.insert((id.into(), is_proxy))
             {
-                json!({"response":"ProvideCredentials","username":c.username,"password":c.password})
+                value["response"] = json!("ProvideCredentials");
+                value
             } else {
                 json!({"response":"CancelAuth"})
             };
@@ -1031,12 +1047,17 @@ impl Routes {
         self.rules.retain(|r| !r.wide);
         self.rules.splice(0..0, from.rules.iter().cloned());
         self.inherited_credentials.clone_from(&from.credentials);
+        self.proxy.clone_from(&from.proxy);
     }
 
     // Only Chromium answers individual Fetch challenges. The other
     // engines have native credential stores separate from HTTP routing.
     fn handles_challenges(&self) -> bool {
         self.credentials().is_some_and(|c| !c.engine.inspector())
+            || self
+                .proxy
+                .as_ref()
+                .is_some_and(|(engine, p)| !engine.inspector() && p.username.is_some())
     }
 
     fn servers(&self) -> impl Iterator<Item = &Login> {
@@ -1070,6 +1091,10 @@ impl Routes {
             .and_then(|c| c.entries.iter().find(|e| e.proxy))
         {
             options["proxyCredentials"] = c.value()
+        } else if let Some((_, proxy)) = &self.proxy
+            && let Some(credentials) = proxy.auth()
+        {
+            options["proxyCredentials"] = credentials
         }
         options
     }
@@ -1077,6 +1102,10 @@ impl Routes {
     pub fn needs_webkit_auth(&self) -> bool {
         self.credentials()
             .is_some_and(|c| c.engine == super::Engine::WebKit)
+            || self
+                .proxy
+                .as_ref()
+                .is_some_and(|(engine, p)| *engine == super::Engine::WebKit && p.username.is_some())
     }
 
     fn credentials(&self) -> Option<&Credentials> {

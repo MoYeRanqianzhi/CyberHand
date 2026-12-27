@@ -82,6 +82,7 @@ pub(super) struct State {
     pub owned: bool,
     pub slow_mo: std::time::Duration,
     pub engine: super::Engine,
+    pub launch_proxy: Option<std::sync::Arc<super::Proxy>>,
     pub user_agent: String,
     pub defaults: HashMap<String, super::context::Defaults>,
     pub credentials: HashMap<String, super::credentials::Store>,

@@ -300,8 +300,11 @@ impl Profile {
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| find("headless") == Some(&json!(false))),
             proxy: find("proxy")
-                .and_then(|v| v.as_str().or_else(|| v["server"].as_str()))
-                .map(String::from),
+                .or_else(|| defaults["browser"]["contextOptions"].get("proxy"))
+                .or_else(|| defaults["contextOptions"].get("proxy"))
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?,
             extensions: find("extensions")
                 .map(|v| {
                     v.as_array()
@@ -313,6 +316,10 @@ impl Profile {
                 .transpose()?
                 .unwrap_or_default(),
         };
+        ensure!(
+            launch.proxy.is_none() || p["action"] != "attach",
+            "set a proxy on a new context when attaching to a browser"
+        );
         let idle_timeout = option("idleTimeout")
             .map(|n| n.as_u64().context("expected idleTimeout in milliseconds"))
             .transpose()?

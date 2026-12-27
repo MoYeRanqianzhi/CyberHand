@@ -3,7 +3,6 @@
 use super::{Client, Scope, fields, text};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use url::Url;
 
 impl Client {
     async fn enable(&self) -> Result<Value> {
@@ -13,21 +12,8 @@ impl Client {
         self.root("Browser.enable", json!({"attachToDefaultContext":true}))
             .await?;
         if let Some(proxy) = &self.proxy {
-            let proxy = Url::parse(proxy)?;
-            let scheme = if proxy.scheme() == "socks5" {
-                "socks"
-            } else {
-                proxy.scheme()
-            };
-            let port = proxy
-                .port_or_known_default()
-                .or_else(|| scheme.starts_with("socks").then_some(1080))
-                .context("proxy port required")?;
-            self.root(
-                "Browser.setBrowserProxy",
-                json!({"type":scheme,"host":proxy.host_str(),"port":port,"bypass":[]}),
-            )
-            .await?;
+            self.root("Browser.setBrowserProxy", proxy.firefox_options())
+                .await?;
         }
         Ok(json!({}))
     }
@@ -166,16 +152,34 @@ impl Client {
                     )
                     .await?
                 } else {
-                    if let Some(proxy) = &self.proxy {
-                        options["proxyServer"] = json!(proxy)
+                    options = fields(p, &["proxyServer", "proxyBypassList"]);
+                    #[cfg(windows)]
+                    if options["proxyServer"].is_string() {
+                        return Box::pin(self.isolated_context(options)).await;
                     }
                     self.root("Playwright.createContext", options).await?
                 };
                 let id = text(&data, "browserContextId")?;
+                if ff && let Some(mut proxy) = p.get("proxy").cloned() {
+                    proxy["browserContextId"] = json!(id);
+                    if let Err(error) = self.root("Browser.setContextProxy", proxy).await {
+                        let _ = self
+                            .root(
+                                "Browser.removeBrowserContext",
+                                json!({"browserContextId":id}),
+                            )
+                            .await;
+                        return Err(error);
+                    }
+                }
                 self.state(|s| s.contexts.insert(id.to_owned()));
                 Ok(data)
             }
             "Target.disposeBrowserContext" => {
+                #[cfg(windows)]
+                if !ff && let Some(child) = super::webkit_process::owner(&p["browserContextId"]) {
+                    return Box::pin(self.close_isolated(child, options)).await;
+                }
                 let result = self
                     .root(
                         if ff {
@@ -237,6 +241,10 @@ impl Client {
                 }
             }
             "Browser.close" => {
+                #[cfg(windows)]
+                if !ff {
+                    Box::pin(self.close_children()).await;
+                }
                 self.root(
                     if ff {
                         "Browser.close"

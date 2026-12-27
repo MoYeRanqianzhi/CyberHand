@@ -237,10 +237,6 @@ impl Pool {
         let profile = name
             .and_then(|n| entry.contexts.get(n))
             .unwrap_or(&entry.profile);
-        ensure!(
-            profile.launch.proxy.is_none(),
-            "API requests cannot bypass a configured browser proxy"
-        );
         profile.resolve_url(p)?;
         let opts = fetch_options(p)?;
         let response = entry

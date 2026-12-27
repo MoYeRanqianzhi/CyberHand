@@ -15,7 +15,6 @@ use tokio::{
     process::{Child, Command},
     time::{sleep, timeout},
 };
-use url::Url;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -176,7 +175,8 @@ pub struct Launch {
     pub headed: bool,
     /// Enable the browser's experimental WebMCP API for this launch.
     pub webmcp: bool,
-    pub proxy: Option<String>,
+    /// Applied to the initial profile and inherited by new contexts.
+    pub proxy: Option<super::Proxy>,
     pub extensions: Vec<PathBuf>,
     pub artifacts: ArtifactDirectories,
 }
@@ -367,16 +367,6 @@ impl Launch {
         };
         #[cfg(windows)]
         let mut cmd = command(&exe)?;
-        if let Some(proxy) = &self.proxy {
-            let parsed = Url::parse(proxy)?;
-            ensure!(
-                matches!(parsed.scheme(), "http" | "https" | "socks4" | "socks5")
-                    && parsed.has_host()
-                    && parsed.username().is_empty()
-                    && parsed.password().is_none(),
-                "invalid proxy URL"
-            );
-        }
         if self.browser.inspector() {
             ensure!(
                 self.extensions.is_empty() && !self.webmcp,
@@ -407,9 +397,21 @@ impl Launch {
                 }
                 if let Some(proxy) = &self.proxy {
                     cmd.arg(format!(
-                        "--{}proxy={proxy}",
-                        if cfg!(windows) { "curl-" } else { "" }
+                        "--{}proxy={}",
+                        if cfg!(windows) { "curl-" } else { "" },
+                        proxy.webkit_server()
                     ));
+                    if !proxy.bypass.is_empty() {
+                        #[cfg(windows)]
+                        cmd.arg(format!("--curl-noproxy={}", proxy.bypass));
+                        #[cfg(target_os = "linux")]
+                        cmd.args(
+                            proxy
+                                .bypass
+                                .split(',')
+                                .map(|host| format!("--ignore-host={host}")),
+                        );
+                    }
                 }
             }
             if self.browser == Engine::WebKit {
@@ -449,7 +451,8 @@ impl Launch {
             cmd.arg("--enable-features=WebMCP");
         }
         if let Some(proxy) = &self.proxy {
-            cmd.arg(format!("--proxy-server={proxy}"));
+            cmd.arg(format!("--proxy-server={}", proxy.server))
+                .arg(format!("--proxy-bypass-list={}", proxy.chromium_bypass()));
         }
         if !self.extensions.is_empty() {
             let mut paths = Vec::new();

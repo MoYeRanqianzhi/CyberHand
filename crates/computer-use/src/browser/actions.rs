@@ -183,7 +183,15 @@ impl Browser {
             | "network-state-set"
             | "bypass-csp"
             | "javascript" => self.configure(&tab, &action, &request).await?,
-            "context-new" => json!(self.new_context(text(&request, "name")?).await?),
+            "context-new" => {
+                let proxy = request["options"]
+                    .get("proxy")
+                    .or_else(|| request.get("proxy"))
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?;
+                json!(Box::pin(self.new_context_with_proxy(text(&request, "name")?, proxy)).await?)
+            }
             "context-close" => {
                 self.close_context(text(&request, "name")?).await?;
                 Value::Null

@@ -3114,6 +3114,13 @@ class LocalProxy(BaseHTTPRequestHandler):
     """Terminate the tunnel locally. No test proxy forwards any request."""
     protocol_version = "HTTP/1.1"
 
+    def handle(self):
+        # Shutting down a browser can reset an idle keep-alive socket.
+        try:
+            super().handle()
+        except ConnectionResetError:
+            pass
+
     def log_message(self, *args):
         pass
 
@@ -3161,11 +3168,71 @@ def start_proxy(server, origin, reply=b"proxied"):
             "password": "private-test", "bypass": " .local.invalid, 127.0.0.1 "}
 
 
+def check_browser_proxy(cli, root, origin):
+    """Two proxy endpoints serve different content at the same address."""
+    with ThreadingHTTPServer(("127.0.0.1", 0), LocalProxy) as first, \
+            ThreadingHTTPServer(("127.0.0.1", 0), LocalProxy) as second:
+        launch = start_proxy(first, origin, b"launch")
+        override = start_proxy(second, origin, b"context")
+        override["username"] = "second"
+        second.auth = "Basic " + base64.b64encode(b"second:private-test").decode()
+        cfg = json.loads((root / "browser.json").read_text(encoding="utf-8"))
+        cfg["browser"]["launchOptions"]["proxy"] = launch
+        (root / "proxy.json").write_text(json.dumps(cfg), encoding="utf-8")
+        def selected(*args, **kwargs):
+            return cli("-s", "proxy", *args, **kwargs)
+        try:
+            opened = selected("open", "--config=proxy.json")
+            try:
+                assert "private-test" not in json.dumps(opened)
+                assert "private-test" not in json.dumps(selected("get-config"))
+                rows = selected("run-code", """async p=>{
+                    const rows=[]
+                    async function visit(ctx, page) {
+                        const dest="http://site.invalid/page"
+                        const api=await ctx.request.get(dest,{timeout:5000})
+                        if(!page)page=await ctx.newPage()
+                        const res=await page.goto(dest,{timeout:15000})
+                        rows.push([await api.text(),res.status(),await page.evaluate(()=>document.body.innerText.trim())])
+                        const direct=await page.goto(args.origin+"/first",{timeout:15000})
+                        rows.push([direct.status(),await page.title(),await (await page.request.get(args.origin+"/api-keepalive")).text()])
+                        return page
+                    }
+                    await visit(p.context(),p)
+                    const left=await browser.newContext({name:"left",proxy:args.proxy,
+                        httpCredentials:{username:"other",password:"server",origin:args.origin}})
+                    const right=await browser.newContext({name:"right"})
+                    const a=await visit(left)
+                    const b=await visit(right)
+                    await visit(left,a)
+                    await left.close()
+                    await visit(right,b)
+                    await right.close()
+                    return rows
+                }""", "--arg=" + json.dumps({"proxy": override, "origin": origin}))["result"]
+                direct = [200, "Local only", "ok"]
+                assert rows == [["launch", 200, "launch"], direct, ["context", 200, "context"],
+                                direct, ["launch", 200, "launch"], direct, ["context", 200, "context"],
+                                direct, ["launch", 200, "launch"], direct], rows
+                for server in (first, second):
+                    assert ("CONNECT", "site.invalid:80", server.auth) in server.seen, server.seen
+                    assert ("GET", "http://site.invalid/page", server.auth) in server.seen, server.seen
+                    assert all(auth is None or auth == server.auth for _, _, auth in server.seen), server.seen
+                    assert all(credential is None for path, credential in server.origins)
+                    assert not any(origin.split("//")[1] in path for _, path, _ in server.seen), server.seen
+            finally:
+                selected("close")
+        finally:
+            first.shutdown()
+            second.shutdown()
+    print("Browser launch and context proxy credentials, routing and API isolation passed.")
+
+
 def check_api_proxy(cli, root, origin):
     with ThreadingHTTPServer(("127.0.0.1", 0), LocalProxy) as server:
         proxy = start_proxy(server, origin)
         try:
-            result = cli("run-code", """async p=>{
+            result = cli("""
                 const api=await request.newContext({proxy:args.proxy,timeout:5000})
                 const recording=await api.tracing.startHar("proxy.har")
                 const remote="http://api.invalid"
@@ -3181,7 +3248,7 @@ def check_api_proxy(cli, root, origin):
                 try{await denied.get(args.origin+"/headers")}catch{failed=true}
                 await denied.dispose()
                 return [...answer,failed]
-            }""", "--arg=" + json.dumps({"proxy": proxy, "origin": origin}), "--browser-root=.")["result"]
+            """, "--args=" + json.dumps({"proxy": proxy, "origin": origin}), "--browser-root=.", entry="run")["result"]
             assert result[0] == "http://api.invalid/first", result
             headers = {k.lower(): v for k, v in result[1].items()}
             assert headers["host"] == origin.split("//")[1] and "proxy-authorization" not in headers, result
@@ -3305,7 +3372,7 @@ def check_dialog_isolation(cli, tab):
 
 
 def check_http_headers(cli, root, origin):
-    info=cli("run-code",r"""async page=>{
+    info=cli(r"""
         const api=await request.newContext({baseURL:args})
         const recording=await api.tracing.startHar("fields.har")
         const results=[]
@@ -3316,7 +3383,7 @@ def check_http_headers(cli, root, origin):
         await recording.dispose()
         await api.dispose()
         return results
-    }""","--arg="+json.dumps(origin),"--browser-root=.")["result"]
+    ""","--args="+json.dumps(origin),"--browser-root=.",entry="run")["result"]
     archive=json.loads((root/"fields.har").read_bytes())["log"]["entries"]
     assert len(archive)==2
     expected=[{"name":"X-FiElD","value":"first:one"},{"name":"x-OTHER","value":"separate"},{"name":"x-fIeld","value":"last"}]
@@ -4517,6 +4584,7 @@ def check(folder, binary, server, engine=None):
     try:
         if engine:
             a = cli("open", "/first", "--config=browser.json")
+            check_browser_proxy(cli, root, origin)
             check_inspector(cli, root, a["tab"])
             check_native_video(cli, root, server, origin, a["tab"])
             check_string_evaluation(cli)
@@ -4567,6 +4635,7 @@ def check(folder, binary, server, engine=None):
             return
         check_request_timing(cli, origin)
         check_api_proxy(cli, root, origin)
+        check_browser_proxy(cli, root, origin)
         check_http_headers(cli,root,origin)
         standalone=cli("""
             const api=await request.newContext({baseURL:args.origin,extraHTTPHeaders:{"x-context":"api"}})

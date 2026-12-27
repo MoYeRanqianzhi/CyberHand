@@ -3,7 +3,8 @@
 //! argument, request to the origin, or debug representation.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use serde_json::{Value, json};
+use std::{fmt, sync::Arc};
 use url::Url;
 
 /// HTTP, HTTPS, SOCKS4 or SOCKS5 proxy for an isolated context. An
@@ -153,12 +154,179 @@ impl Proxy {
                         .is_some_and(|head| head.ends_with('.')))
         })
     }
+
+    // Chromium excludes loopback even with an explicit proxy. Opt in
+    // unless the caller chose one of the loopback exceptions.
+    pub(super) fn chromium_bypass(&self) -> String {
+        let mut rules: Vec<_> = self
+            .bypass
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.starts_with('.') {
+                    format!("*{s}")
+                } else {
+                    s.to_owned()
+                }
+            })
+            .collect();
+        if !rules.iter().any(|r| {
+            matches!(
+                r.as_str(),
+                "localhost" | "127.0.0.1" | "::1" | "[::1]" | "[::]" | "<loopback>" | "<-loopback>"
+            )
+        }) {
+            rules.push("<-loopback>".into());
+        }
+        rules.join(";")
+    }
+
+    // The Windows WebKit shell uses libcurl. Its SOCKS5 spelling
+    // selects local DNS unless the explicit remote form is used.
+    pub(super) fn webkit_server(&self) -> String {
+        if cfg!(windows) {
+            self.server.replacen("socks5://", "socks5h://", 1)
+        } else {
+            self.server.clone()
+        }
+    }
+
+    pub(super) fn firefox_options(&self) -> Value {
+        let url = Url::parse(&self.server).expect("validated proxy");
+        let kind = match url.scheme() {
+            "socks5" => "socks",
+            scheme => scheme,
+        };
+        let mut params = json!({"type":kind,"host":url.host_str(),"port":url.port_or_known_default(),
+            "bypass":self.bypass.split(',').filter(|v|!v.is_empty()).collect::<Vec<_>>()});
+        if let Some(credentials) = self.auth() {
+            params["username"] = credentials["username"].clone();
+            params["password"] = credentials["password"].clone();
+        }
+        params
+    }
+
+    pub(super) fn auth(&self) -> Option<Value> {
+        Some(
+            json!({"username":self.username.as_ref()?,"password":self.password.as_deref().unwrap_or_default()}),
+        )
+    }
+
+    pub(super) fn context_options(&self, engine: super::Engine, params: &mut Value) {
+        match engine {
+            super::Engine::Firefox => params["proxy"] = self.firefox_options(),
+            super::Engine::WebKit => {
+                params["proxyServer"] = json!(self.webkit_server());
+                if !self.bypass.is_empty() {
+                    params["proxyBypassList"] = json!(self.bypass)
+                }
+            }
+            _ => {
+                params["proxyServer"] = json!(self.server);
+                params["proxyBypassList"] = json!(self.chromium_bypass());
+            }
+        }
+    }
+}
+
+impl super::Browser {
+    // The default context may already have a blank page. A named context
+    // has no pages yet. Install both policies before exposing either to
+    // scripts so an early request cannot use the wrong connection pool.
+    pub(super) async fn install_proxy(&self, context: &str, proxy: Arc<Proxy>) -> Result<()> {
+        let effects = self.wire.state(|s| {
+            let routes = &mut s.defaults.entry(context.to_owned()).or_default().routes;
+            routes.proxy = Some((s.engine, proxy));
+            let mut commands = Vec::new();
+            if routes.active() || routes.needs_webkit_auth() {
+                for target in s.targets.iter_mut().filter(|t| {
+                    t.info.context == context
+                        && matches!(t.info.kind.as_str(), "page" | "iframe" | "service_worker")
+                }) {
+                    target.routes.inherit(routes);
+                    let session = &target.session;
+                    if target.routes.needs_webkit_auth() {
+                        commands.push((
+                            session.clone(),
+                            "Inspector.auth",
+                            target.routes.webkit_auth(),
+                        ));
+                    }
+                    if target.routes.active() {
+                        commands.push((session.clone(), "Fetch.enable", target.routes.enable()));
+                        commands.push((
+                            session.clone(),
+                            "Network.setCacheDisabled",
+                            json!({"cacheDisabled":true}),
+                        ));
+                    }
+                }
+            }
+            commands
+        });
+        for (session, method, params) in effects {
+            self.wire.call(&session, method, params).await?;
+        }
+        Ok(())
+    }
+}
+
+// The wire may report actual hop headers after an authentication retry.
+// Discard them before handing the event to scripts, HAR and trace writers.
+// The raw text variant duplicates the fields without a safe editing API.
+pub(super) fn filter_headers(event: &mut Value) {
+    let Some(method) = event["method"].as_str() else {
+        return;
+    };
+    let fields = &match method {
+        "Network.requestWillBeSent"
+        | "Fetch.requestPaused"
+        | "Network.webSocketWillSendHandshakeRequest" => ("request", "headers"),
+        "Network.requestWillBeSentExtraInfo" => ("", "headers"),
+        "Network.responseReceived" | "Network.webSocketHandshakeResponseReceived" => {
+            ("response", "requestHeaders")
+        }
+        _ => return,
+    };
+    let params = &mut event["params"];
+    let group = if fields.0.is_empty() {
+        params
+    } else {
+        let Some(row) = params.get_mut(fields.0) else {
+            return;
+        };
+        row
+    };
+    if let Some(headers) = group.get_mut(fields.1).and_then(Value::as_object_mut) {
+        headers.retain(|k, _| !k.eq_ignore_ascii_case("proxy-authorization"));
+    }
+    if let Some(text) = group["requestHeadersText"].as_str()
+        && text.lines().any(|l| {
+            l.split_once(':')
+                .is_some_and(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"))
+        })
+    {
+        group.as_object_mut().unwrap().remove("requestHeadersText");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn proxy_auth_is_never_an_origin_header() {
+        let mut event = json!({"method":"Network.responseReceived","params":{"response":{
+            "requestHeaders":{"Proxy-Authorization":"private","Authorization":"website"},
+            "requestHeadersText":"GET / HTTP/1.1\r\nproxy-Authorization: private\r\n\r\n"
+        }}});
+        filter_headers(&mut event);
+        assert_eq!(
+            event["params"]["response"],
+            json!({"requestHeaders":{"Authorization":"website"}})
+        );
+    }
 
     #[test]
     fn addresses_and_label_boundaries() {
