@@ -1,0 +1,336 @@
+//! A locator stores a query, not an element. Resolve it again after each
+//! rendering change. A snapshot reference is deliberately different: it
+//! can only resolve to the exact backend node seen in that document.
+use super::{Page, value};
+use anyhow::{Context, Result, bail, ensure};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{sync::LazyLock, time::Duration};
+use tokio::time::{Instant, sleep};
+
+const QUERY: &str = include_str!("selectors.js");
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Locator(Vec<Value>);
+
+impl Locator {
+    pub fn css(css: &str) -> Self {
+        Self(vec![json!({"by":"css","value":css})])
+    }
+    pub fn text(text: &str, exact: bool) -> Self {
+        Self(vec![
+            json!({"by":"text","value":text,"options":{"exact":exact}}),
+        ])
+    }
+    pub fn role(role: &str, name: Option<&str>) -> Self {
+        let mut options = json!({});
+        if let Some(name) = name {
+            options["name"] = json!(name);
+        }
+        Self(vec![json!({"by":"role","value":role,"options":options})])
+    }
+    pub fn test_id(name: &str) -> Self {
+        Self(vec![json!({"by":"testId","value":name})])
+    }
+    pub fn within(mut self, other: Self) -> Self {
+        self.0.extend(other.0);
+        self
+    }
+    pub fn nth(mut self, index: i32) -> Self {
+        self.0.push(json!({"by":"nth","value":index}));
+        self
+    }
+    pub fn containing(mut self, text: &str) -> Self {
+        self.0.push(json!({"by":"filter","value":{"hasText":text}}));
+        self
+    }
+
+    /// Parse short CLI selectors without evaluating locator-shaped input
+    /// as JavaScript. More complex combinations travel as structured steps.
+    pub fn parse(input: &str) -> Result<Self> {
+        static GET: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"^(?:page\.)?getBy(Role|Text|Label|Placeholder|TestId|Title|AltText|Ref)\(\s*['"]([^'"]*)['"]\s*(?:,\s*\{\s*(?:name:\s*['"]([^'"]*)['"]\s*,?\s*)?(?:exact:\s*(true|false))?\s*\})?\s*\)$"#).unwrap()
+        });
+        static REF: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^e[0-9a-f]{8}_[0-9]+$").unwrap());
+        let selector = input.trim();
+        ensure!(!selector.is_empty(), "empty locator");
+        if let Some(cap) = GET.captures(selector) {
+            let mut by = cap[1].to_owned();
+            by[..1].make_ascii_lowercase();
+            let mut options = json!({"exact":cap.get(4).is_some_and(|s|s.as_str()=="true")});
+            if let Some(name) = cap.get(3) {
+                options["name"] = json!(name.as_str());
+            }
+            return Ok(Self(vec![
+                json!({"by":by,"value":&cap[2],"options":options}),
+            ]));
+        }
+        if REF.is_match(selector) {
+            return Ok(Self(vec![json!({"by":"ref","value":selector})]));
+        }
+        if let Some(text) = selector.strip_prefix("text=") {
+            return Ok(Self::text(text, false));
+        }
+        if let Some(test) = selector.strip_prefix("data-testid=") {
+            return Ok(Self::test_id(test));
+        }
+        if let Some(role) = selector.strip_prefix("role=") {
+            let (role, name) = role
+                .split_once("[name=")
+                .map(|(r, n)| (r, Some(n.trim_end_matches(']').trim_matches(['\'', '"']))))
+                .unwrap_or((role, None));
+            return Ok(Self::role(role, name));
+        }
+        let xpath = selector.strip_prefix("xpath=").or_else(|| {
+            (selector.starts_with("//") || selector.starts_with("..")).then_some(selector)
+        });
+        if let Some(xpath) = xpath {
+            return Ok(Self(vec![json!({"by":"xpath","value":xpath})]));
+        }
+        Ok(Self::css(selector.strip_prefix("css=").unwrap_or(selector)))
+    }
+
+    /// Accept a short selector, a role descriptor or a structured chain.
+    pub fn from_value(value: &Value) -> Result<Self> {
+        if let Some(text) = value.as_str() {
+            return Self::parse(text);
+        }
+        if let Some(role) = value["role"].as_str() {
+            return Ok(Self(vec![
+                json!({"by":"role","value":role,"options":value}),
+            ]));
+        }
+        let steps = value
+            .as_array()
+            .context("expected a selector, snapshot reference or locator steps")?;
+        ensure!(
+            !steps.is_empty() && steps.len() <= 128 && steps.iter().all(|s| s["by"].is_string()),
+            "invalid locator steps"
+        );
+        Ok(Self(steps.clone()))
+    }
+}
+
+/// Object groups bound the lifetime of even a partially resolved locator.
+/// Releasing the group on cancellation frees detached subtrees as well.
+struct Group<'a, 'b> {
+    page: &'a Page<'b>,
+    name: String,
+}
+
+impl Drop for Group<'_, '_> {
+    fn drop(&mut self) {
+        self.page.browser.wire.release(
+            &self.page.session,
+            "Runtime.releaseObjectGroup",
+            json!({"objectGroup":self.name}),
+        );
+    }
+}
+
+impl<'b> Page<'b> {
+    pub(super) async fn frame_id(&self) -> Result<String> {
+        if let Some(frame) = &self.frame {
+            return Ok(frame.clone());
+        }
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        Ok(tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .context("page has no main frame")?
+            .to_owned())
+    }
+
+    pub(super) async fn world(&self, main: bool) -> Result<i64> {
+        let frame = self.frame_id().await?;
+        if main {
+            return self
+                .attached(|t| t.worlds.get(&frame).copied())?
+                .context("frame has no active document");
+        }
+        let world = self
+            .call(
+                "Page.createIsolatedWorld",
+                json!({"frameId":frame,"worldName":"CyberHand"}),
+            )
+            .await?;
+        world["executionContextId"]
+            .as_i64()
+            .context("could not open an isolated frame world")
+    }
+
+    /// Resolve a frame through its actual owner element. For out-of-process
+    /// children the protocol target changes, while pointer input must still
+    /// use the original page's coordinate space.
+    pub async fn frame(&self, locator: &Locator) -> Result<Page<'b>> {
+        let description = self.node(locator).await?;
+        let id = description["frameId"]
+            .as_str()
+            .context("locator does not belong to an iframe")?;
+        let box_ = self.query(locator, "bounding-box", json!({})).await?;
+        let (session, owner) = self
+            .browser
+            .wire
+            .state(|s| {
+                s.targets
+                    .iter()
+                    .find(|t| t.info.kind == "iframe" && t.native == id)
+                    .map(|t| (t.session.clone(), t.info.id.clone()))
+            })
+            .unwrap_or_else(|| (self.session.clone(), self.id.clone()));
+        Ok(Page {
+            browser: self.browser,
+            id: owner,
+            session,
+            frame: Some(id.to_owned()),
+            top: self.top.clone(),
+            offset: [
+                self.offset[0] + box_["x"].as_f64().unwrap_or_default(),
+                self.offset[1] + box_["y"].as_f64().unwrap_or_default(),
+            ],
+        })
+    }
+
+    async fn resolve(&self, locator: &Locator, operation: &str, options: &Value) -> Result<Value> {
+        let mut steps = locator.0.clone();
+        let world = self.world(false).await?;
+        let group = Group {
+            page: self,
+            name: uuid::Uuid::new_v4().to_string(),
+        };
+        let mut args = vec![
+            Value::Null,
+            json!({"value":operation}),
+            json!({"value":options}),
+        ];
+        for step in &mut steps {
+            if step["by"] == "ref" {
+                let name = step["value"]
+                    .as_str()
+                    .context("expected snapshot reference")?;
+                let backend = self.attached(|t| t.cache.reference(name))??;
+                let resolved=self.call("DOM.resolveNode",json!({"backendNodeId":backend,"executionContextId":world,"objectGroup":group.name})).await.context("stale element reference")?;
+                let object = resolved["object"]["objectId"]
+                    .as_str()
+                    .context("invalid snapshot reference")?;
+                step["value"] = json!(args.len() - 3);
+                args.push(json!({"objectId":object}));
+            }
+        }
+        args[0] = json!({"value":steps});
+        let remote = operation == "node";
+        let response=self.call("Runtime.callFunctionOn",json!({
+            "executionContextId":world, "functionDeclaration":QUERY,
+            "arguments":args, "awaitPromise":true, "returnByValue":!remote, "objectGroup":group.name
+        })).await?;
+        if remote && response.get("exceptionDetails").is_none() {
+            if response["result"]["subtype"] != "node" {
+                return Ok(json!({"retry":"No matching element"}));
+            }
+            let id = &response["result"]["objectId"];
+            let mut node = self
+                .call(
+                    "DOM.describeNode",
+                    json!({"objectId":id,"depth":0,"pierce":true}),
+                )
+                .await?;
+            return Ok(node["node"].take());
+        }
+        value(response)
+    }
+
+    pub(super) async fn query(
+        &self,
+        locator: &Locator,
+        operation: &str,
+        options: Value,
+    ) -> Result<Value> {
+        let deadline = Instant::now()
+            + Duration::from_millis(options["timeout"].as_u64().unwrap_or(5000).min(300_000));
+        let mut point = None;
+        loop {
+            let result = match self.resolve(locator, operation, &options).await {
+                Ok(r) => r,
+                Err(e)
+                    if matches!(
+                        e.root_cause().to_string().as_str(),
+                        "Cannot find context with specified id"
+                            | "Execution context was destroyed."
+                            | "frame has no active document"
+                    ) =>
+                {
+                    json!({"retry":"Document changed during lookup"})
+                }
+                Err(e) => return Err(e),
+            };
+            let reason = if let Some(reason) = result["retry"].as_str() {
+                point = None;
+                reason
+            } else if result.get("box").is_some()
+                && result.get("x").is_some()
+                && options["force"] != true
+                && point.as_ref() != Some(&result)
+            {
+                point = Some(result);
+                "Element is moving"
+            } else {
+                return Ok(result);
+            };
+            if Instant::now() >= deadline {
+                bail!("locator timed out: {reason}")
+            }
+            sleep(Duration::from_millis(if point.is_some() { 20 } else { 50 })).await;
+        }
+    }
+
+    pub(super) async fn node(&self, locator: &Locator) -> Result<Value> {
+        self.query(locator, "node", json!({})).await
+    }
+
+    pub async fn count(&self, locator: &Locator) -> Result<usize> {
+        Ok(self
+            .query(locator, "count", json!({}))
+            .await?
+            .as_u64()
+            .context("missing count")? as usize)
+    }
+    pub async fn text_content(&self, locator: &Locator) -> Result<Option<String>> {
+        Ok(self
+            .query(locator, "text-content", json!({}))
+            .await?
+            .as_str()
+            .map(str::to_owned))
+    }
+    pub async fn is_visible(&self, locator: &Locator) -> Result<bool> {
+        Ok(self.query(locator, "visible", json!({})).await? == true)
+    }
+
+    /// Evaluate a function explicitly supplied by the user in the page's
+    /// own world. The element and argument are passed through protocol
+    /// references, never spliced into the function source.
+    pub async fn evaluate_on(
+        &self,
+        locator: Option<&Locator>,
+        function: &str,
+        arg: Value,
+    ) -> Result<Value> {
+        let world = self.world(true).await?;
+        let group = Group {
+            page: self,
+            name: uuid::Uuid::new_v4().to_string(),
+        };
+        let mut args = vec![];
+        if let Some(locator) = locator {
+            let node = self.node(locator).await?;
+            let resolved=self.call("DOM.resolveNode",json!({"backendNodeId":node["backendNodeId"],"executionContextId":world,"objectGroup":group.name})).await?;
+            args.push(json!({"objectId":resolved["object"]["objectId"]}));
+        }
+        args.push(json!({"value":arg}));
+        value(self.call("Runtime.callFunctionOn",json!({
+            "executionContextId":world,"functionDeclaration":function,"arguments":args,
+            "awaitPromise":true,"returnByValue":true,"userGesture":true,"objectGroup":group.name
+        })).await?)
+    }
+}

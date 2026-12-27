@@ -32,6 +32,7 @@ pub(super) struct Target {
     pub loaded: bool,
     pub ready: bool,
     pub worlds: HashMap<String, i64>,
+    pub cache: super::snapshot::Cache,
 }
 
 #[derive(Default)]
@@ -103,6 +104,7 @@ impl State {
                     loaded: false,
                     ready: false,
                     worlds: HashMap::new(),
+                    cache: Default::default(),
                 });
                 let mut enable = |method, params| effects.push((sid.clone(), method, params));
                 if matches!(kind.as_str(), "page" | "iframe") {
@@ -161,6 +163,7 @@ impl State {
                     "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
                         let frame = &p["frame"];
                         t.loader = frame["loaderId"].as_str().map(str::to_owned);
+                        t.cache = Default::default();
                         t.info.url = field(frame, "url");
                         t.ready = false;
                         t.loaded = false;

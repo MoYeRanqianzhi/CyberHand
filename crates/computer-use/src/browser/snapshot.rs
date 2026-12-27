@@ -1,0 +1,360 @@
+//! Native accessibility nodes retain the browser's computed role, name
+//! and states. Diff results include ordering as well as additions and
+//! removals, so a consumer can rebuild the exact subsequent snapshot.
+use super::{Locator, Page};
+use anyhow::{Context, Result, ensure};
+use regex::RegexBuilder;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SnapshotOptions {
+    pub root: Option<Locator>,
+    pub depth: Option<u32>,
+    pub boxes: bool,
+    pub interactive: bool,
+    pub query: Option<String>,
+    pub regex: bool,
+    pub context: Option<usize>,
+    pub limit: Option<usize>,
+    pub since: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    pub depth: u32,
+    pub role: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub name: String,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none", default)]
+    pub reference: Option<String>,
+    #[serde(skip_serializing_if = "Value::is_null", default)]
+    pub value: Value,
+    #[serde(skip_serializing_if = "Value::is_null", default)]
+    pub states: Value,
+    #[serde(rename = "box", skip_serializing_if = "Option::is_none", default)]
+    pub bounds: Option<[f64; 4]>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub id: String,
+    pub nodes: Vec<Node>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub base: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub removed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub order: Vec<String>,
+}
+
+pub(super) struct Cache {
+    epoch: String,
+    seen: HashSet<u64>,
+    previous: Option<(String, String, Vec<Node>)>,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            epoch: format!("e{}_", &Uuid::new_v4().simple().to_string()[..8]),
+            seen: HashSet::new(),
+            previous: None,
+        }
+    }
+}
+impl Cache {
+    pub fn reference(&self, name: &str) -> Result<u64> {
+        name.strip_prefix(&self.epoch)
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|key| self.seen.contains(key))
+            .context("stale reference or wrong tab. Take a new snapshot")
+    }
+    fn save(&mut self, mut next: Snapshot, scope: String, requested: Option<&str>) -> Snapshot {
+        let mut ids = HashSet::new();
+        let mut usable = !next.truncated;
+        for node in &next.nodes {
+            if let Some(id) = node
+                .reference
+                .as_deref()
+                .and_then(|r| r.strip_prefix(&self.epoch))
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if !ids.insert(id) {
+                    usable = false
+                }
+            } else {
+                usable = false
+            }
+        }
+        if self.seen.len() + ids.len() > 32768 {
+            self.seen.clear();
+        }
+        self.seen.extend(ids);
+        let prev = self.previous.take();
+        if !usable {
+            return next;
+        }
+        self.previous = Some((scope.clone(), next.id.clone(), next.nodes.clone()));
+        if let Some((key, base, old)) = prev
+            && key == scope
+            && Some(base.as_str()) == requested
+        {
+            let mut old: HashMap<_, _> = old
+                .iter()
+                .map(|node| (node.reference.as_ref().unwrap(), node))
+                .collect();
+            let mut delta = Snapshot {
+                id: next.id.clone(),
+                base: Some(base),
+                removed: vec![],
+                order: vec![],
+                nodes: vec![],
+                truncated: false,
+            };
+            for node in &next.nodes {
+                let id = node.reference.as_ref().unwrap();
+                delta.order.push(id.clone());
+                if old.remove(id) != Some(node) {
+                    delta.nodes.push(node.clone());
+                }
+            }
+            delta.removed.extend(old.keys().map(|id| (*id).clone()));
+            delta.removed.sort();
+            if serde_json::to_vec(&delta).unwrap().len() < serde_json::to_vec(&next).unwrap().len()
+            {
+                next = delta;
+            }
+        }
+        next
+    }
+}
+
+fn short(value: &Value) -> String {
+    let s = value.as_str().unwrap_or_default();
+    s[..s.floor_char_boundary(s.len().min(4096))].to_owned()
+}
+
+// Layout node indexes map to DOM indexes, not directly to AX indexes.
+// Bounds are relative to the viewport, including after a vertical scroll.
+fn layout(data: &Value) -> HashMap<u64, [f64; 4]> {
+    let mut boxes = HashMap::new();
+    for doc in data["documents"].as_array().into_iter().flatten() {
+        let layout = &doc["layout"];
+        for (i, index) in layout["nodeIndex"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(id) = index
+                .as_u64()
+                .and_then(|n| doc["nodes"]["backendNodeId"][n as usize].as_u64())
+                && let Ok(mut bounds) =
+                    serde_json::from_value::<[f64; 4]>(layout["bounds"][i].clone())
+            {
+                bounds[0] -= doc["scrollOffsetX"].as_f64().unwrap_or_default();
+                bounds[1] -= doc["scrollOffsetY"].as_f64().unwrap_or_default();
+                boxes.insert(id, bounds);
+            }
+        }
+    }
+    boxes
+}
+
+impl Page<'_> {
+    pub async fn snapshot(&self, options: SnapshotOptions) -> Result<Snapshot> {
+        let root = if let Some(root) = &options.root {
+            Some(
+                self.node(root).await?["backendNodeId"]
+                    .as_u64()
+                    .context("element has no DOM identity")?,
+            )
+        } else {
+            None
+        };
+        let re = if let Some(query) = &options.query {
+            let (expression, case) = if !options.regex {
+                (regex::escape(query), true)
+            } else if let Some((body, flags)) =
+                query.strip_prefix('/').and_then(|v| v.rsplit_once('/'))
+            {
+                ensure!(
+                    flags.is_empty() || flags == "i",
+                    "supported regular expression flag is i"
+                );
+                (body.to_string(), flags == "i")
+            } else {
+                (query.clone(), false)
+            };
+            Some(
+                RegexBuilder::new(&expression)
+                    .case_insensitive(case)
+                    .size_limit(1 << 20)
+                    .build()?,
+            )
+        } else {
+            None
+        };
+        let epoch = self.attached(|t| t.cache.epoch.clone())?;
+        let frame = self.frame_id().await?;
+        let tree = self
+            .call("Accessibility.getFullAXTree", json!({"frameId":frame}))
+            .await?;
+        let nodes = tree["nodes"]
+            .as_array()
+            .context("missing accessibility tree")?;
+        let index: HashMap<_, _> = nodes
+            .iter()
+            .filter_map(|n| Some((n["nodeId"].as_str()?, n)))
+            .collect();
+        let start = match root {
+            None => nodes.first(),
+            Some(id) => nodes.iter().find(|n| n["backendDOMNodeId"] == id),
+        }
+        .context("no accessibility subtree for this node")?;
+        let boxes = if options.boxes {
+            layout(
+                &self
+                    .call("DOMSnapshot.captureSnapshot", json!({"computedStyles":[]}))
+                    .await?,
+            )
+        } else {
+            HashMap::new()
+        };
+        let mut stack = vec![(start, 0)];
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        let mut truncated = false;
+        while let Some((node, depth)) = stack.pop() {
+            if options.depth.is_some_and(|max| depth > max) {
+                continue;
+            }
+            let role = short(&node["role"]["value"]);
+            let name = short(&node["name"]["value"]);
+            let mut states = Value::Null;
+            for property in node["properties"].as_array().into_iter().flatten() {
+                if let Some(k) = property["name"].as_str()
+                    && matches!(
+                        k,
+                        "checked"
+                            | "pressed"
+                            | "disabled"
+                            | "selected"
+                            | "expanded"
+                            | "focused"
+                            | "required"
+                            | "readonly"
+                            | "level"
+                            | "invalid"
+                            | "busy"
+                            | "focusable"
+                            | "modal"
+                            | "multiselectable"
+                            | "orientation"
+                            | "hasPopup"
+                            | "editable"
+                            | "valuemin"
+                            | "valuemax"
+                            | "valuetext"
+                    )
+                    && (property["value"]["value"] != false
+                        || matches!(k, "checked" | "expanded" | "pressed" | "selected"))
+                {
+                    states[k] = property["value"]["value"].clone();
+                }
+            }
+            let interactive = states["focusable"] == true
+                || matches!(
+                    role.as_str(),
+                    "button"
+                        | "link"
+                        | "checkbox"
+                        | "textbox"
+                        | "radio"
+                        | "option"
+                        | "switch"
+                        | "slider"
+                        | "menuitem"
+                        | "combobox"
+                        | "tab"
+                        | "treeitem"
+                );
+            let include = node["ignored"] != true
+                && !matches!(role.as_str(), "InlineTextBox" | "none" | "presentation")
+                && !(role == "generic" && name.is_empty() && !interactive)
+                && (!options.interactive || interactive);
+            if include {
+                let backend = node["backendDOMNodeId"].as_u64();
+                let row = Node {
+                    role,
+                    name,
+                    depth,
+                    states,
+                    reference: backend.map(|id| format!("{epoch}{id}")),
+                    bounds: backend.and_then(|id| boxes.get(&id).copied()),
+                    value: node["value"]["value"].clone(),
+                };
+                bytes += serde_json::to_vec(&row)?.len();
+                if rows.len() >= 16384 || bytes > 4 << 20 {
+                    truncated = true;
+                    break;
+                }
+                rows.push(row);
+            }
+            if let Some(children) = node["childIds"].as_array() {
+                for child in children.iter().rev() {
+                    if let Some(child) = child.as_str().and_then(|id| index.get(id)) {
+                        stack.push((child, depth + u32::from(include)));
+                    }
+                }
+            }
+        }
+        if let Some(re) = re {
+            let radius = options.context.unwrap_or(3).min(128);
+            let mut keep = vec![false; rows.len()];
+            for (i, row) in rows.iter().enumerate() {
+                if re.is_match(&row.name)
+                    || re.is_match(&row.role)
+                    || row.value.as_str().is_some_and(|v| re.is_match(v))
+                {
+                    keep[i.saturating_sub(radius)..(i + radius + 1).min(rows.len())].fill(true);
+                }
+            }
+            rows = rows
+                .into_iter()
+                .zip(keep)
+                .filter_map(|(r, keep)| keep.then_some(r))
+                .collect();
+        }
+        let limit = options.limit.unwrap_or(2048).min(16384);
+        if rows.len() > limit {
+            rows.truncate(limit);
+            truncated = true;
+        }
+        let next = Snapshot {
+            id: Uuid::new_v4().to_string(),
+            nodes: rows,
+            truncated,
+            base: None,
+            removed: vec![],
+            order: vec![],
+        };
+        let mut scope = serde_json::to_value(&options)?;
+        scope["since"] = Value::Null;
+        scope["frame"] = json!(frame);
+        self.browser.wire.state(|state| {
+            let t = state
+                .targets
+                .iter_mut()
+                .find(|t| t.info.id == self.id && t.cache.epoch == epoch)
+                .context("document changed during snapshot")?;
+            Ok(t.cache
+                .save(next, scope.to_string(), options.since.as_deref()))
+        })
+    }
+}

@@ -91,6 +91,12 @@ impl Wire {
             .map_err(|_| self.disconnected())?
             .with_context(|| method.to_owned())
     }
+
+    // Cleanup may run from Drop on a cancelled future. Never issue an
+    // operation on the newly selected page in place of its old session.
+    pub fn release(&self, session: &str, method: &str, params: Value) {
+        let _ = self.tx.try_send((message(session, method, params), None));
+    }
 }
 
 async fn pump<T: AsyncRead + AsyncWrite + Unpin>(

@@ -15,13 +15,17 @@
 mod events;
 mod extension;
 mod launch;
+mod locator;
+mod snapshot;
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};
 pub use launch::{Engine, Launch};
+pub use locator::Locator;
 use serde_json::{Value, json};
+pub use snapshot::{Snapshot, SnapshotOptions};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::timeout;
 use url::Url;
@@ -125,7 +129,8 @@ impl Browser {
     pub fn page(&self, id: Option<&str>) -> Result<Page<'_>> {
         let id = id.unwrap_or(&self.selected);
         self.wire.state(|s| s.targets.iter().find(|t|t.info.id==id && t.info.kind=="page")
-            .map(|t| Page { browser:self, session:t.session.clone(), id:t.info.id.clone() }))
+            .map(|t| Page { browser:self, session:t.session.clone(), id:t.info.id.clone(),
+                frame:None,top:t.session.clone(),offset:[0.,0.] }))
             .context("tab is closed, revoked or belongs to another browser. List tabs and select a live ID")
     }
 
@@ -238,10 +243,14 @@ impl Browser {
 
 /// The native page is selected once. A page never changes the selection
 /// of other scripts and does not keep the browser alive on its own.
+#[derive(Clone)]
 pub struct Page<'a> {
     browser: &'a Browser,
     session: String,
     id: String,
+    frame: Option<String>,
+    top: String,
+    offset: [f64; 2],
 }
 
 impl Page<'_> {
@@ -325,9 +334,11 @@ impl Page<'_> {
     /// Evaluate inside the page's JavaScript realm. The result crosses
     /// the connection as JSON, never a function or native host object.
     pub async fn evaluate(&self, expression: &str) -> Result<Value> {
-        let result = self.call("Runtime.evaluate",json!({
-            "expression":expression,"returnByValue":true,"awaitPromise":true,"userGesture":true
-        })).await?;
+        let mut params = json!({"expression":expression,"returnByValue":true,"awaitPromise":true,"userGesture":true});
+        if self.frame.is_some() {
+            params["contextId"] = json!(self.world(true).await?);
+        }
+        let result = self.call("Runtime.evaluate", params).await?;
         value(result)
     }
 

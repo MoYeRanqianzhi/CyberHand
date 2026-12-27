@@ -1,0 +1,281 @@
+// Executed in an isolated world. Page content, selector text and action
+// arguments arrive separately as protocol values. In particular a locator
+// string is never evaluated as JavaScript.
+function (steps, operation, options, ...refs) {
+  const tidy = value => String(value ?? "").replace(/[\u200b\u00ad]/g,"").replace(/\s+/g," ").trim()
+  const unique = items => Array.from(new Set(items))
+  const all = root => {
+    const nodes = []
+    function walk(node) {
+      for (const child of node.children ?? []) {
+        nodes.push(child)
+        walk(child)
+        if (child.shadowRoot) walk(child.shadowRoot)
+      }
+    }
+    walk(root)
+    if (root.shadowRoot) walk(root.shadowRoot)
+    return nodes
+  }
+  const label = node => {
+    const ids = node.getAttribute("aria-labelledby")
+    if (ids) return tidy(ids.split(/\s+/).map(id=>node.getRootNode().getElementById(id)?.textContent).join(" "))
+    const named = node.getAttribute("aria-label")
+    if (named) return tidy(named)
+    if (node.labels?.length) return tidy(Array.from(node.labels,l=>l.innerText || l.textContent).join(" "))
+    if (node.alt) return tidy(node.alt)
+    if (node.localName === "input" && ["button","submit","reset"].includes(node.type)) return node.value
+    return tidy(node.innerText || node.textContent || node.title || node.placeholder)
+  }
+  const roles = {button:"button",textarea:"textbox",img:"img",nav:"navigation",main:"main",article:"article",
+    summary:"button",select:"combobox",option:"option",ul:"list",ol:"list",li:"listitem",table:"table",tr:"row",
+    th:"columnheader",td:"cell",progress:"progressbar",dialog:"dialog",aside:"complementary",header:"banner",
+    footer:"contentinfo",form:"form",fieldset:"group",details:"group",section:"region",output:"status",
+    p:"paragraph",hr:"separator",figure:"figure",meter:"meter",search:"search",menu:"list",datalist:"listbox"}
+  const role = el => {
+    const declared = el.getAttribute("role")?.trim().split(/\s+/)[0]
+    if (declared) return declared
+    if (/^h[1-6]$/.test(el.localName)) return "heading"
+    if (el.localName==="a" || el.localName==="area") return el.hasAttribute("href")?"link":"generic"
+    if (el.localName==="select" && (el.multiple || el.size>1)) return "listbox"
+    if (el.localName==="input") return ({radio:"radio",checkbox:"checkbox",submit:"button",reset:"button",
+      button:"button",image:"button",range:"slider",number:"spinbutton",search:"searchbox",hidden:"none",
+      password:"none",file:"none",color:"none"})[el.type] || (el.list?"combobox":"textbox")
+    return roles[el.localName] || "generic"
+  }
+  const match = (value,wanted,exact) => {
+    if (value == null) return false
+    if (wanted?.regex !== undefined) return new RegExp(wanted.regex,wanted.flags || "").test(value)
+    return exact ? tidy(value)===tidy(wanted) : tidy(value).toLowerCase().includes(tidy(wanted).toLowerCase())
+  }
+  const parent = el => el.parentElement || el.getRootNode().host
+  const visible = el => {
+    if (!el.isConnected || getComputedStyle(el).visibility !== "visible") return false
+    if (getComputedStyle(el).display==="contents") return Array.from(el.children).some(visible)
+    const r = el.getBoundingClientRect()
+    return r.width>0 && r.height>0
+  }
+  const disabled = el => el.matches(":disabled") || !!el.closest('[aria-disabled="true"], [inert]')
+  const editable = el => !disabled(el) && !el.readOnly && el.getAttribute("aria-readonly")!=="true" &&
+    (el.isContentEditable || ["INPUT","TEXTAREA","SELECT"].includes(el.tagName))
+  const checked = el => el.checked ?? (el.getAttribute("aria-checked")==="true")
+  const rect = el => {
+    const {x,y,width,height}=el.getBoundingClientRect()
+    return {x,y,width,height}
+  }
+  function matchesRole(el,v,opt) {
+    if (role(el)!==v || (!opt.includeHidden && (!visible(el) || el.closest('[aria-hidden="true"]')))) return false
+    if (opt.name!==undefined && !match(label(el),opt.name,opt.exact)) return false
+    if (opt.level!==undefined && Number(el.getAttribute("aria-level")||el.localName[1])!==opt.level) return false
+    for (const attr of ["checked","selected","expanded","pressed","disabled","busy","current"]) {
+      if (opt[attr]===undefined) continue
+      const state=attr==="checked"?checked(el):attr==="disabled"?disabled(el):
+        attr==="selected"&&"selected" in el?el.selected:el.getAttribute("aria-"+attr)==="true"
+      if (opt[attr]!==state) return false
+    }
+    return true
+  }
+  function query(root,step) {
+    const {by,value:v,options:opt={}}=step
+    if (by==="ref") {
+      const node=refs[v]
+      if (!node || !node.isConnected) throw new Error("Stale element reference")
+      return [node]
+    }
+    if (by==="xpath") {
+      const result=document.evaluate(v,root,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null)
+      return Array.from({length:result.snapshotLength},(_,i)=>result.snapshotItem(i)).filter(n=>n.nodeType===1)
+    }
+    if (by==="css") {
+      const roots=[root]
+      const output=[]
+      for (const scope of roots) {
+        output.push(...scope.querySelectorAll(v))
+        if (opt.light) continue
+        if (scope.shadowRoot) roots.push(scope.shadowRoot)
+        for (const node of scope.querySelectorAll("*")) if (node.shadowRoot) roots.push(node.shadowRoot)
+      }
+      return output
+    }
+    const elements=all(root)
+    switch (by) {
+      case "role": return elements.filter(el=>matchesRole(el,v,opt))
+      case "text": {
+        const contains=el=>!["SCRIPT","STYLE","NOSCRIPT","HEAD","TITLE"].includes(el.tagName)&&
+          match(el.tagName==="INPUT"&&["button","submit"].includes(el.type)?el.value:el.textContent,v,opt.exact)
+        return elements.filter(el=>contains(el)&&!Array.from(el.children).some(contains))
+      }
+      case "label": return elements.filter(el=>(el.labels?.length || el.hasAttribute("aria-labelledby") || el.hasAttribute("aria-label")) && match(label(el),v,opt.exact))
+      case "testId": return elements.filter(el=>match(el.getAttribute(opt.attribute||"data-testid"),v,true))
+      case "altText": case "placeholder": case "title": return elements.filter(el=>match(el.getAttribute(by==="altText"?"alt":by),v,opt.exact))
+      default: throw new Error("Unknown selector type: "+by)
+    }
+  }
+  function resolve(path,root=document) {
+    let selected=[root]
+    for (const step of path) {
+      const v=step.value
+      switch (step.by) {
+        case "nth": selected=[selected.at(v)].filter(Boolean); break
+        case "filter": selected=selected.filter(el=>
+          (v.visible===undefined || v.visible===visible(el)) &&
+          (v.hasText===undefined || match(el.textContent,v.hasText,false)) &&
+          (v.hasNotText===undefined || !match(el.textContent,v.hasNotText,false)) &&
+          (!v.has || resolve(v.has,el).length) && (!v.hasNot || !resolve(v.hasNot,el).length))
+          break
+        case "and": {const other=new Set(resolve(v,root)); selected=selected.filter(el=>other.has(el));break}
+        case "or": selected=unique(selected.concat(resolve(v,root))).sort((a,b)=>a.compareDocumentPosition(b)&2?1:-1);break
+        default: selected=unique(selected.flatMap(el=>query(el,step)))
+      }
+    }
+    return selected
+  }
+  const items=resolve(steps)
+  const list = () => items.map(el=>({role:role(el),name:label(el),text:el.textContent,value:el.value,visible:visible(el),box:rect(el)}))
+  if (operation==="all") return list()
+  if (operation==="count") return items.length
+  if (operation==="nodes") return items
+  if (operation==="texts") return items.map(el=>options.inner?el.innerText:el.textContent)
+  if (items.length>1) throw new Error("Strict locator matched "+items.length+" elements. Narrow the locator or choose nth().")
+  const el=items[0]
+  if (!el) {
+    if (operation==="visible" || operation==="attached") return false
+    if (operation==="hidden" || operation==="detached") return true
+    return {retry:"No matching element"}
+  }
+  switch (operation) {
+    case "node": return el
+    case "attached": return true
+    case "detached": return false
+    case "visible": return visible(el)
+    case "hidden": return !visible(el)
+    case "enabled": return !disabled(el)
+    case "disabled": return disabled(el)
+    case "editable": return editable(el)
+    case "checked": return checked(el)
+    case "focused": return el.getRootNode().activeElement===el
+    case "bounding-box": return visible(el)?rect(el):null
+    case "text-content": return el.textContent
+    case "inner-text": return el.innerText
+    case "inner-html": return el.innerHTML
+    case "outer-html": return el.outerHTML
+    case "attribute": return el.getAttribute(options.name)
+    case "css": return getComputedStyle(el,options.pseudo||null).getPropertyValue(options.name)
+    case "input-value": return el.value
+    case "accessible-name": return label(el)
+    case "role": return role(el)
+    case "read": return list()[0]
+    case "focus": el.focus(); return true
+    case "blur": el.blur(); return true
+    case "scroll": el.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});return true
+    case "select-text": {
+      if (el.select) el.select()
+      else {
+        const range=document.createRange()
+        range.selectNodeContents(el)
+        getSelection().removeAllRanges()
+        getSelection().addRange(range)
+      }
+      return true
+    }
+    case "dispatch": {
+      const init={bubbles:true,cancelable:true,composed:true,...options.init}
+      const C=/^mouse|click/.test(options.type)?MouseEvent:/^key/.test(options.type)?KeyboardEvent:CustomEvent
+      return el.dispatchEvent(new C(options.type,init))
+    }
+    case "generate-locator": {
+      const attr=options.attribute||"data-testid"
+      if (el.hasAttribute(attr)) return [{by:"testId",value:el.getAttribute(attr),options:{attribute:attr}}]
+      const named={by:"role",value:role(el),options:{name:label(el),exact:true}}
+      if (named.options.name && query(document,named).length===1) return [named]
+      let path=""
+      for (let cur=el;cur?.nodeType===1;cur=cur.parentElement) {
+        const key=cur.id?"#"+CSS.escape(cur.id):cur.localName
+        const same=cur.parentElement && Array.from(cur.parentElement.children).filter(x=>x.localName===cur.localName)
+        const pos=!cur.id&&same?.length>1?":nth-of-type("+(same.indexOf(cur)+1)+")":""
+        path=key+pos+(path?" > "+path:"")
+        if (query(document,{by:"css",value:path}).length===1) break
+      }
+      return [{by:"css",value:path}]
+    }
+  }
+  if (!options.force && !visible(el)) return {retry:"Element is not visible"}
+  if (!options.force && !["hover","scroll","highlight","drop","drag"].includes(operation) && disabled(el))
+    return {retry:"Element is disabled"}
+  if (operation==="fill") {
+    const field=el.control||el
+    if (!editable(field)) return {retry:"Element is not editable"}
+    field.focus()
+    if (field.isContentEditable) {
+      const range=document.createRange()
+      range.selectNodeContents(field)
+      getSelection().removeAllRanges()
+      getSelection().addRange(range)
+    } else if (field.localName==="textarea" || (field.localName==="input" && ["text","search","url","password","email","tel","number"].includes(field.type))) {
+      field.select()
+    } else if (field.localName==="input" && ["color","date","datetime-local","month","range","time","week"].includes(field.type)) {
+      field.value=options.text
+      if (field.value!==options.text) throw new Error("Invalid field value")
+      field.dispatchEvent(new Event("input",{bubbles:true}))
+      field.dispatchEvent(new Event("change",{bubbles:true}))
+      return {done:true}
+    } else throw new Error("Expected an editable text field")
+    return {insert:true}
+  }
+  if (operation==="select") {
+    const field=el.control||el
+    if (field.localName!=="select") throw new Error("Expected a select element")
+    const wanted=Array.isArray(options.values)?options.values:[options.values]
+    const selected=wanted.map(v=>Array.from(field.options).find(o=>typeof v==="string"?
+      o.value===v||o.label===v: v && ["index","value","label"].every(k=>v[k]===undefined||o[k]===v[k])))
+    if (selected.some(o=>!o)) return {retry:"Waiting for requested options"}
+    if (!field.multiple && selected.length>1) throw new Error("Select only one option")
+    field.selectedIndex=-1
+    for (const option of selected) option.selected=true
+    field.dispatchEvent(new Event("input",{bubbles:true}))
+    field.dispatchEvent(new Event("change",{bubbles:true}))
+    return selected.map(o=>o.value)
+  }
+  if (operation==="highlight" || operation==="hide-highlight") {
+    const name="data-cyberhand-highlight"
+    if (!globalThis.__chHighlights) globalThis.__chHighlights=new Map()
+    const layers=globalThis.__chHighlights
+    layers.get(el)?.()
+    if (operation==="hide-highlight") return true
+    const box=document.createElement("div")
+    box.setAttribute(name,"")
+    box.style.cssText=options.style||"outline:3px solid #ec5a24;background:#ffad3722"
+    Object.assign(box.style,{position:"fixed",pointerEvents:"none",zIndex:2147483647})
+    const update=()=>{
+      const r=rect(el)
+      Object.assign(box.style,{top:r.y+"px",left:r.x+"px",width:r.width+"px",height:r.height+"px"})
+    }
+    const observer=new ResizeObserver(update)
+    layers.set(el,()=>{box.remove(); observer.disconnect(); removeEventListener("scroll",update,true);layers.delete(el)})
+    observer.observe(el)
+    addEventListener("scroll",update,true)
+    update()
+    document.documentElement.append(box)
+    return true
+  }
+  // A real hit test precedes trusted browser input. Retrying after dispatch
+  // could double-submit a form, so retries stop at this boundary.
+  el.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"})
+  const r=rect(el)
+  const left=Math.max(r.x,0), top=Math.max(r.y,0)
+  const right=Math.min(r.x+r.width,innerWidth), bottom=Math.min(r.y+r.height,innerHeight)
+  if (right<=left || bottom<=top) return {retry:"Target lies outside the viewport"}
+  const x=options.position?r.x+el.clientLeft+options.position.x:(left+right)/2
+  const y=options.position?r.y+el.clientTop+options.position.y:(top+bottom)/2
+  if (!options.force) {
+    let hit=document.elementFromPoint(x,y)
+    while (hit?.shadowRoot) {
+      const inner=hit.shadowRoot.elementFromPoint(x,y)
+      if (!inner || inner===hit) break
+      hit=inner
+    }
+    for (; hit && hit!==el; hit=parent(hit)) {}
+    if (!hit) return {retry:"Another element intercepts pointer events"}
+  }
+  return {x,y,box:r,checked:checked(el)}
+}
