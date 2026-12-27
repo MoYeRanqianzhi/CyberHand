@@ -367,6 +367,13 @@ impl Settings {
 }
 
 impl Browser {
+    /// Resolve a context name to its current native identity. Opening
+    /// a new context with a reused name creates a different identity.
+    /// Pair this with the browser ID when indexing external state.
+    pub fn context_id(&self, name: Option<&str>) -> Result<String> {
+        self.setting_context("", &json!({"context":name.unwrap_or_default()}))
+    }
+
     pub(super) fn setting_context(&self, tab: &str, p: &Value) -> Result<String> {
         if let Some(key) = p["context"].as_str() {
             if !key.is_empty() {

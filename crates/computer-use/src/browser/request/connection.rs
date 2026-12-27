@@ -200,7 +200,7 @@ impl Write for Stream {
     }
 }
 
-pub(super) struct Hop {
+pub(in crate::browser) struct Hop {
     start: Instant,
     pub time: Value,
     pub addr: Option<std::net::SocketAddr>,

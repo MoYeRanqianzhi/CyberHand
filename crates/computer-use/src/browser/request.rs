@@ -1,17 +1,17 @@
 //! HTTP API clients use a bounded Rust transport. No script is evaluated
 //! in a web origin, so a page cannot replace fetch, read API credentials,
 //! or recursively intercept a request made by its own route callback.
-mod connection;
+pub(super) mod connection;
 
 use super::{
-    Browser,
+    ApiTracing, Browser,
     actions::text,
     cookies::{self, Jar},
     route::origin,
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use connection::{Connector, Hop};
+use connection::Connector;
 use http_body_util::{BodyExt, Full};
 use hyper::{
     HeaderMap, Method, Request, StatusCode,
@@ -274,7 +274,19 @@ impl ApiRequestContext {
     /// redirects and the response body. An interrupted future owns no
     /// background retry loop.
     pub async fn fetch(&mut self, url: &str, options: &Value) -> Result<ApiResponse> {
-        self.fetch_with(url, options, None).await
+        self.fetch_traced(url, options, &mut ApiTracing::default())
+            .await
+    }
+
+    /// Send one API action and record every actual HTTP exchange in
+    /// the supplied trace, including redirects and retries.
+    pub async fn fetch_traced(
+        &mut self,
+        url: &str,
+        options: &Value,
+        tracing: &mut ApiTracing,
+    ) -> Result<ApiResponse> {
+        self.fetch_with(url, options, None, tracing).await
     }
 
     async fn fetch_with(
@@ -282,6 +294,7 @@ impl ApiRequestContext {
         raw: &str,
         options: &Value,
         shared: Option<(&Browser, &str)>,
+        tracing: &mut ApiTracing,
     ) -> Result<ApiResponse> {
         let timeout = options
             .get("timeout")
@@ -289,13 +302,22 @@ impl ApiRequestContext {
             .map(|v| v.as_u64().context("expected timeout in milliseconds"))
             .transpose()?
             .unwrap_or(30000);
-        let task = Box::pin(self.send(raw, options, shared));
-        if timeout == 0 {
-            return task.await;
-        }
-        tokio::time::timeout(Duration::from_millis(timeout.min(300_000)), task)
-            .await
-            .context("API request timed out")?
+        let base = self.base.as_ref().map(|u| u.join(raw)).transpose()?;
+        let url = base.as_ref().map(|u| u.as_str()).unwrap_or(raw);
+        let mut call = tracing.begin(url, options, options.get("_site"));
+        let result = {
+            let task = Box::pin(self.send(url, options, shared, &mut call));
+            if timeout == 0 {
+                task.await
+            } else {
+                tokio::time::timeout(Duration::from_millis(timeout.min(300_000)), task)
+                    .await
+                    .context("API request timed out")
+                    .and_then(|r| r)
+            }
+        };
+        call.end(result.as_ref().err().map(|e| e.to_string()));
+        result
     }
 
     async fn send(
@@ -303,9 +325,9 @@ impl ApiRequestContext {
         raw: &str,
         options: &Value,
         shared: Option<(&Browser, &str)>,
+        call: &mut super::trace::api::Call<'_>,
     ) -> Result<ApiResponse> {
-        let base = self.base.as_ref().map(|u| u.join(raw)).transpose()?;
-        let mut url = origin(base.as_ref().map(|u| u.as_str()).unwrap_or(raw))?;
+        let mut url = origin(raw)?;
         url.set_fragment(None);
         if let Some(params) = options.get("params") {
             let query = pairs(params)?;
@@ -414,10 +436,11 @@ impl ApiRequestContext {
                 );
                 auth_sent = true;
             }
-            let mut hop = Hop::start();
+            let mut exchange = call.exchange(&url, &method, fields, &body);
             let response = match self.client.request(request).await {
                 Ok(r) => r,
                 Err(error) => {
+                    exchange.record(None, Some(&error.to_string()));
                     let err = anyhow::Error::new(error);
                     if attempts < retries
                         && err.chain().any(|e| {
@@ -432,7 +455,7 @@ impl ApiRequestContext {
                     return Err(err.context("HTTP request failed"));
                 }
             };
-            hop.headers(&response);
+            exchange.headers(&response);
             let status = response.status();
             let fields = response.headers();
             let cookies = fields
@@ -460,6 +483,7 @@ impl ApiRequestContext {
                         .is_ok_and(|s| s.to_ascii_lowercase().starts_with("basic"))
                 })
             {
+                exchange.record(None, None);
                 challenges = true;
                 continue;
             }
@@ -467,6 +491,7 @@ impl ApiRequestContext {
                 && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
                 && let Some(location) = fields.get(header::LOCATION)
             {
+                exchange.record(None, None);
                 ensure!(hops < redirects, "maximum API redirects exceeded");
                 hops += 1;
                 let mut next = origin(url.join(location.to_str()?)?.as_str())?;
@@ -502,10 +527,6 @@ impl ApiRequestContext {
                 url = next;
                 continue;
             }
-            ensure!(
-                opt("failOnStatusCode") != true || (200..400).contains(&status.as_u16()),
-                "HTTP {status}"
-            );
             let metadata = fields
                 .iter()
                 .map(|(k, v)| {
@@ -532,16 +553,23 @@ impl ApiRequestContext {
                     raw.extend_from_slice(&data);
                 }
             }
-            hop.finish();
+            let encoded = raw.len();
+            let body = decode(raw, &encoding)?;
+            exchange.record(Some((&body, encoded)), None);
+            ensure!(
+                opt("failOnStatusCode") != true || (200..400).contains(&status.as_u16()),
+                "HTTP {status}"
+            );
+            let hop = &mut exchange.hop;
             return Ok(ApiResponse {
                 server_addr: hop.addr,
-                security_details: hop.security,
-                timing: hop.time,
+                security_details: hop.security.take(),
+                timing: hop.time.take(),
                 url,
                 status: status.as_u16(),
                 status_text: status.canonical_reason().unwrap_or("").into(),
                 headers: metadata,
-                body: decode(raw, &encoding)?,
+                body,
             });
         }
     }
@@ -556,6 +584,20 @@ impl Browser {
         context: Option<&str>,
         url: &str,
         options: &Value,
+    ) -> Result<ApiResponse> {
+        self.fetch_traced(tab, context, url, options, &mut ApiTracing::default())
+            .await
+    }
+
+    /// Share cookies and transport with the browser, while the caller
+    /// owns a separate trace for API traffic.
+    pub async fn fetch_traced(
+        &self,
+        tab: Option<&str>,
+        context: Option<&str>,
+        url: &str,
+        options: &Value,
+        tracing: &mut ApiTracing,
     ) -> Result<ApiResponse> {
         ensure!(
             self.extension.is_none(),
@@ -578,6 +620,7 @@ impl Browser {
             jar: Jar::default(),
             origins: json!([]),
         };
-        api.fetch_with(url, options, Some((self, &id))).await
+        api.fetch_with(url, options, Some((self, &id)), tracing)
+            .await
     }
 }

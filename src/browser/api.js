@@ -372,6 +372,7 @@ function __browserAPI(host,delay=__chDelay) {
             }
             async function finishHar(){
                 let first
+                try{await ctx.request.tracing.stopHar()}catch(error){first=error}
                 for(const handle of Array.from(recordings.values())){
                     try{await handle.dispose()}catch(error){first??=error}
                 }
@@ -469,21 +470,7 @@ function __browserAPI(host,delay=__chDelay) {
             ctx.request=__chRequestContext(wide,ctx)
             // Keep the tracing scope even when the last tab has closed
             // or when start() precedes the first page in this context.
-            const disposable=async(action,params,finish)=>{
-                await wide(action,params)
-                let done
-                return {dispose:()=>done??=wide(finish,{})}
-            }
-            ctx.tracing={
-                startHar:(path,opts)=>startHar(path,opts),
-                async stopHar(){if(manual)await manual.dispose()},
-                start:opts=>disposable("tracing-start",opts,"tracing-stop"),
-                stop:opts=>wide("tracing-stop",opts),
-                startChunk:opts=>disposable("tracing-start-chunk",opts,"tracing-stop-chunk"),
-                stopChunk:opts=>wide("tracing-stop-chunk",opts),
-                group:(name,opts)=>disposable("tracing-group",{...opts,name},"tracing-group-end"),
-                groupEnd:()=>wide("tracing-group-end",{})
-            }
+            ctx.tracing=__chTracing(wide,(path,opts)=>startHar(path,opts),async()=>{if(manual)await manual.dispose()})
             routing(ctx,wide)
             ctx.setHTTPCredentials=credentials=>wide("set-http-credentials",{credentials})
             ctx._events=__chEmitter(ctx,wide,async row=>{

@@ -1027,8 +1027,9 @@ impl Gateway {
                 | "detach"
                 | "resume"
                 | "debug-status"
-        ) && (!action.starts_with("api-")
-            || (action == "api-fetch" && p.get("requestContext").is_none()))
+        ) && ((!action.starts_with("api-") && p["apiTracing"] != true)
+            || ((action == "api-fetch" || p["apiTracing"] == true)
+                && p.get("requestContext").is_none()))
             && p.get("browserId").is_none()
             && p.get("tab").is_none()
         {

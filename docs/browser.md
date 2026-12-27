@@ -549,7 +549,7 @@ ch browser snapshot
 ch browser tracing-stop checkout.zip
 ```
 
-脚本可在第一个页面创建前调用 `await context.tracing.start({screenshots:true, snapshots:{dom:true, aria:true, screen:true}})`，再调用 `group(name)`、`groupEnd()`、`stopChunk()`、`startChunk()` 或 `stop()`。脚本须明确启用需要的快照。开始新分段会丢弃未导出的当前段。CLI 脚本默认用返回值中的临时文件路径。有文件权限时，可在获准的目录内指定 `{path:"example.zip"}`。脚本发起的追踪在该次运行结束时清理。
+脚本可在第一个页面创建前调用 `await context.tracing.start({screenshots:true, snapshots:{dom:true, aria:true, screen:true}})`，再调用 `group(name)`、`groupEnd()`、`stopChunk()`、`startChunk()` 或 `stop()`。脚本须明确启用需要的快照。用 `stopChunk({path:"example.zip"})` 或 `stop({path:"example.zip"})` 将归档保存到获准目录。省略路径、调用返回句柄的 `dispose()` 或开始新分段都会丢弃未导出的当前段。脚本发起的追踪在该次运行结束时清理。
 
 追踪可能包含表单、截图、网络凭据、页面文字和响应正文。脚本显式指定 `sources:true` 时还会附带执行的脚本。响应正文从原连接读取，标签关闭或缓存回收后可能缺失。每段保留的数据有上限，导出结果中 `truncated:true` 表示记录不完整。DOM 仅用于检查结构，不会执行其中的脚本。
 
@@ -632,6 +632,24 @@ try {
     await client.dispose()
 }
 ```
+
+`response.timing()` 的起始时间是 Unix 毫秒时间戳，其他字段是相对毫秒数。复用连接时，未发生的阶段为 `-1`。用 `await response.serverAddr()` 和 `await response.securityDetails()` 读取重定向链最后一跳的对端地址和 TLS 证书信息。普通 HTTP 请求的证书信息为 `null`。
+
+浏览器和请求客户端各自录制。`context.tracing` 只记录浏览器流量，`context.request.tracing` 记录此上下文和其页面通过请求客户端发出的流量。独立客户端也有自己的 `tracing`。一次调用可能对应多条 HTTP 记录，例如重定向。归档可能含请求头、Cookie 和正文，分享前请检查内容。
+
+```js
+const api = page.request
+await api.tracing.start({snapshots: true})
+const har = await api.tracing.startHar("items.har.zip", {urlFilter: "**/items"})
+try {
+    await api.get("/items")
+} finally {
+    await har.dispose()
+    await api.tracing.stop({path: "api-trace.zip"})
+}
+```
+
+Rust 调用方可以为每个请求上下文分别创建 `ApiTracing::default()`，调用 `start_har(options)`，把录制器传给 `ApiRequestContext::fetch_traced` 或 `Browser::fetch_traced`。将开始录制时返回的 ID 传给 `stop_har(id)` 即可取得内存中的 `HarArchive`。
 
 `page.route` 优先于 `context.route`。同一层最后注册的规则先运行，`fallback()` 转到下一条规则。上下文规则的 `times` 额度由多个标签共享，包含新开的标签和弹窗。以下脚本在当前页面首次请求商品列表时修改响应。
 

@@ -83,6 +83,7 @@ pub use settings::{
 pub use snapshot::{Snapshot, SnapshotOptions};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::timeout;
+pub use trace::api::ApiTracing;
 use url::Url;
 use uuid::Uuid;
 pub use video::{RecordedVideo, VideoOptions, VideoSize};

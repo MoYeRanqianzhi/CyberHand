@@ -44,6 +44,55 @@ function __chApiResponse(row,command) {
     return response
 }
 
+// A disposable belongs to the operation that created it. Stopping a
+// chunk explicitly or replacing it invalidates its old disposable.
+function __chTracing(command,startHar,stopHar) {
+    let trace,chunk
+    const groups=[]
+    const finish=async(full,opts)=>{
+        const action=full?"tracing-stop":"tracing-stop-chunk"
+        const result=await command(action,{...opts,discard:opts?.path===undefined})
+        if(full)trace=undefined
+        chunk=undefined
+        groups.length=0
+        return result
+    }
+    async function start(full,opts){
+        await command(full?"tracing-start":"tracing-start-chunk",opts)
+        groups.length=0
+        let pending
+        const handle={dispose:()=>{
+            if((full?trace:chunk)===handle)pending??=finish(full)
+            return pending
+        }}
+        if(full)trace=handle
+        chunk=handle
+        return handle
+    }
+    async function groupEnd(){
+        await command("tracing-group-end",{})
+        groups.pop()
+    }
+    return {
+        startHar,stopHar,
+        start:opts=>start(true,opts),
+        stop:opts=>finish(true,opts),
+        startChunk:opts=>start(false,opts),
+        stopChunk:opts=>finish(false,opts),
+        async group(name,opts){
+            await command("tracing-group",{...opts,name})
+            let pending
+            const handle={dispose:()=>{
+                if(groups.at(-1)===handle)pending??=groupEnd()
+                return pending
+            }}
+            groups.push(handle)
+            return handle
+        },
+        groupEnd
+    }
+}
+
 function __chRequestContext(raw,shared) {
     let disposed=false
     const call=async(action,data)=>{
@@ -86,13 +135,32 @@ function __chRequestContext(raw,shared) {
         }
         return __chApiResponse(await call("api-fetch",{url:String(url),options:opts}),call)
     }
+    const record=(action,opts)=>call(action,{...opts,apiTracing:true})
+    let active
+    async function startHar(path,opts={}){
+        if(typeof path!=="string" || !path.length)throw new TypeError("Expected a HAR file path")
+        const {urlFilter,content,resourcesDir}=opts
+        const filter=urlFilter instanceof RegExp?{regex:urlFilter.source,flags:urlFilter.flags}:urlFilter
+        const {identifier}=await record("har-start",{...opts,path,urlFilter:filter})
+        let pending
+        const finish=async()=>{
+            try{await record("har-stop",{path,identifier,content,resourcesDir})}
+            finally{if(active===handle)active=undefined}
+        }
+        const handle={dispose:()=>pending??=finish()}
+        active=handle
+        return handle
+    }
+    async function stopHar(){if(active)await active.dispose()}
     const api={
+        tracing:__chTracing(record,startHar,stopHar),
         fetch,
         cookies:urls=>shared?shared.cookies(urls):call("api-cookies",{options:urls===undefined?{}:{urls:Array.isArray(urls)?urls:[urls]}}),
         addCookies:cookies=>shared?shared.addCookies(cookies):call("api-add-cookies",{options:{cookies}}),
         clearCookies:opts=>shared?shared.clearCookies(opts):call("api-clear-cookies",{options:opts??{}}),
         storageState:opts=>shared?shared.storageState(opts):call("api-storage-state",{options:opts??{},path:opts?.path}),
         async dispose(){
+            if(!disposed)await stopHar()
             if(!disposed && !shared)await call("api-dispose",{})
             disposed=true
         }

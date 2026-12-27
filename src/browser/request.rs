@@ -4,15 +4,24 @@
 use super::{Controller, Instance, Pool};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cyberhand_computer_use::browser::{ApiRequestContext, ApiResponse};
+use cyberhand_computer_use::browser::{ApiRequestContext, ApiResponse, ApiTracing};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, rc::Rc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+struct Independent {
+    client: ApiRequestContext,
+    tracing: ApiTracing,
+}
+
 #[derive(Default)]
 pub(super) struct Requests {
-    clients: BTreeMap<Uuid, Rc<Mutex<ApiRequestContext>>>,
+    clients: BTreeMap<Uuid, Rc<Mutex<Independent>>>,
+    // A browser name can be reopened and a context name can be reused.
+    // Retain API traces only under the actual pair of native identities
+    // and only for this controller's interpreter invocation.
+    shared: BTreeMap<(String, String), Rc<Mutex<ApiTracing>>>,
     responses: BTreeMap<Uuid, (Option<Uuid>, ApiResponse)>,
 }
 
@@ -26,6 +35,23 @@ fn id(value: &Value) -> Result<Uuid> {
 
 fn key(owner: &Controller, p: &Value) -> Result<(String, Uuid)> {
     Ok((owner.key.clone(), id(&p["_script"])?))
+}
+
+// Only export the user-visible call site. The internal script identity
+// is used to select the recording and does not belong in its archive.
+fn fetch_options(p: &Value) -> Result<Value> {
+    let mut opts = p["options"].clone();
+    let fields = opts
+        .as_object_mut()
+        .context("expected API request options")?;
+    fields.remove("_site");
+    if let Some(site) = p.get("_site") {
+        fields.insert(
+            "_site".to_string(),
+            json!({"file":site["file"],"line":site["line"],"column":site["column"]}),
+        );
+    }
+    Ok(opts)
 }
 
 impl Requests {
@@ -55,7 +81,13 @@ impl Requests {
                 );
                 let handle = Uuid::new_v4();
                 let client = ApiRequestContext::new(p["options"].clone())?;
-                self.clients.insert(handle, Rc::new(Mutex::new(client)));
+                self.clients.insert(
+                    handle,
+                    Rc::new(Mutex::new(Independent {
+                        client,
+                        tracing: ApiTracing::default(),
+                    })),
+                );
                 Ok(json!(handle.to_string()))
             }
             "api-dispose" => {
@@ -100,12 +132,19 @@ impl Pool {
                 .and_then(|m| m.clients.get(&handle))
                 .cloned()
                 .context("API context disposed")?;
-            let mut client = entry.lock().await;
+            let mut active = entry.lock().await;
+            let Independent { client, tracing } = &mut *active;
             let opts = &p["options"];
             match action {
+                _ if p["apiTracing"] == true => tracing.command(p).await?,
                 "api-fetch" => {
+                    let opts = fetch_options(p)?;
                     let response = client
-                        .fetch(p["url"].as_str().context("expected request URL")?, opts)
+                        .fetch_traced(
+                            p["url"].as_str().context("expected request URL")?,
+                            &opts,
+                            tracing,
+                        )
                         .await?;
                     let mut store = self.2.borrow_mut();
                     let run = store.get_mut(&key).context("API context disposed")?;
@@ -136,7 +175,7 @@ impl Pool {
         Ok(json!({"result":result,"controller":owner.label}))
     }
 
-    pub(super) async fn browser_fetch(
+    pub(super) async fn browser_api(
         &self,
         owner: &Controller,
         entry: &Instance,
@@ -151,6 +190,38 @@ impl Pool {
         let name = context
             .as_deref()
             .or_else(|| entry.browser.context_name(&tab));
+        let scope = (
+            entry.browser.id().to_owned(),
+            entry.browser.context_id(name)?,
+        );
+        let trace = {
+            let mut store = self.2.borrow_mut();
+            ensure!(
+                store.len() < 128 || store.contains_key(&key),
+                "too many request clients"
+            );
+            let run = store.entry(key.clone()).or_default();
+            if p["apiTracing"] == true {
+                ensure!(
+                    run.shared.len() < 128 || run.shared.contains_key(&scope),
+                    "too many API contexts"
+                );
+                run.shared.entry(scope.clone()).or_default().clone()
+            } else {
+                run.shared.get(&scope).cloned().unwrap_or_default()
+            }
+        };
+        let mut trace = trace.lock().await;
+        if p["apiTracing"] == true {
+            let result = trace.command(p).await;
+            if !trace.is_active()
+                && let Some(run) = self.2.borrow_mut().get_mut(&key)
+            {
+                run.shared.remove(&scope);
+            }
+            let result = result?;
+            return Ok(json!({"browserId":entry.browser.id(),"tab":tab,"result":result}));
+        }
         let profile = name
             .and_then(|n| entry.contexts.get(n))
             .unwrap_or(&entry.profile);
@@ -159,23 +230,21 @@ impl Pool {
             "API requests cannot bypass a configured browser proxy"
         );
         profile.resolve_url(p)?;
+        let opts = fetch_options(p)?;
         let response = entry
             .browser
-            .fetch(
+            .fetch_traced(
                 Some(&tab),
                 context.as_deref(),
                 p["url"].as_str().context("expected request URL")?,
-                &p["options"],
+                &opts,
+                &mut trace,
             )
             .await?;
         let mut store = self.2.borrow_mut();
-        ensure!(
-            store.len() < 128 || store.contains_key(&key),
-            "too many request clients"
-        );
         let result = store
-            .entry(key)
-            .or_default()
+            .get_mut(&key)
+            .context("API context disposed")?
             .retain_response(None, response)?;
         Ok(json!({"browserId":entry.browser.id(),"tab":tab,"result":result}))
     }

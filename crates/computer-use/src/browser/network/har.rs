@@ -121,7 +121,7 @@ fn store(body: &mut Value, text: String, encoded: bool) {
     }
 }
 
-fn entity(entry: &mut Value, body: &str, base64: bool, mime: &str) {
+pub(in crate::browser) fn entity(entry: &mut Value, body: &str, base64: bool, mime: &str) {
     entry["request"]["bodySize"] = json!(size(body, base64));
     let mut post = json!({"mimeType":mime,"text":body});
     if base64 {
@@ -592,14 +592,14 @@ impl Recordings {
     }
 }
 
-pub(super) fn zipped(p: &Value) -> bool {
+pub(in crate::browser) fn zipped(p: &Value) -> bool {
     p["filename"]
         .as_str()
         .or_else(|| p["path"].as_str())
         .is_some_and(|name| name.to_ascii_lowercase().ends_with(".zip"))
 }
 
-pub(super) fn options(p: &Value) -> Result<HarOptions> {
+pub(in crate::browser) fn options(p: &Value) -> Result<HarOptions> {
     let mut options: HarOptions =
         serde_json::from_value(p.clone()).context("invalid HAR options")?;
     if p["omitContent"] == true {

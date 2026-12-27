@@ -266,7 +266,23 @@ def exercise(binary, root, origin, *options):
             with zipfile.ZipFile(root/"workspace"/"initial.zip") as z:
                 assert b"tracing" in z.read("resources/source-run.js")
                 assert b"First tab" in z.read("trace.trace") and b"/traced" in z.read("trace.network")
+            result=browser("run",code="""
+                const api=await request.newContext({baseURL:args.origin})
+                await api.tracing.start({snapshots:true})
+                await api.tracing.startHar("independent.har")
+                const response=await api.get("/api-traced")
+                const zip=await api.tracing.stop({path:"independent.zip"})
+                await api.dispose()
+                return [response.status(),zip.mime]
+            """,args={"origin":origin})
+            assert result["result"]==[200,"application/zip"],result
+            entries=json.loads((root/"workspace"/"independent.har").read_bytes())["log"]["entries"]
+            assert [r["request"]["url"] for r in entries]==[origin+"/api-traced"]
+            with zipfile.ZipFile(root/"workspace"/"independent.zip") as z:
+                assert b"APIRequestContext" in z.read("trace.trace") and b"/api-traced" in z.read("trace.network")
         else:
+            browser("run",code='const api=await request.newContext();await api.tracing.startHar("denied.har")',fail=True)
+            assert not (root/"denied.har").exists()
             browser("stop_tracing",filename="actions.zip",fail=True)
             trace=browser("stop_tracing")["result"]
             assert base64.b64decode(trace["base64"]).startswith(b"PK")

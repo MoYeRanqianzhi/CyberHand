@@ -1,6 +1,7 @@
 //! A trace belongs to one native context. Actions on views created for
 //! suspended callbacks share it through the browser's event pump. A
 //! never-reused chunk ID prevents a late reply from entering a new trace.
+pub(super) mod api;
 mod dom;
 
 use super::{Browser, Page, actions::text, archive::Archive, wire::Wire};
@@ -160,6 +161,7 @@ impl Chunk {
     }
     fn begin(
         &mut self,
+        class: &str,
         title: &str,
         method: &str,
         params: Value,
@@ -167,7 +169,7 @@ impl Chunk {
     ) -> String {
         self.actions += 1;
         let id = format!("call@{}", self.actions);
-        let mut row = json!({"type":"before","callId":id,"startTime":self.time(),"class":"Page",
+        let mut row = json!({"type":"before","callId":id,"startTime":self.time(),"class":class,
             "title":title,"method":method,"params":params});
         if let Some(parent) = self.groups.last() {
             row["parentId"] = json!(parent)
@@ -505,7 +507,7 @@ impl Browser {
                 }
             }
             let tab = if creating { "" } else { tab };
-            let id = c.begin(action, action, params, None);
+            let id = c.begin("Page", action, action, params, None);
             Some(Action {
                 wire: self.wire.clone(),
                 context: context.clone(),
@@ -521,7 +523,6 @@ impl Browser {
     pub(super) async fn trace_command(&self, tab: &str, p: &Value) -> Result<Value> {
         let context = self.setting_context(tab, p)?;
         let action = text(p, "action")?;
-        let label = || p["title"].as_str().or_else(|| p["name"].as_str());
         let chunk = self.wire.state(|s| -> Result<Option<Chunk>> {
             let viewport = s
                 .targets
@@ -534,90 +535,27 @@ impl Browser {
                     !s.traces.contains_key(&context),
                     "this context is already tracing"
                 );
-                let snapshots = &p["snapshots"];
-                let options = Options {
-                    screenshots: p["screenshots"] == true,
-                    dom: *snapshots == true || snapshots["dom"] == true,
-                    aria: snapshots["aria"] == true || p["ariaSnapshots"] == true,
-                    screen: snapshots["screen"] == true || p["screenSnapshots"] == true,
-                    sources: p["sources"] == true,
-                };
-                let title = label().unwrap_or("CyberHand");
-                ensure!(title.len() <= 4096, "trace title too long");
-                let owner = super::callbacks::run_id(p).ok();
-                let source = if options.sources {
-                    p["_source"].as_str().map(str::to_owned)
-                } else {
-                    None
-                };
-                let mut c = Chunk::new(title, s.sequence, viewport, s.engine.family());
-                if let Some(code) = &source {
-                    c.source(code)
-                }
-                s.traces.insert(
-                    context.clone(),
-                    Trace {
-                        options,
-                        owner,
-                        source,
-                        title: title.into(),
-                        chunk: Some(c),
-                    },
-                );
+
+                let trace = Trace::start(p, s.sequence, viewport, s.engine.family())?;
+                s.traces.insert(context.clone(), trace);
                 return Ok(None);
             }
             let trace = s
                 .traces
                 .get_mut(&context)
                 .context("start tracing in this context first")?;
-            if action == "tracing-start-chunk" {
-                let title = label().unwrap_or(&trace.title);
-                ensure!(title.len() <= 4096, "trace title too long");
-                let mut c = Chunk::new(title, s.sequence, viewport, s.engine.family());
-                if let Some(code) = &trace.source {
-                    c.source(code)
-                }
-                trace.chunk = Some(c);
-                return Ok(None);
-            }
+            let result = trace.change(p, s.sequence, viewport, s.engine.family())?;
             if action == "tracing-stop" {
-                return Ok(s.traces.remove(&context).unwrap().chunk);
+                s.traces.remove(&context);
             }
-            if action == "tracing-stop-chunk" {
-                return trace
-                    .chunk
-                    .take()
-                    .context("no active trace chunk")
-                    .map(Some);
-            }
-            let c = trace.chunk.as_mut().context("start a new chunk first")?;
-            match action {
-                "tracing-group" => {
-                    ensure!(
-                        c.groups.len() < 128 && c.actions < 8192 && !c.truncated,
-                        "trace group limit"
-                    );
-                    let name = text(p, "name")?;
-                    ensure!(name.len() <= 4096, "group name too long");
-                    let id = c.begin(
-                        name,
-                        "tracingGroup",
-                        json!({"name":name}),
-                        p.get("location"),
-                    );
-                    c.groups.push(id);
-                }
-                "tracing-group-end" => {
-                    let id = c.groups.pop().context("no open trace group")?;
-                    c.end(&id, None)
-                }
-                _ => bail!("unknown tracing command"),
-            }
-            Ok(None)
+            Ok(result)
         })?;
         let Some(mut chunk) = chunk else {
             return Ok(Value::Null);
         };
+        if p["discard"] == true {
+            return Ok(Value::Null);
+        }
         chunk.close_groups();
         if timeout(
             Duration::from_secs(8),
@@ -629,5 +567,92 @@ impl Browser {
             chunk.truncated = true
         }
         tokio::task::spawn_blocking(move || chunk.pack()).await?
+    }
+}
+
+// Browser and API traces share grouping, chunk boundaries, source
+// capture and archive format. Only a browser can supply page snapshots.
+impl Trace {
+    fn start(p: &Value, sequence: u64, viewport: &Value, family: &str) -> Result<Self> {
+        let label = || p["title"].as_str().or_else(|| p["name"].as_str());
+        let snapshots = &p["snapshots"];
+        let options = Options {
+            screenshots: p["screenshots"] == true,
+            dom: *snapshots == true || snapshots["dom"] == true,
+            aria: snapshots["aria"] == true || p["ariaSnapshots"] == true,
+            screen: snapshots["screen"] == true || p["screenSnapshots"] == true,
+            sources: p["sources"] == true,
+        };
+        let title = label().unwrap_or("CyberHand");
+        ensure!(title.len() <= 4096, "trace title too long");
+        let owner = super::callbacks::run_id(p).ok();
+        let source = if options.sources {
+            p["_source"].as_str().map(str::to_owned)
+        } else {
+            None
+        };
+        let mut c = Chunk::new(title, sequence, viewport, family);
+        if let Some(code) = &source {
+            c.source(code)
+        }
+
+        Ok(Self {
+            options,
+            owner,
+            source,
+            title: title.into(),
+            chunk: Some(c),
+        })
+    }
+    fn change(
+        &mut self,
+        p: &Value,
+        sequence: u64,
+        viewport: &Value,
+        family: &str,
+    ) -> Result<Option<Chunk>> {
+        let action = text(p, "action")?;
+        let label = || p["title"].as_str().or_else(|| p["name"].as_str());
+        if action == "tracing-start-chunk" {
+            let title = label().unwrap_or(&self.title);
+            ensure!(title.len() <= 4096, "trace title too long");
+            let mut c = Chunk::new(title, sequence, viewport, family);
+            if let Some(code) = &self.source {
+                c.source(code)
+            }
+            self.chunk = Some(c);
+            return Ok(None);
+        }
+        if action == "tracing-stop" {
+            return Ok(self.chunk.take());
+        }
+        if action == "tracing-stop-chunk" {
+            return self.chunk.take().context("no active trace chunk").map(Some);
+        }
+        let c = self.chunk.as_mut().context("start a new chunk first")?;
+        match action {
+            "tracing-group" => {
+                ensure!(
+                    c.groups.len() < 128 && c.actions < 8192 && !c.truncated,
+                    "trace group limit"
+                );
+                let name = text(p, "name")?;
+                ensure!(name.len() <= 4096, "group name too long");
+                let id = c.begin(
+                    "Tracing",
+                    name,
+                    "tracingGroup",
+                    json!({"name":name}),
+                    p.get("location"),
+                );
+                c.groups.push(id);
+            }
+            "tracing-group-end" => {
+                let id = c.groups.pop().context("no open trace group")?;
+                c.end(&id, None)
+            }
+            _ => bail!("unknown tracing command"),
+        }
+        Ok(None)
     }
 }

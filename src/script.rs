@@ -226,6 +226,7 @@ impl Budget {
                 if args["action"]
                     .as_str()
                     .is_some_and(|v| v.starts_with("api-") || v.starts_with("handle-"))
+                    || args["apiTracing"] == true
                     || args["_handles"] == true
                     || args["_callbacks"] == true
                     || args["handler"] == true

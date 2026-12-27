@@ -3153,6 +3153,103 @@ def check_dialog_isolation(cli, tab):
     print("Simultaneous dialogs stayed bound to their own tabs.")
 
 
+def check_api_tracing(cli, origin, tab, root):
+    """Ensure client, page and browser recordings see only their own exchanges."""
+    folder=root/"api-traces"
+    folder.mkdir()
+    opts=["--arg="+json.dumps(origin),"--browser-root=api-traces"]
+    visits=len(Page.visits)
+    posts=len(Page.posts)
+    r=cli("run-code",r"""async p=>{
+        const api=await request.newContext({baseURL:args})
+        const ctx=await browser.newContext()
+        const q=await ctx.newPage("/first")
+        const standalone=api.tracing
+        const linked=ctx.request.tracing
+        let invalid=0
+        try{await standalone.startHar("../outside.har")}catch{invalid++}
+        const hold=await standalone.startHar("client.har")
+        try{await standalone.startHar("duplicate.har")}catch{invalid++}
+        await linked.startHar("shared.har.zip")
+        await Promise.all([standalone.start({snapshots:true,sources:true}),linked.start({snapshots:true}),ctx.tracing.start({snapshots:true})])
+        await q.goto("/second")
+        const group=await standalone.group("Submit")
+        const post=await api.post("/echo",{headers:{"Cookie":"a=b=c; empty; c=d"},data:{foo:"bar"}})
+        await group.dispose()
+        await Promise.all([api.get("/redirect"),q.request.get("/compressed")])
+        await standalone.stopChunk({path:"first.zip"})
+        await api.get("/api-login")
+        const second=await standalone.startChunk({title:"After redirect"})
+        try{await api.get("/invalid",{failOnStatusCode:true})}catch{invalid++}
+        await standalone.stopChunk({path:"second.zip"})
+        await second.dispose()
+        await standalone.stop()
+        await linked.stop({path:"shared.zip"})
+        await ctx.tracing.stop({path:"browser.zip"})
+        await hold.dispose()
+        const late=await standalone.startHar("minimal.har",{mode:"minimal",urlFilter:/\/bytes$/})
+        await hold.dispose()
+        await api.get("/headers")
+        await api.get("/bytes")
+        await late.dispose()
+        await linked.stopHar()
+        const disposed=await linked.startHar("closing.har",{content:"attach"})
+        await q.request.post("/echo",{data:new Uint8Array([255,0,128]),headers:{"Content-Type":"application/octet-stream"}})
+        await ctx.close()
+        await disposed.dispose()
+        await api.dispose()
+        return [invalid,post.timing(),ctx.tracing!==linked,q.request===ctx.request]
+    }""",*opts)["result"]
+    assert r[0]==3 and r[2:]==[True,True],r
+    assert Page.posts[posts:].count("/echo")==2 and Page.visits[visits:].count("/redirect")==1
+    assert not (root/"outside.har").exists() and not (folder/"duplicate.har").exists()
+    def paths(rows):
+        return [item["request"]["url"].split("/")[-1] for item in rows]
+    def trace(path):
+        with zipfile.ZipFile(folder/path) as z:
+            assert z.testzip() is None
+            events=[json.loads(line) for line in z.read("trace.trace").splitlines()]
+            rows=[json.loads(line)["snapshot"] for line in z.read("trace.network").splitlines()]
+            files={name[10:]:z.read(name) for name in z.namelist() if name.startswith("resources/")}
+            return events, rows, files
+    events,rows,files=trace("first.zip")
+    assert paths(rows)==["echo","redirect","headers"],paths(rows)
+    refs={r["_apiRequestRef"] for r in rows}
+    assert len(refs)==1 and list(refs)[0].startswith("request-context@")
+    before=[row for row in events if row["type"]=="before"]
+    assert len(before)==3 and before[1]["parentId"]==before[0]["callId"] and "parentId" not in before[2]
+    assert before[1]["class"]=="APIRequestContext" and before[1]["method"]=="fetch"
+    assert before[1]["stack"][0]["line"]>0 and b"standalone.start" in files["source-run.js"]
+    assert files[rows[0]["request"]["postData"]["_file"]]==files[rows[0]["response"]["content"]["_file"]]==b'{"foo":"bar"}'
+    events,rows,files=trace("second.zip")
+    assert paths(rows)==["invalid"] and any("404" in row.get("error",{}).get("message","") for row in events)
+    events,rows,files=trace("shared.zip")
+    assert paths(rows)==["compressed"] and rows[0]["_apiRequestRef"] not in refs
+    assert files[rows[0]["response"]["content"]["_file"]]==b"decoded"
+    events,rows,files=trace("browser.zip")
+    assert "second" in paths(rows) and "compressed" not in paths(rows)
+    assert all("_apiRequestRef" not in row for row in rows)
+    entries=json.loads((folder/"client.har").read_bytes())["log"]["entries"]
+    assert paths(entries)==["echo","redirect","headers","api-login","invalid"],paths(entries)
+    post,redirect=entries[:2]
+    assert post["request"]["cookies"]==[{"name":"a","value":"b=c"},{"name":"","value":"empty"},{"name":"c","value":"d"}],post
+    assert post["request"]["bodySize"]==post["response"]["bodySize"]==13
+    assert post["response"]["content"]["text"]=='{"foo":"bar"}' and post["_serverPort"]==int(origin.split(":")[-1])
+    assert abs(post["time"]-r[1]["responseEnd"])<1e-5
+    assert abs(sum(max(0,post["timings"][k]) for k in ("blocked","dns","connect","send","wait","receive"))-post["time"])<1e-5
+    assert redirect["response"]["bodySize"]==redirect["response"]["content"]["size"]==-1
+    assert redirect["response"]["redirectURL"]=="/headers" and len(entries[3]["response"]["cookies"])==2
+    minimal=json.loads((folder/"minimal.har").read_bytes())["log"]["entries"]
+    assert paths(minimal)==["bytes"] and minimal[0]["request"]["cookies"]==[] and minimal[0]["response"]["bodySize"]==-1
+    with zipfile.ZipFile(folder/"shared.har.zip") as z:
+        rows=json.loads(z.read("har.har"))["log"]["entries"]
+        assert paths(rows)==["compressed"] and z.read(rows[0]["response"]["content"]["_file"])==b"decoded"
+    rows=json.loads((folder/"closing.har").read_bytes())["log"]["entries"]
+    assert paths(rows)==["echo"] and (folder/rows[0]["request"]["postData"]["_file"]).read_bytes()==bytes([255,0,128])
+    cli("tab-select",tab)
+    print("Independent API HAR and tracing, grouping, redirect timing, attachments, close and no replay passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -3214,6 +3311,7 @@ def check(folder, binary, server, engine=None):
             check_har_attachments(cli, a["tab"], root)
             check_har_fields(cli, a["tab"], root, engine or "chromium")
             check_har_update(cli, a["tab"], root)
+            check_api_tracing(cli, origin, a["tab"], root)
             check_popup_commit(cli, origin)
             check_page_lifecycle(cli, a["tab"])
             check_dialog_events(cli)
@@ -3294,6 +3392,7 @@ def check(folder, binary, server, engine=None):
         check_har_attachments(cli, a["tab"], root)
         check_har_fields(cli, a["tab"], root, engine or "chromium")
         check_har_update(cli, a["tab"], root)
+        check_api_tracing(cli, origin, a["tab"], root)
         check_popup_commit(cli, origin)
         check_page_lifecycle(cli, a["tab"])
         check_dialog_events(cli)
