@@ -19,6 +19,7 @@ mod cookies;
 mod download;
 mod events;
 mod extension;
+mod handles;
 mod input;
 mod launch;
 mod locator;
@@ -230,7 +231,7 @@ impl Browser {
     pub fn page(&self, id: Option<&str>) -> Result<Page<'_>> {
         let id = id.unwrap_or(&self.selected);
         self.wire.state(|s| s.targets.iter().find(|t|t.info.id==id && t.info.kind=="page")
-            .map(|t| Page { browser:self, session:t.session.clone(), id:t.info.id.clone(),
+            .map(|t| Page { browser:self, run:None,session:t.session.clone(), id:t.info.id.clone(),
                 frame:None,top:t.session.clone(),offset:[0.,0.] }))
             .context("tab is closed, revoked or belongs to another browser. List tabs and select a live ID")
     }
@@ -381,6 +382,7 @@ impl Browser {
 #[derive(Clone)]
 pub struct Page<'a> {
     browser: &'a Browser,
+    run: Option<Uuid>,
     session: String,
     id: String,
     frame: Option<String>,

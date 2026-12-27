@@ -327,6 +327,47 @@ def check(folder, binary, server):
             return values
         }""")
         assert result["result"] == ["before", "different", 713, origin+"/first"], result
+        handles=cli("run-code","""async page=>{
+            const graph=await page.evaluate(()=>{
+                const item={date:new Date(123),re:/ab/i,empty:undefined,value:NaN,bytes:new Uint8Array([7,9])}
+                item.loop=item
+                return item
+            })
+            if(graph.loop!==graph || graph.date.getTime()!==123 || !graph.re.test("AB") || graph.empty!==undefined ||
+               !Number.isNaN(graph.value) || graph.bytes[1]!==9)throw Error("graph serialization failed")
+            if(!await page.evaluate(g=>g.loop===g && Number.isNaN(g.value) && g.date.getTime()===123 && g.bytes[0]===7,graph))throw Error("graph arguments failed")
+            const one=await page.evaluateHandle(()=>({value:4,nested:{name:"item"},arr:[3,7]}))
+            const props=await one.getProperties()
+            const arr=await props.get("arr").jsonValue()
+            const nested=await one.getProperty("nested")
+            const title=await nested.evaluate((n,s)=>n.name+s,"!")
+            const sum=await page.evaluate(({a,b})=>a.value+b[0].value,{a:one,b:[one]})
+            const first=await page.waitForSelector("input")
+            const button=await page.$("button")
+            await first.fill("pinned")
+            const form=await page.evaluate(({field,button})=>field.value+button.textContent,{field:first,button})
+            const all=await page.locator("input,button").evaluateAll((items,s)=>items.map(x=>s+x.tagName),"!")
+            const names=await Promise.all((await page.$$("input,button")).map(h=>h.evaluate(e=>e.localName)))
+            const absent=await page.$(".absent")
+            const detached=await page.locator("input").evaluateHandle(el=>el)
+            await detached.evaluate(e=>{e.replaceWith(e.cloneNode())})
+            let stale=false,wrong=false,disposed=false,expired=false
+            try{await first.fill("wrong",{timeout:300})}catch{stale=true}
+            const original=await first.evaluate(el=>el.value)
+            const other=await page.context().newPage("/elsewhere")
+            try{await other.evaluate(v=>v.value,one)}catch{wrong=true}
+            await other.close()
+            await page.bringToFront()
+            await nested.dispose()
+            try{await nested.jsonValue()}catch{disposed=true}
+            const waited=await page.waitForFunction(x=>({n:x+2}),40)
+            const ok=await waited.jsonValue()
+            await page.goto("/first")
+            try{await one.jsonValue()}catch{expired=true}
+            return [arr,title,sum,form,all,names,absent,stale,wrong,disposed,expired,original,ok,first.asElement()===first,one.asElement()]
+        }""")["result"]
+        assert handles==[[3,7],"item!",8,"pinnedSubmit",["!INPUT","!BUTTON"],["input","button"],None,True,True,True,True,"pinned",{"n":42},True,None],handles
+        print("Remote object, element identity, nested arguments, tab scope and disposal passed.")
         inheritance = cli("run-code", """async page=>{
             await page.title()
             const ctx=await browser.newContext({viewport:{width:657,height:499},extraHTTPHeaders:{"X-A":"original"}})

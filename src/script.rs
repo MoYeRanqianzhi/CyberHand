@@ -23,6 +23,8 @@ const BROWSER: &str = concat!(
     include_str!("browser/events.js"),
     "\n",
     include_str!("browser/request.js"),
+    "\n",
+    include_str!("browser/handles.js"),
 );
 const PRELUDE: &str =
     "const {browser,page,request,chromium,firefox,webkit,expect}=__browserAPI(tools.browser);{\n";
@@ -105,7 +107,8 @@ impl Budget {
                 args.as_object_mut().unwrap().remove("_script");
                 if args["action"]
                     .as_str()
-                    .is_some_and(|v| v.starts_with("api-"))
+                    .is_some_and(|v| v.starts_with("api-") || v.starts_with("handle-"))
+                    || args["_handles"] == true
                     || args["_callbacks"] == true
                     || args["handler"] == true
                     || matches!(

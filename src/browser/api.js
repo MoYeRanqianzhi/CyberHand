@@ -6,7 +6,7 @@ function __browserAPI(host) {
     const list = value => Array.isArray(value) ? value : [value]
     const pattern = value => value instanceof RegExp ? {regex:value.source, flags:value.flags} : value
     const source = fn => typeof fn === "function" ? fn.toString() : String(fn)
-    const call = (fn,arg) => typeof fn === "function" ? {function:true, code:source(fn), arg:arg??null} : {code:source(fn)}
+    const attachHandles=__chHandles()
     const init = (fn,arg) => typeof fn === "function" ? "(" + source(fn) + ")(" + JSON.stringify(arg ?? null) + ")" : fn.content ?? String(fn)
     const sessions = new Map()
     let nextContext = 0
@@ -18,9 +18,12 @@ function __browserAPI(host) {
         const pages = new Map()
         const contexts = new Map()
         const handlers = new Map()
+        let usedHandles=false
         const nativeContexts = new Map()
         async function send(action, params = {}) {
             const options = {...params, action}
+            if(action.startsWith("handle-"))usedHandles=true
+            if(usedHandles)options._handles=true
             if(handlers.size)options._callbacks=true
             if (name !== undefined) options.session = name
             if (id && action !== "open" && action !== "attach") options.browserId = id
@@ -258,7 +261,6 @@ function __browserAPI(host) {
                     setInputFiles:(files,opts)=>op("upload",{...opts,files:list(files)}),
                     dragTo:(to,opts)=>op("drag",{...opts,to:steps(to)}),
                     dispatchEvent:(type,eventInit,opts)=>op("dispatch",{...opts,type,init:eventInit}),
-                    evaluate:(fn,arg,opts)=>op("eval",{...opts,...call(fn,arg)}),
                     describe:description=>({...locator,description:()=>description}),
                     description:()=>null,
                     toString:()=>JSON.stringify(target)
@@ -270,6 +272,7 @@ function __browserAPI(host) {
                     isChecked:"checked",boundingBox:"bounding-box",screenshot:"screenshot",waitFor:"wait-for",ariaSnapshot:"snapshot",
                     read:"read",generateLocator:"generate-locator"}
                 for (const k of Object.keys(actions)) locator[k]=opts=>op(actions[k],opts)
+                attachLocator(locator,target)
                 return locator
             }
             const page={
@@ -282,7 +285,6 @@ function __browserAPI(host) {
                 close:()=>run("tab-close"),isClosed:()=>state.closed,
                 opener:async()=>pages.get(state.opener)?.page ?? null,
                 bringToFront:()=>run("tab-select"),mainFrame:()=>state.page,
-                evaluate:(fn,arg)=>run("eval",call(fn,arg)),
                 addScriptTag:opts=>run("add-script",opts),addStyleTag:opts=>run("add-style",opts),
                 addInitScript:(fn,arg)=>run("add-init-script",{code:init(fn,arg)}),
                 setDefaultTimeout(ms){state.timeout=ms},setDefaultNavigationTimeout(ms){state.navigationTimeout=ms},
@@ -299,9 +301,7 @@ function __browserAPI(host) {
                 clearConsoleMessages:()=>run("console",{clear:true}),clearPageErrors:()=>run("page-errors",{clear:true}),
                 waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:ms+1000}),
                 waitForURL:(url,opts)=>run("wait-for-url",{...opts,url:pattern(url)}),
-                waitForFunction:(fn,arg,opts)=>run("wait-for-function",{...opts,code:typeof fn==="string"?"()=>("+fn+")":source(fn),arg:arg??null}),
                 waitForLoadState:(state="load",opts)=>run("wait-for-load-state",{...opts,state}),
-                async waitForSelector(selector,opts){const l=page.locator(selector);await l.waitFor(opts);return ["hidden","detached"].includes(opts?.state)?null:l},
                 requestGC:()=>run("request-gc"),dragAndDrop:(from,to,opts)=>page.locator(from).dragTo(to,opts),
                 keyboard:{
                     press:(key,opts)=>run("press",{...opts,key}),down:key=>run("keydown",{key}),up:key=>run("keyup",{key}),
@@ -314,6 +314,7 @@ function __browserAPI(host) {
                 },
                 touchscreen:{tap:(x,y)=>run("tap",{x,y})}
             }
+            const attachLocator=attachHandles(page,run,loc)
             routing(page,raw)
             const traffic=__chTraffic(page,raw)
             async function navigate(action,opts){

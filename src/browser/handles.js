@@ -1,0 +1,142 @@
+// The graph keeps repeated arguments and cycles intact. An object that
+// looks like a handle is still data unless this interpreter registered it.
+function __chHandles() {
+    const handles=new Map()
+    function decode(row,seen=[]){
+        switch(row[0]){
+            case "undefined":return undefined
+            case "link":return seen[row[1]]
+            case "date":return new Date(row[1])
+            case "url":return new URL(row[1])
+            case "regexp":return new RegExp(row[1],row[2])
+            case "number":return Number(row[1])
+            case "big":return BigInt(row[1])
+            case "error":return Object.assign(new Error(row[2]),{name:row[1],stack:row[3]})
+            case "bytes":return new Uint8Array(row[1])
+            case "object":case "list":{
+                const value=row[0]==="list"?[]:{}
+                seen.push(value)
+                for(const [key,entry] of row[1]){
+                    let item=decode(entry,seen)
+                    // Psychoscript data fields reject direct cycles.
+                    // Accessors preserve back-references inside this run.
+                    const descriptor=entry[0]==="link"?{get:()=>item,set:v=>{item=v}}:{value:item,writable:true}
+                    Object.defineProperty(value,key,{...descriptor,enumerable:true,configurable:true})
+                }
+                return value
+            }
+            default:return row[1]
+        }
+    }
+    function pack(value){
+        const seen=new Map(),refs=[]
+        function encode(v){
+            if(v===undefined)return ["undefined"]
+            if(typeof v==="number" && (!Number.isFinite(v)||Object.is(v,-0)))return ["number",Object.is(v,-0)?"-0":String(v)]
+            if(typeof v==="bigint")return ["big",String(v)]
+            if(typeof v==="function" || typeof v==="symbol")throw new TypeError("Unsupported evaluation argument")
+            if(v===null || typeof v!=="object")return ["value",v]
+            if(handles.has(v)){
+                const entry=handles.get(v)
+                if(entry.disposed)throw new Error("Handle disposed")
+                return ["ref",refs.push(entry.id)-1]
+            }
+            if(v instanceof Date)return ["date",v.toISOString()]
+            if(v instanceof URL)return ["url",v.href]
+            if(v instanceof RegExp)return ["regexp",v.source,v.flags]
+            if(v instanceof Uint8Array)return ["bytes",Array.from(v)]
+            if(seen.has(v))return ["link",seen.get(v)]
+            seen.set(v,seen.size)
+            return [Array.isArray(v)?"list":"object",Object.entries(v).map(([k,item])=>[k,encode(item)])]
+        }
+        return {arg:encode(value),handles:refs}
+    }
+    function attach(page,run,loc) {
+        function handle(row){
+            if(!row)return null
+            const target=[{by:"handle",value:row.id}]
+            const obj=row.element?loc(target):{}
+            const ref={id:row.id,disposed:false}
+            handles.set(obj,ref)
+            function alive(){if(ref.disposed)throw new Error("Handle disposed")}
+            Object.assign(obj,{
+                asElement:()=>row.element?obj:null,
+                async dispose(){
+                    if(ref.disposed)return
+                    ref.disposed=true
+                    if(!page.isClosed())await run("handle-dispose",{handle:row.id})
+                },
+                evaluate(fn,arg){alive();return evaluate(fn,arg,{handle:row.id})},
+                evaluateHandle(fn,arg){alive();return evaluate(fn,arg,{handle:row.id,remote:true})},
+                getProperty:name=>obj.evaluateHandle((value,key)=>value[key],name),
+                async getProperties(){
+                    alive()
+                    const entries=await run("handle-properties",{handle:row.id})
+                    return new Map(entries.map(([name,data])=>[name,handle(data)]))
+                },
+                async jsonValue(){
+                    alive()
+                    if(row.type==="undefined")return undefined
+                    if(row.type==="number" && typeof row.preview==="string")return Number(row.preview)
+                    if(row.type==="bigint")return BigInt(row.preview.slice(0,-1))
+                    return obj.evaluate(v=>v)
+                },
+                toString:()=>row.element?"JSHandle@node":row.preview==null?"JSHandle@"+row.type:"JSHandle:"+row.preview
+            })
+            if(row.element){
+                selectors(obj,selector=>obj.locator(selector))
+                obj.ownerFrame=async()=>page.mainFrame()
+                obj.contentFrame=async()=>await obj.evaluate(el=>el.localName==="iframe"||el.localName==="frame")?page.frameLocator(obj):null
+                obj.waitForElementState=async(state,opts)=>{
+                    if(state==="stable"){
+                        return obj.evaluate(async el=>{
+                            const pos=()=>JSON.stringify(el.getBoundingClientRect())
+                            let last=pos()
+                            while(el.isConnected){
+                                await new Promise(requestAnimationFrame)
+                                const current=pos()
+                                if(last===current)return
+                                last=current
+                            }
+                            throw new Error("Element detached")
+                        })
+                    }
+                    return obj.waitFor({...opts,state})
+                }
+            }
+            return obj
+        }
+        async function evaluate(fn,arg,opts={}){
+            const data={...opts,...pack(arg),code:typeof fn==="function"?fn.toString():String(fn),expression:typeof fn!=="function"}
+            const result=await run(opts.wait?"handle-wait":"handle-eval",data)
+            return opts.remote||opts.wait?handle(result):decode(result)
+        }
+        function selectors(owner,query){
+            owner.$=async selector=>handle(await query(selector).first()._run("handle-node",{optional:true}))
+            owner.$$=selector=>query(selector).elementHandles()
+            owner.$eval=async(selector,fn,arg,opts={})=>{
+                const target=query(selector)
+                return (opts.strict?target:target.first()).evaluate(fn,arg,opts)
+            }
+            owner.$$eval=(selector,fn,arg)=>query(selector).evaluateAll(fn,arg)
+            owner.waitForSelector=async(selector,opts={})=>{
+                const target=query(selector)
+                const item=opts.strict?target:target.first()
+                await item.waitFor(opts)
+                return ["hidden","detached"].includes(opts.state)?null:item.elementHandle(opts)
+            }
+        }
+        selectors(page,s=>page.locator(s))
+        page.evaluateHandle=(fn,arg)=>evaluate(fn,arg,{remote:true})
+        page.evaluate=(fn,arg)=>evaluate(fn,arg)
+        page.waitForFunction=(fn,arg,opts)=>evaluate(fn,arg,{...opts,wait:true})
+        return (locator,target)=>{
+            locator.elementHandle=async opts=>handle(await locator._run("handle-node",opts))
+            locator.elementHandles=async()=> (await locator._run("handle-nodes")).map(handle)
+            locator.evaluate=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target})
+            locator.evaluateHandle=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,remote:true})
+            locator.evaluateAll=(fn,arg)=>evaluate(fn,arg,{target,all:true})
+        }
+    }
+    return attach
+}

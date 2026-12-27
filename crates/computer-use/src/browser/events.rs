@@ -32,6 +32,7 @@ pub(super) struct Target {
     pub loaded: bool,
     pub ready: bool,
     pub worlds: HashMap<String, i64>,
+    pub handles: super::handles::Handles,
     pub cache: super::snapshot::Cache,
     pub input: super::input::Input,
     pub settings: super::settings::Settings,
@@ -128,6 +129,7 @@ impl State {
                     loaded: false,
                     ready: false,
                     worlds: HashMap::new(),
+                    handles: Default::default(),
                     cache: Default::default(),
                     input: Default::default(),
                     settings: Default::default(),
@@ -298,10 +300,12 @@ impl State {
                     }
                     "Runtime.executionContextsCleared" => {
                         t.worlds.clear();
+                        t.handles.clear(None);
                         return effects;
                     }
                     "Runtime.executionContextDestroyed" => {
                         t.worlds.retain(|_, id| p["executionContextId"] != *id);
+                        t.handles.clear(p["executionContextId"].as_i64());
                         return effects;
                     }
                     "Network.dataReceived"

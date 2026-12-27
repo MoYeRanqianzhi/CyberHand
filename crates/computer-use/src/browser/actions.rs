@@ -114,6 +114,9 @@ impl Browser {
             }
             _ => {
                 let mut page = self.page(Some(&tab))?;
+                if request.get("_script").is_some() {
+                    page.run = Some(super::callbacks::run_id(&request)?);
+                }
                 if let Some(frame) = request.get("frame")
                     && !action.starts_with("webmcp-")
                 {
@@ -243,6 +246,7 @@ impl Page<'_> {
                 let options: SnapshotOptions = serde_json::from_value(p.clone())?;
                 return Ok(serde_json::to_value(self.snapshot(options).await?)?);
             }
+            a if a.starts_with("handle-") => return Box::pin(self.handle(a, p)).await,
             "eval" => {
                 let code = text(p, "code")?;
                 if has_target || p.get("arg").is_some() || p["function"] == true {

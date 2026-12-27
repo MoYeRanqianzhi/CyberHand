@@ -182,6 +182,7 @@ impl<'b> Page<'b> {
             .unwrap_or_else(|| (self.session.clone(), self.id.clone()));
         Ok(Page {
             browser: self.browser,
+            run: self.run,
             id: owner,
             session,
             frame: Some(id.to_owned()),
@@ -206,11 +207,17 @@ impl<'b> Page<'b> {
             json!({"value":options}),
         ];
         for step in &mut steps {
-            if step["by"] == "ref" {
+            if step["by"] == "ref" || step["by"] == "handle" {
                 let name = step["value"]
                     .as_str()
                     .context("expected snapshot reference")?;
-                let backend = self.attached(|t| t.cache.reference(name))??;
+                let backend = if step["by"] == "handle" {
+                    let h = self.remote(name).await?;
+                    step["by"] = json!("ref");
+                    h.backend.context("expected an element handle")?
+                } else {
+                    self.attached(|t| t.cache.reference(name))??
+                };
                 let resolved=self.call("DOM.resolveNode",json!({"backendNodeId":backend,"executionContextId":world,"objectGroup":group.name})).await.context("stale element reference")?;
                 let object = resolved["object"]["objectId"]
                     .as_str()
@@ -220,12 +227,42 @@ impl<'b> Page<'b> {
             }
         }
         args[0] = json!({"value":steps});
-        let remote = operation == "node";
+        let remote = matches!(operation, "node" | "nodes");
         let response=self.call("Runtime.callFunctionOn",json!({
             "executionContextId":world, "functionDeclaration":QUERY,
             "arguments":args, "awaitPromise":true, "returnByValue":!remote, "objectGroup":group.name
         })).await?;
         if remote && response.get("exceptionDetails").is_none() {
+            if operation == "nodes" {
+                let id = &response["result"]["objectId"];
+                let result = self
+                    .call(
+                        "Runtime.getProperties",
+                        json!({"objectId":id,"ownProperties":true}),
+                    )
+                    .await?;
+                let mut nodes = Vec::new();
+                for pair in result["result"]
+                    .as_array()
+                    .context("expected element list")?
+                {
+                    if pair["value"]["subtype"] != "node" {
+                        continue;
+                    }
+                    ensure!(
+                        nodes.len() < 2048,
+                        "narrow the locator to at most 2048 elements"
+                    );
+                    let mut node = self
+                        .call(
+                            "DOM.describeNode",
+                            json!({"objectId":pair["value"]["objectId"],"depth":0}),
+                        )
+                        .await?;
+                    nodes.push(node["node"]["backendNodeId"].take());
+                }
+                return Ok(Value::Array(nodes));
+            }
             if response["result"]["subtype"] != "node" {
                 return Ok(json!({"retry":"No matching element"}));
             }

@@ -37,7 +37,11 @@ impl ScriptCommands {
             }
             s.targets
                 .iter_mut()
-                .flat_map(|t| t.routes.release(&t.session, run))
+                .flat_map(|t| {
+                    let mut effects = t.routes.release(&t.session, run);
+                    effects.extend(t.handles.release(&t.session, run));
+                    effects
+                })
                 .collect::<Vec<_>>()
         });
         for (session, method, params) in effects {

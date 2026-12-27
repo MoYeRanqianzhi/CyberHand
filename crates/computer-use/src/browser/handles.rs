@@ -1,0 +1,309 @@
+//! Remote objects remain in their original renderer and execution world.
+//! Scripts only see random capabilities. A DOM operation resolves the
+//! original backend node rather than executing the original selector again.
+use super::{
+    Page,
+    actions::{target, text},
+    events::Effect,
+    value,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub(super) struct Remote {
+    run: Uuid,
+    world: i64,
+    argument: Value,
+    pub backend: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct Handles {
+    objects: HashMap<Uuid, Remote>,
+    groups: HashSet<Uuid>,
+}
+
+impl Handles {
+    pub fn clear(&mut self, world: Option<i64>) {
+        self.objects
+            .retain(|_, r| world.is_some_and(|w| r.world != w))
+    }
+    pub fn release(&mut self, session: &str, run: Option<Uuid>) -> Vec<Effect> {
+        self.objects
+            .retain(|_, r| run.is_some_and(|id| r.run != id));
+        let mut commands = Vec::new();
+        self.groups.retain(|id| {
+            if run.is_some_and(|owner| owner != *id) {
+                return true;
+            }
+            commands.push((
+                session.to_owned(),
+                "Runtime.releaseObjectGroup",
+                json!({"objectGroup":id.to_string()}),
+            ));
+            false
+        });
+        commands
+    }
+}
+
+impl Page<'_> {
+    pub(super) async fn remote(&self, id: &str) -> Result<Remote> {
+        let id = Uuid::parse_str(id)?;
+        let remote = self
+            .attached(|t| t.handles.objects.get(&id).cloned())?
+            .filter(|r| Some(r.run) == self.run)
+            .context("handle disposed, document changed or wrong page")?;
+        ensure!(
+            self.world(true).await? == remote.world,
+            "handle belongs to a different frame"
+        );
+        Ok(remote)
+    }
+
+    async fn remember_remote(&self, run: Uuid, world: i64, data: &Value) -> Result<Value> {
+        let id = Uuid::new_v4();
+        let mut argument = json!({});
+        for key in ["objectId", "unserializableValue", "value"] {
+            if let Some(v) = data.get(key) {
+                argument[key] = v.clone();
+            }
+        }
+        let backend = if data["subtype"] == "node" {
+            let description = self
+                .call(
+                    "DOM.describeNode",
+                    json!({"objectId":data["objectId"],"depth":0}),
+                )
+                .await?;
+            let node = &description["node"];
+            if node["nodeType"] == 1 {
+                node["backendNodeId"].as_u64()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.browser.wire.state(|s| -> Result<_> {
+            let t = s
+                .targets
+                .iter_mut()
+                .find(|t| t.session == self.session)
+                .context("page closed")?;
+            ensure!(
+                t.worlds.values().any(|&n| n == world),
+                "handle document destroyed"
+            );
+            ensure!(t.handles.objects.len() < 4096, "dispose unused handles");
+            t.handles.objects.insert(
+                id,
+                Remote {
+                    run,
+                    world,
+                    backend,
+                    argument,
+                },
+            );
+            Ok(())
+        })?;
+        Ok(
+            json!({"id":id.to_string(),"element":backend.is_some(),"type":data.get("subtype").unwrap_or(&data["type"]),
+            "preview":data.get("unserializableValue").or_else(||data.get("value")).filter(|v|v.to_string().len()<=256)}),
+        )
+    }
+
+    async fn resolve_backend(&self, backend: &Value, world: i64, group: &str) -> Result<Value> {
+        let object = self
+            .call(
+                "DOM.resolveNode",
+                json!({"backendNodeId":backend,"executionContextId":world,"objectGroup":group}),
+            )
+            .await?;
+        Ok(object["object"].clone())
+    }
+
+    pub(super) async fn handle(&self, action: &str, p: &Value) -> Result<Value> {
+        let run = self.run.context("handles require a running script")?;
+        let group = run.to_string();
+        if action == "handle-dispose" {
+            let id = Uuid::parse_str(text(p, "handle")?)?;
+            let entry = self.browser.wire.state(|s| {
+                let handles = &mut s
+                    .targets
+                    .iter_mut()
+                    .find(|t| t.session == self.session)?
+                    .handles;
+                if handles.objects.get(&id)?.run != run {
+                    return None;
+                }
+                handles.objects.remove(&id)
+            });
+            if let Some(r) = entry
+                && let Some(object) = r.argument.get("objectId")
+            {
+                self.call("Runtime.releaseObject", json!({"objectId":object}))
+                    .await?;
+            }
+            return Ok(Value::Null);
+        }
+        let world = self.world(true).await?;
+        self.browser.wire.state(|s| -> Result<_> {
+            let t = s
+                .targets
+                .iter_mut()
+                .find(|t| t.session == self.session)
+                .context("page closed")?;
+            ensure!(
+                t.handles.groups.len() < 128 || t.handles.groups.contains(&run),
+                "too many handle owners"
+            );
+            t.handles.groups.insert(run);
+            Ok(())
+        })?;
+        let owner = if p.get("handle").is_some() {
+            Some(self.remote(text(p, "handle")?).await?)
+        } else {
+            None
+        };
+        if action == "handle-properties" {
+            let remote = owner.context("expected object handle")?;
+            let mut values = Vec::new();
+            if let Some(id) = remote.argument.get("objectId") {
+                let list = self
+                    .call(
+                        "Runtime.getProperties",
+                        json!({"objectId":id,"ownProperties":true,"generatePreview":false}),
+                    )
+                    .await?;
+                for pair in list["result"].as_array().context("expected properties")? {
+                    if pair["enumerable"] != true || pair.get("value").is_none() {
+                        continue;
+                    }
+                    let data = self.remember_remote(run, world, &pair["value"]).await?;
+                    values.push(json!([pair["name"], data]));
+                }
+            }
+            return Ok(Value::Array(values));
+        }
+        if matches!(action, "handle-node" | "handle-nodes") {
+            let locator = target(p)?;
+            if action == "handle-node" {
+                if p["optional"] == true && self.count(&locator).await? == 0 {
+                    return Ok(Value::Null);
+                }
+                let node = self.query(&locator, "node", p.clone()).await?;
+                let object = self
+                    .resolve_backend(&node["backendNodeId"], world, &group)
+                    .await?;
+                return self.remember_remote(run, world, &object).await;
+            }
+            let mut list = Vec::new();
+            for backend in self
+                .query(&locator, "nodes", p.clone())
+                .await?
+                .as_array()
+                .context("expected nodes")?
+            {
+                let object = self.resolve_backend(backend, world, &group).await?;
+                list.push(self.remember_remote(run, world, &object).await?);
+            }
+            return Ok(Value::Array(list));
+        }
+        ensure!(
+            matches!(action, "handle-eval" | "handle-wait"),
+            "unknown handle operation"
+        );
+        let mut args = vec![json!({"value":p["arg"]})];
+        for token in p["handles"].as_array().into_iter().flatten() {
+            args.push(
+                self.remote(token.as_str().context("expected handle token")?)
+                    .await?
+                    .argument,
+            )
+        }
+        let refs = args.len() - 1;
+        let prefix = if let Some(remote) = owner {
+            args.push(remote.argument);
+            "rest[refs],"
+        } else if p.get("target").is_some() {
+            let locator = target(p)?;
+            if p["all"] == true {
+                for backend in self
+                    .query(&locator, "nodes", p.clone())
+                    .await?
+                    .as_array()
+                    .context("expected nodes")?
+                {
+                    let node = self.resolve_backend(backend, world, &group).await?;
+                    args.push(json!({"objectId":node["objectId"]}));
+                }
+                "rest.slice(refs),"
+            } else {
+                let node = self.query(&locator, "node", p.clone()).await?;
+                let object = self
+                    .resolve_backend(&node["backendNodeId"], world, &group)
+                    .await?;
+                args.push(json!({"objectId":object["objectId"]}));
+                "rest[refs],"
+            }
+        } else {
+            ""
+        };
+        // Only the supplied function is source. Property names, values
+        // and handles are always separate protocol arguments, including
+        // when values contain quotes or reference an earlier object.
+        let code = text(p, "code")?;
+        let function = if p["expression"] == true {
+            format!("()=>({code}\n)")
+        } else {
+            code.to_owned()
+        };
+        let remote = p["remote"] == true || action == "handle-wait";
+        let output = if remote {
+            "result".to_owned()
+        } else {
+            format!("({})(result)", include_str!("return.js"))
+        };
+        let source = format!(
+            "async function(input,...rest){{ const refs={refs}; const arg=({})(input,rest); const result=await ({}\n)({prefix}arg); return {output}; }}",
+            include_str!("argument.js"),
+            function
+        );
+        let params = json!({"executionContextId":world,"functionDeclaration":source,"arguments":args,
+            "awaitPromise":true,"userGesture":true,"returnByValue":!remote,"objectGroup":group});
+        loop {
+            let response = self.call("Runtime.callFunctionOn", params.clone()).await?;
+            if !remote || response.get("exceptionDetails").is_some() {
+                return value(response);
+            }
+            let data = &response["result"];
+            if action == "handle-wait" {
+                let v = &data["value"];
+                if data["type"] == "undefined"
+                    || data["subtype"] == "null"
+                    || v == false
+                    || v == ""
+                    || v == 0
+                    || matches!(
+                        data["unserializableValue"].as_str(),
+                        Some("NaN" | "-0" | "0n")
+                    )
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        p["polling"].as_u64().unwrap_or(16).clamp(1, 60000),
+                    ))
+                    .await;
+                    continue;
+                }
+            }
+            if data.get("type").is_none() {
+                bail!("missing evaluation result")
+            }
+            return self.remember_remote(run, world, data).await;
+        }
+    }
+}
