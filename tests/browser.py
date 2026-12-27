@@ -3110,6 +3110,94 @@ def check_page_lifecycle(cli, tab):
     print("Page lifecycle, context event identities, console history and independent error handling passed.")
 
 
+class LocalProxy(BaseHTTPRequestHandler):
+    """Terminate the tunnel locally. No test proxy forwards any request."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def authorize(self):
+        auth = self.headers.get("Proxy-Authorization")
+        self.server.seen.append((self.command, self.path, auth))
+        if auth == self.server.auth:
+            return True
+        self.send_response(407)
+        self.send_header("Proxy-Authenticate", 'Basic realm="Fixture"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return False
+
+    def do_CONNECT(self):
+        if self.authorize():
+            self.send_response(200, "Established")
+            self.end_headers()
+            self.tunnel = self.path
+
+    def do_GET(self):
+        if getattr(self, "tunnel", None):
+            self.server.origins.append((self.path, self.headers.get("Proxy-Authorization")))
+        elif not self.authorize():
+            return
+        if self.path.endswith("/direct"):
+            self.send_response(302)
+            self.send_header("Location", self.server.origin + "/headers")
+            body = b""
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            body = self.server.reply
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def start_proxy(server, origin, reply=b"proxied"):
+    server.auth = "Basic " + base64.b64encode(b"example:private-test").decode()
+    server.origin, server.reply = origin, reply
+    server.seen, server.origins = [], []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return {"server": f"127.0.0.1:{server.server_port}", "username": "example",
+            "password": "private-test", "bypass": " .local.invalid, 127.0.0.1 "}
+
+
+def check_api_proxy(cli, root, origin):
+    with ThreadingHTTPServer(("127.0.0.1", 0), LocalProxy) as server:
+        proxy = start_proxy(server, origin)
+        try:
+            result = cli("run-code", """async p=>{
+                const api=await request.newContext({proxy:args.proxy,timeout:5000})
+                const recording=await api.tracing.startHar("proxy.har")
+                const remote="http://api.invalid"
+                const a=await api.get(remote+"/first")
+                const b=await api.get(remote+"/direct")
+                const c=await api.get(args.origin+"/cross")
+                const d=await api.get(remote+"/last")
+                await recording.dispose()
+                const answer=[a.url(),await b.json(),c.url(),await c.text(),d.timing().connectStart]
+                await api.dispose()
+                const denied=await request.newContext({proxy:{server:args.proxy.server},timeout:5000})
+                let failed=false
+                try{await denied.get(args.origin+"/headers")}catch{failed=true}
+                await denied.dispose()
+                return [...answer,failed]
+            }""", "--arg=" + json.dumps({"proxy": proxy, "origin": origin}), "--browser-root=.")["result"]
+            assert result[0] == "http://api.invalid/first", result
+            headers = {k.lower(): v for k, v in result[1].items()}
+            assert headers["host"] == origin.split("//")[1] and "proxy-authorization" not in headers, result
+            assert result[2:] == [origin.replace("127.0.0.1", "localhost") + "/headers", "proxied", -1, True], result
+            host = origin.split("//")[1]
+            assert server.seen == [("CONNECT", "api.invalid:80", server.auth),
+                                   ("CONNECT", host.replace("127.0.0.1", "localhost"), server.auth),
+                                   ("CONNECT", host, None)], server.seen
+            assert server.origins == [(p, None) for p in ["/first", "/direct", "/headers", "/last"]], server.origins
+            har = (root / "proxy.har").read_bytes().lower()
+            assert b"proxy-authorization" not in har and b"private-test" not in har and server.auth.lower().encode() not in har
+        finally:
+            server.shutdown()
+    print("Authenticated CONNECT, redirect routing, pooled reuse and credential isolation passed.")
+
+
 def check_request_timing(cli, origin):
     """Check live DNS and connection timings, then reuse the same HTTP socket."""
     data=cli("""
@@ -4478,6 +4566,7 @@ def check(folder, binary, server, engine=None):
                 check_origin_storage(cli, a["tab"], engine)
             return
         check_request_timing(cli, origin)
+        check_api_proxy(cli, root, origin)
         check_http_headers(cli,root,origin)
         standalone=cli("""
             const api=await request.newContext({baseURL:args.origin,extraHTTPHeaders:{"x-context":"api"}})

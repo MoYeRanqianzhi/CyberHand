@@ -1,6 +1,8 @@
 //! Observe the actual connection used by Hyper. Looking up a hostname
 //! again after a request can give a different address, and a second TLS
 //! handshake would not describe a pooled or resumed connection.
+use crate::browser::Proxy;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::future::BoxFuture;
 use hyper::{
     Uri,
@@ -11,6 +13,7 @@ use hyper_util::{
     client::legacy::connect::{
         Connected, Connection, HttpConnector, HttpInfo,
         dns::{GaiAddrs, GaiResolver, Name},
+        proxy::{SocksV4, SocksV5, Tunnel},
     },
     rt::TokioIo,
 };
@@ -78,9 +81,58 @@ impl Service<Uri> for Dial {
     }
 }
 
+// Route the raw socket before applying the destination TLS handshake.
+// An HTTPS proxy has its own independent handshake. CONNECT credentials
+// disappear at the end of the tunnel negotiation, even for HTTP targets.
+struct Route {
+    dial: Dial,
+    proxy: Option<Arc<Proxy>>,
+    tls: Arc<rustls::ClientConfig>,
+}
+
+impl Service<Uri> for Route {
+    type Response = MaybeHttpsStream<Socket>;
+    type Error = Error;
+    type Future = BoxFuture<'static, Result<Self::Response, Error>>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let mut dial = self.dial.clone();
+        let proxy = self.proxy.clone();
+        let tls = self.tls.clone();
+        Box::pin(async move {
+            let Some(proxy) = proxy.filter(|p| !p.bypasses(uri.host().unwrap_or_default())) else {
+                return Ok(MaybeHttpsStream::Http(dial.call(uri).await?));
+            };
+            let server: Uri = proxy.server.parse()?;
+            match server.scheme_str() {
+                Some("socks4") => {
+                    let mut socks = SocksV4::new(server, dial).local_dns(false);
+                    Ok(MaybeHttpsStream::Http(socks.call(uri).await?))
+                }
+                Some("socks5") => {
+                    let mut socks = SocksV5::new(server, dial).local_dns(false);
+                    Ok(MaybeHttpsStream::Http(socks.call(uri).await?))
+                }
+                _ => {
+                    let mut tunnel = Tunnel::new(server, HttpsConnector::from((dial, tls)));
+                    if let Some(user) = &proxy.username {
+                        let password = proxy.password.as_deref().unwrap_or_default();
+                        let auth = STANDARD.encode(format!("{user}:{password}"));
+                        tunnel = tunnel.with_auth(format!("Basic {auth}").parse()?);
+                    }
+                    Ok(tunnel.call(uri).await?)
+                }
+            }
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::browser) struct Connector {
     tls: Arc<rustls::ClientConfig>,
+    proxy: Option<Arc<Proxy>>,
     pub(super) names: Arc<super::headers::Spellings>,
 }
 
@@ -90,15 +142,21 @@ impl Connector {
         // without mutating the host application's process-wide default.
         #[allow(deprecated, reason = "ring is bundled for both transports")]
         let provider = rustls::crypto::ring::default_provider();
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .expect("supported TLS versions")
             .with_webpki_roots()
             .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Self {
             tls: Arc::new(config),
+            proxy: None,
             names: Default::default(),
         }
+    }
+    pub(super) fn with_proxy(mut self, proxy: Option<Arc<Proxy>>) -> Self {
+        self.proxy = proxy;
+        self
     }
 }
 
@@ -150,7 +208,7 @@ impl Clone for HeaderNames {
 }
 
 struct HttpIo {
-    socket: TokioIo<MaybeHttpsStream<Socket>>,
+    socket: TokioIo<MaybeHttpsStream<MaybeHttpsStream<Socket>>>,
     incoming: super::headers::Incoming,
     outgoing: super::headers::Outgoing,
     meta: Arc<ConnectedAt>,
@@ -203,7 +261,12 @@ impl Service<Uri> for Connector {
     }
     fn call(&mut self, uri: Uri) -> Self::Future {
         let phases = Arc::new(Phases::default());
-        let mut connector = HttpsConnector::from((Dial(phases.clone()), self.tls.clone()));
+        let route = Route {
+            dial: Dial(phases.clone()),
+            proxy: self.proxy.clone(),
+            tls: self.tls.clone(),
+        };
+        let mut connector = HttpsConnector::from((route, self.tls.clone()));
         let names = self.names.clone();
         let connect = connector.call(uri);
         Box::pin(async move {
@@ -341,12 +404,71 @@ impl Hop {
 mod tests {
     use super::*;
     use rustls::pki_types::PrivatePkcs8KeyDer;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    #[tokio::test]
+    async fn socks_resolves_the_destination_at_the_proxy() {
+        // Use a reserved name. A local resolver could never produce the
+        // domain request that this peer expects on either protocol.
+        for version in [4, 5] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = std::thread::spawn(move || {
+                let (mut io, _) = listener.accept().unwrap();
+                io.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let receive = |io: &mut std::net::TcpStream, expected: &[u8]| {
+                    let mut bytes = vec![0; expected.len()];
+                    io.read_exact(&mut bytes).unwrap();
+                    assert_eq!(bytes, expected);
+                };
+                if version == 5 {
+                    receive(&mut io, &[5, 1, 0]);
+                    io.write_all(&[5, 0]).unwrap();
+                    receive(&mut io, b"\x05\x01\x00\x03\x0bapi.invalid\x00\x50");
+                    io.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).unwrap();
+                } else {
+                    receive(
+                        &mut io,
+                        b"\x04\x01\x00\x50\x00\x00\x00\xff\x00api.invalid\x00",
+                    );
+                    io.write_all(&[0, 90, 0, 80, 127, 0, 0, 1]).unwrap();
+                }
+                let mut io = BufReader::new(io);
+                let mut line = String::new();
+                io.read_line(&mut line).unwrap();
+                assert_eq!(line, "GET /test HTTP/1.1\r\n");
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(io.read_line(&mut line).unwrap() > 0);
+                }
+                io.get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .unwrap();
+            });
+            let mut api = super::super::ApiRequestContext::new(
+                json!({"proxy":{"server": format!("socks{version}://{address}")}}),
+            )
+            .unwrap();
+            let res = api
+                .fetch("http://api.invalid/test", &json!({"timeout":5000}))
+                .await
+                .unwrap();
+            assert_eq!(res.body, b"ok");
+            assert_eq!(res.server_addr, Some(address));
+            peer.join().unwrap();
+        }
+    }
 
     /// A private CA is trusted only by this test client. Use the real
     /// connector, including certificate verification and socket reuse.
     #[tokio::test]
     async fn tls_peer_and_timings_follow_the_selected_socket() {
+        check_tls(false).await;
+        check_tls(true).await;
+    }
+
+    async fn check_tls(tunnel: bool) {
         let keys = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
         params.distinguished_name = rcgen::DistinguishedName::new();
@@ -356,7 +478,7 @@ mod tests {
         let cert = params.self_signed(&keys).unwrap();
         #[allow(deprecated, reason = "test the bundled provider")]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+        let mut config = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
@@ -367,11 +489,15 @@ mod tests {
             .unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
-        let client = rustls::ClientConfig::builder_with_provider(provider)
+        let mut client = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
+        client
+            .alpn_protocols
+            .clone_from(&Connector::new().tls.alpn_protocols);
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -379,7 +505,35 @@ mod tests {
             socket
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
-            let conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let config = Arc::new(config);
+            let conn = rustls::ServerConnection::new(config.clone()).unwrap();
+            // Run a second independent TLS handshake inside a real
+            // CONNECT tunnel. Never attempt a connection to port 443.
+            trait SocketIo: Read + Write {}
+            impl<T: Read + Write> SocketIo for T {}
+            let socket: Box<dyn SocketIo> = if tunnel {
+                let outer = rustls::ServerConnection::new(config).unwrap();
+                let mut stream = BufReader::new(rustls::StreamOwned::new(outer, socket));
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                assert_eq!(line, "CONNECT localhost:443 HTTP/1.1\r\n");
+                assert_eq!(
+                    stream.get_ref().conn.alpn_protocol(),
+                    Some(&b"http/1.1"[..])
+                );
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).unwrap() > 0);
+                }
+                stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+                    .unwrap();
+                stream.get_mut().flush().unwrap();
+                Box::new(stream.into_inner())
+            } else {
+                Box::new(socket)
+            };
             let mut io = BufReader::new(rustls::StreamOwned::new(conn, socket));
             for _ in 0..2 {
                 loop {
@@ -398,9 +552,23 @@ mod tests {
         let mut api = super::super::ApiRequestContext::new(json!({})).unwrap();
         api.client = super::super::Transport::new(Connector {
             tls: Arc::new(client),
+            proxy: tunnel.then(|| {
+                Arc::new(
+                    Proxy::new(
+                        &format!("https://localhost:{}", address.port()),
+                        "",
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                )
+            }),
             names: Default::default(),
         });
-        let url = format!("https://localhost:{}/", address.port());
+        let url = format!(
+            "https://localhost:{}/",
+            if tunnel { 443 } else { address.port() }
+        );
         for i in 0..2 {
             let r = api.fetch(&url, &json!({"timeout":5000})).await.unwrap();
             assert_eq!(r.server_addr, Some(address));

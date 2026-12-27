@@ -814,7 +814,9 @@ await page.reload()
 
 处理器抛出异常时，注册这条规则的页面或上下文会收到 `error` 事件。尚未决定如何处理的请求会中止。已经回复或传给下一条规则的请求保留先前的决定。没有错误监听器时异常会传回脚本。
 
-脚本结束或中断时释放脚本回调和响应。单次 API 响应正文最多 16 MiB，一次运行保留的响应合计最多 32 MiB。批量请求时及时调用 `response.dispose()`。请求检查 TLS 证书，暂不支持 API 代理或通过标签扩展访问整个浏览器的 Cookie。
+脚本结束或中断时释放脚本回调和响应。单次 API 响应正文最多 16 MiB，一次运行保留的响应合计最多 32 MiB。批量请求时及时调用 `response.dispose()`。请求默认检查 TLS 证书。标签扩展无法访问整个浏览器的 Cookie。
+
+`request.newContext({proxy: {server: "localhost:3128", bypass: "localhost,.example.test"}})` 支持 HTTP、HTTPS、SOCKS4 和 SOCKS5。省略协议时使用 HTTP。HTTP 和 HTTPS 代理使用 CONNECT，可在代理对象上分别指定 `username` 和 `password`。SOCKS 代理在代理端解析目标域名。每次重定向都按新主机检查直连列表，域名规则同时匹配该域名及其子域。连接代理失败时请求会报错。
 
 ### WebSocket
 

@@ -285,10 +285,12 @@ impl ApiRequestContext {
             .get("baseURL")
             .map(|v| origin(v.as_str().context("invalid baseURL")?))
             .transpose()?;
-        ensure!(
-            options.get("proxy").is_none(),
-            "an API request proxy is not configured for this transport"
-        );
+        let proxy = options
+            .get("proxy")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .map(Arc::new);
         let mut jar = Jar::default();
         let mut origins = json!([]);
         if let Some(state) = options.get("storageState") {
@@ -303,7 +305,7 @@ impl ApiRequestContext {
             }
         }
         Ok(Self {
-            client: Transport::new(Connector::new()),
+            client: Transport::new(Connector::new().with_proxy(proxy)),
             options,
             base,
             jar,
