@@ -191,6 +191,7 @@ fn positionals(action: &str) -> &'static [&'static str] {
         "drag" => &["target", "to"],
         "eval" => &["code", "target"],
         "run-code" | "wait-for-function" | "add-init-script" => &["code"],
+        "remove-init-script" => &["identifier"],
         "set-content" => &["html"],
         "find" => &["query"],
         "wait-for" | "type" | "insert-text" | "dialog-accept" => &["text"],
@@ -416,7 +417,11 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
                 }] = serde_json::from_slice(&read(path)?)?;
                 p.as_object_mut().unwrap().remove("filename");
             }
-            "run-code" => {
+            "run-code" | "add-init-script" => {
+                ensure!(
+                    p.get("code").is_none(),
+                    "supply either a file or inline code"
+                );
                 p["code"] = json!(String::from_utf8(read(path)?)?);
                 p.as_object_mut().unwrap().remove("filename");
             }

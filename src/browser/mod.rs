@@ -260,7 +260,9 @@ impl Pool {
         access: Access,
         p: Value,
     ) -> Result<Value> {
-        self.transfer(home, owner, access, p, None).await
+        // A transfer can include browser startup, context creation and
+        // a page operation. Keep that state off the caller's async stack.
+        Box::pin(self.transfer(home, owner, access, p, None)).await
     }
 
     async fn transfer(
@@ -344,9 +346,9 @@ impl Pool {
             }
             let label = format!("{} · {name}", owner.label);
             let mut browser = if action == "attach" {
-                attach(&profile, &label, &p, access).await?
+                Box::pin(attach(&profile, &label, &p, access)).await?
             } else {
-                Browser::launch(profile.launch.clone()).await?
+                Box::pin(Browser::launch(profile.launch.clone())).await?
             };
             let initial=async {
                 profile.configure(&mut browser,None).await?;

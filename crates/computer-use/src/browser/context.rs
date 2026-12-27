@@ -14,14 +14,12 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(super) struct Defaults {
     commands: BTreeMap<&'static str, Value>,
-    scripts: Vec<Value>,
     settings: Settings,
     pub routes: super::route::Routes,
     pub http: Option<super::request::Transport>,
 }
 
 const HEADERS: &str = "Network.setExtraHTTPHeaders";
-const INIT: &str = "Page.addScriptToEvaluateOnNewDocument";
 
 fn applicable(kind: &str, method: &str) -> bool {
     match kind {
@@ -63,11 +61,6 @@ impl Defaults {
             enable("Fetch.enable", target.routes.enable());
             enable("Network.setCacheDisabled", json!({"cacheDisabled":true}));
         }
-        if applicable(&target.info.kind, INIT) {
-            for script in &self.scripts {
-                enable(INIT, script.clone());
-            }
-        }
     }
 }
 
@@ -87,7 +80,6 @@ fn merge_headers(base: &Value, page: &Value) -> Value {
 impl Settings {
     fn configure(&mut self, action: &str, p: &Value) -> Result<Vec<(&'static str, Value)>> {
         let command = match action {
-            "add-init-script" => (INIT, json!({"source":text(p,"code")?})),
             "resize" => {
                 let w = number(p, "width")?;
                 let h = number(p, "height")?;
@@ -259,20 +251,6 @@ impl Browser {
                 let commands = defaults.settings.configure(action, p)?;
                 for (method, params) in commands {
                     match method {
-                        INIT => {
-                            ensure!(
-                                defaults.scripts.len() < 64
-                                    && defaults
-                                        .scripts
-                                        .iter()
-                                        .map(|v| v["source"].as_str().unwrap().len())
-                                        .sum::<usize>()
-                                        + params["source"].as_str().unwrap().len()
-                                        <= 4 << 20,
-                                "too many context initialization scripts"
-                            );
-                            defaults.scripts.push(params.clone());
-                        }
                         "Emulation.clearGeolocationOverride" => {
                             defaults.commands.remove("Emulation.setGeolocationOverride");
                         }
@@ -317,13 +295,9 @@ impl Browser {
             }
             Ok(calls)
         })?;
-        let mut result = Value::Null;
         for (session, method, params) in effects {
-            let reply = self.wire.call(&session, method, params).await?;
-            if !wide && method == INIT {
-                result = reply
-            }
+            self.wire.call(&session, method, params).await?;
         }
-        Ok(result)
+        Ok(Value::Null)
     }
 }

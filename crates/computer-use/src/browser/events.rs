@@ -55,6 +55,7 @@ pub(super) struct State {
     pub targets: Vec<Target>,
     pub owned: bool,
     pub defaults: HashMap<String, super::context::Defaults>,
+    pub scripts: Vec<super::init::Registration>,
     pub sequence: u64,
     pub traffic: super::network::Traffic,
     pub downloads: Vec<super::download::Item>,
@@ -200,6 +201,7 @@ impl State {
                     }
                 }
                 self.targets.retain(|t| !retired.contains(&t.session));
+                self.retire_scripts(&retired);
                 self.traffic.remove(&retired);
                 self.history
                     .retain(|(_, e)| !retired.iter().any(|s| e["sessionId"] == *s));

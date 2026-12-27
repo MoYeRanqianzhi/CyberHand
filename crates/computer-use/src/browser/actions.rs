@@ -61,8 +61,10 @@ impl Browser {
             {
                 Box::pin(self.context_storage(&tab, &action, &request)).await?
             }
+            "add-init-script" | "remove-init-script" => {
+                Box::pin(self.init_script(&tab, &request)).await?
+            }
             "resize"
-            | "add-init-script"
             | "emulate-media"
             | "set-media"
             | "clear-media"
@@ -282,14 +284,6 @@ impl Page<'_> {
                         .await;
                 }
                 return self.evaluate(code).await;
-            }
-            "remove-init-script" => {
-                return self
-                    .call(
-                        "Page.removeScriptToEvaluateOnNewDocument",
-                        json!({"identifier":text(p,"id")?}),
-                    )
-                    .await;
             }
             "add-script" | "add-style" => {
                 let script = action == "add-script";

@@ -8,6 +8,12 @@ function __browserAPI(host) {
     const source = fn => typeof fn === "function" ? fn.toString() : String(fn)
     const attachHandles=__chHandles()
     const init = (fn,arg) => typeof fn === "function" ? "(" + source(fn) + ")(" + JSON.stringify(arg ?? null) + ")" : fn.content ?? String(fn)
+    async function addInit(raw,fn,arg) {
+        const input=fn?.path===undefined?{code:init(fn,arg)}:{filename:fn.path}
+        const {identifier}=await raw("add-init-script",input)
+        let removal
+        return {dispose:()=>removal??=raw("remove-init-script",{identifier})}
+    }
     const sessions = new Map()
     let nextContext = 0
     let nextSession = 0
@@ -166,7 +172,7 @@ function __browserAPI(host) {
                 setExtraHTTPHeaders:headers=>wide("set-headers",{headers}),
                 setOffline:offline=>wide("network-state-set",{state:offline?"offline":"online"}),
                 setGeolocation:geo=>wide(geo?"set-geolocation":"clear-geolocation",geo||{}),
-                addInitScript:(fn,arg)=>wide("add-init-script",{code:init(fn,arg)}),
+                addInitScript:(fn,arg)=>addInit(wide,fn,arg),
                 _options:options
             }
             ctx.request=__chRequestContext(wide,ctx)
@@ -302,7 +308,7 @@ function __browserAPI(host) {
                 _resolveFrame:state.tree.get,_worker:state.tree.byWorker,
                 _contentFrame:async target=>state.tree.get(await run("content-frame",{target})),
                 addScriptTag:opts=>run("add-script",opts),addStyleTag:opts=>run("add-style",opts),
-                addInitScript:(fn,arg)=>run("add-init-script",{code:init(fn,arg)}),
+                addInitScript:(fn,arg)=>addInit(run,fn,arg),
                 setDefaultTimeout(ms){state.timeout=ms},setDefaultNavigationTimeout(ms){state.navigationTimeout=ms},
                 async setViewportSize(size){await run("resize",size);state.viewport=size},
                 viewportSize:()=>state.viewport ?? null,emulateMedia:opts=>run("emulate-media",opts),

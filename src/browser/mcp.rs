@@ -746,9 +746,11 @@ impl Gateway {
                     .await?;
             }
         }
-        let mut answer = self
-            .pool
-            .transfer(&self.home, owner, Access::HostTool, p, transfer)
+        let mut answer =
+            Box::pin(
+                self.pool
+                    .transfer(&self.home, owner, Access::HostTool, p, transfer),
+            )
             .await?;
         if let Some(path) = out {
             command::deliver(&mut answer, Some(&path), &action, false)?;

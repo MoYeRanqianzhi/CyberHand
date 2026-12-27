@@ -20,6 +20,7 @@ mod download;
 mod events;
 mod extension;
 mod handles;
+mod init;
 mod input;
 mod launch;
 mod locator;
@@ -292,6 +293,7 @@ impl Browser {
         self.wire.state(|s| {
             s.forget_downloads(id);
             s.defaults.remove(id);
+            s.forget_scripts(id);
         });
         self.download_dirs.remove(id);
         self.contexts.remove(name);

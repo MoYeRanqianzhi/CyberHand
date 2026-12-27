@@ -17,9 +17,10 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+use uuid::Uuid;
 
 type Response = oneshot::Sender<Result<Value>>;
-type Command = (Value, Option<Response>);
+type Command = (Value, Option<Response>, Option<Uuid>);
 
 #[derive(Clone)]
 pub(super) struct Wire {
@@ -79,10 +80,38 @@ impl Wire {
         }
     }
 
-    pub async fn call(&self, session: &str, method: &str, params: Value) -> Result<Value> {
+    pub fn call<'a>(
+        &'a self,
+        session: &'a str,
+        method: &'a str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value>> + 'a {
+        self.request(session, method, params, None)
+    }
+
+    // The reader must retain the registration even if the caller stops
+    // waiting before the renderer sends its generated script identifier.
+    pub async fn install(&self, session: &str, id: Uuid, params: Value) -> Result<()> {
+        let reply = self
+            .request(session, super::init::ADD, params, Some(id))
+            .await?;
+        ensure!(
+            reply["identifier"].is_string(),
+            "missing initialization script receipt"
+        );
+        Ok(())
+    }
+
+    async fn request(
+        &self,
+        session: &str,
+        method: &str,
+        params: Value,
+        script: Option<Uuid>,
+    ) -> Result<Value> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send((message(session, method, params), Some(reply)))
+            .send((message(session, method, params), Some(reply), script))
             .await
             .map_err(|_| self.disconnected())?;
         timeout(Duration::from_secs(60), rx)
@@ -95,7 +124,9 @@ impl Wire {
     // Cleanup may run from Drop on a cancelled future. Never issue an
     // operation on the newly selected page in place of its old session.
     pub fn release(&self, session: &str, method: &str, params: Value) {
-        let _ = self.tx.try_send((message(session, method, params), None));
+        let _ = self
+            .tx
+            .try_send((message(session, method, params), None, None));
     }
 }
 
@@ -107,6 +138,7 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<()> {
     let mut sequence = 0u64;
     let mut pending = HashMap::<u64, Response>::new();
+    let mut scripts = HashMap::<u64, (String, Uuid)>::new();
     // Unsolicited attachments do not have a waiting caller. Track
     // initialization replies here so a first navigation can wait for
     // installation without blocking the reader on its own response.
@@ -131,6 +163,11 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                 };
                 let mut data: Value = serde_json::from_str(&text).context("invalid browser message")?;
                 if let Some(id) = data["id"].as_u64() {
+                    if let Some((session,key))=scripts.remove(&id)
+                        && let Some(native)=data["result"]["identifier"].as_str()
+                        && let Some((sid,method,params))=state.lock().unwrap().script_ready(&session,key,native) {
+                        commands.push((message(&sid,method,params),None,None));
+                    }
                     if let Some((session,method))=initializing.remove(&id) {
                         if let Some(t)=state.lock().unwrap().targets.iter_mut().find(|t|t.session==session){
                             t.initializing-=1;
@@ -151,18 +188,26 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                     let mut shared=state.lock().unwrap();
                     let attaching=data["method"]=="Target.attachedToTarget";
                     let detaching=data["method"]=="Target.detachedFromTarget";
+                    let attached=attaching.then(||data["params"]["sessionId"].as_str().unwrap_or_default().to_owned());
                     let effects=shared.event(data);
                     if detaching {
                         initializing.retain(|_,(sid,_)|shared.find(sid).is_some());
+                        scripts.retain(|_,(sid,_)|shared.find(sid).is_some());
                     }
-                    for (session, method, params) in effects {
-                        if attaching && (method=="Page.addScriptToEvaluateOnNewDocument" || method=="Fetch.enable" ||
+                    let mut effects:Vec<_>=effects.into_iter().map(|e|(e,None)).collect();
+                    if let Some(sid)=attached{
+                        let index=effects.iter().position(|((_,method,_),_)|*method=="Runtime.runIfWaitingForDebugger").unwrap_or(effects.len());
+                        let init=shared.inherited_scripts(&sid).into_iter().map(|(key,params)|((sid.clone(),super::init::ADD,params),Some(key)));
+                        effects.splice(index..index,init);
+                    }
+                    for ((session, method, params),script) in effects {
+                        if attaching && (script.is_some() || method=="Fetch.enable" ||
                                 method.starts_with("Emulation.") || method=="Network.setExtraHTTPHeaders" || method=="Page.setBypassCSP")
                             && let Some(t)=shared.targets.iter_mut().find(|t| t.session==session && t.info.kind=="page"){
                             t.initializing+=1;
                             initializing.insert(sequence+commands.len() as u64,(session.clone(),method));
                         }
-                        commands.push((message(&session, method, params), None));
+                        commands.push((message(&session, method, params), None,script));
                     }
                     update.send_modify(|v| *v = v.wrapping_add(1));
                 }
@@ -171,7 +216,7 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
         if commands.is_empty() {
             continue;
         }
-        for (mut command, reply) in commands {
+        for (mut command, reply, script) in commands {
             // Never deliver a queued input after its owner was cancelled.
             if let Some(reply) = reply {
                 if reply.is_closed() {
@@ -182,6 +227,12 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                     ensure!(pending.len() < 128, "too many pending browser requests");
                 }
                 pending.insert(sequence, reply);
+            }
+            if let Some(id) = script {
+                scripts.insert(
+                    sequence,
+                    (command["sessionId"].as_str().unwrap().to_owned(), id),
+                );
             }
             command["id"] = json!(sequence);
             sequence = sequence

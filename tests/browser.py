@@ -433,7 +433,7 @@ def check(folder, binary, server):
         inheritance = cli("run-code", """async page=>{
             await page.title()
             const ctx=await browser.newContext({viewport:{width:657,height:499},extraHTTPHeaders:{"X-A":"original"}})
-            await ctx.addInitScript(name=>{window.seed=name},"early")
+            const init=await ctx.addInitScript(name=>{window.seed=name},"early")
             await ctx.setExtraHTTPHeaders({"X-A":"ctx","X-B":"shared"})
             if(ctx.pages().length!==0)throw Error("unexpected placeholder tab")
             const created=ctx.waitForEvent("page",{timeout:3000})
@@ -456,12 +456,37 @@ def check(folder, binary, server):
             const d=await fetchHeaders(child)
             const read=p=>p.evaluate(()=>[window.first[0],window.early])
             const r=[a["x-a"],a["x-b"],c["x-a"],d["x-a"],await read(p),await read(b),await read(child),await read(page)]
+            const local=await p.addInitScript(()=>window.localSeed="only here")
+            const address=new URL(p.url())
+            address.hostname="localhost"
+            await p.evaluate(src=>new Promise(done=>{
+                const f=document.createElement("iframe")
+                f.name="nested"
+                f.onload=()=>done(true)
+                f.src=src
+                document.body.append(f)
+            }),address.href)
+            const nested=p.frame("nested")
+            const seeds=target=>target.evaluate(()=>[window.early,window.localSeed??null])
+            r.push(await seeds(nested))
+            await init.dispose()
+            await init.dispose()
+            r.push(await seeds(nested))
+            await nested.goto(address.origin+"/second")
+            r.push(await seeds(nested))
+            await b.reload()
+            await child.reload()
+            r.push(await seeds(b),await seeds(child))
+            await local.dispose()
+            await p.reload()
+            r.push(await seeds(p),await seeds(await ctx.newPage("/after")))
             await ctx.close()
             await page.bringToFront()
             return r
         }""")["result"]
-        assert inheritance==["local","shared","changed","changed",[657,"early"],[657,"early"],[657,"early"],[877,None]],inheritance
-        print("Context overrides, first document scripts and popup inheritance passed.")
+        assert inheritance==["local","shared","changed","changed",[657,"early"],[657,"early"],[657,"early"],[877,None],
+                             ["early","only here"],["early","only here"],[None,"only here"]]+[[None,None]]*4,inheritance
+        print("Context overrides, first document scripts, popup inheritance and disposal passed.")
         rules=cli("run-code", """async page=>{
             const ctx=await browser.newContext()
             let count=0

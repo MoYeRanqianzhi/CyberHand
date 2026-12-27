@@ -106,7 +106,21 @@ pub(crate) fn prepare(
     });
     if let Some(name) = name {
         let path = name.as_str().context("expected file name")?;
-        if action == "state-load" || action == "route-from-har" {
+        if action == "add-init-script" {
+            ensure!(
+                p.get("code").is_none(),
+                "supply either a file or inline code"
+            );
+            let (_, file) = files::browser_input(root, access, path)?;
+            let mut source = String::new();
+            file.take((4 << 20) + 1).read_to_string(&mut source)?;
+            ensure!(
+                source.len() <= 4 << 20,
+                "initialization script exceeds 4 MiB"
+            );
+            p["code"] = json!(source);
+            p.as_object_mut().unwrap().remove("filename");
+        } else if action == "state-load" || action == "route-from-har" {
             let (_, file) = files::browser_input(root, access, path)?;
             ensure!(file.metadata()?.len() <= 16 << 20, "state file too large");
             p[if action == "state-load" {
