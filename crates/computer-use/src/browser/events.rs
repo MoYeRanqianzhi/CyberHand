@@ -76,6 +76,7 @@ pub(super) struct State {
     // A socket on localhost can still be a forward to another machine.
     // Only the host can opt an attached browser into native file paths.
     pub local_files: bool,
+    pub default_downloads: bool,
     pub cdp_contexts: std::collections::HashSet<String>,
     pub sessions: super::session::Sessions,
     pub owned: bool,

@@ -75,7 +75,7 @@ pub use download::Download;
 pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};
 pub use har::{HarArchive, HarContent, HarFilter, HarMode, HarOptions, read_har};
-pub use launch::{Engine, Launch};
+pub use launch::{ArtifactDirectories, Engine, Launch};
 pub use locator::{Locator, NormalizedLocator};
 pub use network::har::HarRecording;
 pub use observe::{BrowserEvent, EventBatch};
@@ -129,7 +129,8 @@ pub struct Browser {
     extension: Option<Extension>,
     // Present only on a suspended script command's private browser view.
     locator_checks: Option<std::sync::Arc<callbacks::LocatorChecks>>,
-    download_dirs: BTreeMap<String, std::sync::Arc<tempfile::TempDir>>,
+    download_dirs: BTreeMap<String, std::sync::Arc<download::Directory>>,
+    artifacts: ArtifactDirectories,
 }
 
 impl Browser {
@@ -218,6 +219,7 @@ impl Browser {
         };
         browser.wire.state(|s| s.engine = options.browser);
         browser.process = Some(process);
+        browser.artifacts = options.artifacts.clone();
         browser.init_downloads("").await?;
         Ok(browser)
     }
@@ -252,6 +254,7 @@ impl Browser {
             extension: None,
             locator_checks: None,
             download_dirs: BTreeMap::new(),
+            artifacts: ArtifactDirectories::default(),
         })
     }
 
@@ -577,6 +580,19 @@ impl Browser {
                 .context("browser did not exit")??;
         } else {
             let _ = timeout(Duration::from_secs(2), Box::pin(self.restore_clocks())).await;
+            if self.download_dirs.contains_key("") {
+                // The default profile outlives this client. Restore Chrome's
+                // policy before releasing the claim to another controller.
+                let _ = timeout(
+                    Duration::from_secs(2),
+                    self.wire.call(
+                        "",
+                        "Browser.setDownloadBehavior",
+                        json!({"behavior":"default","eventsEnabled":false}),
+                    ),
+                )
+                .await;
+            }
         }
         videos
     }

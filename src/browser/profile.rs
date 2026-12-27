@@ -270,8 +270,25 @@ impl Profile {
             );
             executable = Some(expected);
         }
+        // Relative directories from a preset are resolved at the host
+        // boundary, just like a CLI filename or authorized workspace.
+        // Never copy an unresolved script argument into a browser option.
+        let directory = |key: &str| -> Result<Option<PathBuf>> {
+            ensure!(
+                access != Access::Tool || p.get(key).is_none(),
+                "{key} requires host file access"
+            );
+            find(key)
+                .or_else(|| defaults["browser"].get(key))
+                .map(read_path)
+                .transpose()
+        };
         let launch = Launch {
             browser,
+            artifacts: cyberhand_computer_use::browser::ArtifactDirectories {
+                root: directory("artifactsDir")?,
+                downloads: directory("downloadsPath")?,
+            },
             webmcp: find("webmcp") == Some(&Value::Bool(true))
                 || launch_options["args"]
                     .as_array()

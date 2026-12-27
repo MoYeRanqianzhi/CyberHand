@@ -24,6 +24,10 @@ pub struct CdpOptions {
     /// The browser and the embedding host share a filesystem. When
     /// false, file uploads send bytes and never disclose host paths.
     pub is_local: bool,
+    /// Leave the shared profile's download policy untouched. Private
+    /// contexts created on a local connection still manage their files.
+    pub no_defaults: bool,
+    pub artifacts: super::ArtifactDirectories,
 }
 impl Default for CdpOptions {
     fn default() -> Self {
@@ -31,6 +35,8 @@ impl Default for CdpOptions {
             headers: BTreeMap::new(),
             timeout: Duration::from_secs(30),
             is_local: false,
+            no_defaults: false,
+            artifacts: Default::default(),
         }
     }
 }
@@ -142,8 +148,12 @@ impl Browser {
             if matches!(url.scheme(), "http" | "https") {
                 url = discover(url, &headers).await?;
             }
-            let browser = Self::handshake(url, headers, false).await?;
+            let mut browser = Self::handshake(url, headers, false).await?;
             browser.wire.state(|s| s.local_files = options.is_local);
+            browser.artifacts = options.artifacts;
+            if options.is_local && !options.no_defaults {
+                browser.init_downloads("").await?;
+            }
             Ok(browser)
         };
         if options.timeout.is_zero() {
@@ -252,6 +262,63 @@ mod tests {
             handshake::server::{Request as Upgrade, Response},
         },
     };
+
+    #[tokio::test]
+    #[ignore = "requires CH_TEST_BROWSER"]
+    async fn local_default_capture_is_exclusive_and_released_on_detach() -> Result<()> {
+        use crate::browser::{Launch, launch::Endpoint};
+        let launch = Launch {
+            executable: Some(
+                std::env::var_os("CH_TEST_BROWSER")
+                    .context("CH_TEST_BROWSER")?
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        // Start just the browser process. No client owns the initial
+        // profile's download policy until the first CDP attachment.
+        let (mut process, Endpoint::WebSocket(url)) = launch.start().await? else {
+            unreachable!()
+        };
+        let options = CdpOptions {
+            is_local: true,
+            ..Default::default()
+        };
+        let first = Browser::connect_over_cdp(&url, options.clone()).await?;
+        assert!(first.is_local() && !first.owned());
+        let page = first.page(None)?;
+        page.evaluate("(()=>{const a=document.createElement('a');a.href='data:text/plain,first';a.download='note.txt';a.click()})()").await?;
+        let path = tokio::time::timeout(Duration::from_secs(10), async {
+            let id = first
+                .wire
+                .wait(|s| s.downloads.first().map(|r| r.info.id.clone()))
+                .await?;
+            page.download_path(&id).await
+        })
+        .await??;
+        assert_eq!(std::fs::read(&path)?, b"first");
+        let failure = Browser::connect_over_cdp(&url, options.clone())
+            .await
+            .err()
+            .context("second owner")?;
+        assert!(failure.to_string().contains("noDefaults"));
+        let observer = Browser::connect_over_cdp(
+            &url,
+            CdpOptions {
+                no_defaults: true,
+                ..options.clone()
+            },
+        )
+        .await?;
+        assert!(observer.download_dirs.is_empty());
+        first.close().await?;
+        assert!(!path.exists());
+        let next = Browser::connect_over_cdp(&url, options).await?;
+        next.close().await?;
+        let _ = observer.wire.call("", "Browser.close", json!({})).await;
+        tokio::time::timeout(Duration::from_secs(10), process.leader.wait()).await??;
+        Ok(())
+    }
 
     async fn version(listener: &TcpListener, endpoint: &str) -> Result<String> {
         let (socket, _) = listener.accept().await?;

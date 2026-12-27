@@ -3957,6 +3957,66 @@ def check_cdp_files(cli, root):
     print("Remote CDP byte transfer, local paths, empty files, drop and denied replacement passed.")
 
 
+def check_cdp_downloads(cli,root,origin):
+    """A shared profile has one download policy. Private contexts do not."""
+    denied=cli("-s","busy","attach","--preset=local","--is-local",fail=True)
+    assert "noDefaults" in denied["error"],denied
+    fetch=r"""async page=>{
+        const pending=page.waitForEvent("download")
+        await page.evaluate(()=>{const a=document.createElement("a");a.href="/bytes";a.download="copy.bin";a.click()})
+        const download=await pending
+        return [download.id(),await download.path()]
+    }"""
+    entries=[]
+    try:
+        for owner in ("one","two"):
+            def own(*args,**options):
+                return cli("-s","shared",*args,owner=owner,**options)
+            options=["--downloads-path=separate"] if owner=="two" else []
+            own("attach","--preset=local","--is-local","--no-defaults","--artifacts-dir=items",*options)
+            own("downloads",fail=True)
+            own("tab-new",origin+"/first","--isolated-context=qa")
+            guid,path=own("run-code",fetch)["result"]
+            file=Path(path)
+            assert file.name==guid and file.read_bytes()==bytes(range(256)),file
+            assert file.parent.parent.samefile(root/("items" if owner=="one" else "separate")),file
+            assert [x["id"] for x in own("downloads")["result"]]==[guid]
+            if entries:
+                own("download-read",entries[0][0],"--offset=0",fail=True)
+            entries.append((guid,file))
+        original=cli("-s","source","run-code",fetch)["result"]
+        assert Path(original[1]).read_bytes()==bytes(range(256)),original
+        for owner in ("one","two"):
+            result=cli("-s","shared","downloads",owner=owner)["result"]
+            assert len(result)==1 and result[0]["id"]!=original[0],result
+        cli("-s","shared","context-close","qa",owner="one")
+        assert not entries[0][1].exists() and entries[1][1].exists(),entries
+    finally:
+        for owner in ("one","two"):
+            cli("close-all",owner=owner)
+    assert not entries[1][1].exists()
+    for path in ("denied","../denied"):
+        denied=cli("run-code",r"""async (page,path)=>{
+            return await chromium.connectOverCDP({preset:"local",noDefaults:true,isLocal:true,artifactsDir:path})
+        }""","--arg="+json.dumps(path),*(["--browser-root=."] if path.startswith("..") else []),fail=True)
+        assert "workspace" in denied["error"] or "browser-root" in denied["error"] or "traversal" in denied["error"],denied
+    assert not (root/"denied").exists()
+    result=cli("run-code",r"""async (page,origin)=>{
+        const b=await chromium.connectOverCDP({preset:"local",noDefaults:true,isLocal:true,artifactsDir:"outputs/team"})
+        try{
+            const ctx=await b.newContext({recordVideo:{size:{width:240,height:128}}})
+            const doc=await ctx.newPage(origin+"/first")
+            await doc.evaluate(()=>document.body.style.background="blue")
+            const video=doc.video()
+            const path=await video.path()
+            await ctx.close()
+            return path
+        }finally{await b.close()}
+    }""","--arg="+json.dumps(origin),"--browser-root=.")["result"]
+    assert Path(result).parent.samefile(root/"outputs/team") and Path(result).stat().st_size>50,result
+    print("CDP default policy protection, private downloads, cleanup and scoped video artifacts passed.")
+
+
 def check_cdp(cli, root, origin):
     """Use only the private test browser's published debugger endpoint."""
     (root/"home").mkdir(exist_ok=True)
@@ -4008,6 +4068,7 @@ def check_cdp(cli, root, origin):
             ["cdpEndpoint","cdpEndpoint","configured CDP header","Chromium","host preset","host preset"],denials)),denials
         assert cli("-s","source","eval","window.count")["result"]==3
         check_cdp_files(cli,root)
+        check_cdp_downloads(cli,root,origin)
         # A performance trace can include all renderers, even with an
         # explicit page argument. Never expose another controller's data.
         isolation=cli("-s","source","run-code",r"""async p=>{

@@ -203,6 +203,7 @@ impl ScriptCommands {
                 locator_checks: checks.clone(),
                 process: None,
                 download_dirs: browser.download_dirs.clone(),
+                artifacts: browser.artifacts.clone(),
             };
             Pending {
                 run,

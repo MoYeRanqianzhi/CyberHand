@@ -296,8 +296,9 @@ impl Browser {
                 "invalid video action settings"
             );
         }
+        let directory = options.dir.or_else(|| self.artifacts.root.clone());
         let folder = tokio::task::spawn_blocking(move || -> Result<Folder> {
-            if let Some(dir) = options.dir {
+            if let Some(dir) = directory {
                 fs::create_dir_all(&dir)?;
                 ensure!(dir.is_dir(), "expected a video directory");
                 Ok(Folder {

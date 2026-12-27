@@ -73,6 +73,10 @@ pub(crate) fn needs_files(p: &Value) -> bool {
         || (action == "route-answer" && p.pointer("/options/path").is_some())
         || (action == "screenshot" && p.get("stylePath").is_some())
         || p.pointer("/options/recordVideo/dir").is_some()
+        || (matches!(action, "open" | "attach")
+            && ["artifactsDir", "downloadsPath"]
+                .iter()
+                .any(|key| p.get(key).is_some()))
         || (p.get("path").is_some() && file_path(action))
         || (matches!(action, "context-new" | "api-new") && p["options"]["storageState"].is_string())
         || (action == "open" && p["storageState"].is_string())
@@ -197,6 +201,17 @@ pub(crate) fn prepare(
     {
         let name = dir.as_str().context("expected a video directory")?;
         *dir = json!(files::browser_directory(root, access, name)?);
+    }
+    if matches!(action.as_str(), "open" | "attach") {
+        for key in ["artifactsDir", "downloadsPath"] {
+            if let Some(dir) = p.get_mut(key) {
+                let name = dir.as_str().context("expected an output directory")?;
+                if Path::new(name).file_name().is_some() {
+                    files::browser_parents(root, access, name)?;
+                }
+                *dir = json!(files::browser_directory(root, access, name)?);
+            }
+        }
     }
     if let Some(name) = p.as_object_mut().unwrap().remove("bodyFile") {
         ensure!(action == "route", "bodyFile requires a route");

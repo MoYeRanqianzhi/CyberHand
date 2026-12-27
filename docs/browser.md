@@ -284,7 +284,11 @@ try {
 
 可用 `ch browser -s live attach --preset=lab --no-defaults`、MCP 的 `browser_attach` 或 Rust 的 `Browser::connect_over_cdp`。脚本也接受 `chromium.connectOverCDP(address, {preset: "lab"})`，地址必须匹配预设。每次接入产生独立的浏览器 ID。连接到同一端点的控制者共享默认资料及其中的标签，其他连接新建的隔离上下文不会出现在当前连接中。需要独立登录和缓存时用 `newContext()` 或独立的浏览器资料目录。关闭连接时保留原浏览器和默认标签。
 
-`noDefaults: true` 跳过对默认上下文和它后续新标签的预设设置，新建的隔离上下文仍继承预设。接入时不会重定向现有浏览器的下载目录。启动或接入时指定 `slowMo` 或 `--slow-mo=300`，可以在输入和导航操作结束后增加相应毫秒数的观察时间。
+`noDefaults: true` 跳过对默认上下文和它后续新标签的预设设置，新建的隔离上下文仍继承预设。启动或接入时指定 `slowMo` 或 `--slow-mo=300`，可以在输入和导航操作结束后增加相应毫秒数的观察时间。
+
+需要多个控制者接入同一个本机浏览器并各自下载时，使用 `{isLocal: true, noDefaults: true}`，分别调用 `newContext()`。同名上下文的文件也互相隔离。显式启用 `isLocal: true` 且未指定 `noDefaults` 时还会接管共享资料的下载，直到断开。已经有 CyberHand 控制者管理它时会拒绝再次接管。远程连接和浏览器扩展不接管下载。
+
+启动或接入时可用 `artifactsDir` 指定输出目录，`downloadsPath` 单独指定下载目录。CLI 对应 `--artifacts-dir` 和 `--downloads-path`。脚本路径需要工作区授权，预设内的相对路径以配置文件为准。每个上下文会分配一个私有下载子目录，关闭后清理，需要保留的文件先调用 `download.saveAs()`。启用 `recordVideo` 且省略 `dir` 时，录像保留在 `artifactsDir` 中。
 
 通过 HTTP 或 WebSocket 接入时，默认把上传和拖放的文件按块传给浏览器。单次合计上限 64 MiB，只支持普通文件。浏览器和 CyberHand 确实能访问相同路径时，用 `isLocal: true` 或 `--is-local` 直接交给浏览器读取。从本机资料目录接入默认使用本地路径。连接到本机端口也可能经过远程转发，请按实际的文件系统选择。脚本文件仍需工作区授权。
 
@@ -706,7 +710,7 @@ await copy
 return await movie.path()
 ```
 
-未启用录制时 `page.video()` 返回 `null`。省略 `dir` 时原件放在临时目录，浏览器关闭后清理。在关闭页面后调用 `movie.delete()` 只删除该页的原件。CLI 脚本可以使用授权目录或预设里的目录，或用 `await movie.saveAs()` 获取临时副本的文件信息。录像可能包含表单和登录信息，请按需启用并保管好输出目录。
+未启用录制时 `page.video()` 返回 `null`。同时省略 `dir` 和 `artifactsDir` 时原件放在临时目录，浏览器关闭后清理。在关闭页面后调用 `movie.delete()` 只删除该页的原件。CLI 脚本可以使用授权目录或预设里的目录，或用 `await movie.saveAs()` 获取临时副本的文件信息。录像可能包含表单和登录信息，请按需启用并保管好输出目录。
 
 ### 框架、Worker 和页面回调
 

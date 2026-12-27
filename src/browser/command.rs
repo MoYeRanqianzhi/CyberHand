@@ -38,6 +38,7 @@ pub(crate) const HELP: &str = r##"Examples
 Session      open [URL]  attach  list [--all]  info  get-config  close  detach  close-all
 Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  show --kill
              --headed  --persistent  --profile=DIR  --config=FILE  --idle-timeout=MS
+             --is-local  --no-defaults  --artifacts-dir=DIR  --downloads-path=DIR
              --browser-id=ID rejects a session that has since been replaced
 Pages        goto URL  go-back  go-forward  reload  title  url  content  set-content HTML
              tab-list  tab-new [URL]  tab-select ID|INDEX  tab-close [ID|INDEX]
@@ -177,7 +178,14 @@ pub(super) fn resolve_files(base: &Path, value: &mut Value) -> Result<()> {
         "/browser/contextOptions",
     ] {
         if let Some(group) = value.pointer_mut(root).and_then(Value::as_object_mut) {
-            for key in ["executable", "executablePath", "profile", "userDataDir"] {
+            for key in [
+                "executable",
+                "executablePath",
+                "profile",
+                "userDataDir",
+                "artifactsDir",
+                "downloadsPath",
+            ] {
                 if let Some(raw) = group.get(key).and_then(Value::as_str) {
                     group.insert(key.to_owned(), json!(base.join(raw)));
                 }
@@ -537,7 +545,14 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
     if let Some(path) = p["storageState"].as_str() {
         p["storageState"] = serde_json::from_slice(&read(path)?)?;
     }
-    for key in ["profile", "executable", "executablePath", "userDataDir"] {
+    for key in [
+        "profile",
+        "executable",
+        "executablePath",
+        "userDataDir",
+        "artifactsDir",
+        "downloadsPath",
+    ] {
         if let Some(path) = p[key].as_str() {
             p[key] = json!(std::path::absolute(path)?);
         }

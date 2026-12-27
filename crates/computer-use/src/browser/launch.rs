@@ -154,6 +154,16 @@ impl Engine {
     }
 }
 
+/// Output directories chosen by the embedding host. Each download
+/// context receives a separate temporary subdirectory. Saved movies,
+/// trace resources and explicit exports outlive the connection.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct ArtifactDirectories {
+    pub root: Option<PathBuf>,
+    pub downloads: Option<PathBuf>,
+}
+
 /// Settings provided by the embedding application. Never deserialize path
 /// overrides from page content, a model tool request or an uploaded script.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -167,6 +177,7 @@ pub struct Launch {
     pub webmcp: bool,
     pub proxy: Option<String>,
     pub extensions: Vec<PathBuf>,
+    pub artifacts: ArtifactDirectories,
 }
 
 pub(super) enum Leader {

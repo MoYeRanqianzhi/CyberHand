@@ -1,4 +1,4 @@
-//! Launched browsers write to private per-context directories. A page's
+//! Local browsers write to private per-context directories. A page's
 //! suggested filename and the remote debugger's filePath are metadata only.
 //! Neither can select a local file to read, replace or delete.
 use super::{
@@ -16,6 +16,62 @@ use std::{
     path::PathBuf,
 };
 use uuid::Uuid;
+
+// Chromium's default download policy belongs to the profile, even when
+// several independent CDP clients share it. Give one controller ownership
+// until its last outstanding page operation releases the directory. Named
+// kernel objects go away on a crash and never create a stale lock file.
+#[cfg(windows)]
+type Claim = std::os::windows::io::OwnedHandle;
+#[cfg(target_os = "linux")]
+type Claim = std::os::unix::net::UnixDatagram;
+
+#[cfg(windows)]
+fn claim(name: &str) -> Result<Claim> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::CreateEventW,
+    };
+    let name: Vec<u16> = format!("Local\\{name}\0").encode_utf16().collect();
+    // SAFETY: name is a terminated UTF-16 string. Read the creation
+    // status before any further Win32 call, and always close our handle,
+    // including the duplicate returned when somebody owns this name.
+    let (raw, status) = unsafe {
+        let raw = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());
+        (raw, GetLastError())
+    };
+    if raw.is_null() {
+        return Err(std::io::Error::from_raw_os_error(status as i32).into());
+    }
+    // SAFETY: CreateEventW returned a new owned handle.
+    let owner = unsafe { Claim::from_raw_handle(raw) };
+    ensure!(
+        status != ERROR_ALREADY_EXISTS,
+        "default download policy already in use. Connect with noDefaults and use an isolated context"
+    );
+    Ok(owner)
+}
+
+#[cfg(target_os = "linux")]
+fn claim(name: &str) -> Result<Claim> {
+    use std::os::{linux::net::SocketAddrExt, unix::net::SocketAddr};
+    // No files or listener task. Only the lifetime of the bound name
+    // matters here, and no datagrams are ever sent or read.
+    Claim::bind_addr(&SocketAddr::from_abstract_name(name)?).context(
+        "default download policy already in use. Connect with noDefaults and use an isolated context"
+    )
+}
+
+pub(super) struct Directory {
+    dir: tempfile::TempDir,
+    _claim: Option<Claim>,
+}
+impl Directory {
+    fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
 
 /// A handle belongs to the originating page and expires with its context.
 /// A transfer in progress may have an unknown total size.
@@ -64,6 +120,19 @@ impl State {
                 };
                 origin = parent;
             }
+            // Chrome can deliver events for the shared profile to a
+            // client that manages downloads in a private context only.
+            // Never journal, expose or cancel another client's download.
+            if self.cdp_default.as_ref().is_some_and(|default| {
+                if default == &origin.info.context {
+                    !self.default_downloads
+                } else {
+                    (!self.local_files && !self.owned)
+                        || !self.cdp_contexts.contains(&origin.info.context)
+                }
+            }) {
+                return vec![];
+            }
             if self.downloads.len() >= 256 || p["url"].as_str().is_some_and(|v| v.len() > 128 << 10)
             {
                 return vec![(
@@ -109,12 +178,49 @@ impl State {
 
 impl Browser {
     pub(super) async fn init_downloads(&mut self, context: &str) -> Result<()> {
-        if self.process.is_none() {
+        if !self.is_local() || self.extension.is_some() {
             return Ok(());
         }
-        let dir = tempfile::Builder::new()
-            .prefix("cyberhand-download-")
-            .tempdir()?;
+        let owner = if context.is_empty() {
+            use sha2::{Digest, Sha256};
+            self.wire
+                .state(|s| s.cdp_default.clone())
+                .map(|id| {
+                    claim(&format!(
+                        "CyberHand.Download.{:x}",
+                        Sha256::digest(id.as_bytes())
+                    ))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("cyberhand-download-");
+        let dir = if let Some(parent) = self
+            .artifacts
+            .downloads
+            .as_ref()
+            .or(self.artifacts.root.as_ref())
+        {
+            fs::create_dir_all(parent)?;
+            let parent = parent.canonicalize()?;
+            // Chrome accepts a verbatim drive path in setDownloadBehavior
+            // but subsequently cancels the transfer. Use ordinary drive
+            // syntax only if both spellings still resolve to the same folder.
+            #[cfg(windows)]
+            let parent = if let Some(plain) = parent.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+                && std::path::Path::new(plain).is_absolute()
+                && std::path::Path::new(plain).canonicalize()? == parent
+            {
+                PathBuf::from(plain)
+            } else {
+                parent
+            };
+            builder.tempdir_in(parent)?
+        } else {
+            builder.tempdir()?
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -126,7 +232,11 @@ impl Browser {
             p["browserContextId"] = json!(context)
         }
         self.wire.call("", "Browser.setDownloadBehavior", p).await?;
-        self.download_dirs.insert(context.to_owned(), dir.into());
+        if context.is_empty() {
+            self.wire.state(|s| s.default_downloads = true);
+        }
+        self.download_dirs
+            .insert(context.to_owned(), Directory { dir, _claim: owner }.into());
         Ok(())
     }
 }
@@ -152,7 +262,7 @@ impl Page<'_> {
         };
         ensure!(
             self.browser.download_dirs.contains_key(&key),
-            "download capture requires a browser launched by CyberHand"
+            "download capture requires a managed local context. For local CDP, use isLocal and create an isolated context"
         );
         Ok(key)
     }

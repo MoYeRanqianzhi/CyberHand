@@ -243,6 +243,10 @@ pub(super) async fn attach(
                     headers,
                     timeout,
                     is_local: profile.is_local.unwrap_or(true),
+                    // A profile path establishes locality but does not
+                    // by itself authorize redirecting default downloads.
+                    no_defaults: profile.no_defaults || profile.is_local != Some(true),
+                    artifacts: profile.launch.artifacts.clone(),
                 };
                 return Browser::connect_over_cdp(&url, options).await;
             }
@@ -272,6 +276,8 @@ pub(super) async fn attach(
                 headers,
                 timeout,
                 is_local: profile.is_local.unwrap_or(false),
+                no_defaults: profile.no_defaults,
+                artifacts: profile.launch.artifacts.clone(),
             };
             return Browser::connect_over_cdp(&raw, options).await;
         }
