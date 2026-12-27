@@ -187,6 +187,8 @@ class Page(BaseHTTPRequestHandler):
                 <script>window.count=0;document.querySelector('button').onclick=()=>window.count++</script>""".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
+        if self.path == "/script-policy":
+            self.send_header("Content-Security-Policy", "script-src 'none'")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -1708,6 +1710,174 @@ def check_permissions(cli):
     print("Permission scopes, repeated grants, location updates, unavailability and popup inheritance passed.")
 
 
+def check_emulation(cli):
+    """Check native overrides through live pages, a popup and the request context."""
+    result=cli("run-code",r"""async page=>{
+        const inspect=async p=>p.evaluate(async()=>{
+            const headers=await fetch("/headers").then(r=>r.json())
+            const lower=Object.fromEntries(Object.entries(headers).map(([k,v])=>[k.toLowerCase(),v]))
+            const fmt=Intl.DateTimeFormat().resolvedOptions()
+            return [navigator.language,fmt.locale,fmt.timeZone,navigator.userAgent,lower["user-agent"],lower["accept-language"],navigator.onLine]
+        })
+        const base=new URL(page.url())
+        const original=browser.userAgent()
+        const ctx=await browser.newContext({locale:"fr-FR",userAgent:"LocalAgent/3",timezoneId:"Asia/Tokyo",bypassCSP:true})
+        const a=await ctx.newPage("/script-policy")
+        const result=[await a.evaluate(()=>!!window.first),await inspect(a)]
+        const cross=new URL(page.url())
+        cross.hostname="localhost"
+        await a.goto(cross.href)
+        result.push(await inspect(a))
+        const b=await ctx.newPage("/script-policy")
+        await a.evaluate(url=>new Promise(resolve=>{
+            const f=document.createElement("iframe")
+            f.src=url
+            f.name="nested"
+            f.onload=()=>resolve(true)
+            document.body.append(f)
+        }),base.href)
+        const frame=a.frame("nested")
+        const current=p=>p.evaluate(()=>navigator.userAgent)
+        result.push(await current(frame))
+        await ctx.setUserAgent("Agent/4")
+        result.push(await inspect(a),await current(frame),await inspect(b))
+        const popup=a.waitForEvent("popup",{timeout:5000})
+        await a.evaluate(()=>{window.open("/popup")})
+        const child=await popup
+        await child.waitForURL("**/popup")
+        result.push(await inspect(child))
+        await child.evaluate(()=>Object.defineProperty(navigator,"userAgent",{value:"site",configurable:true})&&true)
+        await ctx.setUserAgent("Next/5")
+        const headers=await (await ctx.request.get(base.origin+"/headers")).json()
+        result.push(await current(child),await current(a),await current(frame),headers["user-agent"])
+        await a.reload()
+        result.push(await inspect(a))
+        const offline=p=>p.evaluate(async()=>[navigator.onLine,
+            await fetch("/headers",{cache:"no-store"}).then(()=>true,()=>false)])
+        await ctx.setOffline(true)
+        result.push(await offline(a),await offline(b),await offline(page))
+        await ctx.setOffline(false)
+        result.push(await offline(a),await current(page)===original,browser.userAgent()===original)
+        await ctx.close()
+        const normal=await browser.newContext()
+        const blocked=await normal.newPage("/script-policy")
+        result.push(await blocked.evaluate(()=>typeof window.first))
+        await normal.close()
+        const no=await browser.newContext({javaScriptEnabled:false})
+        const fresh=await no.newPage("/first")
+        result.push(await fresh.evaluate(()=>typeof window.first),await fresh.locator("input").count(),
+            await fresh.evaluate(async()=>[1,2,3]),await fresh.evaluate(()=>undefined),await fresh.evaluate(()=>NaN).then(Number.isNaN))
+        await no.close()
+        await page.bringToFront()
+        return result
+    }""")["result"]
+    def expected(agent):
+        return ["fr-FR","fr-FR","Asia/Tokyo",agent,agent,"fr-FR",True]
+    assert result==[True,expected("LocalAgent/3"),expected("LocalAgent/3"),"LocalAgent/3",
+        expected("Agent/4"),"Agent/4",expected("Agent/4"),expected("Agent/4"),"site","Next/5","Next/5","Next/5",
+        expected("Next/5"),[False,False],[False,False],[True,True],[True,True],True,True,
+        "undefined","undefined",1,[1,2,3],None,True],result
+    print("User agent, language, timezone, script policy, popup inheritance and offline context passed.")
+
+
+def check_media(cli, tab, engine):
+    """Validate media, viewport reset, native tap events and tab targeting."""
+    one=cli("tab-new","/first","--isolated-context=connections")["tab"]
+    identity=r"""const type=browser.browserType()
+        return [type.name(),type==={chromium,firefox,webkit}[type.name()],browser.isConnected(),
+            /^\d/.test(browser.version()),browser.userAgent()===await page.evaluate(()=>navigator.userAgent),
+            page.context().name,page.id(),page.viewportSize()]"""
+    direct=cli("await page.title();"+identity,entry="run")["result"]
+    wrapped=cli("run-code","async page=>{"+identity+"}")["result"]
+    assert direct==wrapped==[engine or "chromium",True,True,True,True,"connections",one,
+                             {"width":877,"height":533}],(direct,wrapped)
+    two=cli("run-code",'async page=>(await page.context().newPage("/two")).id()')["result"]
+    def online(target):
+        return cli("eval","navigator.onLine","--tab="+target)["result"]
+    cli("network-state-set","offline")
+    assert not online(one) and not online(two) and online(tab)
+    cli("network-state-set","online")
+    assert online(one) and online(two)
+    if engine in ("firefox","webkit"):
+        err=cli("network-state-set","offline","--tab="+one,fail=True)
+        assert "--context-wide" in err["error"],err
+        assert online(one) and online(two)
+    else:
+        cli("network-state-set","offline","--tab="+one)
+        assert not online(one) and online(two)
+        cli("network-state-set","online","--tab="+one)
+    cli("set-color-scheme","dark","--context-wide")
+    dark='matchMedia("(prefers-color-scheme: dark)").matches'
+    assert cli("eval",dark,"--tab="+one)["result"] and cli("eval",dark,"--tab="+two)["result"]
+    cli("set-color-scheme","light","--tab="+one)
+    assert not cli("eval",dark,"--tab="+one)["result"] and cli("eval",dark,"--tab="+two)["result"]
+    cli("set-color-scheme","invalid",fail=True)
+    cli("set-user-agent","Isolated/1","--context-wide")
+    assert cli("eval","navigator.userAgent","--tab="+one)["result"]=="Isolated/1"
+    assert cli("eval","navigator.userAgent","--tab="+tab)["result"]!="Isolated/1"
+    cli("context-close","connections")
+    cli("tab-select",tab)
+    print("CLI tab overrides and network isolation passed.")
+
+    media = cli("run-code",r"""async page=>{
+        const ctx=await browser.newContext({viewport:{width:633,height:445},screen:{width:900,height:715},deviceScaleFactor:2,hasTouch:true,
+            colorScheme:"dark",reducedMotion:"reduce",contrast:"more",forcedColors:"active"})
+        const p=await ctx.newPage("/first")
+        const read=async p=>[p.viewportSize(),await p.evaluate(()=>[innerWidth,innerHeight,screen.width,screen.height,devicePixelRatio,"ontouchstart" in window||!!window.TouchEvent,
+            ...["print","(prefers-color-scheme: dark)","(prefers-reduced-motion: reduce)","(prefers-contrast: more)","(forced-colors: active)"].map(s=>matchMedia(s).matches)])]
+        const result=[await read(p)]
+        await p.setViewportSize({width:716,height:511})
+        await p.emulateMedia({media:"print"})
+        result.push(await read(p))
+        const cross=new URL(page.url())
+        cross.hostname="localhost"
+        await p.goto(cross.href)
+        result.push(await read(p))
+        await p.emulateMedia({media:null,colorScheme:"light",contrast:"no-preference",reducedMotion:"no-preference",forcedColors:"none"})
+        result.push(await read(p))
+        const b=await ctx.newPage("/two")
+        result.push(await read(b))
+        await p._run("reset-viewport",{})
+        result.push(await read(p),await read(b))
+        await ctx.close()
+        await page.bringToFront()
+        return result
+    }""")["result"]
+    initial = [{"width":633,"height":445},[633,445,900,715,2,True,False,True,True,True,True]]
+    # Firefox uses the print color scheme when emulating a print device.
+    resized = [{"width":716,"height":511},[716,511,716,511,2,True,True,engine!="firefox",True,True,True]]
+    cleared = [resized[0],resized[1][:6]+[False]*5]
+    assert media[:5]==[initial,resized,resized,cleared,initial],media
+    assert media[5][0] is None and media[5][1][5:] == [True]+[False]*5 and media[6]==initial,media
+    print("Viewport, screen, scale and media across renderer changes and reset passed.")
+
+    tapped=cli("run-code",r"""async page=>{
+        const ctx=await browser.newContext({viewport:{width:690,height:499},hasTouch:true})
+        const p=await ctx.newPage("/first")
+        const prep=()=>p.evaluate(()=>{
+            window.taps=[]
+            const button=document.querySelector("button")
+            for(const name of ["touchstart","touchend","click"]) button.addEventListener(name,e=>taps.push([e.type,e.isTrusted]))
+            return "ontouchstart" in window||!!window.TouchEvent
+        })
+        const results=[await prep()]
+        await p.getByRole("button").tap()
+        await p.waitForFunction(()=>window.taps.length>=3,null,{timeout:3000})
+        results.push(await p.evaluate(()=>window.taps))
+        await p.reload()
+        results.push(await prep())
+        const box=await p.getByRole("button").boundingBox()
+        await p.touchscreen.tap(box.x+2,box.y+2)
+        await p.waitForFunction(()=>window.taps.length>=3,null,{timeout:3000})
+        results.push(await p.evaluate(()=>window.taps))
+        await ctx.close()
+        await page.bringToFront()
+        return results
+    }""")["result"]
+    assert tapped==[True,[["touchstart",True],["touchend",True],["click",True]]]*2,tapped
+    print("Trusted locator and coordinate taps passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -1746,6 +1916,8 @@ def check(folder, binary, server, engine=None):
             check_inspector(cli, root, a["tab"])
             check_targeted_input(cli)
             check_permissions(cli)
+            check_emulation(cli)
+            check_media(cli, a["tab"], engine)
             check_recording(cli, root, a["tab"], origin)
             check_clock(cli, a["tab"])
             check_init_scripts(cli)
@@ -1801,6 +1973,8 @@ def check(folder, binary, server, engine=None):
         check_auto_names(cli, root)
         check_targeted_input(cli)
         check_permissions(cli)
+        check_emulation(cli)
+        check_media(cli, a["tab"], engine)
         check_coverage(cli, root, a["tab"])
         check_clock(cli, a["tab"])
         check_credentials(cli, root, a["tab"])
@@ -2399,9 +2573,19 @@ def check(folder, binary, server, engine=None):
     finally:
         for owner in ["alpha", "beta"]:
             cli("close-all", owner=owner)
-        # The Windows loader holds the private copy while the idle service
-        # drains. Wait for its own exit instead of terminating the process.
-        time.sleep(5)
+        # Windows does not allow write access to an image still mapped
+        # by the idle service. Wait for that copy to be released, including
+        # when shutdown is delayed by another build on the test host.
+        if os.name=="nt":
+            deadline=time.monotonic()+20
+            while True:
+                try:
+                    with executable.open("r+b"):
+                        break
+                except PermissionError:
+                    if time.monotonic()>=deadline:
+                        raise
+                    time.sleep(.1)
 
 
 if __name__ == "__main__":

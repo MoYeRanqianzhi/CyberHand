@@ -346,9 +346,9 @@ const TOOLS: &[Spec] = &[
     ),
     (
         "network_state_set",
-        "Switch between online and offline",
+        "Switch the current context online or offline. Use tab for one Chromium page.",
         "state",
-        "latency download upload",
+        "latency download upload contextWide",
     ),
     (
         "route",
@@ -513,6 +513,7 @@ fn property(key: &str) -> Value {
         "time" | "latency" | "download" | "upload" | "x" | "y" | "startX" | "startY" | "endX"
         | "endY" | "deltaX" | "deltaY" | "expires" => json!({"type":"number"}),
         "all"
+        | "contextWide"
         | "clear"
         | "static"
         | "accept"

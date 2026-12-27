@@ -184,7 +184,7 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
     Ok(match key {
         "ticks" if !raw.contains(':') => json!(raw.parse::<f64>()?),
         "x" | "y" | "toX" | "toY" | "dx" | "dy" | "deviceScaleFactor" | "latitude"
-        | "longitude" | "accuracy" | "expires" | "scale"
+        | "longitude" | "accuracy" | "expires" | "scale" | "latency" | "download" | "upload"
             if raw != "css" && raw != "device" =>
         {
             json!(raw.parse::<f64>()?)
@@ -295,6 +295,8 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 "isolatedContext" => "context",
                 "indexedDb" => "indexedDB",
                 "baseUrl" => "baseURL",
+                "javascriptEnabled" => "javaScriptEnabled",
+                "bypassCsp" => "bypassCSP",
                 key => key,
             };
             let boolean = matches!(
@@ -302,6 +304,9 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 "help"
                     | "isolated"
                     | "contextWide"
+                    | "javaScriptEnabled"
+                    | "bypassCSP"
+                    | "enabled"
                     | "acceptDownloads"
                     | "headed"
                     | "webmcp"

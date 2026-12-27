@@ -357,6 +357,15 @@ mod tests {
         let third = browser.new_page(None).await?;
         browser.close_page(&third).await?;
         assert!(browser.page(Some(&third)).is_err());
+        if engine == Engine::Firefox {
+            // A silent Juggler launch keeps the application alive
+            // between independent requests, including at zero tabs.
+            browser.close_page(&first).await?;
+            assert!(browser.tabs().is_empty());
+            browser.new_page(None).await?;
+            assert_eq!(browser.tabs().len(), 1);
+            assert_eq!(browser.page(None)?.evaluate("40+2").await?, 42);
+        }
         browser.close().await
     }
     #[tokio::test]

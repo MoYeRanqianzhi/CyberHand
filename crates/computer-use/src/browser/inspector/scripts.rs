@@ -188,7 +188,7 @@ impl Client {
         })
     }
 
-    async fn run_current(&self, sid: &str, world: &str, source: &str) -> Result<()> {
+    pub(super) async fn run_current(&self, sid: &str, world: &str, source: &str) -> Result<()> {
         let (prefix, ids) = self.page(sid, |page| {
             Ok((
                 page.scripts.prelude(world),

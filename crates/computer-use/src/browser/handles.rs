@@ -50,6 +50,18 @@ impl Handles {
     }
 }
 
+// An argument is either a reference or a protocol scalar. Undefined
+// intentionally carries no value field.
+fn argument(data: &Value) -> Value {
+    let mut arg = json!({});
+    for key in ["objectId", "unserializableValue", "value"] {
+        if let Some(value) = data.get(key) {
+            arg[key] = value.clone();
+        }
+    }
+    arg
+}
+
 impl Page<'_> {
     pub(super) async fn remote(&self, id: &str) -> Result<Remote> {
         let id = Uuid::parse_str(id)?;
@@ -66,12 +78,7 @@ impl Page<'_> {
 
     async fn remember_remote(&self, run: Uuid, world: i64, data: &Value) -> Result<Value> {
         let id = Uuid::new_v4();
-        let mut argument = json!({});
-        for key in ["objectId", "unserializableValue", "value"] {
-            if let Some(v) = data.get(key) {
-                argument[key] = v.clone();
-            }
-        }
+        let argument = argument(data);
         let backend = if data["subtype"] == "node" {
             let description = self
                 .call(
@@ -275,20 +282,52 @@ impl Page<'_> {
             code.to_owned()
         };
         let remote = p["remote"] == true || action == "handle-wait";
-        let output = if remote {
-            "result".to_owned()
+        // Firefox suppresses page microtasks when JavaScript is disabled.
+        // Its inspector can still unwrap a fulfilled promise directly.
+        // Let it do so before invoking the synchronous value encoder.
+        let disabled = self.browser.wire.state(|s| {
+            s.engine == super::Engine::Firefox
+                && s.find(&self.session)
+                    .and_then(|page| s.defaults.get(&page.info.context))
+                    .is_some_and(super::context::Defaults::scripts_disabled)
+        });
+        let raw = remote || disabled;
+        let call = format!("({function}\n)({prefix}arg)");
+        let output = if raw {
+            format!("return {call}")
         } else {
-            format!("({})(result)", include_str!("return.js"))
+            format!(
+                "const result=await {call}; return ({})(result)",
+                include_str!("return.js")
+            )
         };
+        let asynchronous = if raw { "" } else { "async " };
         let source = format!(
-            "async function(input,...rest){{ const refs={refs}; const arg=({})(input,rest); const result=await ({}\n)({prefix}arg); return {output}; }}",
+            "{asynchronous}function(input,...rest){{ const refs={refs}; const arg=({})(input,rest); {output}; }}",
             include_str!("argument.js"),
-            function
         );
         let params = json!({"executionContextId":world,"functionDeclaration":source,"arguments":args,
-            "awaitPromise":true,"userGesture":true,"returnByValue":!remote,"objectGroup":group});
+            "awaitPromise":true,"userGesture":true,"returnByValue":!raw,"objectGroup":group});
         loop {
             let response = self.call("Runtime.callFunctionOn", params.clone()).await?;
+            if disabled && !remote && response.get("exceptionDetails").is_none() {
+                let data = &response["result"];
+                let result = self.call(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "executionContextId":world,"functionDeclaration":include_str!("return.js"),
+                        "arguments":[argument(data)],"returnByValue":true,"objectGroup":group
+                    }),
+                ).await;
+                if let Some(object) = data.get("objectId") {
+                    self.browser.wire.release(
+                        &self.session,
+                        "Runtime.releaseObject",
+                        json!({"objectId":object}),
+                    );
+                }
+                return value(result?);
+            }
             if !remote || response.get("exceptionDetails").is_some() {
                 return value(response);
             }

@@ -64,6 +64,7 @@ pub(super) struct State {
     pub targets: Vec<Target>,
     pub owned: bool,
     pub engine: super::Engine,
+    pub user_agent: String,
     pub defaults: HashMap<String, super::context::Defaults>,
     pub credentials: HashMap<String, super::credentials::Store>,
     pub scripts: Vec<super::init::Registration>,

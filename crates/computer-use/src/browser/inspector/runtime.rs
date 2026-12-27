@@ -5,6 +5,29 @@ use super::{Client, World, fields, text};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
+// Juggler omits type information for primitive values. A missing
+// value property denotes undefined, distinct from an explicit null.
+// Normalizing at the boundary keeps polling and property handles
+// consistent with the other engines.
+fn primitive(data: &mut Value) {
+    if !data.is_object() || data.get("type").is_some() {
+        return;
+    }
+    let kind = match data.get("value") {
+        None if data.get("unserializableValue").is_some() => "number",
+        None => "undefined",
+        Some(Value::Null) => {
+            data["subtype"] = json!("null");
+            "object"
+        }
+        Some(Value::Bool(_)) => "boolean",
+        Some(Value::Number(_)) => "number",
+        Some(Value::String(_)) => "string",
+        _ => "object",
+    };
+    data["type"] = json!(kind);
+}
+
 impl Client {
     pub(super) fn world(&self, sid: &str, p: &Value) -> Result<(i64, World, String)> {
         self.page(sid, |page| {
@@ -167,6 +190,11 @@ impl Client {
             }
             data
         };
+        if self.firefox
+            && let Some(data) = reply.get_mut("result")
+        {
+            primitive(data);
+        }
         self.remember(sid, id, &group, &reply["result"])?;
         if let Some(details) = reply.get_mut("exceptionDetails")
             && details["text"].is_null()
@@ -232,6 +260,7 @@ impl Client {
                 };
                 for entry in data["properties"].as_array_mut().into_iter().flatten() {
                     if self.firefox {
+                        primitive(&mut entry["value"]);
                         entry["enumerable"] = json!(true)
                     }
                     self.remember(sid, id, &group, &entry["value"])?;

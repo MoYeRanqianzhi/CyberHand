@@ -236,7 +236,9 @@ impl Browser {
             };
             let sockets=s.targets.iter().filter(|c|!c.sockets.is_empty() && s.under(c,&t.session))
                 .flat_map(|c|c.sockets.iter()).collect::<Vec<_>>();
-            json!({"tab":tab,"frames":s.frames_for(&t.session),"workers":s.workers_for(&t.session),"sockets":sockets})
+            let viewport = &t.settings.viewport;
+            let size = viewport.get("width").map(|w| json!({"width":w,"height":viewport["height"]}));
+            json!({"tab":tab,"frames":s.frames_for(&t.session),"workers":s.workers_for(&t.session),"sockets":sockets,"viewport":size})
         })
     }
 }

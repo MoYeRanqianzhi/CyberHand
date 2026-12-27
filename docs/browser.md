@@ -98,6 +98,33 @@ ch browser -s docs close
 - `--config=文件` 直接接收预设的内容，外层无需 `presets`。配置中的相对路径按所在文件的目录解析。命令行参数中的路径按当前工作目录解析。可在 `launchOptions.executablePath` 指定浏览器路径。
 - 登录态、HAR、网络日志和页面内容可能含有凭据。预设中的登录态会提供给能够选用该预设的调用者。请保管好配置目录和导出文件，避免把密钥放在命令行、控制者名称或模型消息中。
 
+### 环境模拟与作用范围
+
+`contextOptions` 和 `browser.newContext(options)` 接受 `locale`、`timezoneId`、`userAgent`、`viewport`、`screen`、`deviceScaleFactor`、`isMobile`、`hasTouch`、`colorScheme`、`reducedMotion`、`forcedColors`、`contrast`、`offline`、`javaScriptEnabled` 和 `bypassCSP`。上下文设置也适用于以后创建的标签。仅在需要测试的网站上启用 `bypassCSP`。
+
+```js
+const ctx = await browser.newContext({
+    locale: "fr-FR", timezoneId: "Europe/Paris",
+    viewport: {width: 640, height: 480}, deviceScaleFactor: 2, hasTouch: true
+})
+const p = await ctx.newPage("https://example.org")
+await p.setViewportSize({width: 720, height: 520})
+await p.emulateMedia({media: "print", reducedMotion: "reduce"})
+await p.emulateMedia({media: null})
+await ctx.setOffline(true)
+const online = await p.evaluate(() => navigator.onLine)
+await ctx.close()
+return online
+```
+
+`setViewportSize` 保留像素比和触摸设置。媒体查询可以逐项设置，传 `null` 取消对应的模拟。用 `await ctx.setUserAgent(value)` 更新现有页面、新页面和 `ctx.request` 的标识。`browser.userAgent()` 仍返回浏览器的初始值。
+
+`run` 首次访问已有会话后，可以同步读取 `browser.browserType().name()`、`browser.version()` 和 `browser.userAgent()`。如果需要先按引擎分支，可以先调用 `await browser.info()`。WebKit 测试浏览器缺少 Safari 版本号时使用原始 User-Agent 中的 AppleWebKit 版本。
+
+CLI 使用 `--context-wide` 将设置应用于整个上下文。Firefox 的语言、时区、User-Agent、触摸、网页脚本和 CSP 开关，以及 WebKit 的语言设置都需要此范围。单独指定标签时，CyberHand 会拒绝可能连带改变其他标签的设置。
+
+对自行启动的浏览器，`network-state-set offline` 和 MCP 的 `browser_network_state_set` 默认作用于当前上下文。切回 `online` 恢复网络。Chromium 支持用 `--tab=ID` 只切换一个标签。Firefox 和 WebKit 需要整个上下文。通过扩展共享的标签只允许单标签设置。
+
 ### 位置与网站权限
 
 用 `await context.grantPermissions(["geolocation"], {origin: "https://example.org"})` 授权指定来源。省略 `origin` 会授权该上下文的所有网站。多次调用会合并同一来源的权限，调用 `await context.clearPermissions()` 清除整个上下文的授权。可用的权限名称取决于目标浏览器。扩展连接不能更改整个浏览器的权限。

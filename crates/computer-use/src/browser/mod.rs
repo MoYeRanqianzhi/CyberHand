@@ -110,11 +110,82 @@ pub struct Browser {
 
 impl Browser {
     pub async fn launch(options: Launch) -> Result<Self> {
+        let mut browser = Self::start(&options).await?;
+        if !browser.inspector() {
+            return Ok(browser);
+        }
+        // A cold Juggler process can accept browser commands yet publish
+        // no content events, even for a second tab. Retire that process
+        // once, only while we own the untouched startup blank. Errors,
+        // partially initialized documents and user operations never retry.
+        if options.browser == Engine::Firefox && browser.selected.is_empty() {
+            let (id, _) = browser.attach_blank(None).await?;
+            let first_signal = browser.wire.wait(|s| {
+                s.targets
+                    .iter()
+                    .find(|t| t.info.id == id)
+                    .is_none_or(|t| {
+                        !t.frames.is_empty()
+                            || !t.worlds.is_empty()
+                            || t.initialization_error.is_some()
+                    })
+                    .then_some(())
+            });
+            match timeout(Duration::from_secs(3), first_signal).await {
+                Ok(signal) => {
+                    signal?;
+                    browser.selected = id;
+                }
+                Err(_) => {
+                    Box::pin(browser.close()).await?;
+                    browser = Self::start(&options)
+                        .await
+                        .context("restarting Firefox before its first document")?;
+                    browser
+                        .new_page(None)
+                        .await
+                        .context("initializing Firefox after a silent first window")?;
+                    return Ok(browser);
+                }
+            }
+        }
+        if browser.selected.is_empty() {
+            browser.new_page(None).await?;
+        } else {
+            browser
+                .wait_initialized(&browser.selected)
+                .await
+                .context("initializing the startup page")?;
+        }
+        if options.browser == Engine::WebKit {
+            // Playwright.getInfo reports only the OS. Read the engine
+            // default from the initial blank before any profile or
+            // page-specific user agent is installed.
+            let agent = browser.page(None)?.evaluate("navigator.userAgent").await?;
+            if let Some(agent) = agent.as_str() {
+                // The standalone shell may not expose a Safari release.
+                // Report its own WebKit token instead of assigning the
+                // version of a different browser or of the test driver.
+                let token = |prefix| {
+                    agent
+                        .split_whitespace()
+                        .find_map(|s| s.strip_prefix(prefix))
+                };
+                if let Some(version) = token("Version/").or_else(|| token("AppleWebKit/")) {
+                    browser.product = format!("WebKit/{version}");
+                }
+                browser.wire.state(|s| s.user_agent = agent.into());
+            }
+        }
+        Ok(browser)
+    }
+
+    async fn start(options: &Launch) -> Result<Self> {
         let (process, endpoint) = options.start().await?;
         let mut browser = match endpoint {
             launch::Endpoint::WebSocket(url) => Self::connect_native(&url, true).await?,
             launch::Endpoint::Pipe(pipe) => {
-                let wire = Wire::start(inspector::Inspector::new(pipe, &options));
+                let wire = Wire::start(inspector::Inspector::new(pipe, options));
                 wire.state(|s| s.engine = options.browser);
                 timeout(Duration::from_secs(20), Self::from_wire(wire, true))
                     .await
@@ -124,13 +195,6 @@ impl Browser {
         browser.wire.state(|s| s.engine = options.browser);
         browser.process = Some(process);
         browser.init_downloads("").await?;
-        if browser.inspector() {
-            if browser.selected.is_empty() {
-                browser.new_page(None).await?;
-            } else {
-                browser.wait_initialized(&browser.selected).await?;
-            }
-        }
         Ok(browser)
     }
 
@@ -166,6 +230,7 @@ impl Browser {
     async fn from_wire(wire: Wire, owned: bool) -> Result<Self> {
         wire.state(|s| s.owned = owned);
         let version = wire.call("", "Browser.getVersion", json!({})).await?;
+        wire.state(|s| s.user_agent = version["userAgent"].as_str().unwrap_or_default().to_owned());
         wire.call(
             "",
             "Target.setAutoAttach",
@@ -212,6 +277,11 @@ impl Browser {
     /// Whether this connection owns the browser process and its initial profile.
     pub fn owned(&self) -> bool {
         self.process.is_some()
+    }
+    /// The browser's original User-Agent, independent of context settings.
+    /// A remote adapter may omit it.
+    pub fn user_agent(&self) -> String {
+        self.wire.state(|s| s.user_agent.clone())
     }
     pub fn product(&self) -> &str {
         &self.product
@@ -358,7 +428,7 @@ impl Browser {
         videos
     }
 
-    pub async fn new_page(&mut self, context: Option<&str>) -> Result<String> {
+    async fn attach_blank(&mut self, context: Option<&str>) -> Result<(String, String)> {
         let mut params = json!({"url":"about:blank"});
         if let Some(name) = context {
             if !self.contexts.contains_key(name) {
@@ -379,6 +449,11 @@ impl Browser {
         )
         .await
         .context("new page did not attach")??;
+        Ok((id, native.to_owned()))
+    }
+
+    pub async fn new_page(&mut self, context: Option<&str>) -> Result<String> {
+        let (id, native) = self.attach_blank(context).await?;
         let result = match self.wait_initialized(&id).await {
             Ok(()) => Box::pin(self.page(Some(&id))?.seed_pending_session()).await,
             Err(error) => Err(error),
@@ -407,7 +482,17 @@ impl Browser {
             }),
         )
         .await
-        .context("browser context initialization timed out")??
+        .with_context(|| {
+            self.wire.state(|s| {
+                let Some(page) = s.targets.iter().find(|t| t.info.id == id) else {
+                    return "page closed during initialization".to_owned();
+                };
+                format!(
+                    "browser context initialization timed out ({} pending commands, {} frames, {} main worlds)",
+                    page.initializing, page.frames.len(), page.worlds.len()
+                )
+            })
+        })??
     }
 
     pub async fn close_page(&mut self, id: &str) -> Result<()> {

@@ -91,7 +91,8 @@ impl Browser {
                 self.event_command(&tab, &action, &request).await?
             }
             "info" | "tab-list" => {
-                json!({"product":self.product,"extension":self.extension,"tabs":self.refresh_tabs().await,
+                json!({"product":self.product,"engine":self.engine().family(),"userAgent":self.user_agent(),
+                "extension":self.extension,"tabs":self.refresh_tabs().await,
                 "selected":self.selected,"contexts":self.contexts})
             }
             "grant-permissions" | "clear-permissions" => {

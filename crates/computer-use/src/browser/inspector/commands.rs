@@ -78,6 +78,7 @@ impl Client {
             self.send(scope, method, params).await?;
         }
         if provisional {
+            self.restore_webkit_settings(sid, target).await?;
             self.restore_webkit_scripts(sid, target).await?;
             if let Some(headers) = self.page(sid, |page| Ok(page.network.headers.clone()))? {
                 self.send(scope, "Network.setExtraHTTPHeaders", headers)
@@ -137,32 +138,14 @@ impl Client {
                 )
             }
             "Target.setAutoAttach" => self.enable().await,
-            "Emulation.setGeolocationOverride" | "Emulation.clearGeolocationOverride" => {
-                if p["latitude"].is_number() {
-                    let mut geo = fields(p, &["latitude", "longitude", "accuracy"]);
-                    if !ff {
-                        // WebCore takes epoch seconds and multiplies by
-                        // 1000 for the public GeolocationPosition timestamp.
-                        geo["timestamp"] = json!(
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)?
-                                .as_secs_f64()
-                        );
-                    }
-                    options["geolocation"] = geo;
-                } else if ff {
-                    options["geolocation"] = Value::Null;
-                }
-                self.root(
-                    if ff {
-                        "Browser.setGeolocationOverride"
-                    } else {
-                        "Playwright.setGeolocationOverride"
-                    },
-                    options,
-                )
-                .await
-            }
+            "Emulation.setGeolocationOverride"
+            | "Emulation.setLocaleOverride"
+            | "Emulation.setTimezoneOverride"
+            | "Emulation.setUserAgentOverride"
+            | "Emulation.setTouchEmulationEnabled"
+            | "Page.setBypassCSP"
+            | "Emulation.setScriptExecutionDisabled"
+            | "Network.emulateNetworkConditions" => self.emulate_context(method, p, options).await,
             "Browser.grantPermissions" | "Browser.resetPermissions" if ff => {
                 self.root(method, p.clone()).await
             }
@@ -442,7 +425,16 @@ impl Client {
                     self.proxy(sid, method, params).await
                 }
             }
-            "Input.dispatchTouchEvent" | "Input.dispatchMouseEvent" => self.pointer(sid, method, p).await,
+            "Input.dispatchTapEvent" | "Input.dispatchMouseEvent" => self.pointer(sid, method, p).await,
+            "Emulation.setEmulatedMedia" => self.media(sid, p).await,
+            "Emulation.clearDeviceMetricsOverride" => {
+                if ff {
+                    return self.render(sid,"Page.setViewportSize",json!({"viewportSize":null})).await;
+                }
+                self.proxy(sid, method, json!({})).await?;
+                self.webkit_override(sid, "screen", "Page.setScreenSizeOverride", json!({})).await?;
+                Ok(json!({}))
+            }
             "Emulation.setDeviceMetricsOverride" => {
                 if ff {
                     self.render(
@@ -456,18 +448,13 @@ impl Client {
                     let mut options = fields(p, &["width", "height", "deviceScaleFactor"]);
                     options["fixedLayout"] = p["mobile"].clone();
                     self.proxy(sid, method, options).await?;
-                    self.render(sid, "Page.setScreenSizeOverride", json!({"width":p["screenWidth"],"height":p["screenHeight"]})).await
+                    self.webkit_override(sid,"screen","Page.setScreenSizeOverride",json!({"width":p["screenWidth"],"height":p["screenHeight"]})).await?;
+                    Ok(json!({}))
                 }
             }
-            "Emulation.setTouchEmulationEnabled" => {
-                if ff {
-                    let mut params = self.context(sid)?;
-                    params["hasTouch"] = p["enabled"].clone();
-                    self.root("Browser.setTouchOverride", params).await
-                } else {
-                    self.render(sid, "Page.setTouchEmulationEnabled", p.clone()).await
-                }
-            }
+            "Emulation.setTouchEmulationEnabled" | "Emulation.setScriptExecutionDisabled"
+            | "Emulation.setUserAgentOverride" | "Emulation.setTimezoneOverride"
+            | "Page.setBypassCSP" | "Network.emulateNetworkConditions" if !ff=>self.webkit_emulate(sid,method,p).await,
             "Inspector.chooser" => {
                 // Closing the input or its tab during interception is normal.
                 let _ = self.dom(sid, method, p).await;
@@ -502,13 +489,6 @@ impl Client {
                 .map(|(_, v)| v)
                 .sum::<u32>()
         );
-        if method == "Input.dispatchTouchEvent" {
-            return if ff {
-                self.render(sid, "Page.dispatchTouchEvent", params).await
-            } else {
-                self.proxy(sid, method, params).await
-            };
-        }
         for axis in ["x", "y"] {
             params[axis] = json!(
                 p[axis]
@@ -516,6 +496,13 @@ impl Client {
                     .context("invalid pointer position")?
                     .round() as i64
             )
+        }
+        if method == "Input.dispatchTapEvent" {
+            return if ff {
+                self.render(sid, "Page.dispatchTapEvent", params).await
+            } else {
+                self.proxy(sid, method, params).await
+            };
         }
         if p["type"] == "mouseWheel" {
             let mut params = fields(&params, &["x", "y", "modifiers", "deltaX", "deltaY"]);

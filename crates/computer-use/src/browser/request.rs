@@ -563,10 +563,11 @@ impl Browser {
             self.setting_context(tab.unwrap_or(&self.selected), &json!({"context":context}))?;
         let (client, defaults) = self.wire.state(|s| {
             let defaults = s.defaults.entry(id.clone()).or_default();
-            (
-                defaults.http.get_or_insert_with(transport).clone(),
-                defaults.request_options(),
-            )
+            let mut options = defaults.request_options();
+            if options["userAgent"].is_null() && !s.user_agent.is_empty() {
+                options["userAgent"] = json!(s.user_agent);
+            }
+            (defaults.http.get_or_insert_with(transport).clone(), options)
         });
         let mut api = ApiRequestContext {
             client,

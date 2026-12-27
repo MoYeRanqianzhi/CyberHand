@@ -572,6 +572,20 @@ impl Page<'_> {
     }
 
     pub async fn tap(&self, x: f64, y: f64) -> Result<()> {
+        self.tap_with(x, y, self.input(|i| i.modifiers)?).await
+    }
+
+    async fn tap_with(&self, x: f64, y: f64, modifiers: u8) -> Result<()> {
+        // Inspector taps are atomic. Chromium models the active contacts
+        // explicitly, so cancellation must clear an outstanding contact.
+        if self.browser.inspector() {
+            return self
+                .inject(
+                    "Input.dispatchTapEvent",
+                    json!({"x":x,"y":y,"modifiers":modifiers}),
+                )
+                .await;
+        }
         let mut held = Release {
             page: self,
             actions: vec![(
@@ -581,12 +595,12 @@ impl Page<'_> {
         };
         self.inject(
             "Input.dispatchTouchEvent",
-            json!({"type":"touchStart","touchPoints":[{"x":x,"y":y}]}),
+            json!({"type":"touchStart","touchPoints":[{"x":x,"y":y}],"modifiers":modifiers}),
         )
         .await?;
         self.inject(
             "Input.dispatchTouchEvent",
-            json!({"type":"touchEnd","touchPoints":[]}),
+            json!({"type":"touchEnd","touchPoints":[],"modifiers":modifiers}),
         )
         .await?;
         held.actions.clear();
@@ -641,8 +655,14 @@ impl Page<'_> {
                 return Ok(());
             }
         }
+        let (buttons, mut modifiers) = self.input(|i| (i.buttons, i.modifiers))?;
+        for key in options["modifiers"].as_array().into_iter().flatten() {
+            let bit = modifier(key.as_str().context("expected keyboard modifier")?);
+            ensure!(bit != 0, "invalid keyboard modifier");
+            modifiers |= bit;
+        }
         if action == "tap" {
-            return self.tap(x, y).await;
+            return self.tap_with(x, y, modifiers).await;
         }
         let button = options["button"].as_str().unwrap_or("left");
         let count = if action == "dblclick" {
@@ -654,12 +674,6 @@ impl Page<'_> {
         let delay = options["delay"].as_u64().unwrap_or(0);
         ensure!(delay <= 60_000, "pointer delay exceeds 60000 ms");
         let mask = button_mask(button)?;
-        let (buttons, mut modifiers) = self.input(|i| (i.buttons, i.modifiers))?;
-        for key in options["modifiers"].as_array().into_iter().flatten() {
-            let bit = modifier(key.as_str().context("expected keyboard modifier")?);
-            ensure!(bit != 0, "invalid keyboard modifier");
-            modifiers |= bit;
-        }
         self.move_to(x, y, 1).await?;
         if self.frame.is_some()
             && options["force"] != true

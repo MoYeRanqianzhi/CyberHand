@@ -367,6 +367,12 @@ impl Launch {
                 "extensions and WebMCP require Chromium"
             );
             if self.browser == Engine::Firefox {
+                // A modifier held on the desktop must not change the
+                // launch mode of an unrelated automation window. Keep
+                // background Remote Settings traffic out of the profile.
+                cmd.env("MOZ_DISABLE_SAFE_MODE_KEY", "1")
+                    .env("MOZ_REMOTE_SETTINGS_DISABLED", "1")
+                    .env("MOZ_REMOTE_SETTINGS_DEVTOOLS", "1");
                 cmd.args(["-no-remote", "-profile"])
                     .arg(dir)
                     .args(["-juggler-pipe", "-silent"]);

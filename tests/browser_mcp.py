@@ -91,6 +91,18 @@ def exercise(binary, root, origin, *options):
         second = browser("navigate", "b", url=origin+"/other")
         assert (main["browserId"] != second["browserId"]
                 and main["controller"] != second["controller"])
+        # Context defaults do not leak to another owner, and a tab
+        # override must not change the network policy of its sibling.
+        sibling = browser("tabs", action="new", url=origin+"/sibling")
+        def online(tab, thread="a"):
+            return browser("evaluate",thread,tab=tab,function="()=>navigator.onLine")["result"]
+        browser("network_state_set",state="offline")
+        assert not online(main["tab"]) and not online(sibling["tab"]) and online(second["tab"],"b")
+        browser("network_state_set",state="online")
+        browser("network_state_set",state="offline",tab=sibling["tab"])
+        assert online(main["tab"]) and not online(sibling["tab"])
+        browser("tabs",action="close",tab=sibling["tab"])
+        browser("tabs",action="select",tab=main["tab"])
         assert "browser_credentials" in names
         fixture = browser("credentials", operation="create", rpId="localhost")["result"]
         assert "privateKey" not in fixture and fixture["publicKey"] and fixture["signCount"] == 0

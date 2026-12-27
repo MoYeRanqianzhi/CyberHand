@@ -5,6 +5,7 @@
 mod commands;
 mod cookies;
 mod dom;
+mod emulation;
 mod events;
 mod network;
 mod recorder;
@@ -73,6 +74,7 @@ struct Page {
     objects: HashMap<String, (i64, String)>,
     network: network::Network,
     scripts: scripts::Scripts,
+    overrides: BTreeMap<&'static str, (&'static str, Value)>,
     dialog: Option<String>,
     chooser: u64,
     paused: bool,

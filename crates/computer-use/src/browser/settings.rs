@@ -141,6 +141,8 @@ impl StorageState {
 
 #[derive(Default, Clone)]
 pub(super) struct Settings {
+    pub locale: Option<String>,
+    pub agent: Value,
     pub headers: Value,
     pub media: BTreeMap<String, String>,
     pub viewport: Value,
@@ -940,11 +942,13 @@ impl Page<'_> {
             "reset-viewport" => {
                 self.call("Emulation.clearDeviceMetricsOverride", json!({}))
                     .await?;
-                self.call(
-                    "Emulation.setTouchEmulationEnabled",
-                    json!({"enabled":false}),
-                )
-                .await?;
+                // Touch capability is independent of window geometry.
+                // Firefox, in particular, shares it across the context.
+                self.browser.wire.state(|s| {
+                    if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
+                        t.settings.viewport = Value::Null;
+                    }
+                });
             }
             _ => bail!("unknown browser action: {action}"),
         }

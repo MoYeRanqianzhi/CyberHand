@@ -30,11 +30,18 @@ const HEADERS: &str = "Network.setExtraHTTPHeaders";
 // repeated page command would both leak a page override to its siblings
 // and silently do nothing for a context without pages.
 fn native_context(engine: Engine, method: &str) -> bool {
-    engine.inspector()
-        && matches!(
-            method,
-            "Emulation.setGeolocationOverride" | "Emulation.clearGeolocationOverride"
-        )
+    match method {
+        "Emulation.setGeolocationOverride"
+        | "Emulation.clearGeolocationOverride"
+        | "Emulation.setLocaleOverride" => engine.inspector(),
+        "Emulation.setTimezoneOverride"
+        | "Emulation.setUserAgentOverride"
+        | "Emulation.setTouchEmulationEnabled"
+        | "Page.setBypassCSP"
+        | "Emulation.setScriptExecutionDisabled"
+        | "Network.emulateNetworkConditions" => engine == Engine::Firefox,
+        _ => false,
+    }
 }
 
 fn applicable(kind: &str, method: &str) -> bool {
@@ -52,6 +59,12 @@ fn applicable(kind: &str, method: &str) -> bool {
 }
 
 impl Defaults {
+    pub fn scripts_disabled(&self) -> bool {
+        self.commands
+            .get("Emulation.setScriptExecutionDisabled")
+            .is_some_and(|v| v["value"] == true)
+    }
+
     pub fn visited(&mut self, origin: String) {
         // One extra entry signals an incomplete index. An export must
         // report that condition rather than silently losing data.
@@ -81,6 +94,8 @@ impl Defaults {
             }
         }
         target.settings.media.clone_from(&self.settings.media);
+        target.settings.locale.clone_from(&self.settings.locale);
+        target.settings.agent.clone_from(&self.settings.agent);
         target.settings.viewport.clone_from(&self.settings.viewport);
         for (&method, params) in &self.commands {
             if !native_context(engine, method) && applicable(&target.info.kind, method) {
@@ -119,12 +134,26 @@ fn merge_headers(base: &Value, page: &Value) -> Value {
 }
 
 impl Settings {
-    fn configure(&mut self, action: &str, p: &Value) -> Result<Vec<(&'static str, Value)>> {
+    fn configure(
+        &mut self,
+        engine: Engine,
+        default_agent: &str,
+        action: &str,
+        p: &Value,
+    ) -> Result<Vec<(&'static str, Value)>> {
         let command = match action {
             "resize" => {
                 let w = number(p, "width")?;
                 let h = number(p, "height")?;
-                let ratio = p["deviceScaleFactor"].as_f64().unwrap_or(1.);
+                // setViewportSize changes dimensions, leaving device
+                // scale and the touch policy of the context in place.
+                let ratio = p["deviceScaleFactor"]
+                    .as_f64()
+                    .or_else(|| self.viewport["deviceScaleFactor"].as_f64())
+                    .unwrap_or(1.);
+                let mobile = p["isMobile"]
+                    .as_bool()
+                    .unwrap_or(self.viewport["mobile"] == true);
                 ensure!(
                     (1.0..=16384.).contains(&w)
                         && (1.0..=16384.).contains(&h)
@@ -132,16 +161,17 @@ impl Settings {
                         && w * h * ratio * ratio <= 100_000_000.,
                     "invalid viewport"
                 );
-                self.viewport = json!({"width":w as i64,"height":h as i64,"deviceScaleFactor":ratio,"mobile":p["isMobile"]==true,
+                self.viewport = json!({"width":w as i64,"height":h as i64,"deviceScaleFactor":ratio,"mobile":mobile,
                     "screenWidth":p["screen"]["width"].as_u64().unwrap_or(w as u64),
                     "screenHeight":p["screen"]["height"].as_u64().unwrap_or(h as u64)});
-                return Ok(vec![
-                    ("Emulation.setDeviceMetricsOverride", self.viewport.clone()),
-                    (
+                let mut calls = vec![("Emulation.setDeviceMetricsOverride", self.viewport.clone())];
+                if let Some(touch) = p["hasTouch"].as_bool().or_else(|| p["isMobile"].as_bool()) {
+                    calls.push((
                         "Emulation.setTouchEmulationEnabled",
-                        json!({"enabled":p["hasTouch"]==true||p["isMobile"]==true}),
-                    ),
-                ]);
+                        json!({"enabled":touch}),
+                    ));
+                }
+                return Ok(calls);
             }
             "emulate-media"
             | "set-media"
@@ -169,6 +199,19 @@ impl Settings {
                             .then(|| p["value"].as_str())
                             .flatten()
                     }) {
+                        let valid = match field {
+                            "colorScheme" => matches!(value, "light" | "dark" | "no-preference"),
+                            "reducedMotion" => matches!(value, "no-preference" | "reduce"),
+                            "forcedColors" => matches!(value, "active" | "none"),
+                            "contrast" => {
+                                matches!(value, "no-preference" | "more")
+                                    || (engine != Engine::WebKit
+                                        && matches!(value, "less" | "custom"))
+                            }
+                            "media" => matches!(value, "screen" | "print"),
+                            _ => unreachable!(),
+                        };
+                        ensure!(valid, "invalid {field} for {}", engine.family());
                         self.media.insert(css.into(), value.into());
                     }
                 }
@@ -212,17 +255,48 @@ impl Settings {
                 "Emulation.setTimezoneOverride",
                 json!({"timezoneId":text(p,"timezoneId")?}),
             ),
-            "set-locale" => (
-                "Emulation.setLocaleOverride",
-                json!({"locale":text(p,"locale")?}),
-            ),
+            "set-locale" => {
+                let locale = text(p, "locale")?;
+                ensure!(
+                    !locale.is_empty()
+                        && locale.len() <= 128
+                        && locale
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                    "expected a language tag"
+                );
+                self.locale = Some(locale.into());
+                let mut calls = vec![("Emulation.setLocaleOverride", json!({"locale":locale}))];
+                if !engine.inspector() {
+                    // CDP handles Intl and navigator.language in
+                    // separate commands. Preserve the selected UA.
+                    if self.agent.is_null() {
+                        self.agent = json!({"userAgent":default_agent})
+                    }
+                    self.agent["acceptLanguage"] = json!(locale);
+                    calls.push(("Emulation.setUserAgentOverride", self.agent.clone()));
+                }
+                return Ok(calls);
+            }
             "set-user-agent" => {
                 let mut params = json!({"userAgent":text(p,"userAgent")?});
+                super::route::headers(&json!({"User-Agent":p["userAgent"]}))?;
+                if !engine.inspector()
+                    && let Some(locale) = &self.locale
+                {
+                    params["acceptLanguage"] = json!(locale)
+                }
                 for name in ["acceptLanguage", "platform", "userAgentMetadata"] {
                     if let Some(value) = p.get(name) {
+                        ensure!(
+                            !engine.inspector() || name == "platform",
+                            "{} does not support {name} on user agent overrides",
+                            engine.family()
+                        );
                         params[name] = value.clone()
                     }
                 }
+                self.agent = params.clone();
                 ("Emulation.setUserAgentOverride", params)
             }
             "set-headers" => {
@@ -232,6 +306,13 @@ impl Settings {
                 (HEADERS, json!({"headers":self.headers}))
             }
             "network-state-set" => {
+                ensure!(
+                    !engine.inspector()
+                        || ["latency", "download", "upload"]
+                            .iter()
+                            .all(|k| p.get(k).is_none()),
+                    "bandwidth and latency emulation require Chromium"
+                );
                 let state = text(p, "state")?;
                 ensure!(
                     matches!(state, "online" | "offline"),
@@ -298,7 +379,9 @@ impl Browser {
             let defaults = s.defaults.entry(context.clone()).or_default();
             let mut calls = Vec::new();
             if wide {
-                let commands = defaults.settings.configure(action, p)?;
+                let mut next = defaults.settings.clone();
+                let commands = next.configure(s.engine, &s.user_agent, action, p)?;
+                defaults.settings = next;
                 for (method, params) in commands {
                     match method {
                         "Emulation.clearGeolocationOverride" => {
@@ -363,6 +446,12 @@ impl Browser {
                             "Emulation.setEmulatedMedia" => {
                                 t.settings.media.clone_from(&defaults.settings.media)
                             }
+                            "Emulation.setUserAgentOverride" => {
+                                t.settings.agent.clone_from(&defaults.settings.agent)
+                            }
+                            "Emulation.setLocaleOverride" => {
+                                t.settings.locale.clone_from(&defaults.settings.locale)
+                            }
                             _ => {}
                         }
                         calls.push((t.session.clone(), method, args));
@@ -375,9 +464,13 @@ impl Browser {
                     .find(|t| t.info.id == tab)
                     .context("page closed")?;
                 let mut next = t.settings.clone();
-                for (method, mut params) in next.configure(action, p)? {
+                for (method, mut params) in next.configure(s.engine, &s.user_agent, action, p)? {
+                    // WebKit accepts an offline command on a renderer
+                    // but changes every page sharing its network session.
                     ensure!(
-                        !native_context(s.engine, method),
+                        !native_context(s.engine, method)
+                            && !(s.engine == Engine::WebKit
+                                && method == "Network.emulateNetworkConditions"),
                         "{} only supports {action} for a whole context. Use --context-wide",
                         s.engine.family()
                     );

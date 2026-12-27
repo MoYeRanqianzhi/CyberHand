@@ -490,6 +490,8 @@ impl Pool {
             row["result"] = json!({"tabs":entry.browser.tabs()});
             if p["_realms"] == true {
                 row["baseURL"] = json!(entry.profile.base_url());
+                row["result"]["userAgent"] = json!(entry.browser.user_agent());
+                row["result"]["engine"] = json!(entry.browser.engine().family());
                 row["realms"] = Box::pin(
                     state
                         .as_mut()
@@ -533,6 +535,15 @@ impl Pool {
                 json!({"browserId":entry.browser.id(),"controller":entry.label,"session":name,"result":result}),
             );
         }
+        // A debugger pause pins the tab during resume. Determine the
+        // requested network scope before adding that internal target.
+        if action == "network-state-set"
+            && entry.browser.owned()
+            && p.get("tab").is_none()
+            && p.get("contextWide").is_none()
+        {
+            p["contextWide"] = json!(true);
+        }
         // Park the call before any operation has taken place. The browser
         // can be inspected while paused, but changing the selected tab or
         // reopening the same session may not redirect the suspended call.
@@ -570,7 +581,11 @@ impl Pool {
             return Ok(row);
         }
         entry.last = Instant::now();
-        let script_info = p["_realms"] == true && action == "info";
+        // A plain run can start with a page operation in an existing
+        // session. Supply the binding on that same receipt so synchronous
+        // metadata does not need a second command or a selection race.
+        let script_info = p["_realms"] == true
+            && (matches!(action.as_str(), "info" | "tab-list") || p.get("browserId").is_none());
         let video_name = if action == "video-start" {
             let hint = p
                 .get("filename")
@@ -636,7 +651,17 @@ impl Pool {
             }
         }
         if script_info {
-            result["baseURL"] = json!(entry.profile.base_url())
+            result["baseURL"] = json!(entry.profile.base_url());
+            if !matches!(action.as_str(), "info" | "tab-list") {
+                let context = result["tab"]
+                    .as_str()
+                    .and_then(|tab| entry.browser.context_name(tab));
+                result["browserInfo"] = json!({
+                    "context":context,"selected":entry.browser.selected(),
+                    "product":entry.browser.product(),"engine":entry.browser.engine().family(),
+                    "userAgent":entry.browser.user_agent()
+                });
+            }
         }
         result["session"] = json!(name);
         result["controller"] = json!(entry.label);

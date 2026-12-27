@@ -43,6 +43,7 @@ function __chRealms(state,makePage,attachHandles) {
     }
     function update(data){
         if(!data)return
+        if("viewport" in data)state.viewport=data.viewport
         activeSockets=new Set(data.sockets||[])
         if(sockets.size>512)for(const id of sockets.keys())if(!activeSockets.has(id) && sockets.size>512)sockets.delete(id)
         for(const item of frames)item.detached=true

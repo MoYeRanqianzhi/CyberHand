@@ -81,7 +81,7 @@ function __browserAPI(host) {
 
     function session(name) {
         if (sessions.has(name)) return sessions.get(name)
-        let id, timeout, navigationTimeout, selected, initial,baseURL
+        let id, timeout, navigationTimeout, selected, initial,baseURL, userAgent, product, family, connected=false
         const pages = new Map()
         const contexts = new Map()
         const handlers = new Map()
@@ -128,12 +128,21 @@ function __browserAPI(host) {
             if (row.browserId) id = row.browserId
             if (row.baseURL)baseURL=row.baseURL
             if (action === "close" || action === "detach") {
+                connected=false
                 sessions.delete(name)
                 for (const state of pages.values()) state.closed=true
                 pages.clear()
             }
-            if (["open","attach","info","tab-list"].includes(action)) {
-                selected=row.result.selected??row.selected
+            const refresh=["open","attach","info","tab-list"].includes(action)
+            const meta=refresh?row.result:row.browserInfo
+            if(meta){
+                selected=meta.selected??row.selected
+                userAgent=meta.userAgent
+                product=meta.product??row.product
+                family=meta.engine
+                connected=true
+            }
+            if (refresh) {
                 for (const key of Object.keys(row.result.contexts || {})) nativeContexts.set(row.result.contexts[key],key)
                 const current = row.result.tabs
                 for (const [key, state] of pages) {
@@ -242,7 +251,6 @@ function __browserAPI(host) {
                     state.recordVideo=!!row.recordVideo
                     state.tree.update(row.realms)
                     state.url=row.url || url || "about:blank"
-                    state.viewport=options.viewport
                     if(url!==undefined && params.url===undefined)await state.page.goto(url)
                     await ctx._events.after()
                     return state.page
@@ -337,6 +345,7 @@ function __browserAPI(host) {
                 const row=await send(action,p)
                 if (!state.tab && row.tab && action!=="tab-close") {
                     state.tab=row.tab
+                    state.ctx=row.browserInfo?.context??state.ctx
                     state.recordVideo=!!row.recordVideo
                     pages.set(row.tab,state)
                     state.tree.update(row.realms)
@@ -482,8 +491,8 @@ function __browserAPI(host) {
                 addScriptTag:opts=>run("add-script",opts),addStyleTag:opts=>run("add-style",opts),
                 addInitScript:(fn,arg)=>addInit(run,fn,arg),
                 setDefaultTimeout(ms){state.timeout=ms},setDefaultNavigationTimeout(ms){state.navigationTimeout=ms},
-                async setViewportSize(size){await run("resize",size);state.viewport=size},
-                viewportSize:()=>state.viewport ?? null,emulateMedia:opts=>run("emulate-media",opts),
+                async setViewportSize(size){await run("resize",size)},
+                viewportSize:()=>state.viewport ? {...state.viewport} : null,emulateMedia:opts=>run("emulate-media",opts),
                 setExtraHTTPHeaders:headers=>run("set-headers",{headers}),
                 screenshot:opts=>run("screenshot",opts),pdf:opts=>run("pdf",opts),
                 snapshot:opts=>run("snapshot",opts),ariaSnapshot:opts=>run("snapshot",opts),find:(query,opts)=>run("find",{...opts,query}),
@@ -657,6 +666,9 @@ function __browserAPI(host) {
         }
         const api={
             session, id:()=>id, name, page:tab=>bind(tab).page,
+            userAgent:()=>userAgent, isConnected:()=>connected,
+            version:()=>product?.split("/").at(-1),
+            browserType:()=>engines[family],
             async open(opts={}) {await send("open",typeof opts==="string"?{url:opts}:opts);return api},
             async attach(opts={}) {await send("attach",opts);return api},
             async info(){return (await send("info")).result},
@@ -684,8 +696,9 @@ function __browserAPI(host) {
         name:()=>browser,
         launch:(options={})=>session(options.session || autoName("launch")).open({...options,browser})
     })
+    const engines={chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit")}
     const browser=session()
-    return {browser,page:browser.page(),request:__chRequestFactory(host),chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit"),expect:__chExpect,selectors}
+    return {browser,page:browser.page(),request:__chRequestFactory(host),...engines,expect:__chExpect,selectors}
 }
 
 // Auto-retry the observation, never the user's preceding action. A failed
