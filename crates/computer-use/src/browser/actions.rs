@@ -41,8 +41,11 @@ impl Browser {
             .transpose()?;
         let mut tab = selected.unwrap_or(&self.selected).to_owned();
         let result = match action.as_str() {
+            "events" | "event-cursor" | "wait-for-event" => {
+                self.event_command(&tab, &action, &request).await?
+            }
             "info" | "tab-list" => {
-                json!({"product":self.product,"extension":self.extension,"tabs":self.tabs(),
+                json!({"product":self.product,"extension":self.extension,"tabs":self.refresh_tabs().await,
                 "selected":self.selected,"contexts":self.contexts})
             }
             "context-new" => json!(self.new_context(text(&request, "name")?).await?),
@@ -128,7 +131,18 @@ impl Page<'_> {
             .is_some();
         let delay = p["delay"].as_u64().unwrap_or(0);
         match action {
-            "goto" => return self.navigate(text(p, "url")?, until).await,
+            "goto" => {
+                let result = self.navigate(text(p, "url")?, until).await?;
+                if p["response"] == true {
+                    if result["loaderId"].is_null() {
+                        return Ok(Value::Null);
+                    }
+                    return self
+                        .request_metadata(&json!({"document":true,"loaderId":result["loaderId"]}))
+                        .await;
+                }
+                return Ok(result);
+            }
             "title" => return Ok(json!(self.title().await?)),
             "url" => return Ok(json!(self.url().await?)),
             "content" => {
@@ -175,6 +189,9 @@ impl Page<'_> {
                     sleep(Duration::from_millis(25)).await;
                 }
                 self.wait_ready(until).await?;
+                if p["response"] == true && self.attached(|t| t.loader != previous)? {
+                    return self.request_metadata(&json!({"document":true})).await;
+                }
             }
             "bring-to-front" => {
                 self.call("Page.bringToFront", json!({})).await?;
@@ -454,6 +471,7 @@ impl Page<'_> {
                     .await?
             }
             "webmcp-list" | "webmcp-call" => return self.webmcp(action, p).await,
+            "request-metadata" => return self.request_metadata(p).await,
             "har-save" | "har-start" | "har-stop" => return self.har(action, p).await,
             "route" | "route-from-har" | "route-list" | "unroute" | "set-http-credentials" => {
                 return self.route(action, p).await;

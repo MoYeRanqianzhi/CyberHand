@@ -107,6 +107,52 @@ def check(folder, binary, server):
         open_args = ["open", "/first", "--config=browser.json"]
         a = cli(*open_args, "--webmcp")
         assert cli("eval", "window.first")["result"] == [877, None]
+        cursor = cli("event-cursor")["result"]
+        cli("eval", "console.log('cursor-check')")
+        for _ in range(2):
+            event = cli("wait-for-event", "console", f"--after={cursor}", "--timeout=600")["result"]
+            assert event["data"]["text"] == "cursor-check"
+        events = cli("run-code", """async page=>{
+            const log=[]
+            page.once("console",m=>log.push([m.type(),m.text()]))
+            await page.evaluate(()=>{console.log("first");console.log("second")})
+            const output=await Promise.all([
+                page.waitForRequest("**/echo",{timeout:2500}),
+                page.waitForResponse(r=>r.url().endsWith("/echo") && r.status()===201,{timeout:2500}),
+                page.evaluate(async()=>{await fetch('/echo',{method:'POST',body:'{"n":21}'})})
+            ])
+            const [req,res]=output
+            const response=await page.goto("/first")
+            return [log,req.method(),req.postDataJSON().n,req===res.request(),res.ok(),
+              await res.headerValue("X-Reply"),(await res.json()).n,response.status(),page.url()]
+        }""")["result"]
+        assert events == [[["log","first"]],"POST",21,True,True,"accepted",21,200,origin+"/first"], events
+        print("Event cursors, listener lifetime, concurrent waits and HTTP objects passed.")
+        callbacks = cli("run-code", """async page=>{
+            page.setDefaultTimeout(2500)
+            await page.evaluate(()=>{document.querySelector("button").onclick=()=>window.open("/child","_blank")})
+            const opened=page.waitForEvent("popup")
+            await page.getByRole("button").click()
+            const child=await opened
+            await child.waitForURL("**/child")
+            const correct=await child.opener()===page
+            const title=await child.title()
+            const closed=child.waitForEvent("close",{timeout:1500})
+            await child.close()
+            const same=await closed===child
+            await page.evaluate(()=>{document.querySelector("button").onclick=()=>window.answer=prompt("Question")})
+            page.once("dialog",async dialog=>{await dialog.accept(dialog.message()+"!")})
+            await page.getByRole("button").click()
+            const answer=await page.evaluate(()=>window.answer)
+            const pending=page.waitForEvent("download")
+            await page.evaluate(()=>{const a=document.createElement("a");a.href="/bytes";a.download="one.dat";a.click()})
+            const dl=await pending
+            const saved=[dl.suggestedFilename(),await dl.failure()]
+            await dl.delete()
+            return [correct,title,same,answer,saved]
+        }""")["result"]
+        assert callbacks == [True,"Local only",True,"Question!",["one.dat",None]], callbacks
+        print("Popup, close, prompt and download handlers passed.")
         available = cli("eval", "typeof (document.modelContext ?? navigator.modelContext)?.registerTool")["result"]
         if available == "function":
             cli("eval", """(document.modelContext ?? navigator.modelContext).registerTool({name:"fixture_echo",description:"Local echo",

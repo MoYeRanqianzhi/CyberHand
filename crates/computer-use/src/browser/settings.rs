@@ -83,6 +83,7 @@ impl<'a> Page<'a> {
             if let Some(t) = s.targets.iter_mut().find(|t| t.native == doc.native) {
                 t.storage_document = true;
                 t.info.kind = "page".into();
+                s.journal.forget(&t.info.id);
             }
         });
         doc.page = self.browser.page(Some(&id))?;

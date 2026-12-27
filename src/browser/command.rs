@@ -41,6 +41,7 @@ Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              fill TARGET TEXT  clear TARGET  select TARGET VALUE  drag FROM TO
              upload PATH... [--target=SELECTOR]  drop TARGET --path=FILE
              downloads  download ID  download-save ID FILE  download-cancel ID  download-delete ID
+             event-cursor  events --after=N  wait-for-event EVENT [--after=N]
              dialog  dialog-accept [TEXT]  dialog-dismiss  highlight  hide-highlight
              press KEY  keydown KEY  keyup KEY  type TEXT  insert-text TEXT
              mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
@@ -153,7 +154,8 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
             json!(raw.parse::<f64>()?)
         }
         "index" | "depth" | "limit" | "timeout" | "width" | "height" | "idleTimeout" | "delay"
-        | "quality" | "steps" | "ms" | "clickCount" | "status" | "fps" | "duration" | "times" => {
+        | "after" | "waitMs" | "quality" | "steps" | "ms" | "clickCount" | "status" | "fps"
+        | "duration" | "times" => {
             json!(raw.parse::<u64>()?)
         }
         "params" | "stateJson" | "headers" | "modifiers" | "arg" | "fields" | "init"
@@ -182,6 +184,7 @@ fn positionals(action: &str) -> &'static [&'static str] {
         "find" => &["query"],
         "wait-for" | "type" | "insert-text" | "dialog-accept" => &["text"],
         "wait-for-timeout" => &["ms"],
+        "wait-for-event" => &["event"],
         "wait-for-load-state" | "network-state-set" => &["state"],
         "press" | "keydown" | "keyup" => &["key"],
         "mousemove" => &["x", "y"],

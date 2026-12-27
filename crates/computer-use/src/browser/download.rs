@@ -55,7 +55,7 @@ impl State {
                 return vec![];
             };
             while origin.info.kind != "page" {
-                let Some(parent) = self.find(&origin.parent) else {
+                let Some(parent) = self.targets.iter().find(|t| t.session == origin.parent) else {
                     return vec![];
                 };
                 origin = parent;
@@ -78,6 +78,7 @@ impl State {
                 received: 0,
                 sequence: self.sequence,
             };
+            self.journal.push(&origin.info, "download", json!(info));
             self.downloads.push(Item {
                 info,
                 context: origin.info.context.clone(),

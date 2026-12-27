@@ -14,7 +14,7 @@ function __browserAPI(host) {
 
     function session(name) {
         if (sessions.has(name)) return sessions.get(name)
-        let id, timeout, navigationTimeout
+        let id, timeout, navigationTimeout, selected, initial
         const pages = new Map()
         const contexts = new Map()
         const nativeContexts = new Map()
@@ -35,6 +35,7 @@ function __browserAPI(host) {
                 pages.clear()
             }
             if (["open","attach","info","tab-list"].includes(action)) {
+                selected=row.result.selected??row.selected
                 for (const key of Object.keys(row.result.contexts || {})) nativeContexts.set(row.result.contexts[key],key)
                 const current = row.result.tabs
                 for (const [key, state] of pages) {
@@ -42,6 +43,7 @@ function __browserAPI(host) {
                 }
                 for (const tab of current) {
                     const state = bind(tab.id,nativeContexts.get(tab.context))
+                    state.ctx=nativeContexts.get(tab.context)
                     state.url = tab.url
                     state.opener = tab.opener
                 }
@@ -49,8 +51,14 @@ function __browserAPI(host) {
             return row
         }
         function bind(tab,ctx) {
+            if(tab===undefined && selected)tab=selected
             if (tab && pages.has(tab)) return pages.get(tab)
+            if(initial && !initial.tab && (!tab || tab===selected)){
+                if(tab){initial.tab=tab;initial.ctx=ctx;pages.set(tab,initial)}
+                return initial
+            }
             const state = {tab,ctx,closed:false}
+            if(!tab)initial=state
             if (tab) pages.set(tab,state)
             state.page = makePage(state,[])
             return state
@@ -65,10 +73,13 @@ function __browserAPI(host) {
                     const params={}
                     if (key !== undefined) params.context = key
                     if (url !== undefined) params.url = url
+                    await ctx._events.before()
                     const row = await send("tab-new",params)
+                    selected=row.tab
                     const state=bind(row.tab,key)
                     state.url=row.url || url || "about:blank"
                     state.viewport=options.viewport
+                    await ctx._events.after()
                     return state.page
                 },
                 async close() {
@@ -100,12 +111,21 @@ function __browserAPI(host) {
                 addInitScript:(fn,arg)=>ctx._each("add-init-script",{code:init(fn,arg)}),
                 _options:options
             }
+            const control=async(action,params)=>{
+                const member=members()[0]
+                if(!member)throw new Error("Open a page in this context first")
+                return (await send(action,{...params,tab:member.tab})).result
+            }
+            ctx._events=__chEmitter(ctx,control,async row=>{
+                const target=bind(row.tab,key)
+                return target.page._decode(row)
+            },true,()=>options.timeout??timeout)
             contexts.set(key,ctx)
             return ctx
         }
         function makePage(state,frames) {
-            async function run(action, params={}) {
-                if (state.closed) throw new Error("Page was closed")
+            async function raw(action, params={}) {
+                if (state.closed && action!=="events") throw new Error("Page was closed")
                 const p={...params,frames}
                 if (state.tab) p.tab=state.tab
                 const opts=context(state.ctx)._options
@@ -118,8 +138,21 @@ function __browserAPI(host) {
                     pages.set(row.tab,state)
                 }
                 if (row.url) state.url=row.url
-                if (action==="tab-close") { state.closed=true;pages.delete(state.tab) }
+                if (action==="tab-select")selected=state.tab
+                if (action==="tab-close") {
+                    if(selected===state.tab)selected=undefined
+                    state.closed=true;pages.delete(state.tab)
+                }
                 return row.result
+            }
+            async function run(action,params={}) {
+                const parent=context(state.ctx)._events
+                if(parent.active())await parent.before()
+                if(events.active())await events.before()
+                const value=await raw(action,params)
+                if(events.active())await events.after()
+                if(parent.active() && !state.closed)await parent.after()
+                return value
             }
             // Locator descriptors serialize regular expressions and nested
             // filters as data, including when page strings contain quotes.
@@ -192,10 +225,10 @@ function __browserAPI(host) {
             }
             const page={
                 ...lookup([]), _run:run, context:()=>context(state.ctx), id:()=>state.tab,
-                goto:(url,opts)=>run("goto",{...opts,url}),
+                goto:(url,opts)=>navigate("goto",{...opts,url}),
                 title:()=>run("title"),url:()=>state.url, currentURL:()=>run("url"),
                 content:()=>run("content"),setContent:(html,opts)=>run("set-content",{...opts,html}),
-                reload:opts=>run("reload",opts),goBack:opts=>run("go-back",opts),goForward:opts=>run("go-forward",opts),
+                reload:opts=>navigate("reload",opts),goBack:opts=>navigate("go-back",opts),goForward:opts=>navigate("go-forward",opts),
                 close:()=>run("tab-close"),isClosed:()=>state.closed,
                 opener:async()=>pages.get(state.opener)?.page ?? null,
                 bringToFront:()=>run("tab-select"),mainFrame:()=>state.page,
@@ -233,6 +266,51 @@ function __browserAPI(host) {
                 },
                 touchscreen:{tap:(x,y)=>run("tap",{x,y})}
             }
+            const traffic=__chTraffic(page,raw)
+            async function navigate(action,opts){
+                const data=await run(action,{...opts,response:true})
+                return traffic(data)?.response??null
+            }
+            function portable(tab) {
+                const child=bind(tab.id,nativeContexts.get(tab.context))
+                child.url=tab.url
+                child.opener=tab.opener
+                return child.page
+            }
+            function decode(row){
+                const data=row.data
+                switch(row.event){
+                    case "request":case "requestfinished":case "requestfailed": return traffic(data)?.request
+                    case "response": return traffic(data)?.response
+                    case "popup":case "page":return portable(data)
+                    case "dialog":return {type:()=>data.type,message:()=>data.message,defaultValue:()=>data.defaultPrompt||"",page:()=>page,
+                        accept:text=>raw("dialog-accept",text===undefined?{}:{text}),dismiss:()=>raw("dialog-dismiss")}
+                    case "filechooser":return {page:()=>page,isMultiple:()=>data.multiple,
+                        setFiles:(files,opts)=>raw("upload",{...opts,files:list(files)}),cancel:()=>raw("cancel-file-chooser")}
+                    case "download":return {page:()=>page,url:()=>data.url,suggestedFilename:()=>data.suggestedFilename,id:()=>data.id,
+                        saveAs:path=>raw("download-save",{id:data.id,path}),path:async()=>(await raw("download-save",{id:data.id})).path,
+                        failure:async()=>{const row=await raw("download",{id:data.id});return row.state==="completed"?null:row.state},
+                        delete:()=>raw("download-delete",{id:data.id}),cancel:()=>raw("download-cancel",{id:data.id})}
+                    case "console":return {type:()=>data.type,text:()=>data.text,page:()=>page,timestamp:()=>data.timestamp,
+                        args:()=>(data.args||[]).map(value=>({jsonValue:async()=>value,toString:()=>String(value)})),
+                        location:()=>({url:data.url||"",lineNumber:data.lineNumber??0,columnNumber:data.columnNumber??0})}
+                    case "pageerror":return new Error(data.text)
+                    case "close":case "crash":case "load":case "domcontentloaded":return page
+                    default:return data
+                }
+            }
+            const events=__chEmitter(page,raw,decode,false,()=>state.timeout??context(state.ctx)._options.timeout??timeout)
+            page._decode=decode
+            page.waitForRequest=(match,opts)=>page.waitForEvent("request",{...opts,predicate:__chMatchURL(match)})
+            page.waitForResponse=(match,opts)=>page.waitForEvent("response",{...opts,predicate:__chMatchURL(match)})
+            page.waitForNavigation=async opts=>{
+                const match=opts?.url?__chMatchURL(opts.url):null
+                const frame=await page.waitForEvent("framenavigated",{...opts,predicate:f=>!f.parentId && (!match || match({url:()=>f.url}))})
+                await page.waitForLoadState(opts?.waitUntil??"load",opts)
+                if(!frame.loaderId)return null
+                return traffic(await raw("request-metadata",{document:true,loaderId:frame.loaderId}))?.response??null
+            }
+            page.requests=async()=>(await raw("requests",{static:true,limit:100,metadata:true})).map(row=>traffic(row).request)
             for (const action of ["click","dblclick","tap","hover","check","uncheck","focus","fill","press","type","getAttribute",
                 "setChecked","selectOption","setInputFiles","dispatchEvent","innerText","innerHTML","textContent","inputValue",
                 "isVisible","isHidden","isEnabled","isDisabled","isEditable","isChecked"])

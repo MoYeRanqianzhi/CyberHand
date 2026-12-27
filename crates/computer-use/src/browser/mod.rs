@@ -20,6 +20,7 @@ mod input;
 mod launch;
 mod locator;
 mod network;
+mod observe;
 mod route;
 mod settings;
 mod snapshot;
@@ -32,6 +33,7 @@ pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};
 pub use launch::{Engine, Launch};
 pub use locator::Locator;
+pub use observe::{BrowserEvent, EventBatch};
 use serde_json::{Value, json};
 pub use snapshot::{Snapshot, SnapshotOptions};
 use std::{collections::BTreeMap, time::Duration};
@@ -97,7 +99,15 @@ impl Browser {
         )
         .await
         .context("browser connection timed out")??;
-        Self::from_wire(Wire::websocket(socket)).await
+        let wire = Wire::websocket(socket);
+        // TargetInfo changes (title, same-document URLs and worker URLs)
+        // are published independently of auto-attachment. Extensions
+        // supply their own filtered stream of approved targets instead.
+        wire.call("", "Target.setDiscoverTargets",json!({
+            "discover":true,
+            "filter":[{"type":"page"},{"type":"worker"},{"type":"shared_worker"},{"type":"service_worker"}]
+        })).await?;
+        Self::from_wire(wire).await
     }
 
     async fn from_wire(wire: Wire) -> Result<Self> {
@@ -155,6 +165,8 @@ impl Browser {
         }
     }
 
+    /// Last known tab metadata. For a live document title, use
+    /// [Self::refresh_tabs] or [Page::title].
     pub fn tabs(&self) -> Vec<Tab> {
         self.wire.state(|s| {
             s.targets
@@ -163,6 +175,30 @@ impl Browser {
                 .map(|t| t.info.clone())
                 .collect()
         })
+    }
+
+    /// Chromium can report a URL in place of the document title. Refresh
+    /// those entries concurrently without making the tab picker depend
+    /// on a renderer blocked by a dialog or a long-running page script.
+    pub async fn refresh_tabs(&self) -> Vec<Tab> {
+        let pending = self
+            .tabs()
+            .into_iter()
+            .filter(|t| t.title.is_empty() || t.title == t.url)
+            .filter_map(|t| self.page(Some(&t.id)).ok())
+            .filter(|p| {
+                p.attached(|t| t.dialog.is_none() && t.ready)
+                    .unwrap_or(false)
+            })
+            .map(|page| async move {
+                let _ = page.title().await;
+            });
+        let _ = timeout(
+            Duration::from_millis(250),
+            futures_util::future::join_all(pending),
+        )
+        .await;
+        self.tabs()
     }
 
     /// The application-assigned name of a context that we own. A default
@@ -417,12 +453,28 @@ impl Page<'_> {
     }
 
     pub async fn title(&self) -> Result<String> {
-        Ok(self
-            .evaluate("document.title")
-            .await?
-            .as_str()
-            .unwrap_or_default()
-            .to_owned())
+        let loader = self.attached(|t| t.loader.clone())?;
+        let world = self.world(false).await?;
+        let result = value(
+            self.call(
+                "Runtime.evaluate",
+                json!({"expression":"document.title","contextId":world,"returnByValue":true}),
+            )
+            .await?,
+        )?;
+        let title = result.as_str().unwrap_or_default().to_owned();
+        if self.frame.is_none() {
+            self.browser.wire.state(|s| {
+                if let Some(t) = s
+                    .targets
+                    .iter_mut()
+                    .find(|t| t.session == self.session && t.loader == loader)
+                {
+                    t.info.title.clone_from(&title);
+                }
+            })
+        }
+        Ok(title)
     }
 
     pub async fn url(&self) -> Result<String> {

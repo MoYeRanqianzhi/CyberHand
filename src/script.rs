@@ -17,7 +17,10 @@ pub(crate) const SOURCE_BYTES: usize = 128 << 10;
 const CALLS: usize = 4096;
 pub(crate) const PENDING: usize = 64;
 const WORKFLOW: &str = include_str!("workflow.js");
-const BROWSER: &str = include_str!("browser/api.js");
+const BROWSER: &str = concat!(
+    include_str!("browser/api.js"),
+    "\n", include_str!("browser/events.js"),
+);
 const PRELUDE: &str =
     "const {browser,page,chromium,firefox,webkit,expect}=__browserAPI(tools.browser);{\n";
 

@@ -28,9 +28,23 @@ async fn tabs_and_contexts() -> Result<()> {
         .await?;
     assert_eq!(b.page(None)?.title().await?, "Two");
     assert_eq!(b.page(Some(&first))?.title().await?, "One");
-    let tabs = b.tabs();
+    let cursor = b.event_cursor();
+    b.page(None)?
+        .evaluate("console.log('second context')")
+        .await?;
+    let page = b.page(Some(&first))?;
+    let log = page.evaluate("console.log('first context')");
+    let event = page.wait_for_event(cursor, "console", std::time::Duration::from_secs(3));
+    let (received, _) = tokio::try_join!(event, log)?;
+    assert_eq!(received.data["text"], "first context");
+    assert_eq!(received.tab, first);
+    let tabs = b.refresh_tabs().await;
     assert_eq!(tabs.len(), 2);
     assert_ne!(tabs[0].context, tabs[1].context);
+    assert!(
+        tabs.iter().any(|tab| tab.id == first && tab.title == "One"),
+        "{tabs:?}"
+    );
     b.close_page(&other).await?;
     assert!(b.page(None).is_err());
     assert!(b.page(Some(&other)).is_err());

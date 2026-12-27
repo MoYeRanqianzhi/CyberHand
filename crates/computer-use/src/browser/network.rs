@@ -1,5 +1,6 @@
-//! Keep browser metadata in a bounded journal. Response bytes stay in
-//! the browser until explicitly requested. A request number never points
+//! Keep browser metadata in a bounded journal. Network bytes stay in the
+//! browser. Synthetic responses are retained here because the browser's
+//! durable store only sees real transfers. A request number never points
 //! at a different request after navigation, clearing or eviction.
 use super::{
     Page,
@@ -29,10 +30,15 @@ struct Request {
     response: u64,
     end: u64,
     data: Value,
+    synthetic: Option<std::sync::Arc<str>>,
     bytes: usize,
 }
 
 impl Request {
+    fn weight(&self) -> usize {
+        self.data.to_string().len() + self.synthetic.as_deref().map_or(0, str::len)
+    }
+
     fn summary(&self) -> Value {
         let r = &self.data;
         json!({"index":self.index,"url":r["url"],"method":r["method"],"resourceType":r["resourceType"],
@@ -115,6 +121,87 @@ fn console(p: &Value, exception: bool) -> Value {
 }
 
 impl Traffic {
+    pub fn synthetic(&mut self, session: &str, network: &Value, body: &Value) {
+        if let Some(data) = body.as_str()
+            && data.len() <= 24 << 20
+            && let Some(row) = self
+                .requests
+                .iter_mut()
+                .rev()
+                .find(|r| r.session == session && *network == r.native)
+        {
+            self.bytes -= row.bytes;
+            row.synthetic = Some(data.into());
+            row.bytes = row.weight();
+            self.bytes += row.bytes;
+            self.trim();
+        }
+    }
+
+    // A redirect delivers the previous response, completion and the next
+    // request in a single wire event. Consumers see three ordered records.
+    pub(super) fn notices(
+        &self,
+        session: &str,
+        sequence: u64,
+        method: &str,
+        p: &Value,
+    ) -> Vec<(&'static str, Value)> {
+        if let Some(entry) = self.entries.back().filter(|e| e.sequence == sequence) {
+            let name = if entry.kind == "websocket" {
+                match entry.data["event"].as_str() {
+                    Some("Created") => "websocket",
+                    Some("FrameSent") => "framesent",
+                    Some("FrameReceived") => "framereceived",
+                    Some("FrameError") => "socketerror",
+                    Some("Closed") => "socketclosed",
+                    _ => return vec![],
+                }
+            } else if entry.data["exception"] == true {
+                "pageerror"
+            } else {
+                "console"
+            };
+            return vec![(name, entry.data.clone())];
+        }
+        if !matches!(
+            method,
+            "Network.requestWillBeSent"
+                | "Network.responseReceived"
+                | "Network.loadingFinished"
+                | "Network.loadingFailed"
+        ) {
+            return vec![];
+        }
+        let mut events = Vec::new();
+        for row in self
+            .requests
+            .iter()
+            .rev()
+            .filter(|r| r.session == session && p["requestId"] == r.native)
+            .take(2)
+        {
+            if row.start == sequence {
+                events.push(("request", row.data.clone()))
+            }
+            if row.end == sequence {
+                events.push((
+                    if row.data["failure"].is_string() {
+                        "requestfailed"
+                    } else {
+                        "requestfinished"
+                    },
+                    row.data.clone(),
+                ));
+            }
+            if row.response == sequence {
+                events.push(("response", row.data.clone()))
+            }
+        }
+        events.reverse();
+        events
+    }
+
     fn log(&mut self, session: &str, sequence: u64, kind: &'static str, mut data: Value) {
         data["sequence"] = json!(sequence);
         let bytes = data.to_string().len();
@@ -206,7 +293,7 @@ impl Traffic {
                     previous.end = sequence;
                     redirected = Some(previous.index);
                     previous.data["redirectedTo"] = json!(self.next + 1);
-                    previous.bytes = previous.data.to_string().len();
+                    previous.bytes = previous.weight();
                     self.bytes += previous.bytes;
                 }
                 let input = &p["request"];
@@ -231,6 +318,7 @@ impl Traffic {
                     response: 0,
                     end: 0,
                     data,
+                    synthetic: None,
                     bytes,
                 });
             }
@@ -261,12 +349,15 @@ impl Traffic {
                         );
                     }
                 }
-                row.bytes = row.data.to_string().len();
+                row.bytes = row.weight();
                 self.bytes += row.bytes;
             }
             _ => return,
         }
-        while self.requests.len() > 1000 || self.bytes > 12 << 20 {
+        self.trim();
+    }
+    fn trim(&mut self) {
+        while self.requests.len() > 1000 || self.bytes > 32 << 20 {
             self.bytes -= self.requests.pop_front().unwrap().bytes;
         }
     }
@@ -275,7 +366,7 @@ impl Traffic {
 // A page sees its subframes, dedicated workers and service workers in
 // the same context and origin. A different signed-in origin must not
 // leak through a shared browser connection.
-fn scope(s: &State, id: &str, extension: bool) -> Vec<String> {
+pub(super) fn scope(s: &State, id: &str, extension: bool) -> Vec<String> {
     let mut ids = vec![id.to_owned()];
     let Some(page) = s.find(id) else { return ids };
     let origin = |url: &str| {
@@ -303,6 +394,57 @@ fn scope(s: &State, id: &str, extension: bool) -> Vec<String> {
 }
 
 impl Page<'_> {
+    // Keep the finished flag alongside the headers so a response listener
+    // can inspect status immediately and defer reading the body until EOF.
+    pub(super) async fn request_metadata(&self, p: &Value) -> Result<Value> {
+        let wait = p["until"].as_str().unwrap_or("");
+        let index = p["index"].as_u64();
+        let document = p["document"] == true;
+        ensure!(document || index.is_some(), "supply a request number");
+        self.browser
+            .wire
+            .wait(|s| {
+                let Some(t) = s.find(&self.session) else {
+                    return Some(Err(anyhow::anyhow!("tab closed")));
+                };
+                let sessions = scope(s, &self.session, self.browser.extension.is_some());
+                let loader = p["loaderId"].as_str().or(t.loader.as_deref());
+                let r = s.traffic.requests.iter().rev().find(|r| {
+                    if document {
+                        r.session == self.session
+                            && r.data["resourceType"] == "Document"
+                            && r.data["loaderId"].as_str() == loader
+                    } else {
+                        Some(r.index) == index && sessions.contains(&r.session)
+                    }
+                });
+                let Some(r) = r else {
+                    return Some(if document {
+                        Ok(Value::Null)
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "request expired or belongs to a different page"
+                        ))
+                    });
+                };
+                // An abandoned Fetch body need not produce loadingFinished
+                // after its document disappears. The browser may still
+                // have the bytes in its bounded durable response store.
+                let departed =
+                    r.start < t.navigation && r.data["loaderId"].as_str() != t.loader.as_deref();
+                if !departed
+                    && r.end == 0
+                    && (wait == "finished" || wait == "response" && r.response == 0)
+                {
+                    return None;
+                }
+                let mut data = r.data.clone();
+                data["finished"] = json!(r.end > 0);
+                Some(Ok(data))
+            })
+            .await?
+    }
+
     fn requests(&self, p: &Value) -> Result<Vec<Request>> {
         let filter = p["filter"]
             .as_str()
@@ -386,6 +528,20 @@ impl Page<'_> {
             r.data["bytes"].as_u64().unwrap_or(0) <= 48 << 20,
             "large response. Use a browser download"
         );
+        if let Some(content) = r.synthetic.as_deref() {
+            let mime = r.data["mime"]
+                .as_str()
+                .unwrap_or("application/octet-stream");
+            if (mime.starts_with("text/")
+                || mime.ends_with("json")
+                || mime.ends_with("xml")
+                || mime.ends_with("javascript"))
+                && let Ok(text) = String::from_utf8(STANDARD.decode(content)?)
+            {
+                return Ok(json!(text));
+            }
+            return Ok(json!({"base64":content,"mime":mime}));
+        }
         let response = self
             .browser
             .wire
@@ -410,8 +566,13 @@ impl Page<'_> {
         match action {
             "requests" => Ok(json!(
                 self.requests(p)?
-                    .iter()
-                    .map(Request::summary)
+                    .into_iter()
+                    .map(|mut r| if p["metadata"] == true {
+                        r.data["finished"] = json!(r.end > 0);
+                        r.data
+                    } else {
+                        r.summary()
+                    })
                     .collect::<Vec<_>>()
             )),
             "request" | "request-headers" | "request-body" | "response-headers"

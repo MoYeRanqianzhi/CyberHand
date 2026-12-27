@@ -1,0 +1,196 @@
+// Each subscription owns a cursor. Explicit waits register before returning
+// their promise. The bounded wait yields to other queued host operations,
+// including the click or navigation that will produce the next event.
+function __chEmitter(owner, command, decode, wide, timeout) {
+    const listeners=new Map()
+    let cursor,dispatching=false
+    const add=(name,fn,once,first)=>{
+        if (typeof fn!=="function") throw new TypeError("Expected an event listener")
+        const group=listeners.get(name)||[]
+        const item={fn,once}
+        if(first)group.unshift(item)
+        else group.push(item)
+        listeners.set(name,group)
+        return owner
+    }
+    owner.on=owner.addListener=(name,fn)=>add(name,fn,false,false)
+    owner.once=(name,fn)=>add(name,fn,true,false)
+    owner.prependListener=(name,fn)=>add(name,fn,false,true)
+    owner.removeListener=owner.off=(name,fn)=>{
+        const group=listeners.get(name)
+        if (group) {
+            for(let i=group.length-1;i>=0;i--) if(group[i].fn===fn){group.splice(i,1);break}
+            if(!group.length)listeners.delete(name)
+        }
+        if(!listeners.size)cursor=undefined
+        return owner
+    }
+    owner.removeAllListeners=async name=>{
+        if(name===undefined)listeners.clear()
+        else listeners.delete(name)
+        if(!listeners.size)cursor=undefined
+        return owner
+    }
+    owner.listenerCount=name=>listeners.get(name)?.length??0
+    owner.listeners=name=>(listeners.get(name)||[]).map(item=>item.fn)
+    owner.waitForEvent=async(name,opts={})=>{
+        const predicate=typeof opts==="function"?opts:opts.predicate
+        const ms=opts.timeout??timeout()??30000
+        const end=ms===0?Infinity:Date.now()+ms
+        let after=await command("event-cursor",{})
+        for(;;){
+            const waitMs=Math.max(0,Math.min(200,end-Date.now()))
+            const batch=await command("events",{event:name,after,waitMs,contextWide:wide})
+            after=batch.cursor
+            for(const row of batch.events){
+                const value=await decode(row)
+                if(!predicate || await predicate(value))return value
+            }
+            if(!batch.more && Date.now()>=end)throw new Error("Timed out waiting for "+name)
+        }
+    }
+    async function emit(name,value) {
+        const group=listeners.get(name)
+        if(!group)return
+        for(const item of group.slice()){
+            if(item.once) {
+                const index=group.indexOf(item)
+                if(index!==-1)group.splice(index,1)
+                if(!group.length)listeners.delete(name)
+            }
+            await item.fn(value)
+        }
+    }
+    return {
+        active:()=>listeners.size>0,
+        emit,
+        async before() {
+            if(listeners.size && cursor===undefined && !dispatching)
+                cursor=await command("event-cursor",{})
+        },
+        async after() {
+            if(!listeners.size || cursor===undefined || dispatching)return
+            dispatching=true
+            try{
+                for(;;){
+                    const batch=await command("events",{after:cursor,contextWide:wide})
+                    cursor=batch.cursor
+                    for(const row of batch.events){
+                        if(listeners.has(row.event))await emit(row.event,await decode(row))
+                    }
+                    if(!batch.more || !listeners.size || cursor===undefined)break
+                }
+            }finally{
+                dispatching=false
+                if(!listeners.size)cursor=undefined
+            }
+        }
+    }
+}
+
+function __chMatchURL(expected) {
+    if(typeof expected==="function")return expected
+    if(expected instanceof RegExp)return value=>{expected.lastIndex=0;return expected.test(value.url())}
+    let pattern="^",group=0
+    const value=String(expected)
+    for(let i=0;i<value.length;i++){
+        const c=value[i]
+        if(c==="*" && value[i+1]==="*"){i++;pattern+=".*"}
+        else if(c==="*")pattern+="[^/]*"
+        else if(c==="{"){pattern+="(?:";group++}
+        else if(c==="}" && group){pattern+=")";group--}
+        else if(c==="," && group)pattern+="|"
+        else pattern+="\\.^$+?()[]|".includes(c)?"\\"+c:c
+    }
+    const re=new RegExp(pattern+"$")
+    return row=>re.test(row.url())
+}
+
+function __chBytes(value) {
+    if(typeof value==="string")return new TextEncoder().encode(value)
+    const text=atob(value?.base64??"")
+    const bytes=new Uint8Array(text.length)
+    for(let i=0;i<bytes.length;i++)bytes[i]=text.charCodeAt(i)
+    return bytes
+}
+
+function __chHeaders(get) {
+    function values() {
+        const out={}
+        for(const [key,value] of Object.entries(get()||{}))out[key.toLowerCase()]=String(value)
+        return out
+    }
+    return {
+        headers:values,allHeaders:async()=>values(),
+        headersArray:async()=>Object.entries(get()||{}).flatMap(([name,text])=>String(text).split("\n").map(value=>({name,value}))),
+        headerValue:async name=>values()[name.toLowerCase()]??null,
+        headerValues:async name=>values()[name.toLowerCase()]?.split("\n")??[]
+    }
+}
+
+// A request and its response share identity across callbacks. Updating
+// metadata after completion does not change the original request object.
+function __chTraffic(page,command) {
+    const seen=new Map()
+    function pair(data) {
+        if(!data || data.index==null)return null
+        const index=data.index
+        if(seen.has(index)){
+            const entry=seen.get(index)
+            Object.assign(entry.data,data)
+            return entry
+        }
+        async function refresh(until) {
+            Object.assign(data,await command("request-metadata",{index,until}))
+            return data
+        }
+        const request={
+            ...__chHeaders(()=>data.requestHeaders),
+            url:()=>data.url,method:()=>data.method,
+            resourceType:()=>String(data.resourceType||"other").toLowerCase(),
+            postData:()=>data.requestBody??null,
+            postDataBuffer:()=>data.requestBody==null?null:__chBytes(data.requestBody),
+            postDataJSON:()=>{
+                if(data.requestBody==null)return null
+                if(request.headers()["content-type"]?.includes("application/x-www-form-urlencoded"))
+                    return Object.fromEntries(new URLSearchParams(data.requestBody))
+                return JSON.parse(data.requestBody)
+            },
+            isNavigationRequest:()=>data.resourceType==="Document",
+            failure:()=>data.failure?{errorText:data.failure}:null,
+            frame:()=>page.mainFrame(),
+            timing:()=>({...data.timing,startTime:data.time*1000,responseEnd:data.duration??-1}),
+            async sizes(){
+                const row=await refresh("finished")
+                const headerBytes=fields=>Object.entries(fields||{}).reduce((n,[key,value])=>n+key.length+String(value).length+4,2)
+                return {requestBodySize:request.postDataBuffer()?.length??0,requestHeadersSize:headerBytes(row.requestHeaders),
+                    responseBodySize:row.bytes??0,responseHeadersSize:headerBytes(row.responseHeaders)}
+            },
+            redirectedFrom:()=>seen.get(data.redirectedFrom)?.request??null,
+            redirectedTo:()=>seen.get(data.redirectedTo)?.request??null,
+            async response(){if(!data.status && !data.failure)await refresh("response");return data.status?response:null}
+        }
+        const response={
+            ...__chHeaders(()=>data.responseHeaders),
+            url:request.url,request:()=>request,frame:request.frame,
+            status:()=>data.status,statusText:()=>data.statusText||"",ok:()=>data.status>=200 && data.status<300,
+            fromServiceWorker:()=>!!data.fromServiceWorker,
+            serverAddr:async()=>data.address?{ipAddress:data.address,port:data.port}:null,
+            securityDetails:async()=>data.securityDetails??null,
+            httpVersion:()=>data.protocol,
+            async finished(){if(!data.finished)await refresh("finished");return data.failure?new Error(data.failure):null},
+            async body(){
+                const error=await response.finished()
+                if(error)throw error
+                return __chBytes(await command("response-body",{index}))
+            },
+            async text(){return new TextDecoder().decode(await response.body())},
+            async json(){return JSON.parse(await response.text())}
+        }
+        const entry={request,response,data}
+        if(seen.size>=512)seen.delete(seen.keys().next().value)
+        seen.set(index,entry)
+        return entry
+    }
+    return pair
+}

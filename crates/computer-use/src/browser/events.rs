@@ -50,6 +50,7 @@ pub(super) struct State {
     pub sequence: u64,
     pub traffic: super::network::Traffic,
     pub downloads: Vec<super::download::Item>,
+    pub journal: super::observe::Journal,
     // A short rolling journal supports waits registered immediately before
     // an action, including popups whose event precedes the action receipt.
     pub history: VecDeque<(u64, Value)>,
@@ -141,12 +142,24 @@ impl State {
                 enable("Runtime.enable", json!({}));
                 enable("Log.enable", json!({}));
                 enable("Network.enable", json!({"maxPostDataSize":65536}));
-                if p["waitingForDebugger"] == true {
+                // A newly opened window can synchronously block its
+                // opener until the initial renderer resumes, even when
+                // the attachment did not report a paused debugger.
+                if p["waitingForDebugger"] == true || info["openerId"].is_string() {
                     enable("Runtime.runIfWaitingForDebugger", json!({}));
+                }
+                // Separate from Network.enable so a paused target can
+                // start before the browser allocates durable payloads.
+                if kind == "page" {
+                    enable(
+                        "Network.configureDurableMessages",
+                        json!({"maxTotalBufferSize":16<<20,"maxResourceBufferSize":4<<20}),
+                    );
                 }
             }
             "Target.detachedFromTarget" => {
                 let mut retired = vec![field(p, "sessionId")];
+                self.target_closed(&retired[0]);
                 // A disappearing parent can take down worker and iframe
                 // sessions without producing a separate event for each.
                 for target in &self.targets {
@@ -201,7 +214,12 @@ impl State {
                         return effects;
                     }
                     "Fetch.requestPaused" | "Fetch.authRequired" => {
-                        effects.push(t.routes.handle(session, method, p));
+                        let effect = t.routes.handle(session, method, p);
+                        if effect.1 == "Fetch.fulfillRequest" {
+                            self.traffic
+                                .synthetic(session, &p["networkId"], &effect.2["body"]);
+                        }
+                        effects.push(effect);
                         return effects;
                     }
                     "Page.javascriptDialogOpening" => t.dialog = Some(p.clone()),
@@ -275,6 +293,7 @@ impl State {
                 }
             }
         }
+        self.observe(session, method, p);
         self.remember(data);
         effects
     }

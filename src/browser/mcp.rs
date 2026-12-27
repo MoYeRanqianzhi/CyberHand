@@ -42,6 +42,24 @@ const TOOLS: &[Spec] = &[
         "browser extension",
     ),
     ("sessions", "List this conversation's browsers", "", ""),
+    (
+        "event_cursor",
+        "Remember this position before triggering an event",
+        "",
+        "",
+    ),
+    (
+        "events",
+        "Read browser events since a position without consuming them",
+        "after",
+        "limit event waitMs",
+    ),
+    (
+        "wait_for_event",
+        "Wait for one event on a specific tab",
+        "event",
+        "after",
+    ),
     ("downloads", "List this tab's private downloads", "", ""),
     ("download", "Wait for a download to finish", "id", ""),
     (
@@ -358,7 +376,9 @@ fn property(key: &str) -> Value {
         }
         "tab" => json!({"type":"string","description":"Stable tab ID, independent of selection."}),
         "timeout" | "clickCount" | "delay" | "times" | "maxResults" | "status" | "index"
-        | "depth" | "width" | "height" => json!({"type":"integer","minimum":0}),
+        | "limit" | "after" | "waitMs" | "depth" | "width" | "height" => {
+            json!({"type":"integer","minimum":0})
+        }
         "time" | "latency" | "download" | "upload" | "x" | "y" | "startX" | "startY" | "endX"
         | "endY" | "deltaX" | "deltaY" | "expires" => json!({"type":"number"}),
         "all" | "clear" | "static" | "accept" | "headed" | "webmcp" | "fullPage"

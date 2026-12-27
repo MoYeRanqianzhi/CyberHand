@@ -1,0 +1,335 @@
+//! A bounded event stream per browser. Subscribers supply their own
+//! cursors, so waiting for a response never consumes a sibling's popup.
+//! A stale cursor fails explicitly instead of reporting a partial history.
+use super::{
+    Browser, Page, Tab,
+    actions::{duration, text},
+    events::State,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::VecDeque, time::Duration};
+use tokio::time::timeout;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserEvent {
+    pub cursor: u64,
+    pub tab: String,
+    pub event: String,
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventBatch {
+    pub cursor: u64,
+    pub events: Vec<BrowserEvent>,
+    pub more: bool,
+}
+
+struct Record {
+    context: String,
+    entry: BrowserEvent,
+    bytes: usize,
+}
+#[derive(Default)]
+pub(super) struct Journal {
+    rows: VecDeque<Record>,
+    next: u64,
+    floor: u64,
+    bytes: usize,
+}
+
+impl Journal {
+    pub fn push(&mut self, tab: &Tab, event: &str, mut data: Value) {
+        let mut bytes = data.to_string().len();
+        if bytes > 256 << 10 {
+            // Large response and console bodies remain available through
+            // their own APIs. Keep the event identity even when truncated.
+            data = json!({"index":data["index"],"truncated":true,"status":data["status"]});
+            bytes = data.to_string().len();
+        }
+        self.next += 1;
+        self.bytes += bytes;
+        self.rows.push_back(Record {
+            entry: BrowserEvent {
+                cursor: self.next,
+                tab: tab.id.clone(),
+                event: event.into(),
+                data,
+            },
+            context: tab.context.clone(),
+            bytes,
+        });
+        while self.rows.len() > 2048 || self.bytes > 4 << 20 {
+            let old = self.rows.pop_front().unwrap();
+            self.floor = old.entry.cursor;
+            self.bytes -= old.bytes;
+        }
+    }
+    pub fn forget(&mut self, id: &str) {
+        self.rows.retain(|r| {
+            if r.entry.tab == id {
+                self.bytes -= r.bytes;
+                false
+            } else {
+                true
+            }
+        })
+    }
+}
+
+impl State {
+    pub fn target_closed(&mut self, session: &str) {
+        let Some(t) = self
+            .targets
+            .iter()
+            .find(|t| t.session == session && !t.storage_document)
+        else {
+            return;
+        };
+        if t.info.kind == "page" {
+            // Last event remains addressable for waitForEvent('close').
+            // Once authority is revoked earlier page data cannot be read.
+            self.journal.forget(&t.info.id);
+            self.journal.push(&t.info, "close", Value::Null);
+        } else if t.info.kind.contains("worker") {
+            let owner = self
+                .targets
+                .iter()
+                .find(|x| x.session == t.parent)
+                .unwrap_or(t);
+            self.journal
+                .push(&owner.info, "workerclosed", json!(t.info));
+        }
+    }
+
+    pub fn observe(&mut self, session: &str, method: &str, p: &Value) {
+        if method == "Target.attachedToTarget" {
+            let Some(t) = self.targets.iter().find(|t| t.session == p["sessionId"]) else {
+                return;
+            };
+            match t.info.kind.as_str() {
+                "page" => {
+                    self.journal.push(&t.info, "page", json!(t.info));
+                    if let Some(opener) = self
+                        .targets
+                        .iter()
+                        .find(|x| Some(&x.info.id) == t.info.opener.as_ref())
+                    {
+                        self.journal.push(&opener.info, "popup", json!(t.info));
+                    }
+                }
+                "worker" | "service_worker" | "shared_worker" => {
+                    let owner = self
+                        .targets
+                        .iter()
+                        .find(|x| x.session == t.parent)
+                        .unwrap_or(t);
+                    self.journal.push(
+                        &owner.info,
+                        if t.info.kind == "service_worker" {
+                            "serviceworker"
+                        } else {
+                            "worker"
+                        },
+                        json!(t.info),
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
+        let Some(mut target) = self.targets.iter().find(|t| t.session == session) else {
+            return;
+        };
+        if target.storage_document {
+            return;
+        }
+        while target.info.kind != "page" && !target.parent.is_empty() {
+            let Some(parent) = self.targets.iter().find(|x| x.session == target.parent) else {
+                return;
+            };
+            target = parent;
+        }
+        let owner = &target.info;
+        for (name, value) in self.traffic.notices(session, self.sequence, method, p) {
+            self.journal.push(owner, name, value);
+        }
+        let (name, data) = match method {
+            "Page.javascriptDialogOpening" => ("dialog", p.clone()),
+            "Page.fileChooserOpened" => (
+                "filechooser",
+                json!({"multiple":p["mode"]=="selectMultiple","frameId":p["frameId"]}),
+            ),
+            "Page.frameAttached" => ("frameattached", p.clone()),
+            "Page.frameDetached" => ("framedetached", p.clone()),
+            "Page.frameNavigated" => ("framenavigated", p["frame"].clone()),
+            "Page.navigatedWithinDocument" => {
+                ("framenavigated", json!({"id":p["frameId"],"url":p["url"]}))
+            }
+            "Inspector.targetCrashed" => ("crash", Value::Null),
+            "Page.domContentEventFired" if session == target.session => {
+                ("domcontentloaded", Value::Null)
+            }
+            "Page.loadEventFired" if session == target.session => ("load", Value::Null),
+            _ => return,
+        };
+        self.journal.push(owner, name, data)
+    }
+
+    fn batch(&self, tab: &str, query: &Query<'_>) -> Result<EventBatch> {
+        let current = self
+            .targets
+            .iter()
+            .find(|t| t.info.id == tab && !t.storage_document);
+        let log = &self.journal;
+        ensure!(
+            query.after >= log.floor && query.after <= log.next,
+            "expired event cursor. Read a new cursor before repeating the action"
+        );
+        let mut events = Vec::new();
+        let mut bytes = 0;
+        let mut cursor = query.after;
+        let mut more = false;
+        let mut closed = false;
+        let offset = log.rows.partition_point(|r| r.entry.cursor <= query.after);
+        for row in log.rows.range(offset..) {
+            let e = &row.entry;
+            if e.tab == tab && e.event == "close" {
+                closed = true
+            }
+            if (e.tab == tab
+                || query.context && current.is_some_and(|t| t.info.context == row.context))
+                && query.event.is_none_or(|name| name == e.event)
+            {
+                if events.len() >= query.limit || bytes + row.bytes > 1 << 20 {
+                    more = true;
+                    break;
+                }
+                bytes += row.bytes;
+                events.push(e.clone());
+            }
+            cursor = e.cursor;
+        }
+        ensure!(
+            current.is_some() || closed && !events.is_empty(),
+            "browser tab closed or authorization revoked"
+        );
+        Ok(EventBatch {
+            cursor: if more { cursor } else { log.next },
+            events,
+            more,
+        })
+    }
+}
+
+struct Query<'a> {
+    after: u64,
+    event: Option<&'a str>,
+    limit: usize,
+    context: bool,
+}
+
+impl Browser {
+    /// Record the current position before triggering an operation.
+    pub fn event_cursor(&self) -> u64 {
+        self.wire.state(|s| s.journal.next)
+    }
+
+    async fn events_since(
+        &self,
+        tab: &str,
+        query: Query<'_>,
+        wait: Duration,
+    ) -> Result<EventBatch> {
+        if !wait.is_zero() {
+            let ready = self.wire.wait(|s| {
+                if s.journal.next == query.after && s.targets.iter().any(|t| t.info.id == tab) {
+                    return None;
+                }
+                let batch = s.batch(tab, &query);
+                if batch.as_ref().is_ok_and(|b| b.events.is_empty()) {
+                    None
+                } else {
+                    Some(batch)
+                }
+            });
+            if let Ok(answer) = timeout(wait, ready).await {
+                return answer?;
+            }
+        }
+        self.wire.state(|s| s.batch(tab, &query))
+    }
+
+    pub(super) async fn event_command(&self, tab: &str, action: &str, p: &Value) -> Result<Value> {
+        if action == "event-cursor" {
+            self.page(Some(tab))?;
+            return Ok(json!(self.event_cursor()));
+        }
+        let one = action == "wait-for-event";
+        let after = p
+            .get("after")
+            .map(|v| v.as_u64().context("expected a numeric event cursor"))
+            .transpose()?
+            .unwrap_or_else(|| self.event_cursor());
+        let event = if one {
+            Some(text(p, "event")?)
+        } else {
+            p["event"].as_str()
+        };
+        let query = Query {
+            after,
+            event,
+            context: p["contextWide"] == true,
+            limit: if one {
+                1
+            } else {
+                p["limit"].as_u64().unwrap_or(100).clamp(1, 512) as usize
+            },
+        };
+        let wait = if one {
+            duration(p)
+        } else {
+            Duration::from_millis(p["waitMs"].as_u64().unwrap_or(0).min(300_000))
+        };
+        let batch = self.events_since(tab, query, wait).await?;
+        if one {
+            Ok(json!(
+                batch.events.first().context("browser event timed out")?
+            ))
+        } else {
+            Ok(json!(batch))
+        }
+    }
+}
+
+impl Page<'_> {
+    /// Wait for the first matching event strictly after a recorded cursor.
+    /// Registering before a click also captures immediate synchronous events.
+    pub async fn wait_for_event(
+        &self,
+        after: u64,
+        event: &str,
+        wait: Duration,
+    ) -> Result<BrowserEvent> {
+        let batch = self
+            .browser
+            .events_since(
+                &self.id,
+                Query {
+                    after,
+                    event: Some(event),
+                    limit: 1,
+                    context: false,
+                },
+                wait,
+            )
+            .await?;
+        batch
+            .events
+            .into_iter()
+            .next()
+            .context("browser event timed out")
+    }
+}
