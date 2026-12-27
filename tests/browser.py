@@ -110,6 +110,14 @@ class Page(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"<title>local</title>" if local else b"<title>other</title>")
             return
+        if self.path == "/api-keepalive":
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = False
+            self.send_response(200)
+            self.send_header("Content-Length","2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
         if self.path == "/api-login":
             self.send_response(200)
             self.send_header("Set-Cookie","secret=one; HttpOnly; Path=/")
@@ -3050,6 +3058,33 @@ def check_page_lifecycle(cli, tab):
     print("Page lifecycle, context event identities, console history and independent error handling passed.")
 
 
+def check_request_timing(cli, origin):
+    """Check live DNS and connection timings, then reuse the same HTTP socket."""
+    data=cli("""
+        const api=await request.newContext({baseURL:args.origin.replace("127.0.0.1","localhost")})
+        const rows=[]
+        for(const url of ["/api-keepalive","/api-keepalive","/redirect"]){
+            const response=await api.get(url)
+            const t=response.timing()
+            t.startTime=0
+            rows.push([response.url(),await response.serverAddr(),await response.securityDetails(),response.timing()])
+        }
+        await api.dispose()
+        return rows
+    ""","--args="+json.dumps({"origin":origin}),entry="run")["result"]
+    for url,addr,security,t in data:
+        assert addr=={"ipAddress":"127.0.0.1","port":int(origin.split(":")[-1])},data
+        assert security is None and t["secureConnectionStart"]==-1,data
+        assert abs(t["startTime"]-time.time()*1000)<45000,data
+        assert 0<=t["requestStart"]<=t["responseStart"]<=t["responseEnd"]<45000,data
+    first,again=data[0][3],data[1][3]
+    assert first["domainLookupStart"]==0<=first["domainLookupEnd"]==first["connectStart"],data
+    assert first["connectStart"]<=first["connectEnd"]==first["requestStart"],data
+    assert again["domainLookupStart"]==again["domainLookupEnd"]==again["connectStart"]==again["connectEnd"]==-1,data
+    assert data[2][0].endswith("/headers"),data
+    print("API peer address, DNS, connection reuse and final redirect timing passed.")
+
+
 def check_dialog_events(cli):
     """Answer a synchronous prompt without replaying its outer command."""
     r=cli("run-code",r"""async p=>{
@@ -3189,6 +3224,7 @@ def check(folder, binary, server, engine=None):
             if engine=="firefox":
                 check_origin_storage(cli, a["tab"], engine)
             return
+        check_request_timing(cli, origin)
         standalone=cli("""
             const api=await request.newContext({baseURL:args.origin,extraHTTPHeaders:{"x-context":"api"}})
             const login=await api.get("/api-login")

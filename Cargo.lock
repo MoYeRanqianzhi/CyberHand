@@ -990,6 +990,7 @@ dependencies = [
  "memmap2",
  "p256",
  "psl",
+ "rcgen",
  "regex",
  "reis",
  "rustix 1.1.6",
@@ -1004,6 +1005,7 @@ dependencies = [
  "tiny-skia",
  "tokio",
  "tokio-tungstenite",
+ "tower-service",
  "turbojpeg",
  "url",
  "uuid",
@@ -1014,6 +1016,7 @@ dependencies = [
  "windows",
  "windows-sys 0.61.2",
  "x11rb",
+ "x509-parser",
 ]
 
 [[package]]

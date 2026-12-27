@@ -12,6 +12,9 @@ function __chApiResponse(row,command) {
         url:()=>row.url,status:()=>row.status,statusText:()=>row.statusText,
         ok:()=>row.status>=200 && row.status<300,
         headersArray:()=>row.headers.map(item=>({...item})),
+        async securityDetails(){return row.securityDetails && {...row.securityDetails}},
+        async serverAddr(){return row.serverAddr && {...row.serverAddr}},
+        timing:()=>({...row.timing}),
         headers(){
             const out=Object.create(null)
             for(const {name,value} of row.headers){

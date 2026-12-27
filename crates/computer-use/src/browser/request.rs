@@ -1,6 +1,8 @@
 //! HTTP API clients use a bounded Rust transport. No script is evaluated
 //! in a web origin, so a page cannot replace fetch, read API credentials,
 //! or recursively intercept a request made by its own route callback.
+mod connection;
+
 use super::{
     Browser,
     actions::text,
@@ -9,15 +11,15 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use connection::{Connector, Hop};
 use http_body_util::{BodyExt, Full};
 use hyper::{
     HeaderMap, Method, Request, StatusCode,
     body::Bytes,
     header::{self, HeaderName, HeaderValue},
 };
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
+    client::legacy::Client,
     rt::{TokioExecutor, TokioTimer},
 };
 use serde_json::{Value, json};
@@ -26,28 +28,15 @@ use url::Url;
 use uuid::Uuid;
 
 const MAX_BODY: usize = 16 << 20;
-pub(super) type Transport = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+pub(super) type Transport = Client<Connector, Full<Bytes>>;
 
 fn transport() -> Transport {
-    // Use the same statically linked provider as the browser WebSocket.
-    // Selecting it explicitly avoids changing a host application’s global
-    // TLS configuration when it has installed another provider.
-    #[allow(
-        deprecated,
-        reason = "ring is the provider bundled by both browser transports"
-    )]
-    let connector = HttpsConnectorBuilder::new()
-        .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
-        .expect("ring supports the default TLS versions")
-        .https_or_http()
-        .enable_http1()
-        .build();
     Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(4)
         .retry_canceled_requests(false)
-        .build(connector)
+        .build(Connector::new())
 }
 
 /// A response owns its decompressed bytes. Repeated fields such as
@@ -59,6 +48,12 @@ pub struct ApiResponse {
     pub status_text: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Remote peer and TLS details of the final response in a redirect chain.
+    pub server_addr: Option<std::net::SocketAddr>,
+    pub security_details: Option<Value>,
+    /// Resource Timing fields in milliseconds. Missing connection phases
+    /// are -1 for pooled connections.
+    pub timing: Value,
 }
 
 impl ApiResponse {
@@ -68,7 +63,8 @@ impl ApiResponse {
     pub fn metadata(&self) -> Value {
         json!({"url":self.url.as_str(),"status":self.status,"statusText":self.status_text,
             "headers":self.headers.iter().map(|(name,value)|json!({"name":name,"value":value})).collect::<Vec<_>>(),
-            "size":self.body.len()})
+            "size":self.body.len(),"securityDetails":self.security_details,"timing":self.timing,
+            "serverAddr":self.server_addr.map(|a|json!({"ipAddress":a.ip().to_string(),"port":a.port()}))})
     }
 }
 
@@ -418,6 +414,7 @@ impl ApiRequestContext {
                 );
                 auth_sent = true;
             }
+            let mut hop = Hop::start();
             let response = match self.client.request(request).await {
                 Ok(r) => r,
                 Err(error) => {
@@ -435,6 +432,7 @@ impl ApiRequestContext {
                     return Err(err.context("HTTP request failed"));
                 }
             };
+            hop.headers(&response);
             let status = response.status();
             let fields = response.headers();
             let cookies = fields
@@ -534,7 +532,11 @@ impl ApiRequestContext {
                     raw.extend_from_slice(&data);
                 }
             }
+            hop.finish();
             return Ok(ApiResponse {
+                server_addr: hop.addr,
+                security_details: hop.security,
+                timing: hop.time,
                 url,
                 status: status.as_u16(),
                 status_text: status.canonical_reason().unwrap_or("").into(),

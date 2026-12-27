@@ -1,0 +1,335 @@
+//! Observe the actual connection used by Hyper. Looking up a hostname
+//! again after a request can give a different address, and a second TLS
+//! handshake would not describe a pooled or resumed connection.
+use futures_util::future::BoxFuture;
+use hyper::{
+    Uri,
+    rt::{Read, ReadBufCursor, Write},
+};
+use hyper_rustls::{ConfigBuilderExt, HttpsConnector, MaybeHttpsStream};
+use hyper_util::{
+    client::legacy::connect::{
+        Connected, Connection, HttpConnector, HttpInfo,
+        dns::{GaiAddrs, GaiResolver, Name},
+    },
+    rt::TokioIo,
+};
+use serde_json::{Value, json};
+use std::{
+    io,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    task::{Context, Poll},
+    time::{Instant, SystemTime},
+};
+use tokio::net::TcpStream;
+use tower_service::Service;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Socket = TokioIo<TcpStream>;
+
+/// One pair of markers per connection attempt, including when Hyper races
+/// a pooled socket with a new connection. Only the winning socket's
+/// extensions ever reach a response.
+#[derive(Default)]
+struct Phases {
+    dns: OnceLock<Instant>,
+    tcp: OnceLock<Instant>,
+}
+
+#[derive(Clone)]
+struct Dial(Arc<Phases>);
+
+impl Service<Name> for Dial {
+    type Response = GaiAddrs;
+    type Error = io::Error;
+    type Future = BoxFuture<'static, io::Result<GaiAddrs>>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, name: Name) -> Self::Future {
+        let phases = self.0.clone();
+        let lookup = GaiResolver::new().call(name);
+        Box::pin(async move {
+            let addresses = lookup.await?;
+            phases.dns.get_or_init(Instant::now);
+            Ok(addresses)
+        })
+    }
+}
+
+impl Service<Uri> for Dial {
+    type Response = Socket;
+    type Error = Error;
+    type Future = BoxFuture<'static, Result<Socket, Error>>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let phases = self.0.clone();
+        let mut http = HttpConnector::new_with_resolver(self.clone());
+        http.enforce_http(false);
+        let connect = http.call(uri);
+        Box::pin(async move {
+            let socket = connect.await?;
+            phases.tcp.get_or_init(Instant::now);
+            Ok(socket)
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::browser) struct Connector(Arc<rustls::ClientConfig>);
+
+impl Connector {
+    pub(super) fn new() -> Self {
+        // Select the same bundled provider as the browser WebSocket
+        // without mutating the host application's process-wide default.
+        #[allow(deprecated, reason = "ring is bundled for both transports")]
+        let provider = rustls::crypto::ring::default_provider();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("supported TLS versions")
+            .with_webpki_roots()
+            .with_no_client_auth();
+        Self(Arc::new(config))
+    }
+}
+
+fn security(tls: &rustls::ClientConnection) -> Option<Value> {
+    use rustls::ProtocolVersion;
+    let protocol = match tls.protocol_version()? {
+        ProtocolVersion::TLSv1_3 => "TLSv1.3",
+        ProtocolVersion::TLSv1_2 => "TLSv1.2",
+        _ => return None,
+    };
+    // rustls retains the verified chain even for a resumed session.
+    let cert = tls.peer_certificates()?.first()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(cert.as_ref()).ok()?;
+    let name = |n: &x509_parser::x509::X509Name<'_>| {
+        n.iter_common_name()
+            .find_map(|cn| cn.as_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Some(
+        json!({"protocol":protocol,"issuer":name(cert.issuer()),"subjectName":name(cert.subject()),
+        "validFrom":cert.validity().not_before.timestamp(),"validTo":cert.validity().not_after.timestamp()}),
+    )
+}
+
+struct ConnectedAt {
+    dns: Option<Instant>,
+    tcp: Instant,
+    ready: Instant,
+    security: Option<Value>,
+}
+
+pub(in crate::browser) struct Stream {
+    socket: MaybeHttpsStream<Socket>,
+    metadata: Arc<ConnectedAt>,
+}
+impl Service<Uri> for Connector {
+    type Response = Stream;
+    type Error = Error;
+    type Future = BoxFuture<'static, Result<Stream, Error>>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let phases = Arc::new(Phases::default());
+        let mut connector = HttpsConnector::from((Dial(phases.clone()), self.0.clone()));
+        let connect = connector.call(uri);
+        Box::pin(async move {
+            let socket = connect.await?;
+            let ready = Instant::now();
+            let security = match &socket {
+                MaybeHttpsStream::Http(_) => None,
+                MaybeHttpsStream::Https(stream) => security(stream.inner().get_ref().1),
+            };
+            Ok(Stream {
+                socket,
+                metadata: Arc::new(ConnectedAt {
+                    dns: phases.dns.get().copied(),
+                    tcp: *phases.tcp.get().unwrap(),
+                    ready,
+                    security,
+                }),
+            })
+        })
+    }
+}
+impl Connection for Stream {
+    fn connected(&self) -> Connected {
+        self.socket.connected().extra(self.metadata.clone())
+    }
+}
+
+impl Read for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+impl Write for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.socket).poll_write_vectored(cx, buf)
+    }
+}
+
+pub(super) struct Hop {
+    start: Instant,
+    pub time: Value,
+    pub addr: Option<std::net::SocketAddr>,
+    pub security: Option<Value>,
+}
+impl Hop {
+    pub fn start() -> Self {
+        let start = Instant::now();
+        let wall = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self {
+            start,
+            time: json!({"startTime":wall.as_secs_f64()*1000.,
+            "domainLookupStart":-1,"domainLookupEnd":-1,"connectStart":-1,"connectEnd":-1,
+            "secureConnectionStart":-1,"requestStart":0,"responseStart":-1,"responseEnd":-1}),
+            addr: None,
+            security: None,
+        }
+    }
+    pub fn headers<B>(&mut self, response: &hyper::Response<B>) {
+        let extensions = response.extensions();
+        let elapsed = |at: Instant| at.saturating_duration_since(self.start).as_secs_f64() * 1000.;
+        let t = &mut self.time;
+        t["responseStart"] = json!(elapsed(Instant::now()));
+        self.addr = extensions.get::<HttpInfo>().map(HttpInfo::remote_addr);
+        let Some(c) = extensions.get::<Arc<ConnectedAt>>() else {
+            return;
+        };
+        self.security = c.security.clone();
+        // Do not charge DNS, TCP or TLS for an already connected socket.
+        if c.ready < self.start {
+            return;
+        }
+        if let Some(dns) = c.dns {
+            t["domainLookupStart"] = json!(0);
+            t["domainLookupEnd"] = json!(elapsed(dns));
+        }
+        t["connectStart"] = json!(c.dns.map(elapsed).unwrap_or(0.));
+        if c.security.is_some() {
+            t["secureConnectionStart"] = json!(elapsed(c.tcp))
+        }
+        t["connectEnd"] = json!(elapsed(c.ready));
+        t["requestStart"] = t["connectEnd"].clone();
+    }
+    pub fn finish(&mut self) {
+        self.time["responseEnd"] = json!(self.start.elapsed().as_secs_f64() * 1000.);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use std::io::{BufRead, BufReader, Write};
+
+    /// A private CA is trusted only by this test client. Use the real
+    /// connector, including certificate verification and socket reuse.
+    #[tokio::test]
+    async fn tls_peer_and_timings_follow_the_selected_socket() {
+        let keys = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "local fixture");
+        let cert = params.self_signed(&keys).unwrap();
+        #[allow(deprecated, reason = "test the bundled provider")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(keys.serialize_der()).into(),
+            )
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut io = BufReader::new(rustls::StreamOwned::new(conn, socket));
+            for _ in 0..2 {
+                loop {
+                    let mut line = String::new();
+                    assert!(io.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                io.get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .unwrap();
+                io.get_mut().flush().unwrap();
+            }
+        });
+        let mut api = super::super::ApiRequestContext::new(json!({})).unwrap();
+        api.client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build(Connector(Arc::new(client)));
+        let url = format!("https://localhost:{}/", address.port());
+        for i in 0..2 {
+            let r = api.fetch(&url, &json!({"timeout":5000})).await.unwrap();
+            assert_eq!(r.server_addr, Some(address));
+            let info = r.security_details.unwrap();
+            assert_eq!(info["subjectName"], "local fixture");
+            assert_eq!(info["issuer"], "local fixture");
+            assert_eq!(info["protocol"], "TLSv1.3");
+            assert!(info["validTo"].as_i64().unwrap() > info["validFrom"].as_i64().unwrap());
+            let phase = r.timing["secureConnectionStart"].as_f64().unwrap();
+            if i == 0 {
+                assert!(r.timing["connectStart"].as_f64().unwrap() <= phase);
+                assert!(r.timing["connectEnd"].as_f64().unwrap() >= phase);
+            } else {
+                assert_eq!(phase, -1.);
+            }
+        }
+        server.join().unwrap();
+    }
+}
