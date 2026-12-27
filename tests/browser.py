@@ -283,6 +283,54 @@ def check_origin_storage(cli, tab):
     print("Visited origins, OPFS copies, pre-page state, replacement and sibling isolation passed.")
 
 
+def check_page_storage(cli, tab):
+    """A retained handle follows its own page across origins and tab selection."""
+    result=cli("run-code", r"""async page=>{
+        const ctx=await browser.newContext()
+        const one=await ctx.newPage("/first")
+        const local=one.localStorage
+        const session=one.sessionStorage
+        const origin=await one.evaluate(()=>location.origin)
+        await one.evaluate(()=>{Storage.prototype.getItem=()=>"substituted"})
+        await local.setItem("","")
+        await local.setItem("__proto__","original")
+        await session.setItem("value","private")
+        const two=await ctx.newPage("/other")
+        const first=[await two.localStorage.getItem("__proto__"),await two.sessionStorage.getItem("value"),
+            await local.getItem(""),await session.items()]
+        await two.localStorage.setItem("__proto__","shared")
+        await local.removeItem("")
+        await local.removeItem("")
+        await one.goto(origin.replace("127.0.0.1","localhost"))
+        const change=[await local.items(),await session.items()]
+        await one.goto(origin)
+        const back=[await local.items(),await session.items()]
+        await session.clear()
+        await two.localStorage.clear()
+        const cleared=[await local.items(),await session.getItem("value")]
+        await ctx.setUserAgent("CyberHand Test/1.0")
+        const ua=await one.evaluate(()=>navigator.userAgent)
+        const third=await ctx.newPage("/third")
+        const next=await third.evaluate(()=>navigator.userAgent)
+        await ctx.addCookies(["old_A","old_B","current"].map((name,i)=>({
+            name,value:String(i),domain:"127.0.0.1",path:i===1?"/other":"/",
+            secure:true,sameSite:"None",partitionKey:"https://localhost"
+        })))
+        await ctx.clearCookies({name:/^OLD_/i,domain:/^127\./,path:"/"})
+        const remaining=(await ctx.cookies([])).map(c=>[c.name,c.partitionKey]).sort()
+        await ctx.clearCookies({path:/^\/o/})
+        const keep=(await ctx.cookies()).map(c=>c.name)
+        await ctx.close()
+        return [first,change,back,cleared,ua,next,remaining,keep]
+    }""")["result"]
+    private=[{"name":"value","value":"private"}]
+    assert result==[["original",None,"",private],[[],[]],[[{"name":"__proto__","value":"shared"}],private],
+                    [[],None],"CyberHand Test/1.0","CyberHand Test/1.0",
+                    [["current","https://localhost"],["old_B","https://localhost"]],["current"]],result
+    cli("tab-select",tab)
+    print("Web Storage handles, cookie filters, partitions and context user agents passed.")
+
+
 def check_database_state(cli, tab):
     """Preserve structured values, old files and empty databases across restores."""
     result=cli("run-code", r"""async page=>{
@@ -764,6 +812,7 @@ def check(folder, binary, server):
         check_clock(cli, a["tab"])
         check_credentials(cli, root, a["tab"])
         check_origin_storage(cli, a["tab"])
+        check_page_storage(cli, a["tab"])
         check_database_state(cli, a["tab"])
         check_browser_root(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]

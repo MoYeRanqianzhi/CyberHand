@@ -60,7 +60,9 @@ pub use observe::{BrowserEvent, EventBatch};
 pub use realm::Frame;
 pub use request::{ApiRequestContext, ApiResponse};
 use serde_json::{Value, json};
-pub use settings::{OriginEntry, OriginFile, OriginStorage, StorageOptions, StorageState};
+pub use settings::{
+    OriginEntry, OriginFile, OriginStorage, StorageOptions, StorageState, WebStorage,
+};
 pub use snapshot::{Snapshot, SnapshotOptions};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::timeout;

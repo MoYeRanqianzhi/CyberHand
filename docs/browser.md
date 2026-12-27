@@ -83,6 +83,10 @@ ch browser -s docs close
 
 ### 复用网站存储
 
+脚本中，`page.localStorage` 和 `page.sessionStorage` 都提供异步的 `items()`、`getItem(name)`、`setItem(name, value)`、`removeItem(name)` 和 `clear()`。切换标签后，已保存的句柄仍操作原标签，导航后随该标签切换来源。Rust 使用 `Page::local_storage()` 或 `Page::session_storage()` 获取 `WebStorage`。
+
+`context.clearCookies({name: /^test-/, path: "/"})` 只清除同时符合名称和路径的 Cookie。名称、域和路径均接受完整字符串或正则表达式。脚本中的 `context.addCookies()` 和 `context.cookies()` 使用包含协议的站点字符串表示 `partitionKey`。原生状态文件保留浏览器提供的分区属性。
+
 `context.storageState()` 默认导出 Cookie 和本地存储。添加 `{indexedDB: true, opfs: true}` 可保存数据库和网站私有文件系统。CLI 用 `state-save state.json --indexed-db --opfs`。MCP 的 `browser_storage_state` 支持同名布尔选项。即使已经换站或关页，独立浏览器也能从当前上下文访问过的顶层网站读取数据。扩展只读取授权的当前标签。
 
 ```js

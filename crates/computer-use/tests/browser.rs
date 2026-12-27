@@ -486,10 +486,18 @@ async fn storage_emulation_and_artifacts() -> Result<()> {
     );
     b.execute(json!({"action":"cookie-set","name":"fixture","value":"alpha"}))
         .await?;
-    b.execute(json!({"action":"localstorage-set","key":"language","value":"中文"}))
-        .await?;
-    b.execute(json!({"action":"sessionstorage-set","key":"step","value":"next"}))
-        .await?;
+    let local = b.page(None)?.local_storage();
+    let session = b.page(None)?.session_storage();
+    local.set_item("language", "中文").await?;
+    local.set_item("", "").await?;
+    assert_eq!(local.get_item("").await?.as_deref(), Some(""));
+    local.remove_item("").await?;
+    assert_eq!(local.get_item("").await?, None);
+    assert_eq!(local.items().await?[0].value, "中文");
+    session.set_item("language", "other").await?;
+    session.clear().await?;
+    assert_eq!(session.get_item("language").await?, None);
+    session.set_item("step", "next").await?;
     let state = b
         .execute(json!({"action":"state-save","sessionStorage":true,"indexedDB":true}))
         .await?;

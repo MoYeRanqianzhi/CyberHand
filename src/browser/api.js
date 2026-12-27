@@ -242,14 +242,27 @@ function __browserAPI(host) {
                     if(page)return page._run(action,params)
                     return wide(action,params)
                 },
-                cookies:urls=>ctx._run("cookie-list", urls===undefined?{}:{urls:list(urls)}),
+                async cookies(urls) {
+                    const rows=await ctx._run("cookie-list",urls===undefined?{}:{urls:list(urls)})
+                    return rows.map(c=>{
+                        const {name,value,domain,path,expires,httpOnly,secure,sameSite="Lax"}=c
+                        const row={name,value,domain,path,expires,httpOnly,secure,sameSite}
+                        if(c.partitionKey)row.partitionKey=c.partitionKey.topLevelSite??c.partitionKey
+                        return row
+                    })
+                },
                 addCookies:cookies=>ctx._run("cookie-add",{cookies}),
-                clearCookies:filter=>ctx._run("cookie-clear",filter),
+                async clearCookies(filter={}) {
+                    const options={}
+                    for(const k of ["name","domain","path"])if(filter[k]!==undefined)options[k]=pattern(filter[k])
+                    await ctx._run("cookie-clear",options)
+                },
                 storageState:opts=>ctx._run("state-save",opts),
                 setStorageState:state=>ctx._run("state-load",typeof state==="string"?{filename:state}:{state}),
                 grantPermissions:(permissions,opts)=>ctx._run("grant-permissions",{...opts,permissions}),
                 clearPermissions:()=>ctx._run("clear-permissions"),
                 setExtraHTTPHeaders:headers=>wide("set-headers",{headers}),
+                async setUserAgent(userAgent){await wide("set-user-agent",{userAgent})},
                 setOffline:offline=>wide("network-state-set",{state:offline?"offline":"online"}),
                 setGeolocation:geo=>wide(geo?"set-geolocation":"clear-geolocation",geo||{}),
                 addInitScript:(fn,arg)=>addInit(wide,fn,arg),
@@ -399,8 +412,20 @@ function __browserAPI(host) {
                 attachLocator(locator,target)
                 return locator
             }
+            // Resolve the current origin at call time. Retaining this
+            // object across navigation must never pin an earlier origin.
+            function storage(name){
+                return {
+                    items:()=>run(name+"-list"),
+                    getItem:key=>run(name+"-get",{key}),
+                    async setItem(key,value){await run(name+"-set",{key,value})},
+                    async removeItem(key){await run(name+"-delete",{key})},
+                    async clear(){await run(name+"-clear")}
+                }
+            }
             const page={
                 ...lookup([]), _run:run, context:()=>context(state.ctx), id:()=>state.tab,
+                localStorage:storage("localstorage"),sessionStorage:storage("sessionstorage"),
                 get request(){return page.context().request},
                 goto:(url,opts)=>navigate("goto",{...opts,url}),
                 title:()=>run("title"),url:()=>frame?.url??state.url, currentURL:()=>run("url"),

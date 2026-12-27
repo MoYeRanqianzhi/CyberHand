@@ -295,6 +295,86 @@ impl Browser {
     }
 }
 
+/// A page-bound view of Web Storage. Navigation changes the origin read
+/// by the next operation, but selecting a different tab has no effect.
+pub struct WebStorage<'a> {
+    page: Page<'a>,
+    local: bool,
+}
+
+impl<'a> Page<'a> {
+    /// Persistent origin storage shared by pages of this browser context.
+    pub fn local_storage(&self) -> WebStorage<'a> {
+        WebStorage {
+            page: self.clone(),
+            local: true,
+        }
+    }
+
+    /// The current origin's data in this tab's page session.
+    pub fn session_storage(&self) -> WebStorage<'a> {
+        WebStorage {
+            page: self.clone(),
+            local: false,
+        }
+    }
+}
+
+impl WebStorage<'_> {
+    /// Read all entries, including empty names and values.
+    pub async fn items(&self) -> Result<Vec<OriginEntry>> {
+        Ok(serde_json::from_value(
+            self.call("list", None, None).await?,
+        )?)
+    }
+
+    /// A missing key returns None. An empty value returns Some("").
+    pub async fn get_item(&self, key: &str) -> Result<Option<String>> {
+        Ok(serde_json::from_value(
+            self.call("get", Some(key), None).await?,
+        )?)
+    }
+
+    /// Insert a new value or overwrite an existing one.
+    pub async fn set_item(&self, key: &str, value: &str) -> Result<()> {
+        self.call("set", Some(key), Some(value)).await?;
+        Ok(())
+    }
+
+    /// Removing an absent key succeeds.
+    pub async fn remove_item(&self, key: &str) -> Result<()> {
+        self.call("delete", Some(key), None).await?;
+        Ok(())
+    }
+
+    /// Clear just this store for the origin loaded in the page.
+    pub async fn clear(&self) -> Result<()> {
+        self.call("clear", None, None).await?;
+        Ok(())
+    }
+
+    async fn call(&self, op: &str, key: Option<&str>, value: Option<&str>) -> Result<Value> {
+        let world = self.page.world(false).await?;
+        // The isolated world shares storage with this document without
+        // running a setter or prototype override installed by the site.
+        super::value(self.page.call("Runtime.callFunctionOn",json!({
+            "executionContextId":world,"returnByValue":true,
+            "functionDeclaration":r#"(local,op,key,value)=>{
+                const store=local?localStorage:sessionStorage
+                switch(op){
+                  case 'list': return Array.from({length:store.length},(_,i)=>{const name=store.key(i);return {name,value:store.getItem(name)}})
+                  case 'get': return store.getItem(key)
+                  case 'set': store.setItem(key,value);return null
+                  case 'delete': store.removeItem(key);return null
+                  case 'clear': store.clear();return null
+                  default: throw new Error('unknown storage command')
+                }
+            }"#,
+            "arguments":[{"value":self.local},{"value":op},{"value":key},{"value":value}]
+        })).await?)
+    }
+}
+
 impl Page<'_> {
     pub(super) fn context_id(&self) -> Result<String> {
         self.attached(|t| t.info.context.clone())
@@ -316,7 +396,10 @@ impl Page<'_> {
         let mut data = if self.browser.extension.is_some() {
             self.call("Network.getCookies", json!({"urls":[self.url().await?]}))
                 .await?
-        } else if let Some(urls) = p.get("urls") {
+        } else if let Some(urls) = p
+            .get("urls")
+            .filter(|v| !v.as_array().is_some_and(Vec::is_empty))
+        {
             self.call("Network.getCookies", json!({"urls":urls}))
                 .await?
         } else {
@@ -328,11 +411,18 @@ impl Page<'_> {
                 .as_array_mut()
                 .context("cookie list unavailable")?,
         );
-        rows.retain(|row| {
-            ["name", "domain", "path"]
-                .iter()
-                .all(|k| p.get(k).is_none_or(|v| v == &row[k]))
-        });
+        // Validate all predicates before any matching cookie is removed.
+        // A plain string names one exact cookie, even if it contains '*'.
+        for key in ["name", "domain", "path"] {
+            if let Some(filter) = p.get(key) {
+                if let Some(exact) = filter.as_str() {
+                    rows.retain(|row| row[key] == exact);
+                } else {
+                    let re = super::route::url_pattern(filter)?;
+                    rows.retain(|row| row[key].as_str().is_some_and(|s| re.is_match(s)));
+                }
+            }
+        }
         Ok(rows)
     }
 
@@ -366,6 +456,16 @@ impl Page<'_> {
                     cookie[key] = v.clone();
                 }
             }
+            // The public cookie API uses a schemeful site string for
+            // third-party cookies. Native snapshots retain both flags.
+            if let Some(site) = cookie["partitionKey"].as_str() {
+                let site = Url::parse(site)?;
+                ensure!(
+                    matches!(site.scheme(), "http" | "https") && site.has_host(),
+                    "expected an HTTP cookie partition site"
+                );
+                cookie["partitionKey"] = json!({"topLevelSite":site.origin().ascii_serialization(),"hasCrossSiteAncestor":true});
+            }
             if cookie["url"].is_null() && cookie["domain"].is_null() {
                 cookie["url"] = json!(self.url().await?);
             }
@@ -377,38 +477,6 @@ impl Page<'_> {
         self.context_command("Storage.setCookies", json!({"cookies":cookies}))
             .await?;
         Ok(())
-    }
-
-    async fn storage(&self, action: &str, p: &Value) -> Result<Value> {
-        let local = action.starts_with("localstorage-");
-        let op = action
-            .split_once('-')
-            .context("expected storage operation")?
-            .1;
-        if op != "list" && op != "clear" {
-            text(p, "key")?;
-        }
-        if op == "set" {
-            text(p, "value")?;
-        }
-        let world = self.world(false).await?;
-        // The isolated world shares storage with this document without
-        // running a setter or prototype override installed by the site.
-        super::value(self.call("Runtime.callFunctionOn",json!({
-            "executionContextId":world,"returnByValue":true,
-            "functionDeclaration":r#"(local,op,key,value)=>{
-                const store=local?localStorage:sessionStorage
-                switch(op){
-                  case 'list': return Array.from({length:store.length},(_,i)=>{const name=store.key(i);return {name,value:store.getItem(name)}})
-                  case 'get': return store.getItem(key)
-                  case 'set': store.setItem(key,value);return null
-                  case 'delete': store.removeItem(key);return null
-                  case 'clear': store.clear();return null
-                  default: throw new Error('unknown storage command')
-                }
-            }"#,
-            "arguments":[{"value":local},{"value":op},{"value":p["key"]},{"value":p["value"]}]
-        })).await?)
     }
 
     // Prefer the selected tab's session storage when two tabs share an
@@ -762,7 +830,17 @@ impl Page<'_> {
                 }
             }
             a if a.starts_with("localstorage-") || a.starts_with("sessionstorage-") => {
-                return self.storage(action, p).await;
+                let (name, op) = a.split_once('-').unwrap();
+                let store = if name == "localstorage" {
+                    self.local_storage()
+                } else {
+                    self.session_storage()
+                };
+                let key = (!matches!(op, "list" | "clear"))
+                    .then(|| text(p, "key"))
+                    .transpose()?;
+                let value = (op == "set").then(|| text(p, "value")).transpose()?;
+                return store.call(op, key, value).await;
             }
             "state-save" => return Box::pin(self.state(p)).await,
             "state-load" => Box::pin(self.restore(&p["state"], p["merge"] != true)).await?,
