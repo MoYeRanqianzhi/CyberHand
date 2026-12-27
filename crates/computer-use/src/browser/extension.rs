@@ -1,0 +1,398 @@
+//! A one-use rendezvous for the two browser extensions. Only the requested
+//! extension origin may claim the unpredictable loopback path. After the
+//! upgrade the listening socket goes away. There is no HTTP command server.
+use super::{Browser, Engine, launch, wire::Wire};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{path::Path, time::Duration};
+use tokio::{net::TcpListener, time::timeout};
+use tokio_tungstenite::{
+    accept_hdr_async,
+    tungstenite::handshake::server::{ErrorResponse, Request, Response},
+};
+use url::Url;
+use uuid::Uuid;
+
+/// Supported extension protocols. Both exchange flattened CDP messages.
+/// A caller must opt in to an extension, never escalate a rejected command
+/// by falling back to a browser-wide debugging endpoint.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Extension {
+    CyberHand,
+    Playwright,
+}
+
+impl Extension {
+    /// Export an unpacked build without an installer, network connection
+    /// or access to any browser profile. Refuse even an empty existing
+    /// directory so no one can substitute a manifest or service worker.
+    pub fn export(destination: &Path) -> Result<()> {
+        use std::{fs, io::Write};
+        fs::create_dir(destination).context("choose a new extension directory")?;
+        for (name, contents) in [
+            ("bridge.js", include_str!("extension/bridge.js")),
+            ("access.js", include_str!("extension/access.js")),
+            ("access.css", include_str!("extension/access.css")),
+            ("connect.html", include_str!("extension/connect.html")),
+            ("manifest.json", include_str!("extension/manifest.json")),
+        ] {
+            fs::File::create_new(destination.join(name))?.write_all(contents.as_bytes())?;
+        }
+        Ok(())
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::CyberHand => "afefmomlmpimlfoknobainkeckoidkon",
+            Self::Playwright => "mmlmfjhmonkocbjadbfplnigmagldckm",
+        }
+    }
+}
+
+/// Parameters shown on the browser's own consent page. The name is a
+/// display hint only. The transport and attachment IDs determine ownership.
+#[derive(Clone, Debug, Default)]
+pub struct Approval {
+    pub name: String,
+    pub color: Option<String>,
+    pub background: bool,
+    pub no_tab_group: bool,
+    pub close_tabs_on_disconnect: bool,
+    pub resume_group: bool,
+}
+
+/// An invitation may be opened by a trusted embedder or by [Self::open].
+/// Its URL contains a short-lived capability. Do not log it, send it to
+/// a model or expose it as part of an ordinary browser snapshot.
+pub struct Invitation {
+    listener: TcpListener,
+    path: String,
+    origin: String,
+    page: Url,
+    extension: Extension,
+}
+
+impl Invitation {
+    pub async fn new(extension: Extension, options: Approval) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let path = format!("/extension/{}", Uuid::new_v4());
+        let origin = format!("chrome-extension://{}", extension.id());
+        let mut page = Url::parse(&format!("{origin}/connect.html"))?;
+        let label = if options.name.is_empty() {
+            "CyberHand"
+        } else {
+            &options.name
+        };
+        ensure!(
+            label.len() <= 160 && !label.chars().any(char::is_control),
+            "invalid controller label"
+        );
+        {
+            let mut query = page.query_pairs_mut();
+            query.append_pair(
+                "mcpRelayUrl",
+                &format!("ws://{}{path}", listener.local_addr()?),
+            );
+            query.append_pair("client", &json!({"name":label}).to_string());
+            query.append_pair("protocolVersion", "3");
+            if options.no_tab_group {
+                query.append_pair("tabGroup", "false");
+            } else {
+                query.append_pair("tabGroupTitle", label);
+            }
+            if let Some(color) = options.color {
+                ensure!(
+                    matches!(
+                        color.as_str(),
+                        "grey"
+                            | "blue"
+                            | "red"
+                            | "yellow"
+                            | "green"
+                            | "pink"
+                            | "purple"
+                            | "cyan"
+                            | "orange"
+                    ),
+                    "invalid tab group color"
+                );
+                query.append_pair("tabGroupColor", &color);
+            }
+            if options.background {
+                query.append_pair("background", "true");
+            }
+            if options.close_tabs_on_disconnect {
+                query.append_pair("closeTabsOnDisconnect", "true");
+            }
+            if options.resume_group {
+                query.append_pair("resumeSession", "true");
+            }
+        }
+        Ok(Self {
+            listener,
+            path,
+            origin,
+            page,
+            extension,
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        self.page.as_str()
+    }
+
+    /// Open just the consent page. Closing this connection must not exit
+    /// an existing browser or take ownership of the user's whole profile.
+    pub fn open(
+        &self,
+        engine: Engine,
+        executable: Option<&Path>,
+        profile: &str,
+        data: Option<&Path>,
+    ) -> Result<()> {
+        ensure!(
+            !profile.is_empty()
+                && !matches!(profile, "." | "..")
+                && !profile.contains(['/', '\\', ':'])
+                && !profile.chars().any(char::is_control),
+            "invalid browser profile directory"
+        );
+        let exe = match executable {
+            Some(path) => path.to_owned(),
+            None => engine.executable()?,
+        };
+        let mut cmd = launch::command(&exe)?;
+        if let Some(dir) = data {
+            ensure!(dir.is_absolute(), "expected absolute profile root");
+            cmd.arg(format!(
+                "--user-data-dir={}",
+                dir.to_str().context("profile must be UTF-8")?
+            ));
+        }
+        let mut child = cmd
+            .arg(format!("--profile-directory={profile}"))
+            .arg(self.url())
+            .spawn()?;
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        Ok(())
+    }
+
+    pub async fn accept(self, limit: Duration) -> Result<Browser> {
+        timeout(limit,async move {
+            let socket = loop {
+                let (stream,addr) = self.listener.accept().await?;
+                if !addr.ip().is_loopback() { continue; }
+                // A web page can open a loopback WebSocket. Verify both
+                // its browser-supplied Origin and the random path before
+                // accepting even the first byte of an extension message.
+                let check = |request: &Request, response: Response| {
+                    if request.uri().path_and_query().map(|s|s.as_str()) != Some(self.path.as_str())
+                        || request.headers().get("Origin").and_then(|v|v.to_str().ok()) != Some(self.origin.as_str()) {
+                        let mut denied = ErrorResponse::new(None);
+                        *denied.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+                        return Err(denied)
+                    }
+                    Ok(response)
+                };
+                if let Ok(Ok(socket)) = timeout(Duration::from_secs(2),accept_hdr_async(stream,check)).await { break socket; }
+            };
+            drop(self.listener);
+            let mut browser = Browser::from_wire(Wire::websocket(socket)).await?;
+            browser.extension = Some(self.extension);
+            Ok::<_,anyhow::Error>(browser)
+        }).await.context("no approved extension connection. Check installation, browser profile and the consent page")?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::Launch;
+    use std::{env, path::PathBuf};
+    use tokio::time::sleep;
+
+    #[test]
+    fn manifest_identity() -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use sha2::{Digest, Sha256};
+        let temp = tempfile::tempdir()?;
+        let dest = temp.path().join("browser");
+        Extension::export(&dest)?;
+        assert!(Extension::export(&dest).is_err());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dest.join("manifest.json"))?)?;
+        let digest = Sha256::digest(STANDARD.decode(manifest["key"].as_str().unwrap())?);
+        let id: String = digest[..16]
+            .iter()
+            .flat_map(|byte| [byte >> 4, byte & 15])
+            .map(|n| (b'a' + n) as char)
+            .collect();
+        assert_eq!(id, Extension::CyberHand.id());
+        Ok(())
+    }
+
+    async fn manage(page: &super::super::Page<'_>, action: &str) -> Result<()> {
+        // An unpacked extension in the disposable fixture is the only UI
+        // this helper operates. Wait for the actual button after each render.
+        let script = format!(
+            "(()=>{{const b=Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='{action}'&&!b.disabled&&b.getClientRects().length); if(b)b.click();return !!b}})()"
+        );
+        timeout(Duration::from_secs(5), async {
+            while !matches!(
+                page.evaluate(&script).await,
+                Ok(serde_json::Value::Bool(true))
+            ) {
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("missing extension button {action}"))?;
+        Ok(())
+    }
+
+    // Never launch a user's profile. This browser hosts only the fixture
+    // and an unpacked copy of the extension in a fresh data directory.
+    async fn exercise(extension: Extension, path: PathBuf) -> Result<()> {
+        let mut fixture = Browser::launch(Launch {
+            executable: Some(
+                env::var_os("CH_TEST_BROWSER")
+                    .context("set CH_TEST_BROWSER to Chrome for Testing")?
+                    .into(),
+            ),
+            extensions: vec![path],
+            ..Launch::default()
+        })
+        .await?;
+        let invite = Invitation::new(
+            extension,
+            Approval {
+                name: "Harness A · blue".into(),
+                ..Approval::default()
+            },
+        )
+        .await?;
+        let approval = fixture.new_page(None).await?;
+        let ui = fixture.page(Some(&approval))?;
+        ui.call("Page.navigate", json!({"url":invite.url()}))
+            .await?;
+        timeout(Duration::from_secs(10),async {
+            loop {
+                let ready = ui.evaluate("Array.from(document.querySelectorAll('button')).some(b=>b.textContent.trim()==='Allow'&&!b.disabled&&b.getClientRects().length)").await;
+                if matches!(ready, Ok(serde_json::Value::Bool(true))) {break;}
+                sleep(Duration::from_millis(50)).await;
+            }
+        }).await.with_context(|| "extension consent form unavailable")?;
+        let consent = ui.evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='Allow').click()");
+        let (_, browser) = tokio::join!(consent, invite.accept(Duration::from_secs(10)));
+        let mut browser = match browser {
+            Ok(b) => b,
+            Err(e) => {
+                let detail = ui
+                    .evaluate("document.querySelector('#error, .status-banner')?.textContent")
+                    .await;
+                return Err(e.context(format!("extension UI: {detail:?}")));
+            }
+        };
+        assert_eq!(browser.tabs().len(), 1);
+        let first = browser.page(None)?;
+        // The debugger extension can navigate ordinary web origins. Chrome
+        // restricts top-level data: navigation from an extension initiator.
+        let site = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", site.local_addr()?);
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let (mut request, _) = site.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = request.read(&mut buf).await;
+                    let _ = request.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Granted</title>").await;
+                });
+            }
+        });
+        first.goto(&url).await?;
+        assert_eq!(first.title().await?, "Granted");
+        let original = first.id().to_owned();
+        let new_id = browser.new_page(None).await?;
+        assert_ne!(original, new_id);
+        browser.close_page(&new_id).await?;
+        assert!(browser.page(Some(&new_id)).is_err());
+        if extension == Extension::CyberHand {
+            let visible = browser.page(Some(&original))?;
+            assert!(
+                visible
+                    .call("Network.getCookies", json!({"urls":[url]}))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                visible
+                    .call("DOM.setFileInputFiles", json!({"files":[]}))
+                    .await
+                    .unwrap_err()
+                    .root_cause()
+                    .to_string()
+                    .contains("Not granted")
+            );
+            manage(&ui, "Pause").await?;
+            timeout(
+                Duration::from_secs(3),
+                browser
+                    .wire
+                    .wait(|s| s.find(&visible.session).is_none().then_some(())),
+            )
+            .await??;
+            assert!(visible.evaluate("document.title").await.is_err());
+            manage(&ui, "Resume").await?;
+            let replacement = timeout(
+                Duration::from_secs(3),
+                browser.wire.wait(|s| {
+                    s.targets
+                        .iter()
+                        .find(|t| t.info.kind == "page")
+                        .map(|t| t.info.id.clone())
+                }),
+            )
+            .await??;
+            assert_ne!(original, replacement);
+            assert_eq!(browser.page(Some(&replacement))?.title().await?, "Granted");
+            manage(&ui, "Revoke").await?;
+            timeout(
+                Duration::from_secs(3),
+                browser.wire.wait(|s| s.targets.is_empty().then_some(())),
+            )
+            .await??;
+            assert!(browser.page(Some(&replacement)).is_err());
+            manage(&ui, "Disconnect").await?;
+        }
+        browser.close().await?;
+        assert!(fixture.connected());
+        server.abort();
+        fixture.close().await
+    }
+
+    #[tokio::test]
+    #[ignore = "set CH_TEST_PLAYWRIGHT_EXTENSION and CH_TEST_BROWSER"]
+    async fn playwright_extension() -> Result<()> {
+        exercise(
+            Extension::Playwright,
+            env::var_os("CH_TEST_PLAYWRIGHT_EXTENSION")
+                .context("missing extension fixture")?
+                .into(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "set CH_TEST_BROWSER to Chrome for Testing"]
+    async fn cyberhand_extension() -> Result<()> {
+        exercise(
+            Extension::CyberHand,
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/extension"),
+        )
+        .await
+    }
+}

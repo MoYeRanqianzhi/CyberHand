@@ -13,11 +13,13 @@
 //! # Ok(()) }
 //! ```
 mod events;
+mod extension;
 mod launch;
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use events::Tab;
+pub use extension::{Approval, Extension, Invitation};
 pub use launch::{Engine, Launch};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
@@ -35,6 +37,7 @@ pub struct Browser {
     selected: String,
     contexts: BTreeMap<String, String>,
     product: String,
+    extension: Option<Extension>,
 }
 
 impl Browser {
@@ -87,11 +90,15 @@ impl Browser {
             selected,
             contexts: BTreeMap::new(),
             product: version["product"].as_str().unwrap_or_default().to_owned(),
+            extension: None,
         })
     }
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+    pub fn extension(&self) -> Option<Extension> {
+        self.extension
     }
     pub fn product(&self) -> &str {
         &self.product
@@ -132,6 +139,10 @@ impl Browser {
     /// A context has its own cookie jar, caches and storage. Only contexts
     /// created by this controller can be disposed through this interface.
     pub async fn new_context(&mut self, name: &str) -> Result<String> {
+        ensure!(
+            self.extension.is_none(),
+            "extensions cannot create browser-wide contexts"
+        );
         ensure!(
             !name.is_empty() && name.len() <= 128 && !self.contexts.contains_key(name),
             "provide a new context name"
@@ -251,7 +262,13 @@ impl Page<'_> {
 
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.attached(|_| ())?;
-        self.browser.wire.call(&self.session, method, params).await
+        let wire = &self.browser.wire;
+        tokio::select! {
+            biased;
+            _ = wire.wait(|s| s.find(&self.session).is_none().then_some(())) =>
+                bail!("browser tab closed or authorization revoked"),
+            result = wire.call(&self.session, method, params) => result,
+        }
     }
 
     pub async fn goto(&self, url: &str) -> Result<Value> {

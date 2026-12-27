@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CyberHand · Browser access</title>
+  <link rel="stylesheet" href="access.css">
+  <script type="module" src="access.js"></script>
+</head>
+<body>
+  <main>
+    <header><span class="brand">CyberHand</span><span id="mode">Browser access</span></header>
+    <h1 id="heading">Connected controllers</h1>
+    <p id="message" role="status" aria-live="polite"></p>
+    <form hidden>
+      <fieldset id="pages"><legend>Share tabs</legend></fieldset>
+      <fieldset>
+        <legend>Permissions</legend>
+        <label><input type="checkbox" name="interact" checked> Read and operate pages, including typing, navigation and page scripts</label>
+        <label><input type="checkbox" name="network"> Inspect and modify network traffic, including sensitive headers</label>
+        <label><input type="checkbox" name="files"> Select local files for upload</label>
+        <label><input type="checkbox" name="popups"> Include new popups opened by shared tabs</label>
+      </fieldset>
+      <p id="warning"></p>
+      <footer><button type="button" id="decline">Decline</button><button class="primary">Allow</button></footer>
+    </form>
+    <section id="controllers"></section>
+    <p id="error" role="alert"></p>
+  </main>
+</body>
+</html>

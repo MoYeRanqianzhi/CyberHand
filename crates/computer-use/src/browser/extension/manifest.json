@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "CyberHand",
+  "description": "Choose which browser tabs a local CyberHand controller may operate. Pause or revoke access at any time.",
+  "version": "0.1.0",
+  "minimum_chrome_version": "125",
+  "permissions": ["debugger", "tabs", "tabGroups"],
+  "background": {"service_worker": "bridge.js", "type": "module"},
+  "action": {"default_title": "Manage CyberHand controllers"},
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; connect-src ws://127.0.0.1:*; object-src 'none'; base-uri 'none'"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqcS1AHnxnHL1cELITdTBV8wlH8O3vPw62hNE5FlSjZwWTV+0uSaxY6htr0c4Fsa1+qImHvpF5NksufDMl18ZXivfsFfeSshGDjwNouKEtIkyaI9/g0zUPaVGDSvhxadBoG7S1RDDvMDnpjMHg2bcSG9Tp8Ne2l7FIyL8U7lzj8og2beVfFK+x/uGg08eMEamIKoHkwwEVrWEsf20SQrKTQOYk6NWYzxQ4nbMnqxj+Q6/YjuyQSxiDqvIfaRyhUOdAbp8CWGwm7txIz5j+nLfTbskd5X1n/i+DwzM+C/ByQA0qL3yiRURyGgVYb2MQt/Skhba4dQJFjdntO1XBCOypwIDAQAB"
+}
