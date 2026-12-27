@@ -34,15 +34,29 @@ impl State {
             }
             Cast::Running { generation, offset } => (*generation, offset),
         };
-        if firefox && let Some(stamp) = p["timestamp"].as_f64() {
-            // Juggler uses monotonic seconds from process creation.
-            // Preserve frame intervals even if the host clock changes.
+        if let Some(stamp) = p["timestamp"].as_f64() {
+            // Firefox measures from process creation. WPE uses the
+            // host monotonic clock, and Windows WebKit gives epoch
+            // seconds directly. Calibrate once so queueing and host
+            // clock adjustments do not change the frame intervals.
             let shift = offset.get_or_insert_with(|| {
-                SystemTime::now()
+                let epoch = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
-                    .as_secs_f64()
-                    - stamp
+                    .as_secs_f64();
+                if firefox {
+                    return epoch - stamp;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    use rustix::time::{ClockId, clock_gettime};
+                    let t = clock_gettime(ClockId::Monotonic);
+                    let monotonic = t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9;
+                    if (stamp - monotonic).abs() < (stamp - epoch).abs() {
+                        return epoch - monotonic;
+                    }
+                }
+                0.
             });
             p["timestamp"] = json!(stamp + *shift);
         }

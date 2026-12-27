@@ -3482,12 +3482,13 @@ def check_native_video(cli, root, server, origin, tab):
         throw new Error("interrupted")
     }""",fail=True)
     cli("video-stop",fail=True)
+    earliest=time.time()*1000-1000
     frames, movie=cli("run-code",r"""async page=>{
         const frames=[]
         await page.evaluate(()=>document.body.style.background="white")
         await page.screencast.start({size:{width:320,height:180},fps:15,path:"live.webm",onFrame:async f=>{
             if(!frames.length)await page.title()
-            frames.push([f.data[0],f.data[1],f.timestamp>1000000000000,f.viewportWidth,f.viewportHeight])
+            frames.push([f.data[0],f.data[1],f.timestamp,f.viewportWidth,f.viewportHeight])
         }})
         await page.waitForTimeout(180)
         await page.evaluate(()=>document.body.style.background="blue")
@@ -3496,7 +3497,9 @@ def check_native_video(cli, root, server, origin, tab):
         await page.waitForTimeout(240)
         return [frames,await page.screencast.stop()]
     }""","--browser-root=.")["result"]
-    assert len(frames)>=2 and all(f==[255,216,True,877,533] for f in frames),frames
+    latest=time.time()*1000+1000
+    assert len(frames)>=2 and all(f[:2]==[255,216] and f[3:]==[877,533] and
+                                  earliest<=f[2]<=latest for f in frames),frames
     assert movie["frames"]>=3 and movie["bytes"]==(root/"live.webm").stat().st_size,movie
     count, ctx_movie=cli("run-code",r"""async page=>{
         const ctx=await browser.newContext({recordVideo:{dir:"clips",size:{width:256,height:144},fps:15}})
