@@ -34,9 +34,11 @@ impl Locator {
     pub fn test_id(name: &str) -> Self {
         Self(vec![json!({"by":"testId","value":name})])
     }
-    pub fn within(mut self, other: Self) -> Self {
-        self.0.extend(other.0);
-        self
+    /// Resolve this entire locator independently under each matching
+    /// parent. For example, nth(1) selects the second cell of each row.
+    pub fn within(self, mut parent: Self) -> Self {
+        parent.0.push(json!({"by":"within","value":self.0}));
+        parent
     }
     pub fn nth(mut self, index: i32) -> Self {
         self.0.push(json!({"by":"nth","value":index}));
@@ -187,7 +189,37 @@ impl<'b> Page<'b> {
             json!({"value":operation}),
             json!({"value":options}),
         ];
-        for step in &mut steps {
+        // A composite locator can contain snapshot references or handles
+        // in either arm. Bind them in the same world as the outer query.
+        // Follow only nested locator fields, never arbitrary option data.
+        let mut pending: Vec<_> = steps.iter_mut().collect();
+        let mut count = 0;
+        while let Some(step) = pending.pop() {
+            count += 1;
+            ensure!(count <= 128, "at most 128 nested locator steps");
+            match step["by"].as_str() {
+                Some("within" | "or" | "and") => {
+                    pending.extend(
+                        step["value"]
+                            .as_array_mut()
+                            .context("expected locator steps")?,
+                    );
+                    continue;
+                }
+                Some("filter") => {
+                    for (name, inner) in step["value"]
+                        .as_object_mut()
+                        .context("expected filter options")?
+                    {
+                        if matches!(name.as_str(), "has" | "hasNot") {
+                            pending
+                                .extend(inner.as_array_mut().context("expected filter locator")?);
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             if step["by"] == "ref" || step["by"] == "handle" {
                 let name = step["value"]
                     .as_str()

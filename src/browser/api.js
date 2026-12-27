@@ -7,6 +7,16 @@ function __browserAPI(host) {
     const pattern = value => value instanceof RegExp ? {regex:value.source, flags:value.flags} : value
     const source = fn => typeof fn === "function" ? fn.toString() : String(fn)
     const attachHandles=__chHandles()
+    // Each run and workflow has its own selector configuration. A
+    // retained locator keeps the attribute it was constructed with.
+    let testIdAttribute="data-testid"
+    const selectors={
+        setTestIdAttribute(name){
+            if(typeof name!=="string"||!name||/[\s"'<>/=]/.test(name))
+                throw new TypeError("Expected a test ID attribute name")
+            testIdAttribute=name
+        }
+    }
     function pageError(data) {
         // Protocol descriptions may include a thrown object's type,
         // an "Uncaught" prefix and a stack. Preserve the stack separately
@@ -345,8 +355,13 @@ function __browserAPI(host) {
             }
             // Locator descriptors serialize regular expressions and nested
             // filters as data, including when page strings contain quotes.
+            const frameScope=JSON.stringify([frame?.parentId?frame.id:null,frames])
             function steps(selector) {
-                if (selector && selector._steps) return selector._steps
+                if (selector && selector._steps) {
+                    if(selector.page()!==state.page || selector._frameScope!==frameScope)
+                        throw new Error("Locators must belong to the same page and frame")
+                    return selector._steps
+                }
                 if (Array.isArray(selector)) return selector
                 if (typeof selector!=="string") throw new TypeError("Expected a selector or locator")
                 if (/^e[0-9a-f]{8}_[0-9]+$/.test(selector)) return [{by:"ref",value:selector}]
@@ -369,6 +384,7 @@ function __browserAPI(host) {
                     const method="getBy"+by[0].toUpperCase()+by.slice(1)
                     methods[method]=(value,options={})=>{
                         const opts={...options}
+                        if(by==="testId")opts.attribute??=testIdAttribute
                         if (opts.name!==undefined) opts.name=pattern(opts.name)
                         return loc(prefix.concat([{by,value:pattern(value),options:opts}]))
                     }
@@ -379,11 +395,12 @@ function __browserAPI(host) {
                 const op=(action,params)=>run(action,{...params,target})
                 const nested=step=>loc(target.concat([step]))
                 const locator={
-                    ...lookup(target), _steps:target, _run:op,
+                    ...lookup(target), _steps:target, _run:op, _frameScope:frameScope,
                     page:()=>state.page, first:()=>locator.nth(0), last:()=>locator.nth(-1),
                     nth:i=>nested({by:"nth",value:i}), filter:opts=>nested(filter(opts)),
                     and:other=>nested({by:"and",value:steps(other)}),
                     or:other=>nested({by:"or",value:steps(other)}),
+                    within:parent=>loc(steps(parent).concat([{by:"within",value:target}])),
                     contentFrame:()=>makePage(state,frames.concat([target]),frame),
                     async all(){return Array.from({length:await locator.count()},(_,i)=>locator.nth(i))},
                     allInnerTexts:()=>op("texts",{inner:true}),
@@ -398,12 +415,18 @@ function __browserAPI(host) {
                     setInputFiles:(files,opts)=>op("upload",{...opts,files:list(files)}),
                     dragTo:(to,opts)=>op("drag",{...opts,to:steps(to)}),
                     dispatchEvent:(type,eventInit,opts)=>op("dispatch",{...opts,type,init:eventInit}),
+                    async highlight(opts={}) {
+                        const identifier=await op("highlight",{...opts,disposable:true})
+                        let done
+                        return {dispose:()=>done??=run("hide-highlight",{identifier})}
+                    },
+                    async hideHighlight(){await op("hide-highlight")},
                     describe:description=>({...locator,description:()=>description}),
                     description:()=>null,
                     toString:()=>JSON.stringify(target)
                 }
                 const actions={click:"click",dblclick:"dblclick",tap:"tap",hover:"hover",check:"check",uncheck:"uncheck",focus:"focus",
-                    blur:"blur",clear:"clear",selectText:"select-text",scrollIntoViewIfNeeded:"scroll",highlight:"highlight",
+                    blur:"blur",clear:"clear",selectText:"select-text",scrollIntoViewIfNeeded:"scroll",
                     count:"count",innerText:"inner-text",innerHTML:"inner-html",textContent:"text-content",inputValue:"input-value",
                     isVisible:"visible",isHidden:"hidden",isEnabled:"enabled",isDisabled:"disabled",isEditable:"editable",
                     isChecked:"checked",boundingBox:"bounding-box",screenshot:"screenshot",waitFor:"wait-for",ariaSnapshot:"snapshot",
@@ -433,6 +456,7 @@ function __browserAPI(host) {
                 reload:opts=>navigate("reload",opts),goBack:opts=>navigate("go-back",opts),goForward:opts=>navigate("go-forward",opts),
                 close:()=>run("tab-close"),isClosed:()=>state.closed,
                 pause:()=>run("pause"),
+                async hideHighlight(){await run("hide-highlight")},
                 opener:async()=>pages.get(state.opener)?.page ?? null,
                 bringToFront:()=>run("tab-select"),mainFrame:state.tree.main,
                 page:()=>state.page,frame:state.tree.find,frames:state.tree.frames,workers:()=>state.tree.workers(),
@@ -643,7 +667,7 @@ function __browserAPI(host) {
         launch:(options={})=>session(options.session || "launch-"+(++nextSession)).open({...options,browser})
     })
     const browser=session()
-    return {browser,page:browser.page(),request:__chRequestFactory(host),chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit"),expect:__chExpect}
+    return {browser,page:browser.page(),request:__chRequestFactory(host),chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit"),expect:__chExpect,selectors}
 }
 
 // Auto-retry the observation, never the user's preceding action. A failed

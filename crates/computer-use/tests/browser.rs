@@ -371,6 +371,15 @@ async fn snapshots_and_queries() -> Result<()> {
     let named = Locator::parse("getByRole('button', {name: 'Buy'})")?;
     let exact = Locator::parse(buy.reference.as_ref().unwrap())?;
     assert_eq!(p.text_content(&exact).await?.as_deref(), Some("Buy"));
+    assert_eq!(
+        p.count(&exact.clone().within(Locator::css("main"))).await?,
+        1
+    );
+    assert_eq!(
+        p.count(&exact.clone().within(Locator::css("aside")))
+            .await?,
+        0
+    );
     assert_eq!(p.count(&named).await?, 1);
     assert_eq!(p.count(&Locator::css("section")).await?, 2);
     assert_eq!(

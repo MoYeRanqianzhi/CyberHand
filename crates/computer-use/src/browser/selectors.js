@@ -80,7 +80,8 @@ function (steps, operation, options, ...refs) {
     if (by==="ref") {
       const node=refs[v]
       if (!node || !node.isConnected) throw new Error("Stale element reference")
-      return [node]
+      for(let p=node; p; p=parent(p))if(root===document ? p.ownerDocument===root : p!==node&&p===root)return [node]
+      return []
     }
     if (by==="xpath") {
       const result=document.evaluate(v,root,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null)
@@ -116,6 +117,7 @@ function (steps, operation, options, ...refs) {
     for (const step of path) {
       const v=step.value
       switch (step.by) {
+        case "within": selected=unique(selected.flatMap(el=>resolve(v,el))); break
         case "nth": selected=[selected.at(v)].filter(Boolean); break
         case "filter": selected=selected.filter(el=>
           (v.visible===undefined || v.visible===visible(el)) &&
@@ -136,6 +138,47 @@ function (steps, operation, options, ...refs) {
   if (operation==="count") return items.length
   if (operation==="nodes") return items
   if (operation==="texts") return items.map(el=>options.inner?el.innerText:el.textContent)
+  // Highlights can cover a collection. A newer overlay replaces an older
+  // one on the same element. The older disposable must not remove it.
+  if (operation==="highlight" || operation==="hide-highlight") {
+    const layers=globalThis.__chHighlights??=new Map()
+    if(operation==="highlight" && !items.length)return {retry:"No matching element"}
+    if(operation==="highlight" && layers.size+items.filter(el=>!layers.has(el)).length>512)
+      throw new Error("Highlight at most 512 elements at once")
+    for(const el of items) {
+      layers.get(el)?.()
+      if(operation==="hide-highlight")continue
+      const box=document.createElement("div")
+      box.setAttribute("data-cyberhand-highlight","")
+      box.setAttribute("aria-hidden","true")
+      box.style.cssText="outline:3px solid #ec5a24;background:#ffad3722"
+      if(typeof options.style==="string")box.style.cssText+=";"+options.style
+      else for(const [key,value] of Object.entries(options.style??{})){
+        const css=key.replace(/[A-Z]/g,c=>"-"+c.toLowerCase())
+        box.style.setProperty(css,String(value))
+      }
+      Object.assign(box.style,{position:"fixed",pointerEvents:"none",zIndex:2147483647})
+      const update=()=>{
+        if(!el.isConnected){remove();return}
+        const r=rect(el)
+        Object.assign(box.style,{top:r.y+"px",left:r.x+"px",width:r.width+"px",height:r.height+"px"})
+      }
+      const observer=new ResizeObserver(update)
+      const remove=()=>{
+        box.remove()
+        observer.disconnect()
+        removeEventListener("scroll",update,true)
+        layers.delete(el)
+      }
+      remove.id=options.identifier
+      layers.set(el,remove)
+      observer.observe(el)
+      addEventListener("scroll",update,true)
+      update()
+      document.documentElement.append(box)
+    }
+    return true
+  }
   if (items.length>1) throw new Error("Strict locator matched "+items.length+" elements. Narrow the locator or choose nth().")
   const el=items[0]
   if (!el) {
@@ -201,7 +244,7 @@ function (steps, operation, options, ...refs) {
     }
   }
   if (!options.force && !visible(el)) return {retry:"Element is not visible"}
-  if (!options.force && !["hover","scroll","highlight","drop","drag"].includes(operation) && disabled(el))
+  if (!options.force && !["hover","scroll","drop","drag"].includes(operation) && disabled(el))
     return {retry:"Element is disabled"}
   if (operation==="fill") {
     const field=el.control||el
@@ -236,28 +279,6 @@ function (steps, operation, options, ...refs) {
     field.dispatchEvent(new Event("input",{bubbles:true}))
     field.dispatchEvent(new Event("change",{bubbles:true}))
     return selected.map(o=>o.value)
-  }
-  if (operation==="highlight" || operation==="hide-highlight") {
-    const name="data-cyberhand-highlight"
-    if (!globalThis.__chHighlights) globalThis.__chHighlights=new Map()
-    const layers=globalThis.__chHighlights
-    layers.get(el)?.()
-    if (operation==="hide-highlight") return true
-    const box=document.createElement("div")
-    box.setAttribute(name,"")
-    box.style.cssText=options.style||"outline:3px solid #ec5a24;background:#ffad3722"
-    Object.assign(box.style,{position:"fixed",pointerEvents:"none",zIndex:2147483647})
-    const update=()=>{
-      const r=rect(el)
-      Object.assign(box.style,{top:r.y+"px",left:r.x+"px",width:r.width+"px",height:r.height+"px"})
-    }
-    const observer=new ResizeObserver(update)
-    layers.set(el,()=>{box.remove(); observer.disconnect(); removeEventListener("scroll",update,true);layers.delete(el)})
-    observer.observe(el)
-    addEventListener("scroll",update,true)
-    update()
-    document.documentElement.append(box)
-    return true
   }
   // A real hit test precedes trusted browser input. Retrying after dispatch
   // could double-submit a form, so retries stop at this boundary.

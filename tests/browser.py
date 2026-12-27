@@ -283,6 +283,53 @@ def check_origin_storage(cli, tab):
     print("Visited origins, OPFS copies, pre-page state, replacement and sibling isolation passed.")
 
 
+def check_scoped_locators(cli, tab):
+    """Resolve each branch in its own parent and release only owned highlights."""
+    result=cli("run-code", r"""async page=>{
+        const ctx=await browser.newContext()
+        const p=await ctx.newPage()
+        await p.setContent('<table><tr><td>A</td><td data-qa="name">Almond</td></tr>'+
+            '<tr><td>B</td><td data-qa="name">Berry</td></tr></table>'+
+            '<iframe srcdoc="<div>inside</div>"></iframe>')
+        const rows=p.getByRole("row")
+        const cells=p.getByRole("cell")
+        const original=p.getByTestId("name")
+        selectors.setTestIdAttribute("data-qa")
+        const scoped=cells.nth(1).within(rows)
+        await expect(scoped).toHaveText(["Almond","Berry"])
+        const alias=p.mainFrame().getByTestId("name").and(scoped)
+        const nested=await alias.allInnerTexts()
+        const second=await scoped.nth(1).elementHandle()
+        const filtered=await rows.filter({has:second}).allTextContents()
+        const union=await original.or(second).allTextContents()
+        await second.dispose()
+        const marks=()=>p.evaluate(()=>Array.from(document.querySelectorAll("[data-cyberhand-highlight]"),
+            box=>[box.style.outlineColor,box.style.borderRadius,getComputedStyle(box).pointerEvents]))
+        const all=await scoped.highlight({style:{outlineColor:"blue",borderRadius:"3px"}})
+        const first=await marks()
+        const later=await scoped.last().highlight({style:"outline-color:green"})
+        await all.dispose()
+        await all.dispose()
+        const replaced=await marks()
+        await scoped.last().hideHighlight()
+        const hidden=await marks()
+        await rows.highlight()
+        await p.hideHighlight()
+        const cleared=await marks()
+        const q=await ctx.newPage()
+        let errors=0
+        try{rows.and(q.locator("div"))}catch{errors++}
+        try{cells.within(p.frameLocator("iframe").locator("div"))}catch{errors++}
+        const same=await p.frameLocator("iframe").locator("div").or(p.frameLocator("iframe").locator("em")).innerText()
+        await ctx.close()
+        return [nested,filtered,union,first,replaced,hidden,cleared,errors,same]
+    }""")["result"]
+    assert result==[["Almond","Berry"],["BBerry"],["Berry"],[["blue","3px","none"]]*2,
+                    [["green","","none"]],[],[],2,"inside"],result
+    cli("tab-select",tab)
+    print("Per-parent queries, handle filters, scoped test IDs, highlights and frame checks passed.")
+
+
 def check_page_storage(cli, tab):
     """A retained handle follows its own page across origins and tab selection."""
     result=cli("run-code", r"""async page=>{
@@ -813,6 +860,7 @@ def check(folder, binary, server):
         check_credentials(cli, root, a["tab"])
         check_origin_storage(cli, a["tab"])
         check_page_storage(cli, a["tab"])
+        check_scoped_locators(cli, a["tab"])
         check_database_state(cli, a["tab"])
         check_browser_root(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]

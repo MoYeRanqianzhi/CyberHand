@@ -165,6 +165,22 @@ return {title: await preview.title(), tab: preview.id()}
 
 在 Harness 的动态工作流中，使用 `w.browser`、`w.page` 或 `w.tools.browser`。工作流结束后会清理它创建的浏览器。使用外层 `browser` 会操作外层会话。
 
+### 组合定位器
+
+要逐行取表格的第二列，在 `nth(1)` 之后调用 `within()`。每个父元素都会单独计算一次子查询。组合定位器、`filter({has})` 和 `filter({hasNot})` 要在同一页的同一框架内使用。
+
+```js
+selectors.setTestIdAttribute("data-qa")
+const rows = page.getByRole("row")
+const cells = page.getByRole("cell").nth(1).within(rows)
+const marks = await cells.highlight({style: {outlineColor: "blue"}})
+const values = await cells.allInnerTexts()
+await marks.dispose()
+return values
+```
+
+测试 ID 属性只影响本次脚本或工作流中之后创建的 `getByTestId()` 定位器。用 `locator.hideHighlight()` 清除匹配元素的高亮，或用 `page.hideHighlight()` 清除当前文档中的全部高亮。释放旧句柄会保留后来覆盖在同一元素上的新标记。
+
 ### 断点、单步和恢复
 
 在脚本里用 `await page.pause()` 暂停。也可以在运行前设置一次断点。暂停不占用浏览器锁，同一控制者可以在另一个终端查看页面。单步会在下一个浏览器操作执行前停下，纯 JavaScript 计算不会触发断点。

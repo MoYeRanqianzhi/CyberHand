@@ -436,6 +436,12 @@ impl Page<'_> {
                 }
                 return Ok(rect);
             }
+            "highlight" if p["disposable"] == true => {
+                let id = uuid::Uuid::new_v4().to_string();
+                p["identifier"] = json!(id);
+                self.query(&target(p)?, action, p.take()).await?;
+                return Ok(json!(id));
+            }
             "focus" | "blur" | "select-text" | "scroll" | "dispatch" | "highlight"
             | "generate-locator" | "count" | "all" | "texts" | "visible" | "hidden"
             | "attached" | "detached" | "enabled" | "disabled" | "editable" | "checked"
@@ -447,9 +453,10 @@ impl Page<'_> {
                     return self.query(&target(p)?, action, p.take()).await;
                 }
                 self.call(
-                    "Runtime.evaluate",
-                    json!({"contextId":self.world(false).await?,
-                    "expression":"globalThis.__chHighlights?.forEach(remove=>remove())"}),
+                    "Runtime.callFunctionOn",
+                    json!({"executionContextId":self.world(false).await?,
+                    "functionDeclaration":"id=>globalThis.__chHighlights?.forEach(remove=>{if(id===null||id===remove.id)remove()})",
+                    "arguments":[{"value":p["identifier"]}]}),
                 )
                 .await?;
             }
