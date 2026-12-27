@@ -646,6 +646,8 @@ MCP 对应 `browser_har_start`、`browser_har_stop`、`browser_har_save` 和 `br
 
 在同一个浏览器上下文中开始和停止追踪。CLI 和 MCP 默认在操作前后截屏、采集 DOM 结构并记录网络活动。用 `--aria-snapshots` 增加无障碍树，`--screen-snapshots` 将截图明确标记到相应操作的前后阶段。解压 ZIP 后直接打开其中的 `index.html`，可按操作筛选，查看截图、结构、失败原因、请求和控制台消息。
 
+也可以用 Playwright Trace Viewer 打开原始 ZIP。追踪里的文件引用相对于归档根目录，脚本调用带有源码行号。需要离线验证兼容性时，将 `CH_TEST_TRACE_VIEWER` 指向本机查看器的静态文件目录，其中应包含 `index.html` 和 `sw.bundle.js`。`tests/browser.py` 会在回环地址打开查看器，核对操作、源代码、截图、ARIA 和网络响应。
+
 ```sh
 ch browser tracing-start --title="购物流程" --aria-snapshots --screen-snapshots
 ch browser tracing-group "查看商品"

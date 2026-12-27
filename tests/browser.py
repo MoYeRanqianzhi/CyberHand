@@ -3259,7 +3259,7 @@ def check_api_tracing(cli, origin, tab, root):
             assert z.testzip() is None
             events=[json.loads(line) for line in z.read("trace.trace").splitlines()]
             rows=[json.loads(line)["snapshot"] for line in z.read("trace.network").splitlines()]
-            files={name[10:]:z.read(name) for name in z.namelist() if name.startswith("resources/")}
+            files={name:z.read(name) for name in z.namelist() if name.startswith(("resources/","src/"))}
             return events, rows, files
     events,rows,files=trace("first.zip")
     assert paths(rows)==["echo","redirect","headers"],paths(rows)
@@ -3268,7 +3268,9 @@ def check_api_tracing(cli, origin, tab, root):
     before=[row for row in events if row["type"]=="before"]
     assert len(before)==3 and before[1]["parentId"]==before[0]["callId"] and "parentId" not in before[2]
     assert before[1]["class"]=="APIRequestContext" and before[1]["method"]=="fetch"
-    assert before[1]["stack"][0]["line"]>0 and b"standalone.start" in files["source-run.js"]
+    site=before[1]["stack"][0]
+    source="src/"+hashlib.sha1(site["file"].encode()).hexdigest()+Path(site["file"]).suffix
+    assert site["line"]>0 and b"standalone.start" in files[source]
     assert files[rows[0]["request"]["postData"]["_file"]]==files[rows[0]["response"]["content"]["_file"]]==b'{"foo":"bar"}'
     events,rows,files=trace("second.zip")
     assert paths(rows)==["invalid"] and any("404" in row.get("error",{}).get("message","") for row in events)
@@ -3473,6 +3475,70 @@ def check_picker(cli, tab):
     assert "timed out" in cli("pick-locator","--timeout=200",fail=True)["error"]
     assert cli("count","[data-cyberhand-picker]")["result"]==0
     print("Trusted picker, cancellation, replacement, contexts and cross-origin navigation passed.")
+
+
+def check_trace_viewer(cli,root):
+    """Serve a supplied official viewer locally. Only CyberHand drives the page."""
+    if "CH_TEST_TRACE_VIEWER" not in os.environ:
+        return
+    from http.server import SimpleHTTPRequestHandler
+    from functools import partial
+    from urllib.parse import quote
+    viewer=Path(os.environ["CH_TEST_TRACE_VIEWER"]).resolve(strict=True)
+    assert (viewer/"index.html").is_file() and (viewer/"sw.bundle.js").is_file()
+    archive=root/"official.zip"
+    cli("goto","/first")
+    cli("run-code",r"""async page=>{
+        const t=page.context().tracing
+        await t.start({title:"Local Review",screenshots:true,sources:true,snapshots:{dom:true,aria:true,screen:true}})
+        await t.group("Checkout")
+        await page.fill("input","viewer marker")
+        await page.click("button")
+        await page.evaluate(async()=>{console.log("Review message");await fetch("/bytes")})
+        await t.groupEnd()
+        return await t.stop({path:"official.zip"})
+    }""","--browser-root=.")
+    class Site(SimpleHTTPRequestHandler):
+        def log_message(self,*args):
+            pass
+        def do_GET(self):
+            if self.path.split("?")[0]!="/test.zip":
+                return super().do_GET()
+            data=archive.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type","application/zip")
+            self.send_header("Content-Length",str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(Site,directory=str(viewer))) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            base="http://127.0.0.1:"+str(server.server_port)
+            cli("goto",base+"/index.html?trace="+quote(base+"/test.zip",safe=""))
+            result=cli("run-code",r"""async page=>{
+                await page.getByRole("tab",{name:"Source"}).click()
+                await expect(page.locator("body")).toContainText("viewer marker")
+                return await page.evaluate(async()=>{
+                    const read=async name=>{
+                        const res=await fetch("/file/"+name+location.search)
+                        if(!res.ok)throw new Error("Viewer cannot load "+name)
+                        return res
+                    }
+                    const rows=async name=>(await (await read(name)).text()).trim().split("\n").map(JSON.parse)
+                    const events=await rows("trace.trace")
+                    const files=[...new Set(events.map(e=>e.file).filter(Boolean))]
+                    const sizes=await Promise.all(files.map(async name=>(await (await read(name)).arrayBuffer()).byteLength))
+                    const network=await rows("trace.network")
+                    const content=network.find(r=>r.snapshot.request.url.endsWith("/bytes")).snapshot.response.content
+                    const bytes=await (await read(content._file)).arrayBuffer()
+                    return [document.body.innerText.includes("Checkout"),sizes,Array.from(new Uint8Array(bytes))]
+                })
+            }""")["result"]
+            assert result[0] and len(result[1])>=2 and min(result[1])>0 and result[2]==list(range(256)),result
+        finally:
+            server.shutdown()
+    cli("goto","/first")
+    print("Local official Trace Viewer loaded the action tree, sources, frames, ARIA and exact response bytes.")
 
 
 def check_native_video(cli, root, server, origin, tab):
@@ -4501,12 +4567,12 @@ def check(folder, binary, server, engine=None):
             assert any(r.get("snapshot",{}).get("isMainFrame") and r["snapshot"]["html"][0]=="HTML" for r in rows)
             assert any(r.get("error") for r in rows)
             assert any(r.get("parentId") and r.get("method")=="fill" for r in rows)
-            assert any(b"Message" in z.read("resources/"+r["file"]) for r in rows if r["type"]=="aria-snapshot")
-            assert all(z.read("resources/"+r["file"]).startswith(b"\xff\xd8") for r in rows if r["type"]=="screenshot")
+            assert any(b"Message" in z.read(r["file"]) for r in rows if r["type"]=="aria-snapshot")
+            assert all(z.read(r["file"]).startswith(b"\xff\xd8") for r in rows if r["type"] in ("screenshot","screencast-frame"))
             entries=[json.loads(line)["snapshot"] for line in z.read("trace.network").splitlines()]
             assert not any("excluded" in r["request"]["url"] for r in entries)
             body=next(r for r in entries if r["request"]["url"]==origin+"/bytes")["response"]["content"]
-            assert z.read("resources/"+body["_file"])==bytes(range(256))
+            assert z.read(body["_file"])==bytes(range(256))
             # All paths in the archive are fixed or content-addressed.
             assert all(n in ("index.html","trace.network","trace.trace") or
                        re.fullmatch(r"resources/[a-f0-9]{64}\.[a-z]+",n) for n in z.namelist())
@@ -4528,6 +4594,7 @@ def check(folder, binary, server, engine=None):
         assert observed[0] and injection in observed[1] and "/bytes" in observed[2],observed
         cli("goto","/first")
         print("Trace chunks, errors, network bodies, snapshot cursors, context boundaries and offline viewer passed.")
+        check_trace_viewer(cli,root)
         cli("goto","/first")
         for ext, fps in (("webm",15),("mp4",15),("webm",2),("mp4",2)):
             path=root/(f"clip{fps}."+ext)

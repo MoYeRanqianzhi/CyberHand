@@ -275,7 +275,8 @@ def exercise(binary, root, origin, *options):
             """,args={"url":origin+"/traced"})
             assert result["result"]=="application/zip",result
             with zipfile.ZipFile(root/"workspace"/"initial.zip") as z:
-                assert b"tracing" in z.read("resources/source-run.js")
+                sources=[name for name in z.namelist() if name.startswith("src/")]
+                assert len(sources)==1 and b"tracing" in z.read(sources[0])
                 assert b"First tab" in z.read("trace.trace") and b"/traced" in z.read("trace.network")
             result=browser("run",code="""
                 const api=await request.newContext({baseURL:args.origin})

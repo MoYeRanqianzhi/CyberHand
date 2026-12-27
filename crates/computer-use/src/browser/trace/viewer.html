@@ -73,14 +73,14 @@ function render(){
   const phase=view.toLowerCase()
   const events=a.details.filter(e=>e.phase===phase)
   const shot=events.find(e=>e.type==="screenshot")??images.find(e=>e.timestamp>=a.startTime && e.timestamp<=a.endTime)
-  if(shot&&/^[a-f0-9]{64}\.jpg$/.test(shot.file)){
+  if(shot&&/^resources\/[a-f0-9]{64}\.jpg$/.test(shot.file)){
     const image=add(root,"img")
     image.alt=view+" "+a.title
-    image.src="resources/"+shot.file
+    image.src=shot.file
   }
   add(root,"pre",JSON.stringify({params:a.params,stack:a.stack,events:events.filter(e=>e.type!=="screenshot")},null,2))
-  for(const e of events)if(e.type==="aria-snapshot"&&/^[a-f0-9]{64}\.yml$/.test(e.file))
-    add(root,"a","ARIA snapshot").href="resources/"+e.file
+  for(const e of events)if(e.type==="aria-snapshot"&&/^resources\/[a-f0-9]{64}\.yml$/.test(e.file))
+    add(root,"a","ARIA snapshot").href=e.file
   for(const e of a.details)if(e.type==="log")add(root,"pre",e.message)
 }
 for(const label of ["Before","After","Network","Console"])add($("#views"),"button",label,()=>{view=label;render()})

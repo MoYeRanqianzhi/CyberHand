@@ -56,7 +56,7 @@ struct Chunk {
 }
 pub(super) struct Trace {
     owner: Option<Uuid>,
-    source: Option<String>,
+    source: Option<(String, String)>,
     title: String,
     options: Options,
     chunk: Option<Chunk>,
@@ -150,7 +150,9 @@ impl Chunk {
         }
     }
     fn store(&mut self, bytes: Vec<u8>, suffix: &str) -> Option<String> {
-        let name = format!("{:x}.{suffix}", Sha256::digest(&bytes));
+        // Trace events carry a complete path relative to the archive.
+        // The viewer uses the same spelling in a live trace directory.
+        let name = format!("resources/{:x}.{suffix}", Sha256::digest(&bytes));
         if !self.resources.contains_key(&name) {
             if !self.reserve(bytes.len() + name.len() + 160) {
                 return None;
@@ -174,8 +176,8 @@ impl Chunk {
         if let Some(parent) = self.groups.last() {
             row["parentId"] = json!(parent)
         }
-        if let Some(at) = location {
-            row["stack"] = json!([at])
+        if let Some(at) = location.filter(|at| at["file"].is_string()) {
+            row["stack"] = json!([{"file":at["file"],"line":at["line"],"column":at["column"]}])
         }
         self.push(row);
         id
@@ -187,10 +189,25 @@ impl Chunk {
         }
         self.push(row)
     }
-    fn source(&mut self, code: &str) {
+    fn source(&mut self, (file, code): &(String, String)) {
         if self.reserve(code.len()) {
-            self.resources
-                .insert("source-run.js".to_owned(), code.as_bytes().to_vec());
+            // The viewer indexes source by the SHA-1 of the stack
+            // filename, not the file contents. The original spelling
+            // stays in the stack and never becomes a filesystem path.
+            let hash = sha1::Sha1::digest(file.as_bytes());
+            let base = file.rsplit(['/', '\\']).next().unwrap_or_default();
+            let ext = base
+                .rfind('.')
+                .filter(|&i| i > 0)
+                .map(|i| &base[i..])
+                .unwrap_or_default();
+            let name = if ext.len() <= 24 && ext.bytes().skip(1).all(|c| c.is_ascii_alphanumeric())
+            {
+                format!("src/{hash:x}{ext}")
+            } else {
+                format!("resources/src@{hash:x}.txt")
+            };
+            self.resources.insert(name, code.as_bytes().to_vec());
         }
     }
     fn close_groups(&mut self) {
@@ -267,7 +284,7 @@ impl Chunk {
         archive.add("trace.trace", &self.trace)?;
         archive.add("trace.network", &network)?;
         for (name, bytes) in self.resources {
-            archive.add(&format!("resources/{name}"), &bytes)?
+            archive.add(&name, &bytes)?
         }
         // Never interpolate a URL, selector or captured document into
         // executable HTML. The reader only displays decoded data as text.
@@ -508,7 +525,7 @@ impl Browser {
                 }
             }
             let tab = if creating { "" } else { tab };
-            let id = c.begin("Page", action, action, params, None);
+            let id = c.begin("Page", action, action, params, p.get("_site"));
             Some(Action {
                 wire: self.wire.clone(),
                 context: context.clone(),
@@ -588,7 +605,12 @@ impl Trace {
         ensure!(title.len() <= 4096, "trace title too long");
         let owner = super::callbacks::run_id(p).ok();
         let source = if options.sources {
-            p["_source"].as_str().map(str::to_owned)
+            p["_source"].as_str().map(|code| {
+                (
+                    p["_site"]["file"].as_str().unwrap_or("run.js").to_owned(),
+                    code.to_owned(),
+                )
+            })
         } else {
             None
         };
@@ -644,7 +666,7 @@ impl Trace {
                     name,
                     "tracingGroup",
                     json!({"name":name}),
-                    p.get("location"),
+                    p.get("location").or_else(|| p.get("_site")),
                 );
                 c.groups.push(id);
             }
