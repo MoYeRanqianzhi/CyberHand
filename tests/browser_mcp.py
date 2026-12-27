@@ -87,6 +87,14 @@ def exercise(binary, root, origin, *options):
         main = browser("navigate", url=origin+"/main")
         assert main["snapshot"]["nodes"]
         field = next(n["ref"] for n in main["snapshot"]["nodes"] if n.get("name") == "Message")
+        yaml=browser("snapshot",format="yaml",target=field)["result"]
+        assert yaml=='- textbox "Message"',yaml
+        ai=browser("snapshot",format="json",mode="ai",boxes=True,target=field)["result"][0]
+        assert ai["box"]["width"]>0 and ai["role"]=="textbox",ai
+        assert browser("snapshot",format="yaml",target=ai["ref"])["result"]==yaml
+        browser("snapshot",format="yaml",since="unsupported",fail=True)
+        browser("snapshot",format="native",mode="ai",fail=True)
+        browser("snapshot",format="wrong",fail=True)
         styles = {item["name"]:item["inputSchema"]["properties"]["style"]["type"]
                   for item in tools if "style" in item["inputSchema"]["properties"]}
         assert styles["browser_highlight"] == "string" and styles["browser_video_show_actions"] == "object"

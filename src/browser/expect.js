@@ -257,6 +257,13 @@ function __chWebAssertions(actual,result,verify,negated,same,options,retryProbe)
         if(!Number.isFinite(ratio)||ratio<0||ratio>1)throw new TypeError("Expected ratio from 0 to 1")
         return observe("toBeInViewport","intersection",opts,value=>value>0 && value+1e-9>=ratio,{},false)
     }
+    result.toMatchAriaSnapshot=(template,opts={})=>{
+        const compiled=__chAriaTemplate(template,opts.children??options.toMatchAriaSnapshot?.children)
+        return retry("toMatchAriaSnapshot",opts,async timeout=>{
+            const tree=await actual._run("aria-snapshot-json",{_expect:true,timeout,boxes:compiled.boxes,mode:compiled.mode})
+            return tree===null?negated:compiled.test(tree)
+        })
+    }
     result.toHaveCount=(wanted,opts)=>retry("toHaveCount",opts,async timeout=>
         await actual._run("count",{timeout,_expect:true})===wanted)
     result.toHaveTitle=(expected,opts)=>retry("toHaveTitle",opts,async timeout=>

@@ -454,7 +454,7 @@ function __browserAPI(host,delay=__chDelay) {
                 if (typeof selector!=="string") throw new TypeError("Expected a selector or locator")
                 const attr=/^([a-zA-Z0-9_]+)=/.exec(selector)
                 if(attr && registered.has(attr[1]))return [{by:"custom",engine:attr[1],value:selector.slice(attr[0].length)}]
-                if (/^e[0-9a-f]{8}_[0-9]+$/.test(selector)) return [{by:"ref",value:selector}]
+                if (/^(?:e[0-9a-f]{8}_[0-9]+|(?:f[0-9]+)?e[0-9]+)$/.test(selector)) return [{by:"ref",value:selector}]
                 for (const [prefix,by] of [["xpath=","xpath"],["text=","text"],["css=","css"],["data-testid=","testId"]])
                     if (selector.startsWith(prefix)) return [{by,value:selector.slice(prefix.length)}]
                 return [{by:/^(\/\/|\.\.)/.test(selector)?"xpath":"css",value:selector}]
@@ -521,7 +521,8 @@ function __browserAPI(host,delay=__chDelay) {
                     blur:"blur",clear:"clear",selectText:"select-text",scrollIntoViewIfNeeded:"scroll",
                     count:"count",innerText:"inner-text",innerHTML:"inner-html",textContent:"text-content",inputValue:"input-value",
                     isVisible:"visible",isHidden:"hidden",isEnabled:"enabled",isDisabled:"disabled",isEditable:"editable",
-                    isChecked:"checked",boundingBox:"bounding-box",screenshot:"screenshot",waitFor:"wait-for",ariaSnapshot:"snapshot",
+                    isChecked:"checked",boundingBox:"bounding-box",screenshot:"screenshot",waitFor:"wait-for",
+                    ariaSnapshot:"aria-snapshot",ariaSnapshotJSON:"aria-snapshot-json",
                     read:"read",generateLocator:"generate-locator"}
                 for (const k of Object.keys(actions)) locator[k]=opts=>op(actions[k],opts)
                 attachLocator(locator,target)
@@ -566,7 +567,8 @@ function __browserAPI(host,delay=__chDelay) {
                 viewportSize:()=>state.viewport ? {...state.viewport} : null,emulateMedia:opts=>run("emulate-media",opts),
                 setExtraHTTPHeaders:headers=>run("set-headers",{headers}),
                 screenshot:opts=>run("screenshot",opts),pdf:opts=>run("pdf",opts),
-                snapshot:opts=>run("snapshot",opts),ariaSnapshot:opts=>run("snapshot",opts),find:(query,opts)=>run("find",{...opts,query}),
+                snapshot:opts=>run("snapshot",opts),ariaSnapshot:opts=>run("aria-snapshot",opts),
+                ariaSnapshotJSON:opts=>run("aria-snapshot-json",opts),find:(query,opts)=>run("find",{...opts,query}),
                 webmcp:{
                     async tools(){return (await run("webmcp-list")).tools},
                     async callTool(name,params={}){return (await run("webmcp-call",{name,params})).output}

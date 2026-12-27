@@ -62,8 +62,18 @@ function (steps, operation, options, ...refs) {
     th:"columnheader",td:"cell",progress:"progressbar",dialog:"dialog",aside:"complementary",header:"banner",
     footer:"contentinfo",form:"form",fieldset:"group",details:"group",section:"region",output:"status",
     p:"paragraph",hr:"separator",figure:"figure",meter:"meter",search:"search",menu:"list",datalist:"listbox"}
+  const validRoles = new Set((
+    "alert alertdialog application article banner blockquote button caption cell checkbox code columnheader combobox "+
+    "complementary contentinfo definition deletion dialog directory document emphasis feed figure form generic grid gridcell "+
+    "group heading img image insertion link list listbox listitem log main mark marquee math menu menubar menuitem "+
+    "menuitemcheckbox menuitemradio meter navigation none note option paragraph presentation progressbar radio radiogroup "+
+    "region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton status strong subscript suggestion "+
+    "superscript switch tab table tablist tabpanel term textbox time timer toolbar tooltip tree treegrid treeitem"
+  ).split(" "))
   const role = el => {
-    const declared = el.getAttribute("role")?.trim().split(/\s+/)[0]
+    // Role tokens are untrusted page text. Only the first recognized
+    // role overrides native semantics, including in exported YAML keys.
+    const declared = el.getAttribute("role")?.toLowerCase().split(/\s+/).find(r=>validRoles.has(r))
     if (declared) return declared
     if (/^h[1-6]$/.test(el.localName)) return "heading"
     if (el.localName==="a" || el.localName==="area") return el.hasAttribute("href")?"link":"generic"

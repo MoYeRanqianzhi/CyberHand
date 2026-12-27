@@ -14,6 +14,7 @@
 //! ```
 mod actions;
 mod archive;
+mod aria;
 mod binding;
 mod callbacks;
 mod clock;
@@ -48,6 +49,7 @@ mod wire;
 
 pub use actions::ReviewFrame;
 use anyhow::{Context, Result, bail, ensure};
+pub use aria::{AriaMode, AriaOptions};
 pub use callbacks::ScriptCommands;
 pub use clock::{ClockAction, ClockReading};
 pub use coverage::{

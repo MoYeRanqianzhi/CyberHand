@@ -233,9 +233,9 @@ const TOOLS: &[Spec] = &[
     ("get_config", "Inspect non-secret browser settings", "", ""),
     (
         "snapshot",
-        "Observe the browser accessibility tree with stable element references",
+        "Observe the native accessibility tree or a portable ARIA tree in YAML or JSON. Use mode ai for live refs and child frames.",
         "",
-        "target filename depth boxes interactive since",
+        "target filename depth boxes interactive since format mode",
     ),
     (
         "find",
@@ -581,6 +581,8 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
             (
                 k.to_owned(),
                 match (spec.0, k) {
+                    ("snapshot","format")=>json!({"type":"string","enum":["native","yaml","json"]}),
+                    ("snapshot","mode")=>json!({"type":"string","enum":["default","ai"]}),
                     ("open","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]}),
                     ("attach","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge"]}),
                     ("credentials", "operation") => json!({"type":"string","enum":["install","create","get","delete"]}),
@@ -642,6 +644,36 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
         |p: &mut Value, key: &str| p.as_object_mut().unwrap().remove(key).unwrap_or_default();
     let mut action = name.replace('_', "-");
     match name {
+        "snapshot" => {
+            let format = take(&mut p, "format");
+            if let Some(mode) = p.get("mode") {
+                ensure!(
+                    mode == "ai" || mode == "default",
+                    "expected ai or default snapshot mode"
+                );
+            }
+            let default = if p.get("mode").is_some() {
+                "yaml"
+            } else {
+                "native"
+            };
+            action = match format.as_str().unwrap_or(default) {
+                "native" => {
+                    ensure!(p.get("mode").is_none(), "mode requires yaml or json");
+                    "snapshot"
+                }
+                "yaml" => "aria-snapshot",
+                "json" => "aria-snapshot-json",
+                _ => bail!("expected native, yaml or json"),
+            }
+            .into();
+            if action != "snapshot" {
+                ensure!(
+                    p.get("since").is_none() && p.get("interactive").is_none(),
+                    "since and interactive require native snapshots"
+                );
+            }
+        }
         "credentials" => {
             action = match take(&mut p, "operation").as_str() {
                 Some("install") => "credentials-install",

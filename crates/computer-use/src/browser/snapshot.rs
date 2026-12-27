@@ -53,7 +53,8 @@ pub struct Snapshot {
 }
 
 pub(super) struct Cache {
-    epoch: String,
+    pub(super) epoch: String,
+    pub(super) aria: HashMap<String, super::aria::Reference>,
     seen: HashSet<u64>,
     previous: Option<(String, String, Vec<Node>)>,
 }
@@ -62,6 +63,7 @@ impl Default for Cache {
     fn default() -> Self {
         Self {
             epoch: format!("e{}_", &Uuid::new_v4().simple().to_string()[..8]),
+            aria: HashMap::new(),
             seen: HashSet::new(),
             previous: None,
         }

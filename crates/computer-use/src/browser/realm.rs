@@ -366,7 +366,7 @@ impl<'a> Page<'a> {
                 .await?;
             let point=super::value(page.call("Runtime.callFunctionOn",json!({
                 "objectId":text(&owner["object"],"objectId")?,"returnByValue":true,
-                "functionDeclaration":"function(){const r=this.getBoundingClientRect();return [r.left+this.clientLeft,r.top+this.clientTop]}"
+                "functionDeclaration":"function(){const r=this.getBoundingClientRect(),s=getComputedStyle(this);return r.width&&r.height?[r.left+this.clientLeft+parseFloat(s.paddingLeft),r.top+this.clientTop+parseFloat(s.paddingTop)]:[0,0]}"
             })).await?)?;
             drop(group);
             page.offset[0] += point[0].as_f64().context("invalid iframe position")?;

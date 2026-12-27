@@ -225,6 +225,26 @@ ch browser -s live detach
 
 如果已经安装官方 Playwright 扩展，可直接使用 `ch browser -s live attach --extension=playwright --browser=chrome`，按该扩展的页面授权。已有可信的调试端点可由直接 CLI 用 `attach --cdp=地址` 接入。调试连接的权限可能覆盖整个浏览器。只授权指定标签时请用扩展。接入已有浏览器不会重定向其下载目录。
 
+## ARIA 快照
+
+`page.ariaSnapshot()` 返回 YAML 文本，`page.ariaSnapshotJSON()` 返回嵌套数组。定位器也有这两个方法。默认保留角色、名称、状态、文本和链接。可用 `depth` 限制层级，`boxes: true` 添加相对顶层视口的 CSS 像素坐标。`mode: "ai"` 还包括子框架、元素引用和可点击光标提示。
+
+```js
+const list = page.getByRole("list")
+const yaml = await list.ariaSnapshot()
+await expect(list).toMatchAriaSnapshot(yaml)
+await expect(page).toMatchAriaSnapshot(`
+  - list "订单":
+    - /children: equal
+    - listitem: 已发货
+    - listitem: /待处理/
+`)
+```
+
+模板按顺序匹配，允许中间有其他节点。用 `/children: equal` 精确匹配当前层，`deep-equal` 也检查后代，`contain` 恢复部分匹配。省略名称时可匹配任意名称，写 `""` 只匹配空名。
+
+引用可交给 `page.getByRef(ref)` 或 CLI 的目标参数。引用只在所属标签和文档中使用，元素移除后需要重新获取。CLI 使用 `ch browser aria-snapshot` 或 `ch browser aria-snapshot-json --mode=ai --boxes`。MCP 的 `browser_snapshot` 可以指定 `format` 为 `yaml` 或 `json`。原生 `snapshot` 的增量游标独立保留。
+
 ## 脚本断言
 
 `ch run`、`browser run-code` 和 Harness 可以使用 `expect`。普通值同步检查，页面、定位器、请求结果、Promise 和轮询断言需要 `await`。

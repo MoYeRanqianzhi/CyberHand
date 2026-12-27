@@ -40,6 +40,7 @@ Pages        goto URL  go-back  go-forward  reload  title  url  content  set-con
              tab-list  tab-new [URL]  tab-select ID|INDEX  tab-close [ID|INDEX]
              context-new NAME  context-close NAME  frames  --frame=SELECTOR
 Observation  snapshot [TARGET] [--since=ID]  find TEXT [--regex]  read TARGET
+             aria-snapshot [TARGET]  aria-snapshot-json [TARGET]  [--mode=ai] [--boxes] [--depth=N]
              count  all  texts  visible  checked  bounding-box  generate-locator
              inner-text  inner-html  text-content  input-value  attribute TARGET NAME
              screenshot [TARGET]  pdf  --filename=NEW_FILE  --base64
@@ -603,6 +604,8 @@ pub(crate) fn deliver(
     }
     let mime = if action == "recording-stop" {
         "text/javascript".to_owned()
+    } else if action == "aria-snapshot" {
+        "application/yaml".to_owned()
     } else {
         out["result"]["mime"]
             .as_str()
@@ -618,6 +621,7 @@ pub(crate) fn deliver(
         "video/webm" => ".webm",
         "application/zip" => ".zip",
         "application/json" => ".json",
+        "application/yaml" => ".yml",
         "text/javascript" => ".js",
         _ => ".bin",
     };

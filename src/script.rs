@@ -22,6 +22,8 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/expect.js"),
     "\n",
+    include_str!("browser/aria.js"),
+    "\n",
     include_str!("browser/events.js"),
     "\n",
     include_str!("browser/request.js"),

@@ -194,6 +194,7 @@ impl Browser {
                         "visible" | "attached" => Some(json!(false)),
                         "hidden" | "detached" => Some(json!(true)),
                         "count" => Some(json!(0)),
+                        "aria-snapshot-json" if request["_expect"] == true => Some(Value::Null),
                         "assertion-value" if request["list"] == true => Some(json!({"value":[]})),
                         "assertion-value" => Some(json!({"missing":true})),
                         _ => None,
@@ -207,6 +208,19 @@ impl Browser {
                     } else {
                         page.frame(&owner).await?
                     };
+                }
+                if page.frame.is_none()
+                    && request.get("worker").is_none()
+                    && (request.get("target").is_some()
+                        || request.get("ref").is_some()
+                        || request.get("selector").is_some())
+                    && let Ok(locator) = target(&request)
+                    && let Some(reference) = locator
+                        .leading_reference()
+                        .and_then(|name| page.aria_reference(name))
+                    && page.frame_id().await? != reference.frame
+                {
+                    page = page.frame_by_id(&reference.frame).await?;
                 }
                 // The same operation deadline covers lookup, hit testing,
                 // protocol calls and waits. Keeping a small cleanup margin
@@ -369,6 +383,17 @@ impl Page<'_> {
             "content-frame" => return Ok(self.node(&target(p)?).await?["frameId"].clone()),
             "frames" => {
                 return Ok(self.call("Page.getFrameTree", json!({})).await?["frameTree"].take());
+            }
+            "aria-snapshot" | "aria-snapshot-json" => {
+                if has_target {
+                    p["root"] = json!(target(p)?);
+                }
+                let options = serde_json::from_value(p.clone())?;
+                let tree = Box::pin(self.read_aria(options, p["_expect"] == true)).await?;
+                if action == "aria-snapshot-json" || tree.is_null() {
+                    return Ok(tree);
+                }
+                return Ok(json!(super::aria::render(&tree)));
             }
             "snapshot" | "find" => {
                 if has_target {

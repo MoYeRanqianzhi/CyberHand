@@ -63,7 +63,7 @@ impl Locator {
             Regex::new(r#"^(?:page\.)?getBy(Role|Text|Label|Placeholder|TestId|Title|AltText|Ref)\(\s*['"]([^'"]*)['"]\s*(?:,\s*\{\s*(?:name:\s*['"]([^'"]*)['"]\s*,?\s*)?(?:exact:\s*(true|false))?\s*\})?\s*\)$"#).unwrap()
         });
         static REF: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^e[0-9a-f]{8}_[0-9]+$").unwrap());
+            LazyLock::new(|| Regex::new(r"^(?:e[0-9a-f]{8}_[0-9]+|(?:f[0-9]+)?e[0-9]+)$").unwrap());
         let selector = input.trim();
         ensure!(!selector.is_empty(), "empty locator");
         if let Some(cap) = GET.captures(selector) {
@@ -100,6 +100,17 @@ impl Locator {
             return Ok(Self(vec![json!({"by":"xpath","value":xpath})]));
         }
         Ok(Self::css(selector.strip_prefix("css=").unwrap_or(selector)))
+    }
+
+    // A leading AI reference can point inside a child renderer. Only
+    // that leading step is allowed to choose the frame of the action.
+    pub(super) fn leading_reference(&self) -> Option<&str> {
+        let step = self.0.first()?;
+        if step["by"] == "ref" {
+            step["value"].as_str()
+        } else {
+            None
+        }
     }
 
     /// Accept a short selector, a role descriptor or a structured chain.
@@ -267,7 +278,22 @@ impl<'b> Page<'b> {
                 let name = step["value"]
                     .as_str()
                     .context("expected snapshot reference")?;
-                let backend = if step["by"] == "handle" {
+                let backend = if step["by"] == "ref"
+                    && let Some(reference) = self.aria_reference(name)
+                {
+                    let id = self.aria_object(&reference, &group.name).await?;
+                    if !main {
+                        step["value"] = json!(args.len() - 3);
+                        args.push(json!({"objectId":id}));
+                        continue;
+                    }
+                    let info = self
+                        .call("DOM.describeNode", json!({"objectId":id,"depth":0}))
+                        .await?;
+                    info["node"]["backendNodeId"]
+                        .as_u64()
+                        .context("stale ARIA node")?
+                } else if step["by"] == "handle" {
                     let h = self.remote(name).await?;
                     step["by"] = json!("ref");
                     h.backend.context("expected an element handle")?

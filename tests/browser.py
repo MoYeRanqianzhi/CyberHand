@@ -2329,6 +2329,102 @@ def check_selector_engines(cli, root):
     print("Registered selector worlds, state, frame scope, atomic reads, IDs and file authorization passed.")
 
 
+def check_aria_snapshots(cli):
+    """Compare portable trees in both formats and resolve references through padded cross-origin frames."""
+    view=cli("aria-snapshot-json","button","--mode=ai","--boxes")["result"]
+    assert view[0]["name"]=="Submit" and view[0]["box"]["width"]>0,view
+    assert cli("aria-snapshot",view[0]["ref"])["result"]=='- button "Submit"'
+    r=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage("/aria")
+        await p.setContent('<h1>Books 27</h1><ul aria-label="Items"><li>Red</li><li>27</li><li>Blue</li></ul><p>Hello <a href="/go/">world</a> again</p>'+
+            '<input type="checkbox" checked required title="Read"><button disabled>Stop</button><button></button>'+
+            '<input placeholder="Enter" aria-invalid="Grammar" aria-label="Email" value="me"><div hidden>Secret</div><input type=password value="sensitive">')
+        const check=expect.configure({timeout:1200})
+        const list=p.locator("ul")
+        const yaml=await list.ariaSnapshot()
+        expect(yaml).toBe('- list "Items":\n  - listitem: Red\n  - listitem: "27"\n  - listitem: Blue')
+        const tree=await p.ariaSnapshotJSON()
+        expect(tree[0]).toEqual({role:"heading",name:"Books 27",level:1})
+        expect(tree[1].children).toEqual([{role:"listitem",text:"Red"},{role:"listitem",text:"27"},{role:"listitem",text:"Blue"}])
+        expect(tree[2].children).toEqual(["Hello",{role:"link",name:"world",url:"/go/"},"again"])
+        expect(await list.ariaSnapshotJSON({depth:0})).toEqual([{role:"list",name:"Items"}])
+        await p.evaluate(()=>document.body.insertAdjacentHTML("beforeend",
+            '<p>2026-01-12</p><p>0x10</p><p>+12</p><p>NULL</p><p>/pattern/</p><div role="!invalid BUTTON">Safe: #1</div>'))
+        const doc=await p.ariaSnapshot()
+        for(const word of ["2026-01-12","0x10","+12","NULL","/pattern/"])expect(doc).toContain(JSON.stringify(word))
+        expect(doc).toContain('button "Safe: #1"')
+        expect(doc).not.toContain("Secret")
+        expect(doc).not.toContain("sensitive")
+        await check(p).toMatchAriaSnapshot(doc)
+        await check(p).toMatchAriaSnapshot('- heading /Books \\d+/ [level=1]\n- list:\n  - listitem: Red\n  - listitem: /Bl.*/')
+        await check(p).toMatchAriaSnapshot('- link "world":\n  - /url: "/go/"')
+        await check(list).not.toMatchAriaSnapshot('- list:\n  - /children: equal\n  - listitem: Red\n  - listitem: Blue')
+        await check(list).not.toMatchAriaSnapshot('- /children: deep-equal\n- list')
+        await check(list).toMatchAriaSnapshot('- /children: deep-equal\n- list:\n  - /children: contain')
+        await check(p).toMatchAriaSnapshot('- checkbox [checked] [required=true]\n- button [disabled]\n- textbox "Email" [invalid=grammar]:\n  - /placeholder: /Ent.*/')
+        await check(p.locator("button").last()).toMatchAriaSnapshot('- button ""')
+        await check(p.locator("button").first()).not.toMatchAriaSnapshot('- button ""')
+        await p.getByRole("textbox",{name:"Email"}).focus()
+        await check(p).toMatchAriaSnapshot('- textbox "Email" [active]')
+        let invalid=0
+        for(const pattern of ["- button [checked=4]","not yaml","- link:\n  - /ulr: go"]){
+            try{await check(p).toMatchAriaSnapshot(pattern)}catch(e){if(e.message.includes("ARIA template line"))invalid++}
+        }
+        await p.evaluate(()=>setTimeout(()=>document.body.insertAdjacentHTML("beforeend","<article><h2>Ready</h2></article>"),90))
+        await check(p.locator("article")).toMatchAriaSnapshot('- heading "Ready"')
+        await p.close()
+        await page.bringToFront()
+        return invalid
+    }""")["result"]
+    assert r==3,r
+    print("ARIA JSON and YAML, escaping, subtree order, states, regex and retry passed.")
+
+    result=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage("/aria-frames")
+        const other=(await p.evaluate(()=>location.origin)).replace("127.0.0.1","localhost")
+        await p.setContent('<h1>Top</h1><iframe style="position:absolute;left:100px;top:150px;border:4px solid;padding:9px;width:300px;height:200px" src="'+other+'/child"></iframe>')
+        const outer=p.frameLocator("iframe")
+        await outer.getByRole("button").waitFor()
+        await outer.locator("body").evaluate(body=>{
+            body.innerHTML='<button id=one style="position:absolute;left:8px;top:9px;width:65px;height:30px">Child</button>'+
+                '<iframe style="position:absolute;left:30px;top:50px;border:3px solid;padding:5px;width:200px;height:80px" srcdoc="<button style=\'position:absolute;left:15px;top:8px;width:90px;height:32px;cursor:pointer\' onclick=\'this.textContent=123\'>Nested</button>"></iframe>'
+        })
+        const nested=outer.frameLocator("iframe").locator("button")
+        await nested.waitFor({timeout:2500})
+        const tree=await p.ariaSnapshotJSON({mode:"ai",boxes:true})
+        function find(nodes,name){
+            for(const item of nodes){
+                if(item.name===name)return item
+                const match=find(item.children||[],name)
+                if(match)return match
+            }
+        }
+        const first=find(tree,"Child"),inside=find(tree,"Nested")
+        expect(first.box).toEqual({x:121,y:172,width:65,height:30})
+        expect(inside.box).toEqual({x:166,y:229,width:90,height:32})
+        expect(inside.cursor).toBe("pointer")
+        expect(inside.ref).toMatch(/^f\d+e\d+$/)
+        const selected=p.getByRef(inside.ref)
+        expect((await selected.ariaSnapshotJSON({boxes:true}))[0].box).toEqual(inside.box)
+        expect(find(await p.ariaSnapshotJSON({mode:"ai"}),"Nested").ref).toBe(inside.ref)
+        expect(await p.ariaSnapshot({mode:"ai",depth:1})).not.toContain("Nested")
+        expect(await p.ariaSnapshot()).not.toContain("Child")
+        let rejected=0
+        try{await page.getByRef(inside.ref).count()}catch(e){rejected++}
+        await selected.click({timeout:2000})
+        expect(await nested.textContent()).toBe("123")
+        await nested.evaluate(el=>el.replaceWith(el.cloneNode(true)))
+        try{await selected.click({timeout:400})}catch(e){rejected++}
+        await p.goto("/fresh")
+        try{await p.getByRef(first.ref).count()}catch(e){rejected++}
+        await p.close()
+        await page.bringToFront()
+        return rejected
+    }""")["result"]
+    assert result==3,result
+    print("AI snapshot frame offsets, stable references, cross-origin input and stale node rejection passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -2368,6 +2464,7 @@ def check(folder, binary, server, engine=None):
             check_targeted_input(cli)
             check_web_assertions(cli)
             check_locator_handlers(cli)
+            check_aria_snapshots(cli)
             check_selector_engines(cli, root)
             check_permissions(cli)
             if engine=="webkit":
@@ -2432,6 +2529,7 @@ def check(folder, binary, server, engine=None):
         check_targeted_input(cli)
         check_web_assertions(cli)
         check_locator_handlers(cli)
+        check_aria_snapshots(cli)
         check_selector_engines(cli, root)
         check_permissions(cli)
         check_emulation(cli)
