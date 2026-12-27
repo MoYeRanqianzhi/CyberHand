@@ -31,11 +31,22 @@ struct Capture {
     pages: Vec<Value>,
     page_started: HashMap<String, std::time::Instant>,
     entries: BTreeMap<u64, Value>,
+    // Each interception has a separate identity, even for two requests
+    // with identical URLs. Redirects can reuse a single network ID.
+    reached: VecDeque<Hit>,
+    destination: Option<Value>,
     extra: VecDeque<Supplement>,
     pending: usize,
     stopping: bool,
     bytes: usize,
     error: Option<String>,
+}
+
+struct Hit {
+    session: String,
+    native: String,
+    edits: Value,
+    bytes: usize,
 }
 
 // Chromium emits wire headers independently of the renderer event,
@@ -54,12 +65,23 @@ struct Supplement {
 #[must_use]
 pub struct HarRecording {
     wire: Wire,
-    id: Uuid,
+    id: Option<Uuid>,
 }
 
 impl Drop for HarRecording {
     fn drop(&mut self) {
-        self.wire.state(|s| s.hars.remove(self.id));
+        let Some(id) = self.id else { return };
+        let effects = self.wire.state(|s| {
+            s.hars.remove(id);
+            for defaults in s.defaults.values_mut() {
+                defaults.routes.forget_har("", id);
+            }
+            s.targets
+                .iter_mut()
+                .flat_map(|t| t.routes.forget_har(&t.session, id))
+                .collect()
+        });
+        self.wire.release_all(effects);
     }
 }
 
@@ -197,14 +219,57 @@ impl Capture {
         if !self.accepts(t) || r.start <= self.since {
             return Ok(false);
         }
-        let updated = self.with_headers(r);
+        let mut updated = self.with_headers(r);
+        if self.kind == "update" {
+            // Either Fetch or Network may announce the request first.
+            // The first response (or failure) follows the route decision.
+            // Pair the streams in hop order and retain the decision until
+            // the last event, including a redirect's implicit completion.
+            if r.response == 0 && r.end == 0 {
+                return Ok(false);
+            }
+            if let Some(pos) = self
+                .reached
+                .iter()
+                .position(|hit| hit.session == r.session && hit.native == r.native)
+            {
+                let edits = &self.reached[pos].edits;
+                if edits.is_object() {
+                    let data = &mut updated.get_or_insert_with(|| r.clone()).data;
+                    for key in ["url", "method"] {
+                        if let Some(value) = edits.get(key) {
+                            data[key] = value.clone()
+                        }
+                    }
+                    if let Some(pairs) = edits["headers"].as_array() {
+                        data["requestHeaders"] = json!({});
+                        for pair in pairs {
+                            data["requestHeaders"][pair["name"].as_str().unwrap()] =
+                                pair["value"].clone();
+                        }
+                    }
+                    if let Some(body) = edits.get("postData") {
+                        data["requestBodyBase64"] = body.clone();
+                        data["requestBody"] = Value::Null;
+                    }
+                }
+                if r.end != 0 {
+                    self.bytes -= self.reached.remove(pos).unwrap().bytes;
+                }
+            } else if !r.data["redirectedFrom"]
+                .as_u64()
+                .is_some_and(|prior| self.entries.contains_key(&prior))
+            {
+                return Ok(false);
+            }
+        }
         let r = updated.as_ref().unwrap_or(r);
         let url = r.data["url"].as_str().unwrap_or_default();
         if url
             .split(['?', '#'])
             .next()
             .is_some_and(|v| v.ends_with("/favicon.ico"))
-            || self.filter.as_ref().is_some_and(|re| !re.is_match(url))
+            || self.kind != "update" && self.filter.as_ref().is_some_and(|re| !re.is_match(url))
         {
             return Ok(false);
         }
@@ -262,6 +327,28 @@ impl Capture {
 }
 
 impl Recordings {
+    pub fn reached(&mut self, id: Uuid, session: &str, native: String, edits: Value) {
+        let Some(c) = self.captures.get_mut(&id) else {
+            return;
+        };
+        if c.stopping || c.error.is_some() {
+            return;
+        }
+        if c.reached.len() >= ROWS {
+            c.error = Some("too many outstanding HAR interceptions".into());
+            return;
+        }
+        let bytes = session.len() + native.len() + edits.to_string().len();
+        if c.reserve(bytes) {
+            c.reached.push_back(Hit {
+                session: session.into(),
+                native,
+                edits,
+                bytes,
+            });
+        }
+    }
+
     pub fn active(&self) -> bool {
         !self.captures.is_empty()
     }
@@ -370,13 +457,18 @@ impl Recordings {
         };
         // A redirect may finish a previous row while announcing a new
         // request under the same native identifier.
-        for r in traffic
+        let mut hops = traffic
             .requests
             .iter()
             .rev()
-            .filter(|r| r.session == t.session && r.native == native)
-            .take(2)
-        {
+            .filter(|r| r.session == t.session && r.native == native);
+        let last = hops.next();
+        let previous = if p.get("redirectResponse").is_some() {
+            hops.next()
+        } else {
+            None
+        };
+        for r in previous.into_iter().chain(last) {
             if r.start != sequence && r.end != sequence && r.response != sequence {
                 continue;
             }
@@ -391,10 +483,10 @@ impl Recordings {
                 }
                 if r.end > 0
                     && r.data["hasPostData"] == true
-                    && r.data["requestBody"].is_null()
-                    && r.data["requestBodyBase64"].is_null()
+                    && c.entries
+                        .get(&r.index)
+                        .is_some_and(|entry| entry["request"]["postData"].is_null())
                     && c.options.content != HarContent::Omit
-                    && c.entries.contains_key(&r.index)
                     && c.accepts(t)
                 {
                     posts.push(id);
@@ -427,6 +519,13 @@ impl Recordings {
 
     pub fn detached(&mut self, sessions: &[String]) {
         for c in self.captures.values_mut() {
+            c.reached.retain(|hit| {
+                if sessions.contains(&hit.session) {
+                    c.bytes -= hit.bytes;
+                    return false;
+                }
+                true
+            });
             c.extra.retain(|item| {
                 if !sessions.contains(&item.session) {
                     return true;
@@ -537,7 +636,7 @@ impl Browser {
         let id = self.register_har(id, options, None, "manual", true)?;
         Ok(HarRecording {
             wire: self.wire.clone(),
-            id,
+            id: Some(id),
         })
     }
 
@@ -584,6 +683,8 @@ impl Browser {
                     since: s.sequence,
                     pages: vec![],
                     entries: Default::default(),
+                    reached: Default::default(),
+                    destination: None,
                     extra: VecDeque::new(),
                     bytes: 0,
                     stopping: false,
@@ -626,6 +727,31 @@ impl Browser {
                 kind,
                 p.get("content").is_some(),
             )?;
+            if kind == "update" {
+                // If protocol installation fails or the future is dropped,
+                // retire the partially installed rule and its capture.
+                let mut installing = HarRecording {
+                    wire: self.wire.clone(),
+                    id: Some(id),
+                };
+                let owner = owner.context("HAR update requires a running script")?;
+                let path = p["path"].as_str().context("missing HAR path")?;
+                let dest = json!({"path":path,"original":p["_harOriginal"]});
+                self.wire.state(|s| -> Result<()> {
+                    s.hars
+                        .captures
+                        .get_mut(&id)
+                        .context("recording no longer active")?
+                        .destination = Some(dest);
+                    Ok(())
+                })?;
+                let rule = json!({"_script":owner.to_string(),"identifier":id.to_string(),
+                    "action":"record-har-route","contextWide":p["contextWide"],"context":p["context"],"handler":p["handler"],
+                    "pattern":p.get("urlFilter").cloned().unwrap_or_else(||json!("**/*"))});
+                let rule = self.routing(tab, "route", &rule).await?;
+                installing.id = None;
+                return Ok(json!({"identifier":id.to_string(),"route":rule["id"]}));
+            }
             return Ok(json!({"identifier":id.to_string()}));
         }
         let filter = late_filter(p)?;
@@ -648,6 +774,19 @@ impl Browser {
                     c.owner == owner && context.is_none_or(|ctx| ctx == &c.context),
                     "recording belongs to another run or context"
                 );
+                if let Some(dest) = &c.destination {
+                    ensure!(
+                        p["recordingKind"] == "update"
+                            && p["path"] == dest["path"]
+                            && p["_harOriginal"] == dest["original"],
+                        "HAR destination changed during recording"
+                    );
+                } else {
+                    ensure!(
+                        p["recordingKind"] != "update",
+                        "expected an update recording"
+                    );
+                }
                 Ok(id)
             })?
         } else {
@@ -707,11 +846,18 @@ impl Browser {
         .await;
         let capture = HarRecording {
             wire: self.wire.clone(),
-            id,
+            id: Some(id),
         };
         let archive = capture.finish(filter, custom).await?;
         let zip = zipped(p);
-        tokio::task::spawn_blocking(move || archive.result(zip)).await?
+        let mut result = tokio::task::spawn_blocking(move || archive.result(zip)).await??;
+        if p["recordingKind"] == "update"
+            && p.get("identifier").is_some()
+            && p["_harOriginal"].is_string()
+        {
+            result["_harOriginal"] = p["_harOriginal"].clone();
+        }
+        Ok(result)
     }
 }
 
@@ -727,7 +873,7 @@ impl HarRecording {
         filter: Option<Regex>,
         content: Option<HarContent>,
     ) -> Result<HarArchive> {
-        let id = self.id;
+        let id = self.id.expect("active HAR handle");
         self.wire.state(|s| -> Result<()> {
             let c = s
                 .hars

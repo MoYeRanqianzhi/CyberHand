@@ -277,7 +277,7 @@ fn reported(root: &Path, canonical: &Path, path: PathBuf) -> PathBuf {
 
 /// Validate the opened file, not only its name. In particular an apparently
 /// local hard link may alias data outside the workspace on the same volume.
-pub(super) fn regular(path: &Path) -> Result<fs::File> {
+pub(crate) fn regular(path: &Path) -> Result<fs::File> {
     open_regular(path, FileAccess::Workspace)
 }
 
@@ -296,6 +296,23 @@ pub(crate) fn browser_input(
 
 pub(super) fn browser_output(root: &Path, access: FileAccess, name: &str) -> Result<PathBuf> {
     destination(resolve(&workspace(root)?, access, &[], name, true)?)
+}
+
+/// Only an explicit HAR update can replace an existing archive. Check
+/// both read and write permissions before handing the original bytes
+/// to the archive validator. New destinations remain create-only.
+pub(super) fn har_destination(
+    root: &Path,
+    access: FileAccess,
+    name: &str,
+) -> Result<(PathBuf, Option<fs::File>)> {
+    let path = resolve(&workspace(root)?, access, &[], name, true)?;
+    if path.try_exists()? {
+        let input = open_regular(&path, access)?;
+        Ok((path, Some(input)))
+    } else {
+        Ok((destination(path)?, None))
+    }
 }
 
 /// A context may create many videos. Resolve their shared parent here so

@@ -118,6 +118,16 @@ fn read(path: &str) -> Result<Vec<u8>> {
     ensure!(bytes.len() <= 16 << 20, "input exceeds 16 MiB");
     Ok(bytes)
 }
+// Only the digest is passed across the protocol, keeping the original
+// bytes and the file handle in the caller's workspace.
+pub(crate) fn har_version(input: &mut fs::File) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut version = Sha256::new();
+    let count = std::io::copy(&mut input.take((64 << 20) + 1), &mut version)?;
+    ensure!(count <= 64 << 20, "HAR exceeds 64 MiB");
+    Ok(format!("{:x}", version.finalize()))
+}
+
 // Read external attachments only through the host's authorized file
 // opener. A zip is self-contained even if a sibling file has the name
 // of a missing resource. The expanded byte limit applies to both forms.
@@ -711,6 +721,13 @@ pub(crate) fn deliver(
     action: &str,
     base64: bool,
 ) -> Result<()> {
+    let original = if action == "har-stop" {
+        out["result"]
+            .as_object_mut()
+            .and_then(|obj| obj.remove("_harOriginal"))
+    } else {
+        None
+    };
     let artifact = (matches!(action, "show" | "har-stop" | "har-save")
         && out["result"]["base64"].is_string())
         || matches!(
@@ -786,7 +803,22 @@ pub(crate) fn deliver(
     file.write_all(&bytes)?;
     file.flush()?;
     let dest = if let Some(path) = path {
-        file.persist_noclobber(path)?;
+        if let Some(original) = original {
+            // All attachments and the replacement are complete. Reopen
+            // the same regular file and refuse to overwrite an edit made
+            // while a browser or another controller was recording.
+            let mut previous = crate::agent::files::regular(path)?;
+            ensure!(
+                original == har_version(&mut previous)?,
+                "HAR destination changed before publication"
+            );
+            // Windows cannot replace the file while this verifier still
+            // holds an open handle on its destination.
+            drop(previous);
+            file.persist(path)?;
+        } else {
+            file.persist_noclobber(path)?;
+        }
         std::path::absolute(path)?
     } else {
         file.keep()?.1

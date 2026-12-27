@@ -81,6 +81,23 @@ fn read_state(root: &Path, access: FileAccess, name: &str) -> Result<Value> {
     Ok(serde_json::from_reader(file.take((16 << 20) + 1))?)
 }
 
+// Validation and replay follow the same rules for sidecars. Even an
+// archive selected for replacement cannot read a sibling workspace.
+fn read_har(root: &Path, access: FileAccess, manifest: &Path, input: fs::File) -> Result<Value> {
+    command::read_archive(manifest, input, |name| {
+        let (path, file) = files::browser_input(
+            root,
+            access,
+            name.to_str().context("invalid resource name")?,
+        )?;
+        ensure!(
+            path.starts_with(manifest.parent().context("missing HAR directory")?),
+            "invalid HAR resource path"
+        );
+        Ok(file)
+    })
+}
+
 pub(crate) fn prepare(
     root: &Path,
     access: FileAccess,
@@ -180,6 +197,9 @@ pub(crate) fn prepare(
         }
         transfer = Some(folder);
     }
+    // A version is derived at this boundary. A script cannot nominate
+    // the contents it wants to replace by supplying a digest itself.
+    p.as_object_mut().unwrap().remove("_harOriginal");
     let mut out = None;
     let name = p
         .get("filename")
@@ -209,19 +229,33 @@ pub(crate) fn prepare(
             p["state"] = read_state(root, access, path)?;
         } else if action == "route-from-har" {
             let (manifest, input) = files::browser_input(root, access, path)?;
-            p["har"] = command::read_archive(&manifest, input, |name| {
-                let (path, file) = files::browser_input(
-                    root,
-                    access,
-                    name.to_str().context("invalid resource name")?,
-                )?;
-                ensure!(
-                    path.starts_with(manifest.parent().context("missing HAR directory")?),
-                    "invalid HAR resource path"
-                );
-                Ok(file)
-            })?;
+            p["har"] = read_har(root, access, &manifest, input)?;
         } else {
+            if matches!(action.as_str(), "har-start" | "har-stop") && p["recordingKind"] == "update"
+            {
+                ensure!(
+                    p.get("_script").is_some() && p.get("filename").is_none(),
+                    "HAR update requires a script path"
+                );
+                let (target, input) = files::har_destination(root, access, path)?;
+                if let Some(mut input) = input {
+                    use std::io::Seek;
+                    let original = command::har_version(&mut input)?;
+                    if action == "har-start" {
+                        input.rewind()?;
+                        let archive = read_har(root, access, &target, input)?;
+                        ensure!(
+                            archive.pointer("/log/entries").is_some_and(Value::is_array),
+                            "expected an existing HAR archive"
+                        );
+                    }
+                    p["_harOriginal"] = json!(original);
+                }
+                if action == "har-stop" {
+                    out = Some(target)
+                }
+                return Ok((p, transfer, out));
+            }
             out = Some(files::browser_output(root, access, path)?);
             if matches!(action.as_str(), "har-start" | "har-stop" | "har-save")
                 && let Some(dir) = p.get("resourcesDir")

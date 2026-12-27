@@ -2856,6 +2856,119 @@ def check_har_fields(cli, tab, root, engine):
     print("HAR page timings, request and response cookies and duplicate form fields passed.")
 
 
+def check_har_update(cli, tab, root):
+    """Capture only requests reaching each route and replay their effective arguments."""
+    folder=root/"updates"
+    folder.mkdir()
+    args=["--browser-root=updates"]
+    r=cli("run-code",r"""async p=>{
+        const c=await browser.newContext()
+        await c.routeFromHAR("ctx.har",{update:true,updateContent:"embed",url:/\/(echo|mocked|skipped|redirect|headers)$/})
+        const a=await c.newPage("/first")
+        const b=await c.newPage("/other")
+        await a.route("**/mocked",r=>r.fulfill({body:"mocked",contentType:"text/plain"}))
+        await a.routeFromHAR("page.har",{update:true,url:/\/(mocked|skipped|echo|redirect|headers)$/})
+        await a.route("**/skipped",r=>r.fulfill({body:"skipped!"}))
+        await a.route("**/before/*",r=>r.fallback({url:new URL("/headers",a.url()).href,headers:{"X-Extra":r.request().url().split("/").pop()}}))
+        const result=await a.evaluate(async()=>{
+            const get=url=>fetch(url).then(r=>r.json()).then(h=>Object.entries(h).find(([k])=>k.toLowerCase()==="x-extra")?.[1])
+            const ac=await Promise.all([get("/before/first"),get("/before/second")])
+            return [await fetch("/mocked").then(r=>r.text()),
+                await fetch("/skipped",{method:"POST",body:"no attachment"}).then(r=>r.text()),
+                await fetch("/echo",{method:"POST",body:"recorded!"}).then(r=>r.text()),
+                await fetch("/redirect").then(r=>r.json()).then(h=>!!h.Host),...ac]
+        })
+        await b.evaluate(()=>fetch("/echo",{method:"POST",body:"sibling"}).then(r=>r.text()))
+        await a.unrouteAll()
+        await a.evaluate(()=>fetch("/echo",{method:"POST",body:"late"}).then(r=>r.text()))
+        await c.close()
+        return result
+    }""",*args)["result"]
+    assert r==["mocked","skipped!","recorded!",True,"first","second"],r
+    def rows(f):
+        return json.loads((folder/f).read_text(encoding="utf-8"))["log"]["entries"]
+    def paths(f):
+        return [v["request"]["url"].split("/")[-1] for v in rows(f)]
+    assert paths("ctx.har")==["headers","headers","echo","redirect","headers","echo","echo"]
+    assert paths("page.har")==["headers","headers","mocked","echo","redirect","headers"]
+    attachments={data["_file"] for row in rows("page.har")
+                 for data in [row["request"].get("postData",{}),row["response"]["content"]] if "_file" in data}
+    assert set(p.name for p in folder.iterdir())==attachments|{"page.har","ctx.har"}
+    assert all((folder/file).read_bytes()!=b"no attachment" for file in attachments)
+    rr=cli("run-code",r"""async p=>{
+        const c=await browser.newContext()
+        const a=await c.newPage("/first")
+        await a.routeFromHAR("page.har")
+        await a.route("**/before/*",r=>r.fallback({url:new URL("/headers",a.url()).href,headers:{"X-Extra":r.request().url().split("/").pop()}}))
+        const result=await a.evaluate(async()=>{
+            const get=url=>fetch(url).then(r=>r.json()).then(h=>Object.entries(h).find(([k])=>k.toLowerCase()==="x-extra")?.[1])
+            return [await fetch("/mocked").then(r=>r.text()),
+                await fetch("/echo",{method:"POST",body:"recorded!"}).then(r=>r.text()),
+                await fetch("/redirect").then(r=>r.json()).then(h=>!!h.Host),await get("/before/first"),await get("/before/second")]
+        })
+        await c.close()
+        return result
+    }""",*args)["result"]
+    assert rr==["mocked","recorded!",True,"first","second"],rr
+    cli("tab-select",tab)
+    path=folder/"ctx.har"
+    old=path.read_bytes()
+    cli("run-code",'async p=>{await p.routeFromHAR("ctx.har",{update:true});throw Error("cancel")}',*args,fail=True)
+    assert old==path.read_bytes()
+    cli("run-code",'async p=>{await p.context().tracing.startHar("ctx.har")}',*args,fail=True)
+    assert old==path.read_bytes()
+    (folder/"notes.txt").write_text("keep this file")
+    cli("run-code",'async p=>p.routeFromHAR("notes.txt",{update:true})',*args,fail=True)
+    assert (folder/"notes.txt").read_text()=="keep this file"
+    for name in ["ctx.har","new.har.zip","new.har.zip"]:
+        cli("run-code",r"""async p=>{
+            const c=await browser.newContext()
+            await c.routeFromHAR(args,{update:true,updateContent:"embed",updateMode:"full",url:"**/bytes"})
+            const a=await c.newPage("/first")
+            await a.evaluate(()=>fetch("/bytes").then(r=>r.arrayBuffer()).then(b=>b.byteLength))
+            await c.close()
+        }""","--arg="+json.dumps(name),*args)
+        if name.endswith("zip"):
+            with zipfile.ZipFile(folder/name) as z:
+                archive=json.loads(z.read("har.har"))
+        else:
+            archive=json.loads(path.read_bytes())
+        assert len(archive["log"]["pages"])==1
+        assert len(archive["log"]["entries"])==1
+        assert base64.b64decode(archive["log"]["entries"][0]["response"]["content"]["text"])==bytes(range(256))
+    cli("tab-select",tab)
+    r=cli("run-code",r"""async p=>{
+        const first=await browser.newContext()
+        const second=await browser.newContext()
+        for(const ctx of [first,second])await ctx.routeFromHAR("ctx.har",{update:true,updateContent:"embed"})
+        await first.newPage("/first")
+        await second.newPage("/other")
+        await second.close()
+        try{await first.close()}catch(e){return e.message}
+    }""",*args)["result"]
+    assert "destination changed" in r and paths("ctx.har")==["other"],r
+    cli("tab-select",tab)
+    print("HAR recording, replay, cancellation, replacement and conflicting updates passed.")
+    cli("run-code",r"""async p=>{
+        const c=await browser.newContext()
+        const a=await c.newPage("/first")
+        const filter=u=>u.pathname==="/bytes"
+        await a.routeFromHAR("selected.har",{update:true,url:filter})
+        await a.evaluate(async()=>{await fetch("/headers").then(r=>r.text());await fetch("/bytes").then(r=>r.arrayBuffer())})
+        await c.close()
+        const b=await browser.newContext()
+        const q=await b.newPage("/first")
+        await q.route("**/headers",route=>route.fulfill({body:"pass"}))
+        await q.routeFromHAR("selected.har",{url:filter})
+        const results=await q.evaluate(async()=>[await fetch("/headers").then(r=>r.text()),await fetch("/bytes").then(r=>r.arrayBuffer()).then(b=>b.byteLength)])
+        await b.close()
+        expect(results).toEqual(["pass",256])
+    }""",*args)
+    assert [r["request"]["url"].split("/")[-1] for r in rows("selected.har")]==["bytes"]
+    cli("tab-select",tab)
+    print("URL predicates passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -2916,6 +3029,7 @@ def check(folder, binary, server, engine=None):
             check_har_recording(cli, a["tab"], root)
             check_har_attachments(cli, a["tab"], root)
             check_har_fields(cli, a["tab"], root, engine or "chromium")
+            check_har_update(cli, a["tab"], root)
             check_context_cookies(cli, engine, a["tab"])
             check_storage_copy(cli, a["tab"], engine)
             check_database_state(cli, a["tab"], engine)
@@ -2990,6 +3104,7 @@ def check(folder, binary, server, engine=None):
         check_har_recording(cli, a["tab"], root)
         check_har_attachments(cli, a["tab"], root)
         check_har_fields(cli, a["tab"], root, engine or "chromium")
+        check_har_update(cli, a["tab"], root)
         check_context_cookies(cli, engine, a["tab"])
         check_storage_copy(cli, a["tab"], engine)
         api = cli("run-code", """async page=>{

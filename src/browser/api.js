@@ -272,10 +272,26 @@ function __browserAPI(host,delay=__chDelay) {
                 const base=(owner._options??owner.context()._options).baseURL??baseURL
                 return expose(undefined,__chSocketRule(match,fn,base),true,"route-websocket")
             }
-            owner.routeFromHAR=(har,opts={})=>{
-                const {url,...options}=opts
-                if(url!==undefined)options.pattern=pattern(url)
-                return raw("route-from-har",typeof har==="string"?{...options,filename:har}:{...options,har})
+            owner.routeFromHAR=async(har,opts={})=>{
+                const {url,update,updateMode,updateContent,...options}=opts
+                const predicate=typeof url==="function"
+                const filter=predicate?"**/*":pattern(url)
+                let id
+                if(update){
+                    const ctx=owner._options?owner:owner.context()
+                    if(updateContent!==undefined && !["attach","embed"].includes(updateContent))throw new Error("Expected embed or attach")
+                    const capture=await ctx._startHar(har,{urlFilter:filter,mode:updateMode??"minimal",content:updateContent??"attach",handler:predicate},"update",raw)
+                    id=capture.route
+                }else{
+                    if(filter!==undefined)options.pattern=filter
+                    options.handler=predicate
+                    const rule=await raw("route-from-har",typeof har==="string"?{...options,filename:har}:{...options,har})
+                    id=rule.id
+                }
+                if(predicate)handlers.set(id,{match:url,owner,invoke:async item=>{
+                    const accept=await url(new URL(item.request.url))
+                    await raw("route-answer",{ticket:item.ticket,decision:accept?"har-accept":"har-skip"})
+                }})
             }
             owner.route=async(match,fn,opts={})=>{
                 if(typeof fn!=="function")throw new TypeError("Expected a route handler")
@@ -307,20 +323,22 @@ function __browserAPI(host,delay=__chDelay) {
             // The file argument is validated before capture and again
             // on publication. A late disposable only owns its original
             // recording, even after another start on this context.
-            async function startHar(path,opts={},kind="manual"){
+            async function startHar(path,opts={},kind="manual",start=wide){
                 if(typeof path!=="string" || !path.length)throw new TypeError("Expected a HAR file path")
                 const {content,resourcesDir}=opts
-                const {identifier}=await wide("har-start",{...opts,path,recordingKind:kind,urlFilter:pattern(opts.urlFilter)})
+                const {identifier,route}=await start("har-start",{...opts,path,recordingKind:kind,urlFilter:pattern(opts.urlFilter)})
                 let completion
                 const finish=async()=>{
                     try{
-                        await wide("har-stop",{identifier,path,content,resourcesDir})
+                        await wide("har-stop",{identifier,path,content,resourcesDir,recordingKind:kind})
                     }finally{
                         recordings.delete(identifier)
+                        if(route)handlers.delete(route)
                         if(manual===handle)manual=undefined
                     }
                 }
                 const handle={dispose:()=>completion??=finish()}
+                if(route)handle.route=route
                 recordings.set(identifier,handle)
                 if(kind==="manual")manual=handle
                 return handle

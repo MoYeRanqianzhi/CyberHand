@@ -22,6 +22,9 @@ pub(super) struct Routes {
     attempted: BTreeSet<String>,
     cors: BTreeMap<String, String>,
     paused: Vec<Paused>,
+    // Filled only while walking a single intercepted request. The
+    // browser event owner drains these even if a JS route pauses it.
+    observed: Vec<(Uuid, String, Value)>,
 }
 
 // The browser request ID stays inside the transport. A script receives
@@ -106,6 +109,7 @@ impl Login {
 struct Rule {
     wide: bool,
     handler: Option<Uuid>,
+    recording: Option<(Uuid, Uuid)>,
     archive: Option<Archive>,
     id: Uuid,
     source: Value,
@@ -557,6 +561,14 @@ impl Rule {
         }
         Ok(Self {
             id: Uuid::new_v4(),
+            recording: if p["action"] == "record-har-route" {
+                Some((
+                    Uuid::parse_str(text(p, "identifier")?)?,
+                    super::callbacks::run_id(p)?,
+                ))
+            } else {
+                None
+            },
             handler: if p["handler"] == true {
                 Some(super::callbacks::run_id(p)?)
             } else {
@@ -591,7 +603,7 @@ impl Rule {
             && self.pattern.is_match(
                 p["originalUrl"]
                     .as_str()
-                    .filter(|_| self.archive.is_none())
+                    .filter(|_| self.archive.is_none() && self.recording.is_none())
                     .or_else(|| p["request"]["url"].as_str())
                     .unwrap_or_default(),
             )
@@ -606,7 +618,9 @@ impl Rule {
 
     fn describe(&self) -> Value {
         let hits = self.hits.load(Ordering::Relaxed);
-        let mode = if self.handler.is_some() {
+        let mode = if self.recording.is_some() {
+            "har-update"
+        } else if self.handler.is_some() {
             "handler"
         } else if self.archive.is_some() {
             "har"
@@ -704,6 +718,7 @@ impl Routes {
         let mut effects = vec![];
         self.rules.retain(|r| {
             r.handler
+                .or_else(|| r.recording.map(|(_, owner)| owner))
                 .is_none_or(|id| run.is_some_and(|want| want != id))
         });
         self.paused.retain(|item| {
@@ -717,7 +732,23 @@ impl Routes {
             ));
             false
         });
-        if active && !self.active() {
+        self.disable_if_idle(session, active, &mut effects);
+        effects
+    }
+
+    // A recording can finish before the rest of its script. Keep later
+    // page rules, other recordings and pending handler tickets intact.
+    pub fn forget_har(&mut self, session: &str, id: Uuid) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let active = self.active();
+        self.rules
+            .retain(|rule| rule.recording.is_none_or(|(key, _)| key != id));
+        self.disable_if_idle(session, active, &mut effects);
+        effects
+    }
+
+    fn disable_if_idle(&self, session: &str, active: bool, effects: &mut Vec<Effect>) {
+        if active && !session.is_empty() && !self.active() {
             effects.push((session.into(), "Fetch.disable", json!({})));
             effects.push((
                 session.into(),
@@ -725,7 +756,6 @@ impl Routes {
                 json!({"cacheDisabled":false}),
             ));
         }
-        effects
     }
 
     // Validate the entire decision before consuming the ticket. A malformed
@@ -739,6 +769,39 @@ impl Routes {
             .position(|it| it.delivered && it.run == run && it.ticket == ticket)
             .context("request was already handled or belongs to another run")?;
         let decision = text(p, "decision")?;
+        // A URL predicate runs in the interpreter, but the archive and
+        // the network ticket stay in Rust. Resume exactly this rule, or
+        // continue from its predecessor when the predicate declined.
+        if matches!(decision, "har-accept" | "har-skip") {
+            let before = self
+                .rules
+                .iter()
+                .position(|r| r.id == self.paused[at].rule)
+                .context("HAR route was removed")?;
+            let rule = &self.rules[before];
+            ensure!(
+                rule.recording.is_some() || rule.archive.is_some(),
+                "expected a HAR predicate"
+            );
+            let item = self.paused.remove(at);
+            let network = item.request["networkId"].clone();
+            if decision == "har-accept" {
+                if let Some((id, _)) = rule.recording {
+                    if let Some(native) = network.as_str() {
+                        self.observed.push((
+                            id,
+                            native.to_owned(),
+                            item.request["overrides"].clone(),
+                        ));
+                    }
+                } else {
+                    let (method, mut args) = rule.decision(&item.request);
+                    args["requestId"] = item.request["requestId"].clone();
+                    return Ok((network, Some((session.into(), method, args))));
+                }
+            }
+            return Ok((network, self.dispatch(session, &item.request, before)));
+        }
         let mut options = p["options"].clone();
         ensure!(options.is_object(), "invalid route options");
         options["pattern"] = json!("**/*");
@@ -867,42 +930,67 @@ impl Routes {
         Some((session.to_owned(), command, args))
     }
 
+    pub fn record_hits(&mut self, session: &str, hars: &mut super::network::har::Recordings) {
+        for (id, native, edits) in self.observed.drain(..) {
+            hars.reached(id, session, native, edits);
+        }
+    }
+
     fn dispatch(&mut self, session: &str, p: &Value, before: usize) -> Option<Effect> {
         let id = p["requestId"].as_str().unwrap_or_default();
-        let (command, mut args) =
-            if let Some(rule) = self.rules[..before].iter_mut().rev().find(|r| r.matches(p)) {
-                rule.hits.fetch_add(1, Ordering::Relaxed);
-                if let Some(run) = rule.handler {
-                    let bytes = p.to_string().len();
-                    if self.paused.len() >= 64
-                        || self.paused.iter().map(|q| q.bytes).sum::<usize>() + bytes > 4 << 20
-                    {
-                        return Some((
-                            session.into(),
-                            "Fetch.failRequest",
-                            json!({"requestId":id,"errorReason":"Failed"}),
-                        ));
-                    }
-                    self.paused.push(Paused {
-                        run,
-                        rule: rule.id,
-                        ticket: Uuid::new_v4(),
-                        request: p.clone(),
-                        delivered: false,
-                        bytes,
-                    });
-                    return None;
-                }
-                if let Some(cors) = &rule.cors
-                    && rule.response.is_none()
-                    && self.cors.len() < 4096
+        // A HAR update is a pass-through route. A higher-priority
+        // handler may have consumed the request without reaching it.
+        // Lower rules may still fulfill the request or change its URL.
+        let rule = self.rules[..before]
+            .iter()
+            .rev()
+            .filter(|r| r.matches(p))
+            .find(|r| {
+                if r.handler.is_none()
+                    && let Some((identifier, _)) = r.recording
                 {
-                    self.cors.insert(id.to_owned(), cors.clone());
+                    if let Some(native) = p["networkId"].as_str() {
+                        self.observed
+                            .push((identifier, native.into(), p["overrides"].clone()));
+                        r.hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return false;
                 }
-                rule.decision(p)
-            } else {
-                ("Fetch.continueRequest", json!({}))
-            };
+                true
+            });
+        let (command, mut args) = if let Some(rule) = rule {
+            rule.hits.fetch_add(1, Ordering::Relaxed);
+            if let Some(run) = rule.handler {
+                let bytes = p.to_string().len();
+                if self.paused.len() >= 64
+                    || self.paused.iter().map(|q| q.bytes).sum::<usize>() + bytes > 4 << 20
+                {
+                    return Some((
+                        session.into(),
+                        "Fetch.failRequest",
+                        json!({"requestId":id,"errorReason":"Failed"}),
+                    ));
+                }
+                self.paused.push(Paused {
+                    run,
+                    rule: rule.id,
+                    ticket: Uuid::new_v4(),
+                    request: p.clone(),
+                    delivered: false,
+                    bytes,
+                });
+                return None;
+            }
+            if let Some(cors) = &rule.cors
+                && rule.response.is_none()
+                && self.cors.len() < 4096
+            {
+                self.cors.insert(id.to_owned(), cors.clone());
+            }
+            rule.decision(p)
+        } else {
+            ("Fetch.continueRequest", json!({}))
+        };
         if command == "Fetch.continueRequest" {
             Self::inherit_edits(p, &mut args)
         }
@@ -1029,6 +1117,7 @@ impl super::Browser {
                     })
                     .context("request was already handled or belongs to another run")?;
                 let (network, effect) = t.routes.answer(&t.session, p)?;
+                t.routes.record_hits(&t.session, &mut s.hars);
                 if let Some((_, "Fetch.fulfillRequest", args)) = &effect {
                     s.traffic.synthetic(&t.session, &network, &args["body"]);
                 }

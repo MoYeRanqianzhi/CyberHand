@@ -370,7 +370,9 @@ impl State {
                         return effects;
                     }
                     "Fetch.requestPaused" | "Fetch.authRequired" => {
-                        let Some(effect) = t.routes.handle(session, method, p) else {
+                        let decision = t.routes.handle(session, method, p);
+                        t.routes.record_hits(session, &mut self.hars);
+                        let Some(effect) = decision else {
                             return effects;
                         };
                         if effect.1 == "Fetch.fulfillRequest" {
