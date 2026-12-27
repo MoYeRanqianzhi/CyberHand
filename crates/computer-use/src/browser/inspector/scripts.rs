@@ -9,8 +9,6 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-const POSITION_UNAVAILABLE: &str = include_str!("geolocation.js");
-
 #[derive(Default)]
 pub(super) struct Scripts {
     pub(super) updating: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -19,6 +17,10 @@ pub(super) struct Scripts {
     bindings: BTreeMap<String, String>,
     channels: BTreeMap<String, String>,
     position_unavailable: bool,
+    // WebKit's page proxy resets permission grants, but an existing
+    // document can retain a successful geolocation decision. Match
+    // exact origins before the wildcard, just as the proxy does.
+    geolocation: BTreeMap<String, bool>,
     pub(super) readers: BTreeMap<i64, tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -81,10 +83,19 @@ impl Scripts {
         json!({"scripts":scripts})
     }
 
+    fn location_guard(&self) -> String {
+        format!(
+            "({})({},{});\n",
+            include_str!("geolocation.js"),
+            json!(self.geolocation),
+            self.position_unavailable
+        )
+    }
+
     fn webkit(&self) -> Value {
         let mut source = self.prelude("");
-        if self.position_unavailable {
-            source.push_str(POSITION_UNAVAILABLE);
+        if self.position_unavailable || self.geolocation.values().any(|allowed| *allowed) {
+            source.push_str(&self.location_guard());
         }
         for (world, script) in self.entries.values() {
             if world.is_empty() {
@@ -219,19 +230,45 @@ impl Client {
         let updating = self.page(sid, |page| Ok(page.scripts.updating.clone()))?;
         let _guard = updating.lock().await;
         match method {
-            "Inspector.positionUnavailable" => {
-                let enabled = p["enabled"] == true;
-                self.page(sid, |page| {
-                    page.scripts.position_unavailable = enabled;
-                    Ok(())
+            "Inspector.positionUnavailable"
+            | "Browser.grantPermissions"
+            | "Browser.resetPermissions" => {
+                if method != "Inspector.positionUnavailable" {
+                    let native = if method == "Browser.grantPermissions" {
+                        "Emulation.grantPermissions"
+                    } else {
+                        "Emulation.resetPermissions"
+                    };
+                    self.proxy(sid, native, p.clone()).await?;
+                }
+                let source = self.page(sid, |page| {
+                    let scripts = &mut page.scripts;
+                    match method {
+                        "Browser.resetPermissions" => {
+                            if scripts.geolocation.is_empty() {
+                                return Ok(None);
+                            }
+                            scripts.geolocation.clear();
+                        }
+                        "Browser.grantPermissions" => {
+                            let origin = text(p, "origin")?;
+                            let enabled = p["permissions"]
+                                .as_array()
+                                .is_some_and(|names| names.iter().any(|n| n == "geolocation"));
+                            if scripts.geolocation.insert(origin.to_owned(), enabled)
+                                == Some(enabled)
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        _ => scripts.position_unavailable = p["enabled"] == true,
+                    }
+                    Ok(Some(scripts.location_guard()))
                 })?;
-                self.refresh_scripts(sid).await?;
-                let source = if enabled {
-                    POSITION_UNAVAILABLE
-                } else {
-                    r#"globalThis[Symbol.for("CyberHand.positionUnavailable")]?.()"#
-                };
-                self.run_current(sid, "", source).await?;
+                if let Some(source) = source {
+                    self.refresh_scripts(sid).await?;
+                    self.run_current(sid, "", &source).await?;
+                }
                 return Ok(json!({}));
             }
             "Runtime.addBinding" => return self.binding(sid, p).await,

@@ -1710,6 +1710,44 @@ def check_permissions(cli):
     print("Permission scopes, repeated grants, location updates, unavailability and popup inheritance passed.")
 
 
+def check_location_revocation(cli):
+    """A document that already used positioning must lose access on reset."""
+    observed=cli("run-code",r"""async page=>{
+        const origin=new URL(page.url()).origin
+        const ctx=await browser.newContext({geolocation:{latitude:19,longitude:7}})
+        await ctx.grantPermissions(["geolocation"],{origin})
+        const a=await ctx.newPage("/first")
+        await a.bringToFront()
+        await a.evaluate(()=>new Promise((resolve,reject)=>{
+            window.updates=[]
+            window.watch=navigator.geolocation.watchPosition(p=>{
+                updates.push(p.coords.latitude)
+                resolve(true)
+            },e=>{updates.push("error:"+e.code);reject(e)},{timeout:2500})
+        }))
+        const coords=()=>a.evaluate(()=>new Promise(resolve=>navigator.geolocation.getCurrentPosition(
+            p=>resolve(p.coords.latitude),e=>resolve("error:"+e.code),{timeout:2200})))
+        const state=()=>a.evaluate(async()=>{try{return (await navigator.permissions.query({name:"geolocation"})).state}catch(e){if(e.name==="NotSupportedError")return null;throw e}})
+        const result=[await state(),await a.evaluate(()=>updates[0])]
+        await ctx.clearPermissions()
+        await ctx.setGeolocation({latitude:33,longitude:29})
+        await a.waitForTimeout(90)
+        result.push(await state(),await coords(),await a.evaluate(()=>updates))
+        await ctx.grantPermissions(["geolocation"],{origin})
+        await ctx.setGeolocation({latitude:47,longitude:39})
+        result.push(await state(),await coords(),await a.evaluate(()=>updates))
+        await a.evaluate(()=>navigator.geolocation.clearWatch(watch))
+        await ctx.close()
+        await page.bringToFront()
+        return result
+    }""")["result"]
+    # The Windows shell may not expose a native state with no grant.
+    assert observed[2] in (None,"prompt","denied"),observed
+    assert observed[:2]==["granted",19] and observed[3:] == [
+        "error:1",[19,"error:1"],"granted",47,[19,"error:1"]],observed
+    print("WebKit revokes cached geolocation and watches across reauthorization.")
+
+
 def check_emulation(cli):
     """Check native overrides through live pages, a popup and the request context."""
     result=cli("run-code",r"""async page=>{
@@ -2009,6 +2047,8 @@ def check(folder, binary, server, engine=None):
             check_inspector(cli, root, a["tab"])
             check_targeted_input(cli)
             check_permissions(cli)
+            if engine=="webkit":
+                check_location_revocation(cli)
             check_emulation(cli)
             check_media(cli, a["tab"], engine)
             check_recording(cli, root, a["tab"], origin)

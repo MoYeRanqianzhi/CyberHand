@@ -129,7 +129,9 @@ CLI 使用 `--context-wide` 将设置应用于整个上下文。Firefox 的语�
 
 用 `await context.grantPermissions(["geolocation"], {origin: "https://example.org"})` 授权指定来源。省略 `origin` 会授权该上下文的所有网站。多次调用会合并同一来源的权限，调用 `await context.clearPermissions()` 清除整个上下文的授权。可用的权限名称取决于目标浏览器。扩展连接不能更改整个浏览器的权限。
 
-授权和模拟位置是两个操作。用 `await context.setGeolocation({latitude: 31.2, longitude: 121.5, accuracy: 20})` 设置位置，精度以米为单位。传入 `null` 模拟“位置不可用”。命令行的对应操作是 `set-geolocation 31.2 121.5 20 --context-wide` 和 `clear-geolocation --context-wide`。Firefox 和 WebKit 的位置设置会影响同一上下文的所有标签，必须明确指定上下文范围。WebKit 会缓存最后一次定位，CyberHand 在模拟位置不可用期间拦截网页对缓存值的读取。
+授权和模拟位置是两个操作。用 `await context.setGeolocation({latitude: 31.2, longitude: 121.5, accuracy: 20})` 设置位置，精度以米为单位。传入 `null` 模拟“位置不可用”。命令行的对应操作是 `set-geolocation 31.2 121.5 20 --context-wide` 和 `clear-geolocation --context-wide`。Firefox 和 WebKit 的位置设置会影响同一上下文的所有标签，必须明确指定上下文范围。
+
+WebKit 可能在文档内缓存最后的位置和授权决定。CyberHand 在页面内补充定位模拟，清除权限时停止已有的 `watchPosition` 监听，并拒绝过期的成功回调。重新授权后需要重新监听。网页可自行替换脚本接口，因此请只使用模拟坐标，处理不可信站点时关闭整个上下文以撤销访问。
 
 ### 复用网站存储
 

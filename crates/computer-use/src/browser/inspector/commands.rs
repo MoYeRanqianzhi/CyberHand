@@ -304,9 +304,7 @@ impl Client {
         match method {
             "Inspector.initialize" => self.initialize(sid).await,
             "Inspector.worker" => self.initialize_worker(sid).await,
-            "Inspector.positionUnavailable" if !ff => self.script(sid,method,p).await,
-            "Browser.grantPermissions" if !ff => self.proxy(sid,"Emulation.grantPermissions",p.clone()).await,
-            "Browser.resetPermissions" if !ff => self.proxy(sid,"Emulation.resetPermissions",json!({})).await,
+            "Inspector.positionUnavailable" | "Browser.grantPermissions" | "Browser.resetPermissions" if !ff => self.script(sid,method,p).await,
             "Inspector.startRecorder" | "Inspector.readRecording" if !ff => self.recorder_event(sid,method,p).await,
             "Inspector.flushRecording" if !ff => self.flush_recording(sid).await,
             "Runtime.addBinding" | "Runtime.removeBinding" | "Page.addScriptToEvaluateOnNewDocument" | "Page.removeScriptToEvaluateOnNewDocument" | "Inspector.retireScripts" => self.script(sid,method,p).await,
