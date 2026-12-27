@@ -25,8 +25,13 @@ return new Promise((resolve,reject)=>{
     overlay.remove()
     delete globalThis[identifier]
   }
-  const cancel=()=>{cleanup();resolve(null)}
+  const cancel=()=>{cleanup();resolve(false)}
   Object.defineProperty(globalThis,identifier,{value:cancel,configurable:true})
+  // A cached history entry may become visible again with its old DOM.
+  // Drop its input hooks now and let Rust follow the incoming world.
+  window.addEventListener("pagehide",event=>{
+    if(event.isTrusted){cleanup();resolve(null)}
+  },{capture:true,signal:listeners.signal})
   function handle(event){
     if(!event.isTrusted)return
     if(event.type==="keydown" && event.key!=="Escape")return

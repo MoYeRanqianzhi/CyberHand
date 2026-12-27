@@ -138,7 +138,11 @@ impl Listener {
                 Ok(())
             })
             .await?;
-        value(reply)
+        let steps = value(reply)?;
+        // Null means the world was retired by the page or inspector.
+        // Escape has its own marker and must complete immediately.
+        ensure!(!steps.is_null(), "picker document was retired");
+        Ok(steps)
     }
     async fn follow(&self, top: &str, attribute: &str) -> Result<(String, Locator)> {
         let mut watched = BTreeSet::new();
@@ -169,17 +173,8 @@ impl Listener {
                 result=waits.next(),if !waits.is_empty()=>{
                     let (doc, result): (Document, Result<Value>) = result.expect("nonempty set");
                     if !self.wire.state(|s|doc.alive(s)){continue}
-                    // A renderer can reject the pending promise just
-                    // before announcing the context retirement. Its
-                    // replacement arrives via the document change below.
-                    if let Err(e)=&result && matches!(e.root_cause().to_string().as_str(),
-                        "Inspected target navigated or closed" | "Execution context was destroyed."
-                        | "Cannot find context with specified id" | "No frame with given id found"
-                        | "Missing injected script for given executionContextId"){
-                        continue
-                    }
                     let steps=result?;
-                    ensure!(!steps.is_null(),CANCELLED);
+                    ensure!(steps!=false,CANCELLED);
                     return Ok((doc.frame,Locator::from_value(&steps)?))
                 }
                 changed=changes=>{
@@ -195,7 +190,18 @@ impl Listener {
                             // A destroyed world may never answer the pending
                             // promise. Retire that wait at the frame boundary.
                             let result=tokio::select!{
-                                r=self.watch(&doc,attribute)=>r,
+                                r=self.watch(&doc,attribute)=>{
+                                    // A renderer may reject the pending promise
+                                    // before announcing the retired world. Give
+                                    // the event a chance to arrive without
+                                    // blocking other documents or matching
+                                    // arbitrary engine-specific error strings.
+                                    if r.is_err(){
+                                        let retired=self.wire.wait(|s|(!doc.alive(s)).then_some(()));
+                                        let _=tokio::time::timeout(std::time::Duration::from_secs(1),retired).await;
+                                    }
+                                    r
+                                },
                                 _=self.wire.wait(|s|(!doc.alive(s)).then_some(()))=>Err(anyhow::anyhow!("frame document changed"))
                             };
                             (doc,result)
