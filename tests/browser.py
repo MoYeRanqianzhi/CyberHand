@@ -2791,7 +2791,7 @@ def check_har_attachments(cli, tab, root):
         const opened=a.waitForEvent("popup",{timeout:5000})
         await a.evaluate(()=>{window.open("/popup")})
         const b=await opened
-        await b.waitForURL("**/popup",{timeout:5000})
+        if(!b.url().endsWith("/popup"))throw Error("unexpected initial popup URL")
         await b.waitForLoadState("load")
         await b.evaluate(()=>fetch("/bytes").then(r=>r.arrayBuffer()).then(x=>x.byteLength))
         await a.evaluate(()=>fetch("/echo",{method:"POST",body:new Uint8Array([255,0,128])}).then(r=>r.arrayBuffer()).then(x=>x.byteLength))
@@ -2969,6 +2969,32 @@ def check_har_update(cli, tab, root):
     print("URL predicates passed.")
 
 
+def check_popup_commit(cli, origin):
+    """Both event streams must return the same page with the committed URL."""
+    r=cli("run-code",r"""async p=>{
+        const result=[]
+        for(const url of ["/popup","about:blank","","/popup?round=2"]){
+            const a=p.waitForEvent("popup",{timeout:5000})
+            const b=p.context().waitForEvent("page",{timeout:5000})
+            await p.evaluate(url=>{window.open(url)},url)
+            const child=await a, other=await b
+            const row=[url,child.url(),other.url(),child===other,await child.opener()===p]
+            try{
+                await child.waitForLoadState("load",{timeout:2500})
+                row.push(await child.evaluate(()=>[location.href,document.title]))
+            }catch(e){row.push(e.message)}
+            await child.close()
+            result.push(row)
+        }
+        return result
+    }""")["result"]
+    for url,page_url,context_url,same,opener,document in r:
+        expected=origin+url if url.startswith("/") else "about:blank"
+        assert page_url==context_url==expected and same and opener,r
+        assert document==[expected, "Local only" if url.startswith("/") else ""],r
+    print("Popup identity, first committed URL and intentional blank documents passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -3030,6 +3056,7 @@ def check(folder, binary, server, engine=None):
             check_har_attachments(cli, a["tab"], root)
             check_har_fields(cli, a["tab"], root, engine or "chromium")
             check_har_update(cli, a["tab"], root)
+            check_popup_commit(cli, origin)
             check_context_cookies(cli, engine, a["tab"])
             check_storage_copy(cli, a["tab"], engine)
             check_database_state(cli, a["tab"], engine)
@@ -3105,6 +3132,7 @@ def check(folder, binary, server, engine=None):
         check_har_attachments(cli, a["tab"], root)
         check_har_fields(cli, a["tab"], root, engine or "chromium")
         check_har_update(cli, a["tab"], root)
+        check_popup_commit(cli, origin)
         check_context_cookies(cli, engine, a["tab"])
         check_storage_copy(cli, a["tab"], engine)
         api = cli("run-code", """async page=>{

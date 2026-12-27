@@ -91,7 +91,7 @@ impl Client {
                         json!({
                             "sessionId":sid,"waitingForDebugger":page.paused,"targetInfo":{
                                 "type":"page","targetId":sid,"openerId":page.opener,
-                                "browserContextId":page.context,"url":"about:blank"
+                                "browserContextId":page.context,"url":""
                             }
                         }),
                     ))
@@ -278,6 +278,9 @@ impl State {
         let emit = |method: &str, p: Value| event(sid, method, p);
         let raw = p["frameId"].as_str().unwrap_or_default().to_owned();
         let normalized = match method {
+            // Firefox reports the initial about:blank as a committed
+            // frame even for popups that already have a pending URL.
+            "Page.ready" if firefox => emit(method, p),
             "Page.frameAttached" => {
                 if p["parentFrameId"].is_null() {
                     page.root = raw.clone()

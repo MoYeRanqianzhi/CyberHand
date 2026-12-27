@@ -80,6 +80,29 @@ impl Journal {
 }
 
 impl State {
+    fn announce_page(&mut self, session: &str) {
+        let Some(t) = self.targets.iter_mut().find(|t| t.session == session) else {
+            return;
+        };
+        if t.announced
+            || t.storage_document
+            || t.info.kind != "page"
+            || matches!(t.info.url.as_str(), "" | ":")
+        {
+            return;
+        }
+        t.announced = true;
+        let info = t.info.clone();
+        self.journal.push(&info, "page", json!(info));
+        if let Some(opener) = self
+            .targets
+            .iter()
+            .find(|x| Some(&x.info.id) == info.opener.as_ref())
+        {
+            self.journal.push(&opener.info, "popup", json!(info));
+        }
+    }
+
     pub fn target_closed(&mut self, session: &str) {
         let Some(t) = self
             .targets
@@ -112,13 +135,8 @@ impl State {
             };
             match t.info.kind.as_str() {
                 "page" => {
-                    self.journal.push(&t.info, "page", json!(t.info));
-                    if let Some(opener) = self
-                        .targets
-                        .iter()
-                        .find(|x| Some(&x.info.id) == t.info.opener.as_ref())
-                    {
-                        self.journal.push(&opener.info, "popup", json!(t.info));
+                    if self.engine != super::Engine::Firefox {
+                        self.announce_page(p["sessionId"].as_str().unwrap());
                     }
                 }
                 "worker" | "service_worker" | "shared_worker" => {
@@ -141,6 +159,25 @@ impl State {
                 _ => {}
             }
             return;
+        }
+        // First navigation commits before load. Waiting for load here
+        // would prevent an opener from answering a dialog or a route.
+        // Firefox has a separate signal that distinguishes the initial
+        // empty document from an intentional blank-page navigation.
+        if self.engine == super::Engine::Firefox {
+            if method == "Page.ready" {
+                self.announce_page(session)
+            }
+        } else if method == "Page.frameNavigated" && p["frame"]["parentId"].is_null() {
+            self.announce_page(session);
+        } else if method == "Target.targetInfoChanged"
+            && let Some(sid) = self
+                .targets
+                .iter()
+                .find(|t| !t.announced && t.native == p["targetInfo"]["targetId"])
+                .map(|t| t.session.clone())
+        {
+            self.announce_page(&sid);
         }
         let Some(mut target) = self.targets.iter().find(|t| t.session == session) else {
             return;

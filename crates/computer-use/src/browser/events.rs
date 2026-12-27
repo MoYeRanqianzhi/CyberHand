@@ -32,6 +32,9 @@ pub(super) struct Target {
     pub chooser: Option<Value>,
     pub loader: Option<String>,
     pub loaded: bool,
+    // Browser attachment may precede the popup's first real document.
+    // Page and popup listeners share one delivery point per target.
+    pub announced: bool,
     pub ready: bool,
     pub worlds: HashMap<String, i64>,
     pub record_worlds: HashMap<i64, String>,
@@ -179,6 +182,7 @@ impl State {
                     dialog: None,
                     chooser: None,
                     loader: None,
+                    announced: false,
                     loaded: false,
                     ready: false,
                     worlds: HashMap::new(),
