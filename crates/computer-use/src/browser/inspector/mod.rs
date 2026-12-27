@@ -11,6 +11,7 @@ mod network;
 mod recorder;
 mod runtime;
 mod scripts;
+mod worker;
 
 use super::{Engine, Launch, pipe::Pipe, wire::Transport};
 use anyhow::{Context, Result, bail, ensure};
@@ -65,6 +66,11 @@ struct Pending {
 #[derive(Default)]
 struct Page {
     native: String,
+    // A dedicated worker has its own runtime and object table. Its
+    // commands must go through the creating page and original renderer.
+    worker: Option<worker::Owner>,
+    workers: HashMap<String, String>,
+    worker_sockets: HashMap<String, String>,
     context: String,
     target: String,
     opener: Option<String>,
@@ -276,7 +282,16 @@ impl Client {
             Scope::Proxy(sid) => (sid, ""),
             Scope::Renderer(sid, target) => (sid, target),
         };
-        let (id, mut data) = self.state(|s| -> Result<_> {
+        let (id, mut data, owner) = self.state(|s| -> Result<_> {
+            let owner = match scope {
+                Scope::Renderer(..) => s
+                    .pages
+                    .get(session)
+                    .context("browser target closed")?
+                    .worker
+                    .clone(),
+                _ => None,
+            };
             s.sequence = s
                 .sequence
                 .checked_add(1)
@@ -297,8 +312,14 @@ impl Client {
                     reply: tx,
                 },
             );
-            Ok((id, json!({"id":id,"method":method,"params":params})))
+            Ok((id, json!({"id":id,"method":method,"params":params}), owner))
         })?;
+        let session = if let Some(owner) = &owner {
+            data = owner.wrap(id, data, self.firefox)?;
+            &owner.parent
+        } else {
+            session
+        };
         if !session.is_empty() {
             if self.firefox {
                 data["sessionId"] = json!(session)

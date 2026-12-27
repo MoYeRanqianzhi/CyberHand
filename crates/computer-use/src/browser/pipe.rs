@@ -336,6 +336,20 @@ mod tests {
         assert_eq!(page.count(&button).await?, 1);
         page.click(&button).await?;
         assert_eq!(page.title().await?, "Apply");
+        page.evaluate(r#"new Promise((resolve, reject) => {
+            const url = URL.createObjectURL(new Blob(["self.value=6;postMessage('ready')"], {type:'application/javascript'}))
+            window.worker = new Worker(url)
+            worker.onmessage = () => resolve(true)
+            worker.onerror = reject
+        })"#).await?;
+        let workers = page.workers();
+        assert_eq!(workers.len(), 1);
+        let worker = &workers[0].id;
+        assert_eq!(
+            page.evaluate_worker(worker, "Promise.resolve(self.value * 7)")
+                .await?,
+            42
+        );
         let image = browser.execute(json!({"action":"screenshot"})).await?;
         assert!(
             image["result"]["base64"]
@@ -350,6 +364,13 @@ mod tests {
             .goto("data:text/html,<title>Other</title>")
             .await?;
         assert_eq!(browser.page(None)?.title().await?, "Other");
+        assert!(
+            browser
+                .page(None)?
+                .evaluate_worker(worker, "self.value")
+                .await
+                .is_err()
+        );
         browser.select(&first).await?;
         assert_eq!(browser.page(None)?.title().await?, "Apply");
         browser.close_context("private").await?;

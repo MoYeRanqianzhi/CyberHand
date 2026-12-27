@@ -403,6 +403,8 @@ return await movie.path()
 
 按元素定位框架时使用 `page.frameLocator("iframe").getByRole("button")`。需要操作整个文档时，用 `page.frame("名称")`、`page.frame({url: /checkout/})` 或 `page.frames()`。同一个框架跨源导航后仍可使用，原文档的元素句柄会失效。`page.workers()` 列出页面的专用 Worker。创建事件可能早于 Worker 脚本的执行，需要等待应用自己的就绪信号。
 
+Chromium、Firefox 和 WebKit 都支持 `worker.evaluate()`、`worker.evaluateHandle()`、`worker.waitForConsoleMessage()` 和 `worker.waitForWebSocket()`。用 `socket.worker()` 或 `message.worker()` 区分同一页面的不同 Worker。Worker 终止或所属文档被替换时，未返回的求值会失败，原有句柄随之失效。Rust 端用 `Page::workers()` 列出实例，再把返回的 ID 传给 `Page::evaluate_worker()`。
+
 `evaluateHandle()` 可保留页面里的对象，`locator.elementHandle()` 可固定某个元素。句柄可以作为同一执行环境的求值参数，使用完调用 `dispose()`。定位器在每次操作时重新查找元素，适合页面重新渲染后的交互。
 
 用 `exposeFunction()` 允许页面调用本次脚本的闭包。`exposeBinding()` 还会提供来源信息。示例只向顶层文档提供计算结果。

@@ -15,9 +15,11 @@
 
 ## 进度
 
-主分支截至 `d8c6732`。Chromium 原生 CDP 和两种扩展均已接入。控制者、实例 UUID、会话、上下文、标签和初始登录态各自独立。复用预设时不能隐式共享运行数据。桌面浮窗仍为单实例，浏览器控制者可并行运行。见[浏览器指南](../../docs/browser.md)。
+主分支已接入 Chromium 原生 CDP、两种扩展、Firefox Juggler 和 WebKit 检查器管道。控制者、实例 UUID、会话、上下文、标签和初始登录态各自独立。复用预设时不能隐式共享运行数据。桌面浮窗仍为单实例，浏览器控制者可并行运行。见[浏览器指南](../../docs/browser.md)。
 
-现有入口覆盖启动、定位、输入、存储、下载、框架、专用 Worker、页面回调、HTTP 和 WebSocket 路由、API 请求、HAR、WebMCP、录制回放、分段追踪、视频、断点、审阅与批注。最新增量增加 Chromium JS 和 CSS 覆盖率。跨导航保留样式表时，需要在旧渲染器消失前收集实际使用的规则。跨进程导航可能丢失脚本执行次数。
+现有入口覆盖启动、定位、输入、存储、下载、框架、专用 Worker、页面回调、HTTP 和 WebSocket 路由、API 请求、HAR、录制回放、分段追踪、断点、审阅与批注。Chromium 另有 WebMCP、虚拟认证器、视频和 JS/CSS 覆盖率。跨导航保留样式表时，需要在旧渲染器消失前收集实际使用的规则。跨进程导航可能丢失脚本执行次数。
+
+三引擎已验证时钟、初始脚本、动态绑定、下载流、跨源焦点、用户标识、媒体、离线、触摸和弹窗继承。Firefox 和 WebKit 使用子通道处理专用 Worker。外层送达确认不能当成内层求值结果。已在 Windows 验证同页面对象归属、跨标签拒绝传递、导航回收、控制台、WebSocket 和终止时取消未返回的求值。测试浏览器路径见 `CH_TEST_FIREFOX`、`CH_TEST_WEBKIT`。首次启动 Firefox 偶尔完全没有内容事件，`b02f1ef` 只在私有空白窗口未交付时尝试重启一次，根因未定。
 
 Windows 上用临时 Chrome for Testing 159 和本地页面运行了 `crates/computer-use/tests/browser.rs`、`browser::extension::tests`、`tests/browser.py`、`tests/browser_mcp.py`、`tests/browser_review.py`、`browser::host::tests` 和 `tests/agent.rs` 的浏览器用例。用 `CH_TEST_BROWSER` 指定测试浏览器，`CH_TEST_PLAYWRIGHT_EXTENSION` 指定官方扩展目录。MCP 调试构建曾在启动和 HTTP 请求路径栈溢出，改动异步边界后须重跑。普通命令在同一对话排队，测试暂停时先发送恢复或取消，再等普通命令返回。
 
@@ -25,4 +27,4 @@ Linux 隔离 Xvfb 上的 Release CLI、MCP、审阅、`tests/harness.py` 已通�
 
 ## 后续核验
 
-逐项比对固定版本的脚本、CLI、MCP 和测试契约。优先补时钟、虚拟认证器、设备模拟、定位器与断言、事件、存储和测试运行器。验证原生 Firefox 与 WebKit、官方 Trace Viewer、连续追踪和 HAR 分段。工具数量不能作为功能完整的证据。最后复跑 Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
+逐项比对固定版本的脚本、CLI、MCP 和测试契约。优先补设备预设、定位器与断言、事件、视频、网络和测试运行器。验证官方 Trace Viewer、连续追踪和 HAR 分段。工具数量不能作为功能完整的证据。最后复跑 Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。

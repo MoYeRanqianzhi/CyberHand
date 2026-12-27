@@ -1878,6 +1878,99 @@ def check_media(cli, tab, engine):
     print("Trusted locator and coordinate taps passed.")
 
 
+def check_workers(cli):
+    """Keep remote handles, console messages and WebSockets on the originating worker."""
+    realms=cli("run-code",r"""async page=>{
+        const result=[]
+        const opened=page.waitForEvent("worker",{timeout:3000})
+        await page.evaluate(()=>new Promise((ready,reject)=>{
+            const src=URL.createObjectURL(new Blob(["self.answer=42;postMessage('ready')"],{type:"application/javascript"}))
+            window.worker=new Worker(src)
+            window.worker.onmessage=()=>ready(true)
+            window.worker.onerror=reject
+        }))
+        const worker=await opened
+        const object=await worker.evaluateHandle(()=>({answer:self.answer}))
+        result.push(page.workers().includes(worker),await worker.evaluate(()=>self.answer),await object.evaluate(o=>o.answer+1))
+        let noted
+        worker.once("console",m=>{noted=m.text()})
+        const log=worker.waitForConsoleMessage({timeout:3000})
+        await worker.evaluate(()=>console.log("from worker"))
+        if((await log).text()!=="from worker" || noted!=="from worker")throw Error("worker console")
+        const closed=worker.waitForClose({timeout:3000})
+        await page.evaluate(()=>window.worker.terminate())
+        await closed
+        result.push(page.workers().length)
+        return result
+    }""")["result"]
+    assert realms==[True,42,43,0],realms
+    print("Dedicated Worker handles, console and termination passed.")
+    sockets=cli("run-code",r"""async page=>{
+        const url=page.url().replace("http:","ws:").replace(/\/[^/]*$/,"/echo")
+        const seen=[]
+        const created=page.waitForEvent("worker",{timeout:3000})
+        await page.evaluate(()=>new Promise(ready=>{
+           const js="self.onmessage=e=>{self.ws=new WebSocket(e.data);ws.onopen=()=>postMessage('ok')};postMessage('ready')"
+           window.creator=new Worker(URL.createObjectURL(new Blob([js],{type:"application/javascript"})))
+           creator.onmessage=()=>ready(true)
+        }))
+        const worker=await created
+        const workerSocket=worker.waitForWebSocket({timeout:3000})
+        await page.evaluate(url=>new Promise(done=>{
+            creator.onmessage=()=>done(true)
+            creator.postMessage(url)
+        }),url)
+        const other=await workerSocket
+        const response=other.waitForEvent("framereceived",{timeout:3000})
+        await worker.evaluate(()=>ws.send("worker"))
+        seen.push(other.worker()===worker,(await response).payload)
+        await page.evaluate(()=>creator.terminate())
+        return seen
+    }""")["result"]
+    assert sockets==[True,"worker"],sockets
+    print("Worker WebSocket identity and events passed.")
+
+    # Let the host page terminate a worker waiting on an unresolved
+    # promise. Neither a 30s timeout nor the next command may be
+    # needed to unblock that evaluation.
+    result=cli("run-code",r"""async page=>{
+        const ctx=page.context()
+        const other=await ctx.newPage("/second")
+        const start=async p=>{
+            const known=p.waitForEvent("worker",{timeout:4000})
+            await p.evaluate(()=>new Promise((done,reject)=>{
+                window.w=new Worker(URL.createObjectURL(new Blob(["self.mark=9;postMessage('ok')"],{type:"application/javascript"})))
+                w.onerror=reject
+                w.onmessage=()=>{w.onmessage=()=>w.terminate();done(true)}
+            }))
+            return await known
+        }
+        const a=await start(page)
+        const b=await start(other)
+        let crossed=false,expired=false,stopped=false
+        const variable=await a.evaluateHandle(()=>({list:[2,4]}))
+        const prop=await variable.getProperty("list")
+        const result=[(await prop.jsonValue())[1],a.id()!==b.id(),other.workers().length,page.workers().length]
+        try{await b.evaluate(x=>x.list,variable)}catch{crossed=true}
+        if(await a.evaluate(async()=>await Promise.resolve(9))!==9)throw Error("Promise lost")
+        const begin=Date.now()
+        try{await a.evaluate(()=>{postMessage('stop');return new Promise(()=>{})})}catch{stopped=true}
+        result.push(Date.now()-begin<4500)
+        await page.waitForTimeout(50)
+        try{await variable.evaluate(x=>x.list)}catch{expired=true}
+        result.push(crossed,expired,stopped,a.isClosed(),page.workers().length,await b.evaluate(()=>mark))
+        const closed=b.waitForClose({timeout:3500})
+        await other.goto(new URL("/child",page.url()).href.replace("127.0.0.1","localhost"))
+        await closed
+        result.push(b.isClosed(),other.workers().length)
+        await other.close()
+        await page.bringToFront()
+        return result
+    }""")["result"]
+    assert result==[4,True,1,1,True,True,True,True,True,0,9,True,0],result
+    print("Worker isolation, interrupted evaluation and navigation cleanup passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -1921,6 +2014,7 @@ def check(folder, binary, server, engine=None):
             check_recording(cli, root, a["tab"], origin)
             check_clock(cli, a["tab"])
             check_init_scripts(cli)
+            check_workers(cli)
             check_socket_routes(cli)
             check_download_stream(cli, root, a["tab"])
             check_network(cli, origin, a["tab"])
@@ -2136,54 +2230,12 @@ def check(folder, binary, server, engine=None):
             await page.waitForTimeout(60)
             if(removed!==frame)throw Error("Lost detached frame identity")
             result.push(frame.isDetached(),page.frames().length)
-            const opened=page.waitForEvent("worker",{timeout:3000})
-            await page.evaluate(()=>new Promise((ready,reject)=>{
-                const src=URL.createObjectURL(new Blob(["self.answer=42;postMessage('ready')"],{type:"application/javascript"}))
-                window.worker=new Worker(src)
-                window.worker.onmessage=()=>ready(true)
-                window.worker.onerror=reject
-            }))
-            const worker=await opened
-            const object=await worker.evaluateHandle(()=>({answer:self.answer}))
-            result.push(page.workers().includes(worker),await worker.evaluate(()=>self.answer),await object.evaluate(o=>o.answer+1))
-            let noted
-            worker.once("console",m=>{noted=m.text()})
-            const log=worker.waitForConsoleMessage({timeout:3000})
-            await worker.evaluate(()=>console.log("from worker"))
-            if((await log).text()!=="from worker" || noted!=="from worker")throw Error("worker console")
-            const closed=worker.waitForClose({timeout:3000})
-            await page.evaluate(()=>window.worker.terminate())
-            await closed
-            result.push(page.workers().length)
             return result
         }""")["result"]
-        assert realms==[True,True,True,True,"Clicked",True,True,"cross",2,"inside",True,1,True,42,43,0],realms
-        print("Cross-origin frames, owner elements, trusted click and worker handles passed.")
+        assert realms==[True,True,True,True,"Clicked",True,True,"cross",2,"inside",True,1],realms
+        print("Cross-origin frames, owner elements and trusted click passed.")
         check_init_scripts(cli)
-        sockets=cli("run-code",r"""async page=>{
-            const url=page.url().replace("http:","ws:").replace(/\/[^/]*$/,"/echo")
-            const seen=[]
-            const created=page.waitForEvent("worker",{timeout:3000})
-            await page.evaluate(()=>new Promise(ready=>{
-               const js="self.onmessage=e=>{self.ws=new WebSocket(e.data);ws.onopen=()=>postMessage('ok')};postMessage('ready')"
-               window.creator=new Worker(URL.createObjectURL(new Blob([js],{type:"application/javascript"})))
-               creator.onmessage=()=>ready(true)
-            }))
-            const worker=await created
-            const workerSocket=worker.waitForWebSocket({timeout:3000})
-            await page.evaluate(url=>new Promise(done=>{
-                creator.onmessage=()=>done(true)
-                creator.postMessage(url)
-            }),url)
-            const other=await workerSocket
-            const response=other.waitForEvent("framereceived",{timeout:3000})
-            await worker.evaluate(()=>ws.send("worker"))
-            seen.push(other.worker()===worker,(await response).payload)
-            await page.evaluate(()=>creator.terminate())
-            return seen
-        }""")["result"]
-        assert sockets==[True,"worker"],sockets
-        print("Worker WebSocket identity and events passed.")
+        check_workers(cli)
         check_socket_routes(cli)
         check_recording(cli, root, a["tab"], origin)
         before=cli("snapshot")["result"]["id"]

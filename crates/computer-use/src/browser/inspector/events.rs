@@ -4,7 +4,7 @@ use super::{Client, Page, Pending, State, World, text};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-fn event(sid: &str, method: &str, params: Value) -> Value {
+pub(super) fn event(sid: &str, method: &str, params: Value) -> Value {
     json!({"sessionId":sid,"method":method,"params":params})
 }
 
@@ -23,21 +23,22 @@ impl Client {
         self.state(|s| {
             if let Some(id) = message["id"].as_u64() {
                 let Some(pending) = s.pending.get(&id) else { return Ok(None) };
+                let owner = s.pages.get(&pending.session).and_then(|page| page.worker.as_ref());
+                // Both the page proxy and the renderer may acknowledge
+                // the same command. Only the worker can return its value.
+                if owner.is_some() && message.get("error").is_none() {
+                    return Ok(None);
+                }
+                let delivery = owner.map_or(&pending.session, |owner| &owner.parent);
                 if !firefox && !pending.renderer.is_empty() {
                     if renderer.is_empty() && message.get("error").is_none() {
                         return Ok(None);
                     }
-                    if !renderer.is_empty() && (pending.renderer != renderer || pending.session != sid) {
+                    if !renderer.is_empty() && (pending.renderer != renderer || *delivery != sid) {
                         return Ok(None);
                     }
                 }
-                let Pending { reply, .. } = s.pending.remove(&id).unwrap();
-                let result = if let Some(error) = message.get("error") {
-                    Err(anyhow::anyhow!("{}", error["message"].as_str().or_else(|| error.as_str()).unwrap_or("inspector command failed")))
-                } else {
-                    Ok(message["result"].take())
-                };
-                let _ = reply.send(result);
+                s.complete(id, message);
                 return Ok(None);
             }
             let method = text(&message, "method")?.to_owned();
@@ -188,13 +189,42 @@ impl Client {
 }
 
 impl State {
+    pub(super) fn complete(&mut self, id: u64, mut message: Value) {
+        let Pending { reply, .. } = self.pending.remove(&id).unwrap();
+        let result = if let Some(error) = message.get("error") {
+            Err(anyhow::anyhow!(
+                "{}",
+                error["message"]
+                    .as_str()
+                    .or_else(|| error.as_str())
+                    .unwrap_or("inspector command failed")
+            ))
+        } else {
+            Ok(message["result"].take())
+        };
+        let _ = reply.send(result);
+    }
+
     fn retire(&mut self, sid: &str, renderer: &str) {
+        if self
+            .pages
+            .get(sid)
+            .is_some_and(|page| page.target == renderer && !page.workers.is_empty())
+        {
+            self.retire_workers(sid, None);
+        }
         self.pending.retain(|_, call| {
             call.session != sid || (!renderer.is_empty() && call.renderer != renderer)
         })
     }
-    fn detach(&mut self, sid: &str) {
-        if self.pages.remove(sid).is_some() {
+    pub(super) fn detach(&mut self, sid: &str) {
+        if let Some(page) = self.pages.remove(sid) {
+            for child in page.workers.values() {
+                self.detach(child);
+            }
+            if let Some(owner) = &page.worker {
+                self.remove_owner(owner, sid);
+            }
             self.retire(sid, "");
             self.events.push_back(event(
                 "",
@@ -218,7 +248,32 @@ impl State {
         }
         Ok(())
     }
-    fn document(&mut self, sid: &str, method: &str, mut p: Value, firefox: bool) -> Result<()> {
+    pub(super) fn document(
+        &mut self,
+        sid: &str,
+        method: &str,
+        mut p: Value,
+        firefox: bool,
+    ) -> Result<()> {
+        match method {
+            "Page.workerCreated"
+            | "Worker.workerCreated"
+            | "Page.workerDestroyed"
+            | "Worker.workerTerminated"
+            | "Page.dispatchMessageFromWorker"
+            | "Worker.dispatchMessageFromWorker" => {
+                return self.worker_event(sid, method, p, firefox);
+            }
+            "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
+                self.retire_workers(sid, None)
+            }
+            "Page.navigationCommitted" | "Page.frameDetached" if firefox => {
+                let frame = text(&p, "frameId")?;
+                let root = self.pages.get(sid).is_some_and(|page| page.root == frame);
+                self.retire_workers(sid, (!root).then_some(frame));
+            }
+            _ => {}
+        }
         let page = self.pages.get_mut(sid).context("browser tab closed")?;
         let emit = |method: &str, p: Value| event(sid, method, p);
         let raw = p["frameId"].as_str().unwrap_or_default().to_owned();
@@ -416,8 +471,19 @@ impl State {
                 }
             }
             _ if method.starts_with("Network.") || method.starts_with("Page.webSocket") => {
-                self.events
-                    .extend(page.network_event(sid, method, p, firefox));
+                let owner = if method.starts_with("Network.webSocket")
+                    || method.starts_with("Page.webSocket")
+                {
+                    page.socket_owner(method, &p)
+                } else {
+                    None
+                };
+                self.events.extend(page.network_event(
+                    owner.as_deref().unwrap_or(sid),
+                    method,
+                    p,
+                    firefox,
+                ));
                 return Ok(());
             }
             _ => return Ok(()),

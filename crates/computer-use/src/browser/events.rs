@@ -201,6 +201,16 @@ impl State {
                     webmcp: Default::default(),
                 });
                 let mut enable = |method, params| effects.push((sid.clone(), method, params));
+                if self.engine.inspector() && kind == "worker" {
+                    // The worker shares the page's network and context
+                    // settings. Only WebKit pauses it for initialization.
+                    if self.engine == super::Engine::WebKit {
+                        enable("Inspector.worker", json!({}));
+                    }
+                    self.observe(session, method, p);
+                    self.remember(data);
+                    return effects;
+                }
                 if self.engine.inspector() {
                     enable("Inspector.initialize", json!({}));
                 } else {

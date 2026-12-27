@@ -44,7 +44,7 @@ fn native_context(engine: Engine, method: &str) -> bool {
     }
 }
 
-fn applicable(kind: &str, method: &str) -> bool {
+fn applicable(engine: Engine, kind: &str, method: &str) -> bool {
     match kind {
         "page" => true,
         "iframe" => !matches!(
@@ -52,7 +52,8 @@ fn applicable(kind: &str, method: &str) -> bool {
             "Emulation.setDeviceMetricsOverride" | "Emulation.setTouchEmulationEnabled"
         ),
         "service_worker" | "shared_worker" | "worker" => {
-            method.starts_with("Network.") || method == "Emulation.setUserAgentOverride"
+            !engine.inspector()
+                && (method.starts_with("Network.") || method == "Emulation.setUserAgentOverride")
         }
         _ => false,
     }
@@ -98,7 +99,7 @@ impl Defaults {
         target.settings.agent.clone_from(&self.settings.agent);
         target.settings.viewport.clone_from(&self.settings.viewport);
         for (&method, params) in &self.commands {
-            if !native_context(engine, method) && applicable(&target.info.kind, method) {
+            if !native_context(engine, method) && applicable(engine, &target.info.kind, method) {
                 enable(method, params.clone());
             }
         }
@@ -432,7 +433,7 @@ impl Browser {
                     for t in s.targets.iter_mut().filter(|t| {
                         !t.storage_document
                             && t.info.context == context
-                            && applicable(&t.info.kind, method)
+                            && applicable(s.engine, &t.info.kind, method)
                     }) {
                         let mut args = params.clone();
                         match method {

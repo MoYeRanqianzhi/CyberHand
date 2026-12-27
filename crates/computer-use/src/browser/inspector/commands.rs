@@ -63,6 +63,7 @@ impl Client {
         self.webkit_world(scope, "CyberHand").await?;
         for (method, params) in [
             ("Console.enable", json!({})),
+            ("Worker.enable", json!({})),
             ("Network.enable", json!({})),
             // A retained response can be read after navigation. Keep it
             // in WebKit's bounded inspector cache without replaying HTTP.
@@ -302,6 +303,7 @@ impl Client {
         let ff = self.firefox;
         match method {
             "Inspector.initialize" => self.initialize(sid).await,
+            "Inspector.worker" => self.initialize_worker(sid).await,
             "Inspector.positionUnavailable" if !ff => self.script(sid,method,p).await,
             "Browser.grantPermissions" if !ff => self.proxy(sid,"Emulation.grantPermissions",p.clone()).await,
             "Browser.resetPermissions" if !ff => self.proxy(sid,"Emulation.resetPermissions",json!({})).await,

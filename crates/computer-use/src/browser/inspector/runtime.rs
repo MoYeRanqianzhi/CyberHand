@@ -133,19 +133,21 @@ impl Client {
                 if !p["objectId"].is_string() {
                     // WebKit's callFunctionOn requires a receiver, even
                     // for a static function. Resolve it in this exact world.
-                    let data = self
-                        .render(
-                            sid,
-                            "Runtime.evaluate",
-                            json!({"contextId":world.raw,"expression":"globalThis"}),
-                        )
-                        .await?;
+                    let mut global_params = json!({"expression":"globalThis"});
+                    if !world.raw.is_null() {
+                        global_params["contextId"] = world.raw.clone();
+                    }
+                    let data = self.render(sid, "Runtime.evaluate", global_params).await?;
                     let object = text(&data["result"], "objectId")?.to_owned();
                     params["objectId"] = json!(object);
                     global = Some(object)
                 }
             } else {
-                params["contextId"] = world.raw.clone();
+                // The WebKit worker inspector has a single implicit
+                // global. A page context ID would address another realm.
+                if !world.raw.is_null() {
+                    params["contextId"] = world.raw.clone();
+                }
                 if p["awaitPromise"] == true {
                     params["returnByValue"] = json!(false)
                 }
