@@ -1645,6 +1645,69 @@ def check_recording(cli, root, tab, origin):
     print("Recorded trusted actions replayed in a fresh context with substituted secrets.")
 
 
+def check_permissions(cli):
+    """Grant by origin before creating pages and clear without exposing a real position."""
+    geo=cli("run-code",r"""async page=>{
+        const addr=new URL(page.url())
+        const origin=addr.origin
+        const ctx=await browser.newContext({geolocation:{latitude:11.25,longitude:20,accuracy:25}})
+        const r=[]
+        await ctx.grantPermissions(["geolocation"],{origin:origin+"/nested?q=1"})
+        await ctx.grantPermissions(["notifications"],{origin})
+        try{await ctx.grantPermissions(["unavailable"],{origin})}catch(e){r.push(e.message.includes("unknown"))}
+        const reject=async fn=>{try{await fn()}catch{return}throw Error("Invalid option accepted")}
+        await reject(()=>ctx.grantPermissions(["notifications"],{origin:"data:text/plain,x"}))
+        await reject(()=>ctx.setGeolocation({latitude:91,longitude:0}))
+        await reject(()=>ctx.setGeolocation({latitude:10,longitude:0,accuracy:-1}))
+        r.push(ctx.pages().length)
+        const query=p=>p.evaluate(async()=>{
+            const result=[]
+            for(const name of ["geolocation","notifications"]){
+                try{result.push((await navigator.permissions.query({name})).state)}catch{result.push(null)}
+            }
+            return result
+        })
+        const coords=async p=>{await p.bringToFront();return p.evaluate(()=>new Promise(resolve=>navigator.geolocation.getCurrentPosition(
+            ({coords:c})=>resolve([c.latitude,c.longitude,c.accuracy]),e=>resolve(["error",e.code]),{timeout:2000})))}
+        const a=await ctx.newPage(origin)
+        r.push(await query(a),await coords(a),await query(page))
+        await ctx.setGeolocation({latitude:42,longitude:-72})
+        const b=await ctx.newPage(origin)
+        r.push(await coords(a),await coords(b))
+        addr.hostname="localhost"
+        const local=await ctx.newPage(addr.href)
+        r.push(await query(local))
+        await ctx.setGeolocation(null)
+        r.push(await coords(b))
+        const empty=await ctx.newPage(origin)
+        r.push(await coords(empty))
+        await ctx.setGeolocation({latitude:7,longitude:9})
+        r.push(await coords(empty))
+        const opened=empty.waitForEvent("popup",{timeout:3500})
+        await empty.evaluate(()=>void window.open("/popup"))
+        const popup=await opened
+        await popup.waitForURL("**/popup",{timeout:3500})
+        await popup.waitForLoadState()
+        r.push(await coords(popup))
+        await ctx.clearPermissions()
+        r.push(await query(a),await query(await ctx.newPage(origin)))
+        await ctx.close()
+        const wide=await browser.newContext({permissions:["geolocation"],geolocation:{latitude:33,longitude:22}})
+        const all=await wide.newPage(addr.href)
+        r.push(await query(all),await coords(all))
+        await wide.close()
+        await page.bringToFront()
+        return r
+    }""")["result"]
+    assert geo[:4]==[True,0,["granted","granted"],[11.25,20,25]],geo
+    assert geo[5:7]==[[42,-72,0]]*2,geo
+    assert geo[8:10]==[["error",2]]*2,geo
+    assert geo[10:12]==[[7,9,0]]*2,geo
+    assert all("granted" not in pair for pair in [geo[4],geo[7],geo[12],geo[13]]),geo
+    assert geo[14][0]=="granted" and geo[15]==[33,22,0],geo
+    print("Permission scopes, repeated grants, location updates, unavailability and popup inheritance passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -1682,6 +1745,7 @@ def check(folder, binary, server, engine=None):
             a = cli("open", "/first", "--config=browser.json")
             check_inspector(cli, root, a["tab"])
             check_targeted_input(cli)
+            check_permissions(cli)
             check_recording(cli, root, a["tab"], origin)
             check_clock(cli, a["tab"])
             check_init_scripts(cli)
@@ -1736,6 +1800,7 @@ def check(folder, binary, server, engine=None):
         a = cli(*open_args, "--webmcp")
         check_auto_names(cli, root)
         check_targeted_input(cli)
+        check_permissions(cli)
         check_coverage(cli, root, a["tab"])
         check_clock(cli, a["tab"])
         check_credentials(cli, root, a["tab"])

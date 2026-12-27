@@ -346,6 +346,9 @@ impl Profile {
         if initialize && let Some(state) = ctx.get("storageState") {
             operations.push(json!({"action":"state-load","state":state,"merge":true}));
         }
+        if initialize && let Some(permissions) = ctx.get("permissions") {
+            operations.push(json!({"action":"grant-permissions","permissions":permissions}));
+        }
         if let Some(view) = ctx.get("viewport").filter(|v| !v.is_null()) {
             operations.push(json!({"action":"resize","width":view["width"],"height":view["height"],"deviceScaleFactor":ctx["deviceScaleFactor"],
                 "isMobile":ctx["isMobile"],"hasTouch":ctx["hasTouch"],"screen":ctx["screen"]}));
@@ -370,7 +373,7 @@ impl Profile {
                 operations.push(json!({"action":action,(name):value}));
             }
         }
-        if let Some(geo) = ctx.get("geolocation") {
+        if let Some(geo) = ctx.get("geolocation").filter(|v| !v.is_null()) {
             operations.push(json!({"action":"set-geolocation","latitude":geo["latitude"],"longitude":geo["longitude"],"accuracy":geo["accuracy"]}));
         }
         if ctx["offline"] == true {
@@ -405,15 +408,11 @@ impl Profile {
         Ok(())
     }
 
-    // Download policy and permission grants need a visible target.
+    // Download policy needs a visible target. Permission grants have
+    // already been applied before the first page can be created.
     pub async fn seed(&self, browser: &mut Browser) -> Result<()> {
-        for (field, action, param) in [
-            ("acceptDownloads", "accept-downloads", "enabled"),
-            ("permissions", "grant-permissions", "permissions"),
-        ] {
-            if let Some(value) = self.context.get(field) {
-                Box::pin(browser.execute(json!({"action":action,(param):value}))).await?;
-            }
+        if let Some(value) = self.context.get("acceptDownloads") {
+            Box::pin(browser.execute(json!({"action":"accept-downloads","enabled":value}))).await?;
         }
         Ok(())
     }

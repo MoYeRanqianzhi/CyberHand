@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+const POSITION_UNAVAILABLE: &str = include_str!("geolocation.js");
+
 #[derive(Default)]
 pub(super) struct Scripts {
     pub(super) updating: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -16,6 +18,7 @@ pub(super) struct Scripts {
     entries: BTreeMap<u64, (String, String)>,
     bindings: BTreeMap<String, String>,
     channels: BTreeMap<String, String>,
+    position_unavailable: bool,
     pub(super) readers: BTreeMap<i64, tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -80,6 +83,9 @@ impl Scripts {
 
     fn webkit(&self) -> Value {
         let mut source = self.prelude("");
+        if self.position_unavailable {
+            source.push_str(POSITION_UNAVAILABLE);
+        }
         for (world, script) in self.entries.values() {
             if world.is_empty() {
                 // A failure in one registration must not prevent the next
@@ -213,6 +219,21 @@ impl Client {
         let updating = self.page(sid, |page| Ok(page.scripts.updating.clone()))?;
         let _guard = updating.lock().await;
         match method {
+            "Inspector.positionUnavailable" => {
+                let enabled = p["enabled"] == true;
+                self.page(sid, |page| {
+                    page.scripts.position_unavailable = enabled;
+                    Ok(())
+                })?;
+                self.refresh_scripts(sid).await?;
+                let source = if enabled {
+                    POSITION_UNAVAILABLE
+                } else {
+                    r#"globalThis[Symbol.for("CyberHand.positionUnavailable")]?.()"#
+                };
+                self.run_current(sid, "", source).await?;
+                return Ok(json!({}));
+            }
             "Runtime.addBinding" => return self.binding(sid, p).await,
             "Inspector.retireScripts"
             | "Runtime.removeBinding"

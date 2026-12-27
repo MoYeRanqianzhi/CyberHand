@@ -221,7 +221,7 @@ impl State {
                 }
                 let target = self.targets.last_mut().unwrap();
                 if let Some(defaults) = self.defaults.get(&target.info.context) {
-                    defaults.inherit(target, &mut enable);
+                    defaults.inherit(self.engine, target, &mut enable);
                 }
                 if kind == "page" {
                     match self.recordings.attach(target) {

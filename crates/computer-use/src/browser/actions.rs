@@ -94,8 +94,10 @@ impl Browser {
                 json!({"product":self.product,"extension":self.extension,"tabs":self.refresh_tabs().await,
                 "selected":self.selected,"contexts":self.contexts})
             }
-            "cookie-list" | "cookie-add" | "cookie-clear" | "grant-permissions"
-            | "clear-permissions" | "state-load" | "state-save"
+            "grant-permissions" | "clear-permissions" => {
+                Box::pin(self.permissions(&tab, &action, &request)).await?
+            }
+            "cookie-list" | "cookie-add" | "cookie-clear" | "state-load" | "state-save"
                 if request["contextWide"] == true =>
             {
                 Box::pin(self.context_storage(&tab, &action, &request)).await?

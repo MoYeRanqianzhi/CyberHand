@@ -946,18 +946,6 @@ impl Page<'_> {
                 )
                 .await?;
             }
-            "grant-permissions" => {
-                let mut args = json!({"permissions":p["permissions"]});
-                if let Some(origin) = p.get("origin") {
-                    args["origin"] = origin.clone();
-                }
-                self.context_command("Browser.grantPermissions", args)
-                    .await?;
-            }
-            "clear-permissions" => {
-                self.context_command("Browser.resetPermissions", json!({}))
-                    .await?;
-            }
             _ => bail!("unknown browser action: {action}"),
         }
         Ok(Value::Null)

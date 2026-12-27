@@ -301,6 +301,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 key,
                 "help"
                     | "isolated"
+                    | "contextWide"
                     | "acceptDownloads"
                     | "headed"
                     | "webmcp"

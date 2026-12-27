@@ -2,21 +2,22 @@
 //! document may execute before a caller even receives the popup event.
 //! Install inherited commands while the renderer is still suspended.
 use super::{
-    Browser,
+    Browser, Engine,
     actions::{number, text},
     events::Target,
     settings::Settings,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Defaults {
     // A site can leave data behind after all its tabs close. Track only
     // committed top-level origins, independently for each context.
-    pub origins: std::collections::BTreeSet<String>,
+    pub origins: BTreeSet<String>,
     pub pending_sessions: BTreeMap<String, Value>,
+    pub grants: BTreeMap<String, BTreeSet<&'static str>>,
     commands: BTreeMap<&'static str, Value>,
     settings: Settings,
     pub routes: super::route::Routes,
@@ -24,6 +25,17 @@ pub(super) struct Defaults {
 }
 
 const HEADERS: &str = "Network.setExtraHTTPHeaders";
+
+// Juggler and WebKit store some overrides on the context itself. A
+// repeated page command would both leak a page override to its siblings
+// and silently do nothing for a context without pages.
+fn native_context(engine: Engine, method: &str) -> bool {
+    engine.inspector()
+        && matches!(
+            method,
+            "Emulation.setGeolocationOverride" | "Emulation.clearGeolocationOverride"
+        )
+}
 
 fn applicable(kind: &str, method: &str) -> bool {
     match kind {
@@ -54,11 +66,24 @@ impl Defaults {
         }
         options
     }
-    pub fn inherit(&self, target: &mut Target, enable: &mut impl FnMut(&'static str, Value)) {
+    pub fn inherit(
+        &self,
+        engine: Engine,
+        target: &mut Target,
+        enable: &mut impl FnMut(&'static str, Value),
+    ) {
+        if engine == Engine::WebKit && target.info.kind == "page" {
+            for (origin, names) in &self.grants {
+                enable(
+                    "Browser.grantPermissions",
+                    json!({"origin":origin,"permissions":names}),
+                );
+            }
+        }
         target.settings.media.clone_from(&self.settings.media);
         target.settings.viewport.clone_from(&self.settings.viewport);
         for (&method, params) in &self.commands {
-            if applicable(&target.info.kind, method) {
+            if !native_context(engine, method) && applicable(&target.info.kind, method) {
                 enable(method, params.clone());
             }
         }
@@ -161,7 +186,11 @@ impl Settings {
             "set-geolocation" => {
                 let lat = number(p, "latitude")?;
                 let lon = number(p, "longitude")?;
-                let accuracy = p["accuracy"].as_f64().unwrap_or(0.);
+                let accuracy = if p["accuracy"].is_null() {
+                    0.
+                } else {
+                    number(p, "accuracy")?
+                };
                 ensure!(
                     (-90.0..=90.).contains(&lat)
                         && (-180.0..=180.).contains(&lon)
@@ -172,6 +201,11 @@ impl Settings {
                     "Emulation.setGeolocationOverride",
                     json!({"latitude":lat,"longitude":lon,"accuracy":accuracy}),
                 )
+            }
+            // A null position in a context means unavailable. Removing
+            // the override altogether can expose the host's location.
+            "clear-geolocation" if p["contextWide"] == true => {
+                ("Emulation.setGeolocationOverride", json!({}))
             }
             "clear-geolocation" => ("Emulation.clearGeolocationOverride", json!({})),
             "set-timezone" => (
@@ -274,6 +308,44 @@ impl Browser {
                             defaults.commands.insert(method, params.clone());
                         }
                     }
+                    if native_context(s.engine, method) {
+                        // WebKit's provider retains its last coordinates
+                        // for new requests after a one-shot native error.
+                        // Guard just the affected pages until the next fix.
+                        if s.engine == Engine::WebKit
+                            && method == "Emulation.setGeolocationOverride"
+                        {
+                            let guard = "Inspector.positionUnavailable";
+                            let unavailable = params["latitude"].is_null();
+                            let changed = if unavailable {
+                                defaults
+                                    .commands
+                                    .insert(guard, json!({"enabled":true}))
+                                    .is_none()
+                            } else {
+                                defaults.commands.remove(guard).is_some()
+                            };
+                            if changed {
+                                for t in s.targets.iter().filter(|t| {
+                                    t.info.kind == "page"
+                                        && !t.storage_document
+                                        && t.info.context == context
+                                }) {
+                                    calls.push((
+                                        t.session.clone(),
+                                        guard,
+                                        json!({"enabled":unavailable}),
+                                    ));
+                                }
+                            }
+                        }
+                        let mut args = params;
+                        if !context.is_empty() {
+                            args["browserContextId"] = json!(context)
+                        }
+                        calls.push((String::new(), method, args));
+                        continue;
+                    }
                     for t in s.targets.iter_mut().filter(|t| {
                         !t.storage_document
                             && t.info.context == context
@@ -302,12 +374,19 @@ impl Browser {
                     .iter_mut()
                     .find(|t| t.info.id == tab)
                     .context("page closed")?;
-                for (method, mut params) in t.settings.configure(action, p)? {
+                let mut next = t.settings.clone();
+                for (method, mut params) in next.configure(action, p)? {
+                    ensure!(
+                        !native_context(s.engine, method),
+                        "{} only supports {action} for a whole context. Use --context-wide",
+                        s.engine.family()
+                    );
                     if method == HEADERS {
-                        params = merge_headers(&defaults.settings.headers, &t.settings.headers)
+                        params = merge_headers(&defaults.settings.headers, &next.headers)
                     }
                     calls.push((t.session.clone(), method, params));
                 }
+                t.settings = next;
             }
             Ok(calls)
         })?;

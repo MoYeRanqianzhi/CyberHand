@@ -32,6 +32,7 @@ mod launch;
 mod locator;
 mod network;
 mod observe;
+mod permissions;
 mod pipe;
 mod realm;
 mod record;

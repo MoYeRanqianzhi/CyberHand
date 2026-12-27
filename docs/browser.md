@@ -98,6 +98,12 @@ ch browser -s docs close
 - `--config=文件` 直接接收预设的内容，外层无需 `presets`。配置中的相对路径按所在文件的目录解析。命令行参数中的路径按当前工作目录解析。可在 `launchOptions.executablePath` 指定浏览器路径。
 - 登录态、HAR、网络日志和页面内容可能含有凭据。预设中的登录态会提供给能够选用该预设的调用者。请保管好配置目录和导出文件，避免把密钥放在命令行、控制者名称或模型消息中。
 
+### 位置与网站权限
+
+用 `await context.grantPermissions(["geolocation"], {origin: "https://example.org"})` 授权指定来源。省略 `origin` 会授权该上下文的所有网站。多次调用会合并同一来源的权限，调用 `await context.clearPermissions()` 清除整个上下文的授权。可用的权限名称取决于目标浏览器。扩展连接不能更改整个浏览器的权限。
+
+授权和模拟位置是两个操作。用 `await context.setGeolocation({latitude: 31.2, longitude: 121.5, accuracy: 20})` 设置位置，精度以米为单位。传入 `null` 模拟“位置不可用”。命令行的对应操作是 `set-geolocation 31.2 121.5 20 --context-wide` 和 `clear-geolocation --context-wide`。Firefox 和 WebKit 的位置设置会影响同一上下文的所有标签，必须明确指定上下文范围。WebKit 会缓存最后一次定位，CyberHand 在模拟位置不可用期间拦截网页对缓存值的读取。
+
 ### 复用网站存储
 
 脚本中，`page.localStorage` 和 `page.sessionStorage` 都提供异步的 `items()`、`getItem(name)`、`setItem(name, value)`、`removeItem(name)` 和 `clear()`。切换标签后，已保存的句柄仍操作原标签，导航后随该标签切换来源。Rust 使用 `Page::local_storage()` 或 `Page::session_storage()` 获取 `WebStorage`。

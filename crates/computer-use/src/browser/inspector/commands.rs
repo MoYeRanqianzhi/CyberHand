@@ -137,6 +137,35 @@ impl Client {
                 )
             }
             "Target.setAutoAttach" => self.enable().await,
+            "Emulation.setGeolocationOverride" | "Emulation.clearGeolocationOverride" => {
+                if p["latitude"].is_number() {
+                    let mut geo = fields(p, &["latitude", "longitude", "accuracy"]);
+                    if !ff {
+                        // WebCore takes epoch seconds and multiplies by
+                        // 1000 for the public GeolocationPosition timestamp.
+                        geo["timestamp"] = json!(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)?
+                                .as_secs_f64()
+                        );
+                    }
+                    options["geolocation"] = geo;
+                } else if ff {
+                    options["geolocation"] = Value::Null;
+                }
+                self.root(
+                    if ff {
+                        "Browser.setGeolocationOverride"
+                    } else {
+                        "Playwright.setGeolocationOverride"
+                    },
+                    options,
+                )
+                .await
+            }
+            "Browser.grantPermissions" | "Browser.resetPermissions" if ff => {
+                self.root(method, p.clone()).await
+            }
             "Browser.setInitScripts" if ff => {
                 options["scripts"] = p["scripts"].clone();
                 self.root(method, options).await
@@ -290,6 +319,9 @@ impl Client {
         let ff = self.firefox;
         match method {
             "Inspector.initialize" => self.initialize(sid).await,
+            "Inspector.positionUnavailable" if !ff => self.script(sid,method,p).await,
+            "Browser.grantPermissions" if !ff => self.proxy(sid,"Emulation.grantPermissions",p.clone()).await,
+            "Browser.resetPermissions" if !ff => self.proxy(sid,"Emulation.resetPermissions",json!({})).await,
             "Inspector.startRecorder" | "Inspector.readRecording" if !ff => self.recorder_event(sid,method,p).await,
             "Inspector.flushRecording" if !ff => self.flush_recording(sid).await,
             "Runtime.addBinding" | "Runtime.removeBinding" | "Page.addScriptToEvaluateOnNewDocument" | "Page.removeScriptToEvaluateOnNewDocument" | "Inspector.retireScripts" => self.script(sid,method,p).await,
