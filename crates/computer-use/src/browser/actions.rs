@@ -61,7 +61,8 @@ impl Browser {
             {
                 Box::pin(self.context_storage(&tab, &action, &request)).await?
             }
-            "add-init-script" | "remove-init-script" => {
+            "binding-answer" => Box::pin(self.answer_binding(&request)).await?,
+            "expose-binding" | "add-init-script" | "remove-init-script" => {
                 Box::pin(self.init_script(&tab, &request)).await?
             }
             "resize"

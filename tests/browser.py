@@ -487,6 +487,70 @@ def check(folder, binary, server):
         assert inheritance==["local","shared","changed","changed",[657,"early"],[657,"early"],[657,"early"],[877,None],
                              ["early","only here"],["early","only here"],[None,"only here"]]+[[None,None]]*4,inheritance
         print("Context overrides, first document scripts, popup inheritance and disposal passed.")
+        bindings=cli("run-code","""async page=>{
+            const seed=30
+            const ctx=await browser.newContext()
+            const got=[]
+            const wide=await ctx.exposeBinding("who",async({browserContext,page,frame},item)=>{
+                got.push([browserContext===ctx,page===frame.page(),frame.name(),item,await frame.title()])
+                return seed+item
+            })
+            const p=await ctx.newPage(page.url())
+            const local=await p.exposeFunction("plus",(a,b)=>a+b)
+            const ret=[await p.evaluate(()=>Promise.all([window.plus(4,5),window.who(1),window.who(2)]))]
+            let clash=false
+            try{await ctx.exposeFunction("plus",()=>1)}catch{clash=true}
+            ret.push(clash)
+            await p.reload()
+            ret.push(await p.evaluate(()=>window.plus("a","b")))
+            const addr=new URL(page.url())
+            addr.hostname="localhost"
+            await p.evaluate(src=>new Promise(resolve=>{
+               const f=document.createElement("iframe")
+               f.name="child"
+               f.onload=()=>resolve(true)
+               f.src=src
+               document.body.append(f)
+            }),addr.href)
+            const f=p.frame("child")
+            ret.push(await f.evaluate(()=>window.who(4)),await f.evaluate(()=>window.plus(5,6)))
+            const sibling=await ctx.newPage(page.url())
+            ret.push(await sibling.evaluate(async()=>[await window.who(7),typeof window.plus]))
+            const echo=await p.exposeFunction("echo",v=>v)
+            const echoed=await p.evaluate(async()=>{
+                const a={}
+                a.object=a
+                const r=await window.echo([a,NaN,new Date(0),new Uint8Array([7,9]),12n])
+                return [r[0]===r[0].object,Number.isNaN(r[1]),r[2].getTime(),r[3][1],String(r[4])]
+            })
+            await echo.dispose()
+            ret.push(echoed)
+            const fail=await p.exposeFunction("throws",()=>{throw Error("example error")})
+            ret.push(await p.evaluate(()=>window.throws().catch(e=>e.message)))
+            await fail.dispose()
+            await wide.dispose()
+            await local.dispose()
+            ret.push(await f.evaluate(()=>[typeof window.plus,typeof window.who]),await sibling.evaluate(()=>typeof window.who))
+            await ctx.close()
+            await page.bringToFront()
+            for(let i=0;i<48;i++)await page.exposeFunction("hostFn"+i,()=>i)
+            ret.push(await page.evaluate(()=>window.hostFn47()))
+            return [ret,got]
+        }""")["result"]
+        ret,got=bindings
+        assert ret==[[9,31,32],True,"ab",34,11,[37,"undefined"],[True,True,0,9,"12"],
+                    "example error",["undefined","undefined"],"undefined",47],ret
+        assert sorted(got,key=lambda row:row[3])==[
+            [True,True,name,n,"Local only"] for name,n in [("",1),("",2),("child",4),("",7)]
+        ],got
+        leftover=cli("run-code","""async page=>{
+            const count=()=>page.evaluate(()=>Object.getOwnPropertyNames(window).filter(n=>n.startsWith("hostFn")).length)
+            const now=await count()
+            await page.reload()
+            return [now,await count()]
+        }""")["result"]
+        assert leftover==[0,0],leftover
+        print("Bindings, typed values, source frames, rejection and script cleanup passed.")
         rules=cli("run-code", """async page=>{
             const ctx=await browser.newContext()
             let count=0

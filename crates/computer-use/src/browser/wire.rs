@@ -2,7 +2,7 @@
 //! send events while a command is suspended (in particular on a dialog or
 //! intercepted request). Neither the caller nor the JS interpreter has to
 //! poll the connection to let that renderer make progress.
-use super::events::State;
+use super::events::{Effect, State};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -22,9 +22,14 @@ use uuid::Uuid;
 type Response = oneshot::Sender<Result<Value>>;
 type Command = (Value, Option<Response>, Option<Uuid>);
 
+enum Work {
+    One(Command),
+    Cleanup(Vec<Effect>),
+}
+
 #[derive(Clone)]
 pub(super) struct Wire {
-    tx: mpsc::Sender<Command>,
+    tx: mpsc::Sender<Work>,
     state: Arc<Mutex<State>>,
     changed: watch::Receiver<u64>,
 }
@@ -111,7 +116,11 @@ impl Wire {
     ) -> Result<Value> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send((message(session, method, params), Some(reply), script))
+            .send(Work::One((
+                message(session, method, params),
+                Some(reply),
+                script,
+            )))
             .await
             .map_err(|_| self.disconnected())?;
         timeout(Duration::from_secs(60), rx)
@@ -124,15 +133,31 @@ impl Wire {
     // Cleanup may run from Drop on a cancelled future. Never issue an
     // operation on the newly selected page in place of its old session.
     pub fn release(&self, session: &str, method: &str, params: Value) {
-        let _ = self
-            .tx
-            .try_send((message(session, method, params), None, None));
+        self.enqueue(Work::One((message(session, method, params), None, None)));
+    }
+
+    // A single script can own more resources than there are queue slots.
+    // Post the entire teardown before accepting a subsequent script.
+    pub fn release_all(&self, effects: Vec<Effect>) {
+        if !effects.is_empty() {
+            self.enqueue(Work::Cleanup(effects))
+        }
+    }
+    fn enqueue(&self, work: Work) {
+        if let Err(mpsc::error::TrySendError::Full(work)) = self.tx.try_send(work)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let tx = self.tx.clone();
+            runtime.spawn(async move {
+                let _ = tx.send(work).await;
+            });
+        }
     }
 }
 
 async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
     mut socket: WebSocketStream<T>,
-    mut rx: mpsc::Receiver<Command>,
+    mut rx: mpsc::Receiver<Work>,
     state: &Mutex<State>,
     update: &watch::Sender<u64>,
 ) -> Result<()> {
@@ -147,7 +172,9 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
         let mut commands = Vec::new();
         tokio::select! {
             command = rx.recv() => match command {
-                Some(command) => commands.push(command),
+                Some(Work::One(command)) => commands.push(command),
+                Some(Work::Cleanup(effects))=>commands.extend(effects.into_iter()
+                    .map(|(session,method,params)|(message(&session,method,params),None,None))),
                 None => {
                     let _ = socket.close(None).await;
                     return Ok(());
@@ -197,11 +224,10 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                     let mut effects:Vec<_>=effects.into_iter().map(|e|(e,None)).collect();
                     if let Some(sid)=attached{
                         let index=effects.iter().position(|((_,method,_),_)|*method=="Runtime.runIfWaitingForDebugger").unwrap_or(effects.len());
-                        let init=shared.inherited_scripts(&sid).into_iter().map(|(key,params)|((sid.clone(),super::init::ADD,params),Some(key)));
-                        effects.splice(index..index,init);
+                        effects.splice(index..index,shared.inherited_scripts(&sid));
                     }
                     for ((session, method, params),script) in effects {
-                        if attaching && (script.is_some() || method=="Fetch.enable" ||
+                        if attaching && (script.is_some() || method=="Runtime.addBinding" || method=="Fetch.enable" ||
                                 method.starts_with("Emulation.") || method=="Network.setExtraHTTPHeaders" || method=="Page.setBypassCSP")
                             && let Some(t)=shared.targets.iter_mut().find(|t| t.session==session && t.info.kind=="page"){
                             t.initializing+=1;

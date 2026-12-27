@@ -35,18 +35,15 @@ impl ScriptCommands {
             for defaults in s.defaults.values_mut() {
                 defaults.routes.release("", run);
             }
-            s.targets
-                .iter_mut()
-                .flat_map(|t| {
-                    let mut effects = t.routes.release(&t.session, run);
-                    effects.extend(t.handles.release(&t.session, run));
-                    effects
-                })
-                .collect::<Vec<_>>()
+            let mut cleanup = s.release_bindings(run);
+            cleanup.extend(s.targets.iter_mut().flat_map(|t| {
+                let mut effects = t.routes.release(&t.session, run);
+                effects.extend(t.handles.release(&t.session, run));
+                effects
+            }));
+            cleanup
         });
-        for (session, method, params) in effects {
-            browser.wire.release(&session, method, params);
-        }
+        browser.wire.release_all(effects);
     }
 
     /// Service an operation for a script. The embedding host supplies a
@@ -80,6 +77,9 @@ impl ScriptCommands {
                         | "tab-select"
                         | "tab-close"
                         | "route-answer"
+                        | "binding-answer"
+                        | "expose-binding"
+                        | "remove-init-script"
                         | "unroute"
                         | "route"
                 )
@@ -108,9 +108,12 @@ impl ScriptCommands {
         };
         tokio::select! {
             biased;
-            ready=browser.wire.wait(|s|s.targets.iter().any(|t|t.routes.waiting(run)).then_some(()))=>{
+            ready=browser.wire.wait(|s|(s.calls.waiting(run) || s.targets.iter().any(|t|t.routes.waiting(run))).then_some(()))=>{
                 ready?;
-                let task=browser.wire.state(|s|s.targets.iter_mut().find_map(|t|t.routes.take(run,&t.info.id))).context("paused request disappeared")?;
+                let mut task=browser.wire.state(|s|s.calls.take(run).or_else(||s.targets.iter_mut().find_map(|t|t.routes.take(run,&t.info.id)))).context("paused browser callback disappeared")?;
+                if let Some(tab)=task["tab"].as_str(){
+                    task["realms"]=browser.realm_data(tab);
+                }
                 let key=Uuid::new_v4();
                 self.pending.insert(key,work);
                 Ok(json!({"browserId":browser.id,"tab":task["tab"],"callback":task,"continuation":key.to_string()}))

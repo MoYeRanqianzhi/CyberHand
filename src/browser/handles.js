@@ -44,6 +44,7 @@ function __chHandles() {
             if(v instanceof Date)return ["date",v.toISOString()]
             if(v instanceof URL)return ["url",v.href]
             if(v instanceof RegExp)return ["regexp",v.source,v.flags]
+            if(v instanceof Error)return ["error",v.name,v.message,v.stack]
             if(v instanceof Uint8Array)return ["bytes",Array.from(v)]
             if(seen.has(v))return ["link",seen.get(v)]
             seen.set(v,seen.size)
@@ -139,5 +140,9 @@ function __chHandles() {
             locator.evaluateAll=(fn,arg)=>evaluate(fn,arg,{target,all:true})
         }
     }
+    // The inverse direction of evaluate uses the same value graph.
+    // Opaque remote references remain local to their owning execution world.
+    attach.pack=pack
+    attach.decode=decode
     return attach
 }

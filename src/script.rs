@@ -119,6 +119,8 @@ impl Budget {
                             "keydown"
                                 | "mousedown"
                                 | "route-answer"
+                                | "binding-answer"
+                                | "expose-binding"
                                 | "resume-operation"
                                 | "abandon-operation"
                         )

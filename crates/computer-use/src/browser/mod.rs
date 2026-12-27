@@ -13,6 +13,7 @@
 //! # Ok(()) }
 //! ```
 mod actions;
+mod binding;
 mod callbacks;
 mod context;
 mod cookies;

@@ -92,9 +92,12 @@ def exercise(binary, root, origin, *options):
         # handler. The unrelated static route must survive that run.
         before = Page.visits.count("/entered")
         send("tools/call", {"name":"browser_run", "_meta":{"threadId":"a"}, "arguments":{
-            "code":"""await page.route("**/suspended",async route=>{
-                 await page.evaluate(()=>fetch("/entered").then(r=>r.text()))
-                 await page.waitForTimeout(20000)
+            "code":"""await page.exposeFunction("pauseCall",async()=>{
+                   await page.evaluate(()=>fetch("/entered").then(r=>r.text()))
+                   await page.waitForTimeout(20000)
+               })
+               await page.route("**/suspended",async route=>{
+                 await page.evaluate(()=>window.pauseCall())
                  await route.continue()
                })
                return await page.evaluate(()=>fetch("/suspended").then(r=>r.text()))"""}}, 7)
@@ -105,6 +108,7 @@ def exercise(binary, root, origin, *options):
         assert Page.visits.count("/entered") == before+1
         send("notifications/cancelled", {"requestId":7})
         assert [r["pattern"] for r in browser("route_list")["result"]] == ["**/mcp"]
+        assert browser("evaluate", function="()=>typeof window.pauseCall")["result"]=="undefined"
         assert browser("evaluate", function="()=>fetch('/suspended').then(r=>r.status)")["result"] == 200
         assert browser("evaluate", function="()=>fetch('/mcp').then(r=>r.text())")["result"] == "local-only"
         browser("verify_element_visible", role="button", accessibleName="Submit")

@@ -56,6 +56,7 @@ pub(super) struct State {
     pub owned: bool,
     pub defaults: HashMap<String, super::context::Defaults>,
     pub scripts: Vec<super::init::Registration>,
+    pub calls: super::binding::Calls,
     pub sequence: u64,
     pub traffic: super::network::Traffic,
     pub downloads: Vec<super::download::Item>,
@@ -94,6 +95,7 @@ impl State {
         let field = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_owned();
         self.sequence += 1;
         match method {
+            "Runtime.bindingCalled" => return self.binding_called(session, p),
             "Browser.downloadWillBegin" | "Browser.downloadProgress" => {
                 return self.download_event(method, p);
             }
@@ -201,6 +203,9 @@ impl State {
                     }
                 }
                 self.targets.retain(|t| !retired.contains(&t.session));
+                for sid in &retired {
+                    self.calls.destroyed(sid, None);
+                }
                 self.retire_scripts(&retired);
                 self.traffic.remove(&retired);
                 self.history
@@ -321,11 +326,14 @@ impl State {
                         return effects;
                     }
                     "Runtime.executionContextsCleared" => {
+                        self.calls.destroyed(session, None);
                         t.worlds.clear();
                         t.handles.clear(None);
                         return effects;
                     }
                     "Runtime.executionContextDestroyed" => {
+                        self.calls
+                            .destroyed(session, p["executionContextId"].as_i64());
                         t.worlds.retain(|_, id| p["executionContextId"] != *id);
                         t.handles.clear(p["executionContextId"].as_i64());
                         return effects;

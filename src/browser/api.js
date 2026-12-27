@@ -45,7 +45,7 @@ function __browserAPI(host) {
                     if(name!==undefined)resume.session=name
                     try{
                         const handler=handlers.get(row.callback.handler)
-                        if(!handler)throw new Error("The route handler is no longer active")
+                        if(!handler)throw new Error("The browser callback is no longer active")
                         await handler.invoke(row.callback)
                     }catch(error){
                         await host({...resume,action:"abandon-operation"})
@@ -94,6 +94,31 @@ function __browserAPI(host) {
             return state
         }
         function routing(owner,raw) {
+            async function expose(name,fn,source){
+                if(typeof fn!=="function")throw new TypeError("Expected a callback")
+                const {identifier}=await raw("expose-binding",{name})
+                handlers.set(identifier,{invoke:async item=>{
+                    const state=bind(item.tab,nativeContexts.get(item.context))
+                    state.tree.update(item.realms)
+                    const frame=state.tree.get(item.frame)
+                    const answer={ticket:item.ticket}
+                    try{
+                        if(!frame)throw new Error("The calling frame detached")
+                        const args=attachHandles.decode(item.args)
+                        if(!Array.isArray(args))throw new TypeError("Expected a binding argument list")
+                        const info={browserContext:state.page.context(),page:state.page,frame}
+                        const result=source?await fn(info,...args):await fn(...args)
+                        const packed=attachHandles.pack(result)
+                        if(packed.handles.length)throw new TypeError("Return a value from an exposed function")
+                        answer.arg=packed.arg
+                    }catch(error){answer.error=String(error?.message??error)}
+                    await raw("binding-answer",answer)
+                }})
+                let disposal
+                return {dispose:()=>disposal??=raw("remove-init-script",{identifier}).then(()=>{handlers.delete(identifier)})}
+            }
+            owner.exposeBinding=(name,fn)=>expose(name,fn,true)
+            owner.exposeFunction=(name,fn)=>expose(name,fn,false)
             owner.routeFromHAR=(har,opts)=>raw("route-from-har",typeof har==="string"?{...opts,filename:har}:{...opts,har})
             owner.route=async(match,fn,opts={})=>{
                 if(typeof fn!=="function")throw new TypeError("Expected a route handler")

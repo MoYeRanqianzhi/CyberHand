@@ -12,6 +12,7 @@
             case "big":return BigInt(v[1])
             case "number":return Number(v[1])
             case "regexp":return new RegExp(v[1],v[2])
+            case "error":return Object.assign(new Error(v[2]),{name:v[1],stack:v[3]})
             case "bytes":return Uint8Array.from(v[1])
             case "list":case "object":{
                 const result=v[0]==="list"?[]:{}

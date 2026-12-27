@@ -5,6 +5,7 @@
 use super::{
     Browser,
     actions::text,
+    binding::Binding,
     events::{Effect, State, Target},
 };
 use anyhow::{Result, ensure};
@@ -16,7 +17,8 @@ pub(super) const ADD: &str = "Page.addScriptToEvaluateOnNewDocument";
 const REMOVE: &str = "Page.removeScriptToEvaluateOnNewDocument";
 
 pub(super) struct Registration {
-    id: Uuid,
+    pub id: Uuid,
+    pub binding: Option<Binding>,
     context: String,
     tab: Option<String>,
     source: String,
@@ -24,32 +26,42 @@ pub(super) struct Registration {
 }
 
 impl Registration {
-    fn applies(&self, t: &Target, owner: &str) -> bool {
+    pub fn applies(&self, t: &Target, owner: &str) -> bool {
         !t.storage_document
             && matches!(t.info.kind.as_str(), "page" | "iframe")
             && self.context == t.info.context
             && self.tab.as_deref().is_none_or(|tab| tab == owner)
     }
     fn params(&self) -> Value {
-        json!({"source":self.source})
+        if self.binding.is_some() {
+            json!({"source":self.source,"runImmediately":true})
+        } else {
+            json!({"source":self.source})
+        }
     }
 }
 
 impl State {
     // The order in this list is also the order of installation in a
     // fresh renderer. Carry the public token separately from CDP data.
-    pub fn inherited_scripts(&self, session: &str) -> Vec<(Uuid, Value)> {
+    pub fn inherited_scripts(&self, session: &str) -> Vec<(Effect, Option<Uuid>)> {
         let Some(t) = self.find(session) else {
             return vec![];
         };
         let Some(owner) = self.page_owner(session) else {
             return vec![];
         };
-        self.scripts
-            .iter()
-            .filter(|r| r.applies(t, &owner))
-            .map(|r| (r.id, r.params()))
-            .collect()
+        let mut commands = Vec::new();
+        for r in self.scripts.iter().filter(|r| r.applies(t, &owner)) {
+            if let Some(binding) = &r.binding {
+                commands.push((
+                    (session.to_owned(), "Runtime.addBinding", binding.params()),
+                    None,
+                ));
+            }
+            commands.push(((session.to_owned(), ADD, r.params()), Some(r.id)));
+        }
+        commands
     }
 
     pub fn script_ready(&mut self, session: &str, id: Uuid, native: &str) -> Option<Effect> {
@@ -81,11 +93,37 @@ impl State {
         let Some(index) = self.scripts.iter().position(|r| r.id == id) else {
             return vec![];
         };
-        self.scripts
-            .remove(index)
-            .installed
-            .into_iter()
-            .map(|(session, native)| (session, REMOVE, json!({"identifier":native})))
+        let script = self.scripts.remove(index);
+        self.calls.remove(id);
+        let mut effects = Vec::new();
+        for (sid, native) in &script.installed {
+            effects.push((sid.clone(), REMOVE, json!({"identifier":native})));
+        }
+        if let Some(binding) = &script.binding {
+            for target in &self.targets {
+                if self
+                    .page_owner(&target.session)
+                    .is_some_and(|owner| script.applies(target, &owner))
+                {
+                    binding.cleanup(self, &target.session, &mut effects);
+                }
+            }
+        }
+        effects
+    }
+    pub fn release_bindings(&mut self, run: Option<Uuid>) -> Vec<Effect> {
+        let ids = self
+            .scripts
+            .iter()
+            .filter(|r| {
+                r.binding
+                    .as_ref()
+                    .is_some_and(|b| run.is_none_or(|id| id == b.run))
+            })
+            .map(|r| r.id)
+            .collect::<Vec<_>>();
+        ids.into_iter()
+            .flat_map(|id| self.remove_script(id))
             .collect()
     }
 }
@@ -99,9 +137,9 @@ struct Installing<'a> {
 impl Drop for Installing<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.id {
-            for (session, method, params) in self.browser.wire.state(|s| s.remove_script(id)) {
-                self.browser.wire.release(&session, method, params);
-            }
+            self.browser
+                .wire
+                .release_all(self.browser.wire.state(|s| s.remove_script(id)));
         }
     }
 }
@@ -122,9 +160,12 @@ impl Browser {
             let id = Uuid::parse_str(text(p, "identifier")?)?;
             let effects = self.wire.state(|s| -> Result<_> {
                 ensure!(
-                    s.scripts
-                        .iter()
-                        .any(|r| r.id == id && r.context == context && r.tab == target),
+                    s.scripts.iter().any(|r| r.id == id
+                        && r.context == context
+                        && r.tab == target
+                        && r.binding
+                            .as_ref()
+                            .is_none_or(|b| super::callbacks::run_id(p).ok() == Some(b.run))),
                     "unknown initialization script in this scope"
                 );
                 Ok(s.remove_script(id))
@@ -144,15 +185,38 @@ impl Browser {
             return Ok(Value::Null);
         }
         let id = Uuid::new_v4();
+        let binding = (p["action"] == "expose-binding")
+            .then(|| Binding::new(p))
+            .transpose()?;
+        let binding_params = binding.as_ref().map(Binding::params);
+        let source = if let Some(b) = &binding {
+            b.source()
+        } else {
+            text(p, "code")?.to_owned()
+        };
         let script = Registration {
             id,
             context,
             tab: target,
-            source: text(p, "code")?.to_owned(),
+            source,
+            binding,
             installed: HashMap::new(),
         };
         let params = script.params();
         let sessions = self.wire.state(|s| -> Result<_> {
+            if let Some(binding) = &script.binding {
+                ensure!(
+                    !s.scripts.iter().any(|other| other.context == script.context
+                        && (script.tab.is_none()
+                            || other.tab.is_none()
+                            || script.tab == other.tab)
+                        && other
+                            .binding
+                            .as_ref()
+                            .is_some_and(|b| b.name == binding.name)),
+                    "binding name already registered"
+                );
+            }
             ensure!(
                 s.scripts.len() < 128
                     && s.scripts.iter().map(|r| r.source.len()).sum::<usize>()
@@ -178,6 +242,11 @@ impl Browser {
             id: Some(id),
         };
         for session in sessions {
+            if let Some(params) = &binding_params {
+                self.wire
+                    .call(&session, "Runtime.addBinding", params.clone())
+                    .await?;
+            }
             let result = self.wire.install(&session, id, params.clone()).await;
             if !self.wire.state(|s| s.find(&session).is_some()) {
                 continue;
