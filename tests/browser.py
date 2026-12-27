@@ -157,6 +157,75 @@ class Page(BaseHTTPRequestHandler):
         pass
 
 
+def check_credentials(cli, root, tab):
+    """Only loopback and temporary test contexts participate in registration."""
+    cli("credentials-create", "localhost", "--options={\"signCount\":-1}", fail=True)
+    item=cli("credentials-create","localhost")["result"]
+    assert "privateKey" not in item and item["signCount"]==0
+    assert cli("credentials-get","localhost")["result"]==[item]
+    assert cli("credentials-get","example.invalid")["result"]==[]
+    cli("state-save","fixtures.json","--credentials")
+    exported=json.loads((root/"fixtures.json").read_bytes())
+    assert exported["credentials"][0]["privateKey"]
+    cli("credentials-delete",item["id"])
+    assert cli("credentials-get")["result"]==[]
+    result=cli("run-code",r"""async page=>{
+        const origin=(await page.evaluate(()=>location.origin)).replace("127.0.0.1","localhost")
+        const ctx=await browser.newContext({name:"virtual"})
+        const created=await ctx.credentials.create("localhost")
+        const first=await ctx.newPage(origin)
+        await ctx.credentials.install()
+        const second=await ctx.newPage(origin)
+        async function use(p,id) {
+            await p.bringToFront()
+            return p.evaluate(async id=>{
+                const credential=await navigator.credentials.get({publicKey:{
+                    rpId:"localhost",challenge:new Uint8Array(32),timeout:2000,userVerification:"required",
+                    allowCredentials:[{type:"public-key",id:Uint8Array.fromBase64(id,{alphabet:"base64url"})}]
+                }})
+                return [credential.id===id,new DataView(credential.response.authenticatorData).getUint32(33),credential.authenticatorAttachment]
+            },id)
+        }
+        const out=[await use(first,created.id),(await ctx.credentials.get())[0].signCount,await use(second,created.id)]
+        await first.bringToFront()
+        const reg=await first.evaluate(async()=>{
+            const result=await navigator.credentials.create({publicKey:{
+                rp:{name:"Local test",id:"localhost"},user:{id:new Uint8Array([7,8,9]),name:"demo",displayName:"Demo"},
+                challenge:new Uint8Array(32),pubKeyCredParams:[{type:"public-key",alg:-7}],
+                authenticatorSelection:{residentKey:"required",userVerification:"required"},timeout:2500
+            }})
+            return result.id
+        })
+        out.push((await ctx.credentials.get({id:reg}))[0]?.userHandle)
+        out.push(await use(second,reg))
+        const saved=await ctx.storageState()
+        if("credentials" in saved)throw Error("Unexpected credentials in default state")
+        const state=await ctx.storageState({credentials:true})
+        out.push(state.credentials.length,state.credentials.map(i=>i.signCount).sort())
+        const other=await browser.newContext({name:"copy",storageState:state})
+        out.push((await other.credentials.get()).length)
+        const fresh=await other.newPage(origin)
+        out.push(await use(fresh,reg))
+        const popup=first.waitForEvent("popup",{timeout:4000})
+        await first.evaluate(()=>{window.open("/registered")})
+        const child=await popup
+        await child.waitForLoadState()
+        out.push(await use(child,created.id))
+        await ctx.credentials.delete(reg)
+        out.push((await ctx.credentials.get()).length,(await other.credentials.get()).length)
+        await other.credentials.delete(reg)
+        const copy=await other.credentials.create("localhost",state.credentials.find(item=>item.id===reg))
+        out.push(copy.id===reg,copy.signCount)
+        await ctx.close()
+        await other.close()
+        return out
+    }""")["result"]
+    assert result==[[True,1,"platform"],1,[True,2,"platform"],"BwgJ",[True,2,"platform"],
+                    2,[2,2],2,[True,3,"platform"],[True,3,"platform"],1,2,True,2],result
+    cli("tab-select",tab)
+    print("Virtual registration, counters, filtering, popup, state copies and deletion passed.")
+
+
 def check_clock(cli, first):
     """Exercise one timeline across live and future document realms."""
     assert cli("clock-status")["result"] is None
@@ -439,6 +508,7 @@ def check(folder, binary, server):
         a = cli(*open_args, "--webmcp")
         check_coverage(cli, root, a["tab"])
         check_clock(cli, a["tab"])
+        check_credentials(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
         cursor = cli("event-cursor")["result"]
         cli("eval", "console.log('cursor-check')")
@@ -1360,6 +1430,7 @@ def check(folder, binary, server):
         assert len(cli("list")["sessions"]) == 1
         cli("close")
         cli(*open_args, "--profile=shared")
+        cli("credentials-install", fail=True)
         cli("localstorage-set", "token", "retained")
         cli(*open_args, "--profile=shared", owner="beta", fail=True)
         cli("close")

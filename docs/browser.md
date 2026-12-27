@@ -81,6 +81,27 @@ ch browser -s docs close
 - `--config=文件` 直接接收预设的内容，外层无需 `presets`。配置中的相对路径按所在文件的目录解析。命令行参数中的路径按当前工作目录解析。可在 `launchOptions.executablePath` 指定浏览器路径。
 - 登录态、HAR、网络日志和页面内容可能含有凭据。预设中的登录态会提供给能够选用该预设的调用者。请保管好配置目录和导出文件，避免把密钥放在命令行、控制者名称或模型消息中。
 
+### 虚拟 WebAuthn 测试
+
+仅在 CyberHand 启动的临时隔离浏览器中可用。持久目录、外部调试连接和扩展均拒绝此操作。用 `context.credentials.create("localhost")` 生成 P-256 测试凭据。调用 `install()` 前，页面仍使用原生环境。安装后，当前上下文的标签和后续弹窗使用虚拟认证器，注册测试通行密钥时应将对应页面置于前台。
+
+```js
+const ctx = await browser.newContext()
+const fixture = await ctx.credentials.create("localhost")
+await ctx.credentials.install()
+const state = await ctx.storageState({credentials: true})
+const copy = await browser.newContext({storageState: state})
+await ctx.credentials.delete(fixture.id)
+const matches = await copy.credentials.get({rpId: "localhost", id: fixture.id})
+await ctx.close()
+await copy.close()
+return matches.length
+```
+
+恢复包含 `credentials` 的状态会自动安装虚拟认证器。每个上下文最多保留 128 个测试凭据。计数取自浏览器的签名结果，在 Chrome for Testing 159 中达到 4294967295 后会回到 0，与参考测试要求保持最大值的行为有差异。
+
+CLI 可使用 `credentials-create localhost`、`credentials-install`、`credentials-get [域名]` 和 `credentials-delete ID`。MCP 用 `browser_credentials` 和对应的 `operation`。普通凭据命令只返回公开字段。脚本内的完整对象和显式 `state-save FILE --credentials` 导出包含测试私钥，请妥善保管，避免打印或提交。
+
 ## 接入已打开的标签
 
 ```sh

@@ -421,6 +421,7 @@ impl Host {
     // group, overlap public retrieval and file reads, but order mutations
     // against other file access, including path aliases and directory reads.
     pub(super) async fn dispatch(&mut self, mut calls: &[ToolCall]) -> Result<Vec<Result<Output>>> {
+        let original = calls;
         let mut results = Vec::with_capacity(calls.len());
         // One response can address the same physical desktop through
         // several pointers. A fresh model turn can reassess a failure,
@@ -441,6 +442,13 @@ impl Host {
                 results.push(Box::pin(self.script(&calls[0], input_blocked.clone())).await);
                 self.check()?;
                 calls = &calls[1..];
+            }
+        }
+        for (call, out) in original.iter().zip(&mut results) {
+            if matches!(call.name.as_str(), "browser" | "run")
+                && let Ok(output) = out
+            {
+                crate::browser::redact_fixtures(&mut output.data);
             }
         }
         Ok(results)

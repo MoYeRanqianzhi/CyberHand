@@ -317,6 +317,7 @@ mod tests {
         assert_eq!(first.title().await?, "Granted");
         use crate::browser::ClockAction;
         first.clock(ClockAction::PauseAt(1100)).await?;
+        assert!(browser.credentials(None).is_err());
         assert_eq!(first.evaluate("Date.now()").await?, 1100);
         assert!(
             browser

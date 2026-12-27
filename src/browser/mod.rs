@@ -24,6 +24,22 @@ mod profile;
 mod request;
 mod review;
 
+// Storage exports and scripts need full virtual fixtures internally.
+// Omit their private portion when delivering a structured result to a
+// model. Explicitly written storage files keep the complete fixture.
+pub(crate) fn redact_fixtures(value: &mut Value) {
+    match value {
+        Value::Object(obj) => {
+            if obj.contains_key("rpId") && obj.contains_key("userHandle") {
+                obj.remove("privateKey");
+            }
+            obj.values_mut().for_each(redact_fixtures)
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_fixtures),
+        _ => {}
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Controller {
     key: String,

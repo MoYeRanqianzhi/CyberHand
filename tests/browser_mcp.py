@@ -91,6 +91,20 @@ def exercise(binary, root, origin, *options):
         second = browser("navigate", "b", url=origin+"/other")
         assert (main["browserId"] != second["browserId"]
                 and main["controller"] != second["controller"])
+        assert "browser_credentials" in names
+        fixture = browser("credentials", operation="create", rpId="localhost")["result"]
+        assert "privateKey" not in fixture and fixture["publicKey"] and fixture["signCount"] == 0
+        browser("credentials", operation="install")
+        assert browser("credentials", "b", operation="get")["result"] == []
+        browser("credentials", "b", operation="delete", id=fixture["id"], browserId=main["browserId"], fail=True)
+        public = browser("run",code="return await page.context().credentials.get()")["result"]
+        assert public == [fixture]
+        if "--browser-root" in options:
+            browser("storage_state",credentials=True,filename="fixtures.json")
+            exported=json.loads((root/"workspace"/"fixtures.json").read_bytes())
+            assert exported["credentials"][0]["privateKey"]
+        browser("credentials",operation="delete",id=fixture["id"])
+        assert browser("credentials",operation="get")["result"]==[]
         assert "browser_clock" in names
         browser("clock", operation="pauseAt", time="2010-01-01T00:00:00Z")
         browser("clock", operation="pauseAt", time=100, browserId=second["browserId"], fail=True)

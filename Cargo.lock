@@ -987,6 +987,7 @@ dependencies = [
  "kbvm",
  "libaom-sys",
  "memmap2",
+ "p256",
  "psl",
  "regex",
  "reis",

@@ -38,6 +38,7 @@ pub(super) struct Target {
     pub handles: super::handles::Handles,
     pub cache: super::snapshot::Cache,
     pub coverage: super::coverage::Coverage,
+    pub authenticator: Option<super::credentials::Replica>,
     pub input: super::input::Input,
     pub settings: super::settings::Settings,
     pub video: Option<super::video::Video>,
@@ -62,6 +63,7 @@ pub(super) struct State {
     pub targets: Vec<Target>,
     pub owned: bool,
     pub defaults: HashMap<String, super::context::Defaults>,
+    pub credentials: HashMap<String, super::credentials::Store>,
     pub scripts: Vec<super::init::Registration>,
     pub clock_busy: std::collections::HashSet<(String, Option<String>)>,
     pub calls: super::binding::Calls,
@@ -105,6 +107,11 @@ impl State {
         let field = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_owned();
         self.sequence += 1;
         match method {
+            // Virtual test keys must never enter the journal, traffic
+            // log, ordinary event stream or tracing history.
+            name if name.starts_with("WebAuthn.") => {
+                return self.credential_event(session, name, p);
+            }
             "Page.screencastFrame" => {
                 if let Some(t) = self.targets.iter_mut().find(|t| t.session == session) {
                     t.screencast(p);
@@ -176,6 +183,7 @@ impl State {
                     handles: Default::default(),
                     cache: Default::default(),
                     coverage: Default::default(),
+                    authenticator: None,
                     input: Default::default(),
                     settings: Default::default(),
                     video: None,
@@ -219,16 +227,22 @@ impl State {
                 // A newly opened window can synchronously block its
                 // opener until the initial renderer resumes, even when
                 // the attachment did not report a paused debugger.
-                if p["waitingForDebugger"] == true || info["openerId"].is_string() {
-                    enable("Runtime.runIfWaitingForDebugger", json!({}));
+                let resume = p["waitingForDebugger"] == true || info["openerId"].is_string();
+                let deferred = self
+                    .credentials
+                    .get(&target.info.context)
+                    .is_some_and(|store| target.inherit_credentials(store, resume, &mut effects));
+                if resume && !deferred {
+                    effects.push((sid.clone(), "Runtime.runIfWaitingForDebugger", json!({})));
                 }
                 // Separate from Network.enable so a paused target can
                 // start before the browser allocates durable payloads.
                 if kind == "page" {
-                    enable(
+                    effects.push((
+                        sid.clone(),
                         "Network.configureDurableMessages",
                         json!({"maxTotalBufferSize":16<<20,"maxResourceBufferSize":4<<20}),
-                    );
+                    ));
                 }
             }
             "Target.detachedFromTarget" => {

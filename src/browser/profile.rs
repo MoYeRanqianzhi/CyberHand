@@ -332,6 +332,18 @@ impl Profile {
     // a previous sign-in or undo dynamic context changes.
     pub async fn configure(&self, browser: &mut Browser, name: Option<&str>) -> Result<()> {
         let ctx = &self.context;
+        // Named contexts can use their virtual fixtures before any page
+        // exists. Load once so deleting a fixture before newPage sticks.
+        if name.is_some()
+            && let Some(entries) = ctx["storageState"].get("credentials")
+        {
+            Box::pin(
+                browser
+                    .credentials(name)?
+                    .restore(serde_json::from_value(entries.clone())?),
+            )
+            .await?;
+        }
         let mut operations = Vec::new();
         if let Some(view) = ctx.get("viewport").filter(|v| !v.is_null()) {
             operations.push(json!({"action":"resize","width":view["width"],"height":view["height"],"deviceScaleFactor":ctx["deviceScaleFactor"],
@@ -411,6 +423,7 @@ impl Profile {
             if let Some(value) = self.context.get(field) {
                 let mut data = value.clone();
                 if cookies_seeded && field == "storageState" {
+                    data.as_object_mut().unwrap().remove("credentials");
                     data["cookies"] = json!([])
                 }
                 Box::pin(browser.execute(json!({"action":action,(param):data}))).await?;

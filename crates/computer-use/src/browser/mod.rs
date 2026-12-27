@@ -20,6 +20,7 @@ mod clock;
 mod context;
 mod cookies;
 mod coverage;
+mod credentials;
 mod download;
 mod events;
 mod extension;
@@ -49,6 +50,7 @@ pub use coverage::{
     CoverageKind, CoverageOptions, CoverageReport, ExecutionCount, FunctionCoverage,
     ScriptCoverage, StyleCoverage, UsedRange,
 };
+pub use credentials::{CredentialOptions, VirtualCredential, VirtualCredentials};
 pub use download::Download;
 pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};
@@ -309,6 +311,7 @@ impl Browser {
         self.wire.state(|s| {
             s.forget_downloads(id);
             s.defaults.remove(id);
+            s.credentials.remove(id);
             s.forget_scripts(id);
             s.traces.remove(id);
         });

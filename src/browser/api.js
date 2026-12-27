@@ -256,6 +256,12 @@ function __browserAPI(host) {
                 _options:options
             }
             ctx.clock=clock(wide)
+            ctx.credentials={
+                async install(){await wide("credentials-install",{})},
+                create:(rpId,options={})=>wide("credentials-create",{rpId,options}),
+                get:({rpId,id}={})=>wide("credentials-get",{rpId,id}),
+                async delete(id){await wide("credentials-delete",{id})}
+            }
             ctx.request=__chRequestContext(wide,ctx)
             // Keep the tracing scope even when the last tab has closed
             // or when start() precedes the first page in this context.

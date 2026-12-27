@@ -175,6 +175,7 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
     let mut pending = HashMap::<u64, Response>::new();
     let mut scripts = HashMap::<u64, (String, Uuid)>::new();
     let mut sources = HashMap::<u64, super::coverage::Source>::new();
+    let mut authenticators = HashMap::<u64, String>::new();
     // Unsolicited attachments do not have a waiting caller. Track
     // initialization replies here so a first navigation can wait for
     // installation without blocking the reader on its own response.
@@ -213,6 +214,11 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                 };
                 let mut data: Value = serde_json::from_str(&text).context("invalid browser message")?;
                 if let Some(id) = data["id"].as_u64() {
+                    if let Some(session)=authenticators.remove(&id){
+                        let effects=state.lock().unwrap().credential_reply(&session,&data);
+                        commands.extend(effects.into_iter().map(|(sid,method,params)|(message(&sid,method,params),None,None)));
+                        update.send_modify(|v| *v=v.wrapping_add(1));
+                    }
                     if let Some(source)=sources.remove(&id) {
                         source.complete(&mut state.lock().unwrap(),&mut data);
                         update.send_modify(|v| *v=v.wrapping_add(1));
@@ -252,6 +258,7 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                     }
                     let effects=shared.event(data);
                     if detaching {
+                        authenticators.retain(|_,sid|shared.find(sid).is_some());
                         sources.retain(|_,source|shared.find(&source.session).is_some());
                         initializing.retain(|_,(sid,_)|shared.find(sid).is_some());
                         scripts.retain(|_,(sid,_)|shared.find(sid).is_some());
@@ -278,6 +285,13 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
             continue;
         }
         for (mut command, reply, script) in commands {
+            if reply.is_none()
+                && command["method"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("WebAuthn."))
+            {
+                authenticators.insert(sequence, command["sessionId"].as_str().unwrap().to_owned());
+            }
             // Never deliver a queued input after its owner was cancelled.
             if let Some(reply) = reply {
                 if reply.is_closed() {

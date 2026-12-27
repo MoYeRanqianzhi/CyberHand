@@ -496,7 +496,11 @@ impl Browser {
                 "target", "url", "button", "key", "frameId", "worker", "x", "y", "width", "height",
                 "state", "timeout",
             ] {
-                if let Some(v) = p.get(key) {
+                // A storage import may contain private test fixtures,
+                // cookies and per-origin state. Only log named states.
+                if let Some(v) = p.get(key)
+                    && (key != "state" || v.is_string())
+                {
                     params[key] = v.clone()
                 }
             }

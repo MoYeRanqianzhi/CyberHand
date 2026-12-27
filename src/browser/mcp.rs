@@ -402,7 +402,13 @@ const TOOLS: &[Spec] = &[
         "storage_state",
         "Export cookies and storage",
         "",
-        "filename indexedDB sessionStorage",
+        "filename indexedDB sessionStorage credentials",
+    ),
+    (
+        "credentials",
+        "Manage synthetic WebAuthn fixtures in an isolated test browser. Returns public fields only.",
+        "operation",
+        "rpId id",
     ),
     (
         "highlight",
@@ -513,6 +519,7 @@ fn property(key: &str) -> Value {
         | "interactive"
         | "boxes"
         | "indexedDB"
+        | "credentials"
         | "sessionStorage"
         | "httpOnly"
         | "secure"
@@ -545,6 +552,7 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
             (
                 k.to_owned(),
                 match (spec.0, k) {
+                    ("credentials", "operation") => json!({"type":"string","enum":["install","create","get","delete"]}),
                     ("clock", "operation") => json!({"type":"string","enum":["install","pauseAt","resume","setFixedTime","setSystemTime","runFor","fastForward","status","reset"]}),
                     ("clock", "time" | "ticks") => json!({"type":["number","string"]}),
                     ("coverage_start" | "coverage_stop", "kind") => {
@@ -598,6 +606,16 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
         |p: &mut Value, key: &str| p.as_object_mut().unwrap().remove(key).unwrap_or_default();
     let mut action = name.replace('_', "-");
     match name {
+        "credentials" => {
+            action = match take(&mut p, "operation").as_str() {
+                Some("install") => "credentials-install",
+                Some("create") => "credentials-create",
+                Some("get") => "credentials-get",
+                Some("delete") => "credentials-delete",
+                _ => bail!("unknown virtual credential operation"),
+            }
+            .into()
+        }
         "clock" => {
             let operation = take(&mut p, "operation");
             action = match operation.as_str() {
@@ -1139,6 +1157,7 @@ impl Gateway {
 
     pub async fn content(&self, owner: &Controller, name: &str, p: Value) -> Value {
         let result = self.execute(owner, name, p).await.and_then(|mut row| {
+            super::redact_fixtures(&mut row["result"]);
             let mut blocks = Vec::new();
             if matches!(name, "take_screenshot" | "annotate") && row["result"]["base64"].is_string()
             {

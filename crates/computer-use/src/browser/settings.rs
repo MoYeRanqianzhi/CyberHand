@@ -282,9 +282,16 @@ impl Page<'_> {
             }
             origins.insert(origin, entry);
         }
-        Ok(
-            json!({"cookies":self.cookies(&json!({})).await?,"origins":origins.into_values().collect::<Vec<_>>()}),
-        )
+        let mut state = json!({"cookies":self.cookies(&json!({})).await?,"origins":origins.into_values().collect::<Vec<_>>()});
+        if p["credentials"] == true {
+            state["credentials"] = json!(
+                self.browser
+                    .virtual_credentials(context)?
+                    .get(None, None)
+                    .await?
+            );
+        }
+        Ok(state)
     }
 
     async fn database(&self, restore: Option<&Value>) -> Result<Value> {
@@ -337,6 +344,12 @@ impl Page<'_> {
                     text(pair, "value")?;
                 }
             }
+        }
+        if let Some(entries) = state.get("credentials") {
+            self.browser
+                .virtual_credentials(context.clone())?
+                .restore(serde_json::from_value(entries.clone())?)
+                .await?;
         }
         self.set_cookies(cookies).await?;
         for entry in origins {

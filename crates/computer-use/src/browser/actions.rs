@@ -66,6 +66,9 @@ impl Browser {
             .transpose()?;
         let mut tab = selected.unwrap_or(&self.selected).to_owned();
         let result = match action.as_str() {
+            name if name.starts_with("credentials-") => {
+                Box::pin(self.credential_command(&tab, name, &request)).await?
+            }
             name if name.starts_with("clock-") => timeout(
                 duration(&request),
                 Box::pin(self.clock_command(&tab, &request)),

@@ -70,8 +70,9 @@ Network      requests [--filter=REGEX] [--static] [--all]  request INDEX  websoc
              route-list  unroute [PATTERN]  --resource-type=fetch  --times=N
              har-start  har-stop [FILE]  har-save [FILE]  route-from-har FILE
              open --webmcp  webmcp-list  webmcp-call NAME --params=JSON [--frame=ID]
-Storage      state-save [FILE]  state-load FILE  cookie-list|get|set|delete|clear
+Storage      state-save [FILE] [--credentials]  state-load FILE  cookie-list|get|set|delete|clear
              localstorage-list|get|set|delete|clear  sessionstorage-list|get|set|delete|clear
+WebAuthn     credentials-install  credentials-create RP  credentials-get [RP]  credentials-delete ID
 Emulation    resize WIDTH HEIGHT  set-color-scheme  set-media  set-reduced-motion
              set-forced-colors  set-contrast  network-state-set online|offline
 
@@ -201,6 +202,8 @@ fn positionals(action: &str) -> &'static [&'static str] {
     match action {
         "open" | "goto" | "tab-new" | "wait-for-url" => &["url"],
         "coverage-start" => &["kind"],
+        "credentials-create" | "credentials-get" => &["rpId"],
+        "credentials-delete" => &["id"],
         "coverage-stop" => &["kind", "filename"],
         "clock-install" | "clock-pause-at" | "clock-set-fixed-time" | "clock-set-system-time" => {
             &["time"]
@@ -341,6 +344,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "step"
                     | "json"
             );
+            let boolean = boolean || (key == "credentials" && action == "state-save");
             if key == "json" && action != "call" && v.is_none() {
                 continue;
             }
@@ -704,6 +708,9 @@ impl Args {
                 .flatten()
         });
         deliver(&mut out, path.as_deref(), &action, base64)?;
+        if action.starts_with("credentials-") {
+            super::redact_fixtures(&mut out["result"]);
+        }
         if raw {
             let value = out.get("result").unwrap_or(&out);
             if let Some(text) = value.as_str() {

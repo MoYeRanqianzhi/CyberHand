@@ -92,7 +92,7 @@ pub(super) struct Process {
     #[cfg(windows)]
     _job: crate::windows_job::Group,
     _lock: File,
-    _temporary: Option<TempDir>,
+    pub(super) temporary: Option<TempDir>,
 }
 
 // Browsers receive the user's desktop and OS settings, never the API keys
@@ -235,7 +235,7 @@ impl Launch {
                 .context("tracking browser process tree")?,
             child,
             _lock: lock,
-            _temporary: temporary,
+            temporary,
         };
         let url = timeout(Duration::from_secs(20), async {
             loop {
