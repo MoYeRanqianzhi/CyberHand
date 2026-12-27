@@ -112,6 +112,19 @@ return {title: await preview.title(), tab: preview.id()}
 
 在 Harness 的动态工作流中，使用 `w.browser`、`w.page` 或 `w.tools.browser`。工作流结束后会清理它创建的浏览器。使用外层 `browser` 会操作外层会话。
 
+### 录制和回放
+
+在需要演示的标签上执行 `recording-start`，操作页面后用 `recording-read` 检查步骤。用 `recording-stop` 获取页面函数，或指定一个新文件保存。录制会忽略网页合成的点击，浏览器接收的自动化输入也会被录入。脚本中的 `page.recording.start()`、`read()`、`stop()` 也使用这一机制，脚本启动的录制最迟在该次运行结束时释放。
+
+```sh
+ch browser recording-start
+ch browser recording-read
+ch browser recording-stop replay.js
+ch browser run-code --filename=replay.js --arg-file=inputs.json
+```
+
+导出结果的 `inputs` 列出需要补充的参数名。识别为密码、验证码的输入、上传文件和部分带敏感参数的网址会用占位符代替。按参数名准备 JSON 对象，例如 `{"secret1":"测试值"}`。没有参数时可省略 `--arg-file`。参数不全时回放会在执行操作前报错。普通表单、网址和元素文字仍可能含有隐私信息，分享或回放前应检查代码。若 `truncated` 为真，请分段录制。回放会实际操作网页。
+
 ### 框架、Worker 和页面回调
 
 按元素定位框架时使用 `page.frameLocator("iframe").getByRole("button")`。需要操作整个文档时，用 `page.frame("名称")`、`page.frame({url: /checkout/})` 或 `page.frames()`。同一个框架跨源导航后仍可使用，原文档的元素句柄会失效。`page.workers()` 列出页面的专用 Worker。创建事件可能早于 Worker 脚本的执行，需要等待应用自己的就绪信号。

@@ -124,6 +124,7 @@ impl Budget {
                                 | "binding-answer"
                                 | "expose-binding"
                                 | "route-websocket"
+                                | "recording-start"
                                 | "resume-operation"
                                 | "abandon-operation"
                         )

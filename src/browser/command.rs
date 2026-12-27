@@ -43,11 +43,12 @@ Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              upload PATH... [--target=SELECTOR]  drop TARGET --path=FILE
              downloads  download ID  download-save ID FILE  download-cancel ID  download-delete ID
              event-cursor  events --after=N  wait-for-event EVENT [--after=N]
+             recording-start  recording-read  recording-stop [FILE]
              dialog  dialog-accept [TEXT]  dialog-dismiss  highlight  hide-highlight
              press KEY  keydown KEY  keyup KEY  type TEXT  insert-text TEXT
              mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
 Scripting    eval EXPRESSION  eval FUNCTION TARGET  wait-for TEXT  wait-for-url URL
-             run-code 'async page => await page.title()' or run-code --filename=task.js
+             run-code 'async page => await page.title()' or run-code --filename=task.js [--arg-file=inputs.json]
 Network      requests [--filter=REGEX] [--static] [--all]  request INDEX  websockets
              request-headers  request-body  response-headers  response-body
              console [debug|info|warning|error]  page-errors  --all  --clear
@@ -385,6 +386,14 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
 
 pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
     let action = p["action"].as_str().context("missing action")?.to_owned();
+    if let Some(path) = p["argFile"].as_str() {
+        ensure!(
+            action == "run-code" && p.get("arg").is_none(),
+            "use --arg-file or --arg with run-code"
+        );
+        p["arg"] = serde_json::from_slice(&read(path)?)?;
+        p.as_object_mut().unwrap().remove("argFile");
+    }
     if let Some(config) = p["config"].as_str().map(str::to_owned) {
         p["configuration"] = configuration(&config)?;
         p["configName"] = json!(config);
@@ -461,10 +470,14 @@ pub(crate) fn deliver(
     {
         return Ok(());
     }
-    let mime = out["result"]["mime"]
-        .as_str()
-        .unwrap_or("application/json")
-        .to_owned();
+    let mime = if action == "recording-stop" {
+        "text/javascript".to_owned()
+    } else {
+        out["result"]["mime"]
+            .as_str()
+            .unwrap_or("application/json")
+            .to_owned()
+    };
     let suffix = match mime.as_str() {
         "image/png" => ".png",
         "image/jpeg" => ".jpg",
@@ -474,10 +487,17 @@ pub(crate) fn deliver(
         "video/webm" => ".webm",
         "application/zip" => ".zip",
         "application/json" => ".json",
+        "text/javascript" => ".js",
         _ => ".bin",
     };
     let bytes = if let Some(data) = data {
         STANDARD.decode(data)?
+    } else if action == "recording-stop" {
+        out["result"]["code"]
+            .as_str()
+            .context("missing recorded code")?
+            .as_bytes()
+            .to_vec()
     } else if let Some(value) = out["result"].as_str() {
         value.as_bytes().to_vec()
     } else {
@@ -500,7 +520,13 @@ pub(crate) fn deliver(
     } else {
         file.keep()?.1
     };
-    out["result"] = json!({"path":dest,"bytes":bytes.len(),"mime":mime});
+    let mut receipt = json!({"path":dest,"bytes":bytes.len(),"mime":mime});
+    if action == "recording-stop" {
+        for key in ["inputs", "actions", "truncated"] {
+            receipt[key] = out["result"][key].take();
+        }
+    }
+    out["result"] = receipt;
     Ok(())
 }
 
@@ -542,7 +568,7 @@ impl Args {
                 .context("run-code needs a page function")?;
             let mut program = crate::script::Script::new(
                 format!(
-                    "const initial=await browser.info();return await ({code}\n)(browser.page(initial.selected))"
+                    "const initial=await browser.info();return await ({code}\n)(browser.page(initial.selected),args)"
                 ),
                 p["arg"].clone(),
                 vec!["browser"],

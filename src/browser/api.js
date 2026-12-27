@@ -361,6 +361,8 @@ function __browserAPI(host) {
                 waitForURL:(url,opts)=>run("wait-for-url",{...opts,url:pattern(url)}),
                 waitForLoadState:(state="load",opts)=>run("wait-for-load-state",{...opts,state}),
                 requestGC:()=>run("request-gc"),dragAndDrop:(from,to,opts)=>page.locator(from).dragTo(to,opts),
+                recording:{start:()=>run("recording-start"),read:()=>run("recording-read"),
+                    stop:opts=>run("recording-stop",opts)},
                 keyboard:{
                     press:(key,opts)=>run("press",{...opts,key}),down:key=>run("keydown",{key}),up:key=>run("keyup",{key}),
                     type:(text,opts)=>run("type",{...opts,text}),insertText:text=>run("insert-text",{text})

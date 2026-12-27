@@ -66,7 +66,19 @@ def exercise(binary, root, origin, *options):
         main = browser("navigate", url=origin+"/main")
         assert main["snapshot"]["nodes"]
         field = next(n["ref"] for n in main["snapshot"]["nodes"] if n.get("name") == "Message")
+        browser("start_recording")
         browser("type", target=field, text="one")
+        preview=browser("read_recording")["result"]
+        assert '.fill("one")' in preview["code"],preview
+        browser("stop_recording",filename="../unsafe.js",fail=True)
+        if "--browser-root" in options:
+            saved=browser("stop_recording",filename="recorded.js")["result"]
+            assert (root/"workspace"/"recorded.js").read_text(encoding="utf-8")==preview["code"]
+            assert saved["inputs"]==[]
+        else:
+            browser("stop_recording",filename="recorded.js",fail=True)
+            assert browser("stop_recording")["result"]==preview
+        assert browser("run_code_unsafe",code="async (page, inputs)=>inputs.v",args={"v":7})["result"]==7
         assert browser("evaluate", function="()=>document.querySelector('input').value")["result"] == "one"
         second = browser("navigate", "b", url=origin+"/other")
         assert (main["browserId"] != second["browserId"]

@@ -7,6 +7,7 @@ use super::{
     actions::text,
     binding::Binding,
     events::{Effect, State, Target},
+    record::Recording,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ const REMOVE: &str = "Page.removeScriptToEvaluateOnNewDocument";
 pub(super) struct Registration {
     pub id: Uuid,
     pub binding: Option<Binding>,
+    recording: Option<Recording>,
     context: String,
     tab: Option<String>,
     source: String,
@@ -26,6 +28,17 @@ pub(super) struct Registration {
 }
 
 impl Registration {
+    pub fn recorder(&mut self, tab: &str) -> Option<&mut Recording> {
+        self.recording
+            .as_mut()
+            .filter(|_| self.tab.as_deref() == Some(tab))
+    }
+    fn binding_params(&self) -> Option<Value> {
+        self.binding
+            .as_ref()
+            .map(Binding::params)
+            .or_else(|| self.recording.as_ref().map(Recording::params))
+    }
     pub fn applies(&self, t: &Target, owner: &str) -> bool {
         !t.storage_document
             && matches!(t.info.kind.as_str(), "page" | "iframe")
@@ -33,7 +46,9 @@ impl Registration {
             && self.tab.as_deref().is_none_or(|tab| tab == owner)
     }
     fn params(&self) -> Value {
-        if self.binding.is_some() {
+        if self.recording.is_some() {
+            json!({"source":self.source,"runImmediately":true,"worldName":super::record::WORLD})
+        } else if self.binding.is_some() {
             json!({"source":self.source,"runImmediately":true})
         } else {
             json!({"source":self.source})
@@ -53,11 +68,8 @@ impl State {
         };
         let mut commands = Vec::new();
         for r in self.scripts.iter().filter(|r| r.applies(t, &owner)) {
-            if let Some(binding) = &r.binding {
-                commands.push((
-                    (session.to_owned(), "Runtime.addBinding", binding.params()),
-                    None,
-                ));
+            if let Some(params) = r.binding_params() {
+                commands.push(((session.to_owned(), "Runtime.addBinding", params), None));
             }
             commands.push(((session.to_owned(), ADD, r.params()), Some(r.id)));
         }
@@ -109,6 +121,16 @@ impl State {
                 }
             }
         }
+        if let Some(recorder) = &script.recording {
+            for target in &self.targets {
+                if self
+                    .page_owner(&target.session)
+                    .is_some_and(|owner| script.applies(target, &owner))
+                {
+                    recorder.cleanup(target, &mut effects);
+                }
+            }
+        }
         effects
     }
     pub fn release_bindings(&mut self, run: Option<Uuid>) -> Vec<Effect> {
@@ -119,6 +141,10 @@ impl State {
                 r.binding
                     .as_ref()
                     .is_some_and(|b| run.is_none_or(|id| id == b.run))
+                    || r.recording
+                        .as_ref()
+                        .and_then(|r| r.run)
+                        .is_some_and(|owner| run.is_none_or(|id| id == owner))
             })
             .map(|r| r.id)
             .collect::<Vec<_>>();
@@ -133,6 +159,23 @@ impl State {
 struct Installing<'a> {
     browser: &'a Browser,
     id: Option<Uuid>,
+}
+
+// Disposing removes the registration from State before contacting the
+// renderers. If the caller disappears partway through, the remaining
+// teardown still belongs to those sessions, including the pending call.
+struct Disposing<'a> {
+    browser: &'a Browser,
+    pending: Vec<Effect>,
+}
+
+impl Drop for Disposing<'_> {
+    fn drop(&mut self) {
+        self.pending.reverse();
+        self.browser
+            .wire
+            .release_all(std::mem::take(&mut self.pending));
+    }
 }
 impl Drop for Installing<'_> {
     fn drop(&mut self) {
@@ -156,13 +199,35 @@ impl Browser {
             self.page(Some(tab))?.context_id()?
         };
         let target = (!wide).then(|| tab.to_owned());
-        if p["action"] == "remove-init-script" {
-            let id = Uuid::parse_str(text(p, "identifier")?)?;
+        let recording = p["action"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("recording-"));
+        ensure!(!recording || !wide, "record one tab at a time");
+        if p["action"] == "recording-read"
+            || p["action"] == "recording-stop"
+            || p["action"] == "remove-init-script"
+        {
+            let (id, output) = if recording {
+                self.wire
+                    .state(|s| {
+                        s.scripts
+                            .iter()
+                            .filter(|r| r.tab == target)
+                            .find_map(|r| r.recording.as_ref().map(|rec| (r.id, rec.output())))
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("this tab is not recording"))?
+            } else {
+                (Uuid::parse_str(text(p, "identifier")?)?, Value::Null)
+            };
+            if p["action"] == "recording-read" {
+                return Ok(output);
+            }
             let effects = self.wire.state(|s| -> Result<_> {
                 ensure!(
                     s.scripts.iter().any(|r| r.id == id
                         && r.context == context
                         && r.tab == target
+                        && r.recording.is_some() == recording
                         && r.binding
                             .as_ref()
                             .is_none_or(|b| super::callbacks::run_id(p).ok() == Some(b.run))),
@@ -170,26 +235,41 @@ impl Browser {
                 );
                 Ok(s.remove_script(id))
             })?;
+            let mut cleanup = Disposing {
+                browser: self,
+                pending: effects,
+            };
+            cleanup.pending.reverse();
             let mut first = None;
-            for (session, method, params) in effects {
-                if let Err(e) = self.wire.call(&session, method, params).await
-                    && self.wire.state(|s| s.find(&session).is_some())
+            while let Some((session, method, params)) = cleanup.pending.last() {
+                if let Err(e) = self.wire.call(session, method, params.clone()).await
+                    && self.wire.state(|s| s.find(session).is_some())
                     && first.is_none()
                 {
                     first = Some(e);
                 }
+                cleanup.pending.pop();
             }
             if let Some(e) = first {
                 return Err(e);
             }
-            return Ok(Value::Null);
+            return Ok(output);
         }
         let id = Uuid::new_v4();
         let binding = (p["action"] == "expose-binding" || p["action"] == "route-websocket")
             .then(|| Binding::new(p))
             .transpose()?;
-        let binding_params = binding.as_ref().map(Binding::params);
-        let source = if let Some(b) = &binding {
+        let recording = if recording {
+            Some(Recording::new(
+                &self.page(Some(tab))?.attached(|t| t.info.url.clone())?,
+                super::callbacks::run_id(p).ok(),
+            ))
+        } else {
+            None
+        };
+        let source = if let Some(rec) = &recording {
+            rec.source()
+        } else if let Some(b) = &binding {
             b.source()
         } else {
             text(p, "code")?.to_owned()
@@ -200,10 +280,20 @@ impl Browser {
             tab: target,
             source,
             binding,
+            recording,
             installed: HashMap::new(),
         };
         let params = script.params();
+        let binding_params = script.binding_params();
         let sessions = self.wire.state(|s| -> Result<_> {
+            if script.recording.is_some() {
+                ensure!(
+                    !s.scripts
+                        .iter()
+                        .any(|r| r.tab == script.tab && r.recording.is_some()),
+                    "this tab already has an active recording"
+                )
+            }
             if let Some(binding) = &script.binding {
                 ensure!(
                     !s.scripts.iter().any(|other| other.context == script.context

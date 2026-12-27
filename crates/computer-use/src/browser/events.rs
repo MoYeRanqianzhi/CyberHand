@@ -33,6 +33,7 @@ pub(super) struct Target {
     pub loaded: bool,
     pub ready: bool,
     pub worlds: HashMap<String, i64>,
+    pub record_worlds: HashMap<i64, String>,
     pub sockets: std::collections::HashSet<String>,
     pub handles: super::handles::Handles,
     pub cache: super::snapshot::Cache,
@@ -96,6 +97,14 @@ impl State {
         let field = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_owned();
         self.sequence += 1;
         match method {
+            "Runtime.bindingCalled"
+                if p["name"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("__ch_record_")) =>
+            {
+                self.record_action(session, p);
+                return effects;
+            }
             "Runtime.bindingCalled" => return self.binding_called(session, p),
             "Browser.downloadWillBegin" | "Browser.downloadProgress" => {
                 return self.download_event(method, p);
@@ -139,6 +148,7 @@ impl State {
                     loaded: false,
                     ready: false,
                     worlds: HashMap::new(),
+                    record_worlds: Default::default(),
                     sockets: Default::default(),
                     handles: Default::default(),
                     cache: Default::default(),
@@ -274,6 +284,12 @@ impl State {
                         t.loader = frame["loaderId"].as_str().map(str::to_owned);
                         t.cache = Default::default();
                         t.info.url = field(frame, "url");
+                        if t.info.kind == "page"
+                            && let Some(recorder) =
+                                self.scripts.iter_mut().find_map(|s| s.recorder(&t.info.id))
+                        {
+                            recorder.navigate(&t.info.url)
+                        }
                         if let Ok(url) = url::Url::parse(&t.info.url) {
                             let origin = url.origin().ascii_serialization();
                             if let Some(identifier) = t.settings.session_scripts.remove(&origin) {
@@ -315,6 +331,11 @@ impl State {
                     }
                     "Runtime.executionContextCreated" => {
                         let c = &p["context"];
+                        if c["name"] == super::record::WORLD
+                            && let Some(id) = c["id"].as_i64()
+                        {
+                            t.record_worlds.insert(id, field(&c["auxData"], "frameId"));
+                        }
                         if (c["auxData"]["isDefault"] == true || t.info.kind.contains("worker"))
                             && let Some(id) = c["id"].as_i64()
                         {
@@ -330,6 +351,7 @@ impl State {
                     "Runtime.executionContextsCleared" => {
                         self.calls.destroyed(session, None);
                         t.worlds.clear();
+                        t.record_worlds.clear();
                         t.handles.clear(None);
                         return effects;
                     }
@@ -337,6 +359,8 @@ impl State {
                         self.calls
                             .destroyed(session, p["executionContextId"].as_i64());
                         t.worlds.retain(|_, id| p["executionContextId"] != *id);
+                        t.record_worlds
+                            .retain(|id, _| p["executionContextId"] != *id);
                         t.handles.clear(p["executionContextId"].as_i64());
                         return effects;
                     }

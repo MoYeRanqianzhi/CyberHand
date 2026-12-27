@@ -43,6 +43,24 @@ const TOOLS: &[Spec] = &[
     ),
     ("sessions", "List this conversation's browsers", "", ""),
     (
+        "start_recording",
+        "Record trusted user actions in this tab until stopped",
+        "",
+        "",
+    ),
+    (
+        "stop_recording",
+        "Return the recorded page function and required input names",
+        "",
+        "filename",
+    ),
+    (
+        "read_recording",
+        "Review actions without stopping the recording",
+        "",
+        "",
+    ),
+    (
         "event_cursor",
         "Remember this position before triggering an event",
         "",
@@ -170,7 +188,7 @@ const TOOLS: &[Spec] = &[
         "run_code_unsafe",
         "Run a page function in the embedded interpreter. No shell or Node APIs.",
         "",
-        "code filename",
+        "code filename args",
     ),
     (
         "run",
@@ -460,6 +478,9 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
             action = format!("tab-{verb}");
         }
         "navigate" => action = "goto".into(),
+        "start_recording" => action = "recording-start".into(),
+        "stop_recording" => action = "recording-stop".into(),
+        "read_recording" => action = "recording-read".into(),
         "navigate_back" => action = "go-back".into(),
         "navigate_forward" => action = "go-forward".into(),
         "type" => {
@@ -698,6 +719,7 @@ impl Gateway {
                         | "route-from-har"
                         | "video-stop"
                         | "tracing-stop"
+                        | "recording-stop"
                         | "download-save"
                 );
         let (mut p, transfer, out) = if needs_files {
@@ -779,7 +801,7 @@ impl Gateway {
         };
         let code = if wrapped {
             format!(
-                "const initial=await browser.info();return await ({code}\n)(browser.page(initial.selected))"
+                "const initial=await browser.info();return await ({code}\n)(browser.page(initial.selected),args)"
             )
         } else {
             code

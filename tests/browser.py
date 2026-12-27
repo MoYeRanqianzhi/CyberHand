@@ -124,6 +124,11 @@ class Page(BaseHTTPRequestHandler):
             <script>window.first=[innerWidth,localStorage.getItem('token')]
                     window.early=window.seed||null</script>
             <input aria-label="Message"><button>Submit</button>"""
+        if self.path == "/recorder":
+            data += f"""<input type=password id=secret><input type=checkbox id=box>
+                <select id=choice><option>A</option><option>B</option></select>
+                <iframe name=other src="http://localhost:{self.server.server_port}/child"></iframe>
+                <script>window.count=0;document.querySelector('button').onclick=()=>window.count++</script>""".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(data)))
@@ -734,6 +739,47 @@ def check(folder, binary, server):
         }""")["result"]
         assert rules==["context-1","page","context-2","Local only","context-3","Local only"],rules
         print("Shared context rule limits, precedence, cross-scope fallback and unroute passed.")
+        cli("goto","/recorder")
+        cli("recording-start")
+        cli("recording-start",fail=True)
+        cli("run-code", r"""async page=>{
+            await page.getByLabel("Message").pressSequentially("Snow — 42")
+            await page.getByRole("button").click()
+            await page.evaluate(()=>document.querySelector("button").click())
+            await page.locator("#secret").fill("hidden-password")
+            await page.locator("#box").check()
+            await page.locator("#choice").press("ArrowDown")
+            await page.locator("#choice").press("Enter")
+            await page.frameLocator("iframe").getByLabel("Message").fill("child input")
+            const other=await page.context().newPage("/separate")
+            await other.getByLabel("Message").fill("separate input")
+            await other.close()
+            await page.bringToFront()
+        }""")
+        preview=cli("recording-read")["result"]
+        assert preview["inputs"]==["secret1"] and preview["actions"]==7,preview
+        assert "hidden-password" not in preview["code"] and "separate input" not in preview["code"]
+        saved=cli("recording-stop","recorded.js")["result"]
+        assert not saved["truncated"] and saved["inputs"]==preview["inputs"]
+        assert (root/"recorded.js").read_text(encoding="utf-8")==preview["code"]
+        cli("recording-read",fail=True)
+        cli("tab-new","/clean","--isolated-context=replay")
+        cli("run-code","--filename=recorded.js",fail=True)
+        assert cli("url")["result"]==origin+"/clean"
+        (root/"params.json").write_text('{"secret1":"replacement"}',encoding="utf-8")
+        cli("run-code","--filename=recorded.js","--arg-file=params.json")
+        replay=cli("run-code", """async page=>[
+            await page.getByLabel("Message").inputValue(),await page.evaluate(()=>window.count),
+            await page.locator("#secret").inputValue(),await page.locator("#box").isChecked(),
+            await page.locator("#choice").inputValue(),await page.frameLocator("iframe").getByLabel("Message").inputValue()
+        ]""")["result"]
+        assert replay==["Snow — 42",1,"replacement",True,"B","child input"],replay
+        cli("context-close","replay")
+        cli("tab-select",a["tab"])
+        cli("run-code",'async page=>{await page.recording.start();throw new Error("interrupted")}',fail=True)
+        cli("recording-read",fail=True)
+        cli("goto","/first")
+        print("Recorded trusted actions replayed in a fresh context with substituted secrets.")
         simple = cli("""await expect(page).toHaveTitle("Local only")
             const buttons = await page.getByRole("button").allTextContents()
             return [buttons, await page.evaluate(()=>window.first[0])]""", entry="run")

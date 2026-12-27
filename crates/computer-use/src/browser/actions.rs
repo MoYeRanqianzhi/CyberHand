@@ -62,7 +62,8 @@ impl Browser {
                 Box::pin(self.context_storage(&tab, &action, &request)).await?
             }
             "binding-answer" => Box::pin(self.answer_binding(&request)).await?,
-            "route-websocket" | "expose-binding" | "add-init-script" | "remove-init-script" => {
+            "recording-start" | "recording-stop" | "recording-read" | "route-websocket"
+            | "expose-binding" | "add-init-script" | "remove-init-script" => {
                 Box::pin(self.init_script(&tab, &request)).await?
             }
             "resize"

@@ -100,6 +100,7 @@ pub(crate) fn prepare(
                     | "route-from-har"
                     | "download-save"
                     | "tracing-stop"
+                    | "recording-stop"
                     | "video-stop"
             )
         })

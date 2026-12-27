@@ -28,6 +28,7 @@ mod locator;
 mod network;
 mod observe;
 mod realm;
+mod record;
 mod request;
 mod route;
 mod settings;
