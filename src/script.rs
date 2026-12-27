@@ -474,6 +474,39 @@ impl Script {
                 ];
                 if browser {
                     globals.push(("__chDelay", functions.delay(None, None)));
+                    // Only installed channels are discoverable. Repeated
+                    // synchronous executablePath calls in a script must
+                    // not cause repeated directory scans on the host.
+                    let installed = std::sync::OnceLock::new();
+                    globals.push((
+                        "__chBrowserExecutable",
+                        HostFunction::new(move |args, _| {
+                            use cyberhand_computer_use::browser::Engine;
+                            let [HostValue::String(engine)] = args.as_slice() else {
+                                return HostValue::Undefined;
+                            };
+                            let Some(index) = (match engine.as_str() {
+                                Some("chromium") => Some(0),
+                                Some("firefox") => Some(1),
+                                Some("webkit") => Some(2),
+                                _ => None,
+                            }) else {
+                                return HostValue::Undefined;
+                            };
+                            let paths = installed.get_or_init(|| {
+                                [Engine::Chromium, Engine::Firefox, Engine::WebKit].map(|channel| {
+                                    channel
+                                        .executable()
+                                        .ok()
+                                        .and_then(|path| path.into_os_string().into_string().ok())
+                                })
+                            });
+                            paths[index]
+                                .clone()
+                                .map_or(HostValue::Undefined, HostValue::from)
+                        })
+                        .into(),
+                    ));
                     // Send only names at startup. Materialize the chosen
                     // data locally, without opening a browser, touching
                     // disk or sharing a JS object between workflows.

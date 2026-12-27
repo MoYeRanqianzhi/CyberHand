@@ -81,7 +81,6 @@ impl Profile {
         if !direct {
             for key in [
                 "executable",
-                "executablePath",
                 "profile",
                 "userDataDir",
                 "extensions",
@@ -168,19 +167,60 @@ impl Profile {
             .or_else(|| defaults["browser"].get("isolated"))
             .map(|v| v.as_bool().context("isolated must be a boolean"))
             .transpose()?;
-        let profile = if let Some(dir) = find("profile")
+        let configured_dir = find("profile")
             .or_else(|| find("userDataDir"))
-            .or_else(|| defaults["browser"].get("userDataDir"))
+            .or_else(|| defaults["browser"].get("userDataDir"));
+        // An empty name requests a disposable persistent context. A
+        // non-empty name is scoped to the controller, engine and preset
+        // even when each script chose a fresh session name. Only the
+        // host's catalog may resolve a name to an arbitrary directory.
+        let key = p
+            .get("profileKey")
+            .map(|value| {
+                let key = value.as_str().context("expected a profile name")?;
+                ensure!(
+                    p["action"] == "open" && key.len() <= 256 && !key.chars().any(char::is_control),
+                    "invalid persistent profile name"
+                );
+                Ok::<_, anyhow::Error>(key)
+            })
+            .transpose()?;
+        let profile = if key == Some("") {
+            ensure!(
+                configured_dir.is_none()
+                    && option("persistent") != Some(&json!(true))
+                    && isolated != Some(false),
+                "temporary data conflicts with a persistent preset"
+            );
+            None
+        } else if let Some(dir) = configured_dir {
+            let path = read_path(dir)?;
+            ensure!(
+                key.is_none_or(|v| Some(v) == p["preset"].as_str() || Path::new(v) == path),
+                "profile name must match its configured preset or directory"
+            );
+            Some(path)
+        } else if key.is_some()
+            || option("persistent") == Some(&json!(true))
+            || isolated == Some(false)
         {
-            Some(read_path(dir)?)
-        } else if option("persistent") == Some(&json!(true)) || isolated == Some(false) {
             ensure!(
                 direct || p.get("isolated").is_none(),
                 "persistent data requires explicit host configuration"
             );
             // Two named environments can be opened in turn using the
             // same logical session. Keep their saved sign-ins separate.
-            let mut scope = format!("{}\0{name}", owner.key);
+            let mut scope = if let Some(key) = key {
+                ensure!(
+                    !key.trim().is_empty()
+                        && !key.contains(['/', '\\', ':'])
+                        && !matches!(key, "." | ".."),
+                    "use a profile name or configure userDataDir in a trusted preset"
+                );
+                format!("named\0{}\0{}\0{key}", owner.key, json!(browser))
+            } else {
+                format!("{}\0{name}", owner.key)
+            };
             if let Some(preset) = p["preset"].as_str() {
                 scope.push('\0');
                 scope.push_str(preset);
@@ -200,6 +240,30 @@ impl Profile {
             isolated != Some(true) || profile.is_none(),
             "isolated conflicts with a persistent profile"
         );
+        let mut executable = if direct {
+            find("executable").or_else(|| find("executablePath"))
+        } else {
+            defaults
+                .get("executable")
+                .or_else(|| defaults.get("executablePath"))
+                .or_else(|| launch_options.get("executable"))
+                .or_else(|| launch_options.get("executablePath"))
+        }
+        .map(read_path)
+        .transpose()?;
+        if !direct && let Some(path) = p.get("executablePath") {
+            // Never launch the supplied string. It can only confirm a
+            // channel selected by the host or the browser preset.
+            let expected = match executable.take() {
+                Some(v) => v,
+                None => browser.executable()?,
+            };
+            ensure!(
+                path.as_str() == expected.to_str() && expected.to_str().is_some(),
+                "executablePath requires explicit host configuration"
+            );
+            executable = Some(expected);
+        }
         let launch = Launch {
             browser,
             webmcp: find("webmcp") == Some(&Value::Bool(true))
@@ -207,10 +271,7 @@ impl Profile {
                     .as_array()
                     .is_some_and(|flags| flags.iter().any(|arg| arg == "--enable-features=WebMCP")),
             profile,
-            executable: find("executable")
-                .or_else(|| find("executablePath"))
-                .map(read_path)
-                .transpose()?,
+            executable,
             headed: find("headed")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| find("headless") == Some(&json!(false))),
@@ -312,6 +373,11 @@ impl Profile {
         );
         if p["action"] != "attach" && context.get("viewport").is_none() {
             context["viewport"] = json!({"width":1280,"height":720});
+        }
+        if p["action"] == "open"
+            && let Some(video) = p.pointer("/options/recordVideo")
+        {
+            context["recordVideo"] = video.clone();
         }
         let profile = Self {
             launch,
@@ -540,6 +606,42 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_names_are_isolated_from_sessions_and_other_controllers() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let first = Controller::new("harness", "A");
+        let second = Controller::new("harness", "B");
+        let profile =
+            |owner: &Controller, session: &str, request: &Value| -> Result<Option<PathBuf>> {
+                Ok(
+                    Profile::parse(home.path(), owner, session, request, Access::Tool)?
+                        .launch
+                        .profile,
+                )
+            };
+        let mut request = json!({"action":"open","profileKey":"pay"});
+        let path = profile(&first, "one", &request)?;
+        assert!(path.as_ref().unwrap().starts_with(home.path()));
+        assert_eq!(path, profile(&first, "two", &request)?);
+        assert_ne!(path, profile(&second, "one", &request)?);
+        request["browser"] = json!("msedge");
+        assert_ne!(path, profile(&first, "one", &request)?);
+        request["profileKey"] = json!("");
+        assert!(profile(&first, "one", &request)?.is_none());
+        request["userDataDir"] = json!(home.path());
+        assert!(profile(&first, "one", &request).is_err());
+        let dir = home.path().join("approved");
+        let catalog = json!({"presets":{"payments":{"userDataDir":dir}}});
+        std::fs::write(home.path().join("browser.jsonc"), catalog.to_string())?;
+        let mut request = json!({"action":"open","profileKey":"payments","preset":"payments"});
+        assert_eq!(profile(&first, "one", &request)?, Some(dir.clone()));
+        request["profileKey"] = json!(dir);
+        assert_eq!(profile(&second, "two", &request)?, Some(dir));
+        request["profileKey"] = json!("wrong");
+        assert!(profile(&first, "one", &request).is_err());
+        Ok(())
+    }
 
     #[test]
     fn device_layers_replace_geometry_without_changing_other_options() -> Result<()> {

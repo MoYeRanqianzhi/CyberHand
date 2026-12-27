@@ -386,8 +386,12 @@ function __browserAPI(host,delay=__chDelay) {
             const ctx = {
                 name:key, browser:()=>api,isClosed:()=>closed,
                 pages:()=>members().map(s=>s.page),
+                // Chromium retired background pages in favor of
+                // extension service workers. Keep the legacy query.
+                backgroundPages:()=>[],
                 serviceWorkers:()=>Array.from(new Map(members().flatMap(s=>s.tree.workers("service_worker")).map(w=>[w.id(),w])).values()),
                 async newPage(url) {
+                    if(ctx._ownedPage)throw new Error("Please use browser.newContext() for multi-page scripts")
                     const params={}
                     if (key !== undefined) params.context = key
                     if(closed)throw new Error("Browser context was closed")
@@ -663,7 +667,12 @@ function __browserAPI(host,delay=__chDelay) {
                 title:()=>run("title"),url:()=>frame?.url??state.url, currentURL:()=>run("url"),
                 content:()=>run("content"),setContent:(html,opts)=>run("set-content",{...opts,html}),
                 reload:opts=>navigate("reload",opts),goBack:opts=>navigate("go-back",opts),goForward:opts=>navigate("go-forward",opts),
-                close:()=>run("tab-close"),isClosed:()=>state.closed,
+                async close(){
+                    if(state.closed)return
+                    const owner=page.context()
+                    if(owner._ownedPage===page)return owner.close()
+                    await run("tab-close")
+                },isClosed:()=>state.closed,
                 pause:()=>run("pause"),
                 async pickLocator(opts){return portableLocator(await run("pick-locator",{...opts,attribute:testIdAttribute}))},
                 async cancelPickLocator(){await run("cancel-pick-locator")},
@@ -906,7 +915,13 @@ function __browserAPI(host,delay=__chDelay) {
             },
             async newPage(options={}) {
                 if (typeof options==="string") return context().newPage(options)
-                return (await api.newContext(options)).newPage()
+                // This shorthand creates a single-use context. Closing
+                // its page must release its storage, routes and video.
+                const ctx=await api.newContext(options)
+                try{
+                    ctx._ownedPage=await ctx.newPage()
+                    return ctx._ownedPage
+                }catch(error){await ctx.close();throw error}
             },
             contexts:()=>Array.from(contexts.values()),context,
             async pages(){await api.info();return Array.from(pages.values(),s=>s.page)},
@@ -917,10 +932,33 @@ function __browserAPI(host,delay=__chDelay) {
         sessions.set(name,api)
         return api
     }
-    const engine=browser=>({
-        name:()=>browser,
-        launch:(options={})=>session(options.session || autoName("launch")).open({...options,browser})
-    })
+    function engine(browser) {
+        function launch(options={}){
+            const channel=options.channel??browser
+            if(channel!==browser && !(browser==="chromium" && ["chrome","msedge","edge"].includes(channel)))
+                throw new Error("Invalid channel for "+browser)
+            return session(options.session || autoName("launch")).open({...options,browser:channel})
+        }
+        return {
+            name:()=>browser,
+            executablePath(){
+                const path=__chBrowserExecutable(browser)
+                if(!path)throw new Error("No installed "+browser+" browser found. Configure a browser preset.")
+                return path
+            },
+            launch,
+            async launchPersistentContext(userDataDir,options={}){
+                if(typeof userDataDir!=="string")throw new TypeError("Expected a profile name or empty string")
+                const {recordHar,recordVideo,...settings}=options
+                const instance=await launch({...settings,profileKey:userDataDir,options:{recordVideo}})
+                const ctx=instance.context(undefined,options)
+                try{
+                    if(recordHar)await ctx._startHar(recordHar.path,recordHar,"context")
+                }catch(error){await instance.close();throw error}
+                return ctx
+            }
+        }
+    }
     const engines={chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit")}
     const browser=session()
     return {browser,page:browser.page(),request:__chRequestFactory(host),...engines,expect:__chExpect(delay,host),selectors,devices}

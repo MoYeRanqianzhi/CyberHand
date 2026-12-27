@@ -222,7 +222,7 @@ pub(crate) fn prepare(
             parent["storageState"] = read_state(root, access, path)?;
         }
     }
-    if action == "context-new"
+    if matches!(action.as_str(), "context-new" | "open")
         && let Some(dir) = p.pointer_mut("/options/recordVideo/dir")
     {
         let name = dir.as_str().context("expected a video directory")?;

@@ -3429,6 +3429,65 @@ def check_picker(cli, tab):
     print("Trusted picker, cancellation, replacement, contexts and cross-origin navigation passed.")
 
 
+def check_persistent_context(cli, root, config, engine):
+    """A session ID can change without changing the controller's data directory."""
+    (root/"home").mkdir(exist_ok=True)
+    (root/"home"/"browser.jsonc").write_text(json.dumps({"presets":{"qa":config}}),encoding="utf8")
+    script=r"""async p=>{
+        const engine=({chromium,firefox,webkit})["ENGINE"]
+        const opts={preset:"qa",viewport:{width:648,height:352}}
+        const ctx=await engine.launchPersistentContext("qa-store",opts)
+        const b=ctx.browser()
+        const page=ctx.pages()[0]
+        await page.goto("/first")
+        const start=await page.evaluate(()=>{const before=localStorage.getItem("stamp");localStorage.setItem("stamp","saved");return [innerWidth,before]})
+        let conflict=false
+        try{await engine.launchPersistentContext("qa-store",opts)}catch(e){conflict=e.message.includes("in use")}
+        const first=[b.id(),b.browserType().name(),b.contexts().length,ctx===page.context(),b.contexts()[0]===ctx,ctx.backgroundPages().length]
+        await ctx.close()
+        const second=await engine.launchPersistentContext("qa-store",opts)
+        const name=second.browser().id()
+        const next=await second.pages()[0]
+        await next.goto("/first")
+        const stored=await next.evaluate(()=>localStorage.getItem("stamp"))
+        await second.close()
+        const empty=await engine.launchPersistentContext("",opts)
+        const fresh=empty.pages()[0]
+        await fresh.goto("/first")
+        const isolated=await fresh.evaluate(()=>localStorage.getItem("stamp"))
+        await empty.close()
+        return [start,first,conflict,ctx.isClosed(),page.isClosed(),b.isConnected(),name!==first[0],stored,isolated]
+    }""".replace("ENGINE",engine)
+    r=cli("run-code",script)["result"]
+    assert r[0]==[648,None] and r[1][1:]==[engine,1,True,True,0],r
+    assert r[2:]==[True,True,True,False,True,"saved",None],r
+    script=r"""async page=>{
+        const engine=({chromium,firefox,webkit})["ENGINE"]
+        const instance=await engine.launch({preset:"qa"})
+        const before=instance.contexts().length
+        const p=await instance.newPage({viewport:{width:600,height:472}})
+        const ctx=p.context()
+        const events=[]
+        ctx.on("close",()=>events.push("context"))
+        p.on("close",()=>events.push("page"))
+        let blocked=false
+        try{await ctx.newPage()}catch(e){blocked=e.message.includes("multi-page")}
+        const length=instance.contexts().length
+        await p.close()
+        await p.close()
+        const state=[before,length,instance.contexts().length,p.isClosed(),ctx.isClosed(),events,blocked]
+        await instance.close()
+        return state
+    }""".replace("ENGINE",engine)
+    r=cli("run-code",script)["result"]
+    assert r==[0,1,0,True,True,["page","context"],True],r
+    denied=cli("run-code",'async p=>await '+engine+'.launch({preset:"qa",executablePath:"bad"})',fail=True)
+    assert "explicit host configuration" in denied["error"],denied
+    denied=cli("run-code",'async p=>await '+engine+'.launchPersistentContext("../outside",{preset:"qa"})',fail=True)
+    assert "profile name" in denied["error"],denied
+    print("Reusable named profiles, temporary contexts, instance replacement, exclusive access and page-owned cleanup passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -3471,6 +3530,7 @@ def check(folder, binary, server, engine=None):
             check_aria_snapshots(cli)
             check_normalize(cli, a["tab"])
             check_picker(cli, a["tab"])
+            check_persistent_context(cli, root, config, engine or "chromium")
             check_screenshots(cli, root, engine or "chromium")
             check_file_assertions(cli, root)
             check_selector_engines(cli, root)
@@ -3552,6 +3612,7 @@ def check(folder, binary, server, engine=None):
         check_aria_snapshots(cli)
         check_normalize(cli, a["tab"])
         check_picker(cli, a["tab"])
+        check_persistent_context(cli, root, config, engine or "chromium")
         check_screenshots(cli, root, engine or "chromium")
         check_file_assertions(cli, root)
         check_selector_engines(cli, root)

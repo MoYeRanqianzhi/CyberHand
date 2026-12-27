@@ -46,7 +46,7 @@ impl Engine {
 
     // Use only an existing, versioned browser installation. Stock Firefox
     // and arbitrary copies of Safari do not expose these inspector pipes.
-    fn inspector_executable(self, headed: bool) -> Result<PathBuf> {
+    fn cached_executable(self, headed: bool) -> Option<PathBuf> {
         #[cfg(windows)]
         let _ = headed;
         #[cfg(windows)]
@@ -67,44 +67,49 @@ impl Engine {
                 "minibrowser-wpe/bin/MiniBrowser"
             },
         );
-        let (prefix, relative) = if self == Self::Firefox {
-            ("firefox-", firefox)
-        } else {
-            ("webkit-", webkit)
+        let (prefix, relative) = match self {
+            Self::Firefox => ("firefox-", firefox),
+            Self::WebKit => ("webkit-", webkit),
+            #[cfg(windows)]
+            Self::Chromium => ("chromium-", "chrome-win64/chrome.exe"),
+            #[cfg(target_os = "linux")]
+            Self::Chromium => ("chromium-", "chrome-linux64/chrome"),
+            _ => return None,
         };
         let root = env::var_os("PLAYWRIGHT_BROWSERS_PATH")
             .map(PathBuf::from)
             .or_else(|| cache.map(|p| p.join("ms-playwright")));
-        root.filter(|root| root.is_absolute())
-            .and_then(|root| {
-                fs::read_dir(root)
-                    .ok()?
-                    .flatten()
-                    .filter_map(|entry| {
-                        let revision = entry
-                            .file_name()
-                            .to_str()?
-                            .strip_prefix(prefix)?
-                            .parse::<u32>()
-                            .ok()?;
-                        let path = entry.path().join(relative);
-                        path.is_file().then_some((revision, path))
-                    })
-                    .max_by_key(|(n, _)| *n)
-                    .map(|(_, path)| path)
-            })
-            .with_context(|| {
-                format!(
-                    "no installed {self:?} inspector build, provide an absolute executable path"
-                )
-            })
+        root.filter(|root| root.is_absolute()).and_then(|root| {
+            fs::read_dir(root)
+                .ok()?
+                .flatten()
+                .filter_map(|entry| {
+                    let revision = entry
+                        .file_name()
+                        .to_str()?
+                        .strip_prefix(prefix)?
+                        .parse::<u32>()
+                        .ok()?;
+                    let path = entry.path().join(relative);
+                    path.is_file().then_some((revision, path))
+                })
+                .max_by_key(|(n, _)| *n)
+                .map(|(_, path)| path)
+        })
     }
 
     /// Locate an installed target even in a standalone process with no
     /// PATH. Browser selection never downloads or installs an application.
     pub fn executable(self) -> Result<PathBuf> {
+        self.executable_for(false)
+    }
+
+    fn executable_for(self, headed: bool) -> Result<PathBuf> {
+        if let Some(path) = self.cached_executable(headed) {
+            return Ok(path);
+        }
         if self.inspector() {
-            return self.inspector_executable(false);
+            bail!("no installed {self:?} inspector build, provide an absolute executable path")
         }
         #[cfg(windows)]
         let paths: Vec<_> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
@@ -317,8 +322,7 @@ impl Launch {
     pub(super) async fn start(&self) -> Result<(Process, Endpoint)> {
         let exe = match &self.executable {
             Some(exe) => exe.clone(),
-            None if self.browser.inspector() => self.browser.inspector_executable(self.headed)?,
-            None => self.browser.executable()?,
+            None => self.browser.executable_for(self.headed)?,
         };
         let temporary = self
             .profile

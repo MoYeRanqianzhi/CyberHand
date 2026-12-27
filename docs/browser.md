@@ -98,6 +98,27 @@ ch browser -s docs close
 - `--config=文件` 直接接收预设的内容，外层无需 `presets`。配置中的相对路径按所在文件的目录解析。命令行参数中的路径按当前工作目录解析。可在 `launchOptions.executablePath` 指定浏览器路径。
 - 登录态、HAR、网络日志和页面内容可能含有凭据。预设中的登录态会提供给能够选用该预设的调用者。请保管好配置目录和导出文件，避免把密钥放在命令行、控制者名称或模型消息中。
 
+### 在脚本中复用浏览器资料
+
+`chromium`、`firefox` 和 `webkit` 都提供 `launchPersistentContext()`。关闭返回的上下文会关闭这次启动的浏览器。每次启动的实例 UUID 都不同。
+
+```js
+const ctx = await chromium.launchPersistentContext("orders", {preset: "shop"})
+try {
+    const tab = ctx.pages()[0] ?? await ctx.newPage()
+    await tab.goto("/orders")
+    return await tab.title()
+} finally {
+    await ctx.close()
+}
+```
+
+将示例中的 `shop` 换成已配置 `baseURL` 的预设。首个参数传空字符串时使用临时目录。传普通名称时，Rust 按控制者、浏览器类型、预设和名称分配独立目录。同一控制者的后续脚本可以换会话名重开。显式声明 `isolated: true` 的预设不能用于保存资料。
+
+脚本需要指定实际路径时，请先在可信预设中配置 `userDataDir`，首个参数传这个预设名或相同的绝对路径。脚本不能自行选择宿主的其他目录或可执行文件。`chromium.executablePath()` 等方法返回宿主发现的已安装浏览器路径，找不到安装时会报错。
+
+`browser.newPage()` 为单个新页面创建独立上下文，关闭该页也会释放上下文。要让多个标签共享资料，先调用 `browser.newContext()`，再用该上下文的 `newPage()` 创建各个标签。
+
 ### 设备预设
 
 `ch browser devices` 列出 207 个内置名称，无需安装或启动浏览器。设备数据来自 `microsoft/playwright` 的 `e37c015` 版本，来源与许可见 [LICENSE.devices](../crates/computer-use/LICENSE.devices)。设备只定义环境，每次启动仍有独立的浏览器身份和数据。设备中的 `defaultBrowserType` 是建议值，引擎由启动参数决定。
