@@ -27,7 +27,7 @@ pub(super) fn tool() -> Tool {
                 "browserId":{"type":"string"},"tab":{"type":"string"},"browser":{"type":"string"},
                 "preset":{"type":"string"},"extension":{"enum":["cyberhand","playwright"]},
                 "url":{"type":"string"},"target":{"type":"string"},"text":{"type":"string"},"key":{"type":"string"},
-                "query":{"type":"string"},"code":{"type":"string"},"since":{"type":"string"},
+                "query":{"type":"string"},"code":{"type":"string"},"since":{"type":"string"},"name":{"type":"string"},
                 "filename":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},
                 "params":{"type":"object","description":"Extra action fields, e.g. depth, interactive, context, waitUntil, timeout, fullPage, state or options."}
             }
@@ -41,7 +41,9 @@ fn prepare(
     mut p: Value,
 ) -> Result<(Value, Option<tempfile::TempDir>, Option<PathBuf>)> {
     let obj = p.as_object_mut().context("expected a browser request")?;
-    if let Some(params) = obj.remove("params") {
+    if obj.get("action").is_none_or(|v| v != "webmcp-call")
+        && let Some(params) = obj.remove("params")
+    {
         for (name, value) in params.as_object().context("params must be an object")? {
             ensure!(
                 name != "action" && !obj.contains_key(name),
@@ -84,6 +86,9 @@ fn prepare(
                     | "pdf"
                     | "state-save"
                     | "state-load"
+                    | "har-stop"
+                    | "har-save"
+                    | "route-from-har"
                     | "download-save"
                     | "tracing-stop"
                     | "video-stop"
@@ -92,10 +97,14 @@ fn prepare(
     });
     if let Some(name) = name {
         let path = name.as_str().context("expected file name")?;
-        if action == "state-load" {
+        if action == "state-load" || action == "route-from-har" {
             let (_, file) = files::browser_input(root, access, path)?;
             ensure!(file.metadata()?.len() <= 16 << 20, "state file too large");
-            p["state"] = serde_json::from_reader(file.take((16 << 20) + 1))?;
+            p[if action == "state-load" {
+                "state"
+            } else {
+                "har"
+            }] = serde_json::from_reader(file.take((16 << 20) + 1))?;
         } else {
             out = Some(files::browser_output(root, access, path)?);
         }

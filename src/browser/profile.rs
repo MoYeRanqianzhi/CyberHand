@@ -85,6 +85,7 @@ impl Profile {
             serde_json::from_value(browser.cloned().unwrap_or(json!("chromium")))?;
         for field in [
             "headed",
+            "webmcp",
             "headless",
             "isolated",
             "persistent",
@@ -124,6 +125,10 @@ impl Profile {
         );
         let launch = Launch {
             browser,
+            webmcp: find("webmcp") == Some(&Value::Bool(true))
+                || launch_options["args"]
+                    .as_array()
+                    .is_some_and(|flags| flags.iter().any(|arg| arg == "--enable-features=WebMCP")),
             profile,
             executable: find("executable")
                 .or_else(|| find("executablePath"))
@@ -196,6 +201,7 @@ impl Profile {
             "geolocation",
             "permissions",
             "extraHTTPHeaders",
+            "httpCredentials",
             "userAgent",
             "colorScheme",
             "contrast",
@@ -313,6 +319,7 @@ impl Profile {
             ("timezoneId", "set-timezone", "timezoneId"),
             ("permissions", "grant-permissions", "permissions"),
             ("extraHTTPHeaders", "set-headers", "headers"),
+            ("httpCredentials", "set-http-credentials", "credentials"),
             ("userAgent", "set-user-agent", "userAgent"),
             ("javaScriptEnabled", "javascript", "enabled"),
             ("bypassCSP", "bypass-csp", "enabled"),

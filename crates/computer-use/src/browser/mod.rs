@@ -18,8 +18,11 @@ mod extension;
 mod input;
 mod launch;
 mod locator;
+mod network;
+mod route;
 mod settings;
 mod snapshot;
+mod webmcp;
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};

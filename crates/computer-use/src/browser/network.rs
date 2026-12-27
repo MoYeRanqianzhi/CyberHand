@@ -1,0 +1,648 @@
+//! Keep browser metadata in a bounded journal. Response bytes stay in
+//! the browser until explicitly requested. A request number never points
+//! at a different request after navigation, clearing or eviction.
+use super::{
+    Page,
+    actions::text,
+    events::{State, Target},
+};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+
+#[derive(Default)]
+pub(super) struct Traffic {
+    requests: VecDeque<Request>,
+    entries: VecDeque<Entry>,
+    next: u64,
+    bytes: usize,
+    entry_bytes: usize,
+}
+
+#[derive(Clone)]
+struct Request {
+    index: u64,
+    session: String,
+    native: String,
+    start: u64,
+    response: u64,
+    end: u64,
+    data: Value,
+    bytes: usize,
+}
+
+impl Request {
+    fn summary(&self) -> Value {
+        let r = &self.data;
+        json!({"index":self.index,"url":r["url"],"method":r["method"],"resourceType":r["resourceType"],
+            "status":r["status"],"statusText":r["statusText"],"failure":r["failure"],"finished":self.end>0,
+            "mime":r["mime"],"bytes":r["bytes"],"time":r["time"]})
+    }
+
+    fn response(&mut self, r: &Value, sequence: u64) {
+        self.response = sequence;
+        for (key, field) in [
+            ("status", "status"),
+            ("statusText", "statusText"),
+            ("responseHeaders", "headers"),
+            ("mime", "mimeType"),
+            ("protocol", "protocol"),
+            ("fromDiskCache", "fromDiskCache"),
+            ("fromServiceWorker", "fromServiceWorker"),
+            ("address", "remoteIPAddress"),
+            ("port", "remotePort"),
+            ("timing", "timing"),
+            ("securityDetails", "securityDetails"),
+        ] {
+            if let Some(v) = r.get(field) {
+                self.data[key] = v.clone();
+            }
+        }
+    }
+}
+
+struct Entry {
+    session: String,
+    kind: &'static str,
+    sequence: u64,
+    data: Value,
+    bytes: usize,
+}
+
+fn level(kind: &str) -> u8 {
+    match kind {
+        "debug" | "trace" => 0,
+        "warning" | "warn" => 2,
+        "error" | "assert" | "exception" => 3,
+        _ => 1,
+    }
+}
+
+fn console(p: &Value, exception: bool) -> Value {
+    if exception {
+        let e = &p["exceptionDetails"];
+        let message = e["exception"]["description"]
+            .as_str()
+            .or_else(|| e["text"].as_str())
+            .unwrap_or("Exception");
+        return json!({"type":"error","text":message,"url":e["url"],"lineNumber":e["lineNumber"],"columnNumber":e["columnNumber"],"timestamp":p["timestamp"],"exception":true});
+    }
+    let args = p["args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            item.get("value")
+                .or_else(|| item.get("unserializableValue"))
+                .or_else(|| item.get("description"))
+                .unwrap_or(&item["type"])
+                .clone()
+        })
+        .collect::<Vec<_>>();
+    let message = args
+        .iter()
+        .map(|arg| {
+            arg.as_str()
+                .map(String::from)
+                .unwrap_or_else(|| arg.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let location = &p["stackTrace"]["callFrames"][0];
+    json!({"type":p["type"],"text":message,"args":args,"url":location["url"],"lineNumber":location["lineNumber"],
+        "columnNumber":location["columnNumber"],"timestamp":p["timestamp"]})
+}
+
+impl Traffic {
+    fn log(&mut self, session: &str, sequence: u64, kind: &'static str, mut data: Value) {
+        data["sequence"] = json!(sequence);
+        let bytes = data.to_string().len();
+        if bytes > 256 << 10 {
+            return;
+        }
+        self.entry_bytes += bytes;
+        self.entries.push_back(Entry {
+            session: session.into(),
+            kind,
+            sequence,
+            data,
+            bytes,
+        });
+        while self.entries.len() > 2048 || self.entry_bytes > 4 << 20 {
+            self.entry_bytes -= self.entries.pop_front().unwrap().bytes;
+        }
+    }
+    pub fn remove(&mut self, sessions: &[String]) {
+        self.requests.retain(|r| !sessions.contains(&r.session));
+        self.entries.retain(|r| !sessions.contains(&r.session));
+        self.recount();
+    }
+    fn recount(&mut self) {
+        self.bytes = self.requests.iter().map(|r| r.bytes).sum();
+        self.entry_bytes = self.entries.iter().map(|r| r.bytes).sum();
+    }
+    pub fn record(&mut self, target: &mut Target, method: &str, p: &Value, sequence: u64) {
+        let session = target.session.as_str();
+        let native = p["requestId"].as_str().unwrap_or_default();
+        match method {
+            "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => {
+                self.log(
+                    session,
+                    sequence,
+                    "console",
+                    console(p, method == "Runtime.exceptionThrown"),
+                );
+                return;
+            }
+            "Log.entryAdded" => {
+                let e = &p["entry"];
+                // Most JavaScript entries are also Runtime events. Keep
+                // deprecations and network failures reported by the browser.
+                if e["source"] != "javascript" {
+                    self.log(
+                        session,
+                        sequence,
+                        "console",
+                        json!({"type":e["level"],"source":e["source"],"text":e["text"],
+                        "url":e["url"],"lineNumber":e["lineNumber"],"timestamp":e["timestamp"]}),
+                    );
+                }
+                return;
+            }
+            "Network.webSocketCreated"
+            | "Network.webSocketFrameSent"
+            | "Network.webSocketFrameReceived"
+            | "Network.webSocketFrameError"
+            | "Network.webSocketClosed"
+            | "Network.webSocketHandshakeResponseReceived" => {
+                self.log(session,sequence,"websocket",json!({"event":method.trim_start_matches("Network.webSocket"),
+                    "id":native,"url":p["url"],"timestamp":p["timestamp"],"opcode":p["response"]["opcode"],
+                    "data":p["response"]["payloadData"],"error":p["errorMessage"],"status":p["response"]["status"]}));
+                return;
+            }
+            "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
+                let loader = &p["frame"]["loaderId"];
+                target.navigation = self
+                    .requests
+                    .iter()
+                    .rev()
+                    .find(|r| r.session == session && r.data["loaderId"] == *loader)
+                    .map(|r| r.start)
+                    .unwrap_or(sequence);
+                return;
+            }
+            "Network.requestWillBeSent" => {
+                let mut redirected = None;
+                if let Some(response) = p.get("redirectResponse")
+                    && let Some(previous) = self
+                        .requests
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.native == native && r.session == session)
+                {
+                    self.bytes -= previous.bytes;
+                    previous.response(response, sequence);
+                    previous.end = sequence;
+                    redirected = Some(previous.index);
+                    previous.data["redirectedTo"] = json!(self.next + 1);
+                    previous.bytes = previous.data.to_string().len();
+                    self.bytes += previous.bytes;
+                }
+                let input = &p["request"];
+                self.next += 1;
+                let mut data = json!({"index":self.next,"url":input["url"],"method":input["method"],"time":p["wallTime"],
+                    "timestamp":p["timestamp"],"loaderId":p["loaderId"],"resourceType":p["type"],"requestHeaders":input["headers"],
+                    "hasPostData":input["hasPostData"]==true,"redirectedFrom":redirected,"frameId":p["frameId"],
+                    "initiator":p["initiator"]["type"],"worker":target.info.kind.contains("worker")});
+                if let Some(body) = input.get("postData") {
+                    data["requestBody"] = body.clone();
+                }
+                let bytes = data.to_string().len();
+                if bytes > 1 << 20 {
+                    return;
+                }
+                self.bytes += bytes;
+                self.requests.push_back(Request {
+                    index: self.next,
+                    session: session.into(),
+                    native: native.into(),
+                    start: sequence,
+                    response: 0,
+                    end: 0,
+                    data,
+                    bytes,
+                });
+            }
+            "Network.responseReceived"
+            | "Network.loadingFailed"
+            | "Network.loadingFinished"
+            | "Network.requestServedFromCache" => {
+                let Some(row) = self
+                    .requests
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.native == native && r.session == session)
+                else {
+                    return;
+                };
+                self.bytes -= row.bytes;
+                match method {
+                    "Network.responseReceived" => row.response(&p["response"], sequence),
+                    "Network.requestServedFromCache" => row.data["fromCache"] = json!(true),
+                    _ => {
+                        row.end = sequence;
+                        row.data["bytes"] = p["encodedDataLength"].clone();
+                        row.data["failure"] = p["errorText"].clone();
+                        row.data["duration"] = json!(
+                            (p["timestamp"].as_f64().unwrap_or(0.)
+                                - row.data["timestamp"].as_f64().unwrap_or(0.))
+                                * 1000.
+                        );
+                    }
+                }
+                row.bytes = row.data.to_string().len();
+                self.bytes += row.bytes;
+            }
+            _ => return,
+        }
+        while self.requests.len() > 1000 || self.bytes > 12 << 20 {
+            self.bytes -= self.requests.pop_front().unwrap().bytes;
+        }
+    }
+}
+
+// A page sees its subframes, dedicated workers and service workers in
+// the same context and origin. A different signed-in origin must not
+// leak through a shared browser connection.
+fn scope(s: &State, id: &str, extension: bool) -> Vec<String> {
+    let mut ids = vec![id.to_owned()];
+    let Some(page) = s.find(id) else { return ids };
+    let origin = |url: &str| {
+        url::Url::parse(url)
+            .ok()
+            .map(|v| v.origin().ascii_serialization())
+            .filter(|o| o != "null")
+    };
+    let own = origin(&page.info.url);
+    for t in &s.targets {
+        if t.info.kind == "page" || t.storage_document {
+            continue;
+        }
+        if ids.contains(&t.parent)
+            || (!extension
+                && t.info.kind == "service_worker"
+                && page.info.context == t.info.context
+                && own.is_some()
+                && origin(&t.info.url) == own)
+        {
+            ids.push(t.session.clone());
+        }
+    }
+    ids
+}
+
+impl Page<'_> {
+    fn requests(&self, p: &Value) -> Result<Vec<Request>> {
+        let filter = p["filter"]
+            .as_str()
+            .map(|text| regex::RegexBuilder::new(text).size_limit(1 << 20).build())
+            .transpose()?;
+        let since = p["since"].as_u64().unwrap_or_default();
+        let limit = p["limit"].as_u64().unwrap_or(1000).min(1000) as usize;
+        let all = p["all"] == true;
+        let resources = p["static"] == true;
+        self.attached(|_| ())?;
+        Ok(self.browser.wire.state(|s| {
+            let ids = scope(s, &self.session, self.browser.extension.is_some());
+            let threshold = if all {
+                0
+            } else {
+                s.find(&self.session)
+                    .map(|t| t.navigation)
+                    .unwrap_or_default()
+            };
+            let mut out = s
+                .traffic
+                .requests
+                .iter()
+                .rev()
+                .filter(|r| {
+                    let row = &r.data;
+                    if !ids.contains(&r.session) || r.start < threshold || r.start <= since {
+                        return false;
+                    }
+                    if filter
+                        .as_ref()
+                        .is_some_and(|re| !re.is_match(row["url"].as_str().unwrap_or("")))
+                    {
+                        return false;
+                    }
+                    resources
+                        || !matches!(
+                            row["resourceType"].as_str(),
+                            Some("Image" | "Font" | "Script" | "Stylesheet" | "Media" | "Manifest")
+                        )
+                        || row["failure"].is_string()
+                        || row["status"].as_u64().is_some_and(|n| n >= 400)
+                })
+                .take(limit)
+                .cloned()
+                .collect::<Vec<_>>();
+            out.reverse();
+            if p["clear"] == true {
+                s.traffic.requests.retain(|r| !ids.contains(&r.session));
+                s.traffic.recount();
+            }
+            out
+        }))
+    }
+
+    async fn request_body(&self, r: &Request) -> Result<Value> {
+        if let Some(content) = r.data.get("requestBody") {
+            return Ok(content.clone());
+        }
+        if r.data["hasPostData"] != true {
+            return Ok(Value::Null);
+        }
+        Ok(self
+            .browser
+            .wire
+            .call(
+                &r.session,
+                "Network.getRequestPostData",
+                json!({"requestId":r.native}),
+            )
+            .await?["postData"]
+            .take())
+    }
+
+    async fn response_body(&self, r: &Request) -> Result<Value> {
+        ensure!(
+            r.data["redirectedTo"].is_null(),
+            "a redirect has no readable response body"
+        );
+        ensure!(
+            r.data["bytes"].as_u64().unwrap_or(0) <= 48 << 20,
+            "large response. Use a browser download"
+        );
+        let response = self
+            .browser
+            .wire
+            .call(
+                &r.session,
+                "Network.getResponseBody",
+                json!({"requestId":r.native}),
+            )
+            .await?;
+        let content = text(&response, "body")?;
+        let mime = r.data["mime"]
+            .as_str()
+            .unwrap_or("application/octet-stream");
+        Ok(if response["base64Encoded"] == true {
+            json!({"base64":content,"mime":mime})
+        } else {
+            json!(content)
+        })
+    }
+
+    pub(super) async fn network(&self, action: &str, p: &Value) -> Result<Value> {
+        match action {
+            "requests" => Ok(json!(
+                self.requests(p)?
+                    .iter()
+                    .map(Request::summary)
+                    .collect::<Vec<_>>()
+            )),
+            "request" | "request-headers" | "request-body" | "response-headers"
+            | "response-body" => {
+                let index = p["index"].as_u64().context("supply a request number")?;
+                let r = self
+                    .browser
+                    .wire
+                    .state(|s| {
+                        let sessions = scope(s, &self.session, self.browser.extension.is_some());
+                        s.traffic
+                            .requests
+                            .iter()
+                            .find(|r| r.index == index && sessions.contains(&r.session))
+                            .cloned()
+                    })
+                    .context("request expired or belongs to a different page")?;
+                let part = p["part"].as_str().unwrap_or(action);
+                match part {
+                    "request-headers" => Ok(r.data["requestHeaders"].clone()),
+                    "request-body" => self.request_body(&r).await,
+                    "response-headers" => Ok(r.data["responseHeaders"].clone()),
+                    "response-body" => self.response_body(&r).await,
+                    "request" => {
+                        let mut data = r.data.clone();
+                        if let Ok(value) = self.request_body(&r).await {
+                            data["requestBody"] = value;
+                        }
+                        if r.end > 0 && r.response > 0 && data["redirectedTo"].is_null() {
+                            match self.response_body(&r).await {
+                                Ok(value) => data["responseBody"] = value,
+                                Err(e) => data["bodyError"] = json!(e.to_string()),
+                            }
+                        }
+                        Ok(data)
+                    }
+                    _ => bail!("unknown part"),
+                }
+            }
+            "console" | "page-errors" | "websockets" => {
+                let min = level(p["level"].as_str().unwrap_or("info"));
+                let kind = if action == "websockets" {
+                    "websocket"
+                } else {
+                    "console"
+                };
+                Ok(self.browser.wire.state(|s| {
+                    let ids = scope(s, &self.session, self.browser.extension.is_some());
+                    let threshold = if p["all"] == true {
+                        0
+                    } else {
+                        s.find(&self.session)
+                            .map(|t| t.navigation)
+                            .unwrap_or_default()
+                    };
+                    let matches = |e: &Entry| {
+                        ids.contains(&e.session)
+                            && e.kind == kind
+                            && (action != "page-errors" || e.data["exception"] == true)
+                    };
+                    let out = s
+                        .traffic
+                        .entries
+                        .iter()
+                        .filter(|e| {
+                            matches(e)
+                                && e.sequence >= threshold
+                                && e.sequence > p["since"].as_u64().unwrap_or(0)
+                                && level(e.data["type"].as_str().unwrap_or_default()) >= min
+                        })
+                        .map(|e| e.data.clone())
+                        .collect::<Vec<_>>();
+                    if p["clear"] == true {
+                        s.traffic.entries.retain(|e| !matches(e));
+                        s.traffic.recount();
+                    }
+                    json!(out)
+                }))
+            }
+            "response-base64" => {
+                let index = p["index"].as_u64().context("supply a request number")?;
+                let r = self
+                    .requests(&json!({"all":true,"static":true}))?
+                    .into_iter()
+                    .find(|r| r.index == index)
+                    .context("request no longer available")?;
+                let value = self.response_body(&r).await?;
+                Ok(if let Some(text) = value.as_str() {
+                    json!(STANDARD.encode(text))
+                } else {
+                    value["base64"].clone()
+                })
+            }
+            _ => bail!("unknown network query"),
+        }
+    }
+}
+
+// HAR captures are explicit. The archive contains request credentials and
+// bodies and should be handled like a storage state file, never a log.
+fn pairs(headers: &Value) -> Vec<Value> {
+    headers
+        .as_object()
+        .into_iter()
+        .flatten()
+        .flat_map(|(name, value)| {
+            value
+                .as_str()
+                .unwrap_or("")
+                .split('\n')
+                .map(move |v| json!({"name":name,"value":v}))
+        })
+        .collect()
+}
+
+fn mime(headers: &Value) -> &str {
+    headers
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .and_then(|(_, v)| v.as_str())
+        .unwrap_or("application/octet-stream")
+}
+
+impl Page<'_> {
+    pub(super) async fn har(&self, action: &str, p: &Value) -> Result<Value> {
+        if action == "har-start" {
+            self.browser.wire.state(|s| -> Result<()> {
+                let t = s
+                    .targets
+                    .iter_mut()
+                    .find(|t| t.session == self.session)
+                    .context("page closed")?;
+                ensure!(t.settings.har.is_none(), "archive already recording");
+                t.settings.har = Some(s.sequence);
+                Ok(())
+            })?;
+            return Ok(Value::Null);
+        }
+        let since = if action == "har-stop" {
+            self.attached(|t| t.settings.har)?
+                .context("start an archive first")?
+        } else {
+            0
+        };
+        let mut options = json!({"since":since,"static":true,"all":true});
+        if let Some(filter) = p.get("filter") {
+            options["filter"] = filter.clone();
+        }
+        let requests = self.requests(&options)?;
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        for r in requests {
+            let d = &r.data;
+            let url = d["url"].as_str().unwrap_or_default();
+            let Ok(parsed) = url::Url::parse(url) else {
+                continue;
+            };
+            if !matches!(parsed.scheme(), "http" | "https") {
+                continue;
+            }
+            let date = time::OffsetDateTime::from_unix_timestamp_nanos(
+                (d["time"].as_f64().unwrap_or(0.) * 1e9) as i128,
+            )?
+            .format(&time::format_description::well_known::Rfc3339)?;
+            let query = parsed
+                .query_pairs()
+                .map(|(k, v)| json!({"name":k,"value":v}))
+                .collect::<Vec<_>>();
+            let version = d["protocol"].as_str().unwrap_or("HTTP/1.1");
+            let mut request = json!({"method":d["method"],"url":url,"httpVersion":version,"cookies":[],
+                "headers":pairs(&d["requestHeaders"]),"queryString":query,"headersSize":-1,"bodySize":0});
+            if d["hasPostData"] == true {
+                let post = self.request_body(&r).await?;
+                request["bodySize"] = json!(post.as_str().map(str::len).unwrap_or(0));
+                request["postData"] = json!({"mimeType":mime(&d["requestHeaders"]),"text":post});
+            }
+            let mut content = json!({"mimeType":d["mime"].as_str().unwrap_or(""),"size":0});
+            if r.end != 0
+                && r.response != 0
+                && d["redirectedTo"].is_null()
+                && p["omitContent"] != true
+                && d["status"] != 204
+                && d["method"] != "HEAD"
+            {
+                match self.response_body(&r).await {
+                    Ok(Value::String(body)) => {
+                        content["size"] = json!(body.len());
+                        content["text"] = json!(body);
+                    }
+                    Ok(value) => {
+                        content["encoding"] = json!("base64");
+                        content["text"] = value["base64"].clone();
+                        content["size"] = json!(STANDARD.decode(text(&content, "text")?)?.len());
+                    }
+                    Err(e) => content["_error"] = json!(e.to_string()),
+                }
+            }
+            let redirect = d["responseHeaders"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                .and_then(|(_, v)| v.as_str())
+                .unwrap_or_default();
+            let duration = d["duration"].as_f64().unwrap_or(0.).max(0.);
+            let mut entry = json!({"startedDateTime":date,"time":duration,"request":request,
+                "response":{"status":d["status"].as_u64().unwrap_or(0),"statusText":d["statusText"].as_str().unwrap_or(""),
+                    "httpVersion":version,"cookies":[],"headers":pairs(&d["responseHeaders"]),"content":content,"redirectURL":redirect,
+                    "headersSize":-1,"bodySize":d["bytes"].as_u64().unwrap_or(0)},
+                "cache":{},"timings":{"send":0,"wait":duration,"receive":0},"_resourceType":d["resourceType"]});
+            if let Some(failure) = d["failure"].as_str() {
+                entry["response"]["_failureText"] = json!(failure);
+            }
+            bytes += entry.to_string().len();
+            ensure!(
+                bytes <= 48 << 20,
+                "archive exceeds 48 MiB. Filter URLs or omit content"
+            );
+            entries.push(entry);
+        }
+        if action == "har-stop" {
+            self.browser.wire.state(|s| {
+                if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
+                    t.settings.har = None;
+                }
+            });
+        }
+        Ok(
+            json!({"log":{"version":"1.2","creator":{"name":"CyberHand","version":env!("CARGO_PKG_VERSION")},"entries":entries}}),
+        )
+    }
+}

@@ -15,7 +15,8 @@ const extensions = new Set(["Page.enable","Page.getFrameTree","Page.getLayoutMet
   "Page.stopScreencast","Page.screencastFrameAck","Target.getTargetInfo","DOM.getDocument",
   "DOM.describeNode","DOM.querySelector","DOM.querySelectorAll","DOM.getBoxModel","DOM.getContentQuads",
   "DOM.getOuterHTML","DOM.getAttributes","DOM.getNodeForLocation","DOM.enable","DOM.disable","DOMSnapshot.captureSnapshot"])
-const operations = new Set(["Page.navigate","Page.reload","Page.navigateToHistoryEntry","Page.getNavigationHistory",
+const operations = new Set(["WebMCP.enable","WebMCP.invokeTool","WebMCP.cancelInvocation","Log.enable",
+  "Page.navigate","Page.reload","Page.navigateToHistoryEntry","Page.getNavigationHistory",
   "Page.handleJavaScriptDialog","Page.setDocumentContent","Page.addScriptToEvaluateOnNewDocument",
   "Page.removeScriptToEvaluateOnNewDocument","Page.createIsolatedWorld","Page.stopLoading","Page.setBypassCSP",
   "DOM.resolveNode","DOM.requestNode","DOM.focus","DOM.scrollIntoViewIfNeeded","DOM.setInspectedNode",

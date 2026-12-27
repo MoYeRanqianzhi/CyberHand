@@ -38,6 +38,9 @@ pub(super) struct Target {
     // Only internal, hidden targets created for local storage reads use a
     // synthetic response. No application page can opt into interception.
     pub storage_document: bool,
+    pub navigation: u64,
+    pub routes: super::route::Routes,
+    pub webmcp: super::webmcp::Registry,
 }
 
 #[derive(Default)]
@@ -45,6 +48,7 @@ pub(super) struct State {
     pub disconnected: Option<String>,
     pub targets: Vec<Target>,
     pub sequence: u64,
+    pub traffic: super::network::Traffic,
     // A short rolling journal supports waits registered immediately before
     // an action, including popups whose event precedes the action receipt.
     pub history: VecDeque<(u64, Value)>,
@@ -113,6 +117,9 @@ impl State {
                     input: Default::default(),
                     settings: Default::default(),
                     storage_document: false,
+                    navigation: 0,
+                    routes: Default::default(),
+                    webmcp: Default::default(),
                 });
                 let mut enable = |method, params| effects.push((sid.clone(), method, params));
                 if matches!(kind.as_str(), "page" | "iframe") {
@@ -128,6 +135,7 @@ impl State {
                     );
                 }
                 enable("Runtime.enable", json!({}));
+                enable("Log.enable", json!({}));
                 enable("Network.enable", json!({"maxPostDataSize":65536}));
                 if p["waitingForDebugger"] == true {
                     enable("Runtime.runIfWaitingForDebugger", json!({}));
@@ -143,6 +151,7 @@ impl State {
                     }
                 }
                 self.targets.retain(|t| !retired.contains(&t.session));
+                self.traffic.remove(&retired);
                 self.history
                     .retain(|(_, e)| !retired.iter().any(|s| e["sessionId"] == *s));
                 self.history_bytes = self.history.iter().map(|(_, v)| v.to_string().len()).sum();
@@ -164,7 +173,20 @@ impl State {
                     }
                     return effects;
                 };
+                if !t.storage_document {
+                    self.traffic.record(t, method, p, self.sequence);
+                }
+                if method == "Page.frameNavigated" {
+                    t.webmcp.forget(&p["frame"]["id"]);
+                }
+                if method == "Page.frameDetached" {
+                    t.webmcp.forget(&p["frameId"]);
+                }
                 match method {
+                    name if name.starts_with("WebMCP.") => {
+                        t.webmcp.event(name, p);
+                        return effects;
+                    }
                     "Fetch.requestPaused" if t.storage_document => {
                         effects.push((session.to_owned(),"Fetch.fulfillRequest",json!({
                             "requestId":p["requestId"],"responseCode":200,
@@ -172,6 +194,10 @@ impl State {
                                 {"name":"Content-Security-Policy","value":"default-src 'none'"}],
                             "body":"PCFkb2N0eXBlIGh0bWw+"
                         })));
+                        return effects;
+                    }
+                    "Fetch.requestPaused" | "Fetch.authRequired" => {
+                        effects.push(t.routes.handle(session, method, p));
                         return effects;
                     }
                     "Page.javascriptDialogOpening" => t.dialog = Some(p.clone()),

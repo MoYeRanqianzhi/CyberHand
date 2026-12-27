@@ -77,7 +77,9 @@ impl Browser {
             }
             _ => {
                 let mut page = self.page(Some(&tab))?;
-                if let Some(frame) = request.get("frame") {
+                if let Some(frame) = request.get("frame")
+                    && !action.starts_with("webmcp-")
+                {
                     page = page.frame(&Locator::from_value(frame)?).await?;
                 }
                 for frame in request["frames"].as_array().into_iter().flatten() {
@@ -270,7 +272,9 @@ impl Page<'_> {
                 loop {
                     let result = match action {
                         "wait-for-url" => {
-                            json!(super::pattern(text(p, "url")?)?.is_match(&self.url().await?))
+                            json!(
+                                super::route::url_pattern(&p["url"])?.is_match(&self.url().await?)
+                            )
                         }
                         "wait-for-function" => {
                             self.evaluate_on(None, text(p, "code")?, p["arg"].clone())
@@ -412,6 +416,15 @@ impl Page<'_> {
                 }
             }
             "screenshot" | "pdf" => return self.capture(action, p).await,
+            "webmcp-list" | "webmcp-call" => return self.webmcp(action, p).await,
+            "har-save" | "har-start" | "har-stop" => return self.har(action, p).await,
+            "route" | "route-from-har" | "route-list" | "unroute" | "set-http-credentials" => {
+                return self.route(action, p).await;
+            }
+            "requests" | "request" | "request-headers" | "request-body" | "response-headers"
+            | "response-body" | "response-base64" | "console" | "page-errors" | "websockets" => {
+                return self.network(action, p).await;
+            }
             _ => return self.settings(action, p).await,
         }
         Ok(Value::Null)

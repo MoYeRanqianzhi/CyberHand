@@ -208,6 +208,14 @@ function __browserAPI(host) {
                 setExtraHTTPHeaders:headers=>run("set-headers",{headers}),
                 screenshot:opts=>run("screenshot",opts),pdf:opts=>run("pdf",opts),
                 snapshot:opts=>run("snapshot",opts),ariaSnapshot:opts=>run("snapshot",opts),find:(query,opts)=>run("find",{...opts,query}),
+                webmcp:{
+                    async tools(){return (await run("webmcp-list")).tools},
+                    async callTool(name,params={}){return (await run("webmcp-call",{name,params})).output}
+                },
+                consoleMessages:opts=>run("console",opts),pageErrors:opts=>run("page-errors",opts),
+                clearConsoleMessages:()=>run("console",{clear:true}),clearPageErrors:()=>run("page-errors",{clear:true}),
+                routeFromHAR:(har,opts)=>run("route-from-har",typeof har==="string"?{...opts,filename:har}:{...opts,har}),
+                unroute:pattern=>run("unroute",pattern?{pattern}:{}),unrouteAll:()=>run("unroute"),
                 waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:ms+1000}),
                 waitForURL:(url,opts)=>run("wait-for-url",{...opts,url:pattern(url)}),
                 waitForFunction:(fn,arg,opts)=>run("wait-for-function",{...opts,code:typeof fn==="string"?"()=>("+fn+")":source(fn),arg:arg??null}),

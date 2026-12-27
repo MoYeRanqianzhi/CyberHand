@@ -81,6 +81,8 @@ pub struct Launch {
     pub executable: Option<PathBuf>,
     pub profile: Option<PathBuf>,
     pub headed: bool,
+    /// Enable the browser's experimental WebMCP API for this launch.
+    pub webmcp: bool,
     pub proxy: Option<String>,
     pub extensions: Vec<PathBuf>,
 }
@@ -187,6 +189,9 @@ impl Launch {
         ]);
         if !self.headed {
             cmd.arg("--headless=new");
+        }
+        if self.webmcp {
+            cmd.arg("--enable-features=WebMCP");
         }
         if let Some(proxy) = &self.proxy {
             let parsed = Url::parse(proxy)?;

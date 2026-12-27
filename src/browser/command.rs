@@ -45,6 +45,13 @@ Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
 Scripting    eval EXPRESSION  eval FUNCTION TARGET  wait-for TEXT  wait-for-url URL
              run-code 'async page => await page.title()' or run-code --filename=task.js
+Network      requests [--filter=REGEX] [--static] [--all]  request INDEX  websockets
+             request-headers  request-body  response-headers  response-body
+             console [debug|info|warning|error]  page-errors  --all  --clear
+             route PATTERN --status=200 --body=TEXT | --abort[=REASON] | --header="X-Key: value"
+             route-list  unroute [PATTERN]  --resource-type=fetch  --times=N
+             har-start  har-stop [FILE]  har-save [FILE]  route-from-har FILE
+             open --webmcp  webmcp-list  webmcp-call NAME --params=JSON [--frame=ID]
 Storage      state-save [FILE]  state-load FILE  cookie-list|get|set|delete|clear
              localstorage-list|get|set|delete|clear  sessionstorage-list|get|set|delete|clear
 Emulation    resize WIDTH HEIGHT  set-color-scheme  set-media  set-reduced-motion
@@ -145,12 +152,14 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
             json!(raw.parse::<f64>()?)
         }
         "index" | "depth" | "limit" | "timeout" | "width" | "height" | "idleTimeout" | "delay"
-        | "quality" | "steps" | "ms" | "clickCount" | "status" | "fps" | "duration" => {
+        | "quality" | "steps" | "ms" | "clickCount" | "status" | "fps" | "duration" | "times" => {
             json!(raw.parse::<u64>()?)
         }
         "params" | "stateJson" | "headers" | "modifiers" | "arg" | "fields" | "init"
-        | "permissions" | "clip" | "position" | "viewport" | "screen" | "geolocation"
-        | "options" => serde_json::from_str(raw).with_context(|| format!("{key} expects JSON"))?,
+        | "credentials" | "permissions" | "clip" | "position" | "viewport" | "screen"
+        | "geolocation" | "options" => {
+            serde_json::from_str(raw).with_context(|| format!("{key} expects JSON"))?
+        }
         _ => json!(raw),
     })
 }
@@ -185,8 +194,8 @@ fn positionals(action: &str) -> &'static [&'static str] {
         "attribute" | "css" => &["target", "name"],
         "set-color-scheme" | "set-media" | "set-reduced-motion" | "set-forced-colors"
         | "set-contrast" => &["value"],
-        "state-save" | "state-load" | "video-start" | "video-stop" | "tracing-stop"
-        | "recording-stop" => &["filename"],
+        "state-save" | "state-load" | "har-save" | "har-stop" | "route-from-har"
+        | "video-start" | "video-stop" | "tracing-stop" | "recording-stop" => &["filename"],
         "cookie-set" => &["name", "value"],
         "localstorage-get"
         | "localstorage-delete"
@@ -237,6 +246,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 "help"
                     | "isolated"
                     | "headed"
+                    | "webmcp"
                     | "persistent"
                     | "headless"
                     | "fullPage"
@@ -262,6 +272,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "offline"
                     | "clear"
                     | "static"
+                    | "omitContent"
                     | "indexedDB"
                     | "sessionStorage"
                     | "hires"
@@ -273,7 +284,12 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "annotate"
                     | "json"
             );
-            let value = if boolean {
+            if key == "json" && action != "call" && v.is_none() {
+                continue;
+            }
+            let value = if key == "json" && action == "route" {
+                serde_json::from_str(v.context("expected JSON")?)?
+            } else if boolean {
                 json!(v.map(str::parse::<bool>).transpose()?.unwrap_or(true))
             } else if key == "abort" && v.is_none() {
                 json!(true)
@@ -374,8 +390,12 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
     }
     if let Some(path) = p["filename"].as_str() {
         match action.as_str() {
-            "state-load" => {
-                p["state"] = serde_json::from_slice(&read(path)?)?;
+            "state-load" | "route-from-har" => {
+                p[if action == "state-load" {
+                    "state"
+                } else {
+                    "har"
+                }] = serde_json::from_slice(&read(path)?)?;
                 p.as_object_mut().unwrap().remove("filename");
             }
             "run-code" => {
@@ -412,7 +432,10 @@ pub(crate) fn deliver(
     } else {
         None
     };
-    if path.is_none() && (data.is_none() || base64) && action != "state-save" {
+    if path.is_none()
+        && (data.is_none() || base64)
+        && !matches!(action, "state-save" | "har-stop" | "har-save")
+    {
         return Ok(());
     }
     let mime = out["result"]["mime"]

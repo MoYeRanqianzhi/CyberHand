@@ -18,8 +18,33 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Page(BaseHTTPRequestHandler):
     visits = []
 
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(201)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-Reply", "accepted")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         Page.visits.append(self.path)
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/headers")
+            self.end_headers()
+            return
+        if self.path == "/bytes":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.end_headers()
+            self.wfile.write(bytes(range(256)))
+            return
+        if self.path == "/headers":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(dict(self.headers)).encode())
+            return
         data = b"""<!doctype html><title>Local only</title>
             <script>window.first=[innerWidth,localStorage.getItem('token')]</script>
             <input aria-label="Message"><button>Submit</button>"""
@@ -67,8 +92,23 @@ def check(folder, binary, server):
 
     try:
         open_args = ["open", "/first", "--config=browser.json"]
-        a = cli(*open_args)
+        a = cli(*open_args, "--webmcp")
         assert cli("eval", "window.first")["result"] == [877, None]
+        available = cli("eval", "typeof (document.modelContext ?? navigator.modelContext)?.registerTool")["result"]
+        if available == "function":
+            cli("eval", """(document.modelContext ?? navigator.modelContext).registerTool({name:"fixture_echo",description:"Local echo",
+                inputSchema:{type:"object",properties:{word:{type:"string"}}},
+                execute:async({word})=>({content:[{type:"text",text:word}]})})""")
+            tools = cli("webmcp-list")["result"]["tools"]
+            item = next(t for t in tools if t["name"] == "fixture_echo")
+            called = cli("webmcp-call", item["name"], "--frame="+item["frameId"], '--params={"word":"local reply"}')
+            assert called["result"]["untrusted"] and "local reply" in str(called["result"])
+            cli("goto", "/first")
+            assert cli("webmcp-list")["result"]["tools"] == []
+            cli("webmcp-call", item["name"], "--tool-id="+item["toolId"], fail=True)
+            print("WebMCP registration and invocation passed.")
+        else:
+            raise AssertionError("WebMCP registration is unavailable.")
         # The embedded interpreter speaks only to the Rust host. Keep a
         # live page handle across a selection change in a second context.
         result = cli("run-code", """async page=>{
@@ -97,6 +137,55 @@ def check(folder, binary, server):
             throw new Error("interrupt")
         }""", fail=True)
         assert cli("wait-for-function", "()=>window.up", "--timeout=1500")["result"]
+        cli("requests", "--clear")
+        cli("console", "--clear")
+        cli("eval", "console.warn('test', 43)")
+        assert any(e["text"] == "test 43" for e in cli("console", "warning")["result"])
+        cli("route", "**/headers", "--header=X-Live: yes", "--remove-header=x-discard", "--allow-origin=*")
+        result = cli("eval", """fetch('/headers',{headers:{'X-Discard':'no'}}).then(async r=>[await r.json(),r.headers.get("access-control-allow-origin")])""")["result"]
+        headers = {k.lower(): v for k, v in result[0].items()}
+        assert headers["x-live"] == "yes" and "x-discard" not in headers and result[1] == "*", result
+        cli("route", "**/mock", "--status=206", "--body=synthetic", "--times=1")
+        result = cli("eval", "fetch('/mock').then(async r=>[r.status,await r.text()])")["result"]
+        assert result == [206, "synthetic"], result
+        assert "/mock" not in Page.visits
+        assert cli("eval", "fetch('/mock').then(r=>r.status)")["result"] == 200
+        assert cli("route-list")["result"][1]["hits"] == 1
+        cli("route", "**/down", "--abort=timedout")
+        assert cli("eval", "fetch('/down').then(()=>false,()=>true)")["result"]
+        cli("unroute")
+        assert cli("route-list")["result"] == []
+        cli("har-start")
+        cli("eval", """fetch('/echo',{method:'POST',body:'{"value":7}'}).then(r=>r.json())""")
+        rows = cli("requests", "--filter=/echo$")["result"]
+        assert len(rows) == 1 and rows[0]["status"] == 201, rows
+        ix = str(rows[0]["index"])
+        assert cli("request-body", ix)["result"] == '{"value":7}'
+        assert cli("response-body", ix)["result"] == '{"value":7}'
+        assert cli("request", ix)["result"]["method"] == "POST"
+        cli("eval", "fetch('/redirect').then(r=>r.json())")
+        redirected = cli("requests", "--filter=/redirect$")["result"][0]
+        assert cli("request", str(redirected["index"]))["result"]["redirectedTo"] > redirected["index"]
+        cli("eval", "fetch('/bytes').then(r=>r.arrayBuffer()).then(b=>b.byteLength)")
+        binary = cli("requests", "--filter=/bytes$")["result"][0]
+        cli("response-body", str(binary["index"]), "--filename=sample.bin")
+        assert (root / "sample.bin").read_bytes() == bytes(range(256))
+        cli("har-stop", "traffic.har")
+        archive = json.loads((root / "traffic.har").read_text(encoding="utf-8"))
+        assert archive["log"]["version"] == "1.2" and len(archive["log"]["entries"]) >= 4
+        cli("route-from-har", "traffic.har")
+        before = Page.visits.count("/bytes")
+        assert cli("eval", "fetch('/bytes').then(r=>r.arrayBuffer()).then(b=>b.byteLength)")["result"] == 256
+        assert Page.visits.count("/bytes") == before
+        assert cli("eval", """fetch('/echo',{method:'POST',body:'{"value":7}'}).then(r=>r.json())""")["result"]["value"] == 7
+        assert cli("eval", "fetch('/missing').then(()=>false,()=>true)")["result"]
+        cli("unroute")
+        cli("tab-new", "/elsewhere")
+        cli("request", ix, fail=True)
+        cli("tab-close")
+        cli("tab-select", a["tab"])
+        cli("requests", "--clear")
+        cli("request", ix, fail=True)
         cli("localstorage-set", "token", "alpha")
         cli("cookie-set", "id", "alpha")
         b = cli(*open_args, owner="beta")

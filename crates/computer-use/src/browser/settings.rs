@@ -15,6 +15,7 @@ pub(super) struct Settings {
     media: BTreeMap<String, String>,
     pub viewport: Value,
     pub session_scripts: BTreeMap<String, String>,
+    pub har: Option<u64>,
 }
 
 /// An origin with no live page still needs a document for IndexedDB.
