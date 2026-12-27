@@ -18,11 +18,22 @@ use std::{
 };
 use tokio::time::{Instant, sleep};
 
-fn launch(home: &Path) -> Result<impl FnMut() -> io::Result<Option<String>>> {
+pub(crate) fn launch(
+    home: &Path,
+    browser: bool,
+) -> Result<impl FnMut() -> io::Result<Option<String>>> {
     let mut command = Command::new(env::current_exe()?);
     // A long-lived process must not inherit the invoking agent's credentials,
     // session selectors, working directory, or terminal input/output handles.
     command.env_clear().env("CYBERHAND_HOME", home);
+    if browser {
+        command.env("CYBERHAND_BROWSER_SERVICE", "1");
+        for name in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+            if let Some(value) = env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+    }
     for name in [
         "HOME",
         "PATH",
@@ -50,7 +61,11 @@ fn launch(home: &Path) -> Result<impl FnMut() -> io::Result<Option<String>>> {
             command.env(name, value);
         }
     }
-    spawn_service(command).context("cannot start desktop service")
+    spawn_service(command).context(if browser {
+        "cannot start browser service"
+    } else {
+        "cannot start desktop service"
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -170,7 +185,7 @@ pub async fn manage(home: &Path, args: &[String]) -> Result<Value> {
 pub(crate) async fn start(home: &Path) -> Result<Client> {
     let mut client = Client::connect(home).await?;
     if client.is_none() {
-        let mut exit_status = launch(home)?;
+        let mut exit_status = launch(home, false)?;
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut backoff = Duration::from_millis(5);
         loop {

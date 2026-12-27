@@ -142,10 +142,19 @@ impl Browser {
         self.wire.state(|s| {
             s.targets
                 .iter()
-                .filter(|t| t.info.kind == "page")
+                .filter(|t| t.info.kind == "page" && !t.storage_document)
                 .map(|t| t.info.clone())
                 .collect()
         })
+    }
+
+    /// The application-assigned name of a context that we own. A default
+    /// profile and a context opened by someone else have no local name.
+    pub fn context_name(&self, tab: &str) -> Option<&str> {
+        let context = self.page(Some(tab)).ok()?.context_id().ok()?;
+        self.contexts
+            .iter()
+            .find_map(|(name, id)| (id == &context).then_some(name.as_str()))
     }
 
     /// Look up a stable handle. Losing the selected tab must never redirect

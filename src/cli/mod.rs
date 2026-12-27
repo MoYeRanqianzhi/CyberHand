@@ -13,7 +13,7 @@ use cyberhand_computer_use::{
 };
 mod agent_input;
 mod mcp;
-mod resident;
+pub(crate) mod resident;
 mod run;
 pub(crate) use resident::start as start_desktop;
 use serde_json::{Value, json};
@@ -33,6 +33,9 @@ enum Cli {
     /// Run an embedded JavaScript automation script without a model.
     #[command(after_help = run::HELP)]
     Run(run::Args),
+    /// Operate a named browser, isolated context or approved extension tab.
+    #[command(after_help = crate::browser::command::HELP)]
+    Browser(crate::browser::command::Args),
     /// Serve read-only display and screenshot tools over MCP stdio.
     #[command(
         after_help = "Configure a trusted host to start the executable with args [\"mcp\"].
@@ -308,6 +311,11 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
         }
         Cli::Mcp { no_cursor } => mcp::serve(home, no_cursor).await,
         Cli::Run(args) => args.execute(home, out).await,
+        Cli::Browser(args) => {
+            *out = json!({});
+            *out = args.execute(home).await?;
+            Ok(())
+        }
         Cli::Use {
             options,
             once,
@@ -474,7 +482,15 @@ pub fn run_cli() {
             .max_blocking_threads(2)
             .build()
             .map_err(anyhow::Error::from)
-            .and_then(|rt| rt.block_on(resident::serve()));
+            .and_then(|rt| {
+                if env::var_os("CYBERHAND_BROWSER_SERVICE").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    rt.block_on(crate::browser::ipc::serve())
+                } else {
+                    rt.block_on(resident::serve())
+                }
+            });
         if let Err(e) = result {
             eprintln!("{e:#}");
             std::process::exit(1);

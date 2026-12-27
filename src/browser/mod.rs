@@ -1,0 +1,460 @@
+//! Browser controllers are keyed independently of their display names.
+//! CLI command lines can reconnect through a local authenticated channel.
+//! Embedded agents keep their instances in process and never share a
+//! default tab, persistent profile or debugger endpoint with a sibling.
+use anyhow::{Context, Result, bail, ensure};
+use cyberhand_computer_use::browser::{Approval, Browser, Engine, Extension, Invitation, Launch};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    rc::Rc,
+    time::Duration,
+};
+use tokio::{sync::Mutex, time::Instant};
+pub(crate) mod command;
+pub(crate) mod ipc;
+mod profile;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Controller {
+    key: String,
+    label: String,
+}
+
+impl Controller {
+    pub fn new(kind: &str, id: &str) -> Self {
+        let key = format!("{:x}", Sha256::digest(format!("{kind}\0{id}")));
+        Self {
+            label: format!("{kind} {}", &key[..8]),
+            key,
+        }
+    }
+    pub fn cli() -> Self {
+        let caller = crate::session::caller(|k| std::env::var(k).ok());
+        let caller = std::env::var("CYBERHAND_BROWSER_CONTROLLER")
+            .ok()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| format!("explicit:{id}"))
+            .unwrap_or_else(|| {
+                if caller.is_empty() {
+                    format!(
+                        "directory:{}",
+                        std::env::current_dir().unwrap_or_default().display()
+                    )
+                } else {
+                    caller
+                }
+            });
+        Self::new("CLI", &caller)
+    }
+}
+
+/// Direct callers can name a browser executable, profile and debugger.
+/// A script or model may only choose installed browser channels, open a
+/// disposable session or request a fresh, visible extension approval.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Direct,
+    Tool,
+}
+
+struct Instance {
+    browser: Browser,
+    profile: profile::Profile,
+    label: String,
+    last: Instant,
+    attached: bool,
+    // Track context names until disposal. New pages in a live context
+    // inherit its current login state, including deliberate logouts.
+    initialized: BTreeSet<String>,
+    contexts: BTreeMap<String, profile::Profile>,
+}
+
+type Slot = Rc<Mutex<Option<Instance>>>;
+type Entries = BTreeMap<(String, String), Slot>;
+
+#[derive(Default, Clone)]
+pub(crate) struct Pool(Rc<RefCell<Entries>>);
+
+fn session_name(p: &Value) -> Result<&str> {
+    let name = p
+        .get("session")
+        .map(|v| v.as_str().context("session must be a name"))
+        .transpose()?
+        .unwrap_or("default");
+    ensure!(
+        !name.trim().is_empty() && name.len() <= 80 && !name.chars().any(char::is_control),
+        "invalid browser session name"
+    );
+    Ok(name)
+}
+
+impl Instance {
+    fn describe(&self, name: &str) -> Value {
+        json!({"session":name,"browserId":self.browser.id(),"product":self.browser.product(),
+            "controller":self.label,"attached":self.attached,"extension":self.browser.extension(),
+            "persistent":self.profile.launch.profile.is_some(),"configuration":self.profile.name,
+            "tabs":self.browser.tabs().len(),"selected":self.browser.selected()})
+    }
+    fn expires(&self) -> Option<Instant> {
+        (self.profile.idle_timeout != 0)
+            .then(|| self.last + Duration::from_millis(self.profile.idle_timeout))
+    }
+}
+
+impl Pool {
+    fn list(&self, controller: &Controller, all: bool) -> Value {
+        let mut sessions = Vec::new();
+        for ((owner, name), slot) in self.0.borrow().iter() {
+            if owner != &controller.key && !all {
+                continue;
+            }
+            if let Ok(locked) = slot.try_lock() {
+                if let Some(instance) = locked.as_ref().filter(|i| i.browser.connected()) {
+                    let mut row = instance.describe(name);
+                    row["owned"] = json!(owner == &controller.key);
+                    sessions.push(row);
+                }
+            } else {
+                sessions.push(json!({"session":name,"busy":true,"owned":owner==&controller.key,"controllerId":&owner[..8]}));
+            }
+        }
+        json!({"sessions":sessions})
+    }
+
+    /// Compute one wake time for the entire local service. While no client
+    /// is active, a persistent session with no timeout needs no polling.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.0
+            .borrow()
+            .values()
+            .filter(|slot| Rc::strong_count(slot) == 1)
+            .filter_map(|slot| slot.try_lock().ok()?.as_ref()?.expires())
+            .min()
+    }
+    pub fn empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+
+    pub async fn reap(&self) {
+        let mut retired = Vec::new();
+        self.0.borrow_mut().retain(|_, slot| {
+            if Rc::strong_count(slot) > 1 {
+                return true;
+            }
+            let Ok(mut state) = slot.try_lock() else {
+                return true;
+            };
+            if state.as_ref().is_some_and(|i| {
+                i.browser.connected() && i.expires().is_none_or(|t| t > Instant::now())
+            }) {
+                return true;
+            }
+            if let Some(entry) = state.take() {
+                retired.push(entry.browser);
+            }
+            false
+        });
+        for browser in retired {
+            let _ = browser.close().await;
+        }
+    }
+
+    pub async fn close(&self, controller: &Controller) -> Result<()> {
+        let owned: Vec<_> = self
+            .0
+            .borrow()
+            .iter()
+            .filter(|((owner, _), _)| owner == &controller.key)
+            .map(|(_, slot)| slot.clone())
+            .collect();
+        let mut issue = None;
+        for slot in owned {
+            let mut guard = slot.lock().await;
+            if let Some(instance) = guard.take()
+                && let Err(e) = instance.browser.close().await
+            {
+                issue = Some(e);
+            }
+        }
+        self.reap().await;
+        match issue {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    pub async fn call(
+        &self,
+        home: &Path,
+        owner: &Controller,
+        access: Access,
+        mut p: Value,
+    ) -> Result<Value> {
+        let action = p["action"]
+            .as_str()
+            .context("expected browser action")?
+            .to_owned();
+        let name = session_name(&p)?.to_owned();
+        if access == Access::Tool {
+            ensure!(
+                p.get("files").is_none(),
+                "file transfer requires explicit host authorization"
+            );
+        }
+        if action == "list" {
+            return Ok(self.list(owner, access == Access::Direct && p["all"] == true));
+        }
+        if action == "close-all" {
+            self.close(owner).await?;
+            return Ok(json!({"closed":true}));
+        }
+        let opening = matches!(action.as_str(), "open" | "attach");
+        let key = (owner.key.clone(), name.clone());
+        let slot = {
+            let mut entries = self.0.borrow_mut();
+            entries.retain(|_, v| {
+                Rc::strong_count(v) > 1 || v.try_lock().map_or(true, |s| s.is_some())
+            });
+            if !entries.contains_key(&key) {
+                ensure!(
+                    opening,
+                    "no session named {name} for this controller. Open one first"
+                );
+                ensure!(entries.len() < 64, "close an unused browser session first");
+            }
+            entries.entry(key).or_default().clone()
+        };
+        let mut state = slot.lock().await;
+        if state.as_ref().is_some_and(|i| !i.browser.connected()) {
+            *state = None;
+        }
+        if opening {
+            ensure!(
+                state.is_none(),
+                "session {name} already open. Choose another name or close it first"
+            );
+            let profile = profile::Profile::parse(home, owner, &name, &p, access)?;
+            // The browser's native profile lock is authoritative, including
+            // when another controller runs in a different OS process.
+            if let Some(path) = profile.launch.profile.as_ref() {
+                for ((_, other), entry) in self.0.borrow().iter() {
+                    if let Ok(other_state) = entry.try_lock()
+                        && let Some(active) = other_state.as_ref()
+                        && active.profile.launch.profile.as_ref() == Some(path)
+                    {
+                        bail!("profile is in use by {} / {other}", active.label);
+                    }
+                }
+            }
+            let label = format!("{} · {name}", owner.label);
+            let mut browser = if action == "attach" {
+                attach(&profile, &label, &p, access).await?
+            } else {
+                Browser::launch(profile.launch.clone()).await?
+            };
+            let initial=async {
+                profile.apply(&mut browser,true).await?;
+                if p.get("url").is_some() {
+                    profile.resolve_url(&mut p)?;
+                    Box::pin(browser.execute(json!({"action":"goto","url":p["url"],"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))).await?;
+                }
+                Ok::<_,anyhow::Error>(())
+            }.await;
+            if let Err(error) = initial {
+                let _ = browser.close().await;
+                return Err(error);
+            }
+            *state = Some(Instance {
+                browser,
+                profile,
+                label,
+                last: Instant::now(),
+                attached: action == "attach",
+                initialized: BTreeSet::from([String::new()]),
+                contexts: BTreeMap::new(),
+            });
+            let entry = state.as_ref().unwrap();
+            let mut row = entry.describe(&name);
+            row["tab"] = json!(entry.browser.selected());
+            row["result"] = json!({"tabs":entry.browser.tabs()});
+            return Ok(row);
+        }
+        let entry = state
+            .as_mut()
+            .context("browser disconnected. Explicitly reopen the session")?;
+        if let Some(expected) = p.get("browserId") {
+            ensure!(
+                expected == entry.browser.id(),
+                "wrong or expired browser instance. List sessions again"
+            );
+        }
+        if matches!(action.as_str(), "close" | "detach") {
+            ensure!(
+                action == "close" || entry.attached,
+                "detach is only available on attached browsers"
+            );
+            let instance = state.take().unwrap();
+            let mut row = instance.describe(&name);
+            instance.browser.close().await?;
+            row["closed"] = json!(true);
+            return Ok(row);
+        }
+        entry.last = Instant::now();
+        let response = Box::pin(entry.perform(&action, p)).await;
+        entry.last = Instant::now();
+        let mut result = response?;
+        result["session"] = json!(name);
+        result["controller"] = json!(entry.label);
+        Ok(result)
+    }
+}
+
+impl Instance {
+    async fn perform(&mut self, action: &str, mut p: Value) -> Result<Value> {
+        match action {
+            "get-config" => {
+                return Ok(json!({"browserId":self.browser.id(),"result":self.profile.describe()}));
+            }
+            "context-new" => {
+                let name = p["name"]
+                    .as_str()
+                    .context("expected a new context name")?
+                    .to_owned();
+                let profile = self.profile.context(&p["options"])?;
+                let result = Box::pin(self.browser.execute(p)).await?;
+                self.contexts.insert(name, profile);
+                return Ok(result);
+            }
+            "context-close" => {
+                let name = p["name"]
+                    .as_str()
+                    .context("expected context name")?
+                    .to_owned();
+                let result = Box::pin(self.browser.execute(p)).await?;
+                self.initialized.remove(&name);
+                self.contexts.remove(&name);
+                return Ok(result);
+            }
+            "tab-new" => {
+                let name = p
+                    .get("context")
+                    .map(|v| v.as_str().context("expected context name"))
+                    .transpose()?
+                    .unwrap_or_default()
+                    .to_owned();
+                let profile = self.contexts.get(&name).unwrap_or(&self.profile);
+                profile.resolve_url(&mut p)?;
+                let url = p.as_object_mut().unwrap().remove("url");
+                let old = self.browser.selected().to_owned();
+                let result = Box::pin(self.browser.execute(p.clone())).await?;
+                let id = self.browser.selected().to_owned();
+                let configured=async {
+                    profile.apply(&mut self.browser,!self.initialized.contains(&name)).await?;
+                    self.initialized.insert(name);
+                    if let Some(url)=url{
+                        Box::pin(self.browser.execute(json!({"action":"goto","url":url,"tab":id,"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))).await?;
+                    }
+                    Ok::<_,anyhow::Error>(())
+                }.await;
+                if let Err(e) = configured {
+                    let _ = self.browser.close_page(&id).await;
+                    if !old.is_empty() {
+                        let _ = self.browser.select(&old).await;
+                    }
+                    return Err(e);
+                }
+                return Ok(result);
+            }
+            "goto" => {
+                let tab = p["tab"].as_str().unwrap_or(self.browser.selected());
+                let profile = self
+                    .browser
+                    .context_name(tab)
+                    .and_then(|name| self.contexts.get(name))
+                    .unwrap_or(&self.profile);
+                profile.resolve_url(&mut p)?;
+            }
+            _ => {}
+        }
+        Box::pin(self.browser.execute(p)).await
+    }
+}
+
+async fn attach(
+    profile: &profile::Profile,
+    label: &str,
+    p: &Value,
+    access: Access,
+) -> Result<Browser> {
+    let engine = profile.launch.browser;
+    if let Some(url) = p["cdp"].as_str().or_else(|| p["endpoint"].as_str()) {
+        ensure!(
+            access == Access::Direct,
+            "a debugger URL must be supplied by the host"
+        );
+        if url.starts_with("ws://") || url.starts_with("wss://") {
+            return Browser::connect(url).await;
+        }
+        let mut endpoint = reqwest::Url::parse(url)?;
+        ensure!(
+            matches!(endpoint.scheme(), "http" | "https"),
+            "use a CDP HTTP or WebSocket URL"
+        );
+        endpoint.set_path(&format!(
+            "{}/json/version",
+            endpoint.path().trim_end_matches('/')
+        ));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .build()?;
+        let mut response = client.get(endpoint).send().await?.error_for_status()?;
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                data.len() + chunk.len() <= 65536,
+                "CDP version response too large"
+            );
+            data.extend_from_slice(&chunk);
+        }
+        let info: Value = serde_json::from_slice(&data)?;
+        return Browser::connect(
+            info["webSocketDebuggerUrl"]
+                .as_str()
+                .context("no browser WebSocket")?,
+        )
+        .await;
+    }
+    let extension: Extension =
+        serde_json::from_value(p.get("extension").cloned().unwrap_or(json!("cyberhand")))?;
+    let options = Approval {
+        name: label.into(),
+        color: p["sessionColor"].as_str().map(String::from),
+        no_tab_group: p["noTabGroup"] == true,
+        background: p["background"] == true,
+        close_tabs_on_disconnect: access == Access::Direct && p["closeTabsOnDisconnect"] == true,
+        resume_group: access == Access::Direct && p["resumeSession"] == true,
+    };
+    let invitation = Invitation::new(extension, options).await?;
+    invitation.open(
+        if engine == Engine::Chromium {
+            Engine::Chrome
+        } else {
+            engine
+        },
+        profile.launch.executable.as_deref(),
+        p["profileDirName"].as_str().unwrap_or("Default"),
+        profile.launch.profile.as_deref(),
+    )?;
+    invitation
+        .accept(Duration::from_millis(
+            p["timeout"].as_u64().unwrap_or(120_000).min(300_000),
+        ))
+        .await
+}

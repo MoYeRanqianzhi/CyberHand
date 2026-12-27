@@ -35,6 +35,9 @@ pub(super) struct Target {
     pub cache: super::snapshot::Cache,
     pub input: super::input::Input,
     pub settings: super::settings::Settings,
+    // Only internal, hidden targets created for local storage reads use a
+    // synthetic response. No application page can opt into interception.
+    pub storage_document: bool,
 }
 
 #[derive(Default)]
@@ -109,6 +112,7 @@ impl State {
                     cache: Default::default(),
                     input: Default::default(),
                     settings: Default::default(),
+                    storage_document: false,
                 });
                 let mut enable = |method, params| effects.push((sid.clone(), method, params));
                 if matches!(kind.as_str(), "page" | "iframe") {
@@ -161,6 +165,15 @@ impl State {
                     return effects;
                 };
                 match method {
+                    "Fetch.requestPaused" if t.storage_document => {
+                        effects.push((session.to_owned(),"Fetch.fulfillRequest",json!({
+                            "requestId":p["requestId"],"responseCode":200,
+                            "responseHeaders":[{"name":"Content-Type","value":"text/html"},{"name":"Cache-Control","value":"no-store"},
+                                {"name":"Content-Security-Policy","value":"default-src 'none'"}],
+                            "body":"PCFkb2N0eXBlIGh0bWw+"
+                        })));
+                        return effects;
+                    }
                     "Page.javascriptDialogOpening" => t.dialog = Some(p.clone()),
                     "Page.javascriptDialogClosed" => t.dialog = None,
                     "Page.fileChooserOpened" => t.chooser = Some(p.clone()),
@@ -169,6 +182,16 @@ impl State {
                         t.loader = frame["loaderId"].as_str().map(str::to_owned);
                         t.cache = Default::default();
                         t.info.url = field(frame, "url");
+                        if let Ok(url) = url::Url::parse(&t.info.url) {
+                            let origin = url.origin().ascii_serialization();
+                            if let Some(identifier) = t.settings.session_scripts.remove(&origin) {
+                                effects.push((
+                                    session.to_owned(),
+                                    "Page.removeScriptToEvaluateOnNewDocument",
+                                    json!({"identifier":identifier}),
+                                ));
+                            }
+                        }
                         t.ready = false;
                         t.loaded = false;
                         t.chooser = None;
@@ -194,6 +217,7 @@ impl State {
                                 t.ready = true;
                                 t.loaded = true;
                             }
+                            Some("networkIdle") => {}
                             _ => return effects,
                         }
                     }

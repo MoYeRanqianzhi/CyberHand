@@ -4,6 +4,7 @@ pub use cyberhand_model_api as model_api;
 pub mod agent;
 mod aliases;
 mod annotations;
+mod browser;
 mod cli;
 mod direct;
 pub mod exec;

@@ -14,6 +14,100 @@ use url::Url;
 pub(super) struct Settings {
     media: BTreeMap<String, String>,
     pub viewport: Value,
+    pub session_scripts: BTreeMap<String, String>,
+}
+
+/// An origin with no live page still needs a document for IndexedDB.
+/// Supply a local blank response even if the site's server is unavailable.
+/// This guard also closes the hidden target when a restore is cancelled.
+struct StorageDocument<'a> {
+    page: Page<'a>,
+    native: String,
+}
+
+impl Drop for StorageDocument<'_> {
+    fn drop(&mut self) {
+        self.page
+            .browser
+            .wire
+            .release("", "Target.closeTarget", json!({"targetId":self.native}));
+    }
+}
+
+impl<'a> Page<'a> {
+    async fn storage_document(&self, origin: &str) -> Result<StorageDocument<'a>> {
+        let wire = &self.browser.wire;
+        let info = self
+            .context_command(
+                "Target.createTarget",
+                json!({"url":"about:blank","background":true,"hidden":true}),
+            )
+            .await?;
+        let native = text(&info, "targetId")?.to_owned();
+        let mut doc = StorageDocument {
+            page: self.clone(),
+            native,
+        };
+        // Chromium represents a hidden target as "other" on some
+        // channels. The page auto-attach filter intentionally excludes
+        // unrelated "other" targets, so attach only this exact ID.
+        let target = wire
+            .call("", "Target.getTargetInfo", json!({"targetId":doc.native}))
+            .await?;
+        if target["targetInfo"]["type"] != "page" {
+            wire.call(
+                "",
+                "Target.attachToTarget",
+                json!({"targetId":doc.native,"flatten":true}),
+            )
+            .await?;
+        }
+        let id = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            wire.wait(|s| {
+                s.targets
+                    .iter()
+                    .find(|t| t.native == doc.native)
+                    .map(|t| t.info.id.clone())
+            }),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "storage target did not attach ({})",
+                target["targetInfo"]["type"]
+            )
+        })??;
+        wire.state(|s| {
+            if let Some(t) = s.targets.iter_mut().find(|t| t.native == doc.native) {
+                t.storage_document = true;
+                t.info.kind = "page".into();
+            }
+        });
+        doc.page = self.browser.page(Some(&id))?;
+        doc.page.call("Page.enable", json!({})).await?;
+        doc.page
+            .call("Page.setLifecycleEventsEnabled", json!({"enabled":true}))
+            .await?;
+        doc.page
+            .call("Network.setBypassServiceWorker", json!({"bypass":true}))
+            .await?;
+        doc.page
+            .call("Network.setCacheDisabled", json!({"cacheDisabled":true}))
+            .await?;
+        doc.page
+            .call(
+                "Fetch.enable",
+                json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}]}),
+            )
+            .await?;
+        doc.page.goto(&format!("{origin}/")).await?;
+        ensure!(
+            doc.page.evaluate("location.origin").await? == origin,
+            "storage document has an unexpected origin"
+        );
+        Ok(doc)
+    }
 }
 
 impl Page<'_> {
@@ -175,8 +269,8 @@ impl Page<'_> {
         super::value(self.call("Runtime.callFunctionOn", params).await?)
     }
 
-    // Never navigate to a state file's origins or run scripts from it.
-    // Restore through the inspected frame or the browser's storage domain.
+    // Validate the complete list before changing the cookie jar. Only
+    // values cross into the isolated storage world, never executable code.
     async fn restore(&self, state: &Value) -> Result<()> {
         ensure!(
             self.browser.extension.is_none(),
@@ -210,43 +304,72 @@ impl Page<'_> {
                     && url.origin().ascii_serialization() == origin,
                 "expected an HTTP origin"
             );
-            ensure!(
-                pages.contains_key(origin)
-                    || entry.get("indexedDB").is_none() && entry.get("sessionStorage").is_none(),
-                "open the destination origin to restore IndexedDB or session storage"
-            );
-            for pair in entry["localStorage"]
-                .as_array()
-                .context("expected localStorage array")?
-            {
-                text(pair, "name")?;
-                text(pair, "value")?;
+            for key in ["localStorage", "sessionStorage"] {
+                if key == "sessionStorage" && entry.get(key).is_none() {
+                    continue;
+                }
+                for pair in entry[key].as_array().context("expected storage array")? {
+                    text(pair, "name")?;
+                    text(pair, "value")?;
+                }
             }
         }
         self.set_cookies(cookies).await?;
         for entry in origins {
             let origin = text(entry, "origin")?;
-            let page = pages.get(origin);
-            for kind in ["localStorage", "sessionStorage"] {
-                for pair in entry[kind].as_array().into_iter().flatten() {
-                    let key = text(pair, "name")?;
-                    let value = text(pair, "value")?;
-                    if let Some(page) = page {
-                        let op = if kind == "localStorage" {
-                            "localstorage-set"
-                        } else {
-                            "sessionstorage-set"
-                        };
-                        page.storage(op, &json!({"key":key,"value":value})).await?;
-                    } else {
-                        self.call("DOMStorage.setDOMStorageItem",json!({"storageId":{"securityOrigin":origin,"isLocalStorage":true},"key":key,"value":value})).await?;
-                    }
+            let doc;
+            let page = if let Some(page) = pages.get(origin) {
+                page
+            } else {
+                doc = self.storage_document(origin).await?;
+                &doc.page
+            };
+            let session = if pages.contains_key(origin) {
+                entry["sessionStorage"].clone()
+            } else {
+                Value::Null
+            };
+            super::value(page.call("Runtime.callFunctionOn",json!({
+                "executionContextId":page.world(false).await?,
+                "functionDeclaration":"(origin,local,session)=>{if(location.origin!==origin)throw Error('origin changed');for(const pair of local)localStorage.setItem(pair.name,pair.value);for(const pair of session||[])sessionStorage.setItem(pair.name,pair.value)}",
+                "arguments":[{"value":origin},{"value":entry["localStorage"]},{"value":session}],"returnByValue":true
+            })).await?)?;
+            if !pages.contains_key(origin)
+                && entry["sessionStorage"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+            {
+                // sessionStorage belongs to the destination tab. Install a
+                // one-navigation initializer in that tab's isolated world.
+                let source = format!(
+                    "if(self===top && location.origin==={})for(const pair of JSON.parse({}))sessionStorage.setItem(pair.name,pair.value)",
+                    json!(origin),
+                    json!(entry["sessionStorage"].to_string())
+                );
+                let script = self
+                    .call(
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({"source":source,"worldName":"CyberHand"}),
+                    )
+                    .await?;
+                let id = text(&script, "identifier")?.to_owned();
+                if let Some(old) = self.browser.wire.state(|s| {
+                    s.targets
+                        .iter_mut()
+                        .find(|t| t.session == self.session)?
+                        .settings
+                        .session_scripts
+                        .insert(origin.to_owned(), id)
+                }) {
+                    self.call(
+                        "Page.removeScriptToEvaluateOnNewDocument",
+                        json!({"identifier":old}),
+                    )
+                    .await?;
                 }
             }
             if let Some(db) = entry.get("indexedDB") {
-                page.context("open the destination origin")?
-                    .database(Some(db))
-                    .await?;
+                page.database(Some(db)).await?;
             }
         }
         Ok(())

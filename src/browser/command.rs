@@ -1,0 +1,502 @@
+//! Parse human-friendly browser verbs in the invoking process. Service
+//! requests carry validated JSON, never shell syntax, a working directory
+//! or a caller-selected destination for the service to write.
+use super::{Access, ipc};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use cyberhand_computer_use::browser::Extension;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+pub(crate) const HELP: &str = r##"Examples
+  ch browser open https://example.org --browser=chrome
+  ch browser -s work open --config=browser.json --persistent
+  ch browser -s work snapshot --depth=4 --boxes
+  ch browser -s work click "getByRole('button', {name: 'Save'})"
+  ch browser -s work fill "#email" "me@example.org" --submit
+  ch browser -s work tab-new https://example.org --isolated-context=other
+  ch browser -s work screenshot --full-page --filename=page.png
+  ch browser -s work close
+  ch browser extension ./cyberhand-extension
+  ch browser attach --extension=cyberhand --browser=chrome
+  ch browser attach --extension=playwright --browser=msedge
+  ch browser attach --cdp=http://127.0.0.1:9222
+  ch browser call '{"action":"snapshot","interactive":true}'
+
+Session      open [URL]  attach  list [--all]  info  get-config  close  detach  close-all
+             --headed  --persistent  --profile=DIR  --config=FILE  --idle-timeout=MS
+             --browser-id=ID rejects a session that has since been replaced
+Pages        goto URL  go-back  go-forward  reload  title  url  content  set-content HTML
+             tab-list  tab-new [URL]  tab-select ID|INDEX  tab-close [ID|INDEX]
+             context-new NAME  context-close NAME  frames  --frame=SELECTOR
+Observation  snapshot [TARGET] [--since=ID]  find TEXT [--regex]  read TARGET
+             count  all  texts  visible  checked  bounding-box  generate-locator
+             inner-text  inner-html  text-content  input-value  attribute TARGET NAME
+             screenshot [TARGET]  pdf  --filename=NEW_FILE  --base64
+Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
+             fill TARGET TEXT  clear TARGET  select TARGET VALUE  drag FROM TO
+             upload PATH... [--target=SELECTOR]  drop TARGET --path=FILE
+             dialog  dialog-accept [TEXT]  dialog-dismiss  highlight  hide-highlight
+             press KEY  keydown KEY  keyup KEY  type TEXT  insert-text TEXT
+             mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
+Scripting    eval EXPRESSION  eval FUNCTION TARGET  wait-for TEXT  wait-for-url URL
+Storage      state-save [FILE]  state-load FILE  cookie-list|get|set|delete|clear
+             localstorage-list|get|set|delete|clear  sessionstorage-list|get|set|delete|clear
+Emulation    resize WIDTH HEIGHT  set-color-scheme  set-media  set-reduced-motion
+             set-forced-colors  set-contrast  network-state-set online|offline
+
+Use a snapshot ref, CSS, XPath or a role locator as TARGET. Refuse stale tabs and refs.
+A new session is isolated by default. The browser must be installed. Extension mode
+requires approval in the browser. Disconnecting preserves the user's browser."##;
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    /// Logical browser session, separate for each controller.
+    #[arg(short = 's', long)]
+    session: Option<String>,
+    /// Verb and positional parameters. Use call - to read a JSON request on stdin.
+    #[arg(required = true, trailing_var_arg = true)]
+    command: Vec<String>,
+}
+
+fn read(path: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if path == "-" {
+        std::io::stdin()
+            .lock()
+            .take((16 << 20) + 1)
+            .read_to_end(&mut bytes)?;
+    } else {
+        fs::File::open(path)?
+            .take((16 << 20) + 1)
+            .read_to_end(&mut bytes)?;
+    }
+    ensure!(bytes.len() <= 16 << 20, "input exceeds 16 MiB");
+    Ok(bytes)
+}
+fn configuration(path: &str) -> Result<Value> {
+    let mut bytes = read(path)?;
+    crate::config::strip_jsonc(&mut bytes)?;
+    let mut value: Value = serde_json::from_slice(&bytes)?;
+    ensure!(value.is_object(), "browser configuration must be an object");
+    // Resolve paths on the client before any request is sent. The local
+    // service is intentionally independent of the client's directory.
+    let file = std::path::absolute(path)?;
+    let base = file.parent().context("expected configuration file")?;
+    for root in [
+        "",
+        "/browser",
+        "/launchOptions",
+        "/browser/launchOptions",
+        "/contextOptions",
+        "/browser/contextOptions",
+    ] {
+        if let Some(group) = value.pointer_mut(root).and_then(Value::as_object_mut) {
+            for key in ["executable", "executablePath", "profile", "userDataDir"] {
+                if let Some(raw) = group.get(key).and_then(Value::as_str) {
+                    group.insert(key.to_owned(), json!(base.join(raw)));
+                }
+            }
+            if let Some(paths) = group.get_mut("extensions").and_then(Value::as_array_mut) {
+                for item in paths {
+                    *item =
+                        json!(base.join(item.as_str().context("expected extension directory")?));
+                }
+            }
+            if let Some(raw) = group.get("storageState").and_then(Value::as_str) {
+                let state = serde_json::from_slice(&read(
+                    base.join(raw)
+                        .to_str()
+                        .context("expected UTF-8 state path")?,
+                )?)?;
+                group.insert("storageState".to_owned(), state);
+            }
+        }
+    }
+    Ok(value)
+}
+fn option_name(raw: &str) -> String {
+    let mut upper = false;
+    let mut name = String::new();
+    for c in raw.chars() {
+        if c == '-' {
+            upper = true;
+        } else if upper {
+            name.push(c.to_ascii_uppercase());
+            upper = false;
+        } else {
+            name.push(c);
+        }
+    }
+    name
+}
+
+fn argument(key: &str, raw: &str) -> Result<Value> {
+    Ok(match key {
+        "x" | "y" | "toX" | "toY" | "dx" | "dy" | "deviceScaleFactor" | "latitude"
+        | "longitude" | "accuracy" | "expires" | "scale"
+            if raw != "css" && raw != "device" =>
+        {
+            json!(raw.parse::<f64>()?)
+        }
+        "index" | "depth" | "limit" | "timeout" | "width" | "height" | "idleTimeout" | "delay"
+        | "quality" | "steps" | "ms" | "clickCount" | "status" | "fps" | "duration" => {
+            json!(raw.parse::<u64>()?)
+        }
+        "params" | "stateJson" | "headers" | "modifiers" | "arg" | "fields" | "init"
+        | "permissions" | "clip" | "position" | "viewport" | "screen" | "geolocation"
+        | "options" => serde_json::from_str(raw).with_context(|| format!("{key} expects JSON"))?,
+        _ => json!(raw),
+    })
+}
+
+fn positionals(action: &str) -> &'static [&'static str] {
+    match action {
+        "open" | "goto" | "tab-new" | "wait-for-url" => &["url"],
+        "context-new" | "context-close" | "cookie-get" | "cookie-delete" | "webmcp-call" => {
+            &["name"]
+        }
+        "tab-select" | "tab-close" => &["tab"],
+        "click" | "dblclick" => &["target", "button"],
+        "fill" => &["target", "text"],
+        "select" => &["target", "values"],
+        "drag" => &["target", "to"],
+        "eval" => &["code", "target"],
+        "run-code" | "wait-for-function" | "add-init-script" => &["code"],
+        "set-content" => &["html"],
+        "find" => &["query"],
+        "wait-for" | "type" | "insert-text" | "dialog-accept" => &["text"],
+        "wait-for-timeout" => &["ms"],
+        "wait-for-load-state" | "network-state-set" => &["state"],
+        "press" | "keydown" | "keyup" => &["key"],
+        "mousemove" => &["x", "y"],
+        "mousedown" | "mouseup" => &["button"],
+        "mousewheel" => &["dx", "dy"],
+        "resize" => &["width", "height"],
+        "set-geolocation" => &["latitude", "longitude", "accuracy"],
+        "set-timezone" => &["timezoneId"],
+        "set-locale" => &["locale"],
+        "set-user-agent" => &["userAgent"],
+        "attribute" | "css" => &["target", "name"],
+        "set-color-scheme" | "set-media" | "set-reduced-motion" | "set-forced-colors"
+        | "set-contrast" => &["value"],
+        "state-save" | "state-load" | "video-start" | "video-stop" | "tracing-stop"
+        | "recording-stop" => &["filename"],
+        "cookie-set" => &["name", "value"],
+        "localstorage-get"
+        | "localstorage-delete"
+        | "sessionstorage-get"
+        | "sessionstorage-delete" => &["key"],
+        "localstorage-set" | "sessionstorage-set" => &["key", "value"],
+        "route" | "unroute" => &["pattern"],
+        "request" | "request-headers" | "request-body" | "response-headers" | "response-body" => {
+            &["index"]
+        }
+        "console" => &["level"],
+        "requests" => &["filter"],
+        "video-chapter" => &["title"],
+        "extension" => &["directory"],
+        "call" => &["json"],
+        "fill-form" => &["fields"],
+        _ => &["target"],
+    }
+}
+
+pub(crate) fn parse(words: &[String]) -> Result<Value> {
+    let action = words.first().context("expected action")?.as_str();
+    let mut p = json!({"action":action});
+    let keys = positionals(action);
+    let mut pos = 0;
+    let mut parsing = true;
+    let mut args = words[1..].iter();
+    let mut files = Vec::new();
+    while let Some(word) = args.next() {
+        if parsing && word == "--" {
+            parsing = false;
+            continue;
+        }
+        if let Some(arg) = word.strip_prefix("--").filter(|_| parsing) {
+            let (raw, v) = arg
+                .split_once('=')
+                .map(|(k, v)| (k, Some(v)))
+                .unwrap_or((arg, None));
+            let key = option_name(raw);
+            let key = match key.as_str() {
+                "isolatedContext" => "context",
+                "indexedDb" => "indexedDB",
+                "baseUrl" => "baseURL",
+                key => key,
+            };
+            let boolean = matches!(
+                key,
+                "help"
+                    | "isolated"
+                    | "headed"
+                    | "persistent"
+                    | "headless"
+                    | "fullPage"
+                    | "base64"
+                    | "regex"
+                    | "boxes"
+                    | "interactive"
+                    | "submit"
+                    | "force"
+                    | "trial"
+                    | "hide"
+                    | "secure"
+                    | "httpOnly"
+                    | "omitBackground"
+                    | "noTabGroup"
+                    | "background"
+                    | "closeTabsOnDisconnect"
+                    | "resumeSession"
+                    | "mobile"
+                    | "all"
+                    | "hasTouch"
+                    | "isMobile"
+                    | "offline"
+                    | "clear"
+                    | "static"
+                    | "indexedDB"
+                    | "sessionStorage"
+                    | "hires"
+                    | "landscape"
+                    | "printBackground"
+                    | "asFunction"
+                    | "cursor"
+                    | "raw"
+                    | "annotate"
+                    | "json"
+            );
+            let value = if boolean {
+                json!(v.map(str::parse::<bool>).transpose()?.unwrap_or(true))
+            } else if key == "abort" && v.is_none() {
+                json!(true)
+            } else {
+                let raw = v
+                    .or_else(|| args.next().map(String::as_str))
+                    .with_context(|| format!("--{raw} expects a value"))?;
+                argument(key, raw)?
+            };
+            if key == "path" && action == "drop" {
+                files.push(value);
+                continue;
+            }
+            if matches!(key, "header" | "removeHeader") {
+                if p[key].is_null() {
+                    p[key] = json!([]);
+                }
+                p[key].as_array_mut().unwrap().push(value);
+            } else if key == "data" && action == "drop" {
+                let (mime, value) = value
+                    .as_str()
+                    .unwrap()
+                    .split_once('=')
+                    .context("expected MIME=TEXT")?;
+                p["data"][mime] = json!(value);
+            } else {
+                ensure!(
+                    key != "action" && p.get(key).is_none(),
+                    "duplicate or reserved option {key}"
+                );
+                p[key] = value;
+            }
+        } else if action == "upload" {
+            files.push(json!(word));
+        } else {
+            let name = *keys.get(pos).context("unexpected positional argument")?;
+            ensure!(p.get(name).is_none(), "duplicate argument {name}");
+            if name == "tab"
+                && let Ok(index) = word.parse::<usize>()
+            {
+                p["index"] = json!(index);
+            } else {
+                p[name] = argument(name, word)?;
+            }
+            pos += 1;
+        }
+    }
+    if action == "call" {
+        let s = p["json"]
+            .as_str()
+            .context("call needs a JSON request or -")?;
+        p = if s == "-" {
+            serde_json::from_slice(&read("-")?)?
+        } else {
+            serde_json::from_str(s)?
+        };
+        ensure!(p["action"].is_string(), "expected action in JSON object");
+    }
+    if !files.is_empty() {
+        p["files"] = json!(files);
+    }
+    if p["hide"] == true && action == "highlight" {
+        p["action"] = json!("hide-highlight");
+    }
+    if p["asFunction"] == true {
+        p["function"] = json!(true);
+    }
+    if p["extension"] == "chrome" || p["extension"] == "msedge" {
+        p["browser"] = p["extension"].take();
+        p["extension"] = json!("playwright");
+    }
+    Ok(p)
+}
+
+pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
+    let action = p["action"].as_str().context("missing action")?.to_owned();
+    if let Some(config) = p["config"].as_str().map(str::to_owned) {
+        p["configuration"] = configuration(&config)?;
+        p["configName"] = json!(config);
+    }
+    if let Some(path) = p["storageState"].as_str() {
+        p["storageState"] = serde_json::from_slice(&read(path)?)?;
+    }
+    for key in ["profile", "executable", "executablePath", "userDataDir"] {
+        if let Some(path) = p[key].as_str() {
+            p[key] = json!(std::path::absolute(path)?);
+        }
+    }
+    if let Some(files) = p["files"].as_array_mut() {
+        for path in files {
+            let file = fs::canonicalize(path.as_str().context("file path expected")?)?;
+            ensure!(file.is_file() || file.is_dir(), "invalid input file");
+            *path = json!(file);
+        }
+    }
+    if let Some(path) = p["bodyFile"].as_str() {
+        p["bodyBase64"] = json!(STANDARD.encode(read(path)?));
+    }
+    if let Some(path) = p["filename"].as_str() {
+        match action.as_str() {
+            "state-load" => {
+                p["state"] = serde_json::from_slice(&read(path)?)?;
+                p.as_object_mut().unwrap().remove("filename");
+            }
+            "run-code" => {
+                p["code"] = json!(String::from_utf8(read(path)?)?);
+                p.as_object_mut().unwrap().remove("filename");
+            }
+            _ => {}
+        }
+    }
+    if action == "screenshot" && p["hires"] != true && p.get("scale").is_none() {
+        p["scale"] = json!("css");
+    }
+    let output = p["filename"].as_str().map(PathBuf::from);
+    if let Some(path) = &output {
+        ensure!(!path.try_exists()?, "output already exists");
+    }
+    Ok(output)
+}
+
+/// Publish complete artifacts only. A caller supplies the file path, a
+/// page never chooses where its responses or downloads are saved.
+pub(crate) fn deliver(
+    out: &mut Value,
+    path: Option<&Path>,
+    action: &str,
+    base64: bool,
+) -> Result<()> {
+    let artifact = matches!(
+        action,
+        "screenshot" | "pdf" | "video-stop" | "tracing-stop" | "response-body" | "download-save"
+    );
+    let data = if artifact {
+        out["result"]["base64"].as_str()
+    } else {
+        None
+    };
+    if path.is_none() && (data.is_none() || base64) && action != "state-save" {
+        return Ok(());
+    }
+    let mime = out["result"]["mime"]
+        .as_str()
+        .unwrap_or("application/json")
+        .to_owned();
+    let suffix = match mime.as_str() {
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/webp" => ".webp",
+        "application/pdf" => ".pdf",
+        "video/mp4" => ".mp4",
+        "video/webm" => ".webm",
+        "application/zip" => ".zip",
+        "application/json" => ".json",
+        _ => ".bin",
+    };
+    let bytes = if let Some(data) = data {
+        STANDARD.decode(data)?
+    } else if let Some(value) = out["result"].as_str() {
+        value.as_bytes().to_vec()
+    } else {
+        serde_json::to_vec_pretty(&out["result"])?
+    };
+    let directory = path
+        .map(std::path::absolute)
+        .transpose()?
+        .and_then(|v| v.parent().map(Path::to_owned))
+        .unwrap_or_else(std::env::temp_dir);
+    let mut file = tempfile::Builder::new()
+        .prefix("cyberhand-browser-")
+        .suffix(suffix)
+        .tempfile_in(directory)?;
+    file.write_all(&bytes)?;
+    file.flush()?;
+    let dest = if let Some(path) = path {
+        file.persist_noclobber(path)?;
+        std::path::absolute(path)?
+    } else {
+        file.keep()?.1
+    };
+    out["result"] = json!({"path":dest,"bytes":bytes.len(),"mime":mime});
+    Ok(())
+}
+
+impl Args {
+    pub async fn execute(self, home: PathBuf) -> Result<Value> {
+        let mut p = parse(&self.command)?;
+        if let Some(name) = self.session {
+            ensure!(p.get("session").is_none(), "duplicate session");
+            p["session"] = json!(name);
+        } else if p.get("session").is_none()
+            && let Ok(name) = std::env::var("CYBERHAND_BROWSER_SESSION")
+        {
+            p["session"] = json!(name);
+        }
+        let action = p["action"].as_str().unwrap().to_owned();
+        if action == "extension" {
+            let path = std::path::absolute(
+                p["directory"]
+                    .as_str()
+                    .context("extension needs a new output directory")?,
+            )?;
+            Extension::export(&path)?;
+            return Ok(json!({"status":"ok","path":path,"id":Extension::CyberHand.id()}));
+        }
+        if p["help"] == true {
+            println!("{HELP}");
+            return Ok(Value::Null);
+        }
+        let path = prepare(&mut p)?;
+        let base64 = p["base64"] == true;
+        let raw = p["raw"] == true;
+        let mut out = ipc::call(&home, p, Access::Direct).await?;
+        deliver(&mut out, path.as_deref(), &action, base64)?;
+        if raw {
+            let value = out.get("result").unwrap_or(&out);
+            if let Some(text) = value.as_str() {
+                println!("{text}");
+            } else {
+                println!("{value}");
+            }
+            return Ok(Value::Null);
+        }
+        out["status"] = json!("ok");
+        Ok(out)
+    }
+}
