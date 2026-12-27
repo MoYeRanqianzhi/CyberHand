@@ -2077,6 +2077,75 @@ def check_devices(cli, tab, engine):
     print("Device catalog, explicit and generic phones, rotated pages and isolated overrides passed.")
 
 
+def check_web_assertions(cli):
+    """Exercise strict, list, accessibility and asynchronous page assertions."""
+    result=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage("/assertions")
+        await p.setContent('<title>  Test   Title </title><style>#customer::before {content:"ok";color:rgb(7,12,55)}</style>'+
+            '<div id=customer role=alert aria-label="Buyer" aria-description="Temporary alert" class="first active">ALPHA   abc</div>'+
+            '<div role=alert aria-label="Buyer" class="two active" aria-describedby="message">BETA</div>'+
+            '<input id=name required aria-describedby="message" aria-errormessage="a b" data-check="A b">'+
+            '<span hidden id=message>Contact   name</span><span id=a>Missing.</span><span id=b>Try again.</span>'+
+            '<input type=checkbox><select multiple><option value=red selected>Red</option><option value=blue selected>Blue</option></select>'+
+            '<article></article><section style="height:10px;overflow:hidden"><div id=tall style="height:100px"></div></section>')
+        const check=expect.configure({timeout:2000})
+        await check(p).toHaveURL("/assertions")
+        await check(p).toHaveURL(url=>url.pathname==="/assertions")
+        await check(p).toHaveTitle("Test Title")
+        const alerts=p.getByRole("alert",{name:"Buyer"})
+        await check(alerts).toHaveCount(2)
+        await check(alerts).toContainClass(["active first","active"])
+        await check(alerts).toHaveClass([/first/,"two active"])
+        await check(alerts).toHaveText(["alpha abc",/beta/g],{ignoreCase:true})
+        await check(alerts).toContainText(["BETA"])
+        const buyer=p.getByRole("alert",{name:"Buyer",description:/temporary/i})
+        await check(buyer).toHaveId("customer")
+        await check(buyer).toHaveCSS("color","rgb(7, 12, 55)",{pseudo:"::before"})
+        await check(buyer).not.toHaveText(/alpha/i,{ignoreCase:false})
+        await check(buyer).toHaveAccessibleDescription("TEMPORARY ALERT",{ignoreCase:true})
+        await check(alerts.last()).toHaveAccessibleDescription("Contact name")
+        const input=p.locator("#name")
+        await check(input).toHaveAttribute("required",{timeout:500})
+        await check(input).not.toHaveAttribute("missing")
+        await check(input).toHaveAttribute("data-check","a B",{ignoreCase:true})
+        await check(input).toHaveAccessibleErrorMessage("Missing. Try again.")
+        await check(input).toBeEmpty()
+        await input.fill("Ready")
+        await check(input).toHaveAccessibleErrorMessage("")
+        await check(input).toHaveValue("Ready")
+        await check(p.locator("select")).toHaveValues(["red",/bl/])
+        const box=p.getByRole("checkbox")
+        await box.evaluate(el=>{el.indeterminate=true;el.extra={key:42}})
+        await check(box).toBeChecked({indeterminate:true})
+        await check(box).toHaveJSProperty("extra",{key:42})
+        await check(box).toHaveJSProperty("extra.key",42)
+        await check(box).toHaveJSProperty("absent",undefined)
+        await check(box).not.toHaveJSProperty("absent.key",undefined)
+        await box.evaluate(el=>{el.meta={date:new Date(2000)};el.meta.self=el.meta})
+        const meta={date:new Date(2000)}
+        Object.defineProperty(meta,"self",{enumerable:true,get:()=>meta})
+        await check(box).toHaveJSProperty("meta",meta)
+        await check(p.locator("#tall")).toBeInViewport({ratio:0.05})
+        await check(p.locator("#tall")).not.toBeInViewport({ratio:0.9})
+        const later=p.locator("article button")
+        await check(later).toBeHidden({timeout:1})
+        await check(later).toBeAttached({attached:false,timeout:1})
+        await check(later).not.toBeVisible({timeout:1})
+        await check(later).toBeVisible({visible:false})
+        await check(later).not.toBeAttached()
+        let missing=false,strict=false
+        try{await check(later).not.toHaveText("ignored",{timeout:120})}catch(e){missing=true}
+        try{await check(alerts).toHaveText("BETA")}catch(e){strict=true}
+        await p.evaluate(()=>setTimeout(()=>document.querySelector("article").innerHTML="<button>Continue</button>",120))
+        await check(later).toHaveText("Continue")
+        await p.close()
+        await page.bringToFront()
+        return [missing,strict]
+    }""")["result"]
+    assert result==[True,True],result
+    print("Web assertions, description filters, clip ratios, strictness and retry on missing elements passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -2114,6 +2183,7 @@ def check(folder, binary, server, engine=None):
             a = cli("open", "/first", "--config=browser.json")
             check_inspector(cli, root, a["tab"])
             check_targeted_input(cli)
+            check_web_assertions(cli)
             check_permissions(cli)
             if engine=="webkit":
                 check_location_revocation(cli)
@@ -2175,6 +2245,7 @@ def check(folder, binary, server, engine=None):
         a = cli(*open_args, "--webmcp")
         check_auto_names(cli, root)
         check_targeted_input(cli)
+        check_web_assertions(cli)
         check_permissions(cli)
         check_emulation(cli)
         check_media(cli, a["tab"], engine)

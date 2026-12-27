@@ -488,7 +488,7 @@ impl Page<'_> {
             | "attached" | "detached" | "enabled" | "disabled" | "editable" | "checked"
             | "focused" | "text-content" | "inner-text" | "inner-html" | "outer-html"
             | "attribute" | "css" | "input-value" | "accessible-name" | "role" | "read"
-            | "select" => return self.query(&target(p)?, action, p.take()).await,
+            | "select" | "assertion-value" => return self.query(&target(p)?, action, p.take()).await,
             "hide-highlight" => {
                 if has_target {
                     return self.query(&target(p)?, action, p.take()).await;

@@ -241,6 +241,19 @@ await expect(Promise.resolve({count: 3})).resolves.toEqual({count: expect.any(Nu
 
 `expect.soft(value, "检查名称")` 记录失败并继续执行，结束时仍会报告失败。自定义匹配器可用 `expect.extend()` 添加。每个工作流有独立的 `w.expect`，可以共用外层的普通变量。
 
+页面和定位器断言会重新查找元素，直到匹配或超时。单元素断言遇到多个匹配项会报错。元素不存在时，可以用 `toBeHidden()` 或 `not.toBeAttached()`。如果要检查内容，即使用 `not.toHaveText()` 也会等元素出现。字符串文本会合并连续空白，正则表达式匹配原文。
+
+```js
+const buyer = page.getByRole("textbox", {description: /联系人/})
+await expect(buyer).toHaveAccessibleErrorMessage("请填写姓名")
+await expect(buyer).toBeInViewport({ratio: 0.5})
+await expect(page.locator("select[multiple]")).toHaveValues(["red", /blue/])
+await expect(page.locator("li")).toContainClass(["selected", "disabled"])
+await expect(page).toHaveURL(url => url.pathname === "/orders")
+```
+
+`toHaveText([...])` 和 `toHaveClass([...])` 按顺序逐项检查整个列表。`toContainText([...])` 允许跳过中间项，`toContainClass()` 按完整类名检查。`toHaveJSProperty("data.item", value)` 在页面环境读取属性，支持点分路径。
+
 ## 脚本、事件和文件
 
 默认情况下，CLI 脚本不能为浏览器操作指定本地文件。需要读写文件时，启动脚本的用户可以用 `--browser-root` 授权一个已存在的目录。脚本参数和页面内容都不能扩大授权。这个目录用于上传、视频、追踪、截图、状态和其他浏览器文件操作。相对路径从该目录解析，输出文件不能已存在。只授权本次任务所需的文件。

@@ -565,6 +565,8 @@ mod tests {
             more(5).not.toDivide(2)
             let count=0
             await expect.poll(()=>++count,{timeout:1000,intervals:[10]}).toBe(3)
+            let short=0
+            await expect.poll(()=>++short,{timeout:100,intervals:[500]}).toBe(2)
             let trials=0
             await expect(async()=>expect(++trials).toBe(3)).toPass({timeout:1000,intervals:[10]})
             let failed=0

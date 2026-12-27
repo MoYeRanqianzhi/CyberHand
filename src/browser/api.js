@@ -416,6 +416,7 @@ function __browserAPI(host,delay=__chDelay) {
                         const opts={...options}
                         if(by==="testId")opts.attribute??=testIdAttribute
                         if (opts.name!==undefined) opts.name=pattern(opts.name)
+                        if (opts.description!==undefined)opts.description=pattern(opts.description)
                         return loc(prefix.concat([{by,value:pattern(value),options:opts}]))
                     }
                 }
@@ -479,6 +480,7 @@ function __browserAPI(host,delay=__chDelay) {
             }
             const page={
                 ...lookup([]), _run:run, context:()=>context(state.ctx), id:()=>state.tab,
+                _baseURL:()=>context(state.ctx)._options.baseURL??baseURL,
                 localStorage:storage("localstorage"),sessionStorage:storage("sessionstorage"),
                 get request(){return page.context().request},
                 goto:(url,opts)=>navigate("goto",{...opts,url}),

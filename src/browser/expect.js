@@ -99,8 +99,11 @@ function __chExpect(delay) {
             const error=await probe(Math.min(300000,Math.max(1,end-Date.now())))
             if(!error)return
             const ms=intervals[Math.min(step++,intervals.length-1)]
-            if(Date.now()+ms>end)throw error
-            await delay(ms)
+            const left=end-Date.now()
+            if(left<=0)throw error
+            // A long next interval must not discard the remaining budget.
+            // Give a short assertion one last observation at its deadline.
+            await delay(Math.min(ms,left))
         }
     }
     function create(defaults,custom){
@@ -204,51 +207,122 @@ function __chExpect(delay) {
     return create({timeout:5000},{})
 }
 
+// String text assertions collapse layout whitespace. Regular expressions
+// inspect the original text and must not retain a global lastIndex across
+// polls. Attribute and value assertions preserve whitespace.
 function __chWebAssertions(actual,result,verify,negated,same,options,retryProbe) {
-    const normalize = s => typeof s === "string" ? s.replace(/\s+/g," ").trim() : s
-    function matches(a,b) { return b instanceof RegExp ? b.test(a) : normalize(a)===normalize(b) }
-    async function retry(test,name,opts={}) {
-        const timeout = opts.timeout ?? options.timeout
-        const end = Date.now() + timeout
-        for (;;) {
-            const left=Math.max(1,end-Date.now())
-            const ok=await test(left)
-            if (Boolean(ok)!==negated) return
-            if (Date.now()>=end) return verify(ok,name)
-            await actual._run("wait-for-timeout",{ms:Math.min(75,left)})
+    const normalize=s=>s.replace(/[\u200b\u00ad]/g,"").replace(/\s+/g," ").trim()
+    function match(value,expected,opts={},text=false,contains=false){
+        if(typeof value!=="string")return false
+        if(expected instanceof RegExp){
+            let flags=expected.flags
+            if(opts.ignoreCase!==undefined)flags=flags.replace("i","")+(opts.ignoreCase?"i":"")
+            return new RegExp(expected.source,flags).test(value)
+        }
+        if(typeof expected!=="string")return false
+        if(text){value=normalize(value);expected=normalize(expected)}
+        if(opts.ignoreCase){value=value.toLowerCase();expected=expected.toLowerCase()}
+        return contains?value.includes(expected):value===expected
+    }
+    const retry=(name,opts,test)=>retryProbe(async timeout=>{
+        const pass=await test(timeout)
+        try{verify(pass,name)}catch(error){return error}
+    },{intervals:[50,100,250],...opts},options.timeout)
+    // A missing element satisfies hidden and detached, but neither
+    // toHaveText nor its negation. A missing attribute on an existing
+    // element is a distinct observation.
+    function observe(name,property,opts,check,fields={},missing=negated){
+        return retry(name,opts,async timeout=>{
+            const row=await actual._run("assertion-value",{property,timeout,...fields})
+            return row.missing?missing:check(row.value)
+        })
+    }
+    const states={toBeVisible:"visible",toBeHidden:"hidden",toBeEnabled:"enabled",
+        toBeDisabled:"disabled",toBeEditable:"editable",toBeAttached:"attached",
+        toBeFocused:"focused",toBeEmpty:"empty"}
+    for(const [name,property] of Object.entries(states)){
+        result[name]=(opts={})=>{
+            const expected=opts[property]??true
+            const missing=property==="hidden"?true:["attached","visible"].includes(property)?!expected:negated
+            return observe(name,property,opts,value=>value===expected,{},missing)
         }
     }
-    const states={toBeVisible:"visible",toBeHidden:"hidden",toBeEnabled:"enabled",toBeDisabled:"disabled",toBeEditable:"editable",
-        toBeChecked:"checked",toBeAttached:"attached",toBeFocused:"focused"}
-    for (const name of Object.keys(states)) {
-        const action=states[name]
-        result[name]=(opts={})=>retry(async timeout=>(await actual._run(action,{timeout}))===(opts[action]??true),name,opts)
+    result.toBeChecked=async (opts={})=>{
+        if(opts.indeterminate && opts.checked!==undefined)throw new TypeError("Choose checked or indeterminate")
+        const expected=opts.indeterminate?"mixed":opts.checked??true
+        return observe("toBeChecked","check-state",opts,value=>value===expected)
     }
-    const reads={toHaveCount:"count",toHaveValue:"input-value",toHaveTitle:"title",toHaveURL:"url",toHaveAccessibleName:"accessible-name",toHaveRole:"role"}
-    for (const name of Object.keys(reads)) result[name]=(expected,opts)=>retry(async timeout=>matches(await actual._run(reads[name],{timeout}),expected),name,opts)
-    for (const name of ["toHaveText","toContainText"]) {
-        result[name]=(expected,opts={})=>retry(async timeout=>{
-            const contain=name==="toContainText"
-            const match=(value,want)=>contain && typeof want==="string"?normalize(value).includes(normalize(want)):matches(value,want)
-            if (!Array.isArray(expected)) return match(await actual._run(opts.useInnerText?"inner-text":"text-content",{timeout}),expected)
-            const texts=await actual._run("texts",{inner:!!opts.useInnerText,timeout})
-            let i=0
-            for (const text of texts) if (i<expected.length && match(text,expected[i])) ++i
-            return i===expected.length && (contain||texts.length===i)
-        },name,opts)
+    result.toBeInViewport=async (opts={})=>{
+        const ratio=opts.ratio??0
+        if(!Number.isFinite(ratio)||ratio<0||ratio>1)throw new TypeError("Expected ratio from 0 to 1")
+        return observe("toBeInViewport","intersection",opts,value=>value>0 && value+1e-9>=ratio,{},false)
     }
-    result.toHaveAttribute=(name,v,opts)=>retry(async timeout=>{
-        const value=await actual._run("attribute",{name,timeout})
-        return v===undefined ? value!==null : matches(value,v)
-    },"toHaveAttribute",opts)
-    result.toHaveClass=(v,opts)=>result.toHaveAttribute("class",v,opts)
-    result.toHaveId=(v,opts)=>result.toHaveAttribute("id",v,opts)
-    result.toHaveCSS=(name,v,opts)=>retry(async timeout=>matches(await actual._run("css",{name,timeout}),v),"toHaveCSS",opts)
-    result.toHaveJSProperty=(name,v,opts)=>retry(async timeout=>same(await actual.evaluate((el,k)=>el[k],name,{timeout}),v),"toHaveJSProperty",opts)
-    result.toBeEmpty=opts=>retry(async timeout=>!(await actual.evaluate(el=>el.value??el.textContent,null,{timeout})),"toBeEmpty",opts)
-    result.toBeInViewport=(opts={})=>retry(async timeout=>await actual.evaluate((el,ratio)=>{
-        const b=el.getBoundingClientRect()
-        const area=Math.max(0,Math.min(innerWidth,b.right)-Math.max(0,b.left))*Math.max(0,Math.min(innerHeight,b.bottom)-Math.max(0,b.top))
-        return area>0&&area>=b.width*b.height*ratio
-    },opts.ratio||0,{timeout}),"toBeInViewport",opts)
+    result.toHaveCount=(wanted,opts)=>retry("toHaveCount",opts,async timeout=>
+        await actual._run("count",{timeout})===wanted)
+    result.toHaveTitle=(expected,opts)=>retry("toHaveTitle",opts,async timeout=>
+        match(await actual._run("title",{timeout}),expected,opts,true))
+    result.toHaveURL=(expected,opts)=>retry("toHaveURL",opts,async timeout=>{
+        const current=await actual._run("url",{timeout})
+        if(typeof expected==="function")return expected(new URL(current))
+        const base=actual._baseURL()
+        const target=base && typeof expected==="string"?new URL(expected,base).href:expected
+        return match(current,target,opts)
+    })
+    const reads={toHaveValue:"input-value",toHaveAccessibleName:"accessible-name",
+        toHaveAccessibleDescription:"accessible-description",toHaveAccessibleErrorMessage:"accessible-error",
+        toHaveRole:"role",toHaveId:"attribute"}
+    for(const [name,property] of Object.entries(reads))
+        result[name]=(expected,opts)=>observe(name,property,opts,
+            value=>match(value,expected,opts,property.startsWith("accessible-")),name==="toHaveId"?{name:"id"}:{})
+    result.toHaveAttribute=(name,expected,opts)=>{
+        if(expected && typeof expected==="object" && !(expected instanceof RegExp)){
+            opts=expected
+            expected=undefined
+        }
+        return observe("toHaveAttribute","attribute",opts,value=>
+            expected===undefined?value!==null:match(value,expected,opts),{name})
+    }
+    result.toHaveCSS=(name,expected,opts)=>observe("toHaveCSS","css",opts,
+        value=>match(value,expected,opts),{name,pseudo:opts?.pseudo})
+    result.toHaveJSProperty=(name,expected,opts)=>retry("toHaveJSProperty",opts,async timeout=>{
+        // Expando properties live in the page's own world. Evaluate
+        // against the whole match set so disappearance is observable.
+        const rows=await actual.evaluateAll((items,keys)=>{
+            if(items.length>1)throw new Error("Strict locator matched multiple elements")
+            if(!items.length)return []
+            let parent=items[0]
+            const last=keys.pop()
+            for(const key of keys){
+                parent=parent[key]
+                if(parent==null)return [false]
+            }
+            return [true,parent[last]]
+        },name.split("."),{timeout})
+        return rows.length?rows[0] && same(rows[1],expected):negated
+    })
+    result.toHaveValues=(expected,opts)=>observe("toHaveValues","values",opts,values=>
+        values.length===expected.length && values.every((v,i)=>match(v,expected[i],opts)))
+    for(const name of ["toHaveText","toContainText","toHaveClass","toContainClass"]){
+        const text=name.endsWith("Text")
+        const contain=name.startsWith("toContain")
+        result[name]=(expected,opts={})=>{
+            const list=Array.isArray(expected)
+            const compare=(value,wanted)=>{
+                if(!text && contain){
+                    if(typeof wanted!=="string")throw new TypeError("Expected a space-separated class list")
+                    const present=new Set(value.split(/\s+/))
+                    return wanted.split(/\s+/).filter(Boolean).every(token=>present.has(token))
+                }
+                return match(value,wanted,opts,text,contain)
+            }
+            return observe(name,text?"text":"class",opts,values=>{
+                if(!list)return compare(values,expected)
+                if(name!=="toContainText")
+                    return values.length===expected.length && values.every((v,i)=>compare(v,expected[i]))
+                let i=0
+                for(const value of values)if(i<expected.length && compare(value,expected[i]))i++
+                return i===expected.length
+            },{list,inner:!!opts.useInnerText})
+        }
+    }
 }

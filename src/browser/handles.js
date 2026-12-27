@@ -138,7 +138,7 @@ function __chHandles() {
             locator.elementHandles=async()=> (await locator._run("handle-nodes")).map(handle)
             locator.evaluate=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target})
             locator.evaluateHandle=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,remote:true})
-            locator.evaluateAll=(fn,arg)=>evaluate(fn,arg,{target,all:true})
+            locator.evaluateAll=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,all:true})
         }
     }
     // The inverse direction of evaluate uses the same value graph.

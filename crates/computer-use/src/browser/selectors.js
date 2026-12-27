@@ -27,6 +27,36 @@ function (steps, operation, options, ...refs) {
     if (node.localName === "input" && ["button","submit","reset"].includes(node.type)) return node.value
     return tidy(node.innerText || node.textContent || node.title || node.placeholder)
   }
+  // ID references resolve in the element's own tree, including in a
+  // shadow root. Hidden referenced text still participates in a label.
+  function referenced(node,attribute) {
+    const ids=node.getAttribute(attribute)?.trim()
+    if(!ids)return ""
+    return tidy(unique(ids.split(/\s+/)).map(id=>{
+      const target=node.getRootNode().getElementById(id)
+      return target?.getAttribute("aria-label") || target?.textContent
+    }).join(" "))
+  }
+  function description(node) {
+    return referenced(node,"aria-describedby") || tidy(node.getAttribute("aria-description")) ||
+        (node.title!==label(node)?tidy(node.title):"")
+  }
+  function errorMessage(node) {
+    const invalid=node.getAttribute("aria-invalid")?.toLowerCase()
+    return node.validity?.valid===false || (invalid && invalid!=="false") ?
+        referenced(node,"aria-errormessage") : ""
+  }
+  function elementText(node) {
+    if(["SCRIPT","STYLE","NOSCRIPT","HEAD","TITLE"].includes(node.tagName))return ""
+    if(node.localName==="input" && ["button","submit"].includes(node.type))return node.value
+    let value=""
+    for(const child of node.childNodes) {
+      if(child.nodeType===3)value+=child.nodeValue
+      if(child.nodeType===1)value+=elementText(child)
+    }
+    if(node.shadowRoot)value+=elementText(node.shadowRoot)
+    return value
+  }
   const roles = {button:"button",textarea:"textbox",img:"img",nav:"navigation",main:"main",article:"article",
     summary:"button",select:"combobox",option:"option",ul:"list",ol:"list",li:"listitem",table:"table",tr:"row",
     th:"columnheader",td:"cell",progress:"progressbar",dialog:"dialog",aside:"complementary",header:"banner",
@@ -66,6 +96,7 @@ function (steps, operation, options, ...refs) {
   function matchesRole(el,v,opt) {
     if (role(el)!==v || (!opt.includeHidden && (!visible(el) || el.closest('[aria-hidden="true"]')))) return false
     if (opt.name!==undefined && !match(label(el),opt.name,opt.exact)) return false
+    if (opt.description!==undefined && !match(description(el),opt.description,opt.exact)) return false
     if (opt.level!==undefined && Number(el.getAttribute("aria-level")||el.localName[1])!==opt.level) return false
     for (const attr of ["checked","selected","expanded","pressed","disabled","busy","current"]) {
       if (opt[attr]===undefined) continue
@@ -181,6 +212,61 @@ function (steps, operation, options, ...refs) {
     }
     return true
   }
+  // A single lookup produces both presence and value. Matching them in
+  // separate calls can silently switch to a replacement node midway.
+  // Assertions must also distinguish an absent node from an absent
+  // attribute, an empty string and a real false value.
+  const reads={
+    attached:()=>true,detached:()=>false,hovered:node=>node.matches(":hover"),
+    visible,hidden:node=>!visible(node),enabled:node=>!disabled(node),disabled,editable,checked,
+    focused:node=>node.getRootNode().activeElement===node,
+    "bounding-box":node=>visible(node)?rect(node):null,
+    "text-content":node=>node.textContent,"inner-text":node=>node.innerText,
+    "inner-html":node=>node.innerHTML,"outer-html":node=>node.outerHTML,
+    attribute:node=>node.getAttribute(options.name),
+    css:node=>getComputedStyle(node,options.pseudo||null).getPropertyValue(options.name),
+    "input-value":node=>(node.control||node).value,
+    "accessible-name":label,"accessible-description":description,
+    "accessible-error":errorMessage,role,
+    class:node=>node.getAttribute("class")||"",
+    text:node=>options.inner?node.innerText:elementText(node),
+    empty:node=>["INPUT","TEXTAREA"].includes(node.tagName)?!node.value:!tidy(node.textContent),
+    values:node=>{
+      const field=node.control||node
+      if(field.localName!=="select"||!field.multiple)throw Error("Expected a multiple select")
+      return Array.from(field.selectedOptions,option=>option.value)
+    },
+    "check-state":node=>{
+      const field=node.control||node
+      if(!["checkbox","radio","switch","menuitemcheckbox","menuitemradio","treeitem","option"].includes(role(field)))
+        throw Error("Expected a checkbox or radio button")
+      return field.indeterminate||field.getAttribute("aria-checked")==="mixed"?"mixed":checked(field)
+    }
+  }
+  if(operation==="assertion-value"){
+    const key=options.property
+    // IntersectionObserver includes clipping ancestors and the frame
+    // boundary. The bounding box alone overstates the visible fraction.
+    if(key==="intersection" && items.length===1)return new Promise((resolve,reject)=>{
+      const observer=new IntersectionObserver(([entry])=>{
+        clearTimeout(timer)
+        observer.disconnect()
+        resolve({value:entry.isIntersecting?entry.intersectionRatio:0})
+      })
+      // A background document can stop painting. Bound the registration
+      // even if the controller drops its protocol request before a frame.
+      const timer=setTimeout(()=>{
+        observer.disconnect()
+        reject(Error("Viewport intersection was not delivered"))
+      },Math.max(50,Math.min(1000,options.timeout??1000)))
+      observer.observe(items[0])
+    })
+    if(key!=="intersection" && !Object.prototype.hasOwnProperty.call(reads,key))throw Error("Unknown assertion property")
+    const read=reads[key]
+    if(options.list && read)return {value:items.map(read)}
+    if(!items.length)return {missing:true}
+    if(items.length===1)return {value:read(items[0])}
+  }
   if (items.length>1) throw new Error("Strict locator matched "+items.length+" elements. Narrow the locator or choose nth().")
   const el=items[0]
   if (!el) {
@@ -195,6 +281,7 @@ function (steps, operation, options, ...refs) {
     if (!field.isConnected || field.getRootNode().activeElement!==field)
       throw Error("Target did not retain focus for input")
   }
+  if(Object.prototype.hasOwnProperty.call(reads,operation))return reads[operation](el)
   switch (operation) {
     case "node": return el
     case "file-input": {
@@ -204,26 +291,6 @@ function (steps, operation, options, ...refs) {
         throw Error("File input does not allow multiple files")
       return input
     }
-    case "attached": return true
-    case "detached": return false
-    case "hovered": return el.matches(":hover")
-    case "visible": return visible(el)
-    case "hidden": return !visible(el)
-    case "enabled": return !disabled(el)
-    case "disabled": return disabled(el)
-    case "editable": return editable(el)
-    case "checked": return checked(el)
-    case "focused": return el.getRootNode().activeElement===el
-    case "bounding-box": return visible(el)?rect(el):null
-    case "text-content": return el.textContent
-    case "inner-text": return el.innerText
-    case "inner-html": return el.innerHTML
-    case "outer-html": return el.outerHTML
-    case "attribute": return el.getAttribute(options.name)
-    case "css": return getComputedStyle(el,options.pseudo||null).getPropertyValue(options.name)
-    case "input-value": return el.value
-    case "accessible-name": return label(el)
-    case "role": return role(el)
     case "read": return list()[0]
     case "focus": el.focus(); return true
     case "focus-input": {
