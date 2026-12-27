@@ -25,6 +25,8 @@ pub mod ipc;
 pub mod operator;
 pub mod screenshot;
 pub mod session;
+#[cfg(windows)]
+pub mod windows_job;
 
 use anyhow::{Context, Result, ensure};
 pub use command::{Action, Options, Origin, Request};

@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    process::{Child, Command},
+    process::Command,
     time::{Instant, timeout_at},
 };
 
@@ -224,6 +224,7 @@ async fn collect(mut reader: impl AsyncRead + Unpin) -> Result<(String, bool)> {
 #[cfg(unix)]
 mod platform {
     use super::*;
+    use tokio::process::Child;
 
     fn installed(name: &str) -> Option<PathBuf> {
         ["/bin", "/usr/bin"]
@@ -277,32 +278,10 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::{
-        ffi::OsString,
-        io,
-        os::windows::{
-            ffi::OsStringExt,
-            io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        },
-        ptr::null,
-    };
-    use windows_sys::Win32::{
-        Foundation::INVALID_HANDLE_VALUE,
-        System::{
-            Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
-                Thread32Next,
-            },
-            JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                SetInformationJobObject,
-            },
-            Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
-            Threading::{
-                CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
-            },
-        },
+    pub(super) use cyberhand_computer_use::windows_job::{Group, prepare};
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
     };
 
     fn git_installation(key: HKEY) -> Option<PathBuf> {
@@ -404,80 +383,6 @@ mod platform {
             ShellProgram::Bash => git_shell("bash.exe").or_else(|| search_path("bash.exe").next()),
             ShellProgram::Sh => git_shell("sh.exe").or_else(|| search_path("sh.exe").next()),
             ShellProgram::Path(_) => unreachable!("absolute paths are resolved directly"),
-        }
-    }
-
-    pub(super) fn prepare(cmd: &mut Command) {
-        // No user code can spawn a descendant before job assignment.
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-    }
-
-    pub(super) struct Group {
-        _job: OwnedHandle,
-    }
-
-    impl Group {
-        pub(super) fn attach(child: &Child) -> Result<Self> {
-            let process = child.raw_handle().context("missing shell handle")?;
-            let pid = child.id().context("missing shell pid")?;
-            // The job has no name and its handle is not inheritable. Closing
-            // the last handle on timeout, cancellation or host exit tears down
-            // all associated processes. The suspended leader has a separate
-            // kill-on-drop guard for errors before assignment succeeds.
-            unsafe {
-                let raw = CreateJobObjectW(null(), null());
-                if raw.is_null() {
-                    return Err(io::Error::last_os_error().into());
-                }
-                let job = Self {
-                    _job: OwnedHandle::from_raw_handle(raw),
-                };
-                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                if SetInformationJobObject(
-                    raw,
-                    JobObjectExtendedLimitInformation,
-                    (&raw const info).cast(),
-                    size_of_val(&info) as u32,
-                ) == 0
-                    || AssignProcessToJobObject(raw, process) == 0
-                {
-                    return Err(io::Error::last_os_error().into());
-                }
-                // Tokio exposes only the process handle. At this point the
-                // suspended process has a single initial thread. Only open
-                // that thread, with the permission needed to resume it.
-                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-                if snapshot == INVALID_HANDLE_VALUE {
-                    return Err(io::Error::last_os_error().into());
-                }
-                let snapshot = OwnedHandle::from_raw_handle(snapshot);
-                let mut entry = THREADENTRY32 {
-                    dwSize: size_of::<THREADENTRY32>() as u32,
-                    ..Default::default()
-                };
-                let mut ok = Thread32First(snapshot.as_raw_handle(), &mut entry);
-                while ok != 0 {
-                    if entry.th32OwnerProcessID == pid {
-                        let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
-                        if thread.is_null() {
-                            return Err(io::Error::last_os_error().into());
-                        }
-                        let thread = OwnedHandle::from_raw_handle(thread);
-                        if ResumeThread(thread.as_raw_handle()) == u32::MAX {
-                            return Err(io::Error::last_os_error().into());
-                        }
-                        return Ok(job);
-                    }
-                    ok = Thread32Next(snapshot.as_raw_handle(), &mut entry);
-                }
-                Err(io::Error::last_os_error().into())
-            }
-        }
-
-        pub(super) fn finished(self) {
-            // Keep the handle alive through the final wait. The same close
-            // policy applies to any remaining descendants on normal exit.
         }
     }
 }

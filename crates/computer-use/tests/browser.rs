@@ -95,6 +95,52 @@ async fn frame_and_worker_ownership() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "needs a Chromium browser"]
+#[cfg(windows)]
+async fn owned_browser_ends_with_host() -> Result<()> {
+    use std::time::Duration;
+    const CHILD: &str = "CH_TEST_CHILD_PROFILE";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let browser = Browser::launch(Launch {
+            profile: Some(dir.into()),
+            ..launch()
+        })
+        .await?;
+        assert_eq!(browser.page(None)?.evaluate("2+3").await?, 5);
+        // Leave both the browser and the job handle alive at process
+        // exit. This exercises OS cleanup without crashing the runner.
+        std::mem::forget(browser);
+        return Ok(());
+    }
+    let other = Browser::launch(launch()).await?;
+    let dir = tempfile::tempdir()?;
+    let status = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "owned_browser_ends_with_host",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(CHILD, dir.path())
+        .status()
+        .await?;
+    assert!(status.success());
+    let endpoint = std::fs::read_to_string(dir.path().join("DevToolsActivePort"))?;
+    let port = endpoint.lines().next().unwrap().parse::<u16>()?;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    assert_eq!(other.page(None)?.evaluate("42").await?, 42);
+    other.close().await
+}
+
+#[tokio::test]
+#[ignore = "needs a Chromium browser"]
 async fn exclusive_profile_and_ownership() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let opts = Launch {

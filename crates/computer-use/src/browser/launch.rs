@@ -89,6 +89,8 @@ pub struct Launch {
 
 pub(super) struct Process {
     pub child: Child,
+    #[cfg(windows)]
+    _job: crate::windows_job::Group,
     _lock: File,
     _temporary: Option<TempDir>,
 }
@@ -217,12 +219,20 @@ impl Launch {
             }
             cmd.arg(format!("--load-extension={}", paths.join(",")));
         }
+        // Only an explicitly launched browser belongs to the host.
+        // Opening the extension approval UI in an existing user profile
+        // uses an independent command and does not transfer ownership.
+        #[cfg(windows)]
+        crate::windows_job::prepare(&mut cmd);
         let child = cmd
             .arg("about:blank")
             .kill_on_drop(true)
             .spawn()
             .context("launching browser")?;
         let mut process = Process {
+            #[cfg(windows)]
+            _job: crate::windows_job::Group::attach(&child)
+                .context("tracking browser process tree")?,
             child,
             _lock: lock,
             _temporary: temporary,
