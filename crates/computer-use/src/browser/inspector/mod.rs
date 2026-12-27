@@ -5,6 +5,7 @@
 mod commands;
 mod dom;
 mod events;
+mod network;
 mod runtime;
 
 use super::{Engine, Launch, pipe::Pipe, wire::Transport};
@@ -46,6 +47,8 @@ struct State {
     pending: HashMap<u64, Pending>,
     events: VecDeque<Value>,
     contexts: std::collections::HashSet<String>,
+    // WebKit supplies the filename after announcing the transfer.
+    downloads: HashMap<String, Value>,
 }
 
 struct Pending {
@@ -64,6 +67,7 @@ struct Page {
     frames: BTreeMap<String, Value>,
     worlds: BTreeMap<i64, World>,
     objects: HashMap<String, (i64, String)>,
+    network: network::Network,
     dialog: Option<String>,
     chooser: u64,
     paused: bool,

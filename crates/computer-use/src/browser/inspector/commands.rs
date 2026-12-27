@@ -50,12 +50,21 @@ impl Client {
             ("Page.createUserWorld", json!({"name":"CyberHand"})),
             ("Console.enable", json!({})),
             ("Network.enable", json!({})),
+            // A retained response can be read after navigation. Keep it
+            // in WebKit's bounded inspector cache without replaying HTTP.
+            (
+                "Network.setClearResourceDataOnNavigate",
+                json!({"clearResourceDataOnNavigate":false}),
+            ),
             (
                 "Page.setInterceptFileChooserDialog",
                 json!({"enabled":true}),
             ),
         ] {
             self.send(scope, method, params).await?;
+        }
+        if provisional && self.page(sid, |page| Ok(page.network.intercept))? {
+            self.webkit_interception(scope, true).await?;
         }
         Ok(())
     }
@@ -423,12 +432,13 @@ impl Client {
                 let _ = self.dom(sid, method, p).await;
                 Ok(json!({}))
             }
+            _ if method.starts_with("Network.") || method.starts_with("Fetch.") || method == "Page.getResourceContent" => self.network(sid, method, p).await,
             "Inspector.snapshot" => self.dom(sid, method, p).await,
             _ if method.starts_with("DOM.") => self.dom(sid, method, p).await,
             _ => self.runtime(sid, method, p).await,
         }
     }
-    fn context(&self, sid: &str) -> Result<Value> {
+    pub(super) fn context(&self, sid: &str) -> Result<Value> {
         self.page(sid, |page| {
             Ok(if page.context.is_empty() {
                 json!({})

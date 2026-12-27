@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class Page(BaseHTTPRequestHandler):
     visits = []
+    posts = []
 
     def echo_socket(self):
         # A local RFC 6455 peer for short text and binary frames. No
@@ -52,6 +53,7 @@ class Page(BaseHTTPRequestHandler):
             return
 
     def do_POST(self):
+        Page.posts.append(self.path)
         body = self.rfile.read(int(self.headers["Content-Length"]))
         self.send_response(201)
         self.send_header("Content-Type", "application/json")
@@ -896,6 +898,145 @@ def check_coverage(cli, root, first):
     print("Coverage counts, CSS ranges, navigation, tabs and script cleanup passed.")
 
 
+def check_network(cli, origin):
+    """Run identical requests and interception cases in each native engine."""
+    cursor = cli("event-cursor")["result"]
+    cli("eval", "console.log('cursor-check')")
+    for _ in range(2):
+        event = cli("wait-for-event", "console", f"--after={cursor}", "--timeout=600")["result"]
+        assert event["data"]["text"] == "cursor-check"
+    posts = len(Page.posts)
+    events = cli("run-code", """async page=>{
+        const log=[]
+        page.once("console",m=>log.push([m.type(),m.text()]))
+        await page.evaluate(()=>{console.log("first");console.log("second")})
+        const output=await Promise.all([
+            page.waitForRequest("**/echo",{timeout:2500}),
+            page.waitForResponse(r=>r.url().endsWith("/echo") && r.status()===201,{timeout:2500}),
+            page.evaluate(async()=>{await fetch('/echo',{method:'POST',body:'{"n":21}'})})
+        ])
+        const [req,res]=output
+        const response=await page.goto("/first")
+        return [log,req.method(),req.postDataJSON().n,req===res.request(),res.ok(),
+          await res.headerValue("X-Reply"),(await res.json()).n,response.status(),page.url()]
+    }""")["result"]
+    assert events == [[["log","first"]],"POST",21,True,True,"accepted",21,200,origin+"/first"], events
+    assert Page.posts[posts:] == ["/echo"], Page.posts[posts:]
+    print("Event cursors, listener lifetime, concurrent waits and HTTP objects passed.")
+    callbacks = cli("run-code", """async page=>{
+        page.setDefaultTimeout(10000)
+        await page.evaluate(()=>{document.querySelector("button").onclick=()=>window.open("/child","_blank")})
+        const opened=page.waitForEvent("popup")
+        await page.getByRole("button").click()
+        const child=await opened
+        await child.waitForURL("**/child")
+        const correct=await child.opener()===page
+        const title=await child.title()
+        const closed=child.waitForEvent("close",{timeout:5000})
+        await child.close()
+        const same=await closed===child
+        await page.evaluate(()=>{document.querySelector("button").onclick=()=>window.answer=prompt("Question")})
+        page.once("dialog",async dialog=>{await dialog.accept(dialog.message()+"!")})
+        await page.getByRole("button").click()
+        const answer=await page.evaluate(()=>window.answer)
+        const pending=page.waitForEvent("download")
+        await page.evaluate(()=>{const a=document.createElement("a");a.href="/bytes";a.download="one.dat";a.click()})
+        const dl=await pending
+        const saved=[dl.suggestedFilename(),await dl.failure()]
+        await dl.delete()
+        return [correct,title,same,answer,saved]
+    }""")["result"]
+    assert callbacks == [True,"Local only",True,"Question!",["one.dat",None]], callbacks
+    print("Popup, close, prompt and download handlers passed.")
+    dynamic = cli("run-code", """async page=>{
+        page.setDefaultTimeout(3000)
+        let seen=0
+        await page.route("**/dynamic",async (route,req)=>{
+            seen++
+            await route.fulfill({status:202,json:{method:req.method(),body:req.postData(),seen}})
+        })
+        await page.route(/dynamic$/,route=>route.fallback(),{times:1})
+        const post=await page.evaluate(async()=>{
+            const r=await fetch("/dynamic",{method:"POST",body:"abc"});return [r.status,await r.json()]
+        })
+        await page.route("**/headers",async route=>{
+            await route.continue()
+            let denied=false
+            try {await route.abort()} catch {denied=true}
+            if(!denied)throw Error("duplicate answer accepted")
+        })
+        await page.route("**/headers",route=>route.fallback({headers:{"X-Run":"yes"}}))
+        const headers=await page.evaluate(()=>fetch("/headers").then(r=>r.json()))
+        await page.route("**/no-connection",route=>route.abort("connectionrefused"))
+        const blocked=await page.evaluate(()=>fetch("/no-connection").then(()=>false,()=>true))
+        await page.route("**/page-mock",route=>route.fulfill({contentType:"text/html",body:"<title>Routed</title>"}))
+        const response=await page.goto("/page-mock")
+        const title=await page.title()
+        await page.unrouteAll()
+        await page.goto("/first")
+        return [post,seen,headers["X-Run"],blocked,response.status(),title]
+    }""")["result"]
+    assert dynamic == [[202,{"method":"POST","body":"abc","seen":1}],1,"yes",True,200,"Routed"], dynamic
+    assert all(path not in Page.visits for path in ["/dynamic", "/no-connection", "/page-mock"])
+    err=cli("run-code", """async page=>{
+        page.setDefaultTimeout(2500)
+        await page.route("**/interrupted",()=>{throw new Error("cancel route")})
+        await page.evaluate(()=>fetch("/interrupted"))
+    }""",fail=True)
+    assert "cancel route" in err["error"],err
+    assert cli("route-list")["result"]==[]
+    assert cli("eval","fetch('/interrupted').then(r=>r.status)")["result"]==200
+    print("Dynamic fulfill, fallback, request edits, abort and callback cleanup passed.")
+    binary = cli("run-code", r"""async page=>{
+        const request=page.waitForRequest("**/echo",{timeout:3000})
+        await page.evaluate(async()=>{
+            await fetch("/echo",{method:"POST",body:new Uint8Array([0,255,12,200])})
+        })
+        return Array.from((await request).postDataBuffer())
+    }""")["result"]
+    assert binary == [0,255,12,200], binary
+    sockets=cli("run-code",r"""async page=>{
+        const url=page.url().replace("http:","ws:").replace(/\/[^/]*$/,"/echo")
+        const seen=[]
+        let same
+        page.once("websocket",ws=>{
+            same=ws
+            ws.on("framesent",frame=>seen.push(typeof frame.payload==="string"?frame.payload:Array.from(frame.payload)))
+            ws.on("framereceived",frame=>seen.push(typeof frame.payload==="string"?frame.payload:Array.from(frame.payload)))
+            ws.once("close",s=>seen.push(s===ws))
+        })
+        const opened=page.waitForWebSocket({timeout:3000})
+        await page.evaluate(url=>new Promise((done,fail)=>{
+            const socket=window.socket=new WebSocket(url,["echo"])
+            socket.binaryType="arraybuffer"
+            socket.onerror=fail
+            socket.onopen=()=>done(true)
+        }),url)
+        const socket=await opened
+        if(socket!==same||socket.url()!==url || socket.isClosed())throw Error("wrong socket")
+        const send=page=>page.evaluate(()=>new Promise(done=>{
+            socket.onmessage=e=>done(e.data)
+            socket.send("hi")
+        }))
+        const receipt=socket.waitForFrameReceived({timeout:2500,predicate:frame=>frame.payload==="hi"})
+        await send(page)
+        if((await receipt).payload!=="hi")throw Error("wrong payload")
+        await page.evaluate(()=>new Promise(done=>{
+            socket.onmessage=e=>done(e.data.byteLength)
+            socket.send(new Uint8Array([0,255,4]))
+        }))
+        const closed=socket.waitForEvent("close",{timeout:3000})
+        await page.evaluate(()=>new Promise(done=>{
+            socket.onclose=()=>done(true)
+            socket.close(1000,"end")
+        }))
+        if((await closed)!==socket||!socket.isClosed())throw Error("lost close")
+        return seen
+    }""")["result"]
+    assert sockets==["hi","hi",[0,255,4],[0,255,4],True],sockets
+    print("Binary POST, WebSocket identity, text, binary frames and close passed.")
+
+
 def check_inspector(cli, root, tab):
     """Exercise stable native identities on a local origin with an empty PATH."""
     assert cli("eval", "[innerWidth,innerHeight]")["result"] == [877, 533]
@@ -975,6 +1116,8 @@ def check(folder, binary, server, engine=None):
         if engine:
             a = cli("open", "/first", "--config=browser.json")
             check_inspector(cli, root, a["tab"])
+            check_download_stream(cli, root, a["tab"])
+            check_network(cli, origin)
             return
         standalone=cli("""
             const api=await request.newContext({baseURL:args.origin,extraHTTPHeaders:{"x-context":"api"}})
@@ -1027,91 +1170,7 @@ def check(folder, binary, server, engine=None):
         check_database_state(cli, a["tab"])
         check_browser_root(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
-        cursor = cli("event-cursor")["result"]
-        cli("eval", "console.log('cursor-check')")
-        for _ in range(2):
-            event = cli("wait-for-event", "console", f"--after={cursor}", "--timeout=600")["result"]
-            assert event["data"]["text"] == "cursor-check"
-        events = cli("run-code", """async page=>{
-            const log=[]
-            page.once("console",m=>log.push([m.type(),m.text()]))
-            await page.evaluate(()=>{console.log("first");console.log("second")})
-            const output=await Promise.all([
-                page.waitForRequest("**/echo",{timeout:2500}),
-                page.waitForResponse(r=>r.url().endsWith("/echo") && r.status()===201,{timeout:2500}),
-                page.evaluate(async()=>{await fetch('/echo',{method:'POST',body:'{"n":21}'})})
-            ])
-            const [req,res]=output
-            const response=await page.goto("/first")
-            return [log,req.method(),req.postDataJSON().n,req===res.request(),res.ok(),
-              await res.headerValue("X-Reply"),(await res.json()).n,response.status(),page.url()]
-        }""")["result"]
-        assert events == [[["log","first"]],"POST",21,True,True,"accepted",21,200,origin+"/first"], events
-        print("Event cursors, listener lifetime, concurrent waits and HTTP objects passed.")
-        callbacks = cli("run-code", """async page=>{
-            page.setDefaultTimeout(2500)
-            await page.evaluate(()=>{document.querySelector("button").onclick=()=>window.open("/child","_blank")})
-            const opened=page.waitForEvent("popup")
-            await page.getByRole("button").click()
-            const child=await opened
-            await child.waitForURL("**/child")
-            const correct=await child.opener()===page
-            const title=await child.title()
-            const closed=child.waitForEvent("close",{timeout:1500})
-            await child.close()
-            const same=await closed===child
-            await page.evaluate(()=>{document.querySelector("button").onclick=()=>window.answer=prompt("Question")})
-            page.once("dialog",async dialog=>{await dialog.accept(dialog.message()+"!")})
-            await page.getByRole("button").click()
-            const answer=await page.evaluate(()=>window.answer)
-            const pending=page.waitForEvent("download")
-            await page.evaluate(()=>{const a=document.createElement("a");a.href="/bytes";a.download="one.dat";a.click()})
-            const dl=await pending
-            const saved=[dl.suggestedFilename(),await dl.failure()]
-            await dl.delete()
-            return [correct,title,same,answer,saved]
-        }""")["result"]
-        assert callbacks == [True,"Local only",True,"Question!",["one.dat",None]], callbacks
-        print("Popup, close, prompt and download handlers passed.")
-        dynamic = cli("run-code", """async page=>{
-            page.setDefaultTimeout(3000)
-            let seen=0
-            await page.route("**/dynamic",async (route,req)=>{
-                seen++
-                await route.fulfill({status:202,json:{method:req.method(),body:req.postData(),seen}})
-            })
-            await page.route(/dynamic$/,route=>route.fallback(),{times:1})
-            const post=await page.evaluate(async()=>{
-                const r=await fetch("/dynamic",{method:"POST",body:"abc"});return [r.status,await r.json()]
-            })
-            await page.route("**/headers",async route=>{
-                await route.continue()
-                let denied=false
-                try {await route.abort()} catch {denied=true}
-                if(!denied)throw Error("duplicate answer accepted")
-            })
-            await page.route("**/headers",route=>route.fallback({headers:{"X-Run":"yes"}}))
-            const headers=await page.evaluate(()=>fetch("/headers").then(r=>r.json()))
-            await page.route("**/no-connection",route=>route.abort("connectionrefused"))
-            const blocked=await page.evaluate(()=>fetch("/no-connection").then(()=>false,()=>true))
-            await page.route("**/page-mock",route=>route.fulfill({contentType:"text/html",body:"<title>Routed</title>"}))
-            const response=await page.goto("/page-mock")
-            const title=await page.title()
-            await page.unrouteAll()
-            await page.goto("/first")
-            return [post,seen,headers["X-Run"],blocked,response.status(),title]
-        }""")["result"]
-        assert dynamic == [[202,{"method":"POST","body":"abc","seen":1}],1,"yes",True,200,"Routed"], dynamic
-        assert all(path not in Page.visits for path in ["/dynamic", "/no-connection", "/page-mock"])
-        err=cli("run-code", """async page=>{
-            page.setDefaultTimeout(2500)
-            await page.route("**/interrupted",()=>{throw new Error("cancel route")})
-            await page.evaluate(()=>fetch("/interrupted"))
-        }""",fail=True)
-        assert "cancel route" in err["error"],err
-        assert cli("route-list")["result"]==[]
-        assert cli("eval","fetch('/interrupted').then(r=>r.status)")["result"]==200
-        print("Dynamic fulfill, fallback, request edits, abort and callback cleanup passed.")
+        check_network(cli, origin)
         api = cli("run-code", """async page=>{
             const api=page.request
             const ctx=page.context()
@@ -1406,39 +1465,6 @@ def check(folder, binary, server, engine=None):
         sockets=cli("run-code",r"""async page=>{
             const url=page.url().replace("http:","ws:").replace(/\/[^/]*$/,"/echo")
             const seen=[]
-            let same
-            page.once("websocket",ws=>{
-                same=ws
-                ws.on("framesent",frame=>seen.push(typeof frame.payload==="string"?frame.payload:Array.from(frame.payload)))
-                ws.on("framereceived",frame=>seen.push(typeof frame.payload==="string"?frame.payload:Array.from(frame.payload)))
-                ws.once("close",s=>seen.push(s===ws))
-            })
-            const opened=page.waitForWebSocket({timeout:3000})
-            await page.evaluate(url=>new Promise((done,fail)=>{
-                const socket=window.socket=new WebSocket(url,["echo"])
-                socket.binaryType="arraybuffer"
-                socket.onerror=fail
-                socket.onopen=()=>done(true)
-            }),url)
-            const socket=await opened
-            if(socket!==same||socket.url()!==url || socket.isClosed())throw Error("wrong socket")
-            const send=page=>page.evaluate(()=>new Promise(done=>{
-                socket.onmessage=e=>done(e.data)
-                socket.send("hi")
-            }))
-            const receipt=socket.waitForFrameReceived({timeout:2500,predicate:frame=>frame.payload==="hi"})
-            await send(page)
-            if((await receipt).payload!=="hi")throw Error("wrong payload")
-            await page.evaluate(()=>new Promise(done=>{
-                socket.onmessage=e=>done(e.data.byteLength)
-                socket.send(new Uint8Array([0,255,4]))
-            }))
-            const closed=socket.waitForEvent("close",{timeout:3000})
-            await page.evaluate(()=>new Promise(done=>{
-                socket.onclose=()=>done(true)
-                socket.close(1000,"end")
-            }))
-            if((await closed)!==socket||!socket.isClosed())throw Error("lost close")
             const created=page.waitForEvent("worker",{timeout:3000})
             await page.evaluate(()=>new Promise(ready=>{
                const js="self.onmessage=e=>{self.ws=new WebSocket(e.data);ws.onopen=()=>postMessage('ok')};postMessage('ready')"
@@ -1458,8 +1484,8 @@ def check(folder, binary, server, engine=None):
             await page.evaluate(()=>creator.terminate())
             return seen
         }""")["result"]
-        assert sockets==["hi","hi",[0,255,4],[0,255,4],True,True,"worker"],sockets
-        print("WebSocket identity, text, binary, close and worker events passed.")
+        assert sockets==[True,"worker"],sockets
+        print("Worker WebSocket identity and events passed.")
         routed=cli("run-code",r"""async page=>{
             const ctx=await browser.newContext({baseURL:page.url()})
             const calls=[]

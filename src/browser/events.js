@@ -192,7 +192,7 @@ function __chTraffic(page,command) {
             url:()=>data.url,method:()=>data.method,
             resourceType:()=>String(data.resourceType||"other").toLowerCase(),
             postData:()=>data.requestBody??null,
-            postDataBuffer:()=>data.requestBody==null?null:__chBytes(data.requestBody),
+            postDataBuffer:()=>data.requestBodyBase64?__chBytes({base64:data.requestBodyBase64}):data.requestBody==null?null:__chBytes(data.requestBody),
             postDataJSON:()=>{
                 if(data.requestBody==null)return null
                 if(request.headers()["content-type"]?.includes("application/x-www-form-urlencoded"))

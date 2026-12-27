@@ -393,7 +393,40 @@ impl Page<'_> {
                 self.wait_ready(p["state"].as_str().unwrap_or("load"))
                     .await?
             }
-            "wait-for" | "wait-for-function" | "wait-for-url" => {
+            "wait-for-url" => {
+                // An opener can expose its child before the first real
+                // document commits. Match navigation events even while the
+                // old JavaScript world is disappearing, then wait for the
+                // requested load state of the matching document.
+                let pattern = super::route::url_pattern(&p["url"])?;
+                let matches = |s: &super::events::State| -> Result<bool> {
+                    let top = s.find(&self.top).context("tab closed during URL wait")?;
+                    if let Some(id) = &self.frame {
+                        let frames = s.frames_for(&self.top);
+                        let frame = frames
+                            .iter()
+                            .find(|f| f.id == *id)
+                            .context("frame detached")?;
+                        Ok(pattern.is_match(&frame.url))
+                    } else {
+                        Ok(pattern.is_match(&top.info.url))
+                    }
+                };
+                loop {
+                    self.browser
+                        .wire
+                        .wait(|s| match matches(s) {
+                            Ok(false) => None,
+                            result => Some(result),
+                        })
+                        .await??;
+                    self.wait_ready(until).await?;
+                    if self.browser.wire.state(|s| matches(s))? {
+                        return Ok(json!(true));
+                    }
+                }
+            }
+            "wait-for" | "wait-for-function" => {
                 if let Some(text) = p["text"].as_str() {
                     p["target"] = json!(Locator::text(text, false));
                 }
@@ -414,11 +447,6 @@ impl Page<'_> {
                 );
                 loop {
                     let result = match action {
-                        "wait-for-url" => {
-                            json!(
-                                super::route::url_pattern(&p["url"])?.is_match(&self.url().await?)
-                            )
-                        }
                         "wait-for-function" => {
                             self.evaluate_on(None, text(p, "code")?, p["arg"].clone())
                                 .await?

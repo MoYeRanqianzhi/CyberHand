@@ -120,6 +120,26 @@ fn console(p: &Value, exception: bool) -> Value {
         "columnNumber":location["columnNumber"],"timestamp":p["timestamp"]})
 }
 
+// Chromium's text field can be a Latin-1 view of binary bytes. The
+// encoded entries preserve each segment. A file-backed entry may omit
+// its contents, in which case a partial concatenation would be misleading.
+pub(super) fn post_bytes(input: &Value) -> Option<String> {
+    if let Some(raw) = input["postDataBase64"].as_str() {
+        return Some(raw.to_owned());
+    }
+    let entries = input["postDataEntries"].as_array()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for entry in entries {
+        STANDARD
+            .decode_vec(entry["bytes"].as_str()?, &mut bytes)
+            .ok()?;
+    }
+    (input["postData"].as_str().map(str::as_bytes) != Some(&bytes)).then(|| STANDARD.encode(bytes))
+}
+
 impl Traffic {
     pub fn synthetic(&mut self, session: &str, network: &Value, body: &Value) {
         if let Some(data) = body.as_str()
@@ -151,8 +171,16 @@ impl Traffic {
             let name = if entry.kind == "websocket" {
                 match entry.data["event"].as_str() {
                     Some("Created") => "websocket",
-                    Some("FrameSent") => "framesent",
-                    Some("FrameReceived") => "framereceived",
+                    // Only complete text and binary data are application
+                    // messages. The Close frame has its own event below.
+                    Some("FrameSent") if matches!(entry.data["opcode"].as_u64(), Some(1 | 2)) => {
+                        "framesent"
+                    }
+                    Some("FrameReceived")
+                        if matches!(entry.data["opcode"].as_u64(), Some(1 | 2)) =>
+                    {
+                        "framereceived"
+                    }
                     Some("FrameError") => "socketerror",
                     Some("Closed") => "socketclosed",
                     _ => return vec![],
@@ -286,9 +314,14 @@ impl Traffic {
                 if method == "Network.webSocketClosed" {
                     target.sockets.remove(&id);
                 }
-                self.log(session,sequence,"websocket",json!({"event":method.trim_start_matches("Network.webSocket"),
+                self.log(
+                    session,
+                    sequence,
+                    "websocket",
+                    json!({"event":method.trim_start_matches("Network.webSocket"),
                     "id":id,"url":p["url"],"timestamp":p["timestamp"],"opcode":p["response"]["opcode"],
-                    "data":p["response"]["payloadData"],"error":p["errorMessage"],"status":p["response"]["status"]}));
+                    "data":p["response"]["payloadData"],"error":p["errorMessage"],"status":p["response"]["status"]}),
+                );
                 return;
             }
             "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
@@ -319,6 +352,22 @@ impl Traffic {
                     previous.bytes = previous.weight();
                     self.bytes += previous.bytes;
                 }
+                // Juggler starts a distinct native request for each
+                // redirect. Keep the original completion and link the
+                // new entry without duplicating the previous response.
+                if let Some(prior) = p["redirectedFrom"].as_str()
+                    && let Some(previous) = self
+                        .requests
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.session == session && r.native == prior)
+                {
+                    redirected = Some(previous.index);
+                    self.bytes -= previous.bytes;
+                    previous.data["redirectedTo"] = json!(self.next + 1);
+                    previous.bytes = previous.weight();
+                    self.bytes += previous.bytes;
+                }
                 let input = &p["request"];
                 self.next += 1;
                 let mut data = json!({"index":self.next,"url":input["url"],"method":input["method"],"time":p["wallTime"],
@@ -327,6 +376,9 @@ impl Traffic {
                     "initiator":p["initiator"]["type"],"worker":target.info.kind.contains("worker")});
                 if let Some(body) = input.get("postData") {
                     data["requestBody"] = body.clone();
+                }
+                if let Some(raw) = post_bytes(input) {
+                    data["requestBodyBase64"] = json!(raw)
                 }
                 let bytes = data.to_string().len();
                 if bytes > 1 << 20 {
@@ -364,6 +416,9 @@ impl Traffic {
                     _ => {
                         row.end = sequence;
                         row.data["bytes"] = p["encodedDataLength"].clone();
+                        if let Some(protocol) = p.get("protocol") {
+                            row.data["protocol"] = protocol.clone()
+                        }
                         row.data["failure"] = p["errorText"].clone();
                         row.data["duration"] = json!(
                             (p["timestamp"].as_f64().unwrap_or(0.)

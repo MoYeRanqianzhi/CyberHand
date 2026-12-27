@@ -508,7 +508,7 @@ impl Routes {
         Some(
             json!({"kind":"route","tab":tab,"handler":item.rule.to_string(),"ticket":item.ticket.to_string(),
             "request":{"index":item.ticket.to_string(),"method":req["method"],"url":req["url"],
-            "requestHeaders":req["headers"],"requestBody":req["postData"],"resourceType":item.request["resourceType"]}}),
+            "requestHeaders":req["headers"],"requestBody":req["postData"],"requestBodyBase64":super::network::post_bytes(req),"resourceType":item.request["resourceType"]}}),
         )
     }
 
@@ -602,7 +602,11 @@ impl Routes {
                 }
                 for key in ["url", "method", "postData"] {
                     if let Some(v) = options.get(key) {
-                        next["request"][key] = v.clone()
+                        next["request"][key] = v.clone();
+                        if key == "postData" {
+                            next["request"]["postDataBase64"] = Value::Null;
+                            next["request"]["postDataEntries"] = Value::Null
+                        }
                     }
                 }
                 if let Some(pairs) = args["headers"].as_array() {

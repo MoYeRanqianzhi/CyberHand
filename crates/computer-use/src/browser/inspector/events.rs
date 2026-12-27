@@ -119,6 +119,19 @@ impl Client {
                         }
                     }
                 }
+                "Playwright.downloadCreated" => {
+                    let key = text(&p, "uuid")?;
+                    if s.downloads.len() >= 256 {
+                        return Ok(Some(event("", "Browser.cancelDownload", json!({"guid":key}))));
+                    }
+                    s.downloads.insert(key.to_owned(), json!({"guid":key,"url":p["url"],"frameId":p["pageProxyId"]}));
+                }
+                "Playwright.downloadFilenameSuggested" => {
+                    if let Some(mut item) = s.downloads.remove(text(&p, "uuid")?) {
+                        item["suggestedFilename"] = p["suggestedFilename"].clone();
+                        s.events.push_back(event("", "Browser.downloadWillBegin", item))
+                    }
+                }
                 "Browser.downloadCreated" => {
                     if let Some(page) = s.pages.values().find(|page| p["pageTargetId"] == page.native) {
                         s.events.push_back(event(
@@ -131,6 +144,9 @@ impl Client {
                     }
                 }
                 "Browser.downloadFinished" | "Playwright.downloadFinished" => {
+                    if let Some(item) = s.downloads.remove(text(&p, "uuid")?) {
+                        s.events.push_back(event("", "Browser.downloadWillBegin", item))
+                    }
                     let failed = p["canceled"] == true || p["error"].as_str().is_some_and(|v| !v.is_empty());
                     s.events.push_back(event(
                         "",
@@ -371,11 +387,10 @@ impl State {
                     )
                 }
             }
-            _ if method.starts_with("Network.") => {
-                if !raw.is_empty() {
-                    p["frameId"] = json!(page.frame(&raw))
-                }
-                emit(method, p)
+            _ if method.starts_with("Network.") || method.starts_with("Page.webSocket") => {
+                self.events
+                    .extend(page.network_event(sid, method, p, firefox));
+                return Ok(());
             }
             _ => return Ok(()),
         };
