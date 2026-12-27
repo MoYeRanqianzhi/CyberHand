@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
 pub(super) const ORIGIN_LIMIT: usize = 512;
+const DATABASE_LIMIT: usize = 16 << 20;
 
 /// Extra data to include in a snapshot. Session storage is tab-local.
 /// A snapshot containing virtual credentials includes test private keys.
@@ -72,6 +73,7 @@ impl StorageState {
         let mut seen = BTreeSet::new();
         let mut bytes = 0;
         let mut entries = 0;
+        let mut database_bytes = DATABASE_LIMIT;
         for cookie in &self.cookies {
             text(cookie, "name")?;
             text(cookie, "value")?;
@@ -85,6 +87,11 @@ impl StorageState {
                 "expected a unique HTTP origin"
             );
             let mut paths = BTreeMap::new();
+            if let Some(data) = &entry.indexed_db {
+                database_bytes = database_bytes
+                    .checked_sub(serde_json::to_vec(data)?.len())
+                    .context("IndexedDB state exceeds 16 MiB")?;
+            }
             for item in entry.opfs.iter().flatten() {
                 entries += 1;
                 ensure!(entries <= 16384, "too many origin file entries");
@@ -447,6 +454,7 @@ impl Page<'_> {
         let mut visited = self.visited(&context)?;
         visited.extend(pages.keys().cloned());
         let mut origins = Vec::new();
+        let mut database_bytes = DATABASE_LIMIT;
         let (mut bytes, mut entries) = (16usize << 20, 16384usize);
         for origin in visited {
             let doc;
@@ -471,7 +479,13 @@ impl Page<'_> {
                 }"#,"arguments":[{"value":origin},{"value":options.session_storage}]});
             let mut item = super::value(page.call("Runtime.callFunctionOn", params).await?)?;
             if options.indexed_db {
-                item["indexedDB"] = page.database(&origin, None).await?;
+                // The renderer bounds cursor reads for each site. Count
+                // the complete schema and records across all sites too.
+                let data = page.database(&origin, None, false).await?;
+                database_bytes = database_bytes
+                    .checked_sub(serde_json::to_vec(&data)?.len())
+                    .context("IndexedDB state exceeds 16 MiB")?;
+                item["indexedDB"] = data;
             }
             if options.opfs {
                 let files = page.opfs(&origin, None, bytes, entries).await?;
@@ -502,9 +516,14 @@ impl Page<'_> {
         Ok(state)
     }
 
-    async fn database(&self, origin: &str, restore: Option<&Value>) -> Result<Value> {
+    async fn database(
+        &self,
+        origin: &str,
+        restore: Option<&Value>,
+        validate: bool,
+    ) -> Result<Value> {
         let params = json!({"executionContextId":self.world(false).await?,"returnByValue":true,"awaitPromise":true,
-            "functionDeclaration":include_str!("database.js"),"arguments":[{"value":restore},{"value":origin}]});
+            "functionDeclaration":include_str!("database.js"),"arguments":[{"value":restore},{"value":origin},{"value":validate}]});
         super::value(self.call("Runtime.callFunctionOn", params).await?)
     }
 
@@ -577,6 +596,13 @@ impl Page<'_> {
         let snapshot: StorageState =
             serde_json::from_value(state.clone()).context("invalid browser storage state")?;
         snapshot.validate()?;
+        // Reject malformed structured records before clearing a live
+        // context. Validation runs without opening a database.
+        for entry in state["origins"].as_array().unwrap() {
+            if let Some(data) = entry.get("indexedDB") {
+                self.database("", Some(data), true).await?;
+            }
+        }
         let context = self.context_id()?;
         let pages = self.storage_pages(&context)?;
         let mut visited = self.visited(&context)?;
@@ -685,7 +711,7 @@ impl Page<'_> {
                 }
             }
             if let Some(db) = entry.get("indexedDB") {
-                page.database(origin, Some(db)).await?;
+                page.database(origin, Some(db), false).await?;
             }
             if let Some(files) = entry.get("opfs") {
                 page.opfs(origin, Some(files), 0, 0).await?;

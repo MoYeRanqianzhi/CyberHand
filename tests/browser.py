@@ -283,6 +283,134 @@ def check_origin_storage(cli, tab):
     print("Visited origins, OPFS copies, pre-page state, replacement and sibling isolation passed.")
 
 
+def check_database_state(cli, tab):
+    """Preserve structured values, old files and empty databases across restores."""
+    result=cli("run-code", r"""async page=>{
+        const ctx=await browser.newContext({name:"records"})
+        const p=await ctx.newPage("/first")
+        await p.evaluate(async()=>{
+            const db=await new Promise((yes,no)=>{
+                const open=indexedDB.open("records",3)
+                open.onupgradeneeded=()=>{
+                    const compound=open.result.createObjectStore("users",{keyPath:["site","id"]})
+                    compound.createIndex("lookup",["alias","site"],{unique:true})
+                    compound.put({alias:"guest",site:"local",id:0,data:new Uint8Array([1,2,3]).buffer})
+                    const items=open.result.createObjectStore("items")
+                    const dates=[new Date(87000),new Date(98000)]
+                    const map=new Map([["dates",dates]])
+                    const graph={map,dates,set:new Set([3,5,7]),large:53n,pattern:/[a-z]+/iu,zero:-0,
+                        nan:NaN,parts:new Int32Array([11,12,13]).subarray(1),
+                        file:new File(["contents"],"local.txt",{type:"text/plain",lastModified:7100})}
+                    graph.self=graph
+                    graph.same=graph.set
+                    graph["other"]={["__proto__"]:{safe:1}}
+                    items.put(graph,new Date(60123))
+                    for(const [key,value] of [[0,""],["",false],[1,null],[2,undefined],[3,Infinity],[4,-Infinity]])
+                        items.put(value,key)
+                    for(const T of [Int8Array,Uint8Array,Uint8ClampedArray,Int16Array,Uint16Array,Int32Array,
+                            Uint32Array,...(globalThis.Float16Array?[Float16Array]:[]),Float32Array,Float64Array,BigInt64Array,BigUint64Array]){
+                        const values=T.name.startsWith("Big")?[1n,2n,3n]:[1,2,3]
+                        items.put(new T(values).subarray(1),T.name)
+                    }
+                }
+                open.onsuccess=()=>yes(open.result)
+                open.onerror=()=>no(open.error)
+            })
+            db.close()
+        })
+        const state=await ctx.storageState({indexedDB:true})
+        const dbs=state.origins[0].indexedDB
+        const schema=dbs[0].stores.find(s=>s.name==="users")
+        const keys=[schema.keyPathArray,schema.indexes[0].keyPathArray]
+        const release=p=>p.evaluate(()=>new Promise((yes,no)=>{
+            const req=indexedDB.deleteDatabase("records")
+            req.onerror=()=>no(req.error)
+            req.onblocked=()=>no(Error("export left a database open"))
+            req.onsuccess=()=>yes(true)
+        }))
+        await release(p)
+        const copy=await browser.newContext({storageState:state})
+        const snapshot=await copy.storageState({indexedDB:true})
+        const b=await copy.newPage("/read")
+        async function inspect(p) {
+            return p.evaluate(async()=>{
+                const read=r=>new Promise((yes,no)=>{r.onsuccess=()=>yes(r.result);r.onerror=()=>no(r.error)})
+                const db=await read(indexedDB.open("records"))
+                const tx=db.transaction(["users","items"])
+                const store=tx.objectStore("items")
+                const user=await read(tx.objectStore("users").index("lookup").get(["guest","local"]))
+                const graph=await read(store.get(new Date(60123)))
+                const vals=await Promise.all([0,"",1,2,3,4].map(k=>read(store.get(k))))
+                const arrays=(await read(store.getAll())).filter(ArrayBuffer.isView)
+                db.close()
+                return [user.id,Array.from(new Uint8Array(user.data)),graph.self===graph,graph.same===graph.set,
+                    graph.map.get("dates")===graph.dates,graph.dates[0].getTime(),Object.is(graph.zero,-0),
+                    Number.isNaN(graph.nan),graph.large===53n,graph.pattern.flags,Array.from(graph.parts),
+                    Object.hasOwn(graph.other,"__proto__") && graph.other.__proto__.safe===1,
+                    graph.file.name,await graph.file.text(),graph.file.lastModified,
+                    vals[0]==="" && vals[1]===false && vals[2]===null && vals[3]===undefined && vals[4]===Infinity && vals[5]===-Infinity,
+                    arrays.length===(globalThis.Float16Array?12:11),arrays.every(a=>a.length===2 && Number(a[0])===2 && Number(a[1])===3)]
+            })
+        }
+        const before=await inspect(b)
+        const invalid=JSON.parse(JSON.stringify(state))
+        invalid.origins[0].indexedDB[0].stores[0].records=[{key:"wrong",valueEncoded:{ref:987}}]
+        let rejected=false
+        try{await copy.setStorageState(invalid)}catch{rejected=true}
+        const intact=await inspect(b)
+        await ctx.setStorageState(state)
+        const after=await inspect(p)
+        // An export error on a live cursor must also release its connection.
+        await b.evaluate(async()=>{
+            const read=r=>new Promise((yes,no)=>{r.onsuccess=()=>yes(r.result);r.onerror=()=>no(r.error)})
+            const db=await read(indexedDB.open("records"))
+            let nested="bottom"
+            for(let i=0;i<90;i++)nested=[nested]
+            await read(db.transaction("items","readwrite").objectStore("items").put(nested,"deep"))
+            db.close()
+        })
+        let limited=false
+        try{await copy.storageState({indexedDB:true})}catch(err){limited=String(err).includes("nesting limit")}
+        if(!limited)throw Error("missing database export limit")
+        await release(b)
+        // Import an earlier storage file with sparse reference numbers.
+        // Re-export into another context using the compact array encoding.
+        const old={cookies:[],origins:[{origin:state.origins[0].origin,localStorage:[],indexedDB:[
+            {name:"empty",version:8,stores:[]},
+            {name:"legacy",version:5,stores:[{name:"cart",indexes:[],autoIncrement:false,records:[{
+                keyEncoded:{d:"2025-03-14T00:00:00.000Z"},
+                valueEncoded:{id:21,o:[
+                    {k:"nested",v:{id:38,a:["item",{bi:"9007199254740993"}]}},
+                    {k:"owner",v:{ref:21}},
+                    {k:"alias",v:{id:50,m:[{k:"copy",v:{ref:38}}]}},
+                    {k:"group",v:{id:77,s:[{ref:21}]}}
+                ]}
+            }]}]}
+        ]}]}
+        await copy.setStorageState(old)
+        const modern=await copy.storageState({indexedDB:true})
+        const [empty,legacy]=modern.origins[0].indexedDB
+        const encoded=legacy.stores[0].records[0].valueEncoded
+        await ctx.setStorageState(modern)
+        const imported=await p.evaluate(async()=>{
+            const read=q=>new Promise((yes,no)=>{q.onerror=()=>no(q.error);q.onsuccess=()=>yes(q.result)})
+            const db=await read(indexedDB.open("legacy"))
+            const obj=await read(db.transaction("cart").objectStore("cart").get(new Date("2025-03-14")))
+            db.close()
+            return [obj.nested[1]===9007199254740993n,obj.owner===obj,obj.alias.get("copy")===obj.nested,obj.group.has(obj)]
+        })
+        await ctx.close()
+        await copy.close()
+        return [before,intact,after,rejected,JSON.stringify(state)===JSON.stringify(snapshot),keys,empty,encoded[0],imported]
+    }""")["result"]
+    expected=[0,[1,2,3],True,True,True,87000,True,True,True,
+              "iu",[12,13],True,"local.txt","contents",7100,True,True,True]
+    assert result==[expected,expected,expected,True,True,[["site","id"],["alias","site"]],
+                    {"name":"empty","version":8,"stores":[]},"o",[True]*4],result
+    cli("tab-select",tab)
+    print("IndexedDB structured values, key paths, connection release and old files passed.")
+
+
 def check_credentials(cli, root, tab):
     """Only loopback and temporary test contexts participate in registration."""
     cli("credentials-create", "localhost", "--options={\"signCount\":-1}", fail=True)
@@ -636,6 +764,7 @@ def check(folder, binary, server):
         check_clock(cli, a["tab"])
         check_credentials(cli, root, a["tab"])
         check_origin_storage(cli, a["tab"])
+        check_database_state(cli, a["tab"])
         check_browser_root(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
         cursor = cli("event-cursor")["result"]

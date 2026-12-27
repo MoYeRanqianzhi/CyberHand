@@ -96,7 +96,9 @@ return initial.origins.length
 
 新上下文会在返回前载入独立副本。显式调用 `setStorageState(state)` 或 `state-load FILE` 会替换上下文的 Cookie、已知网站的本地存储、IndexedDB、私有文件和虚拟测试凭据。不要在需要保留当前状态时调用。浏览器在恢复过程中出现错误时，部分数据可能已变更。可选的 `sessionStorage` 按标签恢复到首次访问相应网站的页面。
 
-网站私有目录的路径只在浏览器中解析。每次导出支持最多 512 个来源、16384 个目录或文件和 16 MiB 的 Base64 文件内容，脚本回执和文件传输另受各入口的大小限制。Rust 嵌入者可使用 `Browser::storage_state`、`Browser::set_storage_state` 和 `StorageOptions`。
+IndexedDB 状态保留版本、复合键、索引和空数据库。普通数据直接写成 JSON，循环引用、Map、Set、日期、正则、BigInt、特殊数字和二进制数组使用 `valueEncoded` 或 `keyEncoded`。导入也接受带显式引用编号的旧版 Playwright 状态。DataView、Blob 和 File 使用 CyberHand 扩展格式，其他工具可能无法读取。
+
+网站私有目录的路径只在浏览器中解析。每次导出支持最多 512 个来源、16384 个目录或文件和 16 MiB 的 Base64 文件内容。所有来源的 IndexedDB 数据合计上限为 16 MiB，脚本回执和文件传输另受各入口的大小限制。Rust 嵌入者可使用 `Browser::storage_state`、`Browser::set_storage_state` 和 `StorageOptions`。
 
 ### 虚拟 WebAuthn 测试
 
