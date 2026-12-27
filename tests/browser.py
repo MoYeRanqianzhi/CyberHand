@@ -272,6 +272,12 @@ def check(folder, binary, server):
         cli("cookie-set", "id", "alpha")
         b = cli(*open_args, owner="beta")
         assert a["browserId"] != b["browserId"] and a["controller"] != b["controller"]
+        assert cli("--controller", "beta", "info")["browserId"] == b["browserId"]
+        assert cli("--browser-controller", "alpha", "--browser-id", a["browserId"],
+                   'return await page.title()', entry="run", owner="beta")["result"] == "Local only"
+        cli("--browser-controller", "alpha", "--browser-id", b["browserId"],
+            'return await page.title()', entry="run", fail=True)
+        cli("--controller", "gamma", "title", fail=True)
         assert len(cli("list")["sessions"]) == 1
         assert len(cli("list", "--all")["sessions"]) == 2
         assert cli("cookie-list", owner="beta")["result"] == []

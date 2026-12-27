@@ -211,8 +211,8 @@ enum Work {
     },
 }
 
-fn work(client: &str, mut params: Value, no_cursor: bool, browser: bool) -> Result<Work> {
-    if browser
+fn work(client: &str, mut params: Value, no_cursor: bool, server_id: Option<&str>) -> Result<Work> {
+    if let Some(server_id) = server_id
         && let Some(name) = params["name"]
             .as_str()
             .and_then(|n| n.strip_prefix("browser_"))
@@ -240,7 +240,9 @@ fn work(client: &str, mut params: Value, no_cursor: bool, browser: bool) -> Resu
                 break;
             }
         }
-        let owner = Controller::new("MCP", &format!("{client}\0{id}"));
+        // Independent stdio hosts can use identical client and thread
+        // names. The process identity never comes from tool arguments.
+        let owner = Controller::new("MCP", &format!("{server_id}\0{client}\0{id}"));
         let args = params
             .as_object_mut()
             .unwrap()
@@ -255,7 +257,7 @@ fn work(client: &str, mut params: Value, no_cursor: bool, browser: bool) -> Resu
 #[derive(Default)]
 struct Server {
     no_cursor: bool,
-    browser: bool,
+    browser: Option<String>,
     client: Option<String>,
     initialized: bool,
     queue: VecDeque<Call>,
@@ -365,7 +367,7 @@ impl Server {
             }
             "tools/list" => {
                 let mut tools = catalog();
-                if self.browser {
+                if self.browser.is_some() {
                     tools["tools"]
                         .as_array_mut()
                         .unwrap()
@@ -382,7 +384,7 @@ impl Server {
                 if self.queue.len() + running.len() >= MAX_PENDING {
                     return error(id, -32000, "Too many pending tool calls");
                 }
-                match work(&client, params, self.no_cursor, self.browser) {
+                match work(&client, params, self.no_cursor, self.browser.as_deref()) {
                     Ok(request) => {
                         self.queue.push_back(Call {
                             id,
@@ -423,7 +425,7 @@ async fn drive(
     let mut lines = resident::input()?;
     let mut server = Server {
         no_cursor,
-        browser,
+        browser: browser.then(|| uuid::Uuid::new_v4().to_string()),
         ..Server::default()
     };
     let mut active = Vec::<Active>::new();

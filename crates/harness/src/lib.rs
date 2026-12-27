@@ -2246,9 +2246,20 @@ impl App {
                         }
                     })
                     .chain(self.engine.browsers.tasks().into_iter().map(|browser| {
+                        let mode = if browser.attached {
+                            c.tr("已接入", "Attached")
+                        } else if browser.persistent {
+                            c.tr("持久", "Persistent")
+                        } else {
+                            c.tr("隔离", "Isolated")
+                        };
                         let label = format!(
-                            "{}  {}  {}",
-                            browser.product, browser.controller, browser.session
+                            "{}  {}  {}  {}  {}",
+                            browser.session,
+                            browser.controller,
+                            browser.preset.as_deref().unwrap_or_default(),
+                            mode,
+                            browser.product
                         );
                         Item {
                             hint: browser.id.clone(),

@@ -72,15 +72,20 @@ async fn connect(home: &Path, p: &Value) -> Result<Option<Box<dyn Channel>>> {
     Ok(pipe.map(|p| Box::new(p) as Box<dyn Channel>))
 }
 
-pub(crate) async fn call(home: &Path, p: Value, access: Access) -> Result<Value> {
+pub(crate) async fn call(home: &Path, p: Value, owner: &Controller) -> Result<Value> {
     let Some(mut pipe) = connect(home, &p).await? else {
         return Ok(json!({"sessions":[]}));
     };
-    request(&mut pipe, p, access).await
+    request(&mut pipe, p, Access::Direct, owner).await
 }
 
-async fn request(pipe: &mut Box<dyn Channel>, p: Value, access: Access) -> Result<Value> {
-    let mut envelope = json!({"owner":Controller::cli(),"direct":access==Access::Direct});
+async fn request(
+    pipe: &mut Box<dyn Channel>,
+    p: Value,
+    access: Access,
+    owner: &Controller,
+) -> Result<Value> {
+    let mut envelope = json!({"owner":owner,"direct":access==Access::Direct});
     envelope["request"] = p;
     timeout(Duration::from_secs(10), send(pipe, &envelope, REQUEST)).await??;
     let mut response = timeout(Duration::from_secs(360), receive(pipe, RESPONSE)).await??;
@@ -92,16 +97,17 @@ async fn request(pipe: &mut Box<dyn Channel>, p: Value, access: Access) -> Resul
 
 /// One transport for the lifetime of a script. Closing it (also on
 /// Ctrl+C or an interpreter error between calls) releases held input.
-#[derive(Default)]
 pub(crate) struct ScriptClient {
+    owner: Controller,
     pipe: Option<Box<dyn Channel>>,
     pub session: Option<String>,
     pub browser_id: Option<String>,
 }
 
 impl ScriptClient {
-    pub fn for_session(p: &Value) -> Self {
+    pub fn for_session(p: &Value, owner: Controller) -> Self {
         Self {
+            owner,
             pipe: None,
             session: p["session"].as_str().map(String::from),
             browser_id: p["browserId"].as_str().map(String::from),
@@ -138,7 +144,7 @@ impl ScriptClient {
         let Some(pipe) = self.pipe.as_mut() else {
             return Ok(json!({"sessions":[]}));
         };
-        let mut row = request(pipe, p, Access::Tool).await?;
+        let mut row = request(pipe, p, Access::Tool, &self.owner).await?;
         if matches!(
             action.as_str(),
             "screenshot" | "pdf" | "download-save" | "video-stop" | "tracing-stop"

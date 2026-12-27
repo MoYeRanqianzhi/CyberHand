@@ -54,6 +54,8 @@ pub struct BrowserTask {
     pub session: String,
     pub product: String,
     pub attached: bool,
+    pub preset: Option<String>,
+    pub persistent: bool,
 }
 
 struct Live {
@@ -77,6 +79,7 @@ impl Directory {
         session: &str,
         browser: &super::Browser,
         attached: bool,
+        profile: &super::profile::Profile,
     ) -> Registration {
         let info = BrowserTask {
             id: browser.id().to_owned(),
@@ -84,6 +87,8 @@ impl Directory {
             session: session.into(),
             product: browser.product().into(),
             attached,
+            preset: profile.name.clone(),
+            persistent: profile.launch.profile.is_some(),
         };
         let id = info.id.clone();
         let (stop, stopped) = watch::channel(false);
@@ -335,8 +340,10 @@ mod tests {
     #[ignore = "requires CH_TEST_BROWSER"]
     async fn editor_identity_outlives_a_request_but_never_binds_another_editor() -> Result<()> {
         let root = tempfile::tempdir()?;
+        let seed = json!({"cookies":[{"name":"seed","domain":"fixture.invalid","path":"/","value":"initial"}],"origins":[]});
+        std::fs::write(root.path().join("seed.json"), seed.to_string())?;
         let settings = json!({"presets":{"small":{"executable":std::env::var("CH_TEST_BROWSER")?,
-            "viewport":{"width":684,"height":480}}}});
+            "isolated":true,"contextOptions":{"storageState":"seed.json","viewport":{"width":684,"height":480}}}}});
         std::fs::write(root.path().join("browser.jsonc"), settings.to_string())?;
         let a = Browsers::default();
         let b = Browsers::default();
@@ -351,6 +358,23 @@ mod tests {
         assert_ne!(one["browserId"], two["browserId"]);
         assert_ne!(one["controller"], two["controller"]);
         assert!(one["controller"].as_str().unwrap().starts_with(&a.label()));
+        assert_eq!(a.tasks()[0].preset.as_deref(), Some("small"));
+        assert!(!a.tasks()[0].persistent);
+        for client in [&first, &second] {
+            assert_eq!(
+                client.call(json!({"action":"cookie-list"}), None).await?["result"][0]["value"],
+                "initial"
+            );
+        }
+        first.call(json!({"action":"cookie-clear"}), None).await?;
+        assert_eq!(
+            first.call(json!({"action":"cookie-list"}), None).await?["result"],
+            json!([])
+        );
+        assert_eq!(
+            second.call(json!({"action":"cookie-list"}), None).await?["result"][0]["value"],
+            "initial"
+        );
         assert!(
             second
                 .call(json!({"action":"close","browserId":one["browserId"]}), None)

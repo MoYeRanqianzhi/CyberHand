@@ -35,7 +35,16 @@ impl Controller {
             key,
         }
     }
-    pub fn cli() -> Self {
+    pub fn cli(explicit: Option<&str>) -> Result<Self> {
+        if let Some(name) = explicit {
+            ensure!(
+                !name.trim().is_empty() && name.len() <= 80 && !name.chars().any(char::is_control),
+                "invalid browser controller name"
+            );
+            let mut owner = Self::new("CLI", &format!("explicit:{name}"));
+            owner.label = format!("CLI {name} {}", &owner.key[..8]);
+            return Ok(owner);
+        }
         let caller = crate::session::caller(|k| std::env::var(k).ok());
         let caller = std::env::var("CYBERHAND_BROWSER_CONTROLLER")
             .ok()
@@ -51,7 +60,7 @@ impl Controller {
                     caller
                 }
             });
-        Self::new("CLI", &caller)
+        Ok(Self::new("CLI", &caller))
     }
 }
 
@@ -266,6 +275,10 @@ impl Pool {
             return Ok(json!({"closed":true}));
         }
         let opening = matches!(action.as_str(), "open" | "attach");
+        ensure!(
+            !opening || p.get("browserId").is_none(),
+            "open and attach create a new browser ID"
+        );
         let key = (owner.key.clone(), name.clone());
         let slot = {
             let mut entries = self.0.borrow_mut();
@@ -323,7 +336,7 @@ impl Pool {
             }
             *state = Some(Instance {
                 registration: self.1.as_ref().map(|directory| {
-                    directory.register(owner, &name, &browser, action == "attach")
+                    directory.register(owner, &name, &browser, action == "attach", &profile)
                 }),
                 browser,
                 profile,

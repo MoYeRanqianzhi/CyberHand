@@ -47,18 +47,24 @@ impl Profile {
                 )
             }
         }
-        let catalog: Value;
+        let mut preset_data;
         let defaults = if let Some(preset) = p.get("preset") {
             ensure!(p.get("configuration").is_none(), "choose preset or config");
             let key = preset.as_str().context("expected preset name")?;
+            ensure!(
+                !key.trim().is_empty() && key.len() <= 80 && !key.chars().any(char::is_control),
+                "invalid browser preset name"
+            );
             // The only source of named settings is the host's private
             // catalog. A model-supplied string never becomes a path.
-            catalog = crate::config::read_jsonc(home, "browser")?;
-            let value = catalog["presets"]
-                .get(key)
-                .context("unknown browser preset")?;
-            ensure!(value.is_object(), "invalid browser preset");
-            value
+            let mut catalog: Value = crate::config::read_jsonc(home, "browser")?;
+            preset_data = catalog["presets"]
+                .get_mut(key)
+                .context("unknown browser preset")?
+                .take();
+            ensure!(preset_data.is_object(), "invalid browser preset");
+            super::command::resolve_files(home, &mut preset_data)?;
+            &preset_data
         } else {
             &p["configuration"]
         };
@@ -113,8 +119,19 @@ impl Profile {
             .or_else(|| defaults["browser"].get("userDataDir"))
         {
             Some(read_path(dir)?)
-        } else if option("persistent") == Some(&json!(true)) {
-            let key = format!("{:x}", Sha256::digest(format!("{}\0{name}", owner.key)));
+        } else if option("persistent") == Some(&json!(true)) || isolated == Some(false) {
+            ensure!(
+                direct || p.get("isolated").is_none(),
+                "persistent data requires explicit host configuration"
+            );
+            // Two named environments can be opened in turn using the
+            // same logical session. Keep their saved sign-ins separate.
+            let mut scope = format!("{}\0{name}", owner.key);
+            if let Some(preset) = p["preset"].as_str() {
+                scope.push('\0');
+                scope.push_str(preset);
+            }
+            let key = format!("{:x}", Sha256::digest(scope));
             Some(home.join("browser/profiles").join(key))
         } else {
             None

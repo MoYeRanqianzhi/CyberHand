@@ -1,7 +1,7 @@
 //! Parse human-friendly browser verbs in the invoking process. Service
 //! requests carry validated JSON, never shell syntax, a working directory
 //! or a caller-selected destination for the service to write.
-use super::{Access, ipc};
+use super::{Controller, ipc};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cyberhand_computer_use::browser::Extension;
@@ -15,6 +15,7 @@ use std::{
 pub(crate) const HELP: &str = r##"Examples
   ch browser open https://example.org --browser=chrome
   ch browser -s work open --config=browser.json --persistent
+  ch browser --controller research -s documents open --preset=reader
   ch browser -s work snapshot --depth=4 --boxes
   ch browser -s work click "getByRole('button', {name: 'Save'})"
   ch browser -s work fill "#email" "me@example.org" --submit
@@ -65,6 +66,9 @@ requires approval in the browser. Disconnecting preserves the user's browser."##
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
+    /// Public controller name. Set a distinct name for each independent client.
+    #[arg(long)]
+    controller: Option<String>,
     /// Logical browser session, separate for each controller.
     #[arg(short = 's', long)]
     session: Option<String>,
@@ -97,6 +101,13 @@ fn configuration(path: &str) -> Result<Value> {
     // service is intentionally independent of the client's directory.
     let file = std::path::absolute(path)?;
     let base = file.parent().context("expected configuration file")?;
+    resolve_files(base, &mut value)?;
+    Ok(value)
+}
+
+// Resolve only values originating in the trusted configuration. Script
+// arguments must never be merged before these filesystem reads.
+pub(super) fn resolve_files(base: &Path, value: &mut Value) -> Result<()> {
     for root in [
         "",
         "/browser",
@@ -127,7 +138,7 @@ fn configuration(path: &str) -> Result<Value> {
             }
         }
     }
-    Ok(value)
+    Ok(())
 }
 fn option_name(raw: &str) -> String {
     let mut upper = false;
@@ -514,10 +525,11 @@ impl Args {
             return Ok(Value::Null);
         }
         let path = prepare(&mut p)?;
+        let owner = Controller::cli(self.controller.as_deref())?;
         let base64 = p["base64"] == true;
         let raw = p["raw"] == true;
         let mut out = if action == "run-code" {
-            let mut client = ipc::ScriptClient::for_session(&p);
+            let mut client = ipc::ScriptClient::for_session(&p, owner);
             let mut info = client.execute(&home, json!({"action":"info"})).await?;
             client.browser_id = info["browserId"].as_str().map(String::from);
             let code = p["code"]
@@ -548,7 +560,7 @@ impl Args {
                 }
             }
         } else {
-            ipc::call(&home, p, Access::Direct).await?
+            ipc::call(&home, p, &owner).await?
         };
         deliver(&mut out, path.as_deref(), &action, base64)?;
         if raw {

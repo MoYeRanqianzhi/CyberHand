@@ -2,7 +2,7 @@
 //! script. An ordinary computation can finish without opening a desktop.
 use crate::{
     annotations,
-    browser::ipc::ScriptClient,
+    browser::{Controller, ipc::ScriptClient},
     config::{DesktopSettings, Input},
     desktop::{StopToken, Takeover},
     direct::{self, Direct},
@@ -40,7 +40,7 @@ JPEG path. Ink lasts until exit. Use screenshot:true for an image annotation.
 Await every call. A desktop failure ends the script. Inspect status, calls
 and executed before retrying. executed counts confirmed batch operations.
 With partial:true the last operation may also have affected the target.
-No shell, network, module loading or general file API. Review scripts before
+Browser pages can use the network. No shell, module loading or general file API. Review scripts before
 running them. They can operate real applications. Ctrl+C stops the script.
 Windows and X11 also listen for the stop shortcut during desktop operation."#;
 
@@ -55,6 +55,15 @@ pub(super) struct Args {
     /// Pass JSON data to the script without interpolating source text.
     #[arg(long, value_name = "JSON", default_value = "null")]
     args: String,
+    /// Select the same browser controller as browser --controller.
+    #[arg(long)]
+    browser_controller: Option<String>,
+    /// Default browser name, independent of the desktop session.
+    #[arg(long)]
+    browser_session: Option<String>,
+    /// Reject a reopened browser in place of this instance.
+    #[arg(long)]
+    browser_id: Option<String>,
     /// Resume a desktop session, defaulting to CYBERHAND_SESSION.
     #[arg(long, conflicts_with = "resume")]
     session: Option<String>,
@@ -99,7 +108,10 @@ impl Args {
         let args = serde_json::from_str(&self.args).context("--args requires JSON")?;
         let mut script = Script::new(code, args, vec!["computer_use", "annotate", "browser"])?;
         *out = json!({"calls":0,"executed":0});
-        let mut browser = ScriptClient::default();
+        let mut browser = ScriptClient::for_session(
+            &json!({"session":self.browser_session,"browserId":self.browser_id}),
+            Controller::cli(self.browser_controller.as_deref())?,
+        );
         // Initial web automation must also work on a headless machine.
         // Acquire the desktop listener only once input actually needs it.
         let first = loop {
