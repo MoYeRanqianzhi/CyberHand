@@ -44,6 +44,9 @@ impl Client {
             let method = text(&message, "method")?.to_owned();
             let p = message["params"].take();
             match method.as_str() {
+                "Page.screencastFrame" | "Screencast.screencastFrame" => {
+                    s.cast_frame(&sid,p,firefox)?;
+                }
                 "Browser.attachedToTarget" => {
                     let sid = text(&p, "sessionId")?;
                     let info = &p["targetInfo"];

@@ -391,8 +391,19 @@ impl Client {
             "Emulation.setDefaultBackgroundColorOverride" if !ff => {
                 self.render(sid,"Page.setDefaultBackgroundColorOverride",p.clone()).await
             }
+            "Page.startScreencast" | "Page.stopScreencast" | "Page.screencastFrameAck" =>
+                Box::pin(self.cast(sid,method,p)).await,
             "Page.captureScreenshot" => {
-                let mut clip = fields(&p["clip"], &["x", "y", "width", "height"]);
+                // Both inspector engines require a rectangle even for a
+                // full viewport. Preserve scrolling for the first and
+                // final frame of a recording.
+                let mut clip = if p["clip"].is_object() {
+                    fields(&p["clip"], &["x", "y", "width", "height"])
+                } else {
+                    let layout=Box::pin(self.runtime(sid,"Page.getLayoutMetrics",&json!({}))).await?;
+                    let v=&layout["cssLayoutViewport"];
+                    json!({"x":v["pageX"],"y":v["pageY"],"width":v["clientWidth"],"height":v["clientHeight"]})
+                };
                 let css = p["clip"]["scale"].as_f64().is_some_and(|scale| scale != 1.);
                 if ff {
                     let mut options = json!({"clip":clip,"omitDeviceScaleFactor":css,"mimeType":format!("image/{}",text(p,"format")?)});

@@ -10,6 +10,7 @@ mod events;
 mod network;
 mod recorder;
 mod runtime;
+mod screencast;
 mod scripts;
 mod worker;
 
@@ -85,6 +86,8 @@ struct Page {
     scripts: scripts::Scripts,
     overrides: BTreeMap<&'static str, (&'static str, Value)>,
     dialog: Option<String>,
+    cast: screencast::Cast,
+    cast_tail: Option<oneshot::Receiver<()>>,
     chooser: u64,
     paused: bool,
     provisional: HashMap<String, Vec<Value>>,
@@ -173,13 +176,22 @@ impl Inspector {
         let mut client = self.client.clone();
         let session = command["sessionId"].as_str().unwrap_or_default();
         let method = command["method"].as_str().unwrap_or_default();
-        if !client.firefox && !session.is_empty() && method != "Inspector.provisional" {
+        if !client.firefox
+            && !session.is_empty()
+            && !matches!(
+                method,
+                "Inspector.provisional"
+                    | "Page.startScreencast"
+                    | "Page.stopScreencast"
+                    | "Page.screencastFrameAck"
+            )
+        {
             client.renderer =
                 client.state(|s| s.pages.get(session).map(|page| page.target.clone()));
         }
         let before = if matches!(
             method,
-            "Inspector.readRecording" | "Inspector.startRecorder"
+            "Inspector.readRecording" | "Inspector.startRecorder" | "Page.screencastFrameAck"
         ) {
             None
         } else {
@@ -194,14 +206,37 @@ impl Inspector {
         } else {
             None
         };
+        // Cancellation can enqueue a stop and a new start while the
+        // previous generation is still waiting for its native reply.
+        // Serialize only the transitions of this proxy. Frame acks must
+        // still be able to run during startup and while stopping.
+        let cast = if matches!(method, "Page.startScreencast" | "Page.stopScreencast") {
+            client.state(|s| {
+                s.pages.get_mut(session).map(|page| {
+                    let (tx, rx) = oneshot::channel();
+                    (page.cast_tail.replace(rx), tx)
+                })
+            })
+        } else {
+            None
+        };
         self.work.push(Box::pin(async move {
             if let Some(before) = before {
                 let _ = before.await;
             }
+            let cast_ready = if let Some((previous, ready)) = cast {
+                if let Some(wait) = previous {
+                    let _ = wait.await;
+                }
+                Some(ready)
+            } else {
+                None
+            };
             let id = &command["id"];
             let method = command["method"].as_str().unwrap_or_default();
             let session = command["sessionId"].as_str().unwrap_or_default();
             let result = client.command(session, method, &command["params"]).await;
+            drop(cast_ready);
             drop(after);
             match result {
                 Ok(result) => json!({"id":id,"result":result}),

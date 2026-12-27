@@ -3475,6 +3475,92 @@ def check_picker(cli, tab):
     print("Trusted picker, cancellation, replacement, contexts and cross-origin navigation passed.")
 
 
+def check_native_video(cli, root, server, origin, tab):
+    """Verify the stream between screenshots and across a renderer change."""
+    cli("run-code", """async page=>{
+        await page.screencast.start({onFrame:()=>{}})
+        throw new Error("interrupted")
+    }""",fail=True)
+    cli("video-stop",fail=True)
+    frames, movie=cli("run-code",r"""async page=>{
+        const frames=[]
+        await page.evaluate(()=>document.body.style.background="white")
+        await page.screencast.start({size:{width:320,height:180},fps:15,path:"live.webm",onFrame:async f=>{
+            if(!frames.length)await page.title()
+            frames.push([f.data[0],f.data[1],f.timestamp>1000000000000,f.viewportWidth,f.viewportHeight])
+        }})
+        await page.waitForTimeout(180)
+        await page.evaluate(()=>document.body.style.background="blue")
+        await page.waitForTimeout(550)
+        await page.evaluate(()=>document.body.style.background="red")
+        await page.waitForTimeout(240)
+        return [frames,await page.screencast.stop()]
+    }""","--browser-root=.")["result"]
+    assert len(frames)>=2 and all(f==[255,216,True,877,533] for f in frames),frames
+    assert movie["frames"]>=3 and movie["bytes"]==(root/"live.webm").stat().st_size,movie
+    count, ctx_movie=cli("run-code",r"""async page=>{
+        const ctx=await browser.newContext({recordVideo:{dir:"clips",size:{width:256,height:144},fps:15}})
+        const p=await ctx.newPage("/first")
+        const v=p.video()
+        let count=0
+        await p.screencast.start({onFrame:()=>count++})
+        await p.evaluate(()=>document.body.style.background="red")
+        await p.waitForTimeout(170)
+        await p.goto("/second")
+        await p.screencast.stop()
+        await p.evaluate(()=>document.body.style.background="yellow")
+        await p.waitForTimeout(200)
+        await ctx.close()
+        await page.bringToFront()
+        return [count,await v.saveAs("ctx.webm")]
+    }""","--browser-root=.")["result"]
+    assert count>0 and ctx_movie["frames"]>=2,ctx_movie
+    original,=list((root/"clips").glob("*.webm"))
+    assert original.read_bytes()==(root/"ctx.webm").read_bytes()
+    # Use one decoder on every platform. Some inspector shells do not
+    # contain a media player even when the page compositor records JPEG.
+    config={"browser":{"browserName":"chromium","launchOptions":{"executablePath":os.environ["CH_TEST_BROWSER"]}}}
+    (root/"decode.json").write_text(json.dumps(config),encoding="utf8")
+    try:
+        cli("open",origin+"/first","--config=decode.json",owner="decoder")
+        for name, size in (("live",[320,180]),("ctx",[256,144])):
+            server.movie=root/(name+".webm")
+            decoded=cli("run-code",r"""async page=>await page.evaluate(async()=>{
+                const v=document.createElement("video")
+                v.muted=true
+                v.src=URL.createObjectURL(await (await fetch("/movie")).blob())
+                await new Promise((yes,no)=>{v.onloadeddata=yes;v.onerror=()=>no(new Error(v.error.message))})
+                const ctx=document.createElement("canvas").getContext("2d")
+                const pixels=[]
+                const sample=()=>{ctx.drawImage(v,0,0,8,8);pixels.push([...ctx.getImageData(4,4,1,1).data])}
+                sample()
+                for(let i=1;i<=12;i++){
+                    const time=i/12
+                    await new Promise((yes,no)=>{
+                        v.onseeked=yes
+                        v.onerror=()=>no(new Error(v.error.message))
+                        v.currentTime=Math.min(v.duration-.025,time*v.duration)
+                    })
+                    sample()
+                }
+                URL.revokeObjectURL(v.src)
+                return [v.videoWidth,v.videoHeight,pixels]
+            })""",owner="decoder")["result"]
+            assert decoded[:2]==size,decoded
+            pixels=decoded[2]
+            r,g,b,_=pixels[-1]
+            if name=="live":
+                assert any(r<45 and b>200 for r,g,b,_ in pixels[1:-1]),decoded
+                assert r>200 and g<45 and b<45,decoded
+            else:
+                assert min(r,g)>200 and b<45,decoded
+    finally:
+        cli("close-all",owner="decoder")
+    cli("tab-select",tab)
+    cli("goto","/first")
+    print("Native screencast restart, frame callbacks, decoded intermediate paint and context video after navigation passed.")
+
+
 def check_persistent_context(cli, root, config, engine):
     """A session ID can change without changing the controller's data directory."""
     (root/"home").mkdir(exist_ok=True)
@@ -3987,6 +4073,7 @@ def check(folder, binary, server, engine=None):
         if engine:
             a = cli("open", "/first", "--config=browser.json")
             check_inspector(cli, root, a["tab"])
+            check_native_video(cli, root, server, origin, a["tab"])
             check_string_evaluation(cli)
             check_context_debugger(cli,start,root)
             check_targeted_input(cli)
@@ -4076,6 +4163,7 @@ def check(folder, binary, server, engine=None):
         check_cdp(cli, root, origin)
         check_cdp_sessions(cli, origin)
         check_chromium_tracing(cli, root)
+        check_native_video(cli, root, server, origin, a["tab"])
         check_context_debugger(cli,start,root)
         check_auto_names(cli, root)
         check_targeted_input(cli)
