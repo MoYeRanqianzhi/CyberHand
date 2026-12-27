@@ -319,6 +319,20 @@ def exercise(binary, root, origin, *options):
         index = browser("network_requests", filter="/mcp$")["result"][0]["index"]
         received = browser("network_request", index=index, part="response-body")["result"]
         assert received == "local-only", received
+        # Under load Chromium can send the interception before the
+        # Network record. The response body is unavailable from its
+        # native cache after a fulfill, even after the page has read it.
+        browser("route", pattern="**/mock-batch/*", status=200, body="parallel")
+        assert browser("evaluate",function="""()=>Promise.all(Array.from({length:32},(_,i)=>
+            fetch('/mock-batch/'+i).then(r=>r.text())))""")["result"]==["parallel"]*32
+        batch=browser("network_requests",filter="/mock-batch/")["result"]
+        assert len(batch)==32,batch
+        assert browser("run",code="""
+            const bodies=[]
+            for(const index of args.indices) bodies.push(await browser.action("response-body",{index}))
+            return bodies
+        """,args={"indices":[item["index"] for item in batch]})["result"]==["parallel"]*32
+        browser("unroute",pattern="**/mock-batch/*")
         browser("network_request", index=index, part="close-all", fail=True)
         def pause(line):
             for _ in range(80):

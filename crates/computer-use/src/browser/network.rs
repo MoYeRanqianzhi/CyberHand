@@ -18,10 +18,19 @@ use std::collections::VecDeque;
 pub(super) struct Traffic {
     activity: idle::Activity,
     requests: VecDeque<Request>,
+    // Chromium can pause Fetch before Network announces the request.
+    // The paused request's native ID is scoped to its attachment.
+    early: VecDeque<EarlyBody>,
     entries: VecDeque<Entry>,
     next: u64,
     bytes: usize,
     entry_bytes: usize,
+}
+
+struct EarlyBody {
+    session: String,
+    native: String,
+    content: std::sync::Arc<str>,
 }
 
 #[derive(Clone)]
@@ -145,20 +154,46 @@ pub(super) fn post_bytes(input: &Value) -> Option<String> {
 
 impl Traffic {
     pub fn synthetic(&mut self, session: &str, network: &Value, body: &Value) {
-        if let Some(data) = body.as_str()
-            && data.len() <= 24 << 20
-            && let Some(row) = self
-                .requests
-                .iter_mut()
-                .rev()
-                .find(|r| r.session == session && *network == r.native)
+        let (Some(native), Some(data)) = (network.as_str(), body.as_str()) else {
+            return;
+        };
+        if native.is_empty() || data.len() > 24 << 20 {
+            return;
+        }
+        if let Some(row) =
+            self.requests.iter_mut().rev().find(|r| {
+                r.session == session && r.native == native && r.end == 0 && r.response == 0
+            })
         {
             self.bytes -= row.bytes;
             row.synthetic = Some(data.into());
             row.bytes = row.weight();
             self.bytes += row.bytes;
-            self.trim();
+        } else {
+            // Never match by URL. Parallel requests for the same path
+            // can be served different bytes, including in sibling tabs.
+            self.early_body(session, native);
+            self.bytes += data.len();
+            self.early.push_back(EarlyBody {
+                session: session.into(),
+                native: native.into(),
+                content: data.into(),
+            });
+            if self.early.len() > 256 {
+                self.bytes -= self.early.pop_front().unwrap().content.len();
+            }
         }
+        self.trim();
+    }
+
+    fn early_body(&mut self, session: &str, native: &str) -> Option<std::sync::Arc<str>> {
+        let index = self
+            .early
+            .iter()
+            .position(|entry| entry.session == session && entry.native == native)?;
+        let entry = self.early.remove(index)?;
+        self.bytes -= entry.content.len();
+        Some(entry.content)
     }
 
     // A redirect delivers the previous response, completion and the next
@@ -253,6 +288,7 @@ impl Traffic {
     }
     pub fn remove(&mut self, sessions: &[String]) {
         self.activity.remove(sessions);
+        self.early.retain(|r| !sessions.contains(&r.session));
         self.requests.retain(|r| !sessions.contains(&r.session));
         self.entries.retain(|r| !sessions.contains(&r.session));
         self.recount();
@@ -273,7 +309,8 @@ impl Traffic {
         }
     }
     fn recount(&mut self) {
-        self.bytes = self.requests.iter().map(|r| r.bytes).sum();
+        self.bytes = self.requests.iter().map(|r| r.bytes).sum::<usize>()
+            + self.early.iter().map(|r| r.content.len()).sum::<usize>();
         self.entry_bytes = self.entries.iter().map(|r| r.bytes).sum();
     }
     pub fn record(&mut self, target: &mut Target, method: &str, p: &Value, sequence: u64) {
@@ -342,6 +379,7 @@ impl Traffic {
                 return;
             }
             "Network.requestWillBeSent" => {
+                let synthetic = self.early_body(session, native);
                 let mut redirected = None;
                 if let Some(response) = p.get("redirectResponse")
                     && let Some(previous) = self
@@ -388,8 +426,10 @@ impl Traffic {
                 }
                 let bytes = data.to_string().len();
                 if bytes > 1 << 20 {
+                    self.trim();
                     return;
                 }
+                let bytes = bytes + synthetic.as_deref().map_or(0, str::len);
                 self.bytes += bytes;
                 self.requests.push_back(Request {
                     index: self.next,
@@ -399,7 +439,7 @@ impl Traffic {
                     response: 0,
                     end: 0,
                     data,
-                    synthetic: None,
+                    synthetic,
                     bytes,
                 });
             }
@@ -407,6 +447,9 @@ impl Traffic {
             | "Network.loadingFailed"
             | "Network.loadingFinished"
             | "Network.requestServedFromCache" => {
+                if matches!(method, "Network.loadingFailed" | "Network.loadingFinished") {
+                    self.early_body(session, native);
+                }
                 let Some(row) = self
                     .requests
                     .iter_mut()
@@ -442,9 +485,47 @@ impl Traffic {
     }
     fn trim(&mut self) {
         while self.requests.len() > 1000 || self.bytes > 32 << 20 {
-            self.bytes -= self.requests.pop_front().unwrap().bytes;
+            if let Some(r) = self.requests.pop_front() {
+                self.bytes -= r.bytes;
+            } else {
+                self.bytes -= self.early.pop_front().unwrap().content.len();
+            }
         }
     }
+}
+
+#[test]
+fn fulfilled_bytes_follow_the_native_request_in_either_event_order() {
+    let mut s = State::default();
+    for session in ["a", "b"] {
+        s.event(
+            json!({"method":"Target.attachedToTarget","params":{"sessionId":session,
+            "targetInfo":{"type":"page","targetId":session}}}),
+        );
+    }
+    let announce = |session: &str| {
+        json!({"method":"Network.requestWillBeSent","sessionId":session,
+        "params":{"requestId":"1","type":"Fetch","request":{"url":"http://localhost/same"}}})
+    };
+    s.traffic.synthetic("a", &json!("1"), &json!("QQ=="));
+    s.event(announce("b"));
+    s.traffic.synthetic("b", &json!("1"), &json!("Qg=="));
+    s.traffic.recount();
+    s.event(announce("a"));
+    assert_eq!(s.traffic.requests[0].synthetic.as_deref(), Some("Qg=="));
+    assert_eq!(s.traffic.requests[1].synthetic.as_deref(), Some("QQ=="));
+    assert!(s.traffic.early.is_empty());
+    let weight = s.traffic.bytes;
+    s.traffic.recount();
+    assert_eq!(weight, s.traffic.bytes);
+    for id in 0..300 {
+        s.traffic
+            .synthetic("a", &json!(format!("mock-{id}")), &json!("eA=="));
+    }
+    assert_eq!(s.traffic.early.len(), 256);
+    s.traffic.remove(&["a".to_owned()]);
+    assert!(s.traffic.early.is_empty());
+    assert_eq!(s.traffic.bytes, s.traffic.requests[0].weight());
 }
 
 // A page sees its subframes, dedicated workers and service workers in
@@ -579,6 +660,7 @@ impl Page<'_> {
             out.reverse();
             if p["clear"] == true {
                 s.traffic.requests.retain(|r| !ids.contains(&r.session));
+                s.traffic.early.retain(|r| !ids.contains(&r.session));
                 s.traffic.recount();
             }
             out
