@@ -16,6 +16,7 @@ use std::{
 };
 use tokio::{sync::Mutex, time::Instant};
 pub(crate) mod command;
+mod debug;
 pub(crate) mod host;
 pub(crate) mod ipc;
 pub(crate) mod mcp;
@@ -78,6 +79,7 @@ pub(crate) enum Access {
 }
 
 struct Instance {
+    debugger: debug::Debugger,
     registration: Option<host::Registration>,
     scripts: cyberhand_computer_use::browser::ScriptCommands,
     browser: Browser,
@@ -123,7 +125,7 @@ impl Instance {
         json!({"session":name,"browserId":self.browser.id(),"product":self.browser.product(),
             "controller":self.label,"attached":self.attached,"extension":self.browser.extension(),
             "persistent":self.profile.launch.profile.is_some(),"configuration":self.profile.name,
-            "tabs":self.browser.tabs().len(),"selected":self.browser.selected()})
+            "tabs":self.browser.tabs().len(),"selected":self.browser.selected(),"debug":self.debugger.status()})
     }
     fn expires(&self) -> Option<Instant> {
         (self.profile.idle_timeout != 0)
@@ -172,6 +174,7 @@ impl Pool {
             && let Some(instance) = slot.lock().await.as_mut()
         {
             instance.scripts.release(&instance.browser, run);
+            instance.debugger.release(run);
             instance.browser.release_input();
         }
     }
@@ -185,6 +188,11 @@ impl Pool {
                 if let Some(instance) = locked.as_ref().filter(|i| i.browser.connected()) {
                     let mut row = instance.describe(name);
                     row["owned"] = json!(owner == &controller.key);
+                    // Cross-controller discovery is for identification.
+                    // Source locations and resume handles stay private.
+                    if owner != &controller.key {
+                        row["debug"] = json!({"paused":row["debug"]["paused"]});
+                    }
                     sessions.push(row);
                 }
             } else {
@@ -370,11 +378,20 @@ impl Pool {
                 let _ = browser.close().await;
                 return Err(error);
             }
+            let debugger = debug::Debugger::default();
             *state = Some(Instance {
                 scripts: Default::default(),
                 registration: self.1.as_ref().map(|directory| {
-                    directory.register(owner, &name, &browser, action == "attach", &profile)
+                    directory.register(
+                        owner,
+                        &name,
+                        &browser,
+                        action == "attach",
+                        &profile,
+                        debugger.clone(),
+                    )
                 }),
+                debugger,
                 browser,
                 profile,
                 label,
@@ -419,6 +436,45 @@ impl Pool {
                 "wrong or expired browser instance. List sessions again"
             );
         }
+        if matches!(
+            action.as_str(),
+            "debug-status"
+                | "resume"
+                | "step-over"
+                | "pause-at"
+                | "pause-next"
+                | "clear-breakpoint"
+        ) {
+            let result = entry.debugger.control(&action, &p)?;
+            entry.last = Instant::now();
+            return Ok(
+                json!({"browserId":entry.browser.id(),"controller":entry.label,"session":name,"result":result}),
+            );
+        }
+        // Park the call before any operation has taken place. The browser
+        // can be inspected while paused, but changing the selected tab or
+        // reopening the same session may not redirect the suspended call.
+        let tab = p["tab"]
+            .as_str()
+            .unwrap_or(entry.browser.selected())
+            .to_owned();
+        if let Some(wait) = entry.debugger.before(&action, &p, &tab)? {
+            let id = entry.browser.id().to_owned();
+            drop(state);
+            wait.resume().await?;
+            state = slot.lock().await;
+            let live = state.as_ref().context("paused browser was closed")?;
+            ensure!(live.browser.id() == id, "paused browser was replaced");
+            if action == "pause" {
+                return Ok(
+                    json!({"browserId":id,"controller":live.label,"session":name,"tab":tab,"result":null}),
+                );
+            }
+            if !tab.is_empty() && p.get("tab").is_none() && p.get("index").is_none() {
+                p["tab"] = json!(tab)
+            }
+        }
+        let entry = state.as_mut().context("browser closed")?;
         if matches!(action.as_str(), "close" | "detach") {
             ensure!(
                 action == "close" || entry.attached,

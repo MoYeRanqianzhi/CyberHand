@@ -242,6 +242,14 @@ Without a pin the current Harness instance keeps a separate temporary drawing."
     Continue,
     /// List active child, shell, desktop and browser instance IDs.
     Tasks,
+    /// Resume exactly one browser script pause reported by tasks.
+    BrowserResume {
+        id: String,
+        pause_id: String,
+        /// Stop before the next browser action.
+        #[arg(long)]
+        step: bool,
+    },
     /// Request an orderly stop, or cancel just one task by ID.
     Stop { id: Option<String> },
     /// Interrupt the current run and its closing report. Pause voice wake.
@@ -1413,6 +1421,11 @@ impl App {
                 };
                 if self.change_pin(target).is_err() {
                     return error("session_unavailable");
+                }
+            }
+            BrowserResume { id, pause_id, step } => {
+                if !self.engine.browsers.resume(&id, &pause_id, step) {
+                    return error("unknown_browser_pause");
                 }
             }
             Stop { id: Some(id) } => {

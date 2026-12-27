@@ -71,6 +71,7 @@ pub(crate) enum Event {
 struct Budget {
     browser_run: uuid::Uuid,
     browser_source: Option<String>,
+    browser_file: String,
     calls: AtomicUsize,
     pending: AtomicUsize,
     workflows: AtomicUsize,
@@ -84,7 +85,7 @@ impl Budget {
         scope: Option<Arc<Scope>>,
     ) -> HostValue {
         let budget = self.clone();
-        HostFunction::new(move |args, _| {
+        HostFunction::new(move |args, call| {
             let fail =
                 |message: &str| Returned::Now(Err(HostValue::from(format!("{name}: {message}"))));
             // Closing a group must work even if every tool slot is
@@ -111,6 +112,11 @@ impl Budget {
                 // across local IPC calls. Never accept its owner from JS.
                 args.as_object_mut().unwrap().remove("_script");
                 args.as_object_mut().unwrap().remove("_source");
+                // Call::location follows program_lines to the nearest user
+                // frame. Never trust a filename, line or run ID from JS.
+                let (line, column) = call.location().unwrap_or_default();
+                args["_site"] = json!({"run":budget.browser_run.to_string(),
+                    "file":budget.browser_file,"line":line.saturating_sub(1),"column":column});
                 if args["action"] == "tracing-start" && args["sources"] == true {
                     args["_source"] = json!(budget.browser_source);
                 }
@@ -263,15 +269,26 @@ pub(crate) struct Script {
 }
 
 impl Script {
+    #[cfg(test)]
     pub fn new(code: String, args: Value, tools: Vec<&'static str>) -> Result<Self> {
         Self::with_workflows(code, args, tools, 0)
     }
 
     pub fn with_workflows(
+        code: String,
+        args: Value,
+        tools: Vec<&'static str>,
+        slots: usize,
+    ) -> Result<Self> {
+        Self::named(code, args, tools, slots, None)
+    }
+
+    pub fn named(
         mut code: String,
         args: Value,
         tools: Vec<&'static str>,
         slots: usize,
+        file: Option<&str>,
     ) -> Result<Self> {
         ensure!(!code.trim().is_empty(), "empty script");
         ensure!(code.len() <= SOURCE_BYTES, "script exceeds 128 KiB");
@@ -282,6 +299,7 @@ impl Script {
         let (tx, rx) = mpsc::channel(PENDING * 2);
         let budget = Arc::new(Budget {
             browser_run: uuid::Uuid::new_v4(),
+            browser_file: file.unwrap_or("run.js").to_owned(),
             browser_source: tools.contains(&"browser").then(|| code.clone()),
             ..Budget::default()
         });

@@ -2242,43 +2242,87 @@ impl App {
                         };
                         Item {
                             hint: task.id.clone(),
-                            ..Item::new(label, StopTask(task.id))
+                            ..Item::new(
+                                format!("{}  {label}", c.tr("停止", "Stop")),
+                                StopTask(task.id),
+                            )
                         }
                     })
-                    .chain(self.engine.browsers.tasks().into_iter().map(|browser| {
-                        let mode = if browser.attached {
-                            c.tr("已接入", "Attached")
-                        } else if browser.persistent {
-                            c.tr("持久", "Persistent")
-                        } else {
-                            c.tr("隔离", "Isolated")
-                        };
-                        let label = format!(
-                            "{}  {}  {}  {}  {}",
-                            browser.session,
-                            browser.controller,
-                            browser.preset.as_deref().unwrap_or_default(),
-                            mode,
-                            browser.product
-                        );
-                        Item {
-                            hint: browser.id.clone(),
-                            ..Item::new(label, StopTask(browser.id))
-                        }
-                    }))
+                    .chain(
+                        self.engine
+                            .browsers
+                            .tasks()
+                            .into_iter()
+                            .flat_map(|browser| {
+                                let mode = if browser.attached {
+                                    c.tr("已接入", "Attached")
+                                } else if browser.persistent {
+                                    c.tr("持久", "Persistent")
+                                } else {
+                                    c.tr("隔离", "Isolated")
+                                };
+                                let label = format!(
+                                    "{}  {}  {}  {}  {}",
+                                    browser.session,
+                                    browser.controller,
+                                    browser.preset.as_deref().unwrap_or_default(),
+                                    mode,
+                                    browser.product
+                                );
+                                // A pause can end while a palette remains visible.
+                                // Include both IDs in each action to prevent a
+                                // stale selection from advancing the next pause.
+                                let mut items = Vec::new();
+                                if let Some(pause) = browser.debug["pauseId"].as_str() {
+                                    let at = browser.debug["location"].as_str().unwrap_or_default();
+                                    for (verb, step) in [
+                                        (c.tr("继续", "Resume"), false),
+                                        (c.tr("单步", "Step"), true),
+                                    ] {
+                                        items.push(Item {
+                                            hint: browser.id.clone(),
+                                            ..Item::new(
+                                                format!("{verb}  {at}  {label}"),
+                                                ResumeBrowser {
+                                                    id: browser.id.clone(),
+                                                    pause: pause.into(),
+                                                    step,
+                                                },
+                                            )
+                                        })
+                                    }
+                                }
+                                items.push(Item {
+                                    hint: browser.id.clone(),
+                                    ..Item::new(
+                                        format!("{}  {label}", c.tr("停止", "Stop")),
+                                        StopTask(browser.id),
+                                    )
+                                });
+                                items
+                            }),
+                    )
                     .collect();
                 let panel = if rows.is_empty() {
                     Panel::notice(c.tr("没有运行中的工具任务", "No active tool tasks"))
                 } else {
                     Panel::choices(
                         c.tr(
-                            "任务    Enter 停止选中任务    Esc 返回",
-                            "Tasks    Enter Stop selected    Esc Back",
+                            "任务    Enter 执行选中操作    Esc 返回",
+                            "Tasks    Enter Apply selected action    Esc Back",
                         ),
                         rows,
                     )
                 };
                 self.panel(events, panel)?;
+            }
+            ResumeBrowser { id, pause, step } => {
+                let notice = if self.engine.browsers.resume(&id, &pause, step) {
+                    c.tr("已继续浏览器脚本", "Browser script resumed")
+                } else {
+                    c.tr("这次暂停已结束", "This pause has ended")
+                };
+                self.panel(events, Panel::notice(notice))?;
             }
             StopTask(id) => {
                 let sent = self.engine.browsers.stop(&id)

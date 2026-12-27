@@ -55,6 +55,7 @@ Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
 Scripting    eval EXPRESSION  eval FUNCTION TARGET  wait-for TEXT  wait-for-url URL
              run-code 'async page => await page.title()' or run-code --filename=task.js [--arg-file=inputs.json]
+             pause-next  pause-at FILE:LINE  clear-breakpoint  debug-status  resume  step-over
 Network      requests [--filter=REGEX] [--static] [--all]  request INDEX  websockets
              request-headers  request-body  response-headers  response-body
              console [debug|info|warning|error]  page-errors  --all  --clear
@@ -202,6 +203,7 @@ fn positionals(action: &str) -> &'static [&'static str] {
         "eval" => &["code", "target"],
         "run-code" | "wait-for-function" | "add-init-script" => &["code"],
         "remove-init-script" => &["identifier"],
+        "pause-at" => &["location"],
         "set-content" => &["html"],
         "find" => &["query"],
         "wait-for" | "type" | "insert-text" | "dialog-accept" => &["text"],
@@ -318,6 +320,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "cursor"
                     | "raw"
                     | "annotate"
+                    | "step"
                     | "json"
             );
             if key == "json" && action != "call" && v.is_none() {
@@ -620,6 +623,7 @@ impl Args {
             println!("{HELP}");
             return Ok(Value::Null);
         }
+        let source = p["filename"].as_str().map(str::to_owned);
         let path = prepare(&mut p)?;
         let owner = Controller::cli(self.controller.as_deref())?;
         let base64 = p["base64"] == true;
@@ -631,12 +635,14 @@ impl Args {
             let code = p["code"]
                 .as_str()
                 .context("run-code needs a page function")?;
-            let mut program = crate::script::Script::new(
+            let mut program = crate::script::Script::named(
                 format!(
                     "const initial=await browser.info();return await ({code}\n)(browser.page(initial.selected),args)"
                 ),
                 p["arg"].clone(),
                 vec!["browser"],
+                0,
+                source.as_deref(),
             )?;
             let mut calls = 0usize;
             loop {

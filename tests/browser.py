@@ -1068,6 +1068,58 @@ def check(folder, binary, server):
         assert cli("localstorage-get", "token", owner="beta")["result"] is None
         cli("eval", "1", "--browser-id=" + a["browserId"], owner="beta", fail=True)
         cli("title", "--tab=" + a["tab"], owner="beta", fail=True)
+        code="""async page=>{
+            await page.evaluate(()=>window.step=1)
+            await page.pause()
+            await page.evaluate(()=>window.step+=2)
+            await page.evaluate(()=>window.step+=4)
+            return await page.evaluate(()=>window.step)
+        }"""
+        (root/"steps.js").write_text(code,encoding="utf-8")
+        def paused(stop):
+            for i in range(120):
+                status=cli("debug-status")["result"]
+                if status["paused"]:
+                    assert status["file"]=="steps.js" and status["tab"]==a["tab"],status
+                    assert status["line"]==stop,status
+                    return status["pauseId"]
+                if process.poll() is not None:
+                    raise AssertionError(process.communicate())
+                time.sleep(.025)
+            raise AssertionError(status)
+        try:
+            process=start("run-code","--filename=steps.js")
+            token=paused(3)
+            assert cli("eval","window.step")["result"]==1
+            cli("resume","--pause-id=wrong",fail=True)
+            cli("resume","--pause-id="+token,owner="beta",fail=True)
+            assert not cli("debug-status",owner="beta")["result"]["paused"]
+            assert cli("list")["sessions"][0]["debug"]["pauseId"]==token
+            other=next(x for x in cli("list","--all",owner="beta")["sessions"] if not x["owned"])
+            assert other["debug"]=={"paused":True}
+            cli("step-over","--pause-id="+token)
+            paused(4)
+            cli("resume","--pause-id="+token,fail=True)
+            assert cli("eval","window.step")["result"]==1
+            cli("pause-at","steps.js:6")
+            paused(6)
+            assert cli("eval","window.step")["result"]==7
+            cli("resume")
+            result,err=process.communicate(timeout=5)
+            assert not err and json.loads(result)["result"]==7
+            cli("pause-at","steps.js:2")
+            process=start("run-code","--filename=steps.js")
+            paused(2)
+            assert cli("eval","window.step")["result"]==7
+            cli("resume")
+            paused(3)
+            cli("resume")
+            assert json.loads(process.communicate(timeout=5)[0])["result"]==7
+            cli("resume",fail=True)
+            print("Breakpoints, source locations, single step, pause identity and sibling isolation passed.")
+        finally:
+            if process.poll() is None:
+                start("resume").communicate(timeout=4)
         cli("tab-new", "/sibling")
         assert cli("eval", "window.first")["result"] == [877, "alpha"]
         cli("tab-new", "/isolated", "--isolated-context=second")

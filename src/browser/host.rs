@@ -56,10 +56,12 @@ pub struct BrowserTask {
     pub attached: bool,
     pub preset: Option<String>,
     pub persistent: bool,
+    pub debug: Value,
 }
 
 struct Live {
     info: BrowserTask,
+    debugger: super::debug::Debugger,
     owner: Controller,
     stop: watch::Sender<bool>,
 }
@@ -80,6 +82,7 @@ impl Directory {
         browser: &super::Browser,
         attached: bool,
         profile: &super::profile::Profile,
+        debugger: super::debug::Debugger,
     ) -> Registration {
         let info = BrowserTask {
             id: browser.id().to_owned(),
@@ -89,6 +92,7 @@ impl Directory {
             attached,
             preset: profile.name.clone(),
             persistent: profile.launch.profile.is_some(),
+            debug: Value::Null,
         };
         let id = info.id.clone();
         let (stop, stopped) = watch::channel(false);
@@ -96,6 +100,7 @@ impl Directory {
             id.clone(),
             Live {
                 info,
+                debugger,
                 owner: owner.clone(),
                 stop,
             },
@@ -144,8 +149,25 @@ impl Browsers {
             .lock()
             .unwrap()
             .values()
-            .map(|live| live.info.clone())
+            .map(|live| {
+                let mut task = live.info.clone();
+                task.debug = live.debugger.status();
+                task
+            })
             .collect()
+    }
+
+    /// The editor cannot await the script it is trying to release. Both
+    /// the live browser and the exact pause must still match its selection.
+    pub fn resume(&self, id: &str, pause: &str, step: bool) -> bool {
+        let directory = self.0.directory.0.lock().unwrap();
+        directory.get(id).is_some_and(|live| {
+            !*live.stop.borrow()
+                && live
+                    .debugger
+                    .control("resume", &json!({"pauseId":pause,"step":step}))
+                    .is_ok()
+        })
     }
 
     /// Request cancellation without waiting on a slow web page. Both the
@@ -412,6 +434,27 @@ mod tests {
             second.call(json!({"action":"title"}), None).await?["result"],
             "Private"
         );
+        let paused = async {
+            let site = json!({"run":Uuid::new_v4().to_string(),"file":"inline.js","line":12});
+            let script = resumed.call(json!({"action":"pause","_site":site}), None);
+            let resume = async {
+                loop {
+                    let task = a.tasks().remove(0);
+                    if let Some(id) = task.debug["pauseId"].as_str() {
+                        assert_eq!(task.debug["location"], "inline.js:12");
+                        assert!(!b.resume(&task.id, id, false));
+                        assert!(!a.resume(&task.id, "old", false));
+                        assert!(a.resume(&task.id, id, false));
+                        assert!(!a.resume(&task.id, id, false));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let (response, ()) = tokio::join!(script, resume);
+            response.unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(3), paused).await?;
         let workflow = resumed.workflow(&Uuid::new_v4());
         let third = workflow.call(start, None).await?;
         assert_ne!(third["browserId"], one["browserId"]);

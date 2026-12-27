@@ -92,6 +92,11 @@ fn read(reader: impl Read) -> Result<String> {
 
 impl Args {
     pub async fn execute(mut self, home: PathBuf, out: &mut Value) -> Result<()> {
+        let source = self
+            .file
+            .as_deref()
+            .and_then(|v| v.to_str())
+            .map(str::to_owned);
         let code = match self.file.take() {
             None => self.code.take().expect("required by clap"),
             Some(path) => {
@@ -106,7 +111,13 @@ impl Args {
             }
         };
         let args = serde_json::from_str(&self.args).context("--args requires JSON")?;
-        let mut script = Script::new(code, args, vec!["computer_use", "annotate", "browser"])?;
+        let mut script = Script::named(
+            code,
+            args,
+            vec!["computer_use", "annotate", "browser"],
+            0,
+            source.as_deref(),
+        )?;
         *out = json!({"calls":0,"executed":0});
         let mut browser = ScriptClient::for_session(
             &json!({"session":self.browser_session,"browserId":self.browser_id}),

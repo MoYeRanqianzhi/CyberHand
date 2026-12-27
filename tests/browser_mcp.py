@@ -211,6 +211,34 @@ def exercise(binary, root, origin, *options):
         received = browser("network_request", index=index, part="response-body")["result"]
         assert received == "local-only", received
         browser("network_request", index=index, part="close-all", fail=True)
+        def pause(line):
+            for _ in range(80):
+                state=browser("debug_status")["result"]
+                if state["paused"]:
+                    assert state["line"]==line and state["tab"]==main["tab"],state
+                    return state["pauseId"]
+                time.sleep(.025)
+            raise AssertionError(state)
+        send("tools/call", {"name":"browser_run","_meta":{"threadId":"a"},"arguments":{
+            "code":"""await page.pause()
+                await page.evaluate(()=>window.count=1)
+                await page.evaluate(()=>window.count+=2)
+                return await page.evaluate(()=>window.count)"""}},8)
+        first_pause=pause(1)
+        browser("resume","b",pauseId=first_pause,fail=True)
+        assert not browser("debug_status","b")["result"]["paused"]
+        browser("resume",pauseId=first_pause,step=True)
+        next_pause=pause(2)
+        browser("resume",pauseId=first_pause,fail=True)
+        browser("resume",pauseId=next_pause,location="run.js:4")
+        browser("resume",pauseId=pause(4))
+        assert json.loads(read(8)["result"]["content"][0]["text"])["result"]==3
+        send("tools/call", {"name":"browser_run","_meta":{"threadId":"a"},"arguments":{
+            "code":"await page.pause();await page.evaluate(()=>window.count=10)"}},9)
+        cancelled=pause(1)
+        send("notifications/cancelled", {"requestId":9})
+        assert browser("evaluate",function="()=>window.count")["result"]==3
+        browser("resume",pauseId=cancelled,fail=True)
         # Cancel while a page command is suspended inside a JavaScript
         # handler. The unrelated static route must survive that run.
         before = Page.visits.count("/entered")

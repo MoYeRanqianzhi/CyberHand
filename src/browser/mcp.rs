@@ -43,6 +43,18 @@ const TOOLS: &[Spec] = &[
     ),
     ("sessions", "List this conversation's browsers", "", ""),
     (
+        "debug_status",
+        "Inspect the current browser's script pause or pending breakpoint",
+        "",
+        "",
+    ),
+    (
+        "resume",
+        "Continue a paused script, step to the next action or run to file:line",
+        "",
+        "step location pauseId",
+    ),
+    (
         "start_video",
         "Record this tab to WebM (VP9) or MP4 (AV1)",
         "",
@@ -464,7 +476,7 @@ fn property(key: &str) -> Value {
         | "omitBackground" | "doubleClick" | "slowly" | "submit" | "interactive" | "boxes"
         | "indexedDB" | "sessionStorage" | "httpOnly" | "secure" | "landscape"
         | "printBackground" | "omitContent" | "screenshots" | "snapshots" | "ariaSnapshots"
-        | "screenSnapshots" => json!({"type":"boolean"}),
+        | "screenSnapshots" | "step" => json!({"type":"boolean"}),
         "paths" | "items" | "values" | "modifiers" | "headers" => {
             json!({"type":"array","items":{"type":"string"}})
         }
@@ -496,7 +508,7 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
 pub(crate) fn catalog() -> Vec<Value> {
     TOOLS.iter().map(|spec|{
         let name=spec.0;
-        let read=matches!(name,"snapshot"|"find"|"get_config"|"route_list"|"sessions"|"webmcp_list"|"generate_locator")||name.starts_with("verify_");
+        let read=matches!(name,"snapshot"|"find"|"get_config"|"route_list"|"sessions"|"debug_status"|"webmcp_list"|"generate_locator")||name.starts_with("verify_");
         json!({"name":format!("browser_{name}"),"description":spec.1,
             "inputSchema":{"type":"object","additionalProperties":false,"properties":properties(spec),"required":spec.2.split_whitespace().collect::<Vec<_>>()},
             "annotations":{"readOnlyHint":read&&!spec.3.contains("filename"),"openWorldHint":true}})
@@ -832,7 +844,14 @@ impl Gateway {
         }
         if !matches!(
             action.as_str(),
-            "open" | "list" | "attach" | "close" | "close-all" | "detach"
+            "open"
+                | "list"
+                | "attach"
+                | "close"
+                | "close-all"
+                | "detach"
+                | "resume"
+                | "debug-status"
         ) && (!action.starts_with("api-")
             || (action == "api-fetch" && p.get("requestContext").is_none()))
             && p.get("browserId").is_none()
@@ -897,7 +916,13 @@ impl Gateway {
         } else {
             code
         };
-        let mut script = Script::new(code, p["args"].take(), vec!["browser"])?;
+        let mut script = Script::named(
+            code,
+            p["args"].take(),
+            vec!["browser"],
+            0,
+            p["filename"].as_str(),
+        )?;
         let mut last = json!({});
         let mut calls = 0;
         loop {

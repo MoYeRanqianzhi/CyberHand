@@ -194,6 +194,11 @@ struct Active {
     owner: Option<Controller>,
 }
 impl Work {
+    // The request being resumed already owns its conversation's queue.
+    // These controls do not execute page code or release script resources.
+    fn debugger(&self) -> bool {
+        matches!(self,Self::Browser{name,..} if matches!(name.as_str(),"resume"|"debug_status"|"sessions"))
+    }
     fn owner(&self) -> Option<&Controller> {
         match self {
             Self::Browser { owner, .. } => Some(owner),
@@ -432,9 +437,10 @@ async fn drive(
     let mut futures = FuturesUnordered::new();
     loop {
         while let Some(index) = server.queue.iter().position(|call| {
-            !active
-                .iter()
-                .any(|other| other.owner.as_ref() == call.request.owner())
+            call.request.debugger()
+                || !active
+                    .iter()
+                    .any(|other| other.owner.as_ref() == call.request.owner())
         }) {
             let call = server.queue.remove(index).unwrap();
             active.push(Active {
@@ -479,7 +485,9 @@ async fn execute(call: Call, computer: &Computer, gateway: &web::Gateway) -> (Va
             match result {
                 Some(row) => row,
                 None => {
-                    gateway.release(&owner).await;
+                    if !matches!(name.as_str(), "resume" | "debug_status" | "sessions") {
+                        gateway.release(&owner).await;
+                    }
                     Value::Null
                 }
             }

@@ -353,6 +353,7 @@ function __browserAPI(host) {
                 content:()=>run("content"),setContent:(html,opts)=>run("set-content",{...opts,html}),
                 reload:opts=>navigate("reload",opts),goBack:opts=>navigate("go-back",opts),goForward:opts=>navigate("go-forward",opts),
                 close:()=>run("tab-close"),isClosed:()=>state.closed,
+                pause:()=>run("pause"),
                 opener:async()=>pages.get(state.opener)?.page ?? null,
                 bringToFront:()=>run("tab-select"),mainFrame:state.tree.main,
                 page:()=>state.page,frame:state.tree.find,frames:state.tree.frames,workers:()=>state.tree.workers(),

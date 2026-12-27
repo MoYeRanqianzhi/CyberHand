@@ -112,6 +112,19 @@ return {title: await preview.title(), tab: preview.id()}
 
 在 Harness 的动态工作流中，使用 `w.browser`、`w.page` 或 `w.tools.browser`。工作流结束后会清理它创建的浏览器。使用外层 `browser` 会操作外层会话。
 
+### 断点、单步和恢复
+
+在脚本里用 `await page.pause()` 暂停。也可以在运行前设置一次断点。暂停不占用浏览器锁，同一控制者可以在另一个终端查看页面。单步会在下一个浏览器操作执行前停下，纯 JavaScript 计算不会触发断点。
+
+```sh
+ch browser -s work pause-at checkout.js:12
+ch browser -s work run-code --filename=checkout.js
+```
+
+在另一个终端使用相同的控制者和会话名。用 `debug-status` 查找源码行、标签和 `pauseId`。用 `step-over` 单步，`pause-at checkout.js:26` 继续到指定行，`resume` 继续运行。自动控制时在恢复命令中加上 `--browser-id=实例UUID --pause-id=暂停UUID` 防止过时的指令生效。内联脚本的文件名是 `run.js`。用 `pause-next` 在下一次操作前停下，`clear-breakpoint` 清除尚未命中的断点。
+
+Harness 的 `/tasks` 支持继续、单步和停止。命令行用 `chh tasks` 查看浏览器的 `id` 和 `debug.pauseId`，再用 `chh browser-resume 实例UUID 暂停UUID [--step]`。MCP 从同一对话并发发送 `browser_debug_status`、`browser_resume`。恢复工具可传 `pauseId`，再按需选用 `step` 或 `location`。
+
 ### 录制和回放
 
 在需要演示的标签上执行 `recording-start`，操作页面后用 `recording-read` 检查步骤。用 `recording-stop` 获取页面函数，或指定一个新文件保存。录制会忽略网页合成的点击，浏览器接收的自动化输入也会被录入。脚本中的 `page.recording.start()`、`read()`、`stop()` 也使用这一机制，脚本启动的录制最迟在该次运行结束时释放。

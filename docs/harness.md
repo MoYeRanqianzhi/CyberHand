@@ -97,7 +97,7 @@ Wayland 下窗口的位置和焦点由合成器决定，半透明底色不采样
 | `/model`、`/effort` | 选择主模型和思考强度，Enter 保存，S 仅本次生效。也可以直接输入 `/model 提供商/模型`、`/effort high` 或 `/effort default` |
 | `/new` | 新建并固定主会话 |
 | `/resume`、`/pin` | 从最近 64 个主会话中选择，也可以在指令后直接加完整 UUID。切换会话后自动固定 |
-| `/tasks`、`/stop` | 查看任务。选中后按 Enter 或用 `/stop ID` 取消单项，省略 ID 则停止整组任务 |
+| `/tasks`、`/stop` | 查看任务和浏览器。选中后按 Enter 继续或单步执行暂停的浏览器脚本，或选择停止。`/stop ID` 取消单项，省略 ID 则停止整组任务 |
 | `/force-stop`、`/continue`、`/retry` | 强制中断，或继续已停止的任务。`/retry` 与 `/continue` 等效 |
 | `/voice`、`/text`、`/voice-once` | 切换语音或文字输入，或只说一段 |
 | `/pause`、`/resume-recording`、`/retake` | 暂停、继续或重录 |
@@ -261,6 +261,7 @@ chh tasks
 | --- | --- |
 | `sessions`、`new`、`resume UUID`、`pin UUID` | 列出最近的会话 ID，新建并固定会话，或切换固定会话 |
 | `tasks`、`stop [ID]`、`force-stop` | 列出任务，停止单项或整组，或强制中断 |
+| `browser-resume ID PAUSE_ID [--step]` | 按 `tasks` 中浏览器的 `id` 和 `debug.pauseId` 继续或单步执行浏览器脚本 |
 | `continue`、`retry` | 在原会话中继续已停止的任务，保留未发送的草稿 |
 | `context`、`usage`、`compact [重点]` | 查询上下文与用量，或请求压缩 |
 

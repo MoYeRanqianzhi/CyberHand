@@ -85,10 +85,17 @@ async fn request(
     access: Access,
     owner: &Controller,
 ) -> Result<Value> {
+    let interactive = p.get("_site").is_some();
     let mut envelope = json!({"owner":owner,"direct":access==Access::Direct});
     envelope["request"] = p;
     timeout(Duration::from_secs(10), send(pipe, &envelope, REQUEST)).await??;
-    let mut response = timeout(Duration::from_secs(360), receive(pipe, RESPONSE)).await??;
+    let mut response = if interactive {
+        // Normal page actions enforce their own deadlines. A debugger
+        // waits for the human until either side closes the script pipe.
+        receive(pipe, RESPONSE).await?
+    } else {
+        timeout(Duration::from_secs(360), receive(pipe, RESPONSE)).await??
+    };
     if let Some(error) = response["error"].as_str() {
         bail!("{error}")
     }
@@ -185,7 +192,7 @@ async fn exchange(
     let result = async {
         loop {
             let p = envelope["request"].take();
-            if let Some(run) = p.get("_script") {
+            if let Some(run) = p.get("_script").or_else(|| p["_site"].get("run")) {
                 ensure!(
                     access == Access::Tool,
                     "script identity is reserved for run"

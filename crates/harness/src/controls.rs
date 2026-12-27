@@ -231,6 +231,11 @@ pub enum Command {
     Stop,
     Tasks,
     StopTask(String),
+    ResumeBrowser {
+        id: String,
+        pause: String,
+        step: bool,
+    },
     Continue,
     New,
     Sessions,
@@ -1068,19 +1073,19 @@ impl Controls {
                 ),
             ]);
         }
+        // Browser sessions outlive individual model requests. Keep them
+        // reachable even when the conversation has stopped or is idle.
+        items.push((
+            "tasks",
+            self.tr("查看运行中的任务", "List running tasks"),
+            Tasks,
+        ));
         match task {
-            Task::Running => items.extend([
-                (
-                    "stop",
-                    self.tr("停止任务或指定 ID", "Stop all or specify an ID"),
-                    Stop,
-                ),
-                (
-                    "tasks",
-                    self.tr("查看运行中的任务", "List running tasks"),
-                    Tasks,
-                ),
-            ]),
+            Task::Running => items.push((
+                "stop",
+                self.tr("停止任务或指定 ID", "Stop all or specify an ID"),
+                Stop,
+            )),
             Task::Stopped => items.extend([
                 (
                     "continue",

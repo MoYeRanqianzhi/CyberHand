@@ -340,7 +340,7 @@ impl Panel {
         }
         if name == "stop" && !arg.is_empty() {
             // A mistyped ID must never degrade to the global stop command.
-            let rows = if task == Task::Running && cyberhand_computer_use::session::valid(arg) {
+            let rows = if cyberhand_computer_use::session::valid(arg) {
                 vec![Item::new(
                     format!("/{query}"),
                     Command::StopTask(arg.into()),
@@ -1179,6 +1179,17 @@ mod tests {
         );
         assert_eq!(Panel::query(&c, Task::Running, "retry").accept(), None);
         assert_eq!(Panel::query(&c, Task::Running, "stop typo").accept(), None);
+        for task in [Task::Idle, Task::Running, Task::Stopping, Task::Stopped] {
+            assert_eq!(
+                Panel::query(&c, task, "tasks").accept(),
+                Some(Command::Tasks)
+            );
+            assert_eq!(
+                Panel::query(&c, task, &format!("stop {id}")).accept(),
+                Some(Command::StopTask(id.into()))
+            );
+            assert_eq!(Panel::query(&c, task, "stop bad").accept(), None);
+        }
         assert_eq!(
             Panel::query(&c, Task::Running, &format!("stop {id}")).accept(),
             Some(Command::StopTask(id.to_owned()))
