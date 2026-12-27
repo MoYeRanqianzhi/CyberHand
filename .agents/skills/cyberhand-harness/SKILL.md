@@ -20,6 +20,7 @@ The catalog starts empty. Open [model settings](references/settings.md#providers
 | --- | --- |
 | Control a running instance, send, steer, stop, resume, attach files, answer questions or review model messages | [Command line and editor](references/editor.md) |
 | Call tools programmatically, filter results or schedule subagents | [Scripts and dynamic workflows](references/editor.md#scripts-and-dynamic-workflows) |
+| Identify or stop the right browser | [Browser controllers](references/editor.md#browser-controllers) |
 | Draw, move, copy or recover screen annotations | [Screen annotations](references/editor.md#screen-annotations) |
 | Set defaults, pin a conversation or change shortcuts and appearance | [Settings](references/settings.md) |
 | Start a full-duplex call, send speech, dictate text, choose a microphone, manage a user voice sample or enable speech services | [Voice](references/voice.md) |

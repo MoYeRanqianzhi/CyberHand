@@ -251,6 +251,7 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 | `shell` | 在会话工作目录用所选解释器执行命令。前台和后台默认都在 60 秒后超时，长命令可显式给出 `timeout_s`，范围为 1 至 4294967295 秒 |
 | `subagent` | 用 `start` 分派任务，可以指定模型，或用 `resume` 续接子会话；用 `send` 向运行中的子代理追加指示。子代理也能继续分派 |
 | [`run`](run.md) | 仅 Harness 普通交互任务的主模型可用。在脚本中调用前台工具、筛选数据，按中间结果调度子代理 |
+| [`browser`](browser.md) | 在支持浏览器的宿主里打开隔离会话、观察和操作页面。按 `browserId` 和 `tab` 锁定目标，上传和导出遵守宿主的文件策略 |
 | `wait` | 不带参数。任一后台任务或子代理结束时，返回其 ID 和结果；没有未收取的任务时立即返回 `idle` |
 | `stop` | 用 `id` 停止当前模型发起的任务及其后代 |
 | `websearch`、`webfetch`、`mcp` | 按配置检索、读取网页或调用外部工具，见[搜索、MCP 与 Skill](#搜索mcp-与-skill) |

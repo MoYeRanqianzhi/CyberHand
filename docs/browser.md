@@ -1,0 +1,126 @@
+# 浏览器自动化
+
+CyberHand 用 Rust 直接连接浏览器。CLI、Harness、脚本和 MCP 使用同一个浏览器内核。需要本机已安装的浏览器，无需额外的 Node.js 或 Playwright 驱动。当前可以启动 Chromium、Chrome 和 Edge。内置脚本支持部分 Playwright 写法，尚未覆盖整个 Playwright API。
+
+## 第一次操作
+
+默认无头启动，想看见窗口时加 `--headed`。以下示例使用同一个终端和工作目录。
+
+```sh
+ch browser open "data:text/html,<title>Demo</title><button>Save</button>"
+ch browser snapshot --interactive
+ch browser click "button"
+ch browser run-code 'async page => await page.getByRole("button").innerText()'
+ch browser close
+```
+
+`snapshot` 给出可操作的引用。下一步可以直接 `click 引用`，也可以传 CSS、XPath 或角色定位器。页面变化后，传 `snapshot --since=快照ID` 查看差异。发生超时或引用失效时先重新观察，避免重复提交表单。
+
+## 多个控制者和浏览器
+
+两个独立的调用方可以把浏览器都叫作 `work`。如果它们在同一目录中运行，且宿主没有提供不同的对话标识，请分别指定一个稳定的控制者名称。
+
+```sh
+ch browser --controller review -s work open "data:text/html,<title>Review</title>"
+ch browser --controller audit -s work open "data:text/html,<title>Audit</title>"
+ch browser --controller review list --all
+ch browser --controller review -s work title
+ch run --browser-controller audit --browser-session work 'return await page.title()'
+ch browser --controller review -s work close
+ch browser --controller audit -s work title
+ch browser --controller audit -s work close
+```
+
+| 标识 | 用途 |
+| --- | --- |
+| `controller` | 区分宿主和对话。CLI 的 `--controller` 覆盖 `CYBERHAND_BROWSER_CONTROLLER`。省略两者时优先用宿主的会话环境变量，最后用当前目录 |
+| `session` | 控制者内部的浏览器名，默认 `default`。`-s` 或 `--browser-session` 覆盖 `CYBERHAND_BROWSER_SESSION` |
+| `browserId` | 一次启动或连接的实例 UUID。用 `--browser-id=UUID` 锁定，关闭重开后旧值会报错 |
+| `tab` | 本次连接中稳定的标签 ID。`tab-list` 查看，`--tab=ID` 直接定位。索引会随关闭、重排而变化 |
+| 上下文 | 同一浏览器中的独立 Cookie、缓存和网站存储。`tab-new URL --isolated-context=buyer` 首次创建，之后同名复用，`context-close buyer` 销毁 |
+
+`list` 只列当前控制者的浏览器。直接 CLI 的 `list --all` 还可查看同一 CLI 服务里的其他控制者及 `owned` 标志。`close-all` 只关闭自己的会话。CLI 控制者名用于防止误操作，同一系统用户可以主动指定相同名称，敏感任务需要系统账号隔离。
+
+Harness 给每个应用实例、对话、子代理和工作流分配独立标识。`chh status` 的 `browser_controller` 对应当前浮窗，`chh tasks` 的 `browsers` 列出控制者、会话名、预设、连接类型和实例 UUID。用 `chh stop UUID` 或在 `/tasks` 中停止选中的浏览器。接入已有浏览器时只断开授权。一个桌面仍由一个浮窗管理全局快捷键和麦克风。
+
+## 复用设置和初始登录态
+
+将以下内容保存到 [配置目录](configuration.md#配置目录) 下的 `browser.jsonc`。预设名可供 CLI、Harness 和启用浏览器的 MCP 选择。
+
+```json
+{
+  "presets": {
+    "reader": {
+      "browser": {
+        "browserName": "chromium",
+        "isolated": true,
+        "launchOptions": {"headless": true},
+        "contextOptions": {
+          "viewport": {"width": 1280, "height": 800},
+          "locale": "zh-CN",
+          "timezoneId": "Asia/Shanghai",
+          "acceptDownloads": true
+        }
+      },
+      "idleTimeout": 1800000
+    }
+  }
+}
+```
+
+```sh
+ch browser -s docs open --preset=reader
+ch browser -s docs get-config
+ch browser -s docs tab-new --isolated-context=another
+ch browser -s docs close
+```
+
+- 默认每次启动都使用临时数据目录。同一份预设可以同时启动多个独立浏览器。`idleTimeout` 为毫秒，默认 30 分钟，`0` 关闭空闲回收。
+- 想让多个任务从同一个登录状态出发，可用 `state-save login.json --indexed-db` 导出，再给 `contextOptions` 增加 `"storageState": "login.json"`。新上下文在首次导航前加载一份副本。同一上下文再开标签会沿用当前状态，退出登录后不会自动恢复。`--session-storage` 可额外保存当前会话存储。
+- 想原样沿用浏览器数据，可使用 `--persistent` 或设置 `isolated` 为 `false`。自动目录按控制者、会话和预设区分。Harness 重启、独立 MCP 服务都会产生新控制者。若要跨控制者重用同一目录，请给可信预设指定专用 `userDataDir`，或在直接 CLI 上使用 `--profile=目录`。同一目录同时只能有一个实例。不要指定日常浏览器正在使用的目录。
+- `--config=文件` 直接接收预设的内容，外层无需 `presets`。配置中的相对路径按所在文件的目录解析。命令行参数中的路径按当前工作目录解析。可在 `launchOptions.executablePath` 指定浏览器路径。
+- 登录态、HAR、网络日志和页面内容可能含有凭据。预设中的登录态会提供给能够选用该预设的调用者。请保管好配置目录和导出文件，避免把密钥放在命令行、控制者名称或模型消息中。
+
+## 接入已打开的标签
+
+```sh
+ch browser extension ./cyberhand-extension
+ch browser -s live attach --extension=cyberhand --browser=chrome
+ch browser -s live tab-list
+ch browser -s live detach
+```
+
+第一条命令把内置扩展导出到一个新目录。在浏览器的扩展管理页开启开发者模式，加载这个目录。连接时核对控制者，选择要共享的标签，按需开启网络、文件和弹窗权限。可以在扩展里暂停、恢复或撤销。授权页使用一次性本地连接，不要转发授权地址。
+
+如果已经安装官方 Playwright 扩展，可直接使用 `ch browser -s live attach --extension=playwright --browser=chrome`，按该扩展的页面授权。已有可信的调试端点可由直接 CLI 用 `attach --cdp=地址` 接入。调试连接的权限可能覆盖整个浏览器。只授权指定标签时请用扩展。接入已有浏览器不会重定向其下载目录。
+
+## 脚本、事件和文件
+
+`ch browser run-code` 接收形如 `async page => …` 的函数。`ch run` 接收允许顶层 `await` 和 `return` 的脚本，见[脚本与动态工作流](run.md)。在已打开的浏览器上使用下面的写法可以捕获点击时立即出现的弹窗。
+
+```js
+const opened = page.waitForEvent("popup", {timeout: 5000})
+await page.getByRole("link", {name: "预览"}).click()
+const preview = await opened
+await preview.waitForLoadState()
+return {title: await preview.title(), tab: preview.id()}
+```
+
+`page.evaluate(fn, arg)` 在网页中执行函数。把参数作为 `arg` 传入，函数不能捕获解释器的外层变量。网页可以发起网络请求。脚本可以用 `tools.browser({action:"snapshot"})` 等方式调用 Rust 操作，也可用 `browser.session("另一个名称")` 管理另一个浏览器。
+
+在多次 CLI 调用之间，可先用 `event-cursor` 记录位置，再执行点击，用 `wait-for-event download --after=位置` 或 `events --after=位置` 查询。事件记录有上限，过期时重新观察。`downloads` 返回当前标签的下载条目，`download-save ID 新文件` 导出，`download-cancel ID` 取消，`download-delete ID` 丢弃内部副本。下载建议文件名不决定保存路径。文件导出拒绝覆盖已有文件。
+
+在 Harness 的动态工作流中，使用 `w.browser`、`w.page` 或 `w.tools.browser`。工作流结束后会清理它创建的浏览器。使用外层 `browser` 会操作外层会话。
+
+## MCP
+
+默认 `ch mcp` 只提供桌面截图和显示器列表。在可信客户端里显式启用浏览器。
+
+```sh
+ch mcp --browser --browser-preset reader
+ch mcp --browser --browser-preset reader --browser-root ./artifacts
+```
+
+首次导航可以自动启动浏览器。`browser_sessions` 列出当前对话的浏览器，`browser_tabs` 列出或切换标签，`browser_snapshot` 返回页面结构。跨对话共享同一服务的宿主应在 MCP 请求的 `_meta` 里传不同的 `threadId` 或 `conversationId`。没有可区分的标识时，用独立的 stdio 服务。脚本和工具参数都不能指定其他对话的控制者。
+
+服务默认不开放本地文件传输。`--browser-root` 必须指向已存在的目录，用于上传、读取脚本和保存文件。`browser_run_code_unsafe` 使用内置解释器，授权它就意味着允许脚本操作真实网页。

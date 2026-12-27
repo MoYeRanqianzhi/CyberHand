@@ -57,7 +57,7 @@ cyberhand use --continue annotate clear
 
 | 用法 | 入口 | 适合做什么 | 文档 |
 | --- | --- | --- | --- |
-| **CLI 与 MCP** | `ch use`、`ch run`、`ch mcp` | 让 Codex、Claude Code、Gemini CLI、OpenCode、Pi 等外部 Agent 逐步操作桌面，或用内置 JavaScript 串起观察、操作和核验。MCP 把截图直接送回当前对话。无需配置模型 | [桌面控制与屏幕批注](docs/desktop-control.md)　[脚本](docs/run.md) |
+| **CLI 与 MCP** | `ch use`、`ch browser`、`ch run`、`ch mcp` | 外部 Agent 可以操作桌面或浏览器，用内置 JavaScript 串起观察、操作和核验。MCP 把截图直接送回当前对话，浏览器操作需显式启用。无需配置模型 | [桌面控制与屏幕批注](docs/desktop-control.md)　[浏览器](docs/browser.md)　[脚本](docs/run.md) |
 | **桌面浮窗 Harness** | `cyberhand-harness`（`chh`） | Alt+X 唤出，引用附件、选区与截屏，用卡片和时间线查看结果。主模型能用动态工作流调度子代理。支持语音唤醒与全双工通话 | [Harness 指南](docs/harness.md) |
 | **任务委托与内置 Agent** | `ch exec`、`ch agent` | `exec` 把屏幕任务交给执行模型，可按需截图、持续发送 JPEG，或用 Skydive 推送目标 15 FPS 的 H.264 视频；`agent` 自主规划、调度子代理并核验结果 | [内置 Agent 与任务委托](docs/agent-and-exec.md) |
 | **进程内嵌入** | Rust crate、C ABI | 在宿主进程内直接调用桌面能力、借用 BGRA 原始帧，无需 CLI、常驻服务或模型 | [Rust 库](crates/computer-use/README.md)　[C 与 Python](crates/computer-use-ffi/README.md) |
@@ -154,6 +154,7 @@ ch skill install both     # 可选：把配套的 Agent Skill 离线装到 ~/.ag
 | [安装、构建与 Wayland](docs/install.md) | 安装脚本与离线校验、npm 与 Cargo、Agent Skill、源码构建、Wayland 授权，以及 CI 与发布流程 |
 | [配置参考](docs/configuration.md) | `~/.cyberhand/` 的文件分工，`config.json`、`models.json`、`auth.json`、`app.json` 的全部字段，环境变量与模型选择规则 |
 | [桌面控制与屏幕批注](docs/desktop-control.md) | 单次执行与常驻服务、`use connect` 长连接、截图与 MCP、屏幕批注、多屏坐标、坐标与无障碍输入、Agent 光标、安全停止 |
+| [浏览器自动化](docs/browser.md) | 隔离预设、登录态、多个控制者、官方 Playwright 扩展与 CyberHand 扩展、事件、下载与 MCP |
 | [脚本与动态工作流](docs/run.md) | `ch run`、桌面批次、Harness 程序化工具调用、子代理调度、工作流句柄与停止 |
 | [桌面浮窗 Harness](docs/harness.md) | 浮窗与指令、`chh` 命令行控制、附件与卡片、快捷键与外观、语音输入、播报与唤醒、千问实时通话 |
 | [内置 Agent 与任务委托](docs/agent-and-exec.md) | `exec` 的交接、观察方式与任务记忆，`agent` 的权限、工具、子代理与会话，以及数据边界 |

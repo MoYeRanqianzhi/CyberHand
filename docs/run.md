@@ -7,12 +7,13 @@
 
 | 入口 | 谁提供脚本 | 可以做什么 |
 | --- | --- | --- |
-| `ch run` | 你或调用 CLI 的程序 | 无需模型，直接观察和操作桌面，在本次运行中批注 |
+| `ch run` | 你或调用 CLI 的程序 | 无需模型，观察和操作桌面或浏览器，在本次运行中批注 |
 | Harness 的 `run` 工具 | 普通交互任务的主模型 | 调用已开放的前台工具，整理结果，调度子代理和动态工作流 |
 
 `ch agent`、子代理和全双工通话的模型工具列表里没有 `run`。Harness 中可以用自然语言提出需求，例如“逐份核对这些订单，只把有疑问的交给另一个子代理复查，最后给我一张差异表”。模型决定是否调用 `run`。浮窗没有 `/run` 指令。
 
 - [从命令行运行](#从命令行运行)
+- [浏览器脚本](#浏览器脚本)
 - [观察与操作桌面](#观察与操作桌面)
 - [在 Harness 里组合工具](#在-harness-里组合工具)
 - [单独管理子代理](#单独管理子代理)
@@ -35,7 +36,23 @@ ch run --file inspect.js --args '{"window":"窗口 ID"}'
 {"status":"ok","calls":0,"executed":0,"result":16}
 ```
 
-`args` 在 CLI 中默认是 `null`，可传任意 JSON 值。`tools` 列出本次可用的方法，`Object.keys(tools)` 可查看名称。每个方法接收一个参数对象，请等待它的 Promise。CLI 只有 `tools.computer_use` 和 `tools.annotate`。没有通用的文件、网络或 Shell 接口，也不能加载模块、调用 Playwright 的 `Page` 或向网页注入脚本。
+`args` 在 CLI 中默认是 `null`，可传任意 JSON 值。`Object.keys(tools)` 可查看本次可用的方法。每个方法接收一个参数对象，请等待它的 Promise。CLI 提供 `tools.computer_use`、`tools.annotate` 和 `tools.browser`。解释器不能加载模块或直接调用 Shell。网页可以运行脚本并发起网络请求。
+
+## 浏览器脚本
+
+`browser` 和 `page` 封装了 [Rust 浏览器操作](browser.md)。只操作无头浏览器时无需打开桌面。使用 `--browser-controller`、`--browser-session` 和 `--browser-id` 复用已有实例。以下脚本创建临时浏览器并在退出前关闭。
+
+```js
+await browser.open({url: "data:text/html,<input aria-label='Query'>"})
+try {
+    const query = page.getByLabel("Query")
+    await query.fill("CyberHand")
+    await expect(query).toHaveValue("CyberHand")
+    return await query.inputValue()
+} finally {
+    await browser.close()
+}
+```
 
 ## 观察与操作桌面
 
@@ -106,7 +123,7 @@ return {ref, verified: read.data[0].node.value === args.text}
 
 这类用法叫作程序化工具调用（PTC）。脚本拿到各次调用的结果，主模型一次收到 `run` 回执和脚本选出的 JSON。要统计整份大文件，用 `next_offset` 继续读，注意处理跨页的行。
 
-- **前台工具**　`computer_use`、`annotate`、`read`、`write`、`edit`、`webfetch`、`show`。`computer_exec`、`websearch`、`speak` 按本次配置开放。参数和权限沿用[内置 Agent 的工具](agent-and-exec.md#内置-agent)。桌面操作可以指定 `pointer_id`，省略 `background` 和 `live`。
+- **前台工具**　`computer_use`、`annotate`、`browser`、`read`、`write`、`edit`、`webfetch`、`show`。`computer_exec`、`websearch`、`speak` 按本次配置开放。参数和权限沿用[内置 Agent 的工具](agent-and-exec.md#内置-agent)。桌面操作可以指定 `pointer_id`，省略 `background` 和 `live`。
 - **交付**　图片、音频和视频仍直接交给模型。`computer_use` 截图后，让模型先查看画面再继续操作。用户答复仍按会话规则记录，网页来源仍计入 `sources`。隐藏中间结果只能缩短主模型收到的工具输出，不能阻止已授权的工具或子代理向相应服务发送数据。
 - **失败**　前台工具失败会拒绝 Promise。可用 `try/catch` 检查 `error`、`error_code`、`failed_index` 和 `executed`。工具本身不可用或参数无法转换时，也可能得到字符串或 JavaScript 异常。物理输入失败后，同一轮的后续物理输入会跳过。
 - **权限**　脚本不能直接调用 `shell`、`mcp`、`compact`、`handoff` 或嵌套 `run`。子代理仍按自己的工具清单和本次配置工作。请按需设置[文件权限、Shell 与子代理上限](configuration.md#agent)。
@@ -149,6 +166,7 @@ return await review.wait()
 | `w.pipeline(items, ...stages)` | 每项依次通过各阶段，每个阶段接收上一阶段的值和原下标。快项可先进入下一阶段，最终结果按输入顺序排列 |
 | `w.parallel([fn, ...])` | 接受一组无参函数，按可用并发度调度，按传入顺序返回结果 |
 | `w.tools.NAME({...})` | 使用属于本组的前台工具。想让操作跟随本组停止，应使用此入口 |
+| `w.browser`、`w.page` | 本组独立的浏览器和页面句柄，工作流结束时释放 |
 | `await review.wait()` | 取回回调的返回值，回调异常会在此抛出。重复等待得到同一次结果 |
 | `await review.stop()` | 停止尚在运行的本组操作及其子代理树，等待清理，返回 `{status:"cancelled"}`。已结束的工作流保留原结果 |
 

@@ -23,6 +23,7 @@ CyberHand 的设置都是用户目录下的几份 JSON 文件，外加少量环�
 | 路径 | 内容 | 读写方 |
 | --- | --- | --- |
 | `config.json` | CLI 与 Harness 共用的 `agent`、`exec`、`cursor` 和 `stop` 设置 | CLI、Harness 与内核。`use` 只读取 `cursor` 和 `stop` |
+| `browser.json` | 可选。[浏览器预设](browser.md#复用设置和初始登录态)及初始登录态的路径 | CLI、Harness 和启用浏览器的 MCP |
 | `models.json` | 按渠道定义服务商和模型 | CLI 与 Harness 共用，Harness 模型配置页可编辑 |
 | `auth.json` | 可选。按服务商保存本机密钥 | 派发请求时读取，Harness 模型配置页也可管理 |
 | `app.json` | Harness 独有的固定会话、快捷键与外观、麦克风、转写、播报、唤醒和闲时压缩设置 | 只有 Harness。CLI 和内核不会创建、解析或修改它 |
@@ -35,7 +36,7 @@ CyberHand 的设置都是用户目录下的几份 JSON 文件，外加少量环�
 
 **文件格式**　所有配置文件都接受标准 JSON，还支持 `//` 与 `/* … */` 注释和尾随逗号。同一个对象里不能重复写同名字段，包括转义后相同的名称。遇到重复字段时，程序会提示位置，请合并为一项。每个文件可以选用 `.json` 或 `.jsonc` 扩展名，同名的两种文件并存会报错。文件不存在时使用默认值。
 
-**严格校验**　各文件的对象都会拒绝未知字段。拼错的键名会直接报错，而不是被悄悄忽略。
+**字段校验**　主配置拒绝未知字段。浏览器预设按需读取，使用 `ch browser get-config` 查看当前生效的非敏感设置。
 
 ## config.json
 
@@ -307,6 +308,8 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 | --- | --- |
 | `CYBERHAND_HOME` | 配置与数据的根目录，必须是绝对路径。CLI、MCP 与 Harness 应使用同一个值 |
 | `CYBERHAND_SESSION` | 未给出 `--session` 或 `--continue` 时选用的任务或会话 UUID。`cyberhand mcp` 忽略它 |
+| `CYBERHAND_BROWSER_CONTROLLER` | CLI 浏览器控制者标识。在同一目录运行多个客户端时分别设置 |
+| `CYBERHAND_BROWSER_SESSION` | `ch browser` 和 `ch run` 默认使用的浏览器会话名 |
 | `CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`PI_SESSION_ID`、`OPENCODE_SESSION_ID`、`CLAUDE_CODE_SESSION_ID`、`GEMINI_SESSION_ID`、`DSH_SESSION_ID` | 调用方会话标识。`--continue` 依次检查，用来找回当前调用方对话的最近任务 |
 | `api_key_env` 所指的变量 | 模型、搜索、抓取、转写和语音唤醒服务的密钥，例如上例的 `CYBERHAND_MODEL_KEY` |
 | `CYBERHAND_HARNESS_EXE` | 由 Harness 为内置 Agent 的 `shell` 工具设置，指向当前运行的 Harness 程序 |

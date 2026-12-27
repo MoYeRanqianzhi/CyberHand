@@ -15,4 +15,8 @@
 
 ## 进度
 
-在主分支开发。从浏览器连接、标签所有权和真实本地页面开始，分别记录已实现、已实测和仍有差距的能力。不同协议的局限要单独列明，不能用一个引擎或模拟连接的通过结果代替其他环境验收。
+主分支截至 `ac6f552`，已接入 Chromium CDP、官方和自有扩展、定位和输入、上下文、配置、状态、下载、事件、网络、HAR、WebMCP、CLI、嵌入脚本、Harness 浏览器任务和显式 MCP。入口和隔离规则见 [浏览器指南](../../docs/browser.md)。控制者、实例 UUID、会话、上下文、标签和初始登录态是独立的概念。复用预设不应隐式共享运行时数据。桌面浮窗单实例约束保持原样，多个浏览器控制者可以并行工作。
+
+Windows 上用隔离的 Chrome for Testing 159 和本地 HTTP 页面运行了 `crates/computer-use/tests/browser.rs`、`browser::extension::tests`、`tests/browser.py`、`tests/browser_mcp.py`、`browser::host::tests` 和 `tests/agent.rs` 的浏览器用例。两个 Harness 测试使用独立的控制器和真实浏览器，尚需验证浮窗界面。用 `CH_TEST_BROWSER` 指定测试浏览器，`CH_TEST_PLAYWRIGHT_EXTENSION` 指定官方扩展目录。CLI 用例须传可执行文件路径。依赖都是随二进制编译的，浏览器和可选扩展是用户提供的目标。
+
+下一步继续补脚本异步回调、页面与元素句柄、跨框架和 worker、上下文继承、网络和状态，再覆盖追踪、视频、录制、审阅、测试运行器和其他引擎。按参考项目公开契约逐项核对，并在对应平台真实运行。工具数量和兼容入口不能作为功能完整的证据。最后复跑 Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
