@@ -162,6 +162,7 @@ impl Debugger {
             || matches!(
                 action,
                 "events"
+                    | "cdp-events"
                     | "event-cursor"
                     | "realms"
                     | "resume-operation"

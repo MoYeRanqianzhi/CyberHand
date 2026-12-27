@@ -446,6 +446,7 @@ impl Browser {
     pub(super) fn begin_trace(&self, p: &Value) -> Option<Action> {
         let action = p["action"].as_str()?;
         if action.starts_with("tracing-")
+            || action.starts_with("cdp-")
             || matches!(
                 action,
                 "events"

@@ -45,6 +45,7 @@ mod realm;
 mod record;
 mod request;
 mod route;
+mod session;
 mod settings;
 mod snapshot;
 mod trace;
@@ -80,6 +81,7 @@ pub use observe::{BrowserEvent, EventBatch};
 pub use realm::Frame;
 pub use request::{ApiRequestContext, ApiResponse};
 use serde_json::{Value, json};
+pub use session::{CdpEvent, CdpSession};
 pub use settings::{
     OriginEntry, OriginFile, OriginStorage, StorageOptions, StorageState, WebStorage,
 };

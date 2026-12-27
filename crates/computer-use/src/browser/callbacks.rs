@@ -40,6 +40,9 @@ impl Browser {
 
 struct Pending {
     run: Uuid,
+    // Aborting one raw protocol call cannot retire sibling sessions,
+    // routes or locators owned by the same script.
+    cdp: bool,
     // Only prompts that opened during this action on its own page
     // can interrupt it. A pre-existing prompt may belong to the user.
     dialogs: Option<(String, u64)>,
@@ -69,6 +72,7 @@ impl ScriptCommands {
                 defaults.routes.release("", run);
             }
             let mut cleanup = s.release_bindings(run);
+            cleanup.extend(s.sessions.release(run));
             s.traces.retain(|_, trace| trace.retain(run));
             s.hars.release(run);
             cleanup.extend(s.targets.iter_mut().flat_map(|t| {
@@ -116,10 +120,10 @@ impl ScriptCommands {
                 });
             }
             if action == "abandon-operation" {
-                // A locator check has no outstanding network interception
-                // to answer. Drop only this operation and keep sibling
-                // actions, bindings, handles and routes alive.
-                if !work.checking {
+                // A locator check and a cancelled CDP call have no
+                // outstanding route to answer. Drop only that operation
+                // and keep sibling actions, bindings and handles alive.
+                if !work.checking && !work.cdp {
                     self.release(browser, Some(run));
                 }
                 return Ok(json!({"browserId":browser.id,"result":null}));
@@ -141,6 +145,8 @@ impl ScriptCommands {
             // Picking waits on trusted page input. A sibling promise
             // must still be able to cancel it, close the page or select.
             let cooperative = action == "pick-locator"
+                || p["_cdp"] == true
+                || action == "cdp-send"
                 || p["_cooperative"] == true
                     && matches!(action, "handle-eval" | "handle-wait")
                     && browser
@@ -155,6 +161,9 @@ impl ScriptCommands {
                         | "tab-select"
                         | "tab-close"
                         | "route-answer"
+                        | "cdp-events"
+                        | "cdp-new"
+                        | "cdp-detach"
                         | "binding-answer"
                         | "expose-binding"
                         | "route-websocket"
@@ -194,6 +203,7 @@ impl ScriptCommands {
             };
             Pending {
                 run,
+                cdp: action == "cdp-send",
                 dialogs: (p["_dialogs"] == true).then(|| {
                     (
                         p["tab"].as_str().unwrap_or(&browser.selected).to_owned(),

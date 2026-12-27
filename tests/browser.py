@@ -3523,6 +3523,132 @@ def check_persistent_context(cli, root, config, engine):
     print("Reusable named profiles, temporary contexts, instance replacement, exclusive access and page-owned cleanup passed.")
 
 
+def check_cdp_sessions(cli, origin):
+    """Session attachment and discovery must not duplicate ordinary tabs."""
+    r=cli("run-code",r"""async p=>{
+        const log=[]
+        const client=await p.context().newCDPSession(p)
+        await client.send("Runtime.enable")
+        const data=await client.send("Runtime.evaluate",{expression:"window.cdpProbe=21; window.cdpProbe*2",returnByValue:true})
+        log.push(data.result.value,await p.evaluate(()=>window.cdpProbe))
+        const events=[]
+        client.on("Network.requestWillBeSent",e=>{if(e.type==="Document")events.push(e.request.url)})
+        await client.send("Network.enable")
+        await p.goto("/cdp-event")
+        await client.send("Network.disable")
+        await p.goto("/first")
+        log.push(events)
+        let closed=0
+        client.on("close",s=>{if(s===client)closed++})
+        await client.detach()
+        log.push(closed)
+        const browserClient=await browser.newBrowserCDPSession()
+        log.push((await browserClient.send("Browser.getVersion")).product)
+        const created=[]
+        browserClient.on("Target.targetCreated",e=>created.push(e.targetInfo.type))
+        await browserClient.send("Target.setDiscoverTargets",{discover:true})
+        const more=await browser.newPage()
+        await more.close()
+        log.push(created.filter(x=>x==="page").length)
+        await browserClient.detach()
+        await p.bringToFront()
+        return log
+    }""")
+    result=r["result"]
+    assert result[:4]==[42,21,[origin+"/cdp-event"],1],result
+    assert result[4] and result[5]>=2,result
+    r=cli("run-code",r"""async page=>{
+        const rows=[]
+        const ctx=await browser.newContext()
+        const p=await ctx.newPage("/cdp")
+        const client=await ctx.newCDPSession(p.mainFrame())
+        const b=await ctx.newCDPSession(p)
+        const blocked=async(fn)=>{try{await fn();return false}catch(e){return e.message}}
+        const evalData={expression:"new Promise(()=>{})",awaitPromise:true}
+        const start=Date.now()
+        try{await client.send("Runtime.evaluate",evalData,{timeout:220})}catch(e){
+            rows.push([e.name,e.message,e instanceof errors.TimeoutError,Date.now()-start])
+        }
+        const controller=new AbortController()
+        const reason=new Error("cancelled")
+        const call=client.send("Runtime.evaluate",evalData,{signal:controller.signal}).catch(e=>[e.name,e.cause===reason])
+        await p.waitForTimeout(80)
+        controller.abort(reason)
+        rows.push(await call)
+        const parsed=[]
+        await client.send("Runtime.enable")
+        await client.send("Debugger.enable")
+        await p.coverage.startJSCoverage()
+        await p.coverage.stopJSCoverage()
+        client.on("Debugger.scriptParsed",event=>{if(["sample-cdp.js","raw-cdp.js"].includes(event.url))parsed.push(event.url)})
+        await p.evaluate("42\n//# sourceURL=sample-cdp.js")
+        const globalObject=await client.send("Runtime.evaluate",{expression:"window"})
+        await client.send("Runtime.callFunctionOn",{
+            objectId:globalObject.result.objectId,
+            functionDeclaration:"function(){ return 33 }\n//# sourceURL=raw-cdp.js\n"
+        })
+        rows.push(parsed,await client.send("Runtime.evaluate",{expression:"1+2"}))
+        await p.setContent("<iframe name=same srcdoc='<p>frame</p>'></iframe>")
+        rows.push(await blocked(()=>ctx.newCDPSession(p.frames()[1])))
+        rows.push(await blocked(()=>ctx.newCDPSession(ctx)))
+        rows.push(await blocked(()=>ctx.newCDPSession(page)))
+        rows.push(await blocked(()=>b.send("ThisCommand.DoesNotExist")))
+        rows.push(await blocked(()=>b.send("Target.getTargets")))
+        const closures=[]
+        b.on("close",s=>closures.push(s===b))
+        client.on("close",s=>closures.push(s===client))
+        const pending=blocked(()=>client.send("Runtime.evaluate",evalData,{timeout:3200}))
+        await p.close()
+        rows.push(await pending,closures,await blocked(()=>b.detach()),await blocked(()=>b.send("Runtime.enable")))
+        await ctx.close()
+        await page.bringToFront()
+        return rows
+    }""")
+    rows=r["result"]
+    assert rows[0][0]=="TimeoutError" and rows[0][2] and "Timeout 220ms exceeded" in rows[0][1],rows
+    assert 190<=rows[0][3]<3000 and rows[1:3]==[["AbortError",True],["sample-cdp.js","raw-cdp.js"]],rows
+    assert rows[3]["result"]["value"]==3 and "separate CDP session" in rows[4],rows
+    assert all("Page or Frame" in error for error in rows[5:7]),rows
+    assert "ThisCommand.DoesNotExist" in rows[7] and "Target.getTargets" in rows[8],rows
+    closed="Target page, context or browser has been closed"
+    assert rows[9:]==[closed,[True,True],closed,closed],rows
+    r=cli("run-code",r"""async p=>{
+        const rows=[]
+        const ctx=await browser.newContext()
+        const tab=await ctx.newPage("/recorder")
+        const frame=tab.frame("other")
+        const child=await ctx.newCDPSession(frame)
+        rows.push((await child.send("Runtime.evaluate",{expression:"location.hostname"})).result.value)
+        await child.detach()
+        const request=await ctx.newCDPSession(tab)
+        const all=[]
+        request.on("event",event=>all.push(event.method))
+        await request.send("Network.enable")
+        const event=request.waitForEvent("Network.requestWillBeSent",{timeout:1500,predicate:e=>e.request.url.endsWith("/headers")})
+        await tab.evaluate(()=>fetch("/headers").then(r=>r.text()))
+        rows.push((await event).request.url,all.includes("Network.requestWillBeSent"))
+        await request.send("Fetch.enable",{patterns:[{urlPattern:"*/intercept"}]})
+        request.on("Fetch.requestPaused",async({requestId})=>{
+            await request.send("Fetch.fulfillRequest",{requestId,responseCode:200,body:"b2s="})
+        })
+        rows.push(await tab.evaluate(()=>fetch("/intercept").then(r=>r.text())))
+        await request.detach()
+        await ctx.close()
+        await p.bringToFront()
+        return rows
+    }""")
+    assert r["result"]==["localhost",origin+"/headers",True,"ok"],r
+    # Ending a script without explicitly detaching must remove its Fetch
+    # interceptor before the same tab is handed to the next interpreter.
+    cli("run-code",r"""async p=>{
+        const client=await p.context().newCDPSession(p)
+        await client.send("Fetch.enable",{patterns:[{urlPattern:"*/headers"}]})
+        throw new Error("end script")
+    }""",fail=True)
+    assert cli("eval",'fetch("/headers").then(r=>r.status)',"--timeout=3000")["result"]==200
+    print("Independent CDP sessions, events, frames, timeout, abort, pending calls and disposal passed.")
+
+
 def check_cdp(cli, root, origin):
     """Use only the private test browser's published debugger endpoint."""
     (root/"home").mkdir(exist_ok=True)
@@ -3599,6 +3725,22 @@ def check_cdp(cli, root, origin):
             cli("-s","source","title","--tab="+mine,fail=True)
             cli("-s","other","tab-new",origin+"/third","--isolated-context=qa")
             assert len(other("tab-list")["result"]["tabs"])==2
+            # Initial Target events and protocol enumeration have to use
+            # the same ownership boundary as the ordinary tab list.
+            inspection=other("run-code",r"""async p=>{
+                const session=await browser.newBrowserCDPSession()
+                const urls=[]
+                session.on("Target.targetCreated",({targetInfo})=>{
+                    if(targetInfo.type==="page")urls.push(targetInfo.url)
+                })
+                await session.send("Target.setDiscoverTargets",{discover:true})
+                const {targetInfos}=await session.send("Target.getTargets")
+                const {browserContextIds}=await session.send("Target.getBrowserContexts")
+                await session.detach()
+                return [urls.sort(),targetInfos.filter(t=>t.type==="page").map(t=>t.url).sort(),browserContextIds.length]
+            }""")["result"]
+            visible=[origin+"/first",origin+"/second"]
+            assert inspection==[visible,visible,1],inspection
             other("context-close","qa")
             assert len(cli("-s","other","tab-list")["result"]["tabs"])==2
         finally:
@@ -3732,6 +3874,7 @@ def check(folder, binary, server, engine=None):
         a = cli(*open_args, "--webmcp")
         check_string_evaluation(cli)
         check_cdp(cli, root, origin)
+        check_cdp_sessions(cli, origin)
         check_auto_names(cli, root)
         check_targeted_input(cli)
         check_web_assertions(cli)

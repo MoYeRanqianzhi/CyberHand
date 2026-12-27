@@ -18,6 +18,49 @@ fn launch() -> Launch {
 
 #[tokio::test]
 #[ignore = "needs a Chromium browser"]
+async fn cdp_clients_own_their_domains_and_detach_without_retiring_the_target() -> Result<()> {
+    let browser = Browser::launch(launch()).await?;
+    let page = browser.page(None)?;
+    let control = browser.new_browser_cdp_session().await?;
+    let info = control.send("Browser.getVersion", json!({})).await?;
+    assert_eq!(info["userAgent"], browser.user_agent());
+    {
+        let mut events = page.new_cdp_session().await?;
+        let isolated = page.new_cdp_session().await?;
+        events.send("Runtime.enable", json!({})).await?;
+        isolated.send("Runtime.disable", json!({})).await?;
+        let data = isolated
+            .send(
+                "Runtime.evaluate",
+                json!({"expression":"console.log('fixture'); 17"}),
+            )
+            .await?;
+        assert_eq!(data["result"]["value"], 17);
+        let message = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(event) = events.next_event().await? {
+                if event.method == "Runtime.consoleAPICalled" {
+                    return Ok::<_, anyhow::Error>(event.params["args"][0]["value"].clone());
+                }
+            }
+            anyhow::bail!("unexpected protocol detach")
+        })
+        .await??;
+        assert_eq!(message, "fixture");
+        assert_eq!(browser.tabs().len(), 1);
+        isolated.detach().await?;
+        // Drop both a pending attachment and a live client. A late
+        // response must not register an extra page or disable Runtime.
+        let mut pending = Box::pin(page.new_cdp_session());
+        assert!(futures_util::poll!(&mut pending).is_pending());
+    }
+    control.detach().await?;
+    assert_eq!(page.evaluate("20+22").await?, 42);
+    assert_eq!(browser.tabs().len(), 1);
+    browser.close().await
+}
+
+#[tokio::test]
+#[ignore = "needs a Chromium browser"]
 async fn har_guards_end_with_their_native_context() -> Result<()> {
     let mut browser = Browser::launch(launch()).await?;
     browser.new_context("har").await?;

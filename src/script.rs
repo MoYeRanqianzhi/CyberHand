@@ -21,6 +21,8 @@ const LOCATOR_TEXT: &str = cyberhand_computer_use::browser::Locator::JAVASCRIPT_
 const BROWSER: &str = concat!(
     include_str!("browser/api.js"),
     "\n",
+    include_str!("browser/cdp.js"),
+    "\n",
     include_str!("browser/expect.js"),
     "\n",
     include_str!("browser/aria.js"),
@@ -37,7 +39,7 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/websocket.js"),
 );
-const PRELUDE: &str = "const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices}=__browserAPI(tools.browser);try{\n";
+const PRELUDE: &str = "const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices,errors}=__browserAPI(tools.browser);const AbortController=class{constructor(){__chAbortController(this)}};try{\n";
 
 /// Workflow identity is captured in Rust closures, never read from JS
 /// arguments. A retained method cannot reopen a finished group.
@@ -224,12 +226,12 @@ impl Budget {
                 if args["action"] == "tracing-start" && args["sources"] == true {
                     args["_source"] = json!(budget.browser_source);
                 }
-                if args["action"]
-                    .as_str()
-                    .is_some_and(|v| v.starts_with("api-") || v.starts_with("handle-"))
-                    || args["apiTracing"] == true
+                if args["action"].as_str().is_some_and(|v| {
+                    v.starts_with("api-") || v.starts_with("handle-") || v.starts_with("cdp-")
+                }) || args["apiTracing"] == true
                     || args["_handles"] == true
                     || args["_callbacks"] == true
+                    || args["_cdp"] == true
                     || args["handler"] == true
                     || matches!(
                         args["action"].as_str(),

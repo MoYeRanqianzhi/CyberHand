@@ -74,6 +74,7 @@ pub(super) struct State {
     // inspector transports already constrain the stream at its source.
     pub cdp_default: Option<String>,
     pub cdp_contexts: std::collections::HashSet<String>,
+    pub sessions: super::session::Sessions,
     pub owned: bool,
     pub slow_mo: std::time::Duration,
     pub engine: super::Engine,

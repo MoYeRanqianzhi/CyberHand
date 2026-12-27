@@ -1,0 +1,134 @@
+// CDP clients are per browser and script. Rust owns the actual
+// attachments and queues their events separately from page observers.
+function __chCDP(send,timeout,delay,errors){
+    const clients=new Map()
+    const targets=new WeakMap()
+    const closed="Target page, context or browser has been closed"
+    let dispatching=false
+    async function retire(id){
+        const client=clients.get(id)
+        if(!client)return
+        clients.delete(id)
+        await client.events.emit("close",client.api)
+    }
+    // Event callbacks can send more commands. Those commands must
+    // complete without recursively dispatching the rest of this batch.
+    async function drain(waitMs=0){
+        if(dispatching || !clients.size)return
+        dispatching=true
+        try{
+            do{
+                const {rows,more}=(await send("cdp-events",{waitMs})).result
+                for(const row of rows){
+                    const client=clients.get(row.id)
+                    if(!client)continue
+                    if(row.lost && client.api.eventNames().some(name=>name!=="close"))
+                        throw new Error("CDP event queue overflow")
+                    for(const event of row.events){
+                        if(!clients.has(row.id))break
+                        await client.events.emit("event",event)
+                        await client.events.emit(event.method,event.params)
+                    }
+                    if(row.closed)await retire(row.id)
+                }
+                if(!more)break
+                waitMs=0
+            }while(clients.size)
+        }finally{dispatching=false}
+    }
+    async function open(context,page){
+        let options
+        if(context){
+            const target=targets.get(page)
+            if(!target || page.context()!==context)throw new TypeError("page: expected Page or Frame in this context")
+            if(context.isClosed() || page.isDetached())throw new Error(closed)
+            options={tab:target.state.tab,context:context.name??"",frameId:target.frame?.id}
+        }else options={browserWide:true}
+        const id=(await send("cdp-new",options)).result
+        const api={
+            async send(method,params={},opts={}){
+                if(!clients.has(id))throw new Error(closed)
+                if(typeof method!=="string" || !params || typeof params!=="object" || Array.isArray(params))
+                    throw new TypeError("Expected a CDP method and parameters")
+                const ms=opts.timeout??timeout()??0
+                if(!Number.isFinite(ms) || ms<0)throw new TypeError("Invalid CDP timeout")
+                const signal=opts.signal
+                function abort(){
+                    if(!signal?.aborted)return
+                    const error=new Error("The operation was aborted")
+                    error.name="AbortError"
+                    error.cause=signal.reason
+                    throw error
+                }
+                abort()
+                try{
+                    const row=await send("cdp-send",{identifier:id,method,arguments:params,timeout:Math.ceil(ms)},undefined,signal)
+                    abort()
+                    return row.result
+                }catch(error){
+                    abort()
+                    if(error.message.includes(closed))await retire(id)
+                    if(error.message.includes("Timeout "+Math.ceil(ms)+"ms exceeded"))throw new errors.TimeoutError(error.message)
+                    throw error
+                }
+            },
+            async detach(){
+                if(!clients.has(id))throw new Error(closed)
+                try{await send("cdp-detach",{identifier:id})}
+                finally{await retire(id)}
+            }
+        }
+        const events=__chEmitter(api,null,null,false,timeout,delay)
+        // A standalone wait has no accompanying user command to drain
+        // the queue. Yield regularly so another promise can act or stop.
+        api.waitForEvent=async(name,opts={})=>{
+            const ms=opts.timeout??timeout()??30000
+            const end=ms===0?Infinity:Date.now()+ms
+            const test=typeof opts==="function"?opts:opts.predicate
+            let found=false,value
+            const inspect=async v=>{if(!found && (!test || await test(v))){found=true;value=v}}
+            api.on(name,inspect)
+            try{
+                while(!found){
+                    if(!clients.has(id))throw new Error(closed)
+                    if(Date.now()>=end)throw new errors.TimeoutError("Timed out waiting for "+name)
+                    if(dispatching)await delay(1)
+                    else await drain(Math.min(100,end-Date.now()))
+                }
+                return value
+            }finally{api.off(name,inspect)}
+        }
+        clients.set(id,{events,api})
+        return api
+    }
+    return {
+        bind:(page,state,frame)=>targets.set(page,{state,frame}),open,drain,
+        active:()=>clients.size>0,
+        async close(){for(const id of Array.from(clients.keys()))await retire(id)}
+    }
+}
+
+// The interpreter has no DOM globals. A controller carries only its
+// local reason and callbacks. It never exposes a native cancellation
+// handle or lets one workflow address another workflow by numeric ID.
+function __chAbortController(controller){
+    const listeners=new Set()
+    let reason
+    const signal={
+        get aborted(){return reason!==undefined},
+        get reason(){return reason},
+        throwIfAborted(){if(reason!==undefined)throw reason},
+        addEventListener(name,fn){if(name==="abort")listeners.add(fn)},
+        removeEventListener(name,fn){if(name==="abort")listeners.delete(fn)}
+    }
+    controller.signal=signal
+    controller.abort=value=>{
+        if(signal.aborted)return
+        if(value===undefined){value=new Error("The operation was aborted");value.name="AbortError"}
+        reason=value
+        const event={type:"abort",target:signal}
+        signal.onabort?.(event)
+        for(const fn of listeners)fn.call(signal,event)
+        listeners.clear()
+    }
+}

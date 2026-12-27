@@ -286,6 +286,27 @@ try {
 
 `noDefaults: true` 跳过对默认上下文和它后续新标签的预设设置，新建的隔离上下文仍继承预设。接入时不会重定向现有浏览器的下载目录。启动或接入时指定 `slowMo` 或 `--slow-mo=300`，可以在输入和导航操作结束后增加相应毫秒数的观察时间。
 
+### 独立 CDP 会话
+
+用 `context.newCDPSession(page)` 订阅原生 Chromium 事件。参数也可为主框架或单独运行在其他进程的 iframe。与父框架共用进程的 iframe 没有独立会话。使用 `browser.newBrowserCDPSession()` 获取版本或订阅当前连接可见的目标。扩展、Firefox 和 WebKit 不提供这个接口。
+
+```js
+const client = await page.context().newCDPSession(page)
+try {
+  const requests = []
+  client.on("Network.requestWillBeSent", e => requests.push(e.request.url))
+  await client.send("Network.enable")
+  await page.goto("https://example.org")
+  return requests
+} finally {
+  await client.detach()
+}
+```
+
+`client.on("event", fn)` 收到含 `method` 和 `params` 的完整通知，`close` 事件携带原会话。可用 `waitForEvent(name, {predicate, timeout})` 等待指定通知。`send(method, params, {timeout, signal})` 接受毫秒超时和 `AbortController` 的信号。取消只停止等待，已送达的浏览器操作仍可能生效。关闭页面、断开会话或结束脚本都会释放相应的调试资源。
+
+脚本的页面会话可使用 Runtime、Debugger、Network、Fetch 等页面级命令。浏览器会话可查询版本和可见目标。宿主文件、任意目标附加和浏览器全局控制命令受限。每个浏览器最多 32 个独立会话，每个队列最多 512 条或 2 MiB，溢出会通知订阅者。可信的 Rust 宿主可直接调用 `Page::new_cdp_session` 或 `Browser::new_browser_cdp_session`，使用 `CdpSession::send`、`next_event` 和 `detach`。原生接口有完整协议权限，请勿将不可信参数直接传入。
+
 ## 截图和打印
 
 `page.screenshot()` 和 `locator.screenshot()` 返回 `Uint8Array`。提供 `path` 时还会在授权目录新建文件，已有文件不会被覆盖。脚本按文件扩展名选择 PNG、JPEG 或 WebP，也可以显式指定 `type`。PNG 不接受 `quality`。WebP 默认无损。

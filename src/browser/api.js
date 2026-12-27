@@ -3,6 +3,9 @@
 // Capture the ID returned by the first operation on a session or a tab
 // so later selections cannot silently redirect an existing handle.
 function __browserAPI(host,delay=__chDelay) {
+    const errors={TimeoutError:class TimeoutError extends Error {
+        constructor(message){super(message);this.name="TimeoutError"}
+    }}
     const list = value => Array.isArray(value) ? value : [value]
     // Only the paths branch requests access to host files. An empty
     // array clears the input and requires no workspace authorization.
@@ -147,6 +150,7 @@ function __browserAPI(host,delay=__chDelay) {
         const handlers = new Map()
         let usedHandles=false
         const nativeContexts = new Map()
+        const cdp=__chCDP(send,()=>timeout,delay,errors)
         async function retireSockets(){
             for(const handler of handlers.values())if(handler.retire)await handler.retire()
         }
@@ -163,13 +167,14 @@ function __browserAPI(host,delay=__chDelay) {
             }
             if(dialog._answer)await dialog._answer
         }
-        async function send(action, params = {}, overlays) {
+        async function send(action, params = {}, overlays, signal) {
             const options = {...params, action, _realms:true}
             withEngines(options)
             if(action==="handle-eval" || action==="handle-wait")options._cooperative=true
             if(action.startsWith("handle-"))usedHandles=true
             if(usedHandles)options._handles=true
-            if(handlers.size || options._dialogs)options._callbacks=true
+            if(handlers.size || options._dialogs || action==="cdp-send")options._callbacks=true
+            if(cdp.active() && !action.startsWith("cdp-"))options._cdp=true
             if (name !== undefined) options.session = name
             if (id && action !== "open" && action !== "attach") options.browserId = id
             const limit = ["goto","reload","go-back","go-forward","wait-for-url"].includes(action)
@@ -190,6 +195,16 @@ function __browserAPI(host,delay=__chDelay) {
                     if(row.browserId)id=row.browserId
                     const resume={continuation:row.continuation,browserId:id}
                     if(name!==undefined)resume.session=name
+                    if(signal?.aborted){
+                        await host({...resume,action:"abandon-operation"})
+                        signal.throwIfAborted()
+                    }
+                    if(cdp.active()){
+                        try{await cdp.drain()}catch(error){
+                            await host({...resume,action:"abandon-operation"})
+                            throw error
+                        }
+                    }
                     if(row.locatorCheck){
                         try{await check()}catch(error){
                             await host({...resume,action:"abandon-operation"})
@@ -222,6 +237,7 @@ function __browserAPI(host,delay=__chDelay) {
             if (row.baseURL)baseURL=row.baseURL
             if (action === "close" || action === "detach") {
                 connected=false
+                await cdp.close()
                 sessions.delete(name)
                 for(const ctx of Array.from(contexts.values()))await ctx._didClose()
                 for (const state of pages.values())retire(state)
@@ -251,6 +267,7 @@ function __browserAPI(host,delay=__chDelay) {
             }
             if(row.realms)pages.get(row.realms.tab)?.tree.update(row.realms)
             if(row.recordVideo && pages.has(row.tab))pages.get(row.tab).recordVideo=true
+            if(action!=="cdp-events" && cdp.active())await cdp.drain()
             if(handlers.size)await retireSockets()
             return row
         }
@@ -385,6 +402,7 @@ function __browserAPI(host,delay=__chDelay) {
             }
             const ctx = {
                 name:key, browser:()=>api,isClosed:()=>closed,
+                newCDPSession:page=>cdp.open(ctx,page),
                 pages:()=>members().map(s=>s.page),
                 // Chromium retired background pages in favor of
                 // extension service workers. Keep the legacy query.
@@ -722,6 +740,7 @@ function __browserAPI(host,delay=__chDelay) {
                 touchscreen:{tap:(x,y)=>run("tap",{x,y})}
             }
             const attachLocator=attachHandles(page,run,loc)
+            if(!frames.length)cdp.bind(page,state,frame)
             if(frame){
                 page.frameElement=async()=>{
                     const parent=page.parentFrame()
@@ -889,6 +908,7 @@ function __browserAPI(host,delay=__chDelay) {
             userAgent:()=>userAgent, isConnected:()=>connected,
             version:()=>product?.split("/").at(-1),
             browserType:()=>engines[family],
+            newBrowserCDPSession:()=>cdp.open(),
             async open(opts={}) {await send("open",typeof opts==="string"?{url:opts}:opts);return api},
             async attach(opts={}) {
                 await send("attach",opts)
@@ -971,7 +991,7 @@ function __browserAPI(host,delay=__chDelay) {
     }
     const engines={chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit")}
     const browser=session()
-    return {browser,page:browser.page(),request:__chRequestFactory(host),...engines,expect:__chExpect(delay,host),selectors,devices}
+    return {browser,page:browser.page(),request:__chRequestFactory(host),...engines,expect:__chExpect(delay,host),selectors,devices,errors}
 }
 
 // Registrations are private to the live page object in this interpreter.

@@ -90,11 +90,37 @@ fn message(session: &str, method: &str, mut params: Value) -> Value {
         function.push_str(super::coverage::HELPER_URL);
         function.push('\n');
     }
+    protocol_message(session, method, params)
+}
+
+// An explicit CDP command already contains the caller's source text,
+// including any debugger naming directive. Transport it verbatim.
+fn protocol_message(session: &str, method: &str, params: Value) -> Value {
     let mut command = json!({"method":method,"params":params});
     if !session.is_empty() {
         command["sessionId"] = json!(session);
     }
     command
+}
+
+// Close the narrow race between the reader sending an attachment and
+// the waiting future accepting it. Closing the receiver first makes the
+// reader responsible for replies still in flight.
+struct AttachmentReply<'a> {
+    wire: &'a Wire,
+    rx: oneshot::Receiver<Result<Value>>,
+}
+
+impl Drop for AttachmentReply<'_> {
+    fn drop(&mut self) {
+        self.rx.close();
+        if let Ok(Ok(value)) = self.rx.try_recv()
+            && let Some(sid) = value["sessionId"].as_str()
+        {
+            self.wire
+                .release("", "Target.detachFromTarget", json!({"sessionId":sid}));
+        }
+    }
 }
 
 impl Wire {
@@ -150,14 +176,30 @@ impl Wire {
         method: &'a str,
         params: Value,
     ) -> impl Future<Output = Result<Value>> + 'a {
-        self.request(session, method, params, None)
+        self.request(message(session, method, params), method, None)
+    }
+
+    pub(super) async fn protocol_call(
+        &self,
+        session: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        // A user call may be waiting for a debugger resume or a page
+        // promise. Its caller supplies a deadline, including no deadline.
+        self.exchange(protocol_message(session, method, params), method, None)
+            .await
     }
 
     // The reader must retain the registration even if the caller stops
     // waiting before the renderer sends its generated script identifier.
     pub async fn install(&self, session: &str, id: Uuid, params: Value) -> Result<()> {
         let reply = self
-            .request(session, super::init::ADD, params, Some(id))
+            .request(
+                message(session, super::init::ADD, params),
+                super::init::ADD,
+                Some(id),
+            )
             .await?;
         ensure!(
             reply["identifier"].is_string(),
@@ -194,27 +236,29 @@ impl Wire {
         rx.await.map_err(|_| self.disconnected())?
     }
 
-    async fn request(
-        &self,
-        session: &str,
-        method: &str,
-        params: Value,
-        script: Option<Uuid>,
-    ) -> Result<Value> {
+    async fn request(&self, command: Value, method: &str, script: Option<Uuid>) -> Result<Value> {
+        timeout(
+            Duration::from_secs(60),
+            self.exchange(command, method, script),
+        )
+        .await
+        .with_context(|| format!("browser did not respond to {method}"))?
+    }
+
+    async fn exchange(&self, command: Value, method: &str, script: Option<Uuid>) -> Result<Value> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(Work::One((
-                message(session, method, params),
-                Some(reply),
-                script,
-            )))
+            .send(Work::One((command, Some(reply), script)))
             .await
             .map_err(|_| self.disconnected())?;
-        timeout(Duration::from_secs(60), rx)
-            .await
-            .with_context(|| format!("browser did not respond to {method}"))?
-            .map_err(|_| self.disconnected())?
-            .with_context(|| method.to_owned())
+        if method == "Target.attachToBrowserTarget" {
+            let mut pending = AttachmentReply { wire: self, rx };
+            (&mut pending.rx).await
+        } else {
+            rx.await
+        }
+        .map_err(|_| self.disconnected())?
+        .with_context(|| method.to_owned())
     }
 
     // Cleanup may run from Drop on a cancelled future. Never issue an
@@ -271,6 +315,9 @@ async fn pump(
 ) -> Result<()> {
     let mut sequence = 0u64;
     let mut pending = HashMap::<u64, Response>::new();
+    // A cancelled attach may receive its first native handle after
+    // the caller has gone. The reader is then its only possible owner.
+    let mut attaching_clients = std::collections::HashSet::<u64>::new();
     let mut scripts = HashMap::<u64, (String, Uuid)>::new();
     let mut sources = HashMap::<u64, super::coverage::Source>::new();
     let mut bodies = HashMap::<u64, super::network::har::ReadBody>::new();
@@ -341,10 +388,20 @@ async fn pump(
                         } else {
                             Ok(data["result"].take())
                         };
-                        let _ = reply.send(value);
+                        let attachment=attaching_clients.remove(&id);
+                        if let Err(Ok(unclaimed)) = reply.send(value)
+                            && attachment && unclaimed["sessionId"].is_string() {
+                            commands.push((message("","Target.detachFromTarget",json!({"sessionId":unclaimed["sessionId"]})),None,None));
+                        }
+                    }else if attaching_clients.remove(&id) && data["result"]["sessionId"].is_string(){
+                        commands.push((message("","Target.detachFromTarget",json!({"sessionId":data["result"]["sessionId"]})),None,None));
                     }
                 } else {
                     let mut shared=state.lock().unwrap();
+                    if shared.session_event(&mut data) {
+                        update.send_modify(|v| *v=v.wrapping_add(1));
+                        continue;
+                    }
                     let attaching=data["method"]=="Target.attachedToTarget";
                     let detaching=data["method"]=="Target.detachedFromTarget";
                     let attached=attaching.then(||data["params"]["sessionId"].as_str().unwrap_or_default().to_owned());
@@ -408,6 +465,9 @@ async fn pump(
                         continue;
                     }
                 }
+                if command["method"] == "Target.attachToBrowserTarget" {
+                    attaching_clients.insert(sequence);
+                }
                 pending.insert(sequence, reply);
             }
             if let Some(id) = script {
@@ -423,5 +483,56 @@ async fn pump(
             socket.send(command).await?;
         }
         socket.flush().await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn cancelled_attachment_is_retired_on_both_sides_of_the_reply() -> Result<()> {
+        let (client, server) = tokio::io::duplex(4096);
+        let wire =
+            Wire::websocket(WebSocketStream::from_raw_socket(client, Role::Client, None).await);
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        for accepted in [false, true] {
+            // Poll once to queue the operation, then deliberately leave
+            // the receiver unpolled while its answer crosses the wire.
+            let mut opening = Box::pin(wire.call("", "Target.attachToBrowserTarget", json!({})));
+            assert!(futures_util::poll!(&mut opening).is_pending());
+            let command = peer.receive().await?.unwrap();
+            assert_eq!(command["method"], "Target.attachToBrowserTarget");
+            let mut pending = Some(opening);
+            if !accepted {
+                drop(pending.take());
+            }
+            let sid = Uuid::new_v4().to_string();
+            Transport::send(
+                &mut peer,
+                json!({"id":command["id"],"result":{"sessionId":sid}}),
+            )
+            .await?;
+            if accepted {
+                // A subsequent event acts as a barrier after the reply.
+                Transport::send(&mut peer, json!({"method":"Browser.barrier","params":{}})).await?;
+            }
+            Transport::flush(&mut peer).await?;
+            if accepted {
+                timeout(
+                    Duration::from_secs(2),
+                    wire.wait(|s| (s.sequence != 0).then_some(())),
+                )
+                .await??;
+                drop(pending.take());
+            }
+            let cleanup = timeout(Duration::from_secs(2), peer.receive())
+                .await??
+                .unwrap();
+            assert_eq!(cleanup["method"], "Target.detachFromTarget");
+            assert_eq!(cleanup["params"]["sessionId"], sid);
+        }
+        Ok(())
     }
 }
