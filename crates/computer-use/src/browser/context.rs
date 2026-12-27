@@ -17,6 +17,7 @@ pub(super) struct Defaults {
     scripts: Vec<Value>,
     settings: Settings,
     pub routes: super::route::Routes,
+    pub http: Option<super::request::Transport>,
 }
 
 const HEADERS: &str = "Network.setExtraHTTPHeaders";
@@ -37,6 +38,13 @@ fn applicable(kind: &str, method: &str) -> bool {
 }
 
 impl Defaults {
+    pub fn request_options(&self) -> Value {
+        let mut options = json!({"extraHTTPHeaders":self.settings.headers,"httpCredentials":self.routes.api_credentials()});
+        if let Some(ua) = self.commands.get("Emulation.setUserAgentOverride") {
+            options["userAgent"] = ua["userAgent"].clone()
+        }
+        options
+    }
     pub fn inherit(&self, target: &mut Target, enable: &mut impl FnMut(&'static str, Value)) {
         target.settings.media.clone_from(&self.settings.media);
         target.settings.viewport.clone_from(&self.settings.viewport);

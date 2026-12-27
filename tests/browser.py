@@ -3,6 +3,7 @@
 Supply the executable as argv[1] and CH_TEST_BROWSER as the browser path.
 No other profile, service, network origin or model endpoint is needed.
 """
+import gzip
 import json
 import os
 from pathlib import Path
@@ -26,8 +27,36 @@ class Page(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    do_PUT = do_POST
+
     def do_GET(self):
         Page.visits.append(self.path)
+        if self.path == "/api-login":
+            self.send_response(200)
+            self.send_header("Set-Cookie","secret=one; HttpOnly; Path=/")
+            self.send_header("Set-Cookie","other=two; Path=/")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        if self.path == "/cross":
+            self.send_response(302)
+            self.send_header("Location",f"http://localhost:{self.server.server_port}/headers")
+            self.end_headers()
+            return
+        if self.path == "/compressed":
+            self.send_response(200)
+            self.send_header("Content-Encoding","gzip")
+            self.end_headers()
+            self.wfile.write(gzip.compress(b"decoded"))
+            return
+        if self.path == "/api-slow":
+            time.sleep(.4)
+            self.send_response(204)
+            self.end_headers()
+            return
+        if self.path == "/invalid":
+            self.send_error(404)
+            return
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "/headers")
@@ -105,6 +134,44 @@ def check(folder, binary, server):
         return row
 
     try:
+        standalone=cli("""
+            const api=await request.newContext({baseURL:args.origin,extraHTTPHeaders:{"x-context":"api"}})
+            const login=await api.get("/api-login")
+            await expect(login).toBeOK()
+            const r=await api.get("/headers")
+            const sent=await r.json()
+            const data=await api.post("/echo",{data:{sent:true}})
+            const form=await api.put("/echo",{form:{name:"a b",n:2}})
+            const qs=await api.get("/query?old=1",{params:{search:"one two",n:7}})
+            const multi=await api.post("/echo",{multipart:{f:{name:"x.txt",mimeType:"text/plain",buffer:new TextEncoder().encode("test file")}}})
+            const body=await multi.text()
+            const headers=login.headersArray().filter(p=>p.name==="set-cookie")
+            const state=await api.storageState()
+            await api.clearCookies({name:"secret"})
+            const changed=await api.cookies()
+            const clone=await request.newContext({storageState:state})
+            const copied=await clone.cookies(args.origin)
+            const bytes=await (await api.get("/bytes")).body()
+            const zipped=await (await api.get("/compressed")).text()
+            await login.dispose()
+            let disposed=false,failed=false,timeout=false
+            try{await login.text()}catch{disposed=true}
+            try{await api.get("/invalid",{failOnStatusCode:true})}catch{failed=true}
+            try{await api.get("/api-slow",{timeout:100})}catch{timeout=true}
+            const redirect=await api.get("/redirect",{maxRedirects:0})
+            const following=await api.get("/redirect")
+            const cross=await (await api.get("/cross",{headers:{"authorization":"test","x-secret":"secret"}})).json()
+            const result=[headers.length,sent.cookie,sent["x-context"],data.status(),await data.json(),await form.text(),qs.url(),
+                body.includes('filename="x.txt"') && body.includes("test file"),state.cookies.length,changed.length,copied.length,
+                bytes.length,bytes[255],zipped,disposed,failed,timeout,redirect.status(),following.url(),
+                cross.authorization??null,cross["x-secret"]??null,cross.cookie??null]
+            await clone.dispose()
+            await api.dispose()
+            return result
+        ""","--args="+json.dumps({"origin":origin}),entry="run")["result"]
+        assert standalone==[2,"secret=one; other=two","api",201,{"sent":True},"n=2&name=a+b",origin+"/query?old=1&n=7&search=one+two",
+                            True,2,1,2,256,255,"decoded",True,True,True,302,origin+"/headers",None,None,None],standalone
+        print("Independent API cookies, requests, cross-origin redirect, payloads and disposal passed.")
         open_args = ["open", "/first", "--config=browser.json"]
         a = cli(*open_args, "--webmcp")
         assert cli("eval", "window.first")["result"] == [877, None]
@@ -193,6 +260,42 @@ def check(folder, binary, server):
         assert cli("route-list")["result"]==[]
         assert cli("eval","fetch('/interrupted').then(r=>r.status)")["result"]==200
         print("Dynamic fulfill, fallback, request edits, abort and callback cleanup passed.")
+        api = cli("run-code", """async page=>{
+            const api=page.request
+            const ctx=page.context()
+            if(ctx.request!==api)throw Error("unexpected request context")
+            await api.get("/api-login")
+            const visible=await page.evaluate(()=>document.cookie)
+            await page.evaluate(()=>{document.cookie="fromBrowser=yes; Path=/"})
+            const sent=await (await api.get("/headers")).json()
+            const origin=new URL(await page.currentURL()).origin
+            const seed={cookies:[{name:"isolated",value:"copy",domain:"127.0.0.1",path:"/"}],origins:[]}
+            const fresh=await browser.newContext({storageState:seed})
+            const first=await (await fresh.request.get("/headers")).json()
+            if(first.cookie!=="isolated=copy")throw Error("API seed missing")
+            await fresh.request.clearCookies()
+            if((await fresh.cookies()).length || fresh.pages().length)throw Error("unexpected cookie or tab")
+            await fresh.request.addCookies([{url:origin,name:"temp",value:"yes"}])
+            if((await fresh.cookies())[0].name!=="temp")throw Error("not set before first tab")
+            await fresh.request.clearCookies()
+            const second=await fresh.newPage("/other")
+            const isolated=await (await second.request.get("/headers")).json()
+            await fresh.close()
+            await page.bringToFront()
+            await page.route("**/headers",async route=>{
+                const response=await route.fetch({headers:{"x-edited":"value"}})
+                const headers=await response.json()
+                await route.fulfill({response,status:203,json:{edited:headers["x-edited"]}})
+            })
+            const value=await page.evaluate(async()=>{const r=await fetch("/headers");return [r.status,await r.json()]})
+            await page.route("**/bytes",async route=>route.fulfill({response:await route.fetch()}))
+            const byte=await page.evaluate(()=>fetch("/bytes").then(r=>r.arrayBuffer()).then(b=>new Uint8Array(b)[128]))
+            await api.clearCookies()
+            await page.unrouteAll()
+            return [visible,sent.cookie.includes("secret=one"),sent.cookie.includes("fromBrowser=yes"),isolated.cookie??null,value,byte]
+        }""")["result"]
+        assert api==["other=two",True,True,None,[203,{"edited":"value"}],128],api
+        print("Shared API cookie jar, isolated context, route.fetch and response reuse passed.")
         available = cli("eval", "typeof (document.modelContext ?? navigator.modelContext)?.registerTool")["result"]
         if available == "function":
             cli("eval", """(document.modelContext ?? navigator.modelContext).registerTool({name:"fixture_echo",description:"Local echo",

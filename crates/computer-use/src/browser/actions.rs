@@ -54,6 +54,12 @@ impl Browser {
                 json!({"product":self.product,"extension":self.extension,"tabs":self.refresh_tabs().await,
                 "selected":self.selected,"contexts":self.contexts})
             }
+            "cookie-list" | "cookie-add" | "cookie-clear" | "grant-permissions"
+            | "clear-permissions" | "state-load" | "state-save"
+                if request["contextWide"] == true =>
+            {
+                Box::pin(self.context_storage(&tab, &action, &request)).await?
+            }
             "resize"
             | "add-init-script"
             | "emulate-media"

@@ -356,6 +356,16 @@ impl Profile {
         if ctx["offline"] == true {
             operations.push(json!({"action":"network-state-set","state":"offline"}));
         }
+        // A named context can perform API calls before its first tab
+        // opens. Seed its cookie jar now, exactly once.
+        if name.is_some()
+            && ctx["storageState"]["cookies"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+        {
+            operations
+                .push(json!({"action":"cookie-add","cookies":ctx["storageState"]["cookies"]}));
+        }
         for mut op in operations {
             if browser.owned() || name.is_some() {
                 op["contextWide"] = json!(true);
@@ -368,14 +378,18 @@ impl Profile {
         Ok(())
     }
 
-    pub async fn seed(&self, browser: &mut Browser) -> Result<()> {
+    pub async fn seed(&self, browser: &mut Browser, cookies_seeded: bool) -> Result<()> {
         for (field, action, param) in [
             ("acceptDownloads", "accept-downloads", "enabled"),
             ("permissions", "grant-permissions", "permissions"),
             ("storageState", "state-load", "state"),
         ] {
             if let Some(value) = self.context.get(field) {
-                Box::pin(browser.execute(json!({"action":action,(param):value}))).await?;
+                let mut data = value.clone();
+                if cookies_seeded && field == "storageState" {
+                    data["cookies"] = json!([])
+                }
+                Box::pin(browser.execute(json!({"action":action,(param):data}))).await?;
             }
         }
         Ok(())

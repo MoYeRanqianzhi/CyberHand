@@ -47,7 +47,7 @@ async fn connect(home: &Path, p: &Value) -> Result<Option<Box<dyn Channel>>> {
             return Ok(None);
         }
         ensure!(
-            matches!(p["action"].as_str(), Some("open" | "attach")),
+            matches!(p["action"].as_str(), Some("open" | "attach" | "api-new")),
             "no running browser session. Use browser open first"
         );
         let mut status = crate::cli::resident::launch(home, true)?;

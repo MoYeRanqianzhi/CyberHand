@@ -197,11 +197,16 @@ function __chTraffic(page,command) {
 
 // The continuation stays with Rust. A callback can close over script
 // variables but can answer a particular intercepted request only once.
-async function __chRoute(fn,request,answer,predicate) {
+async function __chRoute(fn,request,answer,predicate,api) {
     let done
     function finish(decision,params={}){
         if(done)throw new Error("Route already handled")
         const options={...params}
+        if(options.response!==undefined){
+            if(!options.response?._apiResponse)throw new TypeError("Expected an APIResponse")
+            options.responseId=options.response._apiResponse
+            delete options.response
+        }
         if(options.headers){
             const headers={},removed=[]
             for(const [name,value] of Object.entries(options.headers)){
@@ -222,6 +227,7 @@ async function __chRoute(fn,request,answer,predicate) {
         return done
     }
     const route={request:()=>request,continue:opts=>finish("continue",opts),
+        fetch:opts=>{if(done)throw new Error("Route already handled");return api.fetch(request,opts)},
         fulfill:opts=>finish("fulfill",opts),fallback:opts=>finish("fallback",opts),
         abort:(errorCode="failed")=>finish("abort",{errorCode})}
     if(predicate && !await predicate(new URL(request.url())))return route.fallback()

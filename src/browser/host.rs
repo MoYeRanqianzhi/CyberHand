@@ -278,6 +278,7 @@ async fn serve(service: std::sync::Weak<Service>, mut rx: mpsc::UnboundedReceive
     let pool = Pool(
         Default::default(),
         service.upgrade().map(|s| s.directory.clone()),
+        Default::default(),
     );
     let mut jobs = JoinSet::new();
     loop {

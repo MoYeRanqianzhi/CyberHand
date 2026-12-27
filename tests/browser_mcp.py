@@ -56,6 +56,13 @@ def exercise(binary, root, origin, *options):
         assert {"browser_navigate", "browser_click", "browser_run_code_unsafe",
                 "browser_route", "browser_network_request", "browser_tabs",
                 "browser_generate_locator", "browser_webmcp_call"} <= names
+        first=browser("run",code="""
+            const client=await request.newContext({baseURL:args.origin})
+            await client.get("/api-login")
+            return (await client.cookies()).length
+        """, args={"origin":origin})
+        assert first["result"]==2,first
+        assert browser("sessions")["sessions"]==[]
         main = browser("navigate", url=origin+"/main")
         assert main["snapshot"]["nodes"]
         field = next(n["ref"] for n in main["snapshot"]["nodes"] if n.get("name") == "Message")
@@ -64,6 +71,11 @@ def exercise(binary, root, origin, *options):
         second = browser("navigate", "b", url=origin+"/other")
         assert (main["browserId"] != second["browserId"]
                 and main["controller"] != second["controller"])
+        assert browser("run",code='await page.request.get(args.origin+"/api-login");return await page.evaluate(()=>document.cookie)',args={"origin":origin})["result"]=="other=two"
+        assert browser("evaluate","b",function="()=>document.cookie")["result"]==""
+        browser("run",code="await page.request.clearCookies()")
+        current=browser("sessions")["sessions"][0]
+        assert current["tabs"]==1 and current["selected"]==main["tab"],current
         browser("click", "b", target=field, fail=True, timeout=300)
         browser("close", "b", browserId=main["browserId"], fail=True)
         assert browser("run_code_unsafe", code="async page=>page.getByLabel('Message').inputValue()")["result"] == "one"

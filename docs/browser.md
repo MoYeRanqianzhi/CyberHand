@@ -112,6 +112,34 @@ return {title: await preview.title(), tab: preview.id()}
 
 在 Harness 的动态工作流中，使用 `w.browser`、`w.page` 或 `w.tools.browser`。工作流结束后会清理它创建的浏览器。使用外层 `browser` 会操作外层会话。
 
+### HTTP 请求与路由
+
+`page.request` 和 `page.context().request` 共享所在上下文的 Cookie，包含 HttpOnly。用 `request.newContext()` 可以在没有浏览器时单独请求 API，也可传入 `storageState` 对象初始化独立副本。在工作流里使用 `w.request`。这些调用通过 Rust 发出，网页的 CORS 规则不会限制它们。只在可信脚本中使用，授权浏览器脚本也意味着允许访问本机能连接的 HTTP 和 HTTPS 服务。
+
+```js
+const client = await request.newContext({baseURL: args.origin})
+try {
+    const response = await client.get("/items", {params: {limit: 10}})
+    await expect(response).toBeOK()
+    return (await response.json()).map(item => item.name)
+} finally {
+    await client.dispose()
+}
+```
+
+`page.route` 优先于 `context.route`。同一层最后注册的规则先运行，`fallback()` 转到下一条规则。上下文规则的 `times` 额度由多个标签共享，包含新开的标签和弹窗。以下脚本在当前页面首次请求商品列表时修改响应。
+
+```js
+await page.route("**/items", async route => {
+    const response = await route.fetch()
+    const items = await response.json()
+    await route.fulfill({response, json: items.slice(0, 10)})
+}, {times: 1})
+await page.reload()
+```
+
+脚本结束或中断时释放脚本回调和响应。单次 API 响应正文最多 16 MiB，一次运行保留的响应合计最多 32 MiB。批量请求时及时调用 `response.dispose()`。请求检查 TLS 证书，暂不支持 API 代理或通过标签扩展访问整个浏览器的 Cookie。
+
 ## MCP
 
 默认 `ch mcp` 只提供桌面截图和显示器列表。在可信客户端里显式启用浏览器。

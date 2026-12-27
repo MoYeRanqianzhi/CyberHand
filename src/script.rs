@@ -21,9 +21,11 @@ const BROWSER: &str = concat!(
     include_str!("browser/api.js"),
     "\n",
     include_str!("browser/events.js"),
+    "\n",
+    include_str!("browser/request.js"),
 );
 const PRELUDE: &str =
-    "const {browser,page,chromium,firefox,webkit,expect}=__browserAPI(tools.browser);{\n";
+    "const {browser,page,request,chromium,firefox,webkit,expect}=__browserAPI(tools.browser);{\n";
 
 /// Workflow identity is captured in Rust closures, never read from JS
 /// arguments. A retained method cannot reopen a finished group.
@@ -101,7 +103,10 @@ impl Budget {
                 // A callback is scoped to this interpreter, including
                 // across local IPC calls. Never accept its owner from JS.
                 args.as_object_mut().unwrap().remove("_script");
-                if args["_callbacks"] == true
+                if args["action"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("api-"))
+                    || args["_callbacks"] == true
                     || args["handler"] == true
                     || matches!(
                         args["action"].as_str(),

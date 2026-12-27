@@ -46,7 +46,7 @@ pub(crate) fn prepare(
     {
         for (name, value) in params.as_object().context("params must be an object")? {
             ensure!(
-                name != "action" && !obj.contains_key(name),
+                name != "action" && !name.starts_with('_') && !obj.contains_key(name),
                 "duplicate browser argument"
             );
             obj.insert(name.clone(), value.clone());

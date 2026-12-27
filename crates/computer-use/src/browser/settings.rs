@@ -1,7 +1,7 @@
 //! Network and storage effects are scoped to a page or its browser
 //! context. An extension session cannot export a user's entire profile
 //! or manipulate another origin through an unselected browser target.
-use super::{Page, actions::text};
+use super::{Browser, Page, actions::text};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -20,31 +20,37 @@ pub(super) struct Settings {
 /// Supply a local blank response even if the site's server is unavailable.
 /// This guard also closes the hidden target when a restore is cancelled.
 struct StorageDocument<'a> {
-    page: Page<'a>,
+    browser: &'a Browser,
     native: String,
 }
 
 impl Drop for StorageDocument<'_> {
     fn drop(&mut self) {
-        self.page
-            .browser
+        self.browser
             .wire
             .release("", "Target.closeTarget", json!({"targetId":self.native}));
     }
 }
 
-impl<'a> Page<'a> {
-    async fn storage_document(&self, origin: &str) -> Result<StorageDocument<'a>> {
-        let wire = &self.browser.wire;
-        let info = self
-            .context_command(
-                "Target.createTarget",
-                json!({"url":"about:blank","background":true,"hidden":true}),
-            )
-            .await?;
+impl Browser {
+    async fn storage_document(
+        &self,
+        context: &str,
+        origin: Option<&str>,
+    ) -> Result<(StorageDocument<'_>, Page<'_>)> {
+        ensure!(
+            self.extension.is_none(),
+            "browser-wide state unavailable through an extension"
+        );
+        let wire = &self.wire;
+        let mut params = json!({"url":"about:blank","background":true,"hidden":true});
+        if !context.is_empty() {
+            params["browserContextId"] = json!(context)
+        }
+        let info = wire.call("", "Target.createTarget", params).await?;
         let native = text(&info, "targetId")?.to_owned();
-        let mut doc = StorageDocument {
-            page: self.clone(),
+        let doc = StorageDocument {
+            browser: self,
             native,
         };
         // Chromium represents a hidden target as "other" on some
@@ -84,29 +90,44 @@ impl<'a> Page<'a> {
                 s.journal.forget(&t.info.id);
             }
         });
-        doc.page = self.browser.page(Some(&id))?;
-        doc.page.call("Page.enable", json!({})).await?;
-        doc.page
-            .call("Page.setLifecycleEventsEnabled", json!({"enabled":true}))
+        let page = self.page(Some(&id))?;
+        let Some(origin) = origin else {
+            return Ok((doc, page));
+        };
+        page.call("Page.enable", json!({})).await?;
+        page.call("Page.setLifecycleEventsEnabled", json!({"enabled":true}))
             .await?;
-        doc.page
-            .call("Network.setBypassServiceWorker", json!({"bypass":true}))
+        page.call("Network.setBypassServiceWorker", json!({"bypass":true}))
             .await?;
-        doc.page
-            .call("Network.setCacheDisabled", json!({"cacheDisabled":true}))
+        page.call("Network.setCacheDisabled", json!({"cacheDisabled":true}))
             .await?;
-        doc.page
-            .call(
-                "Fetch.enable",
-                json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}]}),
-            )
-            .await?;
-        doc.page.goto(&format!("{origin}/")).await?;
+        page.call(
+            "Fetch.enable",
+            json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}]}),
+        )
+        .await?;
+        page.goto(&format!("{origin}/")).await?;
         ensure!(
-            doc.page.evaluate("location.origin").await? == origin,
+            page.evaluate("location.origin").await? == origin,
             "storage document has an unexpected origin"
         );
-        Ok(doc)
+        Ok((doc, page))
+    }
+
+    /// Context methods do not select or create a visible page. Chrome
+    /// needs a target for some storage calls even before the first tab.
+    pub(super) async fn context_storage(
+        &self,
+        tab: &str,
+        action: &str,
+        p: &Value,
+    ) -> Result<Value> {
+        let context = self.setting_context(tab, p)?;
+        if let Some(t) = self.tabs().into_iter().find(|t| t.context == context) {
+            return self.page(Some(&t.id))?.settings(action, p).await;
+        }
+        let (_guard, page) = self.storage_document(&context, None).await?;
+        page.settings(action, p).await
     }
 }
 
@@ -233,6 +254,7 @@ impl Page<'_> {
                 .iter()
                 .filter(|t| {
                     t.info.context == context
+                        && !t.storage_document
                         && t.info.kind == "page"
                         && (self.browser.extension.is_none() || t.session == self.session)
                 })
@@ -321,8 +343,11 @@ impl Page<'_> {
             let page = if let Some(page) = pages.get(origin) {
                 page
             } else {
-                doc = self.storage_document(origin).await?;
-                &doc.page
+                doc = self
+                    .browser
+                    .storage_document(&context, Some(origin))
+                    .await?;
+                &doc.1
             };
             let session = if pages.contains_key(origin) {
                 entry["sessionStorage"].clone()

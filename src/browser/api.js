@@ -90,7 +90,7 @@ function __browserAPI(host) {
                 handlers.set(rule.id,{match,fn,owner,invoke:async item=>{
                     const req=__chTraffic(pages.get(item.tab)?.page??owner,raw)(item.request).request
                     const answer=(decision,options)=>raw("route-answer",{ticket:item.ticket,decision,options})
-                    return __chRoute(fn,req,answer,typeof match==="function"?match:null)
+                    return __chRoute(fn,req,answer,typeof match==="function"?match:null,owner.request)
                 }})
             }
             owner.unroute=async(match,fn)=>{
@@ -143,8 +143,11 @@ function __browserAPI(host) {
                 setDefaultTimeout(ms) { options.timeout=ms },
                 setDefaultNavigationTimeout(ms) { options.navigationTimeout=ms },
                 async _run(action, params={}) {
-                    const page=ctx.pages()[0] || await ctx.newPage()
-                    return page._run(action,params)
+                    if(closed)throw new Error("Browser context was closed")
+                    if(!members().length)await api.info()
+                    const page=ctx.pages()[0]
+                    if(page)return page._run(action,params)
+                    return wide(action,params)
                 },
                 cookies:urls=>ctx._run("cookie-list", urls===undefined?{}:{urls:list(urls)}),
                 addCookies:cookies=>ctx._run("cookie-add",{cookies}),
@@ -159,6 +162,7 @@ function __browserAPI(host) {
                 addInitScript:(fn,arg)=>wide("add-init-script",{code:init(fn,arg)}),
                 _options:options
             }
+            ctx.request=__chRequestContext(wide,ctx)
             routing(ctx,wide)
             ctx.setHTTPCredentials=credentials=>wide("set-http-credentials",{credentials})
             ctx._events=__chEmitter(ctx,wide,async row=>{
@@ -270,6 +274,7 @@ function __browserAPI(host) {
             }
             const page={
                 ...lookup([]), _run:run, context:()=>context(state.ctx), id:()=>state.tab,
+                get request(){return page.context().request},
                 goto:(url,opts)=>navigate("goto",{...opts,url}),
                 title:()=>run("title"),url:()=>state.url, currentURL:()=>run("url"),
                 content:()=>run("content"),setContent:(html,opts)=>run("set-content",{...opts,html}),
@@ -391,7 +396,7 @@ function __browserAPI(host) {
         launch:(options={})=>session(options.session || "launch-"+(++nextSession)).open({...options,browser})
     })
     const browser=session()
-    return {browser,page:browser.page(),chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit"),expect:__chExpect}
+    return {browser,page:browser.page(),request:__chRequestFactory(host),chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit"),expect:__chExpect}
 }
 
 // Auto-retry the observation, never the user's preceding action. A failed
@@ -424,6 +429,7 @@ function __chExpect(actual, message) {
             toMatchObject:v=>verify(Object.keys(v).every(k=>same(actual[k],v[k])),"toMatchObject"),
             toThrow:expected=>{let thrown;try{actual()}catch(e){thrown=e}verify(thrown!==undefined && (!expected||(expected instanceof RegExp?expected.test(thrown.message):String(thrown.message).includes(expected))),"toThrow")}
         }
+        if(actual && typeof actual.ok==="function")result.toBeOK=async()=>verify(actual.ok(),"toBeOK")
         if (actual && actual._run) {
             async function retry(test,name,opts={}) {
                 const timeout = opts.timeout ?? 5000

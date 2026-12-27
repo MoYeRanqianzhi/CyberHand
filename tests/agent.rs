@@ -5929,9 +5929,13 @@ async fn harness_browser_tools_workflows_and_workspace_are_isolated() -> Result<
             try{await page.locator("input").setInputFiles("../unapproved")}catch(e){protectedPath=true}
             const title="Separate"
             const h=workflow(async w=>{
+                const client=await w.request.newContext({baseURL:args.origin})
+                const response=await client.post("/job",{data:{title}})
+                const value=await response.json()
+                await client.dispose()
                 await w.browser.open({preset:"test"})
                 await w.page.route("http://127.0.0.1:49194/**", async route=>{
-                    await route.fulfill({contentType:"text/html",body:"<title>"+title+"</title>"})
+                    await route.fulfill({contentType:"text/html",body:"<title>"+value.title+"</title>"})
                 })
                 await w.page.goto("http://127.0.0.1:49194/workflow")
                 return [await w.page.title(), w.browser.id()]
@@ -5941,7 +5945,14 @@ async fn harness_browser_tools_workflows_and_workspace_are_isolated() -> Result<
             await page.screenshot({path:"proof.png"})
             return [read,protectedPath,inner[0],inner[1]!==sessions[0].browserId,sessions.length,await page.title()]
         "#;
-        next.calls(&[("run", json!({"code":code}))]).await?;
+        let origin = format!("http://{}", peer.server.local_addr()?);
+        next.calls(&[("run", json!({"code":code,"args":{"origin":origin}}))])
+            .await?;
+        let job = peer.request().await?;
+        assert_eq!(job.path, "/job");
+        assert_eq!(job.body, json!({"title":"Separate"}));
+        assert!(!job.headers.contains("authorization:"));
+        job.answer(json!({"title":"Separate"})).await?;
         let parent = peer.request().await?;
         let result = parent.last()?;
         assert_eq!(

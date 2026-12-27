@@ -1,0 +1,225 @@
+//! API contexts and response bodies belong to one controller and one
+//! interpreter invocation. Returning a short opaque handle keeps large
+//! payloads out of the script heap until a body is explicitly requested.
+use super::{Controller, Instance, Pool};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use cyberhand_computer_use::browser::{ApiRequestContext, ApiResponse};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, rc::Rc};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(Default)]
+pub(super) struct Requests {
+    clients: BTreeMap<Uuid, Rc<Mutex<ApiRequestContext>>>,
+    responses: BTreeMap<Uuid, (Option<Uuid>, ApiResponse)>,
+}
+
+pub(super) type Store = BTreeMap<(String, Uuid), Requests>;
+
+fn id(value: &Value) -> Result<Uuid> {
+    Ok(Uuid::parse_str(
+        value.as_str().context("expected API handle")?,
+    )?)
+}
+
+fn key(owner: &Controller, p: &Value) -> Result<(String, Uuid)> {
+    Ok((owner.key.clone(), id(&p["_script"])?))
+}
+
+impl Requests {
+    fn retain_response(&mut self, client: Option<Uuid>, response: ApiResponse) -> Result<Value> {
+        let bytes = self
+            .responses
+            .values()
+            .map(|(_, r)| r.body.len())
+            .sum::<usize>();
+        ensure!(
+            self.responses.len() < 256 && bytes + response.body.len() <= 32 << 20,
+            "dispose earlier responses before requesting more data"
+        );
+        let handle = Uuid::new_v4();
+        let mut data = response.metadata();
+        data["responseId"] = json!(handle.to_string());
+        self.responses.insert(handle, (client, response));
+        Ok(data)
+    }
+
+    fn operate(&mut self, action: &str, p: &Value) -> Result<Value> {
+        match action {
+            "api-new" => {
+                ensure!(
+                    self.clients.len() < 32,
+                    "dispose earlier API contexts first"
+                );
+                let handle = Uuid::new_v4();
+                let client = ApiRequestContext::new(p["options"].clone())?;
+                self.clients.insert(handle, Rc::new(Mutex::new(client)));
+                Ok(json!(handle.to_string()))
+            }
+            "api-dispose" => {
+                let client = id(&p["requestContext"])?;
+                self.clients.remove(&client);
+                self.responses
+                    .retain(|_, (owner, _)| *owner != Some(client));
+                Ok(Value::Null)
+            }
+            "api-response-dispose" => {
+                self.responses.remove(&id(&p["responseId"])?);
+                Ok(Value::Null)
+            }
+            "api-read" => {
+                let (_, r) = self
+                    .responses
+                    .get(&id(&p["responseId"])?)
+                    .context("API response disposed")?;
+                let pos = p["offset"].as_u64().unwrap_or_default();
+                ensure!(pos <= r.body.len() as u64, "invalid API response offset");
+                let start = pos as usize;
+                Ok(
+                    json!({"base64":STANDARD.encode(&r.body[start..(start+(192<<10)).min(r.body.len())])}),
+                )
+            }
+            _ => bail!("unknown API request command"),
+        }
+    }
+}
+
+impl Pool {
+    pub(super) async fn api(&self, owner: &Controller, p: &Value, action: &str) -> Result<Value> {
+        let key = key(owner, p)?;
+        let context = p.get("requestContext").map(id).transpose()?;
+        let result = if let Some(handle) = context
+            .filter(|_| !matches!(action, "api-dispose" | "api-read" | "api-response-dispose"))
+        {
+            let entry = self
+                .2
+                .borrow()
+                .get(&key)
+                .and_then(|m| m.clients.get(&handle))
+                .cloned()
+                .context("API context disposed")?;
+            let mut client = entry.lock().await;
+            let opts = &p["options"];
+            match action {
+                "api-fetch" => {
+                    let response = client
+                        .fetch(p["url"].as_str().context("expected request URL")?, opts)
+                        .await?;
+                    let mut store = self.2.borrow_mut();
+                    let run = store.get_mut(&key).context("API context disposed")?;
+                    ensure!(run.clients.contains_key(&handle), "API context disposed");
+                    run.retain_response(Some(handle), response)?
+                }
+                "api-cookies" => json!(client.cookies(opts)?),
+                "api-add-cookies" => {
+                    client
+                        .add_cookies(opts["cookies"].as_array().context("expected cookie list")?)?;
+                    Value::Null
+                }
+                "api-clear-cookies" => {
+                    client.clear_cookies(opts);
+                    Value::Null
+                }
+                "api-storage-state" => client.storage_state()?,
+                _ => bail!("unknown API command"),
+            }
+        } else {
+            let mut store = self.2.borrow_mut();
+            ensure!(
+                store.len() < 128 || store.contains_key(&key),
+                "too many request clients"
+            );
+            store.entry(key).or_default().operate(action, p)?
+        };
+        Ok(json!({"result":result,"controller":owner.label}))
+    }
+
+    pub(super) async fn browser_fetch(
+        &self,
+        owner: &Controller,
+        entry: &Instance,
+        p: &mut Value,
+    ) -> Result<Value> {
+        let key = key(owner, p)?;
+        let tab = p["tab"]
+            .as_str()
+            .unwrap_or(entry.browser.selected())
+            .to_owned();
+        let context = p["context"].as_str().map(str::to_owned);
+        let name = context
+            .as_deref()
+            .or_else(|| entry.browser.context_name(&tab));
+        let profile = name
+            .and_then(|n| entry.contexts.get(n))
+            .unwrap_or(&entry.profile);
+        ensure!(
+            profile.launch.proxy.is_none(),
+            "API requests cannot bypass a configured browser proxy"
+        );
+        profile.resolve_url(p)?;
+        let response = entry
+            .browser
+            .fetch(
+                Some(&tab),
+                context.as_deref(),
+                p["url"].as_str().context("expected request URL")?,
+                &p["options"],
+            )
+            .await?;
+        let mut store = self.2.borrow_mut();
+        ensure!(
+            store.len() < 128 || store.contains_key(&key),
+            "too many request clients"
+        );
+        let result = store
+            .entry(key)
+            .or_default()
+            .retain_response(None, response)?;
+        Ok(json!({"browserId":entry.browser.id(),"tab":tab,"result":result}))
+    }
+
+    /// Keep a fetched body in Rust when a route only edits its status
+    /// or headers. Replacing the body invalidates the original encoding
+    /// and length. Repeated Set-Cookie fields must not be comma-joined.
+    pub(super) fn response_for_route(&self, owner: &Controller, p: &mut Value) -> Result<()> {
+        let key = key(owner, p)?;
+        let opts = &mut p["options"];
+        let handle = id(&opts["responseId"])?;
+        let store = self.2.borrow();
+        let (_, r) = store
+            .get(&key)
+            .and_then(|m| m.responses.get(&handle))
+            .context("API response disposed")?;
+        if opts.get("status").is_none() {
+            opts["status"] = json!(r.status)
+        }
+        if !["body", "bodyBase64", "json"]
+            .iter()
+            .any(|k| opts.get(k).is_some())
+        {
+            opts["bodyBase64"] = json!(STANDARD.encode(&r.body));
+        }
+        if opts.get("headers").is_none() {
+            let fields = r
+                .headers
+                .iter()
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "content-length"
+                            | "content-encoding"
+                            | "transfer-encoding"
+                            | "connection"
+                            | "keep-alive"
+                            | "upgrade"
+                    )
+                })
+                .map(|(name, value)| json!({"name":name,"value":value}))
+                .collect::<Vec<_>>();
+            opts["headers"] = json!(fields);
+        }
+        Ok(())
+    }
+}

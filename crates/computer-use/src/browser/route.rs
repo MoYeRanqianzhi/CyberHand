@@ -236,7 +236,7 @@ fn replace(headers: &mut Vec<Value>, value: Value) {
     headers.push(value);
 }
 
-fn origin(s: &str) -> Result<Url> {
+pub(super) fn origin(s: &str) -> Result<Url> {
     let url = Url::parse(s)?;
     ensure!(
         matches!(url.scheme(), "http" | "https")
@@ -725,6 +725,17 @@ impl Routes {
         self.rules.retain(|r| !r.wide);
         self.rules.splice(0..0, from.rules.iter().cloned());
         self.inherited_credentials.clone_from(&from.credentials);
+    }
+
+    pub fn api_credentials(&self) -> Value {
+        let Some(c) = self.credentials().filter(|c| !c.proxy) else {
+            return Value::Null;
+        };
+        let mut value = json!({"username":c.username,"password":c.password});
+        if let Some(origin) = &c.origin {
+            value["origin"] = json!(origin)
+        }
+        value
     }
 
     fn credentials(&self) -> Option<&Credentials> {

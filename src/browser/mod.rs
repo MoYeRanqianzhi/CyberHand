@@ -20,6 +20,7 @@ pub(crate) mod host;
 pub(crate) mod ipc;
 pub(crate) mod mcp;
 mod profile;
+mod request;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Controller {
@@ -95,7 +96,11 @@ type Slot = Rc<Mutex<Option<Instance>>>;
 type Entries = BTreeMap<(String, String), Slot>;
 
 #[derive(Default, Clone)]
-pub(crate) struct Pool(Rc<RefCell<Entries>>, Option<host::Directory>);
+pub(crate) struct Pool(
+    Rc<RefCell<Entries>>,
+    Option<host::Directory>,
+    Rc<RefCell<request::Store>>,
+);
 
 fn session_name(p: &Value) -> Result<&str> {
     let name = p
@@ -125,6 +130,7 @@ impl Instance {
 
 impl Pool {
     pub async fn release_all(&self, owner: &Controller) {
+        self.2.borrow_mut().retain(|(id, _), _| id != &owner.key);
         let names: Vec<_> = self
             .0
             .borrow()
@@ -151,6 +157,9 @@ impl Pool {
     }
 
     pub async fn release_run(&self, owner: &Controller, name: &str, run: Option<uuid::Uuid>) {
+        if let Some(id) = run {
+            self.2.borrow_mut().remove(&(owner.key.clone(), id));
+        }
         let slot = self
             .0
             .borrow()
@@ -273,6 +282,17 @@ impl Pool {
                 "file transfer requires explicit host authorization"
             );
         }
+        if action.starts_with("api-")
+            && (action != "api-fetch" || p.get("requestContext").is_some())
+        {
+            return Box::pin(self.api(owner, &p, &action)).await;
+        }
+        if action == "route-answer"
+            && p["decision"] == "fulfill"
+            && p["options"].get("responseId").is_some()
+        {
+            self.response_for_route(owner, &mut p)?;
+        }
         if action == "list" {
             return Ok(self.list(owner, access == Access::Direct && p["all"] == true));
         }
@@ -330,7 +350,7 @@ impl Pool {
             };
             let initial=async {
                 profile.configure(&mut browser,None).await?;
-                profile.seed(&mut browser).await?;
+                profile.seed(&mut browser,false).await?;
                 if p.get("url").is_some() {
                     profile.resolve_url(&mut p)?;
                     Box::pin(browser.execute(json!({"action":"goto","url":p["url"],"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))).await?;
@@ -396,7 +416,10 @@ impl Pool {
                 if let Some(rx)=&mut stop {let _=rx.wait_for(|v|*v).await;}
                 else{std::future::pending::<()>().await;}
             }=>Err(anyhow::anyhow!("browser stopped by user")),
-            value=Box::pin(entry.perform(&action,p))=>value,
+            value=async{
+                if action=="api-fetch"{Box::pin(self.browser_fetch(owner,entry,&mut p)).await}
+                else{Box::pin(entry.perform(&action,p)).await}
+            }=>value,
         };
         entry.last = Instant::now();
         let mut result = response?;
@@ -454,7 +477,7 @@ impl Instance {
                     if !self.contexts.contains_key(&name) && (first || self.attached) {
                         profile.configure(&mut self.browser,(!name.is_empty()).then_some(name.as_str())).await?;
                     }
-                    if first {profile.seed(&mut self.browser).await?;}
+                    if first {profile.seed(&mut self.browser,self.contexts.contains_key(&name)).await?;}
                     self.initialized.insert(name);
                     if let Some(url)=url{
                         Box::pin(self.browser.execute(json!({"action":"goto","url":url,"tab":id,"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))).await?;

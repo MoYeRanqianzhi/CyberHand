@@ -1,0 +1,579 @@
+//! HTTP API clients use a bounded Rust transport. No script is evaluated
+//! in a web origin, so a page cannot replace fetch, read API credentials,
+//! or recursively intercept a request made by its own route callback.
+use super::{
+    Browser,
+    actions::text,
+    cookies::{self, Jar},
+    route::origin,
+};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    HeaderMap, Method, Request, StatusCode,
+    body::Bytes,
+    header::{self, HeaderName, HeaderValue},
+};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioTimer},
+};
+use serde_json::{Value, json};
+use std::{io::Read, time::Duration};
+use url::Url;
+use uuid::Uuid;
+
+const MAX_BODY: usize = 16 << 20;
+pub(super) type Transport = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+fn transport() -> Transport {
+    // Use the same statically linked provider as the browser WebSocket.
+    // Selecting it explicitly avoids changing a host application’s global
+    // TLS configuration when it has installed another provider.
+    #[allow(
+        deprecated,
+        reason = "ring is the provider bundled by both browser transports"
+    )]
+    let connector = HttpsConnectorBuilder::new()
+        .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
+        .expect("ring supports the default TLS versions")
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(4)
+        .retry_canceled_requests(false)
+        .build(connector)
+}
+
+/// A response owns its decompressed bytes. Repeated fields such as
+/// Set-Cookie remain separate and in wire order.
+#[derive(Debug)]
+pub struct ApiResponse {
+    pub url: Url,
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl ApiResponse {
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+    pub fn metadata(&self) -> Value {
+        json!({"url":self.url.as_str(),"status":self.status,"statusText":self.status_text,
+            "headers":self.headers.iter().map(|(name,value)|json!({"name":name,"value":value})).collect::<Vec<_>>(),
+            "size":self.body.len()})
+    }
+}
+
+/// An independent API client with an isolated cookie jar. Create a new
+/// client from storage state to start another copy of a login session.
+/// No browser executable or resident service is needed.
+pub struct ApiRequestContext {
+    client: Transport,
+    options: Value,
+    base: Option<Url>,
+    jar: Jar,
+    origins: Value,
+}
+
+fn scalar(v: &Value) -> Result<String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Bool(_) | Value::Number(_) => Ok(v.to_string()),
+        _ => bail!("expected a string, number or boolean"),
+    }
+}
+
+fn pairs(value: &Value) -> Result<String> {
+    if let Some(raw) = value.as_str() {
+        return Ok(raw.trim_start_matches('?').to_owned());
+    }
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in value.as_object().context("expected form fields")? {
+        for field in v
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or(std::slice::from_ref(v))
+        {
+            query.append_pair(k, &scalar(field)?);
+        }
+    }
+    Ok(query.finish())
+}
+
+fn fields(headers: &mut HeaderMap, v: &Value) -> Result<()> {
+    for h in super::route::headers(v)? {
+        let name = HeaderName::from_bytes(text(&h, "name")?.as_bytes())?;
+        ensure!(
+            !matches!(
+                name,
+                header::HOST
+                    | header::TRANSFER_ENCODING
+                    | header::UPGRADE
+                    | header::CONNECTION
+                    | header::PROXY_AUTHORIZATION
+                    | header::PROXY_AUTHENTICATE
+                    | header::TRAILER
+            ),
+            "unsupported transport header {name}"
+        );
+        if name != header::CONTENT_LENGTH && name != header::ACCEPT_ENCODING {
+            headers.insert(name, HeaderValue::from_str(text(&h, "value")?)?);
+        }
+    }
+    Ok(())
+}
+
+fn quote(field: &str) -> Result<String> {
+    ensure!(
+        !field.chars().any(char::is_control),
+        "invalid multipart field"
+    );
+    Ok(field.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn payload(options: &Value, headers: &mut HeaderMap) -> Result<Bytes> {
+    let fields = ["data", "dataBase64", "form", "multipart"];
+    ensure!(
+        fields.iter().filter(|k| options.get(k).is_some()).count() <= 1,
+        "choose one request body"
+    );
+    let (bytes, mime) = if let Some(data) = options.get("data") {
+        if let Some(v) = data.as_str() {
+            let json = headers
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+            let bytes = if json && serde_json::from_str::<Value>(v).is_err() {
+                serde_json::to_vec(v)?
+            } else {
+                v.as_bytes().to_vec()
+            };
+            (bytes, "application/octet-stream".into())
+        } else {
+            (serde_json::to_vec(data)?, "application/json".into())
+        }
+    } else if let Some(data) = options.get("dataBase64") {
+        (
+            STANDARD.decode(data.as_str().context("expected base64 data")?)?,
+            "application/octet-stream".into(),
+        )
+    } else if let Some(form) = options.get("form") {
+        (
+            pairs(form)?.into_bytes(),
+            "application/x-www-form-urlencoded".into(),
+        )
+    } else if let Some(parts) = options.get("multipart") {
+        let boundary = format!("----CyberHand{}", Uuid::new_v4().simple());
+        let mut bytes = Vec::new();
+        for (key, part) in parts.as_object().context("expected multipart fields")? {
+            for value in part
+                .as_array()
+                .map(|v| v.as_slice())
+                .unwrap_or(std::slice::from_ref(part))
+            {
+                bytes.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"",
+                        quote(key)?
+                    )
+                    .as_bytes(),
+                );
+                if value.is_object() {
+                    let name = quote(text(value, "name")?)?;
+                    let mime = value["mimeType"]
+                        .as_str()
+                        .unwrap_or("application/octet-stream");
+                    HeaderValue::from_str(mime)?;
+                    bytes.extend_from_slice(
+                        format!("; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes(),
+                    );
+                    bytes.extend_from_slice(&STANDARD.decode(text(value, "base64")?)?);
+                } else {
+                    bytes.extend_from_slice(b"\r\n\r\n");
+                    bytes.extend_from_slice(scalar(value)?.as_bytes());
+                }
+                bytes.extend_from_slice(b"\r\n");
+                ensure!(bytes.len() <= MAX_BODY, "multipart body too large");
+            }
+        }
+        bytes.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        (bytes, format!("multipart/form-data; boundary={boundary}"))
+    } else {
+        return Ok(Bytes::new());
+    };
+    ensure!(bytes.len() <= MAX_BODY, "request body too large");
+    headers
+        .entry(header::CONTENT_TYPE)
+        .or_insert(HeaderValue::from_str(&mime)?);
+    Ok(bytes.into())
+}
+
+fn decode(input: Vec<u8>, encoding: &str) -> Result<Vec<u8>> {
+    if input.is_empty() {
+        return Ok(input);
+    }
+    let decoder: Box<dyn Read + '_> = match encoding.trim().to_ascii_lowercase().as_str() {
+        "" | "identity" => return Ok(input),
+        "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(&input[..])),
+        "deflate" => Box::new(flate2::read::ZlibDecoder::new(&input[..])),
+        _ => bail!("unsupported response content encoding"),
+    };
+    let mut out = Vec::new();
+    decoder.take(MAX_BODY as u64 + 1).read_to_end(&mut out)?;
+    ensure!(out.len() <= MAX_BODY, "decoded API response too large");
+    Ok(out)
+}
+
+impl ApiRequestContext {
+    pub fn new(options: Value) -> Result<Self> {
+        let base = options
+            .get("baseURL")
+            .map(|v| origin(v.as_str().context("invalid baseURL")?))
+            .transpose()?;
+        ensure!(
+            options.get("proxy").is_none(),
+            "an API request proxy is not configured for this transport"
+        );
+        let mut jar = Jar::default();
+        let mut origins = json!([]);
+        if let Some(state) = options.get("storageState") {
+            jar.add(
+                state["cookies"]
+                    .as_array()
+                    .context("expected cookie storage state")?,
+            )?;
+            if let Some(rows) = state.get("origins") {
+                ensure!(rows.is_array(), "expected origins");
+                origins = rows.clone()
+            }
+        }
+        Ok(Self {
+            client: transport(),
+            options,
+            base,
+            jar,
+            origins,
+        })
+    }
+    pub fn add_cookies(&mut self, cookies: &[Value]) -> Result<()> {
+        self.jar.add(cookies)
+    }
+    pub fn clear_cookies(&mut self, filter: &Value) {
+        self.jar.clear(filter)
+    }
+    pub fn cookies(&self, query: &Value) -> Result<Vec<Value>> {
+        self.jar.list(query)
+    }
+    pub fn storage_state(&self) -> Result<Value> {
+        Ok(json!({"cookies":self.jar.list(&Value::Null)?,"origins":self.origins}))
+    }
+    /// Send an HTTP(S) request. The timeout covers DNS, headers, all
+    /// redirects and the response body. An interrupted future owns no
+    /// background retry loop.
+    pub async fn fetch(&mut self, url: &str, options: &Value) -> Result<ApiResponse> {
+        self.fetch_with(url, options, None).await
+    }
+
+    async fn fetch_with(
+        &mut self,
+        raw: &str,
+        options: &Value,
+        shared: Option<(&Browser, &str)>,
+    ) -> Result<ApiResponse> {
+        let timeout = options
+            .get("timeout")
+            .or_else(|| self.options.get("timeout"))
+            .map(|v| v.as_u64().context("expected timeout in milliseconds"))
+            .transpose()?
+            .unwrap_or(30000);
+        let task = Box::pin(self.send(raw, options, shared));
+        if timeout == 0 {
+            return task.await;
+        }
+        tokio::time::timeout(Duration::from_millis(timeout.min(300_000)), task)
+            .await
+            .context("API request timed out")?
+    }
+
+    async fn send(
+        &mut self,
+        raw: &str,
+        options: &Value,
+        shared: Option<(&Browser, &str)>,
+    ) -> Result<ApiResponse> {
+        let base = self.base.as_ref().map(|u| u.join(raw)).transpose()?;
+        let mut url = origin(base.as_ref().map(|u| u.as_str()).unwrap_or(raw))?;
+        url.set_fragment(None);
+        if let Some(params) = options.get("params") {
+            let query = pairs(params)?;
+            if !query.is_empty() {
+                let q = url
+                    .query()
+                    .map(|value| format!("{value}&{query}"))
+                    .unwrap_or(query);
+                url.set_query(Some(&q));
+            }
+        }
+        let opt = |key: &str| options.get(key).unwrap_or(&self.options[key]);
+        let number = |key: &str, default: u64| -> Result<u64> {
+            let n = opt(key);
+            if n.is_null() {
+                Ok(default)
+            } else {
+                n.as_u64().with_context(|| format!("invalid {key}"))
+            }
+        };
+        let redirects = number("maxRedirects", 20)?;
+        let retries = number("maxRetries", 0)?;
+        ensure!(
+            redirects <= 100 && retries <= 20,
+            "redirect or retry limit exceeded"
+        );
+        ensure!(
+            opt("ignoreHTTPSErrors") != true,
+            "HTTPS certificate checks are enabled for API requests"
+        );
+        let mut method = Method::from_bytes(
+            options["method"]
+                .as_str()
+                .unwrap_or("GET")
+                .to_ascii_uppercase()
+                .as_bytes(),
+        )?;
+        ensure!(
+            !matches!(method, Method::CONNECT | Method::TRACE),
+            "unsupported HTTP method"
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::USER_AGENT,
+            HeaderValue::from_str(self.options["userAgent"].as_str().unwrap_or("CyberHand"))?,
+        );
+        headers.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, deflate"),
+        );
+        fields(&mut headers, &self.options["extraHTTPHeaders"])?;
+        fields(&mut headers, &options["headers"])?;
+        let mut body = payload(options, &mut headers)?;
+        let credentials = &self.options["httpCredentials"];
+        let auth_origin = match credentials.get("origin") {
+            Some(value) => origin(value.as_str().context("expected credential origin")?)?.origin(),
+            None => url.origin(),
+        };
+        let mut auth_sent = false;
+        let mut challenges = false;
+        let mut hops = 0;
+        let mut attempts = 0;
+        loop {
+            let mut request = Request::builder()
+                .method(method.clone())
+                .uri(url.as_str())
+                .body(Full::new(body.clone()))?;
+            let fields = request.headers_mut();
+            fields.clone_from(&headers);
+            if !fields.contains_key(header::COOKIE) {
+                let value = if let Some((browser, id)) = shared {
+                    let mut args = json!({});
+                    if !id.is_empty() {
+                        args["browserContextId"] = json!(id)
+                    }
+                    let data = browser.wire.call("", "Storage.getCookies", args).await?;
+                    cookies::header(
+                        data["cookies"]
+                            .as_array()
+                            .context("invalid browser cookies")?,
+                        &url,
+                    )
+                } else {
+                    self.jar.request_header(&url)
+                };
+                if !value.is_empty() {
+                    fields.insert(header::COOKIE, HeaderValue::from_str(&value)?);
+                }
+            }
+            if credentials.is_object()
+                && auth_origin == url.origin()
+                && !fields.contains_key(header::AUTHORIZATION)
+                && (challenges || credentials["send"] == "always")
+            {
+                let auth = STANDARD.encode(format!(
+                    "{}:{}",
+                    text(credentials, "username")?,
+                    text(credentials, "password")?
+                ));
+                fields.insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Basic {auth}"))?,
+                );
+                auth_sent = true;
+            }
+            let response = match self.client.request(request).await {
+                Ok(r) => r,
+                Err(error) => {
+                    let err = anyhow::Error::new(error);
+                    if attempts < retries
+                        && err.chain().any(|e| {
+                            e.downcast_ref::<std::io::Error>()
+                                .is_some_and(|v| v.kind() == std::io::ErrorKind::ConnectionReset)
+                        })
+                    {
+                        attempts += 1;
+                        tokio::time::sleep(Duration::from_millis(50 << attempts.min(5))).await;
+                        continue;
+                    }
+                    return Err(err.context("HTTP request failed"));
+                }
+            };
+            let status = response.status();
+            let fields = response.headers();
+            let cookies = fields
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| cookies::from_header(&url, v.to_str().ok()?))
+                .collect::<Vec<_>>();
+            if !cookies.is_empty() {
+                if let Some((browser, id)) = shared {
+                    let mut args = json!({"cookies":cookies});
+                    if !id.is_empty() {
+                        args["browserContextId"] = json!(id)
+                    }
+                    browser.wire.call("", "Storage.setCookies", args).await?;
+                } else {
+                    self.jar.add(&cookies)?
+                }
+            }
+            if status == StatusCode::UNAUTHORIZED
+                && credentials.is_object()
+                && auth_origin == url.origin()
+                && !auth_sent
+                && !headers.contains_key(header::AUTHORIZATION)
+                && fields.get_all(header::WWW_AUTHENTICATE).iter().any(|v| {
+                    v.to_str()
+                        .is_ok_and(|s| s.to_ascii_lowercase().starts_with("basic"))
+                })
+            {
+                challenges = true;
+                continue;
+            }
+            if redirects > 0
+                && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+                && let Some(location) = fields.get(header::LOCATION)
+            {
+                ensure!(hops < redirects, "maximum API redirects exceeded");
+                hops += 1;
+                let mut next = origin(url.join(location.to_str()?)?.as_str())?;
+                next.set_fragment(None);
+                if next.origin() != url.origin() {
+                    // A caller may use a custom header as a secret.
+                    // Across origins only ordinary representation headers
+                    // survive. Recompute cookies for the destination.
+                    let mut safe = HeaderMap::new();
+                    for key in [
+                        header::ACCEPT,
+                        header::ACCEPT_ENCODING,
+                        header::ACCEPT_LANGUAGE,
+                        header::USER_AGENT,
+                        header::CONTENT_TYPE,
+                    ] {
+                        if let Some(value) = headers.get(&key) {
+                            safe.insert(key, value.clone());
+                        }
+                    }
+                    headers = safe;
+                    challenges = false;
+                    auth_sent = false;
+                }
+                if (matches!(status.as_u16(), 301 | 302) && method == Method::POST)
+                    || (status.as_u16() == 303 && method != Method::HEAD)
+                {
+                    method = Method::GET;
+                    body = Bytes::new();
+                    headers.remove(header::CONTENT_TYPE);
+                    headers.remove(header::CONTENT_ENCODING);
+                }
+                url = next;
+                continue;
+            }
+            ensure!(
+                opt("failOnStatusCode") != true || (200..400).contains(&status.as_u16()),
+                "HTTP {status}"
+            );
+            let metadata = fields
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string(),
+                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                    )
+                })
+                .collect();
+            let encoding = fields
+                .get(header::CONTENT_ENCODING)
+                .map(|v| v.to_str())
+                .transpose()?
+                .unwrap_or_default()
+                .to_owned();
+            let mut stream = response.into_body();
+            let mut raw = Vec::new();
+            while let Some(chunk) = stream.frame().await {
+                if let Ok(data) = chunk?.into_data() {
+                    ensure!(
+                        raw.len() + data.len() <= MAX_BODY,
+                        "API response exceeds 16 MiB"
+                    );
+                    raw.extend_from_slice(&data);
+                }
+            }
+            return Ok(ApiResponse {
+                url,
+                status: status.as_u16(),
+                status_text: status.canonical_reason().unwrap_or("").into(),
+                headers: metadata,
+                body: decode(raw, &encoding)?,
+            });
+        }
+    }
+}
+
+impl Browser {
+    /// Share the native cookie store of one browser context. An extension
+    /// only grants access to specific tabs, never browser-wide cookie data.
+    pub async fn fetch(
+        &self,
+        tab: Option<&str>,
+        context: Option<&str>,
+        url: &str,
+        options: &Value,
+    ) -> Result<ApiResponse> {
+        ensure!(
+            self.extension.is_none(),
+            "API requests require a browser-wide context"
+        );
+        let id =
+            self.setting_context(tab.unwrap_or(&self.selected), &json!({"context":context}))?;
+        let (client, defaults) = self.wire.state(|s| {
+            let defaults = s.defaults.entry(id.clone()).or_default();
+            (
+                defaults.http.get_or_insert_with(transport).clone(),
+                defaults.request_options(),
+            )
+        });
+        let mut api = ApiRequestContext {
+            client,
+            options: defaults,
+            base: None,
+            jar: Jar::default(),
+            origins: json!([]),
+        };
+        api.fetch_with(url, options, Some((self, &id))).await
+    }
+}

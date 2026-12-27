@@ -1,0 +1,247 @@
+//! HTTP cookie scope is checked for *each* redirect. Browser-backed
+//! requests delegate final storage to the owning browser context. An
+//! independent API client applies the same domain, path and expiry tests.
+use super::actions::text;
+use anyhow::{Context, Result, ensure};
+use cookie::Cookie;
+use serde_json::{Value, json};
+use std::time::{SystemTime, UNIX_EPOCH};
+use url::Url;
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+fn valid_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.parse::<std::net::IpAddr>().is_err()
+            && host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+            && psl::domain(domain.as_bytes()).is_some())
+}
+
+fn default_path(url: &Url) -> &str {
+    url.path()
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or("/")
+}
+
+fn alive(row: &Value) -> bool {
+    row["expires"]
+        .as_f64()
+        .is_none_or(|n| n == -1. || n > now())
+}
+
+fn matches(row: &Value, url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let domain = row["domain"].as_str().unwrap_or_default();
+    let path = row["path"].as_str().unwrap_or("/");
+    let secure = url.scheme() == "https" || matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+    (secure || row["secure"] != true)
+        && (domain == host
+            || domain
+                .strip_prefix('.')
+                .is_some_and(|d| valid_domain(host, d)))
+        && (url.path() == path
+            || url
+                .path()
+                .strip_prefix(path)
+                .is_some_and(|rest| path.ends_with('/') || rest.starts_with('/')))
+        && row.get("partitionKey").is_none()
+}
+
+pub(super) fn header(cookies: &[Value], url: &Url) -> String {
+    let mut selected = cookies
+        .iter()
+        .filter(|c| alive(c) && matches(c, url))
+        .collect::<Vec<_>>();
+    selected.sort_by_key(|c| std::cmp::Reverse(c["path"].as_str().unwrap_or("").len()));
+    selected
+        .into_iter()
+        .filter_map(|c| Some(format!("{}={}", c["name"].as_str()?, c["value"].as_str()?)))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+// Ignore cookies a server has no authority to set, including attempts
+// to set a parent public suffix or a secure prefix over plaintext HTTP.
+pub(super) fn from_header(url: &Url, raw: &str) -> Option<Value> {
+    if raw.len() > 4096 {
+        return None;
+    }
+    let c = Cookie::parse(raw).ok()?;
+    let host = url.host_str()?;
+    let secure = c.secure().unwrap_or(false);
+    let path = c
+        .path()
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or_else(|| default_path(url));
+    let name = c.name();
+    if name.is_empty()
+        || name.chars().any(|c| c.is_control() || c.is_whitespace())
+        || (secure
+            && url.scheme() != "https"
+            && !matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
+        || (name.starts_with("__Secure-") && !secure)
+        || (name.starts_with("__Host-")
+            && (!secure || c.domain().is_some() || c.path() != Some("/")))
+        || (c.same_site() == Some(cookie::SameSite::None) && !secure)
+        || c.partitioned() == Some(true)
+    {
+        return None;
+    }
+    let domain = if let Some(d) = c.domain() {
+        let d = d.to_ascii_lowercase();
+        if d.is_empty() || !valid_domain(host, &d) {
+            return None;
+        }
+        if d.parse::<std::net::IpAddr>().is_ok() || psl::domain(d.as_bytes()).is_none() {
+            d
+        } else {
+            format!(".{d}")
+        }
+    } else {
+        host.to_owned()
+    };
+    let expires = if let Some(age) = c.max_age() {
+        if age.is_positive() {
+            now() + age.whole_seconds().min(400 * 86400) as f64
+        } else {
+            0.
+        }
+    } else {
+        c.expires_datetime()
+            .map(|d| d.unix_timestamp().max(0) as f64)
+            .unwrap_or(-1.)
+    };
+    let mut row = json!({"name":name,"value":c.value(),"path":path,"domain":domain,"secure":secure,
+        "httpOnly":c.http_only().unwrap_or(false),"expires":expires});
+    if let Some(site) = c.same_site() {
+        row["sameSite"] = json!(site.to_string())
+    }
+    Some(row)
+}
+
+#[derive(Default)]
+pub(super) struct Jar(Vec<Value>);
+
+impl Jar {
+    pub fn add(&mut self, cookies: &[Value]) -> Result<()> {
+        let mut batch = Vec::new();
+        for value in cookies {
+            let mut c = value.clone();
+            let name = text(&c, "name")?;
+            let v = text(&c, "value")?;
+            ensure!(
+                !name.is_empty()
+                    && name.len() + v.len() <= 4096
+                    && !name.contains([';', '='])
+                    && !v.contains(';')
+                    && !name.chars().chain(v.chars()).any(char::is_control),
+                "invalid cookie"
+            );
+            if let Some(raw) = c["url"].as_str() {
+                let url = super::route::origin(raw)?;
+                ensure!(c.get("domain").is_none(), "provide cookie url or domain");
+                c.as_object_mut().unwrap().remove("url");
+                c["domain"] = json!(url.host_str());
+                if c.get("path").is_none() {
+                    c["path"] = json!(default_path(&url))
+                }
+                if c.get("secure").is_none() {
+                    c["secure"] = json!(url.scheme() == "https")
+                }
+            }
+            let d = text(&c, "domain")?.to_ascii_lowercase();
+            ensure!(
+                !d.is_empty() && (!d.starts_with('.') || psl::domain(&d.as_bytes()[1..]).is_some()),
+                "invalid cookie domain"
+            );
+            c["domain"] = json!(d);
+            if c.get("path").is_none() {
+                c["path"] = json!("/")
+            }
+            ensure!(text(&c, "path")?.starts_with('/'), "invalid cookie path");
+            batch.push(c);
+        }
+        self.0.retain(alive);
+        for c in batch {
+            self.0.retain(|o| {
+                !["name", "domain", "path", "partitionKey"]
+                    .iter()
+                    .all(|k| o[k] == c[k])
+            });
+            if alive(&c) {
+                if self.0.len() >= 3000 {
+                    self.0.remove(0);
+                }
+                self.0.push(c)
+            }
+        }
+        Ok(())
+    }
+    pub fn clear(&mut self, filter: &Value) {
+        self.0.retain(|c| {
+            ["name", "domain", "path"]
+                .iter()
+                .any(|key| filter.get(key).is_some_and(|v| *v != c[key]))
+        })
+    }
+    pub fn list(&self, p: &Value) -> Result<Vec<Value>> {
+        let urls = if let Some(values) = p.get("urls") {
+            values
+                .as_array()
+                .context("expected cookie URL list")?
+                .iter()
+                .map(|v| super::route::origin(v.as_str().context("expected cookie URL")?))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        Ok(self
+            .0
+            .iter()
+            .filter(|c| alive(c) && (urls.is_empty() || urls.iter().any(|u| matches(c, u))))
+            .cloned()
+            .collect())
+    }
+    pub fn request_header(&self, url: &Url) -> String {
+        header(&self.0, url)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn domains_paths_expiry_and_host_prefixes() -> Result<()> {
+        let u = Url::parse("https://a.example.co.uk/docs/test")?;
+        assert!(from_header(&u, "bad=1; Domain=.co.uk").is_none());
+        assert!(from_header(&u, "bad=1; Domain=other.co.uk").is_none());
+        assert!(from_header(&u, "__Host-key=1; Secure").is_none());
+        let mut jar = Jar::default();
+        jar.add(&[
+            from_header(&u, "key=one").unwrap(),
+            from_header(&u, "key=two; Path=/; Domain=example.co.uk; Secure").unwrap(),
+        ])?;
+        assert_eq!(jar.request_header(&u), "key=one; key=two");
+        assert_eq!(jar.request_header(&u.join("/docstring")?), "key=two");
+        assert_eq!(
+            jar.request_header(&Url::parse("https://b.example.co.uk/docs")?),
+            "key=two"
+        );
+        assert_eq!(
+            jar.request_header(&Url::parse("http://b.example.co.uk/docs")?),
+            ""
+        );
+        jar.add(&[from_header(&u, "key=expired; Max-Age=0").unwrap()])?;
+        assert_eq!(jar.request_header(&u), "key=two");
+        Ok(())
+    }
+}
