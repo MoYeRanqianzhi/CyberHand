@@ -348,6 +348,14 @@ impl Script {
                     ("args", HostValue::from_json(&args)),
                     ("require", HostValue::Undefined),
                 ];
+                if browser {
+                    // Browser sessions can outlive an interpreter. Use
+                    // this value only for names, never for authorization.
+                    globals.push((
+                        "__chRun",
+                        HostValue::from(functions.browser_run.simple().to_string()),
+                    ));
+                }
                 if slots > 0 {
                     globals.push((
                         "__openWorkflow",

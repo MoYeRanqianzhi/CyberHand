@@ -74,8 +74,10 @@ function __browserAPI(host) {
         return {dispose:()=>removal??=raw("remove-init-script",{identifier})}
     }
     const sessions = new Map()
-    let nextContext = 0
-    let nextSession = 0
+    // A previous invocation may still own an unnamed context or browser,
+    // even after a script error. Leave its state available by explicit name.
+    let serial = 0
+    const autoName = type => type+"-"+__chRun+"-"+(++serial)
 
     function session(name) {
         if (sessions.has(name)) return sessions.get(name)
@@ -661,7 +663,7 @@ function __browserAPI(host) {
             async list(){return (await send("list")).sessions},
             async close(){await send("close")},async detach(){await send("detach")},
             async newContext(opts={}) {
-                const key=opts.name || "context-"+(++nextContext)
+                const key=opts.name || autoName("context")
                 const row=await send("context-new",{name:key,options:opts})
                 nativeContexts.set(row.result,key)
                 return context(key,opts)
@@ -680,7 +682,7 @@ function __browserAPI(host) {
     }
     const engine=browser=>({
         name:()=>browser,
-        launch:(options={})=>session(options.session || "launch-"+(++nextSession)).open({...options,browser})
+        launch:(options={})=>session(options.session || autoName("launch")).open({...options,browser})
     })
     const browser=session()
     return {browser,page:browser.page(),request:__chRequestFactory(host),chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit"),expect:__chExpect,selectors}

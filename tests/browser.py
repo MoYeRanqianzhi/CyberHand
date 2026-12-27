@@ -195,6 +195,29 @@ class Page(BaseHTTPRequestHandler):
         pass
 
 
+def check_auto_names(cli, root):
+    """Leave a context and a browser alive across two interpreter runs."""
+    settings = {"presets":{"local":{"executable":os.environ["CH_TEST_BROWSER"],"isolated":True}}}
+    (root/"home").mkdir(exist_ok=True)
+    (root/"home"/"browser.jsonc").write_text(json.dumps(settings),encoding="utf-8")
+    script = """async page=>{
+        const ctx=await browser.newContext()
+        const other=await chromium.launch({preset:"local"})
+        return [ctx.name,other.name,other.id()]
+    }"""
+    first, second = [cli("run-code",script)["result"] for _ in range(2)]
+    assert all(a != b for a,b in zip(first,second)), (first,second)
+    # An explicit name remains exclusive even if an earlier script failed.
+    cli("run-code",'async page=>{await browser.newContext({name:"hold"});throw Error("stop")}',fail=True)
+    duplicate = cli("run-code",'async page=>await browser.newContext({name:"hold"})',fail=True)
+    assert "provide a new context name" in duplicate["error"], duplicate
+    cli("context-close","hold")
+    for context,session,identity in (first,second):
+        cli("context-close",context)
+        cli("-s",session,"close","--browser-id="+identity)
+    print("Fresh context and browser names across runs and explicit collision rejection passed.")
+
+
 def check_browser_root(cli, root, tab):
     """The invoking host alone authorizes browser input and output files."""
     scope=root/"browser-files"
@@ -1376,6 +1399,7 @@ def check(folder, binary, server, engine=None):
         print("Independent API cookies, requests, cross-origin redirect, payloads and disposal passed.")
         open_args = ["open", "/first", "--config=browser.json"]
         a = cli(*open_args, "--webmcp")
+        check_auto_names(cli, root)
         check_coverage(cli, root, a["tab"])
         check_clock(cli, a["tab"])
         check_credentials(cli, root, a["tab"])
