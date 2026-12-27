@@ -157,6 +157,132 @@ class Page(BaseHTTPRequestHandler):
         pass
 
 
+def check_clock(cli, first):
+    """Exercise one timeline across live and future document realms."""
+    assert cli("clock-status")["result"] is None
+    cli("clock-install", "0")
+    cli("clock-install", "0", fail=True)
+    paused = cli("clock-pause-at", "10000")["result"]
+    assert paused["paused"] and paused["timeOrigin"] == 0 and paused["ticks"] == 10000
+    cli("clock-pause-at", "100", fail=True)
+    cli("clock-run-for", "05:78", fail=True)
+    cli("clock-set-system-time", "invalid", fail=True)
+    cli("clock-run-for", "0.5")
+    assert cli("eval", "[Date.now(),performance.now()]")["result"] == [10001, 10001]
+    result = cli("run-code", r"""async page => {
+        const c = page.clock
+        const pending = page.evaluate(async () => {
+            const start = Date.now()
+            await new Promise(r => setTimeout(r, 100))
+            return [start, Date.now()]
+        })
+        await page.context().clock.runFor(100)
+        const pair = await pending
+        const init = await page.addInitScript(() => {
+            window.initCount = (window.initCount || 0) + 1
+            window.initial = [Date.now(), performance.now()]
+            setTimeout(() => window.fired = true, 0)
+        })
+        await c.runFor(5)
+        await page.goto("/first")
+        await page.waitForTimeout(40)
+        const before = await page.evaluate(() => [initial, Date.now(), !!window.fired, initCount])
+        await c.runFor(0)
+        const after = await page.evaluate(() => window.fired)
+        await init.dispose()
+        const second = await page.context().newPage("/second")
+        const opened = page.waitForEvent("popup", {timeout:3500})
+        await page.evaluate(() => {window.open("/popup")})
+        const popup = await opened
+        await popup.waitForLoadState()
+        await page.goto("/recorder")
+        const frame = page.frame("other")
+        await frame.evaluate(() => {window.q=[];setTimeout(() => q.push(Date.now()), 25)})
+        await c.runFor(89)
+        const times = [await page.evaluate(() => Date.now()),
+            await frame.evaluate(() => [Date.now(), performance.now(), q]),
+            await second.evaluate(() => Date.now()), await popup.evaluate(() => Date.now())]
+        await second.close()
+        await popup.close()
+        const other = await browser.newContext()
+        await other.clock.pauseAt("1970-01-01T00:00:05Z")
+        const fresh = await other.newPage("/isolated")
+        await c.fastForward("01:00")
+        const isolated = await fresh.evaluate(() => [Date.now(), performance.now()])
+        await other.close()
+        await page.bringToFront()
+        return [pair, before, after, times, isolated, await page.evaluate(() => Date.now())]
+    }""")["result"]
+    assert result == [[10001, 10101], [[10106, 10106], 10106, False, 1], True,
+                      [10195, [10195, 10195, [10131]], 10195, 10195], [5000, 0], 70195], result
+
+    result = cli("run-code", r"""async page => {
+        const c = page.clock
+        await page.goto("/first")
+        await page.evaluate(() => {
+            window.q = []
+            window.i = setInterval(() => q.push(Date.now()), 50)
+            const skip = setTimeout(() => q.push("cancelled"), 40)
+            clearTimeout(skip)
+            setTimeout(async () => {
+                q.push("outer")
+                await Promise.resolve()
+                setTimeout(() => q.push("inner"), 0)
+            }, 100)
+            const signal = AbortSignal.any([AbortSignal.timeout(120)])
+            signal.onabort = () => q.push(signal.reason.name)
+            requestAnimationFrame(t => q.push(t))
+            requestIdleCallback(() => q.push("idle"))
+        })
+        await c.runFor(100)
+        const at = await page.evaluate(() => q.slice())
+        await c.runFor(25)
+        await c.fastForward(1000)
+        const later = await page.evaluate(() => {clearInterval(i); return q.slice()})
+        await c.setSystemTime(new Date("2024-02-01T00:00:00Z"))
+        const system = await page.evaluate(() => [new Date().toISOString(), performance.now(),
+            new Date(10).getTime(), new Date() instanceof Date, typeof Date(),
+            globalThis.Temporal ? Temporal.Now.plainDateISO("UTC").toString() : null])
+        await c.setFixedTime(200)
+        await page.evaluate(() => {window.n=0; window.i=setInterval(()=>n++,10000)})
+        await c.runFor("02:34:10")
+        const count = await page.evaluate(() => {clearInterval(i);return [n,Date.now()]})
+        const failed = []
+        for (const bad of [NaN, Infinity, -1, "01:00:00:00"]) {
+            try {await c.runFor(bad)} catch (e) {failed.push(true)}
+        }
+        const errors = []
+        page.on("pageerror", e => errors.push(e.message))
+        await page.evaluate(() => {
+            // Chromium may sanitize error details from injected code.
+            // Count native events here and check messages via the page.
+            window.caught=0
+            window.addEventListener("error", () => caught++)
+            setTimeout(()=>{throw Error("first")},10)
+            setTimeout(()=>{throw Error("second")},20)
+        })
+        let error = ""
+        try {await c.runFor(25)} catch (e) {error = e.message}
+        return [at, later, system, count, failed.length, error.includes("first"),
+                await page.evaluate(() => caught), errors, (await page.pageErrors()).map(e=>e.message)]
+    }""")["result"]
+    expected = ["idle", 70208, 70245, 70295, "outer"]
+    assert result[0] == expected and result[1] == expected + ["inner", "TimeoutError", 71320], result
+    assert result[2][:5] == ["2024-02-01T00:00:00.000Z", 71320, 10, True, "string"]
+    assert result[2][5] in ("2024-02-01", None)
+    assert result[3:] == [[925, 200], 4, True, 2, ["first", "second"], ["first", "second"]], result
+    cli("clock-set-system-time", "1970-01-02")
+    cli("clock-resume")
+    cli("eval", "new Promise(r=>setTimeout(r,30))")
+    assert cli("eval", "Date.now()")["result"] >= 86400030
+    cli("clock-reset")
+    cli("clock-set-fixed-time", "10")
+    assert cli("eval", "new Promise(r=>setTimeout(()=>r(Date.now()),20))")["result"] == 10
+    cli("clock-reset")
+    assert cli("eval", "Date.now()", "--tab=" + first)["result"] > 1_000_000_000_000
+    print("Clock realms, nested timers, microtasks, errors, jumps, fixed time and restore passed.")
+
+
 def check_coverage(cli, root, first):
     """The two collectors have independent, tab-local lifetimes."""
     cli("coverage-stop", "js", fail=True)
@@ -312,6 +438,7 @@ def check(folder, binary, server):
         open_args = ["open", "/first", "--config=browser.json"]
         a = cli(*open_args, "--webmcp")
         check_coverage(cli, root, a["tab"])
+        check_clock(cli, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
         cursor = cli("event-cursor")["result"]
         cli("eval", "console.log('cursor-check')")

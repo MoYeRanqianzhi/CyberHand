@@ -315,6 +315,15 @@ mod tests {
         });
         first.goto(&url).await?;
         assert_eq!(first.title().await?, "Granted");
+        use crate::browser::ClockAction;
+        first.clock(ClockAction::PauseAt(1100)).await?;
+        assert_eq!(first.evaluate("Date.now()").await?, 1100);
+        assert!(
+            browser
+                .context_clock(None, ClockAction::Read)
+                .await
+                .is_err()
+        );
         // Exercise the same page-scoped collection through each
         // approved bridge without a browser-wide debugger connection.
         use crate::browser::{CoverageKind, CoverageReport};
@@ -339,10 +348,15 @@ mod tests {
         let original = first.id().to_owned();
         let new_id = browser.new_page(None).await?;
         assert_ne!(original, new_id);
+        let other = browser.page(Some(&new_id))?;
+        assert!(other.clock(ClockAction::Read).await?.is_none());
+        assert_ne!(other.evaluate("Date.now()").await?, 1100);
         browser.close_page(&new_id).await?;
         assert!(browser.page(Some(&new_id)).is_err());
         if extension == Extension::CyberHand {
             let visible = browser.page(Some(&original))?;
+            visible.clock(ClockAction::Reset).await?;
+            assert_ne!(visible.evaluate("Date.now()").await?, 1100);
             assert!(
                 visible
                     .call("Network.getCookies", json!({"urls":[url]}))

@@ -7,6 +7,44 @@ function __browserAPI(host) {
     const pattern = value => value instanceof RegExp ? {regex:value.source, flags:value.flags} : value
     const source = fn => typeof fn === "function" ? fn.toString() : String(fn)
     const attachHandles=__chHandles()
+    function pageError(data) {
+        // Protocol descriptions may include a thrown object's type,
+        // an "Uncaught" prefix and a stack. Preserve the stack separately
+        // so message comparisons see the same text as a local Error.
+        const description=String(data.text).replace(/^Uncaught(?: \(in promise\))? /,"")
+        const first=description.split(/\n\s+at /)[0]
+        const match=/^([\w.]*Error): (.*)$/s.exec(first)
+        const error=new Error(match?match[2]:first)
+        if(match)error.name=match[1]
+        error.stack=description
+        return error
+    }
+    // Normalize dates in the interpreter before JSON transfer. Durations
+    // keep their type because "08" is eight seconds and 8 is milliseconds.
+    function clock(run) {
+        const time=value=>{
+            const millis=value instanceof Date ? value.getTime() :
+                typeof value==="string" ? Date.parse(value) : value
+            if(!Number.isFinite(millis))throw new Error("Invalid date: "+String(value))
+            return Math.trunc(millis)
+        }
+        const ticks=value=>{
+            if(typeof value!=="string" && (!Number.isFinite(value)||value<0))
+                throw new Error("Invalid ticks: "+String(value))
+            return value
+        }
+        return {
+            async install(opts={}){await run("clock-install",opts.time===undefined?{}:{time:time(opts.time)})},
+            async setFixedTime(value){await run("clock-set-fixed-time",{time:time(value)})},
+            async setSystemTime(value){await run("clock-set-system-time",{time:time(value)})},
+            async pauseAt(value){await run("clock-pause-at",{time:time(value)})},
+            async resume(){await run("clock-resume",{})},
+            async runFor(value){await run("clock-run-for",{ticks:ticks(value)})},
+            async fastForward(value){await run("clock-fast-forward",{ticks:ticks(value)})},
+            status:()=>run("clock-status",{}),
+            async reset(){await run("clock-reset",{})}
+        }
+    }
     const init = (fn,arg) => typeof fn === "function" ? "(" + source(fn) + ")(" + JSON.stringify(arg ?? null) + ")" : fn.content ?? String(fn)
     async function addInit(raw,fn,arg) {
         const input=fn?.path===undefined?{code:init(fn,arg)}:{filename:fn.path}
@@ -31,6 +69,7 @@ function __browserAPI(host) {
         }
         async function send(action, params = {}) {
             const options = {...params, action, _realms:true}
+            if(action==="handle-eval" || action==="handle-wait")options._cooperative=true
             if(action.startsWith("handle-"))usedHandles=true
             if(usedHandles)options._handles=true
             if(handlers.size)options._callbacks=true
@@ -42,10 +81,14 @@ function __browserAPI(host) {
             let row
             try {
                 row = await host(options)
-                while(row.callback){
+                while(row.continuation){
                     if(row.browserId)id=row.browserId
                     const resume={continuation:row.continuation,browserId:id}
                     if(name!==undefined)resume.session=name
+                    if(!row.callback){
+                        row=await host({...resume,action:"resume-operation"})
+                        continue
+                    }
                     try{
                         const handler=handlers.get(row.callback.handler)
                         if(!handler)throw new Error("The browser callback is no longer active")
@@ -212,6 +255,7 @@ function __browserAPI(host) {
                 addInitScript:(fn,arg)=>addInit(wide,fn,arg),
                 _options:options
             }
+            ctx.clock=clock(wide)
             ctx.request=__chRequestContext(wide,ctx)
             // Keep the tracing scope even when the last tab has closed
             // or when start() precedes the first page in this context.
@@ -270,11 +314,15 @@ function __browserAPI(host) {
                 if(parent.active())await parent.before()
                 if(tab!==events && tab.active())await tab.before()
                 if(events.active())await events.before()
-                const value=await raw(action,params)
-                if(events.active())await events.after()
-                if(tab!==events && tab.active())await tab.after()
-                if(parent.active() && !state.closed)await parent.after()
-                return value
+                try {
+                    return await raw(action,params)
+                } finally {
+                    // A failing clock callback can raise several page
+                    // errors before the advance rejects with the first.
+                    if(events.active())await events.after()
+                    if(tab!==events && tab.active())await tab.after()
+                    if(parent.active() && !state.closed)await parent.after()
+                }
             }
             // Locator descriptors serialize regular expressions and nested
             // filters as data, including when page strings contain quotes.
@@ -374,7 +422,7 @@ function __browserAPI(host) {
                     async tools(){return (await run("webmcp-list")).tools},
                     async callTool(name,params={}){return (await run("webmcp-call",{name,params})).output}
                 },
-                consoleMessages:opts=>run("console",opts),pageErrors:opts=>run("page-errors",opts),
+                consoleMessages:opts=>run("console",opts),pageErrors:async opts=>(await run("page-errors",opts)).map(pageError),
                 clearConsoleMessages:()=>run("console",{clear:true}),clearPageErrors:()=>run("page-errors",{clear:true}),
                 waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:ms+1000}),
                 waitForURL:(url,opts)=>run("wait-for-url",{...opts,url:pattern(url)}),
@@ -441,7 +489,7 @@ function __browserAPI(host) {
                     case "console":return {worker:()=>state.tree.byWorker(data.workerId),type:()=>data.type,text:()=>data.text,page:()=>page,timestamp:()=>data.timestamp,
                         args:()=>(data.args||[]).map(value=>({jsonValue:async()=>value,toString:()=>String(value)})),
                         location:()=>({url:data.url||"",lineNumber:data.lineNumber??0,columnNumber:data.columnNumber??0})}
-                    case "pageerror":return new Error(data.text)
+                    case "pageerror":return pageError(data)
                     case "close":case "crash":case "load":case "domcontentloaded":return page
                     default:return data
                 }
@@ -464,6 +512,7 @@ function __browserAPI(host) {
                     delete:()=>transfer("page-video-delete")
                 }
             }
+            page.clock=clock(run)
             page.coverage={
                 startJSCoverage:opts=>run("coverage-start",{...opts,kind:"js"}),
                 stopJSCoverage:()=>run("coverage-stop",{kind:"js"}),

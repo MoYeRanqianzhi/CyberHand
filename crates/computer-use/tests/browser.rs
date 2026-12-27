@@ -3,7 +3,7 @@
 //! needed. Set CH_TEST_BROWSER to test a particular installed executable.
 use anyhow::Result;
 use cyberhand_computer_use::browser::{
-    Browser, CoverageKind, CoverageReport, Launch, VideoOptions, VideoSize,
+    Browser, ClockAction, CoverageKind, CoverageReport, Launch, VideoOptions, VideoSize,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -13,6 +13,63 @@ fn launch() -> Launch {
         executable: std::env::var_os("CH_TEST_BROWSER").map(PathBuf::from),
         ..Launch::default()
     }
+}
+
+#[tokio::test]
+#[ignore = "needs a Chromium browser"]
+async fn a_cancelled_clock_advance_cannot_keep_executing_or_leak_to_another_context() -> Result<()>
+{
+    use std::time::Duration;
+    let mut browser = Browser::launch(launch()).await?;
+    browser.new_context("frozen").await?;
+    browser
+        .context_clock(Some("frozen"), ClockAction::PauseAt(500))
+        .await?;
+    let main = browser.selected().to_owned();
+    let tab = browser.new_page(Some("frozen")).await?;
+    let page = browser.page(Some(&tab))?;
+    assert_eq!(page.evaluate("Date.now()").await?, 500);
+    page.evaluate("window.calls=0;setInterval(()=>calls++,1)")
+        .await?;
+    let mut long = Box::pin(page.clock(ClockAction::RunFor(Duration::from_secs(900))));
+    // Wait for actual execution before cancellation. The result may be
+    // partial, but a parked manual advance has no autonomous driver.
+    let inspect = async {
+        loop {
+            if page.evaluate("calls").await?.as_u64().unwrap() > 0 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        value=&mut long=>panic!("advance ended before cancellation: {value:?}"),
+        ready=tokio::time::timeout(Duration::from_secs(4),inspect)=>ready??,
+    }
+    drop(long);
+    let done = page.evaluate("calls").await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(page.evaluate("calls").await?, done);
+    assert!(done.as_u64().unwrap() < 900_000);
+    page.clock(ClockAction::RunFor(Duration::from_millis(1)))
+        .await?;
+    assert_eq!(page.evaluate("calls").await?, done.as_u64().unwrap() + 1);
+    assert!(
+        browser
+            .page(Some(&main))?
+            .clock(ClockAction::Read)
+            .await?
+            .is_none()
+    );
+    browser.close_context("frozen").await?;
+    browser.new_context("frozen").await?;
+    assert!(
+        browser
+            .context_clock(Some("frozen"), ClockAction::Read)
+            .await?
+            .is_none()
+    );
+    browser.close().await
 }
 
 #[tokio::test]

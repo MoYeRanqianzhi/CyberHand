@@ -14,6 +14,7 @@ pub(super) fn run_id(p: &Value) -> Result<Uuid> {
 
 struct Pending {
     run: Uuid,
+    cooperative: bool,
     frame: Option<Uuid>,
     browser: String,
     future: Pin<Box<dyn Future<Output = Result<Value>> + Send>>,
@@ -79,7 +80,14 @@ impl ScriptCommands {
         } else {
             // Only page operations can be suspended. Context and target
             // ownership always stays with the real browser.
-            if p["_callbacks"] != true
+            // An evaluation can be waiting for a page timer that only
+            // a later call from the same interpreter can advance.
+            let cooperative = p["_cooperative"] == true
+                && matches!(action, "handle-eval" | "handle-wait")
+                && browser
+                    .wire
+                    .state(|s| s.scripts.iter().any(|r| r.clock.is_some()));
+            if (p["_callbacks"] != true && !cooperative)
                 || matches!(
                     action,
                     "context-new"
@@ -122,6 +130,7 @@ impl ScriptCommands {
             };
             Pending {
                 run,
+                cooperative,
                 frame: None,
                 browser: browser.id.clone(),
                 future: Box::pin(async move { view.execute(p).await }),
@@ -140,6 +149,11 @@ impl ScriptCommands {
                 Ok(json!({"browserId":browser.id,"tab":task["tab"],"callback":task,"continuation":key.to_string()}))
             }
             result=&mut work.future=>result,
+            _=tokio::time::sleep(std::time::Duration::from_millis(20)), if work.cooperative=>{
+                let key=Uuid::new_v4();
+                self.pending.insert(key,work);
+                Ok(json!({"browserId":browser.id,"continuation":key.to_string()}))
+            }
             ready=browser.wire.wait(|s|s.targets.iter().any(|t|t.frame_waiting(run)).then_some(()))=>{
                 ready?;
                 let (id,task)=browser.wire.state(|s|s.targets.iter_mut().find_map(|t|t.take_frame(run))).context("screencast was stopped")?;

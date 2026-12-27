@@ -63,6 +63,7 @@ pub(super) struct State {
     pub owned: bool,
     pub defaults: HashMap<String, super::context::Defaults>,
     pub scripts: Vec<super::init::Registration>,
+    pub clock_busy: std::collections::HashSet<(String, Option<String>)>,
     pub calls: super::binding::Calls,
     pub sequence: u64,
     pub traffic: super::network::Traffic,

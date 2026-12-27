@@ -7,7 +7,7 @@ use crate::{
     config::FileAccess,
     script::{Event, Script},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf};
 
@@ -45,6 +45,12 @@ const TOOLS: &[Spec] = &[
         "browser extension",
     ),
     ("sessions", "List this conversation's browsers", "", ""),
+    (
+        "clock",
+        "Control time in the selected browser context. Use Unix milliseconds or ISO dates for time, milliseconds or HH:MM:SS for ticks.",
+        "operation",
+        "time ticks",
+    ),
     (
         "coverage_start",
         "Collect JavaScript or CSS execution coverage on the selected tab",
@@ -539,6 +545,8 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
             (
                 k.to_owned(),
                 match (spec.0, k) {
+                    ("clock", "operation") => json!({"type":"string","enum":["install","pauseAt","resume","setFixedTime","setSystemTime","runFor","fastForward","status","reset"]}),
+                    ("clock", "time" | "ticks") => json!({"type":["number","string"]}),
                     ("coverage_start" | "coverage_stop", "kind") => {
                         json!({"type":"string","enum":["js","css"]})
                     }
@@ -571,6 +579,9 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
     for (k, v) in obj {
         let prop = schema.get(k).context("unexpected browser tool argument")?;
         let valid = match prop["type"].as_str() {
+            None if name == "clock" && matches!(k.as_str(), "time" | "ticks") => {
+                v.is_string() || v.is_number()
+            }
             Some("integer") => v.is_u64(),
             Some("number") => v.is_number(),
             Some("boolean") => v.is_boolean(),
@@ -587,6 +598,22 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
         |p: &mut Value, key: &str| p.as_object_mut().unwrap().remove(key).unwrap_or_default();
     let mut action = name.replace('_', "-");
     match name {
+        "clock" => {
+            let operation = take(&mut p, "operation");
+            action = match operation.as_str() {
+                Some("install") => "clock-install",
+                Some("pauseAt") => "clock-pause-at",
+                Some("resume") => "clock-resume",
+                Some("setFixedTime") => "clock-set-fixed-time",
+                Some("setSystemTime") => "clock-set-system-time",
+                Some("runFor") => "clock-run-for",
+                Some("fastForward") => "clock-fast-forward",
+                Some("status") => "clock-status",
+                Some("reset") => "clock-reset",
+                _ => bail!("unknown clock operation"),
+            }
+            .into();
+        }
         "sessions" => action = "list".into(),
         "tabs" => {
             let kind = take(&mut p, "action");

@@ -41,6 +41,10 @@ Observation  snapshot [TARGET] [--since=ID]  find TEXT [--regex]  read TARGET
              screenshot [TARGET]  pdf  --filename=NEW_FILE  --base64
              coverage-start js|css [--reset-on-navigation=false] [--report-anonymous-scripts]
              coverage-stop js|css [FILE]
+Clock        clock-install [TIME]  clock-pause-at TIME  clock-resume
+             clock-set-fixed-time TIME  clock-set-system-time TIME
+             clock-run-for MS|HH:MM:SS  clock-fast-forward MS|HH:MM:SS
+             clock-status  clock-reset
 Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              fill TARGET TEXT  clear TARGET  select TARGET VALUE  drag FROM TO
              upload PATH... [--target=SELECTOR]  drop TARGET --path=FILE
@@ -172,6 +176,7 @@ fn option_name(raw: &str) -> String {
 
 fn argument(key: &str, raw: &str) -> Result<Value> {
     Ok(match key {
+        "ticks" if !raw.contains(':') => json!(raw.parse::<f64>()?),
         "x" | "y" | "toX" | "toY" | "dx" | "dy" | "deviceScaleFactor" | "latitude"
         | "longitude" | "accuracy" | "expires" | "scale"
             if raw != "css" && raw != "device" =>
@@ -197,6 +202,10 @@ fn positionals(action: &str) -> &'static [&'static str] {
         "open" | "goto" | "tab-new" | "wait-for-url" => &["url"],
         "coverage-start" => &["kind"],
         "coverage-stop" => &["kind", "filename"],
+        "clock-install" | "clock-pause-at" | "clock-set-fixed-time" | "clock-set-system-time" => {
+            &["time"]
+        }
+        "clock-run-for" | "clock-fast-forward" => &["ticks"],
         "context-new" | "context-close" | "cookie-get" | "cookie-delete" | "webmcp-call" => {
             &["name"]
         }

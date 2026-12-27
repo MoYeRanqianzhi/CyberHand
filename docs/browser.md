@@ -156,6 +156,32 @@ ch browser run-code --filename=replay.js --arg-file=inputs.json
 
 导出结果的 `inputs` 列出需要补充的参数名。识别为密码、验证码的输入、上传文件和部分带敏感参数的网址会用占位符代替。按参数名准备 JSON 对象，例如 `{"secret1":"测试值"}`。没有参数时可省略 `--arg-file`。参数不全时回放会在执行操作前报错。普通表单、网址和元素文字仍可能含有隐私信息，分享或回放前应检查代码。若 `truncated` 为真，请分段录制。回放会实际操作网页。
 
+### 模拟网页时间
+
+在导航前安装时钟，加载结束后再暂停。独立浏览器中，同一上下文的页面、框架和弹窗共享时间，包括之后打开的页面。扩展连接只控制获准的当前标签和它的框架。宿主的脚本超时、`waitForTimeout`、停止和调试继续使用真实时间。
+
+```js
+const clock = page.clock
+await clock.install({time: new Date("2026-01-01T08:00:00Z")})
+await page.goto("https://example.org/")
+await clock.pauseAt("2026-01-01T08:05:00Z")
+await page.evaluate(() => {
+    window.count = 0
+    setInterval(() => count++, 1000)
+})
+await clock.runFor(3000)
+await clock.fastForward("01:00")
+const count = await page.evaluate(() => window.count)
+await clock.reset()
+return count
+```
+
+上例返回 4。`runFor` 按顺序触发每次到期的回调，`fastForward` 一次跳到目标时间，每个已到期的定时器最多触发一次。`pauseAt` 同样跳转并暂停。`resume()` 从当前时间恢复流逝。数字时长单位为毫秒，脚本字符串时长可写成 `"08"`、`"01:00"` 或 `"02:34:10"`。
+
+只需要固定日期时，用 `setFixedTime(time)`，日常定时器仍可运行。用 `setSystemTime(time)` 修改日期，不触发额外回调。`status()` 查看时间和暂停状态，未设置时返回 `null`。`reset()` 丢弃模拟定时器并恢复原生时间。上下文中的设置可以跨脚本复用。用 `context.clock` 可在创建第一个页面之前设置。
+
+CLI 用 `clock-install [时间]`、`clock-pause-at 时间`、`clock-run-for 毫秒`、`clock-fast-forward 分:秒`、`clock-set-fixed-time 时间`、`clock-set-system-time 时间`、`clock-resume`、`clock-status` 和 `clock-reset`。绝对时间可用 Unix 毫秒、日期或带时区的 ISO 时间。MCP 的 `browser_clock` 接收 `operation` 为脚本方法名，按需传 `time` 或 `ticks`。对已打开的标签建议在断开前主动重置，扩展一旦撤销授权便不能继续清理页面。
+
 ### JavaScript 和 CSS 覆盖率
 
 在同一标签中启动和停止采集。Chromium 可以同时采集两种报告。需要跨命令定位标签时，每次都带上 `--browser-id=实例UUID --tab=标签ID`。

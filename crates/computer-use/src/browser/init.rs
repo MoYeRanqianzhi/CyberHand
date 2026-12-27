@@ -20,14 +20,28 @@ const REMOVE: &str = "Page.removeScriptToEvaluateOnNewDocument";
 pub(super) struct Registration {
     pub id: Uuid,
     pub binding: Option<Binding>,
+    pub clock: Option<super::clock::Model>,
     recording: Option<Recording>,
-    context: String,
-    tab: Option<String>,
+    pub context: String,
+    pub tab: Option<String>,
     source: String,
     installed: HashMap<String, String>,
 }
 
 impl Registration {
+    pub fn clock(context: String, tab: Option<String>, model: super::clock::Model) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            context,
+            tab,
+            source: model.source(),
+            clock: Some(model),
+            binding: None,
+            recording: None,
+            installed: HashMap::new(),
+        }
+    }
+
     pub fn recorder(&mut self, tab: &str) -> Option<&mut Recording> {
         self.recording
             .as_mut()
@@ -46,7 +60,11 @@ impl Registration {
             && self.tab.as_deref().is_none_or(|tab| tab == owner)
     }
     fn params(&self) -> Value {
-        if self.recording.is_some() {
+        if self.clock.is_some() {
+            // A new page can already have a live about:blank document
+            // when its session is first announced.
+            json!({"source":self.source,"runImmediately":true})
+        } else if self.recording.is_some() {
             json!({"source":self.source,"runImmediately":true,"worldName":super::record::WORLD})
         } else if self.binding.is_some() {
             json!({"source":self.source,"runImmediately":true})
@@ -79,10 +97,13 @@ impl State {
     pub fn script_ready(&mut self, session: &str, id: Uuid, native: &str) -> Option<Effect> {
         self.find(session)?;
         if let Some(script) = self.scripts.iter_mut().find(|r| r.id == id) {
+            // Reinstalling keeps the public handle. Remove the old
+            // native registration only after its replacement succeeded.
             script
                 .installed
-                .insert(session.to_owned(), native.to_owned());
-            None
+                .insert(session.to_owned(), native.to_owned())
+                .filter(|old| old != native)
+                .map(|old| (session.to_owned(), REMOVE, json!({"identifier":old})))
         } else {
             // The script may have been disposed between the attachment
             // event and this acknowledgement from the renderer.
@@ -101,7 +122,7 @@ impl State {
     pub fn forget_scripts(&mut self, context: &str) {
         self.scripts.retain(|r| r.context != context);
     }
-    fn remove_script(&mut self, id: Uuid) -> Vec<Effect> {
+    pub fn remove_script(&mut self, id: Uuid) -> Vec<Effect> {
         let Some(index) = self.scripts.iter().position(|r| r.id == id) else {
             return vec![];
         };
@@ -228,6 +249,7 @@ impl Browser {
                         && r.context == context
                         && r.tab == target
                         && r.recording.is_some() == recording
+                        && r.clock.is_none()
                         && r.binding
                             .as_ref()
                             .is_none_or(|b| super::callbacks::run_id(p).ok() == Some(b.run))),
@@ -280,9 +302,18 @@ impl Browser {
             tab: target,
             source,
             binding,
+            clock: None,
             recording,
             installed: HashMap::new(),
         };
+        self.install_script(script).await?;
+        Ok(json!({"identifier":id.to_string()}))
+    }
+
+    pub(super) async fn install_script(&self, script: Registration) -> Result<()> {
+        let id = script.id;
+        let wide = script.tab.is_none();
+        let clock = script.clock.is_some();
         let params = script.params();
         let binding_params = script.binding_params();
         let sessions = self.wire.state(|s| -> Result<_> {
@@ -324,7 +355,11 @@ impl Browser {
                 .map(|t| t.session.clone())
                 .collect::<Vec<_>>();
             ensure!(wide || !sessions.is_empty(), "page closed");
-            s.scripts.push(script);
+            if script.clock.is_some() {
+                s.scripts.insert(0, script);
+            } else {
+                s.scripts.push(script);
+            }
             Ok(sessions)
         })?;
         let mut installing = Installing {
@@ -342,8 +377,29 @@ impl Browser {
                 continue;
             }
             result?;
+            if clock {
+                // Native registrations execute in insertion order. A new
+                // timeline must precede even an existing init script that
+                // reads Date immediately or schedules a zero-delay timer.
+                // Never re-run those scripts in the current document.
+                let reorder = self.wire.state(|s| {
+                    s.scripts
+                        .iter()
+                        .filter(|r| r.clock.is_none() && r.installed.contains_key(&session))
+                        .map(|r| (r.id, r.params()))
+                        .collect::<Vec<_>>()
+                });
+                for (key, mut params) in reorder {
+                    params["runImmediately"] = json!(false);
+                    if let Err(e) = self.wire.install(&session, key, params).await
+                        && self.wire.state(|s| s.find(&session).is_some())
+                    {
+                        return Err(e);
+                    }
+                }
+            }
         }
         installing.id = None;
-        Ok(json!({"identifier":id.to_string()}))
+        Ok(())
     }
 }

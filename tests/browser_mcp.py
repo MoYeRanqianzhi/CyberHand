@@ -91,6 +91,15 @@ def exercise(binary, root, origin, *options):
         second = browser("navigate", "b", url=origin+"/other")
         assert (main["browserId"] != second["browserId"]
                 and main["controller"] != second["controller"])
+        assert "browser_clock" in names
+        browser("clock", operation="pauseAt", time="2010-01-01T00:00:00Z")
+        browser("clock", operation="pauseAt", time=100, browserId=second["browserId"], fail=True)
+        assert browser("clock", "b", operation="status")["result"] is None
+        browser("clock", operation="runFor", ticks=50)
+        browser("clock", operation="fastForward", ticks="00:10")
+        browser("clock", operation="close", fail=True)
+        assert browser("evaluate", function="()=>Date.now()")["result"] == 1262304010050
+        browser("clock", operation="reset")
         assert {"browser_coverage_start", "browser_coverage_stop"} <= names
         browser("coverage_start", kind="html", fail=True)
         browser("coverage_start", kind="js", reportAnonymousScripts=True)

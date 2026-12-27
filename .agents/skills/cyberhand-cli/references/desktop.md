@@ -36,6 +36,8 @@ Full screenshots default to the primary display. Pointer actions use desktop pix
 
 ## Browser automation
 
+For deterministic time, use `clock-install 0` before navigation, then `clock-pause-at 60000` after load. Use `clock-run-for 5000` to run all due callbacks or `clock-fast-forward 5000` to fire each timer at most once. A context shares one clock across pages. `clock-reset` discards mock timers and restores native time.
+
 Use `coverage-start js` or `coverage-start css` on a Chromium tab, perform the interaction, then run `coverage-stop js counts.json` or `coverage-stop css ranges.json` on that same tab. Navigation resets the report unless started with `--reset-on-navigation=false`. Reports can include private source code.
 
 For debugging, call `await page.pause()` or arm `pause-at FILE:LINE`. Run `debug-status` from the same controller and session. Pin `--browser-id=UUID --pause-id=UUID` when issuing `resume` or `step-over` so an old request cannot release a new pause. Inline code uses `run.js`.

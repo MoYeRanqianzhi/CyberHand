@@ -16,6 +16,7 @@ mod actions;
 mod archive;
 mod binding;
 mod callbacks;
+mod clock;
 mod context;
 mod cookies;
 mod coverage;
@@ -43,6 +44,7 @@ mod wire;
 pub use actions::ReviewFrame;
 use anyhow::{Context, Result, bail, ensure};
 pub use callbacks::ScriptCommands;
+pub use clock::{ClockAction, ClockReading};
 pub use coverage::{
     CoverageKind, CoverageOptions, CoverageReport, ExecutionCount, FunctionCoverage,
     ScriptCoverage, StyleCoverage, UsedRange,
@@ -400,6 +402,8 @@ impl Browser {
             timeout(Duration::from_secs(10), process.child.wait())
                 .await
                 .context("browser did not exit")??;
+        } else {
+            let _ = timeout(Duration::from_secs(2), Box::pin(self.restore_clocks())).await;
         }
         videos
     }
