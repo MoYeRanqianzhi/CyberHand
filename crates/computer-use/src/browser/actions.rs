@@ -5,7 +5,7 @@ use super::{Browser, Locator, Page, SnapshotOptions};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{sleep, timeout};
 
 /// A CSS-pixel viewport for live monitoring or frozen review. The
 /// optional accessibility tree is diagnostic and never replaces a
@@ -618,45 +618,21 @@ impl Page<'_> {
             ),
             "unknown wait state"
         );
-        let mut idle = Instant::now();
-        let mut count = 0;
+        if state == "networkidle" {
+            return self.wait_network_idle(None).await;
+        }
         loop {
             if self.attached(|t| t.dialog.is_some())? {
                 return Ok(());
             }
-            if let Ok(ready) = self.evaluate("document.readyState").await {
-                if state == "commit"
-                    || state == "domcontentloaded" && ready != "loading"
-                    || state == "load" && ready == "complete"
-                {
-                    return Ok(());
-                }
-                if state == "networkidle" && ready == "complete" {
-                    let requests = self.browser.wire.state(|s| {
-                        s.history
-                            .iter()
-                            .rfind(|(_, e)| {
-                                e["sessionId"] == self.session
-                                    && matches!(
-                                        e["method"].as_str(),
-                                        Some(
-                                            "Network.requestWillBeSent"
-                                                | "Network.loadingFinished"
-                                                | "Network.loadingFailed"
-                                        )
-                                    )
-                            })
-                            .map(|(id, _)| *id)
-                            .unwrap_or(0)
-                    });
-                    if requests != count {
-                        count = requests;
-                        idle = Instant::now();
-                    }
-                    if idle.elapsed() >= Duration::from_millis(500) {
-                        return Ok(());
-                    }
-                }
+            if state == "commit" {
+                return Ok(());
+            }
+            if let Ok(ready) = self.evaluate("document.readyState").await
+                && (state == "domcontentloaded" && ready != "loading"
+                    || state == "load" && ready == "complete")
+            {
+                return Ok(());
             }
             sleep(Duration::from_millis(50)).await;
         }

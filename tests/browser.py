@@ -102,6 +102,12 @@ class Page(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(gzip.compress(b"decoded"))
             return
+        if self.path == "/idle-delay":
+            # No headers for longer than the entire quiet interval.
+            time.sleep(.8)
+            self.send_response(204)
+            self.end_headers()
+            return
         if self.path == "/api-slow":
             time.sleep(.4)
             self.send_response(204)
@@ -144,6 +150,10 @@ class Page(BaseHTTPRequestHandler):
             <script>window.first=[innerWidth,localStorage.getItem('token')]
                     window.early=window.seed||null</script>
             <input aria-label="Message"><button>Submit</button>"""
+        if self.path == "/idle-parent":
+            data += b'<iframe src="/idle-child"></iframe>'
+        if self.path == "/idle-child":
+            data += b"<script>fetch('/idle-delay').then(()=>parent.done=parent.performance.now())</script>"
         if self.path == "/recorder":
             data += f"""<input type=password id=secret><input type=checkbox id=box>
                 <select id=choice><option>A</option><option>B</option></select>
@@ -898,6 +908,27 @@ def check_coverage(cli, root, first):
     print("Coverage counts, CSS ranges, navigation, tabs and script cleanup passed.")
 
 
+def check_network_idle(cli):
+    """The quiet interval starts after the last response, including in a child."""
+    times = cli("run-code", """async page=>{
+        const elapsed=()=>page.evaluate(()=>window.done?performance.now()-window.done:-1)
+        await page.goto("/idle-parent",{waitUntil:"networkidle",timeout:12000})
+        const first=await elapsed()
+        const request=page.waitForRequest("**/idle-delay",{timeout:5000})
+        await page.evaluate(()=>{
+            window.done=0
+            fetch("/idle-delay").then(()=>window.done=performance.now())
+        })
+        await request
+        await page.waitForLoadState("networkidle",{timeout:7000})
+        const second=await elapsed()
+        await page.goto("/first")
+        return [first,second]
+    }""")["result"]
+    assert all(ms >= 420 for ms in times), times
+    print("Navigation and load waits track child and outstanding requests through a quiet interval.")
+
+
 def check_network(cli, origin):
     """Run identical requests and interception cases in each native engine."""
     cursor = cli("event-cursor")["result"]
@@ -1035,6 +1066,7 @@ def check_network(cli, origin):
     }""")["result"]
     assert sockets==["hi","hi",[0,255,4],[0,255,4],True],sockets
     print("Binary POST, WebSocket identity, text, binary frames and close passed.")
+    check_network_idle(cli)
 
 
 def check_inspector(cli, root, tab):

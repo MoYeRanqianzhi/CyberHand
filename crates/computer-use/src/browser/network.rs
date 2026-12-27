@@ -2,6 +2,8 @@
 //! browser. Synthetic responses are retained here because the browser's
 //! durable store only sees real transfers. A request number never points
 //! at a different request after navigation, clearing or eviction.
+mod idle;
+
 use super::{
     Page,
     actions::text,
@@ -14,6 +16,7 @@ use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(super) struct Traffic {
+    activity: idle::Activity,
     requests: VecDeque<Request>,
     entries: VecDeque<Entry>,
     next: u64,
@@ -249,6 +252,7 @@ impl Traffic {
         }
     }
     pub fn remove(&mut self, sessions: &[String]) {
+        self.activity.remove(sessions);
         self.requests.retain(|r| !sessions.contains(&r.session));
         self.entries.retain(|r| !sessions.contains(&r.session));
         self.recount();
@@ -257,6 +261,7 @@ impl Traffic {
     // through the outgoing renderer. The incoming one owns the body and
     // loadingFinished. Match only this frame under the same attachment.
     pub fn move_documents(&mut self, from: &str, to: &str, frame: &str) {
+        self.activity.move_documents(from, to, frame);
         for r in &mut self.requests {
             if r.session == from
                 && r.data["frameId"] == frame
@@ -272,6 +277,7 @@ impl Traffic {
         self.entry_bytes = self.entries.iter().map(|r| r.bytes).sum();
     }
     pub fn record(&mut self, target: &mut Target, method: &str, p: &Value, sequence: u64) {
+        self.activity.record(target, method, p);
         let session = target.session.as_str();
         let native = p["requestId"].as_str().unwrap_or_default();
         match method {

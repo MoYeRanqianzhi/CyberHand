@@ -539,8 +539,9 @@ impl Page<'_> {
             bail!("navigation failed: {error}");
         }
         if let Some(loader) = result["loaderId"].as_str() {
-            timeout(
-                Duration::from_secs(30),
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            tokio::time::timeout_at(
+                deadline,
                 self.browser.wire.wait(|s| {
                     let Some(t) = s.find(&self.top) else {
                         return Some(Err(anyhow::anyhow!("page closed during navigation")));
@@ -557,12 +558,11 @@ impl Page<'_> {
                     }
                     let frame = result["frameId"].as_str().unwrap_or(&t.native);
                     let reached = match until {
-                        "commit" => s
+                        "commit" | "networkidle" => s
                             .frames_for(&self.top)
                             .iter()
                             .any(|f| f.id == frame && f.loader_id.as_deref() == Some(loader)),
                         "domcontentloaded" => t.loader.as_deref() == Some(loader) && t.ready,
-                        "networkidle" => false,
                         _ => t.loader.as_deref() == Some(loader) && t.loaded,
                     };
                     let replayed = s.history.iter().rev().any(|(_, e)| {
@@ -577,8 +577,7 @@ impl Page<'_> {
                                 == match until {
                                     "load" => "load",
                                     "domcontentloaded" => "DOMContentLoaded",
-                                    "commit" => "commit",
-                                    _ => "networkIdle",
+                                    _ => "commit",
                                 }
                     });
                     (t.dialog.is_some() || replayed || reached).then_some(Ok(()))
@@ -586,6 +585,11 @@ impl Page<'_> {
             )
             .await
             .with_context(|| format!("navigation did not reach {until}"))???;
+            if until == "networkidle" {
+                tokio::time::timeout_at(deadline, self.wait_network_idle(Some(loader)))
+                    .await
+                    .context("navigation did not reach networkidle")??;
+            }
         }
         Ok(result)
     }
