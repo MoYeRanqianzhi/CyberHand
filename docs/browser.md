@@ -779,7 +779,7 @@ try {
 }
 ```
 
-`response.headersArray()` 逐项返回 HTTP 响应头，保留原始大小写、重复项及顺序。`response.headers()` 返回以小写名称为键的合并结果。`response.statusText()` 保留服务器提供的状态说明。HAR 与追踪使用同一份响应头和状态说明。
+`extraHTTPHeaders` 和单次请求的 `headers` 保留自定义字段名的大小写。同名字段按大小写不敏感匹配，以单次请求为准。`response.headersArray()` 逐项返回 HTTP 响应头，保留原始大小写、重复项及顺序。`response.headers()` 返回以小写名称为键的合并结果。`response.statusText()` 保留服务器提供的状态说明。HAR 与追踪使用同一份响应头和状态说明。
 
 `response.timing()` 的起始时间是 Unix 毫秒时间戳，其他字段是相对毫秒数。复用连接时，未发生的阶段为 `-1`。用 `await response.serverAddr()` 和 `await response.securityDetails()` 读取重定向链最后一跳的对端地址和 TLS 证书信息。普通 HTTP 请求的证书信息为 `null`。
 

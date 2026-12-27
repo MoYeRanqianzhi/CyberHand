@@ -2,7 +2,7 @@
 //! in a web origin, so a page cannot replace fetch, read API credentials,
 //! or recursively intercept a request made by its own route callback.
 pub(super) mod connection;
-mod headers;
+pub(super) mod headers;
 
 use super::{
     ApiTracing, Browser,
@@ -24,20 +24,65 @@ use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
 };
 use serde_json::{Value, json};
-use std::{io::Read, time::Duration};
+use std::{
+    io::Read,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use url::Url;
 use uuid::Uuid;
 
 const MAX_BODY: usize = 16 << 20;
-pub(super) type Transport = Client<Connector, Full<Bytes>>;
+type Http = Client<Connector, Full<Bytes>>;
+type CustomPool = (Arc<headers::Spellings>, Http);
 
-pub(super) fn transport() -> Transport {
+fn build(connector: Connector) -> Http {
     Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(4)
         .retry_canceled_requests(false)
-        .build(Connector::new())
+        .http1_writev(false)
+        .build(connector)
+}
+
+pub(super) fn transport() -> Http {
+    build(Connector::new())
+}
+
+#[derive(Clone)]
+pub(super) struct Transport {
+    connector: Connector,
+    standard: Http,
+    // Bound idle pools when a script supplies new field names on every
+    // call. In-flight requests own a clone of the selected client.
+    custom: Arc<Mutex<Option<CustomPool>>>,
+}
+
+impl Transport {
+    fn new(connector: Connector) -> Self {
+        Self {
+            standard: build(connector.clone()),
+            connector,
+            custom: Default::default(),
+        }
+    }
+    fn select(&self, names: &headers::Spellings) -> Http {
+        if names.is_empty() {
+            return self.standard.clone();
+        }
+        let mut last = self.custom.lock().unwrap();
+        if let Some((used, client)) = &*last
+            && &**used == names
+        {
+            return client.clone();
+        }
+        let mut connector = self.connector.clone();
+        connector.names = names.clone().into();
+        let client = build(connector.clone());
+        *last = Some((connector.names, client.clone()));
+        client
+    }
 }
 
 /// A response owns its decompressed bytes. Repeated fields such as
@@ -105,9 +150,10 @@ fn pairs(value: &Value) -> Result<String> {
     Ok(query.finish())
 }
 
-fn fields(headers: &mut HeaderMap, v: &Value) -> Result<()> {
+fn fields(headers: &mut HeaderMap, names: &mut headers::Spellings, v: &Value) -> Result<()> {
     for h in super::route::headers(v)? {
-        let name = HeaderName::from_bytes(text(&h, "name")?.as_bytes())?;
+        let raw = text(&h, "name")?;
+        let name = HeaderName::from_bytes(raw.as_bytes())?;
         ensure!(
             !matches!(
                 name,
@@ -122,6 +168,11 @@ fn fields(headers: &mut HeaderMap, v: &Value) -> Result<()> {
             "unsupported transport header {name}"
         );
         if name != header::CONTENT_LENGTH && name != header::ACCEPT_ENCODING {
+            if name.as_str() != raw {
+                names.insert(name.to_string(), raw.into());
+            } else {
+                names.remove(name.as_str());
+            }
             headers.insert(name, HeaderValue::from_str(text(&h, "value")?)?);
         }
     }
@@ -252,7 +303,7 @@ impl ApiRequestContext {
             }
         }
         Ok(Self {
-            client: transport(),
+            client: Transport::new(Connector::new()),
             options,
             base,
             jar,
@@ -380,8 +431,14 @@ impl ApiRequestContext {
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("gzip, deflate"),
         );
-        fields(&mut headers, &self.options["extraHTTPHeaders"])?;
-        fields(&mut headers, &options["headers"])?;
+        let mut spellings = headers::Spellings::new();
+        fields(
+            &mut headers,
+            &mut spellings,
+            &self.options["extraHTTPHeaders"],
+        )?;
+        fields(&mut headers, &mut spellings, &options["headers"])?;
+        let client = self.client.select(&spellings);
         let mut body = payload(options, &mut headers)?;
         let credentials = super::route::Login::parse(&self.options["httpCredentials"])?;
         let first_origin = url.origin();
@@ -437,8 +494,8 @@ impl ApiRequestContext {
                 );
                 auth_sent = true;
             }
-            let mut exchange = call.exchange(&url, &method, fields, &body);
-            let response = match self.client.request(request).await {
+            let mut exchange = call.exchange(&url, &method, fields, &spellings, &body);
+            let response = match client.request(request).await {
                 Ok(r) => r,
                 Err(error) => {
                     exchange.record(None, Some(&error.to_string()));
@@ -604,7 +661,13 @@ impl Browser {
             if options["userAgent"].is_null() && !s.user_agent.is_empty() {
                 options["userAgent"] = json!(s.user_agent);
             }
-            (defaults.http.get_or_insert_with(transport).clone(), options)
+            (
+                defaults
+                    .http
+                    .get_or_insert_with(|| Transport::new(Connector::new()))
+                    .clone(),
+                options,
+            )
         });
         let mut api = ApiRequestContext {
             client,

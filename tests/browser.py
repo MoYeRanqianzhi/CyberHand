@@ -3236,6 +3236,8 @@ def check_http_headers(cli, root, origin):
         assert reason==entry["response"]["statusText"]=="Fixture accepted",reason
         assert [h for h in raw if h["name"].lower().startswith("x-")]==expected,raw
         assert raw==entry["response"]["headers"],entry
+        assert ["X-sEnT","custom"] in sent,sent
+        assert {"name":"X-sEnT","value":"custom"} in entry["request"]["headers"],entry
         assert combined["x-field"]=="first:one, last" and "x-early" not in combined,combined
     assert info[1][4]["connectStart"]==-1
     print("API status phrase, ordered mixed-case response headers and HAR on a reused socket passed.")

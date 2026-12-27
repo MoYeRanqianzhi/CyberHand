@@ -3,8 +3,12 @@
 //! or authentication challenge has its own headers, body and clock.
 use super::{Chunk, Trace, disk};
 use crate::browser::{
-    HarArchive, HarContent, HarMode, HarOptions, actions::text, har, network::har as recording,
-    request::connection::Hop, route::url_pattern,
+    HarArchive, HarContent, HarMode, HarOptions,
+    actions::text,
+    har,
+    network::har as recording,
+    request::{connection::Hop, headers::Spellings},
+    route::url_pattern,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -191,6 +195,7 @@ impl Call<'_> {
         url: &Url,
         method: &Method,
         fields: &HeaderMap,
+        spellings: &Spellings,
         body: &[u8],
     ) -> Exchange<'a> {
         let trace = self.tracing.trace.as_mut().filter(|t| t.accepts_network(1));
@@ -198,7 +203,7 @@ impl Call<'_> {
             r.error.is_none() && r.filter.as_ref().is_none_or(|f| f.is_match(url.as_str()))
         });
         let entry = if trace.is_some() || har.is_some() {
-            let mut headers = pairs(fields);
+            let mut headers = pairs(fields, spellings);
             if !fields.contains_key(header::HOST) {
                 headers.push(json!({"name":"Host","value":&url[url::Position::BeforeHost..url::Position::AfterPort]}));
             }
@@ -235,24 +240,14 @@ impl Call<'_> {
     }
 }
 
-fn pairs(fields: &HeaderMap) -> Vec<Value> {
+fn pairs(fields: &HeaderMap, spellings: &Spellings) -> Vec<Value> {
     fields
         .iter()
         .map(|(key, value)| {
-            let mut uppercase = true;
-            let name = key
-                .as_str()
-                .chars()
-                .map(|ch| {
-                    let c = if uppercase {
-                        ch.to_ascii_uppercase()
-                    } else {
-                        ch
-                    };
-                    uppercase = ch == '-';
-                    c
-                })
-                .collect::<String>();
+            let name = spellings
+                .get(key.as_str())
+                .map(String::as_str)
+                .unwrap_or_else(|| key.as_str());
             json!({"name":name,"value":String::from_utf8_lossy(value.as_bytes())})
         })
         .collect()

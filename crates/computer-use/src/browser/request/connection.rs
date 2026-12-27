@@ -79,7 +79,10 @@ impl Service<Uri> for Dial {
 }
 
 #[derive(Clone)]
-pub(in crate::browser) struct Connector(Arc<rustls::ClientConfig>);
+pub(in crate::browser) struct Connector {
+    tls: Arc<rustls::ClientConfig>,
+    pub(super) names: Arc<super::headers::Spellings>,
+}
 
 impl Connector {
     pub(super) fn new() -> Self {
@@ -92,7 +95,10 @@ impl Connector {
             .expect("supported TLS versions")
             .with_webpki_roots()
             .with_no_client_auth();
-        Self(Arc::new(config))
+        Self {
+            tls: Arc::new(config),
+            names: Default::default(),
+        }
     }
 }
 
@@ -146,6 +152,7 @@ impl Clone for HeaderNames {
 struct HttpIo {
     socket: TokioIo<MaybeHttpsStream<Socket>>,
     incoming: super::headers::Incoming,
+    outgoing: super::headers::Outgoing,
     meta: Arc<ConnectedAt>,
 }
 
@@ -169,8 +176,12 @@ impl tokio::io::AsyncWrite for HttpIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.incoming.begin();
-        Pin::new(&mut self.socket).poll_write(cx, buf)
+        let this = self.as_mut().get_mut();
+        this.incoming.begin();
+        let data = this.outgoing.bytes(buf)?;
+        let n = std::task::ready!(Pin::new(&mut this.socket).poll_write(cx, data))?;
+        this.outgoing.sent(n);
+        Poll::Ready(Ok(n))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.socket).poll_flush(cx)
@@ -192,7 +203,8 @@ impl Service<Uri> for Connector {
     }
     fn call(&mut self, uri: Uri) -> Self::Future {
         let phases = Arc::new(Phases::default());
-        let mut connector = HttpsConnector::from((Dial(phases.clone()), self.0.clone()));
+        let mut connector = HttpsConnector::from((Dial(phases.clone()), self.tls.clone()));
+        let names = self.names.clone();
         let connect = connector.call(uri);
         Box::pin(async move {
             let socket = connect.await?;
@@ -212,6 +224,7 @@ impl Service<Uri> for Connector {
                 socket: TokioIo::new(HttpIo {
                     socket: TokioIo::new(socket),
                     incoming: Default::default(),
+                    outgoing: super::headers::Outgoing::new(names),
                     meta,
                 }),
             })
@@ -383,9 +396,10 @@ mod tests {
             }
         });
         let mut api = super::super::ApiRequestContext::new(json!({})).unwrap();
-        api.client =
-            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-                .build(Connector(Arc::new(client)));
+        api.client = super::super::Transport::new(Connector {
+            tls: Arc::new(client),
+            names: Default::default(),
+        });
         let url = format!("https://localhost:{}/", address.port());
         for i in 0..2 {
             let r = api.fetch(&url, &json!({"timeout":5000})).await.unwrap();
