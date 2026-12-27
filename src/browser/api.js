@@ -483,6 +483,8 @@ function __browserAPI(host,delay=__chDelay) {
                 _options:options
             }
             ctx.clock=clock(wide)
+            ctx._debug=__chDebugger(send,delay,()=>options.timeout??timeout)
+            Object.defineProperty(ctx,"debugger",{enumerable:true,get:()=>ctx._debug.api()})
             ctx.credentials={
                 async install(){await wide("credentials-install",{})},
                 create:(rpId,options={})=>wide("credentials-create",{rpId,options}),
@@ -537,7 +539,14 @@ function __browserAPI(host,delay=__chDelay) {
                 }
                 return row.result
             }
-            async function run(action,params={}) {
+            let internal=false
+            function run(action,params={}) {
+                const debug=context(state.ctx)._debug
+                if(!internal && debug.active(action))
+                    return debug.invoke(action,params,state,raw,p=>perform(action,p))
+                return perform(action,params)
+            }
+            async function perform(action,params) {
                 const parent=context(state.ctx)._events
                 const tab=state.page._events
                 if(parent.active())await parent.before()
@@ -692,6 +701,13 @@ function __browserAPI(host,delay=__chDelay) {
                     await run("tab-close")
                 },isClosed:()=>state.closed,
                 pause:()=>run("pause"),
+                _wrapApiCall(fn,options={}){
+                    // Snapshot the flag when the operation is issued.
+                    // Never suppress unrelated work while a promise waits.
+                    const prior=internal
+                    internal=prior || !!options.internal
+                    try{return fn()}finally{internal=prior}
+                },
                 async pickLocator(opts){return portableLocator(await run("pick-locator",{...opts,attribute:testIdAttribute}))},
                 async cancelPickLocator(){await run("cancel-pick-locator")},
                 async hideHighlight(){await run("hide-highlight")},

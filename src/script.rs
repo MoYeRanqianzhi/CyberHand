@@ -23,6 +23,8 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/cdp.js"),
     "\n",
+    include_str!("browser/debug.js"),
+    "\n",
     include_str!("browser/expect.js"),
     "\n",
     include_str!("browser/aria.js"),
@@ -476,6 +478,18 @@ impl Script {
                 ];
                 if browser {
                     globals.push(("__chDelay", functions.delay(None, None)));
+                    // Match a context's run-to location without making a
+                    // browser round trip for every intervening operation.
+                    // A pause itself still uses the trusted call site
+                    // attached to the tool request by Rust.
+                    let source = functions.browser_file.clone();
+                    globals.push((
+                        "__chCallLocation",
+                        HostFunction::new(move |_, call| {
+                            let (line,column)=call.location().unwrap_or_default();
+                            HostValue::from_json(&json!({"file":source,"line":line.saturating_sub(1),"column":column}))
+                        }).into(),
+                    ));
                     // Browser response bodies and protocol traces are
                     // contiguous bytes, unlike an array of JS values.
                     // Reserve a zeroed byte buffer within the heap budget

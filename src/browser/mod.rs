@@ -581,7 +581,17 @@ impl Pool {
             .as_str()
             .unwrap_or(entry.browser.selected())
             .to_owned();
-        if let Some(wait) = entry.debugger.before(&action, &p, &tab)? {
+        if action == "debug-hold" {
+            entry.browser.page(Some(&tab))?;
+        }
+        if let Some(pause) = entry.debugger.before(&action, &p, &tab)? {
+            let wait = match pause {
+                debug::Suspension::Script(info) => {
+                    return Ok(json!({"browserId":entry.browser.id(),
+                    "controller":entry.label,"session":name,"tab":tab,"result":info}));
+                }
+                debug::Suspension::External(wait) => wait,
+            };
             let id = entry.browser.id().to_owned();
             drop(state);
             wait.resume().await?;

@@ -18,13 +18,24 @@ struct State {
 struct Breakpoint {
     run: Option<Uuid>,
     at: Option<(String, u32)>,
+    // The script may still have to submit the operation that just
+    // resumed. Stepping must stop at the following operation.
+    resumed: Option<Uuid>,
 }
 struct Paused {
     id: Uuid,
     run: Uuid,
     tab: String,
     info: Value,
-    reply: oneshot::Sender<()>,
+    reply: Option<oneshot::Sender<()>>,
+}
+
+// A context debugger can resume from a sibling promise on the same
+// interpreter. Return that pause to the caller without holding the
+// script's only command channel. Ordinary breakpoints wait in Rust.
+pub(super) enum Suspension {
+    Script(Value),
+    External(Wait),
 }
 pub(super) struct Wait {
     id: Uuid,
@@ -142,11 +153,16 @@ impl Debugger {
             state.stop = None;
         } else {
             let run = paused.map(|p| p.run);
-            state.stop =
-                (step || at.is_some() || action == "pause-next").then_some(Breakpoint { run, at });
-            if let Some(pause) = state.paused.take() {
-                pause
-                    .reply
+            let resumed = paused.filter(|p| p.reply.is_none()).map(|p| p.id);
+            state.stop = (step || at.is_some() || action == "pause-next").then_some(Breakpoint {
+                run,
+                at,
+                resumed,
+            });
+            if let Some(pause) = state.paused.take()
+                && let Some(reply) = pause.reply
+            {
+                reply
                     .send(())
                     .map_err(|_| anyhow::anyhow!("script already stopped"))?;
             }
@@ -155,7 +171,7 @@ impl Debugger {
         Ok(self.status())
     }
 
-    pub fn before(&self, action: &str, p: &Value, tab: &str) -> Result<Option<Wait>> {
+    pub fn before(&self, action: &str, p: &Value, tab: &str) -> Result<Option<Suspension>> {
         // Internal housekeeping is invisible to the user. A step stops
         // before an actual action, never halfway through a callback reply.
         if p.get("_site").is_none()
@@ -177,16 +193,21 @@ impl Debugger {
             return Ok(None);
         }
         let mut state = self.0.lock().unwrap();
-        if state.stop.is_none() && action != "pause" {
+        let local = action == "debug-hold";
+        let immediate = local || action == "pause";
+        if state.stop.is_none() && !immediate {
             return Ok(None);
         }
         let site = &p["_site"];
         let run = Uuid::parse_str(site["run"].as_str().context("missing script ID")?)?;
         let file = site["file"].as_str().unwrap_or("run.js").replace('\\', "/");
         let line = site["line"].as_u64().unwrap_or(0);
-        if action != "pause"
+        if !immediate
             && !state.stop.as_ref().is_some_and(|bp| {
                 bp.run.is_none_or(|r| r == run)
+                    && !bp
+                        .resumed
+                        .is_some_and(|id| p["_resumedPause"] == id.to_string())
                     && bp.at.as_ref().is_none_or(|(name, row)| {
                         u64::from(*row) == line
                             && (file == *name || file.ends_with(&format!("/{name}")))
@@ -199,7 +220,27 @@ impl Debugger {
             state.paused.is_none(),
             "a script is already paused in this session"
         );
-        state.stop = None;
+        let action = if local {
+            p["command"]
+                .as_str()
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= 80
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b == b'-' || b.is_ascii_digit())
+                })
+                .context("expected a browser action to pause")?
+        } else {
+            action
+        };
+        if state
+            .stop
+            .as_ref()
+            .is_none_or(|bp| bp.run.is_none_or(|owner| owner == run))
+        {
+            state.stop = None;
+        }
         let id = Uuid::new_v4();
         let (reply, signal) = oneshot::channel();
         let info = json!({"paused":true,"pauseId":id.to_string(),"tab":tab,"action":action,
@@ -208,13 +249,16 @@ impl Debugger {
             id,
             run,
             tab: tab.to_owned(),
-            info,
-            reply,
+            info: info.clone(),
+            reply: (!local).then_some(reply),
         });
-        Ok(Some(Wait {
+        if local {
+            return Ok(Some(Suspension::Script(info)));
+        }
+        Ok(Some(Suspension::External(Wait {
             id,
             state: Arc::downgrade(&self.0),
             signal,
-        }))
+        })))
     }
 }

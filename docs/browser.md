@@ -502,6 +502,20 @@ await page.locator("field=email").fill("buyer@example.org")
 
 在脚本里用 `await page.pause()` 暂停。也可以在运行前设置一次断点。暂停不占用浏览器锁，同一控制者可以在另一个终端查看页面。单步会在下一个浏览器操作执行前停下，纯 JavaScript 计算不会触发断点。
 
+脚本内用 `context.debugger` 控制该上下文的页面。调用 `requestPause()` 会在下一次页面操作之前暂停。启动操作后，先等待 `pausedstatechanged` 事件并检查 `pausedDetails()`，再调用 `resume()` 放行或用 `next()` 执行一步。用 `runTo({file, line, column})` 继续到脚本指定位置，行和列可选。恢复时同样会发出事件，未暂停时详情为 `null`。
+
+```js
+const dbg = page.context().debugger
+await dbg.requestPause()
+const stopped = dbg.waitForEvent("pausedstatechanged")
+const click = page.getByRole("button", {name: "继续"}).click()
+await stopped
+const details = dbg.pausedDetails()
+await dbg.resume()
+await click
+return details
+```
+
 ```sh
 ch browser -s work pause-at checkout.js:12
 ch browser -s work run-code --filename=checkout.js

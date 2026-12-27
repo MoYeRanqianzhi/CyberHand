@@ -3534,6 +3534,103 @@ def check_persistent_context(cli, root, config, engine):
     print("Reusable named profiles, temporary contexts, instance replacement, exclusive access and page-owned cleanup passed.")
 
 
+def check_context_debugger(cli, start, root):
+    """A paused action must yield to this program and to other controllers."""
+    code=r"""async (page,line)=>{
+        const dbg=page.context().debugger
+        const button=page.locator("button")
+        const other=await browser.newPage()
+        await page.bringToFront()
+        await page.setContent('<button onclick="this.textContent=Number(this.textContent)+1">0</button>')
+        const rows=[]
+        const calls=[]
+        const blocked=async fn=>{try{await fn();return false}catch(e){return e.message}}
+        const wait=()=>dbg.waitForEvent("pausedstatechanged",{timeout:3000})
+        const gate=async fn=>{
+            const pending=fn()
+            await wait()
+            const details=dbg.pausedDetails()
+            rows.push([details.title,details.location,await button.textContent()])
+            return {pending}
+        }
+        rows.push(dbg.pausedDetails(),await blocked(()=>dbg.resume()),await blocked(()=>dbg.next()))
+        await dbg.requestPause()
+        await other.title()
+        await page._wrapApiCall(()=>page.title(),{internal:true})
+        const first=await gate(()=>button.click())
+        rows.push(await blocked(()=>dbg.requestPause()))
+        dbg.on("apicallsupdated",updates=>{
+            for(const c of updates)calls.push([c.id,c.title,c.status,c.location.line,c.actionPoint?.x,c.error,c.newLogEntries.length])
+        })
+        await dbg._enable()
+        await Promise.all([dbg.next(),wait(),first.pending])
+        const second=await gate(()=>page.click("button"))
+        const source=dbg.pausedDetails().location
+        await dbg.runTo({file:source.file,line})
+        await second.pending
+        await page.content()
+        const third=await gate(()=>button.click())
+        await Promise.all([dbg.resume(),wait(),third.pending])
+        const pause=await gate(()=>page.pause())
+        await dbg.resume()
+        await pause.pending
+        rows.push(dbg.pausedDetails())
+        await page._wrapApiCall(()=>page.click("button"),{internal:true})
+        await page.click("input",{timeout:200}).catch(()=>{})
+        await other.close()
+        return [rows,calls,await button.textContent()]
+    }"""
+    def line(prefix):
+        return next(i for i,s in enumerate(code.splitlines(),1) if prefix in s)
+    rows,calls,value=cli("run-code",code,"--arg="+str(line("const third=")))["result"]
+    assert rows[0] is None and all(rows[1:3]) and rows[4] and rows[-1] is None,rows
+    for index,label,source,count in [(3,"Click","const first=","0"),(5,"Click","const second=","1"),
+                                       (6,"Click","const third=","2"),(7,"Pause","const pause=","3")]:
+        title,loc,before=rows[index]
+        assert label in title and loc["line"]==line(source) and loc["file"]=="run.js" and loc["column"]>0,rows
+        assert before==count,rows
+    clicks=[row for row in calls if row[1]=="Click"]
+    assert [r[2] for r in clicks if r[0]==clicks[0][0]]==["running","success"],clicks
+    assert len({r[0] for r in clicks})==4 and clicks[-1][2]=="error" and clicks[-1][5],clicks
+    assert all(r[6]>0 for r in clicks) and any(isinstance(r[4],(int,float)) for r in clicks),clicks
+    assert value=="4",value
+
+    # The Rust dashboard and the local debugger share the same pause.
+    # A user step must run the original command exactly once, then stop
+    # at the next line even if the selected tab changes while suspended.
+    (root/"context-debug.js").write_text("""async page=>{
+        const dbg=page.context().debugger
+        await dbg.requestPause()
+        await page.locator("button").click()
+        return await page.locator("button").textContent()
+    }""",encoding="utf8")
+    process=start("run-code","--filename=context-debug.js")
+    def wait_for_pause(line):
+        for _ in range(100):
+            row=cli("debug-status")["result"]
+            if row["paused"]:
+                assert row["line"]==line and row["file"]=="context-debug.js",row
+                return row
+            if process.poll() is not None:
+                raise AssertionError(process.communicate())
+            time.sleep(.03)
+        raise AssertionError(row)
+    try:
+        first=wait_for_pause(4)
+        assert first["action"]=="click",first
+        cli("step-over","--pause-id="+first["pauseId"])
+        second=wait_for_pause(5)
+        assert first["pauseId"]!=second["pauseId"] and first["tab"]==second["tab"]
+        cli("resume","--pause-id="+second["pauseId"])
+        result,err=process.communicate(timeout=6)
+        assert not err and json.loads(result)["result"]=="5",(result,err)
+    finally:
+        if process.poll() is None:
+            start("resume").communicate(timeout=5)
+    cli("goto","/first")
+    print("Context debugger events, run-to location, live API calls, stepping and external resume passed.")
+
+
 def check_chromium_tracing(cli, root):
     """Check the original DevTools JSON, including file and JS byte parity."""
     folder=root/"performance"
@@ -3891,6 +3988,7 @@ def check(folder, binary, server, engine=None):
             a = cli("open", "/first", "--config=browser.json")
             check_inspector(cli, root, a["tab"])
             check_string_evaluation(cli)
+            check_context_debugger(cli,start,root)
             check_targeted_input(cli)
             check_web_assertions(cli)
             check_locator_handlers(cli)
@@ -3978,6 +4076,7 @@ def check(folder, binary, server, engine=None):
         check_cdp(cli, root, origin)
         check_cdp_sessions(cli, origin)
         check_chromium_tracing(cli, root)
+        check_context_debugger(cli,start,root)
         check_auto_names(cli, root)
         check_targeted_input(cli)
         check_web_assertions(cli)
