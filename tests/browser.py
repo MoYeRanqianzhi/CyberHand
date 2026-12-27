@@ -1357,6 +1357,27 @@ def check_inspector(cli, root, tab):
     print("Inspector snapshots, handles, cross-origin frame input and navigation passed.")
 
 
+def check_initial_viewport(cli):
+    """The first inline script must see the context size, even on a cold window."""
+    sizes=cli("run-code",r"""async page=>{
+        const rows=[]
+        for(let i=0;i<6;i++){
+            const width=649+i
+            const ctx=await browser.newContext({viewport:{width,height:493}})
+            await ctx.addInitScript(()=>window.startView=innerWidth)
+            const next=ctx.waitForEvent("page",{timeout:3000})
+            const child=await ctx.newPage("/isolated")
+            await next
+            rows.push([width,child.viewportSize().width,...await child.evaluate(()=>[window.startView,window.first[0],innerWidth])])
+            await ctx.close()
+        }
+        await page.bringToFront()
+        return rows
+    }""")["result"]
+    assert sizes==[[width]*5 for width in range(649,655)],sizes
+    print("Initial Firefox viewport before context scripts and document scripts passed.")
+
+
 def check_init_scripts(cli):
     """Keep context scripts and callbacks separate from page registrations."""
     inheritance = cli("run-code", """async page=>{
@@ -3629,6 +3650,8 @@ def check(folder, binary, server, engine=None):
             check_devices(cli, a["tab"], engine)
             check_recording(cli, root, a["tab"], origin)
             check_clock(cli, a["tab"])
+            if engine=="firefox":
+                check_initial_viewport(cli)
             check_init_scripts(cli)
             check_workers(cli)
             check_socket_routes(cli)

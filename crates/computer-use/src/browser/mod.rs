@@ -500,7 +500,25 @@ impl Browser {
                     page.initializing, page.frames.len(), page.worlds.len()
                 )
             })
-        })??
+        })???;
+        // Firefox creates the blank window and applies its context
+        // viewport asynchronously. The load notification can arrive
+        // before the content process has the new dimensions. Await the
+        // native resize on this new blank without pinning a page override
+        // or changing dimensions chosen by a popup's opener.
+        if self.engine() == Engine::Firefox {
+            let page = self.page(Some(id))?;
+            let metrics = page.attached(|t| t.settings.viewport.clone())?;
+            if metrics.get("width").is_some() {
+                timeout(
+                    Duration::from_secs(10),
+                    page.call("Emulation.clearDeviceMetricsOverride", metrics),
+                )
+                .await
+                .context("Firefox did not apply the initial viewport")??;
+            }
+        }
+        Ok(())
     }
 
     pub async fn close_page(&mut self, id: &str) -> Result<()> {
