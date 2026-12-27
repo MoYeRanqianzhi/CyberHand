@@ -75,7 +75,8 @@ Network      requests [--filter=REGEX] [--static] [--all]  request INDEX  websoc
              console [debug|info|warning|error]  page-errors  --all  --clear
              route PATTERN --status=200 --body=TEXT | --abort[=REASON] | --header="X-Key: value"
              route-list  unroute [PATTERN]  --resource-type=fetch  --times=N
-             har-start  har-stop [FILE]  har-save [FILE]  route-from-har FILE
+             har-start [--mode=full|minimal] [--content=embed|attach|omit] [--url-filter=GLOB]
+             har-stop [FILE.har|FILE.har.zip]  har-save [FILE]  route-from-har FILE
              open --webmcp  webmcp-list  webmcp-call NAME --params=JSON [--frame=ID]
 Storage      state-save [FILE] [--indexed-db] [--opfs] [--credentials]  state-load FILE
              cookie-list|get|set|delete|clear
@@ -617,7 +618,16 @@ pub(crate) fn within_result_limit(row: &Value, bytes: bool) -> bool {
 
 // A script that requests a state file or binary capture also receives
 // its contents. Direct commands return only the file receipt.
-pub(crate) fn publish(out: &mut Value, path: &Path, action: &str, scripted: bool) -> Result<()> {
+pub(crate) fn publish(
+    out: &mut Value,
+    path: &Path,
+    action: &str,
+    scripted: bool,
+    resources: Option<&Path>,
+) -> Result<()> {
+    if matches!(action, "har-stop" | "har-save") {
+        attachments(out, path, resources)?;
+    }
     if scripted {
         let mut file = json!({"result":out["result"]});
         deliver(&mut file, Some(path), action, false)?;
@@ -628,6 +638,71 @@ pub(crate) fn publish(out: &mut Value, path: &Path, action: &str, scripted: bool
     }
 }
 
+// Sidecars are content-addressed by the recorder. Publish the manifest
+// last so a visible archive never refers to a half-written resource.
+// Reuse an existing regular file only if the bytes are identical.
+fn attachments(out: &mut Value, path: &Path, resources: Option<&Path>) -> Result<()> {
+    let Some(items) = out["result"]
+        .as_object_mut()
+        .and_then(|obj| obj.remove("resources"))
+    else {
+        return Ok(());
+    };
+    let base = std::path::absolute(path)?
+        .parent()
+        .context("HAR needs a parent")?
+        .canonicalize()?;
+    let dir = resources.unwrap_or(&base).canonicalize()?;
+    let prefix = dir
+        .strip_prefix(&base)
+        .context("HAR resources must stay next to or below the archive")?;
+    let files = items.as_object().context("expected HAR resources")?;
+    for (name, encoded) in files {
+        let (hash, suffix) = name.split_once('.').context("invalid HAR resource")?;
+        ensure!(
+            hash.len() == 40
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                && !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "invalid HAR resource name"
+        );
+        let target = dir.join(name);
+        let bytes = STANDARD.decode(encoded.as_str().context("expected HAR resource bytes")?)?;
+        if let Ok(meta) = target.symlink_metadata() {
+            ensure!(
+                meta.is_file() && meta.len() == bytes.len() as u64 && fs::read(&target)? == bytes,
+                "existing HAR resource has different contents"
+            );
+            continue;
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        file.write_all(&bytes)?;
+        file.persist_noclobber(&target)?;
+    }
+    if prefix.as_os_str().is_empty() {
+        return Ok(());
+    }
+    for entry in out["result"]["log"]["entries"]
+        .as_array_mut()
+        .context("invalid HAR entries")?
+    {
+        for field in ["/request/postData/_file", "/response/content/_file"] {
+            if let Some(value) = entry.pointer_mut(field) {
+                let file = value.as_str().context("invalid HAR resource reference")?;
+                ensure!(files.contains_key(file), "unknown HAR resource");
+                *value = Value::String(
+                    prefix
+                        .join(file)
+                        .to_str()
+                        .context("expected UTF-8 resource path")?
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Publish complete artifacts only. A caller supplies the file path, a
 /// page never chooses where its responses or downloads are saved.
 pub(crate) fn deliver(
@@ -636,7 +711,8 @@ pub(crate) fn deliver(
     action: &str,
     base64: bool,
 ) -> Result<()> {
-    let artifact = (action == "show" && out["result"]["base64"].is_string())
+    let artifact = (matches!(action, "show" | "har-stop" | "har-save")
+        && out["result"]["base64"].is_string())
         || matches!(
             action,
             "screenshot"
@@ -774,6 +850,40 @@ impl Args {
         }
         let source = p["filename"].as_str().map(str::to_owned);
         let path = prepare(&mut p)?;
+        let resources = if matches!(action.as_str(), "har-stop" | "har-save") {
+            if let Some(dir) = p["resourcesDir"].as_str() {
+                let file = path
+                    .as_ref()
+                    .context("resourcesDir requires a named HAR file")?;
+                ensure!(
+                    !file
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".zip"),
+                    "resourcesDir is not compatible with ZIP"
+                );
+                let dir = std::path::absolute(dir)?;
+                if !dir.try_exists()? {
+                    fs::create_dir(&dir)?;
+                }
+                let dir = dir.canonicalize()?;
+                ensure!(
+                    dir.is_dir()
+                        && dir.starts_with(
+                            std::path::absolute(file)?
+                                .parent()
+                                .context("missing parent")?
+                                .canonicalize()?
+                        ),
+                    "HAR resources must stay next to or below the archive"
+                );
+                Some(dir)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let owner = Controller::cli(self.controller.as_deref())?;
         let base64 = p["base64"] == true;
         let raw = p["raw"] == true;
@@ -829,6 +939,11 @@ impl Args {
                 .then(|| out["videoFilename"].as_str().map(PathBuf::from))
                 .flatten()
         });
+        if matches!(action.as_str(), "har-stop" | "har-save")
+            && let Some(path) = path.as_deref()
+        {
+            attachments(&mut out, path, resources.as_deref())?;
+        }
         deliver(&mut out, path.as_deref(), &action, base64)?;
         if action.starts_with("credentials-") {
             super::redact_fixtures(&mut out["result"]);

@@ -3,7 +3,8 @@
 //! needed. Set CH_TEST_BROWSER to test a particular installed executable.
 use anyhow::Result;
 use cyberhand_computer_use::browser::{
-    Browser, ClockAction, CoverageKind, CoverageReport, Launch, VideoOptions, VideoSize,
+    Browser, ClockAction, CoverageKind, CoverageReport, HarContent, HarFilter, HarOptions, Launch,
+    VideoOptions, VideoSize, read_har,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -13,6 +14,54 @@ fn launch() -> Launch {
         executable: std::env::var_os("CH_TEST_BROWSER").map(PathBuf::from),
         ..Launch::default()
     }
+}
+
+#[tokio::test]
+#[ignore = "needs a Chromium browser"]
+async fn har_guards_end_with_their_native_context() -> Result<()> {
+    let mut browser = Browser::launch(launch()).await?;
+    browser.new_context("har").await?;
+    let options = HarOptions {
+        content: HarContent::Attach,
+        url_filter: Some(HarFilter::Glob("**/fixture".into())),
+        ..Default::default()
+    };
+    let first = browser.start_har(Some("har"), options.clone())?;
+    assert!(browser.start_har(Some("har"), options.clone()).is_err());
+    let other = browser.start_har(None, HarOptions::default())?;
+    drop(first);
+    let recording = browser.start_har(Some("har"), options.clone())?;
+    browser.execute(json!({"action":"route","contextWide":true,"context":"har","pattern":"**/*","body":"<title>Sample</title>","contentType":"text/html"})).await?;
+    let id = browser.new_page(Some("har")).await?;
+    browser
+        .page(Some(&id))?
+        .goto("http://127.0.0.1/fixture")
+        .await?;
+    browser.close_page(&id).await?;
+    let archive = recording.stop().await?;
+    assert_eq!(archive.manifest["log"]["pages"][0]["title"], "Sample");
+    let data = read_har(&archive.zip()?, |_, _| panic!("unexpected file access"))?;
+    let entries = data["log"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["request"]["url"], "http://127.0.0.1/fixture");
+    assert_eq!(
+        entries[0]["response"]["content"]["text"],
+        "PHRpdGxlPlNhbXBsZTwvdGl0bGU+",
+        "{entries:?}"
+    );
+    assert!(
+        other.stop().await?.manifest["log"]["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let stale = browser.start_har(Some("har"), options.clone())?;
+    browser.close_context("har").await?;
+    browser.new_context("har").await?;
+    let fresh = browser.start_har(Some("har"), options)?;
+    assert!(stale.stop().await.is_err());
+    fresh.stop().await?;
+    browser.close().await
 }
 
 #[tokio::test]

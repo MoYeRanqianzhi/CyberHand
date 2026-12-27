@@ -67,6 +67,7 @@ impl ScriptCommands {
             }
             let mut cleanup = s.release_bindings(run);
             s.traces.retain(|_, trace| trace.retain(run));
+            s.hars.release(run);
             cleanup.extend(s.targets.iter_mut().flat_map(|t| {
                 let mut effects = t.routes.release(&t.session, run);
                 t.cancel_video(run, &mut effects);
@@ -145,6 +146,8 @@ impl ScriptCommands {
                         // Deliver any queued callback separately beforehand.
                         | "video-drain"
                         | "video-stop"
+                        | "har-start"
+                        | "har-stop"
                         | "page-video-save"
                         | "page-video-delete"
                         | "page-video-path"

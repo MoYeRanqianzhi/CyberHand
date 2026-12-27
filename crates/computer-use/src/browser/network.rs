@@ -2,6 +2,7 @@
 //! browser. Synthetic responses are retained here because the browser's
 //! durable store only sees real transfers. A request number never points
 //! at a different request after navigation, clearing or eviction.
+pub(super) mod har;
 mod idle;
 
 use super::{
@@ -36,6 +37,7 @@ struct EarlyBody {
 #[derive(Clone)]
 struct Request {
     index: u64,
+    cleared: bool,
     session: String,
     native: String,
     start: u64,
@@ -60,6 +62,12 @@ impl Request {
 
     fn response(&mut self, r: &Value, sequence: u64) {
         self.response = sequence;
+        if r["requestHeaders"]
+            .as_object()
+            .is_some_and(|h| !h.is_empty())
+        {
+            self.data["requestHeaders"] = r["requestHeaders"].clone();
+        }
         for (key, field) in [
             ("status", "status"),
             ("statusText", "statusText"),
@@ -433,6 +441,7 @@ impl Traffic {
                 self.bytes += bytes;
                 self.requests.push_back(Request {
                     index: self.next,
+                    cleared: false,
                     session: session.into(),
                     native: native.into(),
                     start: sequence,
@@ -460,10 +469,23 @@ impl Traffic {
                 };
                 self.bytes -= row.bytes;
                 match method {
-                    "Network.responseReceived" => row.response(&p["response"], sequence),
+                    "Network.responseReceived" => {
+                        row.response(&p["response"], sequence);
+                        if let (Some(end), Some(start)) =
+                            (p["timestamp"].as_f64(), row.data["timestamp"].as_f64())
+                        {
+                            row.data["responseStart"] = json!(((end - start) * 1000.).max(0.));
+                        }
+                    }
                     "Network.requestServedFromCache" => row.data["fromCache"] = json!(true),
                     _ => {
                         row.end = sequence;
+                        if p["requestHeaders"]
+                            .as_object()
+                            .is_some_and(|h| !h.is_empty())
+                        {
+                            row.data["requestHeaders"] = p["requestHeaders"].clone();
+                        }
                         row.data["bytes"] = p["encodedDataLength"].clone();
                         if let Some(protocol) = p.get("protocol") {
                             row.data["protocol"] = protocol.clone()
@@ -575,6 +597,9 @@ impl Page<'_> {
                 let sessions = scope(s, &self.top, self.browser.extension.is_some());
                 let loader = p["loaderId"].as_str().or(t.loader.as_deref());
                 let r = s.traffic.requests.iter().rev().find(|r| {
+                    if r.cleared {
+                        return false;
+                    }
                     if document {
                         sessions.contains(&r.session)
                             && r.data["frameId"] == self.frame.as_deref().unwrap_or(&t.native)
@@ -637,7 +662,11 @@ impl Page<'_> {
                 .rev()
                 .filter(|r| {
                     let row = &r.data;
-                    if !ids.contains(&r.session) || r.start < threshold || r.start <= since {
+                    if r.cleared
+                        || !ids.contains(&r.session)
+                        || r.start < threshold
+                        || r.start <= since
+                    {
                         return false;
                     }
                     if filter
@@ -659,8 +688,19 @@ impl Page<'_> {
                 .collect::<Vec<_>>();
             out.reverse();
             if p["clear"] == true {
-                s.traffic.requests.retain(|r| !ids.contains(&r.session));
-                s.traffic.early.retain(|r| !ids.contains(&r.session));
+                // A clear removes public handles immediately. Keep only
+                // the inflight metadata needed for a subscribed recorder.
+                let recording = s.hars.active() || !s.traces.is_empty();
+                s.traffic.requests.retain_mut(|r| {
+                    if !ids.contains(&r.session) {
+                        return true;
+                    }
+                    r.cleared = true;
+                    recording && r.end == 0
+                });
+                if !recording {
+                    s.traffic.early.retain(|r| !ids.contains(&r.session));
+                }
                 s.traffic.recount();
             }
             out
@@ -789,7 +829,9 @@ impl Page<'_> {
                         s.traffic
                             .requests
                             .iter()
-                            .find(|r| r.index == index && sessions.contains(&r.session))
+                            .find(|r| {
+                                !r.cleared && r.index == index && sessions.contains(&r.session)
+                            })
                             .cloned()
                     })
                     .context("request expired or belongs to a different page")?;
@@ -919,7 +961,11 @@ impl Request {
             .query_pairs()
             .map(|(k, v)| json!({"name":k,"value":v}))
             .collect::<Vec<_>>();
-        let version = d["protocol"].as_str().unwrap_or("HTTP/1.1");
+        let version = match d["protocol"].as_str().unwrap_or("HTTP/1.1") {
+            "h2" => "HTTP/2.0".into(),
+            "h3" => "HTTP/3.0".into(),
+            other => other.to_ascii_uppercase(),
+        };
         let request = json!({"method":d["method"],"url":url,"httpVersion":version,"cookies":[],
                 "headers":pairs(&d["requestHeaders"]),"queryString":query,"headersSize":-1,"bodySize":0});
         let content = json!({"mimeType":d["mime"].as_str().unwrap_or(""),"size":0});
@@ -936,6 +982,7 @@ impl Request {
                     "httpVersion":version,"cookies":[],"headers":pairs(&d["responseHeaders"]),"content":content,"redirectURL":redirect,
                     "headersSize":-1,"bodySize":d["bytes"].as_u64().unwrap_or(0)},
                 "cache":{},"timings":{"send":0,"wait":duration,"receive":0},"_resourceType":d["resourceType"]});
+        super::har::details(&mut entry, d);
         if let Some(failure) = d["failure"].as_str() {
             entry["response"]["_failureText"] = json!(failure);
         }
@@ -998,49 +1045,55 @@ impl Traffic {
 }
 
 impl Page<'_> {
-    pub(super) async fn har(&self, action: &str, p: &Value) -> Result<Value> {
-        if action == "har-start" {
-            self.browser.wire.state(|s| -> Result<()> {
-                let t = s
-                    .targets
-                    .iter_mut()
-                    .find(|t| t.session == self.session)
-                    .context("page closed")?;
-                ensure!(t.settings.har.is_none(), "archive already recording");
-                t.settings.har = Some(s.sequence);
-                Ok(())
-            })?;
-            return Ok(Value::Null);
-        }
-        let since = if action == "har-stop" {
-            self.attached(|t| t.settings.har)?
-                .context("start an archive first")?
-        } else {
-            0
-        };
-        let mut options = json!({"since":since,"static":true,"all":true});
+    // A one-shot archive is deliberately limited to the page's current
+    // journal. Continuous context recordings use the event stream.
+    pub(super) async fn har(&self, p: &Value) -> Result<Value> {
+        let settings = har::options(p)?;
+        let filter = settings
+            .url_filter
+            .as_ref()
+            .map(|v| super::route::url_pattern(&json!(v)))
+            .transpose()?;
+        let mut options = json!({"static":true,"all":true});
         if let Some(filter) = p.get("filter") {
             options["filter"] = filter.clone();
         }
         let requests = self.requests(&options)?;
-        let mut entries = Vec::new();
+        let mut archive = super::HarArchive::new(
+            self.browser.engine().family(),
+            self.browser.product(),
+            settings.mode,
+            vec![],
+        );
         let mut bytes = 0;
         for r in requests {
+            if filter
+                .as_ref()
+                .is_some_and(|re| !re.is_match(r.data["url"].as_str().unwrap_or("")))
+            {
+                continue;
+            }
             let Some(mut entry) = r.har_metadata()? else {
                 continue;
             };
             let d = &r.data;
             let request = &mut entry["request"];
-            if d["hasPostData"] == true {
-                let post = self.request_body(&r).await?;
-                request["bodySize"] = json!(post.as_str().map(str::len).unwrap_or(0));
-                request["postData"] = json!({"mimeType":mime(&d["requestHeaders"]),"text":post});
+            if d["hasPostData"] == true && settings.content != super::HarContent::Omit {
+                if let Some(encoded) = d["requestBodyBase64"].as_str() {
+                    request["bodySize"] = json!(STANDARD.decode(encoded)?.len());
+                    request["postData"] = json!({"encoding":"base64","text":encoded,"mimeType":mime(&d["requestHeaders"])});
+                } else {
+                    let post = self.request_body(&r).await?;
+                    request["bodySize"] = json!(post.as_str().map(str::len).unwrap_or(0));
+                    request["postData"] =
+                        json!({"mimeType":mime(&d["requestHeaders"]),"text":post});
+                }
             }
             let content = &mut entry["response"]["content"];
             if r.end != 0
                 && r.response != 0
                 && d["redirectedTo"].is_null()
-                && p["omitContent"] != true
+                && settings.content != super::HarContent::Omit
                 && d["status"] != 204
                 && d["method"] != "HEAD"
             {
@@ -1062,17 +1115,9 @@ impl Page<'_> {
                 bytes <= 48 << 20,
                 "archive exceeds 48 MiB. Filter URLs or omit content"
             );
-            entries.push(entry);
+            archive.add(entry, settings.mode, settings.content)?;
         }
-        if action == "har-stop" {
-            self.browser.wire.state(|s| {
-                if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
-                    t.settings.har = None;
-                }
-            });
-        }
-        Ok(
-            json!({"log":{"version":"1.2","creator":{"name":"CyberHand","version":env!("CARGO_PKG_VERSION")},"entries":entries}}),
-        )
+        let zip = har::zipped(p);
+        tokio::task::spawn_blocking(move || archive.result(zip)).await?
     }
 }

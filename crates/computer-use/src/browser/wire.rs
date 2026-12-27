@@ -214,6 +214,27 @@ impl Wire {
     }
 }
 
+// Assign reply IDs at the same point as unsolicited renderer commands.
+// Draining here on both completion and detach keeps the queue moving
+// even when every response slot had been used by one closing target.
+fn schedule_bodies(
+    shared: &mut State,
+    bodies: &mut HashMap<u64, super::network::har::ReadBody>,
+    commands: &mut Vec<Command>,
+    sequence: u64,
+) {
+    while let Some(read) = shared.hars.next(bodies.len()) {
+        let method = if read.post {
+            "Network.getRequestPostData"
+        } else {
+            "Network.getResponseBody"
+        };
+        let msg = message(&read.session, method, json!({"requestId":read.native}));
+        bodies.insert(sequence + commands.len() as u64, read);
+        commands.push((msg, None, None));
+    }
+}
+
 async fn pump(
     mut socket: impl Transport,
     mut rx: mpsc::Receiver<Work>,
@@ -224,6 +245,7 @@ async fn pump(
     let mut pending = HashMap::<u64, Response>::new();
     let mut scripts = HashMap::<u64, (String, Uuid)>::new();
     let mut sources = HashMap::<u64, super::coverage::Source>::new();
+    let mut bodies = HashMap::<u64, super::network::har::ReadBody>::new();
     let mut authenticators = HashMap::<u64, String>::new();
     // Unsolicited attachments do not have a waiting caller. Track
     // initialization replies here so a first navigation can wait for
@@ -256,6 +278,12 @@ async fn pump(
             frame = socket.receive() => {
                 let Some(mut data) = frame? else { return Ok(()) };
                 if let Some(id) = data["id"].as_u64() {
+                    if let Some(read)=bodies.remove(&id){
+                        let mut shared=state.lock().unwrap();
+                        shared.hars.complete(read,&data);
+                        schedule_bodies(&mut shared,&mut bodies,&mut commands,sequence);
+                        update.send_modify(|v| *v=v.wrapping_add(1));
+                    }
                     if let Some(session)=authenticators.remove(&id){
                         let effects=state.lock().unwrap().credential_reply(&session,&data);
                         commands.extend(effects.into_iter().map(|(sid,method,params)|(message(&sid,method,params),None,None)));
@@ -300,6 +328,10 @@ async fn pump(
                     }
                     let effects=shared.event(data);
                     if detaching {
+                        let retired=bodies.extract_if(|_,read|shared.find(&read.session).is_none()).collect::<Vec<_>>();
+                        for (_,read) in retired{
+                            shared.hars.complete(read,&Value::Null);
+                        }
                         authenticators.retain(|_,sid|shared.find(sid).is_some());
                         sources.retain(|_,source|shared.find(&source.session).is_some());
                         initializing.retain(|_,(sid,_)|shared.find(sid).is_some());
@@ -319,6 +351,7 @@ async fn pump(
                         }
                         commands.push((message(&session, method, params), None,script));
                     }
+                    schedule_bodies(&mut shared,&mut bodies,&mut commands,sequence);
                     update.send_modify(|v| *v = v.wrapping_add(1));
                 }
             }

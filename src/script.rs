@@ -242,6 +242,8 @@ impl Budget {
                                 | "coverage-start"
                                 | "coverage-stop"
                                 | "tracing-start"
+                                | "har-start"
+                                | "har-stop"
                                 | "video-start"
                                 | "video-stop"
                                 | "video-show-actions"

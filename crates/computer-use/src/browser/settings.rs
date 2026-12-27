@@ -150,7 +150,6 @@ pub(super) struct Settings {
     // An explicit size equal to the current default is still an override.
     pub viewport_override: bool,
     pub session_scripts: BTreeMap<String, String>,
-    pub har: Option<u64>,
 }
 
 /// An origin with no live page still needs a document for IndexedDB.
@@ -257,6 +256,7 @@ impl Browser {
                 s.recordings.discard(&t.info.id);
                 t.info.kind = "page".into();
                 s.journal.forget(&t.info.id);
+                s.hars.hidden(&t.info.id);
                 let session = t.session.clone();
                 s.isolate_storage_scripts(&session);
             }

@@ -69,9 +69,10 @@ pub use devices::{Device, Viewport, devices};
 pub use download::Download;
 pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};
-pub use har::read_har;
+pub use har::{HarArchive, HarContent, HarFilter, HarMode, HarOptions, read_har};
 pub use launch::{Engine, Launch};
 pub use locator::Locator;
+pub use network::har::HarRecording;
 pub use observe::{BrowserEvent, EventBatch};
 pub use realm::Frame;
 pub use request::{ApiRequestContext, ApiResponse};
@@ -432,6 +433,7 @@ impl Browser {
             s.credentials.remove(id);
             s.forget_scripts(id);
             s.traces.remove(id);
+            s.hars.forget(id);
         });
         self.download_dirs.remove(id);
         let videos = Box::pin(self.video_after_close(Some(id), None)).await;
@@ -514,6 +516,9 @@ impl Browser {
     pub async fn close_page(&mut self, id: &str) -> Result<()> {
         let tab = self.page(Some(id))?;
         let native = tab.attached(|t| t.native.clone())?;
+        if self.wire.state(|s| s.hars.active()) {
+            let _ = timeout(Duration::from_millis(250), tab.title()).await;
+        }
         Box::pin(self.video_before_close(None, Some(id))).await;
         self.wire
             .call("", "Target.closeTarget", json!({"targetId":native}))
@@ -727,6 +732,7 @@ impl Page<'_> {
                     .find(|t| t.session == self.session && t.loader == loader)
                 {
                     t.info.title.clone_from(&title);
+                    s.hars.title(&t.info.id, &title);
                 }
             })
         }

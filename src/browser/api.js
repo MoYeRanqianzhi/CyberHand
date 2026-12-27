@@ -302,6 +302,36 @@ function __browserAPI(host,delay=__chDelay) {
             if (contexts.has(key)) return contexts.get(key)
             const members = () => Array.from(pages.values()).filter(s => s.ctx===key && !s.closed)
             let closed=false
+            const recordings=new Map()
+            let manual
+            // The file argument is validated before capture and again
+            // on publication. A late disposable only owns its original
+            // recording, even after another start on this context.
+            async function startHar(path,opts={},kind="manual"){
+                if(typeof path!=="string" || !path.length)throw new TypeError("Expected a HAR file path")
+                const {content,resourcesDir}=opts
+                const {identifier}=await wide("har-start",{...opts,path,recordingKind:kind,urlFilter:pattern(opts.urlFilter)})
+                let completion
+                const finish=async()=>{
+                    try{
+                        await wide("har-stop",{identifier,path,content,resourcesDir})
+                    }finally{
+                        recordings.delete(identifier)
+                        if(manual===handle)manual=undefined
+                    }
+                }
+                const handle={dispose:()=>completion??=finish()}
+                recordings.set(identifier,handle)
+                if(kind==="manual")manual=handle
+                return handle
+            }
+            async function finishHar(){
+                let first
+                for(const handle of Array.from(recordings.values())){
+                    try{await handle.dispose()}catch(error){first??=error}
+                }
+                if(first)throw first
+            }
             async function wide(action,params) {
                 if(closed)throw new Error("Browser context was closed")
                 const target=members()[0]
@@ -329,13 +359,17 @@ function __browserAPI(host,delay=__chDelay) {
                 },
                 async close() {
                     if(closed)return
-                    closed=true
                     if (key === undefined) return api.close()
+                    let error
+                    try{await finishHar()}catch(e){error=e}
                     await send("context-close",{name:key})
+                    closed=true
                     for (const s of members()) {s.closed=true;pages.delete(s.tab)}
                     if(handlers.size)await retireSockets()
                     contexts.delete(key)
+                    if(error)throw error
                 },
+                _startHar:startHar,_finishHar:finishHar,
                 setDefaultTimeout(ms) { options.timeout=ms },
                 setDefaultNavigationTimeout(ms) { options.navigationTimeout=ms },
                 async _run(action, params={}) {
@@ -387,6 +421,8 @@ function __browserAPI(host,delay=__chDelay) {
                 return {dispose:()=>done??=wide(finish,{})}
             }
             ctx.tracing={
+                startHar:(path,opts)=>startHar(path,opts),
+                async stopHar(){if(manual)await manual.dispose()},
                 start:opts=>disposable("tracing-start",opts,"tracing-stop"),
                 stop:opts=>wide("tracing-stop",opts),
                 startChunk:opts=>disposable("tracing-start-chunk",opts,"tracing-stop-chunk"),
@@ -772,12 +808,24 @@ function __browserAPI(host,delay=__chDelay) {
             async attach(opts={}) {await send("attach",opts);return api},
             async info(){return (await send("info")).result},
             async list(){return (await send("list")).sessions},
-            async close(){await send("close")},async detach(){await send("detach")},
+            async close(){
+                let error
+                for(const ctx of contexts.values()){
+                    try{await ctx._finishHar()}catch(e){error??=e}
+                }
+                await send("close")
+                if(error)throw error
+            },async detach(){await send("detach")},
             async newContext(opts={}) {
                 const key=opts.name || autoName("context")
-                const row=await send("context-new",{name:key,options:opts})
+                const {recordHar,...settings}=opts
+                const row=await send("context-new",{name:key,options:settings})
                 nativeContexts.set(row.result,key)
-                return context(key,opts)
+                const ctx=context(key,opts)
+                try{
+                    if(recordHar)await ctx._startHar(recordHar.path,recordHar,"context")
+                }catch(error){await ctx.close();throw error}
+                return ctx
             },
             async newPage(options={}) {
                 if (typeof options==="string") return context().newPage(options)

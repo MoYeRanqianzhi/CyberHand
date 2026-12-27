@@ -33,6 +33,20 @@ fn post_data(request: &mut Value) {
     }
 }
 
+// The patched WebKit header map reserves a separator for Set-Cookie.
+// Commas are part of an Expires date and are never safe delimiters.
+fn separate_cookies(response: &mut Value) {
+    if let Some(headers) = response["headers"].as_object_mut() {
+        for (key, v) in headers {
+            if key.eq_ignore_ascii_case("set-cookie")
+                && let Some(raw) = v.as_str()
+            {
+                *v = Value::String(raw.replace("playwright-set-cookie-separator", "\n"));
+            }
+        }
+    }
+}
+
 fn dictionary(rows: &Value) -> Value {
     let mut headers = json!({});
     for row in rows.as_array().into_iter().flatten() {
@@ -95,6 +109,9 @@ impl Page {
         let id = p["requestId"].as_str().unwrap_or_default().to_owned();
         let event = match method {
             "Network.requestWillBeSent" => {
+                if !ff && let Some(response) = p.get_mut("redirectResponse") {
+                    separate_cookies(response);
+                }
                 let intercepted = p["isIntercepted"] == true;
                 if ff {
                     let mut request = json!({"url":p["url"],"method":p["method"],"headers":dictionary(&p["headers"])});
@@ -153,6 +170,10 @@ impl Page {
                     json!({"requestId":id,"response":response,"timestamp":now}),
                 )
             }
+            "Network.responseReceived" => {
+                separate_cookies(&mut p["response"]);
+                emit(method, p)
+            }
             "Network.requestFinished" | "Network.requestFailed" => {
                 self.network.inflight.remove(&id);
                 if method == "Network.requestFailed" {
@@ -169,6 +190,9 @@ impl Page {
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
                 self.network.inflight.remove(&id);
+                if p["metrics"]["requestHeaders"].is_object() {
+                    p["requestHeaders"] = p["metrics"]["requestHeaders"].take();
+                }
                 if let Some(size) = p["metrics"].get("responseBodyBytesReceived") {
                     p["encodedDataLength"] = size.clone()
                 }

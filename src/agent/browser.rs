@@ -49,6 +49,7 @@ fn file_path(action: &str) -> bool {
             | "state-save"
             | "api-storage-state"
             | "state-load"
+            | "har-start"
             | "har-stop"
             | "har-save"
             | "route-from-har"
@@ -222,7 +223,34 @@ pub(crate) fn prepare(
             })?;
         } else {
             out = Some(files::browser_output(root, access, path)?);
-            if action == "video-start" {
+            if matches!(action.as_str(), "har-start" | "har-stop" | "har-save")
+                && let Some(dir) = p.get("resourcesDir")
+            {
+                ensure!(
+                    !path.to_ascii_lowercase().ends_with(".zip"),
+                    "resourcesDir option is not compatible with a .zip har file"
+                );
+                ensure!(
+                    p["content"] == "attach",
+                    "resourcesDir requires content attach"
+                );
+                let dir = files::browser_directory(
+                    root,
+                    access,
+                    dir.as_str().context("expected HAR resource directory")?,
+                )?;
+                ensure!(
+                    dir.starts_with(
+                        out.as_ref()
+                            .unwrap()
+                            .parent()
+                            .context("missing HAR directory")?
+                    ),
+                    "HAR resources must stay next to or below the archive"
+                );
+                p["resourcesDir"] = json!(dir);
+            }
+            if matches!(action.as_str(), "video-start" | "har-start") {
                 out = None
             }
         }
@@ -247,11 +275,12 @@ pub(super) async fn execute(
     };
     let action = files::string(&p, "action")?.to_owned();
     let scripted = command::return_contents(&p);
+    let resources = p["resourcesDir"].as_str().map(PathBuf::from);
     let mut data = client.call(p, transfer).await?;
     let mut media = Vec::new();
     let path = video_output(&root, access, path, &action, &data)?;
     if let Some(path) = path {
-        command::publish(&mut data, &path, &action, scripted)?;
+        command::publish(&mut data, &path, &action, scripted, resources.as_deref())?;
     } else if action == "screenshot" && !scripted {
         let mime = files::string(&data["result"], "mime")?.to_owned();
         let bytes = STANDARD.decode(files::string(&data["result"], "base64")?)?;

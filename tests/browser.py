@@ -2722,6 +2722,140 @@ def check_har_replay(cli, origin, tab, root):
     print("ZIP and attached HAR replay, fallback, redirects, binary POST, multipart and headers passed.")
 
 
+def check_har_recording(cli, tab, root):
+    """Keep response bytes when a page, request journal or older disposable goes away."""
+    folder=root/"recordings"
+    folder.mkdir()
+    opts=["--browser-root=recordings"]
+    cli("run-code",'async p=>p.context().tracing.startHar("bad.har")',fail=True)
+    r=cli("run-code",r"""async p=>{
+        const c=await browser.newContext({recordHar:{path:"auto.har",urlFilter:"**/echo"}})
+        const x=await browser.newContext()
+        let errors=[]
+        try{await c.tracing.startHar("invalid.zip",{content:"attach",resourcesDir:"d"})}catch(e){errors.push(e.message)}
+        const capture=await c.tracing.startHar("ctx.har.zip",{urlFilter:/\/(first|echo|bytes|other|popup)$/i})
+        try{await c.tracing.startHar("duplicate.har")}catch(e){errors.push(e.message)}
+        await x.tracing.startHar("other.har",{mode:"minimal",content:"omit"})
+        const a=await c.newPage("/first")
+        const b=await c.newPage("/other")
+        const d=await x.newPage("/else")
+        await a.evaluate(()=>fetch("/echo",{method:"POST",body:"abc"}).then(r=>r.text()))
+        await b.evaluate(()=>fetch("/bytes").then(r=>r.arrayBuffer()).then(a=>a.byteLength))
+        await b._run("requests",{clear:true})
+        await a.close()
+        await b.close()
+        await capture.dispose()
+        await capture.dispose()
+        await c.tracing.startHar("late.har",{urlFilter:"/bytes"})
+        const f=await c.newPage("/fail")
+        await f.evaluate(()=>fetch("/bytes").then(r=>r.arrayBuffer()).then(a=>a.byteLength))
+        await c.tracing.stopHar()
+        await c.close()
+        await x.close()
+        return errors
+    }""",*opts)["result"]
+    assert len(r)==2,r
+    with zipfile.ZipFile(folder/"ctx.har.zip") as z:
+        log=json.loads(z.read("har.har"))["log"]
+        assert len(log["pages"])==2
+        assert log["pages"][0]["title"]=="Local only",log["pages"]
+        entries={r["request"]["url"].split("/")[-1]:r for r in log["entries"]}
+        assert set(entries)=={"first","other","echo","bytes"},entries.keys()
+        assert z.read(entries["bytes"]["response"]["content"]["_file"])==bytes(range(256))
+        assert z.read(entries["echo"]["request"]["postData"]["_file"])==b"abc"
+    def rows(name):
+        return json.loads((folder/name).read_text(encoding="utf-8"))["log"]["entries"]
+    assert len(rows("auto.har"))==1 and rows("auto.har")[0]["request"]["postData"]["text"]=="abc"
+    assert len(rows("other.har"))==1 and "timings" not in rows("other.har")[0] and "text" not in rows("other.har")[0]["response"]["content"]
+    assert len(rows("late.har"))==1
+    cli("tab-select",tab)
+    cli("har-start","--url-filter=**/bytes")
+    cli("eval","fetch('/bytes').then(r=>r.arrayBuffer()).then(b=>b.byteLength)")
+    cli("requests","--clear")
+    cli("har-stop","test.har.zip")
+    with zipfile.ZipFile(root/"test.har.zip") as z:
+        log=json.loads(z.read("har.har"))["log"]
+        assert len(log["entries"])==1 and z.read(log["entries"][0]["response"]["content"]["_file"])==bytes(range(256))
+    print("Context HAR, separate recordings, closed pages and scoped disposal passed.")
+
+
+def check_har_attachments(cli, tab, root):
+    """Capture popup responses and persist reusable resources through the workspace."""
+    folder=root/"har-sidecars"
+    folder.mkdir()
+    opts=["--browser-root=har-sidecars"]
+    cli("run-code",r"""async page=>{
+        const c=await browser.newContext()
+        const h=await c.tracing.startHar("traffic.har",{content:"attach",resourcesDir:"resources"})
+        const a=await c.newPage("/first")
+        const opened=a.waitForEvent("popup",{timeout:5000})
+        await a.evaluate(()=>{window.open("/popup")})
+        const b=await opened
+        await b.waitForURL("**/popup",{timeout:5000})
+        await b.waitForLoadState("load")
+        await b.evaluate(()=>fetch("/bytes").then(r=>r.arrayBuffer()).then(x=>x.byteLength))
+        await a.evaluate(()=>fetch("/echo",{method:"POST",body:new Uint8Array([255,0,128])}).then(r=>r.arrayBuffer()).then(x=>x.byteLength))
+        await b.close()
+        await h.dispose()
+        await c.routeFromHAR("traffic.har")
+        const output=await a.evaluate(async()=>{
+            const bytes=await fetch("/bytes").then(r=>r.arrayBuffer())
+            return [bytes.byteLength,new Uint8Array(bytes)[255]]
+        })
+        if(output.join()!=="256,255")throw Error("wrong replay")
+        await c.close()
+    }""",*opts)
+    log=json.loads((folder/"traffic.har").read_text(encoding="utf-8"))["log"]
+    assert "resources" not in log
+    entries={r["request"]["url"].split("/")[-1]:r for r in log["entries"]}
+    assert set(entries)=={"first","popup","bytes","echo"},entries.keys()
+    assert len(log["pages"])==2,log["pages"]
+    for key in entries:
+        file=entries[key]["response"]["content"]["_file"]
+        assert file.startswith("resources/") and (folder/file).is_file(),file
+    file=entries["echo"]["request"]["postData"]["_file"]
+    assert (folder/file).read_bytes()==bytes([255,0,128]),file
+    cli("tab-select",tab)
+    cli("run-code",'async page=>{await page.context().tracing.startHar("abandoned.har");throw Error("abort")}',*opts,fail=True)
+    cli("run-code",'async page=>{const t=page.context().tracing;await t.startHar("second.har");await t.stopHar()}',*opts)
+    assert not (folder/"abandoned.har").exists() and (folder/"second.har").is_file()
+    cli("har-start")
+    cli("eval","fetch('/bytes').then(r=>r.arrayBuffer()).then(b=>b.byteLength)")
+    cli("har-stop","har-sidecars/from-cli.har","--content=attach","--resources-dir=har-sidecars/resources")
+    cli("har-save","har-sidecars/saved.har.zip","--mode=minimal","--url-filter=**/bytes")
+    with zipfile.ZipFile(folder/"saved.har.zip") as z:
+        entries=json.loads(z.read("har.har"))["log"]["entries"]
+        assert entries and "time" not in entries[0]
+    print("Popup HAR, binary request, external deduplication, cancelled scripts and archive reuse passed.")
+
+
+def check_har_fields(cli, tab, root, engine):
+    """Check timing and HTTP fields on the same recording in each browser."""
+    log=json.loads((root/"recordings"/"auto.har").read_text())["log"]
+    assert log["browser"]["name"]==engine and log["browser"]["version"],log["browser"]
+    assert all(p["pageTimings"]["onLoad"]>0 for p in log["pages"][:2]),log["pages"]
+    r=cli("run-code",r"""async page=>{
+        const c=await browser.newContext()
+        const h=await c.tracing.startHar("meta.har")
+        const a=await c.newPage("/first")
+        await a.evaluate(async()=>{
+            await fetch("/api-login").then(r=>r.text())
+            await fetch("/headers").then(r=>r.text())
+            await fetch("/echo",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"a=1&a=b%3Dc"}).then(r=>r.text())
+        })
+        await h.dispose()
+        await c.close()
+    }""","--browser-root=.")
+    log=json.loads((root/"meta.har").read_text())["log"]
+    rows={r["request"]["url"].split("/")[-1]:r for r in log["entries"]}
+    assert rows["echo"]["request"]["postData"]["params"]==[{"name":"a","value":"1"},{"name":"a","value":"b=c"}]
+    assert sorted(c["name"] for c in rows["api-login"]["response"]["cookies"])==["other","secret"],rows["api-login"]
+    assert sorted(c["name"] for c in rows["headers"]["request"]["cookies"])==["other","secret"],rows["headers"]
+    assert rows["echo"]["response"]["content"]["size"]==11,rows["echo"]["response"]["content"]
+    cli("tab-select",tab)
+    print("HAR page timings, request and response cookies and duplicate form fields passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -2779,6 +2913,9 @@ def check(folder, binary, server, engine=None):
             check_download_stream(cli, root, a["tab"])
             check_network(cli, origin, a["tab"])
             check_har_replay(cli, origin, a["tab"], root)
+            check_har_recording(cli, a["tab"], root)
+            check_har_attachments(cli, a["tab"], root)
+            check_har_fields(cli, a["tab"], root, engine or "chromium")
             check_context_cookies(cli, engine, a["tab"])
             check_storage_copy(cli, a["tab"], engine)
             check_database_state(cli, a["tab"], engine)
@@ -2850,6 +2987,9 @@ def check(folder, binary, server, engine=None):
         assert cli("eval", "window.first")["result"] == [877, None]
         check_network(cli, origin, a["tab"])
         check_har_replay(cli, origin, a["tab"], root)
+        check_har_recording(cli, a["tab"], root)
+        check_har_attachments(cli, a["tab"], root)
+        check_har_fields(cli, a["tab"], root, engine or "chromium")
         check_context_cookies(cli, engine, a["tab"])
         check_storage_copy(cli, a["tab"], engine)
         api = cli("run-code", """async page=>{

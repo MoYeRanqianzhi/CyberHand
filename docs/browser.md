@@ -498,6 +498,38 @@ ch browser coverage-stop css styles.json
 
 默认导航后重新统计。关闭重置时会尽量保留之前的数据，渲染进程切换仍可能丢失执行计数。JavaScript 报告按函数和分支给出次数，默认跳过没有 URL 的脚本。CSS 报告包含未使用的样式表，跳过未命名的动态样式。区间按 UTF-16 计数，含起点、不含终点，可用 `text.slice(start, end)` 取出原文。源文件不可用或超出缓存上限时可能只有区间。报告可能含有页面的私有源码。
 
+### 录制和回放 HTTP 请求
+
+`har-start` 记录同一浏览器上下文里的请求，包括之后打开的标签和弹窗。关闭页面或清空日常请求列表后，已录制的数据仍保留到 `har-stop`。只想导出当前页面最近的网络日志时，直接使用 `har-save`。
+
+```sh
+ch browser har-start --url-filter="**/api/**" --mode=minimal
+ch browser reload
+ch browser har-stop api.har.zip
+ch browser route-from-har api.har.zip --pattern="**/api/**"
+ch browser reload
+ch browser unroute
+```
+
+脚本能在首个标签创建前开始录制。用 `await recording.dispose()` 或 `await ctx.tracing.stopHar()` 结束同一次录制。也可在 `browser.newContext` 传入 `recordHar: {path: "session.har"}`，在脚本中等待 `ctx.close()` 写完文件。运行取消或未关闭上下文就退出时，未发布的脚本录制会丢弃。文件操作需要工作区权限。
+
+```js
+const ctx = await browser.newContext()
+const recording = await ctx.tracing.startHar("shop.har.zip", {urlFilter: /\/api\//})
+const tab = await ctx.newPage()
+await tab.goto("https://example.org")
+await recording.dispose()
+await ctx.routeFromHAR("shop.har.zip", {url: "**/api/**", notFound: "fallback"})
+await tab.reload()
+await ctx.close()
+```
+
+普通 HAR 默认用 `content: "embed"` 内嵌内容，ZIP 默认用 `"attach"` 单独存放请求体和响应体。`"omit"` 只保存元数据，无法还原正文。普通 HAR 也可用 `"attach"`，可选 `resourcesDir` 指向归档所在目录或其子目录。输出不会覆盖已有文件。默认 `mode: "full"` 保留页面、耗时等诊断信息，`"minimal"` 精简到回放需要的字段。两种模式都可能包含敏感请求头。单个录制最多保留 10,000 条请求，数据预算为 48 MiB。渲染进程未提供正文时会标出 `_error`，不会重新访问网站获取内容。
+
+`page.routeFromHAR` 只在指定页面拦截，`ctx.routeFromHAR` 对上下文生效。同一 URL 按方法、正文和匹配的请求头选择记录。默认中止未命中的请求，`notFound: "fallback"` 会让下一个路由或真实网络处理。Service Worker 已接管的请求可能不会进入路由。
+
+MCP 对应 `browser_har_start`、`browser_har_stop`、`browser_har_save` 和 `browser_route_from_har`。Rust 嵌入方使用 `Browser::start_har` 和 `HarRecording::stop`，自行发布 `HarArchive` 中的资源或调用 `zip()`。用 `read_har` 加载外置资源时，读取回调负责检查文件权限。
+
 ### 追踪和离线查看
 
 在同一个浏览器上下文中开始和停止追踪。CLI 和 MCP 默认在操作前后截屏、采集 DOM 结构并记录网络活动。用 `--aria-snapshots` 增加无障碍树，`--screen-snapshots` 将截图明确标记到相应操作的前后阶段。解压 ZIP 后直接打开其中的 `index.html`，可按操作筛选，查看截图、结构、失败原因、请求和控制台消息。

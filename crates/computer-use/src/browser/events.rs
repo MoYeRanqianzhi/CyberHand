@@ -73,6 +73,7 @@ pub(super) struct State {
     pub sequence: u64,
     pub traffic: super::network::Traffic,
     pub traces: HashMap<String, super::trace::Trace>,
+    pub hars: super::network::har::Recordings,
     pub recordings: super::video::Recordings,
     pub downloads: Vec<super::download::Item>,
     pub journal: super::observe::Journal,
@@ -231,6 +232,7 @@ impl State {
                     enable("Network.enable", json!({"maxPostDataSize":65536}));
                 }
                 let target = self.targets.last_mut().unwrap();
+                self.hars.opened(target);
                 if let Some(defaults) = self.defaults.get(&target.info.context) {
                     defaults.inherit(self.engine, target, &mut enable);
                 }
@@ -294,6 +296,7 @@ impl State {
                     self.calls.destroyed(sid, None);
                 }
                 self.retire_scripts(&retired);
+                self.hars.detached(&retired);
                 self.traffic.remove(&retired);
                 self.history
                     .retain(|(_, e)| !retired.iter().any(|s| e["sessionId"] == *s));
@@ -307,9 +310,16 @@ impl State {
                 {
                     t.info.url = field(info, "url");
                     t.info.title = field(info, "title");
+                    self.hars.title(&t.info.id, &t.info.title);
                 }
             }
             _ => {
+                let capture = self.hars.active() && method.starts_with("Network.");
+                let owner = if capture {
+                    self.page_owner(session)
+                } else {
+                    None
+                };
                 let Some(t) = self.targets.iter_mut().find(|t| t.session == session) else {
                     if session.is_empty() {
                         self.remember(data);
@@ -318,6 +328,16 @@ impl State {
                 };
                 if !t.storage_document {
                     self.traffic.record(t, method, p, self.sequence);
+                    if capture {
+                        self.hars.event(
+                            &self.traffic,
+                            t,
+                            owner.as_deref(),
+                            self.sequence,
+                            method,
+                            p,
+                        );
+                    }
                     if let Some(trace) = self.traces.get_mut(&t.info.context) {
                         self.traffic.trace_event(trace, t, self.sequence, method, p)
                     }
@@ -422,6 +442,7 @@ impl State {
                         t.chooser = None;
                     }
                     "Page.lifecycleEvent" if t.loader.as_deref() == p["loaderId"].as_str() => {
+                        self.hars.lifecycle(t, &p["name"]);
                         match p["name"].as_str() {
                             Some("DOMContentLoaded") => t.ready = true,
                             Some("load") => {

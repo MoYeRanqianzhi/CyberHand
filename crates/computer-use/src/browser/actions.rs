@@ -81,6 +81,7 @@ impl Browser {
             name if name.starts_with("tracing-") => {
                 Box::pin(self.trace_command(&tab, &request)).await?
             }
+            "har-start" | "har-stop" => Box::pin(self.har_command(&tab, &request)).await?,
             "route"
             | "route-answer"
             | "route-from-har"
@@ -657,7 +658,7 @@ impl Page<'_> {
             }
             "webmcp-list" | "webmcp-call" => return self.webmcp(action, p).await,
             "request-metadata" => return self.request_metadata(p).await,
-            "har-save" | "har-start" | "har-stop" => return self.har(action, p).await,
+            "har-save" => return Box::pin(self.har(p)).await,
 
             "requests" | "request" | "request-headers" | "request-body" | "response-headers"
             | "response-body" | "response-base64" | "console" | "page-errors" | "websockets" => {

@@ -214,6 +214,25 @@ def exercise(binary, root, origin, *options):
         assert current["tabs"]==1 and current["selected"]==main["tab"],current
         browser("click", "b", target=field, fail=True, timeout=300)
         browser("close", "b", browserId=main["browserId"], fail=True)
+        browser("har_start",urlFilter="**/bytes",mode="minimal")
+        browser("har_stop","b",fail=True)
+        browser("evaluate",function="()=>fetch('/bytes').then(r=>r.arrayBuffer()).then(b=>b.byteLength)")
+        browser("har_stop",filename="../cross.har",fail=True)
+        if "--browser-root" in options:
+            browser("har_stop",filename="network.har.zip")
+            with zipfile.ZipFile(root/"workspace"/"network.har.zip") as z:
+                rows=json.loads(z.read("har.har"))["log"]["entries"]
+                assert len(rows)==1 and "timings" not in rows[0],rows
+                assert z.read(rows[0]["response"]["content"]["_file"])==bytes(range(256))
+            browser("route_from_har",filename="network.har.zip",url="**/bytes")
+            hits=Page.visits.count("/bytes")
+            assert browser("evaluate",function="()=>fetch('/bytes').then(r=>r.arrayBuffer()).then(b=>b.byteLength)")["result"]==256
+            assert Page.visits.count("/bytes")==hits
+            browser("unroute")
+        else:
+            browser("har_stop",filename="network.har.zip",fail=True)
+            entries=browser("har_stop")["result"]["log"]["entries"]
+            assert len(entries)==1 and entries[0]["request"]["url"].endswith("/bytes")
         browser("start_tracing",title="Thread A")
         browser("stop_tracing","b",fail=True)
         browser("tracing_group",name="Typing")

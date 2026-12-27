@@ -331,12 +331,13 @@ impl Pool {
         } else {
             Access::Tool
         };
+        let resources = p["resourcesDir"].as_str().map(std::path::PathBuf::from);
         let mut answer = Box::pin(self.transfer(home, owner, access, p, transfer)).await?;
         if let Some(root) = root
             && let Some(path) =
                 agent::browser::video_output(root, FileAccess::Workspace, out, &action, &answer)?
         {
-            command::publish(&mut answer, &path, &action, scripted)?;
+            command::publish(&mut answer, &path, &action, scripted, resources.as_deref())?;
         }
         Ok(answer)
     }
