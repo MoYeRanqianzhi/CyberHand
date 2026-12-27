@@ -25,7 +25,7 @@ function __chApiResponse(row,command) {
         },
         async body(){
             if(disposed)throw new Error("API response disposed")
-            const result=new Uint8Array(row.size)
+            const result=__chBrowserBuffer(row.size)
             for(let offset=0;offset<result.length;){
                 const part=__chBytes(await command("api-read",{responseId,offset}))
                 if(!part.length)throw new Error("Incomplete API response")

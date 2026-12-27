@@ -476,6 +476,23 @@ impl Script {
                 ];
                 if browser {
                     globals.push(("__chDelay", functions.delay(None, None)));
+                    // Browser response bodies and protocol traces are
+                    // contiguous bytes, unlike an array of JS values.
+                    // Reserve a zeroed byte buffer within the heap budget
+                    // without raising the limit on ordinary JS arrays.
+                    globals.push((
+                        "__chBrowserBuffer",
+                        HostFunction::new(|args, _| {
+                            let [HostValue::Number(size)] = args.as_slice() else {
+                                return Err(HostValue::from("expected a byte count"));
+                            };
+                            if !(0.0..=(24 << 20) as f64).contains(size) || size.fract() != 0.0 {
+                                return Err(HostValue::from("browser buffer exceeds 24 MiB"));
+                            }
+                            Ok(HostValue::Bytes(vec![0; *size as usize]))
+                        })
+                        .into(),
+                    ));
                     // Only installed channels are discoverable. Repeated
                     // synchronous executablePath calls in a script must
                     // not cause repeated directory scans on the host.

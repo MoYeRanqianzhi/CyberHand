@@ -155,11 +155,11 @@ class Page(BaseHTTPRequestHandler):
             self.send_header("Location", "/headers")
             self.end_headers()
             return
-        if self.path == "/bytes":
+        if self.path in ("/bytes","/large-bytes"):
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.end_headers()
-            self.wfile.write(bytes(range(256)))
+            self.wfile.write(bytes(range(256))*(4097 if self.path=="/large-bytes" else 1))
             return
         if self.path == "/stream":
             self.send_response(200)
@@ -3120,6 +3120,17 @@ def check_request_timing(cli, origin):
     assert first["connectStart"]<=first["connectEnd"]==first["requestStart"],data
     assert again["domainLookupStart"]==again["domainLookupEnd"]==again["connectStart"]==again["connectEnd"]==-1,data
     assert data[2][0].endswith("/headers"),data
+    # The typed body spans multiple reads and is much larger than
+    # the interpreter's limit for ordinary arrays of JS values.
+    sample=cli("""
+        const api=await request.newContext({baseURL:args.origin})
+        const response=await api.get("/large-bytes")
+        const bytes=await response.body()
+        await response.dispose()
+        await api.dispose()
+        return [bytes instanceof Uint8Array,bytes.length,bytes[262143],bytes[262144],bytes.at(-1)]
+    ""","--args="+json.dumps({"origin":origin}),entry="run")["result"]
+    assert sample==[True,4097*256,255,0,255],sample
     print("API peer address, DNS, connection reuse and final redirect timing passed.")
 
 
