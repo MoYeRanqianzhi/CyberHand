@@ -435,6 +435,21 @@ pub(super) fn origin(s: &str) -> Result<Url> {
 
 impl Rule {
     fn parse(p: &Value) -> Result<Self> {
+        let post_data = match (p.get("postData"), p.get("postDataBase64")) {
+            (Some(_), Some(_)) => bail!("choose a single request body"),
+            (Some(data), None) => Some(
+                STANDARD.encode(
+                    data.as_str()
+                        .context("expected text or bytes for postData")?,
+                ),
+            ),
+            (None, Some(data)) => {
+                let raw = data.as_str().context("expected encoded request body")?;
+                STANDARD.decode(raw).context("invalid request body")?;
+                Some(raw.to_owned())
+            }
+            (None, None) => None,
+        };
         let archive = if p["action"] == "route-from-har" {
             ensure!(
                 p.get("notFound")
@@ -588,7 +603,7 @@ impl Rule {
             removed,
             cors,
             upstream,
-            post_data: p["postData"].as_str().map(|v| STANDARD.encode(v)),
+            post_data,
             override_method,
             bytes: p.to_string().len(),
         })
@@ -808,6 +823,10 @@ impl Routes {
         match decision {
             "abort" => options["abort"] = options.get("errorCode").cloned().unwrap_or(json!(true)),
             "fulfill" => {
+                ensure!(
+                    options.get("path").is_none(),
+                    "response paths require authorized host file access"
+                );
                 if options.get("status").is_none() {
                     options["status"] = json!(200);
                 }
@@ -849,14 +868,19 @@ impl Routes {
                 if next.get("originalUrl").is_none() {
                     next["originalUrl"] = next["request"]["url"].clone()
                 }
-                for key in ["url", "method", "postData"] {
+                for key in ["url", "method"] {
                     if let Some(v) = options.get(key) {
                         next["request"][key] = v.clone();
-                        if key == "postData" {
-                            next["request"]["postDataBase64"] = Value::Null;
-                            next["request"]["postDataEntries"] = Value::Null
-                        }
                     }
+                }
+                // The protocol carries a base64 string. Preserve the
+                // exact bytes for matching and fetching, and expose a
+                // separate UTF-8 view for postData().
+                if let Some(encoded) = &rule.post_data {
+                    let bytes = STANDARD.decode(encoded)?;
+                    next["request"]["postData"] = json!(String::from_utf8_lossy(&bytes));
+                    next["request"]["postDataBase64"] = json!(encoded);
+                    next["request"]["postDataEntries"] = Value::Null;
                 }
                 if let Some(pairs) = args["headers"].as_array() {
                     next["request"]["headers"] = json!({});

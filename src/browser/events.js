@@ -285,7 +285,7 @@ function __chTraffic(page,command) {
 
 // The continuation stays with Rust. A callback can close over script
 // variables but can answer a particular intercepted request only once.
-async function __chRoute(fn,request,answer,predicate,api) {
+async function __chRoute(fn,request,answer,predicate,owner) {
     let done
     function finish(decision,params={}){
         if(done)throw new Error("Route already handled")
@@ -305,23 +305,37 @@ async function __chRoute(fn,request,answer,predicate,api) {
             if(removed.length)options.removeHeaders=removed
         }
         if(options.body instanceof Uint8Array){
-            let binary=""
-            for(const byte of options.body)binary+=String.fromCharCode(byte)
-            options.bodyBase64=btoa(binary)
+            options.bodyBase64=__chBase64(options.body)
             delete options.body
         }
-        if(options.path!==undefined)throw new Error("Use a host-authorized bodyFile for file-backed routes")
-        done=answer(decision,options)
+        if(options.postData instanceof Uint8Array){
+            options.postDataBase64=__chBase64(options.postData)
+            delete options.postData
+        }
+        if(["body","bodyBase64","json","path"].filter(k=>options[k]!==undefined).length>1)
+            throw new Error("Choose one of path, body or json")
+        // Rust validates a decision before it consumes the ticket. A
+        // failed read or invalid argument can still be corrected.
+        done=answer(decision,options).catch(error=>{done=undefined;throw error})
         return done
     }
     const route={request:()=>request,continue:opts=>finish("continue",opts),
-        fetch:opts=>{if(done)throw new Error("Route already handled");return api.fetch(request,opts)},
+        fetch:opts=>{if(done)throw new Error("Route already handled");return owner.request.fetch(request,opts)},
         fulfill:opts=>finish("fulfill",opts),fallback:opts=>finish("fallback",opts),
         abort:(errorCode="failed")=>finish("abort",{errorCode})}
-    if(predicate && !await predicate(new URL(request.url())))return route.fallback()
-    await fn(route,request)
-    if(!done)throw new Error("Route handler returned without a decision")
-    return await done
+    try{
+        if(predicate && !await predicate(new URL(request.url())))return await route.fallback()
+        await fn(route,request)
+        if(!done)throw new Error("Route handler returned without a decision")
+        return await done
+    }catch(error){
+        if(!owner.listenerCount("error"))throw error
+        // Failure before a decision aborts this request. A handler
+        // throwing after fulfill or fallback cannot revoke that reply.
+        if(done)try{await done}catch{}
+        if(!done)await route.abort()
+        await owner._events.emit("error",error)
+    }
 }
 
 // Subordinate objects use their page's cursor, so a worker or socket

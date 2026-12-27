@@ -115,7 +115,7 @@ function __chRequestContext(raw,shared) {
             opts.headers={...headers,...opts.headers}
             opts.method=opts.method??input.method()
             if(opts.data===undefined && opts.form===undefined && opts.multipart===undefined){
-                const data=opts.postData??input.postData()
+                const data=opts.postData??input.postDataBuffer?.()??input.postData()
                 if(data!==null && data!==undefined)opts.data=data
             }
             delete opts.postData

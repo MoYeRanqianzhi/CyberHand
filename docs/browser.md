@@ -662,6 +662,10 @@ await page.route("**/items", async route => {
 await page.reload()
 ```
 
+用 `route.fulfill({path:"fixtures/items.json"})` 从获准的工作区读取响应。宿主根据扩展名推断常用类型，可以用 `contentType` 或响应头指定类型。`path`、`body`、`json` 只能选一个。`continue`、`fallback` 和 `fetch` 的 `postData` 可传字符串或 `Uint8Array`。下一条规则可以用 `route.request().postDataBuffer()` 读取原始字节。
+
+处理器抛出异常时，注册这条规则的页面或上下文会收到 `error` 事件。尚未决定如何处理的请求会中止。已经回复或传给下一条规则的请求保留先前的决定。没有错误监听器时异常会传回脚本。
+
 脚本结束或中断时释放脚本回调和响应。单次 API 响应正文最多 16 MiB，一次运行保留的响应合计最多 32 MiB。批量请求时及时调用 `response.dispose()`。请求检查 TLS 证书，暂不支持 API 代理或通过标签扩展访问整个浏览器的 Cookie。
 
 ### WebSocket

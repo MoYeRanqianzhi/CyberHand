@@ -326,7 +326,7 @@ function __browserAPI(host,delay=__chDelay) {
                 handlers.set(rule.id,{match,fn,owner,invoke:async item=>{
                     const req=__chTraffic(pages.get(item.tab)?.page??owner,raw)(item.request).request
                     const answer=(decision,options)=>raw("route-answer",{ticket:item.ticket,decision,options})
-                    return __chRoute(fn,req,answer,typeof match==="function"?match:null,owner.request)
+                    return __chRoute(fn,req,answer,typeof match==="function"?match:null,owner)
                 }})
             }
             owner.unroute=async(match,fn)=>{

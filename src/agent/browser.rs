@@ -68,11 +68,74 @@ pub(crate) fn needs_files(p: &Value) -> bool {
     p.get("filename").is_some()
         || p.get("files").is_some()
         || p.get("bodyFile").is_some()
+        || (action == "route-answer" && p.pointer("/options/path").is_some())
         || (action == "screenshot" && p.get("stylePath").is_some())
         || p.pointer("/options/recordVideo/dir").is_some()
         || (p.get("path").is_some() && file_path(action))
         || (matches!(action, "context-new" | "api-new") && p["options"]["storageState"].is_string())
         || (action == "open" && p["storageState"].is_string())
+}
+
+// A fulfillment is a one-shot reply to an existing network ticket.
+// Resolve the file with the same input policy as static routes before
+// allowing the browser to consume that ticket. The renderer never sees
+// the local path and cannot turn a URL into a filesystem request.
+fn route_file(root: &Path, access: FileAccess, name: &str, opts: &mut Value) -> Result<()> {
+    ensure!(
+        ["json", "body", "bodyBase64"]
+            .iter()
+            .all(|k| opts.get(k).is_none()),
+        "choose one of path, body or json"
+    );
+    let (_, input) = files::browser_input(root, access, name)?;
+    let mut bytes = Vec::new();
+    input.take((16 << 20) + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 16 << 20, "response body too large");
+    opts["bodyBase64"] = Value::String(STANDARD.encode(bytes));
+    // A content type in the reply takes precedence over inference.
+    // Use the supplied extension even when the source is a link.
+    if opts.get("contentType").is_none()
+        && !opts["headers"]
+            .as_object()
+            .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case("content-type")))
+    {
+        let path = Path::new(name);
+        let ext = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let mime = match ext.as_str() {
+            "html" | "htm" => "text/html",
+            "txt" | "log" => "text/plain",
+            "csv" => "text/csv",
+            "md" => "text/markdown",
+            "css" => "text/css",
+            "js" | "mjs" | "cjs" => "text/javascript",
+            "json" | "map" => "application/json",
+            "webmanifest" => "application/manifest+json",
+            "wasm" => "application/wasm",
+            "xml" => "application/xml",
+            "svg" => "image/svg+xml",
+            "ico" => "image/x-icon",
+            "avif" => "image/avif",
+            "bmp" => "image/bmp",
+            "pdf" => "application/pdf",
+            "gz" => "application/gzip",
+            "zip" => "application/zip",
+            "woff" => "font/woff",
+            "woff2" => "font/woff2",
+            "ttf" => "font/ttf",
+            "otf" => "font/otf",
+            "vtt" => "text/vtt",
+            _ => match super::Part::file_mime(path, None) {
+                "text/plain" => "application/octet-stream",
+                media => media,
+            },
+        };
+        opts["contentType"] = json!(mime);
+    }
+    Ok(())
 }
 
 fn read_state(root: &Path, access: FileAccess, name: &str) -> Result<Value> {
@@ -165,14 +228,28 @@ pub(crate) fn prepare(
         let name = dir.as_str().context("expected a video directory")?;
         *dir = json!(files::browser_directory(root, access, name)?);
     }
-    if let Some(name) = p.get("bodyFile") {
+    if let Some(name) = p.as_object_mut().unwrap().remove("bodyFile") {
         ensure!(action == "route", "bodyFile requires a route");
-        let (_, input) =
-            files::browser_input(root, access, name.as_str().context("expected body file")?)?;
-        let mut bytes = Vec::new();
-        input.take((16 << 20) + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 16 << 20, "response body too large");
-        p["bodyBase64"] = json!(STANDARD.encode(bytes));
+        route_file(
+            root,
+            access,
+            name.as_str().context("expected body file")?,
+            &mut p,
+        )?;
+    }
+    if action == "route-answer"
+        && let Some(name) = p["options"].as_object_mut().and_then(|v| v.remove("path"))
+    {
+        ensure!(
+            p["decision"] == "fulfill",
+            "only fulfillment accepts a path"
+        );
+        route_file(
+            root,
+            access,
+            name.as_str().context("expected response path")?,
+            &mut p["options"],
+        )?;
     }
     if let Some(paths) = p.get_mut("files") {
         ensure!(

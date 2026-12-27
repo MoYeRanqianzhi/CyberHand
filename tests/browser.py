@@ -3250,6 +3250,71 @@ def check_api_tracing(cli, origin, tab, root):
     print("Independent API HAR and tracing, grouping, redirect timing, attachments, close and no replay passed.")
 
 
+def check_route_files(cli, root):
+    """A response file stays in its workspace and the handler owns one request."""
+    folder=root/"responses"
+    folder.mkdir()
+    (folder/"local.JsOn").write_bytes(b'{"from":"fixture"}')
+    (folder/"payload.bin").write_bytes(bytes([255,0,128,1]))
+    (root/"outside.txt").write_text("outside")
+    visits=len(Page.visits)
+    result=cli("run-code",r"""async p=>{
+        p.setDefaultTimeout(6000)
+        const pageErrors=[],ctxErrors=[],raw=[],caught=[]
+        const ctx=p.context()
+        p.on("error",e=>pageErrors.push(e.message))
+        ctx.on("error",e=>ctxErrors.push(e.message))
+        const read=url=>p.evaluate(async url=>{
+            const res=await fetch(url)
+            return [res.status,res.headers.get("Content-Type"),Array.from(new Uint8Array(await res.arrayBuffer()))]
+        },url)
+        const blocked=url=>p.evaluate(url=>fetch(url).then(()=>"sent",()=>"aborted"),url)
+        await p.route("**/local",route=>route.fulfill({path:"local.JsOn"}))
+        await ctx.route("**/file",route=>route.fulfill({status:203,path:"payload.bin",headers:{"Content-Type":"application/custom"}}))
+        const local=await read("/local"),file=await read("/file")
+        await p.route("**/escape",async route=>{
+            try{await route.fulfill({path:"../outside.txt"})}catch{caught.push("blocked")}
+            try{await route.fulfill({path:"payload.bin",body:"bad"})}catch{caught.push("conflict")}
+            await route.fulfill({body:"safe"})
+        })
+        const safe=await read("/escape")
+        await p.route("**/early",()=>{throw Error("early")})
+        await ctx.route("**/wide",()=>{throw Error("wide")})
+        await p.route("**/later",async route=>{await route.fulfill({body:"done"});throw Error("after")})
+        await p.route("**/later",async route=>{await route.fallback();throw Error("pass")})
+        const failures=[await blocked("/early"),await blocked("/wide"),await read("/later")]
+        const body=new Uint8Array([255,0,128,1,2,3,4,5])
+        await p.route("**/echo",async(route,req)=>{
+            raw.push(Array.from(req.postDataBuffer()))
+            if(req.headers()["x-case"]==="fetch"){
+                const r=await route.fetch()
+                await route.fulfill({response:r})
+            }else await route.continue()
+        })
+        await p.route("**/echo",route=>route.fallback({postData:body}))
+        const post=kind=>p.evaluate(async kind=>{
+            const r=await fetch("/echo",{method:"POST",headers:{"X-Case":kind},body:"abc"})
+            return Array.from(new Uint8Array(await r.arrayBuffer()))
+        },kind)
+        const sent=[await post("continue"),await post("fetch")]
+        await p.unrouteAll()
+        await p.route("**/echo",r=>r.continue({postData:body,headers:{"X-Test":"changed"}}))
+        sent.push(await post("direct"))
+        return {local,file,safe,caught,failures,pageErrors,ctxErrors,raw,sent}
+    }""","--browser-root=responses")["result"]
+    binary=[255,0,128,1,2,3,4,5]
+    assert result["local"]==[200,"application/json",list(b'{"from":"fixture"}')],result
+    assert result["file"]==[203,"application/custom",[255,0,128,1]],result
+    assert result["safe"][2]==list(b"safe") and result["caught"]==["blocked","conflict"],result
+    assert result["failures"][:2]==["aborted","aborted"] and result["failures"][2][2]==list(b"done"),result
+    assert result["pageErrors"]==["early","pass","after"] and result["ctxErrors"]==["wide"],result
+    assert result["raw"]==[binary]*2 and result["sent"]==[binary]*3,result
+    assert all(path not in Page.visits[visits:] for path in ["/early","/wide","/later","/file","/escape","/local"])
+    err=cli("run-code",'async p=>{await p.route("**/restricted",r=>r.fulfill({path:"outside.txt"}));await p.evaluate(()=>fetch("/restricted"))}',fail=True)
+    assert "browser-root" in err["error"],err
+    print("Workspace file routes, isolated handler failures and byte-accurate continue, fallback and fetch passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -3306,6 +3371,7 @@ def check(folder, binary, server, engine=None):
             check_socket_routes(cli)
             check_download_stream(cli, root, a["tab"])
             check_network(cli, origin, a["tab"])
+            check_route_files(cli, root)
             check_har_replay(cli, origin, a["tab"], root)
             check_har_recording(cli, a["tab"], root)
             check_har_attachments(cli, a["tab"], root)
@@ -3387,6 +3453,7 @@ def check(folder, binary, server, engine=None):
         check_browser_root(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
         check_network(cli, origin, a["tab"])
+        check_route_files(cli, root)
         check_har_replay(cli, origin, a["tab"], root)
         check_har_recording(cli, a["tab"], root)
         check_har_attachments(cli, a["tab"], root)
