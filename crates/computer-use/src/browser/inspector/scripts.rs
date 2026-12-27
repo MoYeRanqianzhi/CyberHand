@@ -2,6 +2,7 @@
 //! array of sources, while WebKit takes one bootstrap program per renderer.
 //! Neither protocol can unregister a native binding. Share one transport
 //! per world and explicitly revoke each logical name before teardown.
+use super::super::record::WORLD;
 use super::{Client, Scope, text};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -10,14 +11,25 @@ use uuid::Uuid;
 
 #[derive(Default)]
 pub(super) struct Scripts {
-    updating: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(super) updating: std::sync::Arc<tokio::sync::Mutex<()>>,
     next: u64,
     entries: BTreeMap<u64, (String, String)>,
     bindings: BTreeMap<String, String>,
     channels: BTreeMap<String, String>,
+    pub(super) readers: BTreeMap<i64, tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Scripts {
+    pub(super) fn recorder(&self) -> Option<(&str, &str)> {
+        let name = self.bindings.iter().find(|(_, w)| *w == WORLD)?.0;
+        let source = &self.entries.values().find(|(w, _)| w == WORLD)?.1;
+        Some((name, source))
+    }
+
+    pub(super) fn active(&self, key: &str) -> bool {
+        self.recorder().is_some_and(|(name, _)| name == key)
+    }
+
     // The renderer supplies the execution context. Never let a document
     // name another world's channel or resurrect a removed callback.
     pub(super) fn delivery<'a>(
@@ -94,6 +106,9 @@ impl Client {
             ))
         })?;
         let scope = Scope::Renderer(sid, target);
+        if self.page(sid, |page| Ok(page.scripts.recorder().is_some()))? {
+            self.webkit_world(scope, WORLD).await?;
+        }
         if let Some(name) = channel {
             self.send(scope, "Runtime.addBinding", json!({"name":name}))
                 .await?;
@@ -129,6 +144,15 @@ impl Client {
     async fn binding(&self, sid: &str, p: &Value) -> Result<Value> {
         let world = p["executionContextName"].as_str().unwrap_or_default();
         let key = text(p, "name")?;
+        if world == WORLD && !self.firefox {
+            let target = self.page(sid, |page| Ok(page.target.clone()))?;
+            self.webkit_world(Scope::Renderer(sid, &target), world)
+                .await?;
+            return self.page(sid, |page| {
+                page.scripts.bindings.insert(key.into(), world.into());
+                Ok(json!({}))
+            });
+        }
         let fresh = self.page(sid, |page| Ok(!page.scripts.channels.contains_key(world)))?;
         if fresh {
             let name = format!("__ch_pipe_{}", Uuid::new_v4().simple());
@@ -170,6 +194,10 @@ impl Client {
             ))
         })?;
         for id in ids {
+            if !self.firefox && world == WORLD {
+                self.start_recorder(sid, id).await?;
+                continue;
+            }
             let params = json!({"contextId":id,"returnByValue":true,"expression":format!("{prefix}{source}\n;void 0")});
             let result = self.evaluate(sid, "Runtime.evaluate", &params).await;
             if self.page(sid, |page| Ok(page.worlds.contains_key(&id)))? {
@@ -201,6 +229,9 @@ impl Client {
                             let id = text(item, "identifier")?.parse::<u64>()?;
                             page.scripts.entries.remove(&id);
                         }
+                    }
+                    if page.scripts.recorder().is_none() {
+                        page.scripts.readers.clear()
                     }
                     Ok(())
                 })?;

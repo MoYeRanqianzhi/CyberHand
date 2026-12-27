@@ -290,6 +290,8 @@ impl Client {
         let ff = self.firefox;
         match method {
             "Inspector.initialize" => self.initialize(sid).await,
+            "Inspector.startRecorder" | "Inspector.readRecording" if !ff => self.recorder_event(sid,method,p).await,
+            "Inspector.flushRecording" if !ff => self.flush_recording(sid).await,
             "Runtime.addBinding" | "Runtime.removeBinding" | "Page.addScriptToEvaluateOnNewDocument" | "Page.removeScriptToEvaluateOnNewDocument" | "Inspector.retireScripts" => self.script(sid,method,p).await,
             "Inspector.auth" if !ff => self.proxy(sid, "Emulation.setAuthCredentials", p.clone()).await,
             "Inspector.provisional" => {

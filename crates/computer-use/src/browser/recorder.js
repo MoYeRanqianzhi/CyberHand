@@ -4,7 +4,11 @@ key=>{
     const report=globalThis[key]
     if(!report || report.dispose)return
     const stop=new AbortController()
-    Object.defineProperty(report,"dispose",{value:()=>{stop.abort();delete globalThis[key]}})
+    Object.defineProperty(report,"dispose",{value:()=>{
+        stop.abort()
+        report.close?.()
+        delete globalThis[key]
+    }})
     function css(el){
         const parts=[]
         while(el && el.nodeType===1){
@@ -65,12 +69,17 @@ key=>{
             if(el.type==="checkbox"||el.type==="radio")emit(el,el.checked?"check":"uncheck")
             else emit(el,e.detail===2?"dblclick":"click",e.button===1?"middle":e.button===2?"right":"left")
         }else if(e.type==="input"||e.type==="change"){
+            // A field edited before recording began can still emit a
+            // trusted change on blur. Only input identifies a new edit.
+            // Selects and file pickers commit on change instead.
             if(el.localName==="select"){
+                if(e.type!=="change")return
                 emit(el,"select",Array.from(el.selectedOptions,o=>o.value))
                 return
             }
             if(el.type==="checkbox" || el.type==="radio")return
-            if(el.type==="file"){emit(el,"files");return}
+            if(el.type==="file"){if(e.type==="change")emit(el,"files");return}
+            if(e.type!=="input")return
             if(!el.isContentEditable && el.localName!=="input" && el.localName!=="textarea")return
             // Sensitive form values never leave the document, even as
             // intermediate input events while the user is still typing.

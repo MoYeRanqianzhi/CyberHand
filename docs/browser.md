@@ -260,6 +260,8 @@ Harness 的浏览器在浮窗里管理。用 `/tasks` 选择「审阅」，或�
 
 在需要演示的标签上执行 `recording-start`，操作页面后用 `recording-read` 检查步骤。用 `recording-stop` 获取页面函数，或指定一个新文件保存。录制会忽略网页合成的点击，浏览器接收的自动化输入也会被录入。脚本中的 `page.recording.start()`、`read()`、`stop()` 也使用这一机制，脚本启动的录制最迟在该次运行结束时释放。
 
+Chromium、Firefox 和 WebKit 都在各个框架的隔离环境中记录操作。只有当前标签的输入会进入脚本。录制开始前已编辑的文字即使在录制期间失去焦点，也不会被当成新编辑。跨源框架按同级框架的顺序定位，回放前请检查页面结构是否变化。
+
 ```sh
 ch browser recording-start
 ch browser recording-read

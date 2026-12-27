@@ -280,6 +280,12 @@ impl Browser {
             || p["action"] == "recording-stop"
             || p["action"] == "remove-init-script"
         {
+            if recording && self.engine() == super::Engine::WebKit {
+                let page = self.page(Some(tab))?;
+                self.wire
+                    .call(&page.session, "Inspector.flushRecording", json!({}))
+                    .await?;
+            }
             let (id, output) = if recording {
                 self.wire
                     .state(|s| {

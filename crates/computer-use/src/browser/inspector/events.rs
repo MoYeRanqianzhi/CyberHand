@@ -326,6 +326,15 @@ impl State {
                         name: name.into(),
                     },
                 );
+                if !firefox
+                    && name == super::super::record::WORLD
+                    && let Some((key, _)) = page.scripts.recorder()
+                {
+                    self.events.push_back(emit(
+                        "Inspector.startRecorder",
+                        json!({"world":id,"key":key}),
+                    ));
+                }
                 emit(
                     method,
                     json!({"context":{"id":id,"name":name,"auxData":{"frameId":frame,"isDefault":name.is_empty()}}}),

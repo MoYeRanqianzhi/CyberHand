@@ -264,9 +264,12 @@ impl State {
         let frames = self.frames_for(&page.session);
         if let Some(recorder) = self.scripts.iter_mut().find_map(|s| s.recorder(&tab))
             && p["name"] == recorder.key
-            && let Some(payload) = p["payload"].as_str()
         {
-            recorder.record(&frames, &frame, payload)
+            if p["overflow"] == true {
+                recorder.truncated = true
+            } else if let Some(payload) = p["payload"].as_str() {
+                recorder.record(&frames, &frame, payload)
+            }
         }
     }
 }

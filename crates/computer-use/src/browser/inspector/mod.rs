@@ -7,6 +7,7 @@ mod cookies;
 mod dom;
 mod events;
 mod network;
+mod recorder;
 mod runtime;
 mod scripts;
 
@@ -116,10 +117,12 @@ impl Page {
     }
     fn clear(&mut self) {
         self.worlds.clear();
+        self.scripts.readers.clear();
         self.objects.clear();
     }
     fn remove_world(&mut self, id: i64) {
         self.worlds.remove(&id);
+        self.scripts.readers.remove(&id);
         self.objects.retain(|_, (world, _)| *world != id);
     }
 }
@@ -161,7 +164,14 @@ impl Inspector {
             client.renderer =
                 client.state(|s| s.pages.get(session).map(|page| page.target.clone()));
         }
-        let before = self.startup.remove(session);
+        let before = if matches!(
+            method,
+            "Inspector.readRecording" | "Inspector.startRecorder"
+        ) {
+            None
+        } else {
+            self.startup.remove(session)
+        };
         let after = if method == "Inspector.initialize"
             || (before.is_some() && method != "Runtime.runIfWaitingForDebugger")
         {
@@ -193,6 +203,13 @@ impl Transport for Inspector {
     async fn receive(&mut self) -> Result<Option<Value>> {
         loop {
             if let Some(event) = self.client.state(|s| s.events.pop_front()) {
+                if matches!(
+                    event["method"].as_str(),
+                    Some("Inspector.readRecording" | "Inspector.startRecorder")
+                ) {
+                    self.enqueue(event)?;
+                    continue;
+                }
                 return Ok(Some(event));
             }
             // Poll native calls and events together. An outstanding eval,
@@ -239,6 +256,18 @@ impl Client {
         })
     }
     async fn send(&self, scope: Scope<'_>, method: &str, params: Value) -> Result<Value> {
+        self.request(scope, method, params, None).await
+    }
+
+    // Waiting for a trusted interaction has no fixed duration. The
+    // isolated document owns that wait and cancels it when removed.
+    async fn request(
+        &self,
+        scope: Scope<'_>,
+        method: &str,
+        params: Value,
+        stop: Option<oneshot::Receiver<()>>,
+    ) -> Result<Value> {
         let (tx, rx) = oneshot::channel();
         let (session, renderer) = match scope {
             Scope::Browser => ("", ""),
@@ -280,18 +309,23 @@ impl Client {
                 data["pageProxyId"] = json!(session)
             }
         }
-        let result = tokio::time::timeout(Duration::from_secs(60), async {
+        let reply = async {
             self.output
                 .send(data)
                 .await
                 .map_err(|_| anyhow::anyhow!("browser pipe closed"))?;
             rx.await.context("inspector disconnected")?
-        })
-        .await;
+        };
+        let result = if let Some(stop) = stop {
+            tokio::select! {result=reply=>result,_=stop=>Ok(Value::Null)}
+        } else {
+            tokio::time::timeout(Duration::from_secs(60), reply)
+                .await
+                .context("inspector command timed out")
+                .and_then(|reply| reply)
+        };
         self.state(|s| s.pending.remove(&id));
-        result
-            .context("inspector command timed out")?
-            .with_context(|| method.to_owned())
+        result.with_context(|| method.to_owned())
     }
     async fn root(&self, method: &str, params: Value) -> Result<Value> {
         self.send(Scope::Browser, method, params).await

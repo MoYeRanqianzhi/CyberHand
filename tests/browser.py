@@ -1571,6 +1571,80 @@ def check_socket_routes(cli):
     print("Shared context rule limits, precedence, cross-scope fallback and unroute passed.")
 
 
+def check_recording(cli, root, tab, origin):
+    """Record only trusted edits from this tab and this registration."""
+    cli("goto","/recorder")
+    cli("recording-start")
+    cli("recording-start",fail=True)
+    cli("run-code", r"""async page=>{
+        await page.getByLabel("Message").pressSequentially("Snow — 42")
+        await page.getByRole("button").click()
+        await page.evaluate(()=>document.querySelector("button").click())
+        await page.locator("#secret").fill("hidden-password")
+        await page.locator("#box").check()
+        await page.locator("#choice").press("ArrowDown")
+        await page.locator("#choice").press("Enter")
+        await page.frameLocator("iframe").getByLabel("Message").fill("child input")
+        const other=await page.context().newPage("/separate")
+        await other.getByLabel("Message").fill("separate input")
+        await other.close()
+        await page.bringToFront()
+    }""")
+    preview=cli("recording-read")["result"]
+    assert preview["inputs"]==["secret1"] and preview["actions"]==7,preview
+    assert "hidden-password" not in preview["code"] and "separate input" not in preview["code"]
+    saved=cli("recording-stop","recorded.js")["result"]
+    assert not saved["truncated"] and saved["inputs"]==preview["inputs"]
+    assert (root/"recorded.js").read_text(encoding="utf-8")==preview["code"]
+    cli("recording-read",fail=True)
+    cli("tab-new","/clean","--isolated-context=replay")
+    cli("run-code","--filename=recorded.js",fail=True)
+    assert cli("url")["result"]==origin+"/clean"
+    (root/"params.json").write_text('{"secret1":"replacement"}',encoding="utf-8")
+    cli("run-code","--filename=recorded.js","--arg-file=params.json")
+    replay=cli("run-code", """async page=>[
+        await page.getByLabel("Message").inputValue(),await page.evaluate(()=>window.count),
+        await page.locator("#secret").inputValue(),await page.locator("#box").isChecked(),
+        await page.locator("#choice").inputValue(),await page.frameLocator("iframe").getByLabel("Message").inputValue()
+    ]""")["result"]
+    assert replay==["Snow — 42",1,"replacement",True,"B","child input"],replay
+    cli("context-close","replay")
+    cli("tab-select",tab)
+    cli("run-code",'async page=>{await page.recording.start();throw new Error("interrupted")}',fail=True)
+    cli("recording-read",fail=True)
+    cli("goto","/first")
+    cycle=cli("run-code",r"""async page=>{
+        const results=[]
+        for(let i=0;i<6;i++){
+            await page.recording.start()
+            if(i%3===0)await page.goto("/recorder")
+            const child=page.frameLocator("iframe").getByLabel("Message")
+            const parent=page.getByLabel("Message")
+            const exposed=await page.evaluate(()=>{
+                const input=document.querySelector("input")
+                input.value="forged"
+                input.dispatchEvent(new Event("input",{bubbles:true}))
+                document.querySelector("button").dispatchEvent(new MouseEvent("click",{bubbles:true,detail:1}))
+                return Object.getOwnPropertyNames(window).some(n=>n.startsWith("__ch_record_"))
+            })
+            await parent.fill("main"+i)
+            await child.fill("child"+i)
+            const stop=await page.recording.stop()
+            results.push([exposed,stop])
+        }
+        return results
+    }""")["result"]
+    for i,(exposed,saved) in enumerate(cycle):
+        assert not exposed and not saved["truncated"],saved
+        assert saved["actions"]==(4 if i%3==0 else 3),saved
+        lines=saved["code"].splitlines()
+        assert lines[-3].endswith(f'.fill("main{i}")'),saved
+        assert "frameLocator" in lines[-2] and lines[-2].endswith(f'.fill("child{i}")'),saved
+        assert "forged" not in saved["code"] and ".click()" not in saved["code"],saved
+    cli("goto","/first")
+    print("Recorded trusted actions replayed in a fresh context with substituted secrets.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -1608,6 +1682,7 @@ def check(folder, binary, server, engine=None):
             a = cli("open", "/first", "--config=browser.json")
             check_inspector(cli, root, a["tab"])
             check_targeted_input(cli)
+            check_recording(cli, root, a["tab"], origin)
             check_clock(cli, a["tab"])
             check_init_scripts(cli)
             check_socket_routes(cli)
@@ -1871,47 +1946,7 @@ def check(folder, binary, server, engine=None):
         assert sockets==[True,"worker"],sockets
         print("Worker WebSocket identity and events passed.")
         check_socket_routes(cli)
-        cli("goto","/recorder")
-        cli("recording-start")
-        cli("recording-start",fail=True)
-        cli("run-code", r"""async page=>{
-            await page.getByLabel("Message").pressSequentially("Snow — 42")
-            await page.getByRole("button").click()
-            await page.evaluate(()=>document.querySelector("button").click())
-            await page.locator("#secret").fill("hidden-password")
-            await page.locator("#box").check()
-            await page.locator("#choice").press("ArrowDown")
-            await page.locator("#choice").press("Enter")
-            await page.frameLocator("iframe").getByLabel("Message").fill("child input")
-            const other=await page.context().newPage("/separate")
-            await other.getByLabel("Message").fill("separate input")
-            await other.close()
-            await page.bringToFront()
-        }""")
-        preview=cli("recording-read")["result"]
-        assert preview["inputs"]==["secret1"] and preview["actions"]==7,preview
-        assert "hidden-password" not in preview["code"] and "separate input" not in preview["code"]
-        saved=cli("recording-stop","recorded.js")["result"]
-        assert not saved["truncated"] and saved["inputs"]==preview["inputs"]
-        assert (root/"recorded.js").read_text(encoding="utf-8")==preview["code"]
-        cli("recording-read",fail=True)
-        cli("tab-new","/clean","--isolated-context=replay")
-        cli("run-code","--filename=recorded.js",fail=True)
-        assert cli("url")["result"]==origin+"/clean"
-        (root/"params.json").write_text('{"secret1":"replacement"}',encoding="utf-8")
-        cli("run-code","--filename=recorded.js","--arg-file=params.json")
-        replay=cli("run-code", """async page=>[
-            await page.getByLabel("Message").inputValue(),await page.evaluate(()=>window.count),
-            await page.locator("#secret").inputValue(),await page.locator("#box").isChecked(),
-            await page.locator("#choice").inputValue(),await page.frameLocator("iframe").getByLabel("Message").inputValue()
-        ]""")["result"]
-        assert replay==["Snow — 42",1,"replacement",True,"B","child input"],replay
-        cli("context-close","replay")
-        cli("tab-select",a["tab"])
-        cli("run-code",'async page=>{await page.recording.start();throw new Error("interrupted")}',fail=True)
-        cli("recording-read",fail=True)
-        cli("goto","/first")
-        print("Recorded trusted actions replayed in a fresh context with substituted secrets.")
+        check_recording(cli, root, a["tab"], origin)
         before=cli("snapshot")["result"]["id"]
         injection="</script><script>window.unsafe=1</script>"
         cli("tracing-start","--title="+injection,"--aria-snapshots","--screen-snapshots")
