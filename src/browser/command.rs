@@ -30,6 +30,9 @@ pub(crate) const HELP: &str = r##"Examples
   ch browser attach --extension=cyberhand --browser=chrome
   ch browser attach --extension=playwright --browser=msedge
   ch browser attach --cdp=http://127.0.0.1:9222
+  ch browser attach --preset=lab --no-defaults
+  ch browser attach --cdp=remote-debugging://chromium --profile=DIR
+  ch browser attach --cdp=extension://chrome
   ch browser call '{"action":"snapshot","interactive":true}'
 
 Session      open [URL]  attach  list [--all]  info  get-config  close  detach  close-all
@@ -230,7 +233,7 @@ pub(super) fn viewport_size(raw: &str) -> Result<Value> {
 fn argument(key: &str, raw: &str) -> Result<Value> {
     Ok(match key {
         "ticks" if !raw.contains(':') => json!(raw.parse::<f64>()?),
-        "x" | "y" | "toX" | "toY" | "dx" | "dy" | "deviceScaleFactor" | "latitude"
+        "x" | "y" | "toX" | "toY" | "dx" | "dy" | "deviceScaleFactor" | "latitude" | "slowMo"
         | "longitude" | "accuracy" | "expires" | "scale" | "latency" | "download" | "upload"
             if raw != "css" && raw != "device" =>
         {
@@ -375,6 +378,8 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "httpOnly"
                     | "omitBackground"
                     | "noTabGroup"
+                    | "noDefaults"
+                    | "isLocal"
                     | "background"
                     | "closeTabsOnDisconnect"
                     | "resumeSession"

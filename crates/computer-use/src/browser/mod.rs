@@ -18,6 +18,7 @@ mod aria;
 mod binding;
 mod callbacks;
 mod capture;
+mod cdp;
 mod clock;
 mod comparison;
 mod context;
@@ -59,6 +60,7 @@ pub use capture::{
     ScreenshotAnimations, ScreenshotCaret, ScreenshotClip, ScreenshotFormat, ScreenshotMask,
     ScreenshotOptions, ScreenshotScale,
 };
+pub use cdp::CdpOptions;
 pub use clock::{ClockAction, ClockReading};
 pub use comparison::{PixelTolerance, ScreenshotDifference};
 pub use coverage::{
@@ -214,35 +216,6 @@ impl Browser {
         browser.process = Some(process);
         browser.init_downloads("").await?;
         Ok(browser)
-    }
-
-    /// Attach to a user-supplied browser WebSocket, without taking process
-    /// ownership. Never pass an endpoint supplied by a document or script.
-    pub async fn connect(url: &str) -> Result<Self> {
-        Self::connect_native(url, false).await
-    }
-
-    async fn connect_native(url: &str, owned: bool) -> Result<Self> {
-        let parsed = Url::parse(url)?;
-        ensure!(
-            matches!(parsed.scheme(), "ws" | "wss") && parsed.has_host(),
-            "expected a browser WebSocket URL"
-        );
-        let (socket, _) = timeout(
-            Duration::from_secs(10),
-            tokio_tungstenite::connect_async(url),
-        )
-        .await
-        .context("browser connection timed out")??;
-        let wire = Wire::websocket(socket);
-        // TargetInfo changes (title, same-document URLs and worker URLs)
-        // are published independently of auto-attachment. Extensions
-        // supply their own filtered stream of approved targets instead.
-        wire.call("", "Target.setDiscoverTargets",json!({
-            "discover":true,
-            "filter":[{"type":"page"},{"type":"worker"},{"type":"shared_worker"},{"type":"service_worker"}]
-        })).await?;
-        Self::from_wire(wire, owned).await
     }
 
     async fn from_wire(wire: Wire, owned: bool) -> Result<Self> {
@@ -414,6 +387,11 @@ impl Browser {
             );
             return Err(e);
         }
+        self.wire.state(|s| {
+            if s.cdp_default.is_some() {
+                s.cdp_contexts.insert(id.clone());
+            }
+        });
         self.contexts.insert(name.into(), id.clone());
         Ok(id)
     }
@@ -430,6 +408,7 @@ impl Browser {
             )
             .await?;
         self.wire.state(|s| {
+            s.cdp_contexts.remove(id);
             s.forget_downloads(id);
             s.defaults.remove(id);
             s.credentials.remove(id);

@@ -49,9 +49,9 @@ const TOOLS: &[Spec] = &[
     ),
     (
         "attach",
-        "Request tab approval in the installed browser extension",
+        "Request tab approval in the installed browser extension or attach to a host-configured CDP preset",
         "",
-        "browser extension",
+        "browser extension preset noDefaults slowMo",
     ),
     ("sessions", "List this conversation's browsers", "", ""),
     (
@@ -541,8 +541,9 @@ fn property(key: &str) -> Value {
             json!({"type":"integer","minimum":0})
         }
         "time" | "latency" | "download" | "upload" | "x" | "y" | "startX" | "startY" | "endX"
-        | "endY" | "deltaX" | "deltaY" | "expires" => json!({"type":"number"}),
+        | "slowMo" | "endY" | "deltaX" | "deltaY" | "expires" => json!({"type":"number"}),
         "all"
+        | "noDefaults"
         | "mobile"
         | "contextWide"
         | "clear"

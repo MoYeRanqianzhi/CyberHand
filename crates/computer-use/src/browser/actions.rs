@@ -42,10 +42,53 @@ pub(super) fn duration(p: &Value) -> Duration {
 }
 
 impl Browser {
+    /// Add an observation delay after input and navigation commands
+    /// sent through [Self::execute]. Internal waits, dialog replies and
+    /// renderer events continue at full speed during the delay.
+    pub fn set_slow_mo(&self, duration: Duration) {
+        self.wire.state(|s| s.slow_mo = duration);
+    }
+
     /// Execute a JSON browser command. The returned object identifies the
     /// instance and tab alongside the result. An explicit ID always wins
     /// over selection and a stale explicit ID never falls back to it.
     pub async fn execute(&mut self, request: Value) -> Result<Value> {
+        let pause = matches!(
+            request["action"].as_str(),
+            Some(
+                "goto"
+                    | "go-back"
+                    | "go-forward"
+                    | "reload"
+                    | "click"
+                    | "dblclick"
+                    | "tap"
+                    | "hover"
+                    | "check"
+                    | "uncheck"
+                    | "fill"
+                    | "clear"
+                    | "fill-form"
+                    | "focus"
+                    | "blur"
+                    | "dispatch"
+                    | "drag"
+                    | "drop"
+                    | "select"
+                    | "select-text"
+                    | "upload"
+                    | "scroll"
+                    | "press"
+                    | "keydown"
+                    | "keyup"
+                    | "type"
+                    | "insert-text"
+                    | "mousedown"
+                    | "mouseup"
+                    | "mousemove"
+                    | "mousewheel"
+            )
+        );
         let trace = self.begin_trace(&request);
         if let Some(action) = &trace {
             Box::pin(action.capture(self, "before")).await;
@@ -53,6 +96,12 @@ impl Browser {
         let result = Box::pin(self.dispatch(request)).await;
         if let Some(action) = trace {
             Box::pin(action.finish(self, &result)).await;
+        }
+        if pause && result.is_ok() {
+            let duration = self.wire.state(|s| s.slow_mo);
+            if !duration.is_zero() {
+                sleep(duration).await;
+            }
         }
         result
     }

@@ -890,7 +890,11 @@ function __browserAPI(host,delay=__chDelay) {
             version:()=>product?.split("/").at(-1),
             browserType:()=>engines[family],
             async open(opts={}) {await send("open",typeof opts==="string"?{url:opts}:opts);return api},
-            async attach(opts={}) {await send("attach",opts);return api},
+            async attach(opts={}) {
+                await send("attach",opts)
+                context()
+                return api
+            },
             async info(){return (await send("info")).result},
             async list(){return (await send("list")).sessions},
             async close(){
@@ -947,6 +951,12 @@ function __browserAPI(host,delay=__chDelay) {
                 return path
             },
             launch,
+            async connectOverCDP(endpoint,opts={}) {
+                if(browser!=="chromium")throw new Error("Connecting over CDP is only supported in Chromium")
+                const params=typeof endpoint==="string"?{...opts,endpointURL:endpoint}:endpoint
+                if(!params || typeof params!=="object")throw new TypeError("Expected an endpoint or connection options")
+                return session(params.session || autoName("cdp")).attach({...params,browser,overCDP:true})
+            },
             async launchPersistentContext(userDataDir,options={}){
                 if(typeof userDataDir!=="string")throw new TypeError("Expected a profile name or empty string")
                 const {recordHar,recordVideo,...settings}=options

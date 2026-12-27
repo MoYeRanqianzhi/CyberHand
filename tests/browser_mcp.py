@@ -84,6 +84,17 @@ def exercise(binary, root, origin, *options):
         """, args={"origin":origin})
         assert first["result"]==2,first
         assert browser("sessions")["sessions"]==[]
+        # A host can publish an attachment preset without handing its
+        # debugger address or private profile path to the model.
+        owner=browser("open","origin",preset="source",url=origin+"/first")
+        link=browser("attach","peer",preset="shared",noDefaults=True)
+        assert link["attached"] and owner["browserId"]!=link["browserId"]
+        assert browser("evaluate","peer",function="()=>document.title")["result"]=="Local only"
+        browser("attach","bad",preset="missing",fail=True)
+        browser("attach","bad",endpointURL=origin,fail=True)
+        browser("close","peer")
+        assert browser("evaluate","origin",function="()=>document.title")["result"]=="Local only"
+        browser("close","origin")
         main = browser("navigate", url=origin+"/main")
         assert main["snapshot"]["nodes"]
         field = next(n["ref"] for n in main["snapshot"]["nodes"] if n.get("name") == "Message")
@@ -518,7 +529,11 @@ if __name__ == "__main__":
                 url = "http://127.0.0.1:" + str(server.server_port)
                 (root / "workspace").mkdir()
                 (root / "browser.json").write_text(json.dumps(
-                    {"presets": {"testing": {"executable": os.environ["CH_TEST_BROWSER"]}}}))
+                    {"presets": {
+                        "testing": {"executable": os.environ["CH_TEST_BROWSER"]},
+                        "source": {"executable": os.environ["CH_TEST_BROWSER"],"userDataDir":"cdp"},
+                        "shared": {"cdpEndpoint":"remote-debugging://chromium","userDataDir":"cdp"}
+                    }}))
                 exercise(executable, root, url)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
                 exercise(executable, root, url, *args, "--mobile")

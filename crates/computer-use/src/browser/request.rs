@@ -30,7 +30,7 @@ use uuid::Uuid;
 const MAX_BODY: usize = 16 << 20;
 pub(super) type Transport = Client<Connector, Full<Bytes>>;
 
-fn transport() -> Transport {
+pub(super) fn transport() -> Transport {
     Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(30))

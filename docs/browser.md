@@ -244,7 +244,47 @@ ch browser -s live detach
 
 第一条命令把内置扩展导出到一个新目录。在浏览器的扩展管理页开启开发者模式，加载这个目录。连接时核对控制者，选择要共享的标签，按需开启网络、文件和弹窗权限。可以在扩展里暂停、恢复或撤销。授权页使用一次性本地连接，不要转发授权地址。
 
-如果已经安装官方 Playwright 扩展，可直接使用 `ch browser -s live attach --extension=playwright --browser=chrome`，按该扩展的页面授权。已有可信的调试端点可由直接 CLI 用 `attach --cdp=地址` 接入。调试连接的权限可能覆盖整个浏览器。只授权指定标签时请用扩展。接入已有浏览器不会重定向其下载目录。
+如果已经安装官方 Playwright 扩展，可用 `ch browser -s live attach --extension=playwright --browser=chrome`，也可用 `attach --cdp=extension://chrome`。两种扩展都要求用户在浏览器里确认。连接标识保留控制者和会话名，另可通过 `x-playwright-extension-tab-group-color`、`x-playwright-extension-tab-group` 和 `x-playwright-extension-background` 指定分组颜色、是否分组和后台打开。
+
+### 通过 CDP 连接 Chromium
+
+调试端点对整个浏览器拥有广泛权限。需要只共享部分标签时用上面的扩展。主机上的直接 CLI 可以用 `attach --cdp=http://127.0.0.1:9222` 或传入浏览器 WebSocket 地址。HTTP(S) 发现请求不跟随跳转，要求返回的 WebSocket 使用同一主机和端口并保留传输安全级别。代理公布了另一个地址时，直接配置可信的 WebSocket。
+
+将已授权的端点放到配置目录的 `browser.jsonc` 中。脚本、Harness 和 MCP 通过预设名选择连接。只为允许这些调用者使用的浏览器添加预设。
+
+```json
+{
+  "presets": {
+    "lab": {
+      "cdpEndpoint": "http://127.0.0.1:9222",
+      "cdpHeaders": {"X-Client": "lab"}
+    },
+    "local": {
+      "cdpEndpoint": "remote-debugging://chromium",
+      "userDataDir": "./browser-lab"
+    }
+  }
+}
+```
+
+`remote-debugging://chromium` 读取指定目录的 `DevToolsActivePort`，只连接该浏览器公布的端口。也支持 `chrome`、`msedge` 及对应的裸通道名。指定扩展资料目录时可用 `extension://chrome/Profile%201`。自定义目录和可执行文件路径需要主机配置。预设中的 `cdpHeaders` 同时用于发现和握手，脚本不能改写已配置的请求头或切换预设的地址。
+
+```js
+const live = await chromium.connectOverCDP({preset: "lab", noDefaults: true})
+try {
+  const shared = live.contexts()[0]
+  const isolated = await live.newContext()
+  const page = await isolated.newPage()
+  await page.goto("https://example.org")
+  return [shared.pages().length, await page.title()]
+} finally {
+  await live.close()
+}
+```
+
+可用 `ch browser -s live attach --preset=lab --no-defaults`、MCP 的 `browser_attach` 或 Rust 的 `Browser::connect_over_cdp`。脚本也接受 `chromium.connectOverCDP(address, {preset: "lab"})`，地址必须匹配预设。每次接入产生独立的浏览器 ID。连接到同一端点的控制者共享默认资料及其中的标签，其他连接新建的隔离上下文不会出现在当前连接中。需要独立登录和缓存时用 `newContext()` 或独立的浏览器资料目录。关闭连接时保留原浏览器和默认标签。
+
+`noDefaults: true` 跳过对默认上下文和它后续新标签的预设设置，新建的隔离上下文仍继承预设。接入时不会重定向现有浏览器的下载目录。启动或接入时指定 `slowMo` 或 `--slow-mo=300`，可以在输入和导航操作结束后增加相应毫秒数的观察时间。
 
 ## 截图和打印
 

@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 #[derive(Clone)]
 pub(super) struct Profile {
     pub launch: Launch,
+    pub connection: super::connection::Connection,
+    pub no_defaults: bool,
+    pub slow_mo: std::time::Duration,
     pub idle_timeout: u64,
     pub name: Option<String>,
     context: Value,
@@ -152,6 +155,8 @@ impl Profile {
             "isMobile",
             "hasTouch",
             "offline",
+            "noDefaults",
+            "isLocal",
         ] {
             ensure!(
                 find(field).is_none_or(Value::is_boolean),
@@ -379,8 +384,23 @@ impl Profile {
         {
             context["recordVideo"] = video.clone();
         }
+        let slow_mo = find("slowMo")
+            .map(|ms| {
+                ms.as_f64()
+                    .filter(|m| (0.0..=300000.0).contains(m))
+                    .context("slowMo must be between 0 and 300000 milliseconds")
+            })
+            .transpose()?
+            .unwrap_or_default();
         let profile = Self {
             launch,
+            no_defaults: p["action"] == "attach" && find("noDefaults") == Some(&Value::Bool(true)),
+            slow_mo: std::time::Duration::from_secs_f64(slow_mo / 1000.0),
+            connection: if p["action"] == "attach" {
+                super::connection::Connection::configured(defaults)?
+            } else {
+                Default::default()
+            },
             idle_timeout,
             name: p["preset"]
                 .as_str()

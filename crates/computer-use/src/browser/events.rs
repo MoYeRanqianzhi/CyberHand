@@ -69,7 +69,13 @@ pub(super) struct Target {
 pub(super) struct State {
     pub disconnected: Option<String>,
     pub targets: Vec<Target>,
+    // Native CDP connections observe the default profile and the
+    // contexts allocated on their own connection. The extension and
+    // inspector transports already constrain the stream at its source.
+    pub cdp_default: Option<String>,
+    pub cdp_contexts: std::collections::HashSet<String>,
     pub owned: bool,
+    pub slow_mo: std::time::Duration,
     pub engine: super::Engine,
     pub user_agent: String,
     pub defaults: HashMap<String, super::context::Defaults>,
@@ -117,6 +123,27 @@ impl State {
         let p = &data["params"];
         let info = &p["targetInfo"];
         let field = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_owned();
+        if let Some(default) = self.cdp_default.as_deref()
+            && info.is_object()
+            && method.starts_with("Target.")
+        {
+            let context = info["browserContextId"]
+                .as_str()
+                .or_else(|| self.find(session).map(|t| t.info.context.as_str()))
+                .unwrap_or_default();
+            if context != default && !self.cdp_contexts.contains(context) {
+                // Detach before installing domains, running scripts or
+                // writing target metadata to any listener's history.
+                if method == "Target.attachedToTarget" && p["sessionId"].is_string() {
+                    effects.push((
+                        session.to_owned(),
+                        "Target.detachFromTarget",
+                        json!({"sessionId":p["sessionId"]}),
+                    ));
+                }
+                return effects;
+            }
+        }
         self.sequence += 1;
         match method {
             // Virtual test keys must never enter the journal, traffic

@@ -4,7 +4,7 @@
 //! default tab, persistent profile or debugger endpoint with a sibling.
 use crate::{agent, config::FileAccess};
 use anyhow::{Context, Result, bail, ensure};
-use cyberhand_computer_use::browser::{Approval, Browser, Engine, Extension, Invitation, Launch};
+use cyberhand_computer_use::browser::{Browser, Engine, Extension, Launch};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,6 +17,7 @@ use std::{
 };
 use tokio::{sync::Mutex, time::Instant};
 pub(crate) mod command;
+mod connection;
 mod debug;
 pub(crate) mod host;
 pub(crate) mod ipc;
@@ -440,7 +441,9 @@ impl Pool {
             let profile = profile::Profile::parse(home, owner, &name, &p, access)?;
             // The browser's native profile lock is authoritative, including
             // when another controller runs in a different OS process.
-            if let Some(path) = profile.launch.profile.as_ref() {
+            if action == "open"
+                && let Some(path) = profile.launch.profile.as_ref()
+            {
                 for ((_, other), entry) in self.0.borrow().iter() {
                     if let Ok(other_state) = entry.try_lock()
                         && let Some(active) = other_state.as_ref()
@@ -452,13 +455,16 @@ impl Pool {
             }
             let label = format!("{} · {name}", owner.label);
             let mut browser = if action == "attach" {
-                Box::pin(attach(&profile, &label, &p, access)).await?
+                Box::pin(connection::attach(&profile, &label, &p, access)).await?
             } else {
                 Box::pin(Browser::launch(profile.launch.clone())).await?
             };
+            browser.set_slow_mo(profile.slow_mo);
             let initial=async {
-                profile.configure(&mut browser,None,true).await?;
-                profile.seed(&mut browser).await?;
+                if !profile.no_defaults && !browser.selected().is_empty() {
+                    profile.configure(&mut browser,None,true).await?;
+                    profile.seed(&mut browser).await?;
+                }
                 if p.get("url").is_some() {
                     profile.resolve_url(&mut p)?;
                     Box::pin(browser.execute(json!({"action":"goto","url":p["url"],"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))).await?;
@@ -470,6 +476,7 @@ impl Pool {
                 return Err(error);
             }
             let debugger = debug::Debugger::default();
+            let browser_has_page = !browser.selected().is_empty();
             *state = Some(Instance {
                 control: None,
                 scripts: Default::default(),
@@ -489,7 +496,11 @@ impl Pool {
                 label,
                 last: Instant::now(),
                 attached: action == "attach",
-                initialized: BTreeSet::from([String::new()]),
+                initialized: if browser_has_page {
+                    BTreeSet::from([String::new()])
+                } else {
+                    BTreeSet::new()
+                },
                 contexts: BTreeMap::new(),
                 uploads: Vec::new(),
                 video_names: BTreeMap::new(),
@@ -509,15 +520,17 @@ impl Pool {
                 row["baseURL"] = json!(entry.profile.base_url());
                 row["result"]["userAgent"] = json!(entry.browser.user_agent());
                 row["result"]["engine"] = json!(entry.browser.engine().family());
-                row["realms"] = Box::pin(
-                    state
-                        .as_mut()
-                        .unwrap()
-                        .browser
-                        .execute(json!({"action":"realms"})),
-                )
-                .await?["result"]
-                    .take()
+                if !entry.browser.selected().is_empty() {
+                    row["realms"] = Box::pin(
+                        state
+                            .as_mut()
+                            .unwrap()
+                            .browser
+                            .execute(json!({"action":"realms"})),
+                    )
+                    .await?["result"]
+                        .take();
+                }
             }
             return Ok(row);
         }
@@ -734,10 +747,11 @@ impl Instance {
                 let id = self.browser.selected().to_owned();
                 let configured=async {
                     let first=!self.initialized.contains(&name);
-                    if !self.contexts.contains_key(&name) && (first || self.attached) {
+                    let configure=!profile.no_defaults || !name.is_empty();
+                    if configure && !self.contexts.contains_key(&name) && (first || self.attached) {
                         profile.configure(&mut self.browser,(!name.is_empty()).then_some(name.as_str()),first).await?;
                     }
-                    if first {profile.seed(&mut self.browser).await?;}
+                    if configure && first {profile.seed(&mut self.browser).await?;}
                     self.initialized.insert(name);
                     if let Some(url)=url{
                         Box::pin(self.browser.execute(json!({"action":"goto","url":url,"tab":id,"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))).await?;
@@ -798,78 +812,4 @@ impl Instance {
             Box::pin(self.browser.execute(p)).await
         }
     }
-}
-
-async fn attach(
-    profile: &profile::Profile,
-    label: &str,
-    p: &Value,
-    access: Access,
-) -> Result<Browser> {
-    let engine = profile.launch.browser;
-    if let Some(url) = p["cdp"].as_str().or_else(|| p["endpoint"].as_str()) {
-        ensure!(
-            access == Access::Direct,
-            "a debugger URL must be supplied by the host"
-        );
-        if url.starts_with("ws://") || url.starts_with("wss://") {
-            return Browser::connect(url).await;
-        }
-        let mut endpoint = reqwest::Url::parse(url)?;
-        ensure!(
-            matches!(endpoint.scheme(), "http" | "https"),
-            "use a CDP HTTP or WebSocket URL"
-        );
-        endpoint.set_path(&format!(
-            "{}/json/version",
-            endpoint.path().trim_end_matches('/')
-        ));
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .build()?;
-        let mut response = client.get(endpoint).send().await?.error_for_status()?;
-        let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                data.len() + chunk.len() <= 65536,
-                "CDP version response too large"
-            );
-            data.extend_from_slice(&chunk);
-        }
-        let info: Value = serde_json::from_slice(&data)?;
-        return Browser::connect(
-            info["webSocketDebuggerUrl"]
-                .as_str()
-                .context("no browser WebSocket")?,
-        )
-        .await;
-    }
-    let extension: Extension =
-        serde_json::from_value(p.get("extension").cloned().unwrap_or(json!("cyberhand")))?;
-    let options = Approval {
-        name: label.into(),
-        color: p["sessionColor"].as_str().map(String::from),
-        no_tab_group: p["noTabGroup"] == true,
-        background: p["background"] == true,
-        close_tabs_on_disconnect: access == Access::Direct && p["closeTabsOnDisconnect"] == true,
-        resume_group: access == Access::Direct && p["resumeSession"] == true,
-    };
-    let invitation = Invitation::new(extension, options).await?;
-    invitation.open(
-        if engine == Engine::Chromium {
-            Engine::Chrome
-        } else {
-            engine
-        },
-        profile.launch.executable.as_deref(),
-        p["profileDirName"].as_str().unwrap_or("Default"),
-        profile.launch.profile.as_deref(),
-    )?;
-    invitation
-        .accept(Duration::from_millis(
-            p["timeout"].as_u64().unwrap_or(120_000).min(300_000),
-        ))
-        .await
 }

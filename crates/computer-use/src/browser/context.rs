@@ -386,13 +386,15 @@ impl Browser {
             return self
                 .wire
                 .state(|s| {
-                    s.targets
-                        .iter()
-                        .find(|t| {
-                            t.info.kind == "page"
-                                && !self.contexts.values().any(|id| id == &t.info.context)
-                        })
-                        .map(|t| t.info.context.clone())
+                    s.cdp_default.clone().or_else(|| {
+                        s.targets
+                            .iter()
+                            .find(|t| {
+                                t.info.kind == "page"
+                                    && !self.contexts.values().any(|id| id == &t.info.context)
+                            })
+                            .map(|t| t.info.context.clone())
+                    })
                 })
                 .context("default browser context unavailable");
         }

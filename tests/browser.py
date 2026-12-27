@@ -3488,6 +3488,93 @@ def check_persistent_context(cli, root, config, engine):
     print("Reusable named profiles, temporary contexts, instance replacement, exclusive access and page-owned cleanup passed.")
 
 
+def check_cdp(cli, root, origin):
+    """Use only the private test browser's published debugger endpoint."""
+    (root/"home").mkdir(exist_ok=True)
+    source=cli("-s","source","open","/first","--config=browser.json","--profile=cdp-source")
+    directory=root/"cdp-source"
+    port,path=(directory/"DevToolsActivePort").read_text().splitlines()[:2]
+    address="http://127.0.0.1:"+port
+    endpoint="ws://127.0.0.1:"+port+path
+    (root/"home"/"browser.jsonc").write_text(json.dumps({"presets":{
+        "local":{"viewport":{"width":521,"height":309},"cdpEndpoint":address,"cdpHeaders":{"X-Test":"local"}},
+        "ws":{"browser":{"cdpEndpoint":endpoint}},
+        "profile":{"userDataDir":str(directory),"cdpEndpoint":"remote-debugging://chromium"}
+    }}),encoding="utf8")
+    try:
+        r=cli("run-code",r"""async (p,address)=>{
+            const rows=[]
+            for (const preset of ["local","ws","profile"]){
+                const options={preset,noDefaults:true,timeout:8500}
+                const attached=preset==="local"?await chromium.connectOverCDP(address,options):await chromium.connectOverCDP(options)
+                const contexts=attached.contexts()
+                const pages=contexts[0].pages()
+                const title=await pages[0].title()
+                const start=await pages[0].evaluate(()=>window.count||0)
+                await pages[0].evaluate(()=>window.count=(window.count||0)+1)
+                if(preset==="local"){
+                    const extra=await contexts[0].newPage()
+                    const width=await extra.evaluate(()=>innerWidth)
+                    if(width===521)throw new Error("noDefaults applied preset geometry")
+                    await extra.close()
+                }
+                const state=[attached.browserType().name(),contexts.length,pages.length,title,start,attached.isConnected()]
+                await attached.close()
+                rows.push([...state,attached.isConnected(),contexts[0].isClosed()])
+            }
+            const denials=[]
+            for (const op of [
+                ()=>chromium.connectOverCDP("http://127.0.0.1:1",{preset:"local"}),
+                ()=>chromium.connectOverCDP(address),
+                ()=>chromium.connectOverCDP({preset:"local",headers:{"x-test":"changed"}}),
+                ()=>firefox.connectOverCDP(address),
+                ()=>chromium.connectOverCDP("extension://chrome?userDataDir=x"),
+                ()=>chromium.connectOverCDP("extension://chrome/Other")
+            ]){try{await op()}catch(e){denials.push(e.message)}}
+            return [rows,denials]
+        }""","--arg="+json.dumps(address))["result"]
+        rows,denials=r
+        assert rows==[["chromium",1,1,"Local only",i,True,False,True] for i in range(3)],rows
+        assert len(denials)==6 and all(key in message for key,message in zip(
+            ["cdpEndpoint","cdpEndpoint","configured CDP header","Chromium","host preset","host preset"],denials)),denials
+        assert cli("-s","source","eval","window.count")["result"]==3
+        rejected=cli("-s","invalid","attach","--preset=local","--cdp="+endpoint,fail=True)
+        assert "cdpEndpoint" in rejected["error"],rejected
+        # Each controller can see the shared profile and only its own
+        # private targets, both at connection time and after new pages open.
+        private=cli("-s","source","tab-new","/owner","--isolated-context=qa")["tab"]
+        result=cli("-s","other","attach","--cdp="+address,'--headers={"X-Test":"local"}')
+        assert result["browserId"]!=source["browserId"] and result["attached"]
+        assert cli("-s","other","title")["result"]=="Local only"
+        assert len(result["result"]["tabs"])==1,result
+        def other(*args,**kwargs):
+            return cli("-s","other",*args,owner="second",**kwargs)
+        try:
+            other("attach","--preset=local","--no-defaults","--slow-mo=110.5")
+            before=time.monotonic()
+            other("mousemove","45","50")
+            assert time.monotonic()-before>=0.105
+            mine=other("tab-new",origin+"/second","--isolated-context=qa")["tab"]
+            other("eval",'document.title="Controller two";0')
+            assert other("title")["result"]=="Controller two"
+            assert len(other("tab-list")["result"]["tabs"])==2
+            assert len(cli("-s","source","tab-list")["result"]["tabs"])==2
+            assert len(cli("-s","other","tab-list")["result"]["tabs"])==1
+            other("title","--tab="+private,fail=True)
+            cli("-s","source","title","--tab="+mine,fail=True)
+            cli("-s","other","tab-new",origin+"/third","--isolated-context=qa")
+            assert len(other("tab-list")["result"]["tabs"])==2
+            other("context-close","qa")
+            assert len(cli("-s","other","tab-list")["result"]["tabs"])==2
+        finally:
+            cli("close-all",owner="second")
+        cli("-s","other","detach")
+        assert cli("-s","source","title")["result"]=="Local only"
+    finally:
+        cli("-s","source","close")
+    print("CDP discovery, profile, detach, preset restrictions and concurrent controller contexts passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -3605,6 +3692,7 @@ def check(folder, binary, server, engine=None):
         print("Independent API cookies, requests, cross-origin redirect, payloads and disposal passed.")
         open_args = ["open", "/first", "--config=browser.json"]
         a = cli(*open_args, "--webmcp")
+        check_cdp(cli, root, origin)
         check_auto_names(cli, root)
         check_targeted_input(cli)
         check_web_assertions(cli)
