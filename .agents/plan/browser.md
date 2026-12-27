@@ -19,4 +19,6 @@
 
 Windows 上用隔离的 Chrome for Testing 159 和本地 HTTP 页面运行了 `crates/computer-use/tests/browser.rs`、`browser::extension::tests`、`tests/browser.py`、`tests/browser_mcp.py`、`browser::host::tests` 和 `tests/agent.rs` 的浏览器用例。两个 Harness 测试使用独立的控制器和真实浏览器，尚需验证浮窗界面。用 `CH_TEST_BROWSER` 指定测试浏览器，`CH_TEST_PLAYWRIGHT_EXTENSION` 指定官方扩展目录。CLI 用例须传可执行文件路径。依赖都是随二进制编译的，浏览器和可选扩展是用户提供的目标。
 
-下一步继续补脚本异步回调、页面与元素句柄、跨框架和 worker、上下文继承、网络和状态，再覆盖追踪、视频、录制、审阅、测试运行器和其他引擎。按参考项目公开契约逐项核对，并在对应平台真实运行。工具数量和兼容入口不能作为功能完整的证据。最后复跑 Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
+截至 `1673b6e`，已补 HTTP 和 WebSocket 动态路由、独立及共享 Cookie 的 API 请求、对象和元素句柄、跨源框架进程切换、专用 Worker、上下文继承、可释放的初始化脚本和页面绑定。Windows 上的宿主退出测试使用临时配置和独立进程，验证一个浏览器随宿主退出、另一个仍可用。MCP 调试构建的主线程栈溢出曾发生在启动和 HTTP 请求路径，改动异步边界后须重跑 `tests/browser_mcp.py`。该测试还会取消一个在网络路由中等待页面绑定的脚本。
+
+核对官方 CLI 和 MCP 的共同缺口包括追踪、视频、录制、人工审阅和调试。脚本还需要时钟、WebAuthn、源码覆盖率、状态、完整定位器与断言、测试运行器和其他引擎。继续按公开契约逐项核对，并在对应平台真实运行。工具数量和兼容入口不能作为功能完整的证据。最后复跑 Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。

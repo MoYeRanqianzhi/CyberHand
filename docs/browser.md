@@ -112,6 +112,29 @@ return {title: await preview.title(), tab: preview.id()}
 
 在 Harness 的动态工作流中，使用 `w.browser`、`w.page` 或 `w.tools.browser`。工作流结束后会清理它创建的浏览器。使用外层 `browser` 会操作外层会话。
 
+### 框架、Worker 和页面回调
+
+按元素定位框架时使用 `page.frameLocator("iframe").getByRole("button")`。需要操作整个文档时，用 `page.frame("名称")`、`page.frame({url: /checkout/})` 或 `page.frames()`。同一个框架跨源导航后仍可使用，原文档的元素句柄会失效。`page.workers()` 列出页面的专用 Worker。创建事件可能早于 Worker 脚本的执行，需要等待应用自己的就绪信号。
+
+`evaluateHandle()` 可保留页面里的对象，`locator.elementHandle()` 可固定某个元素。句柄可以作为同一执行环境的求值参数，使用完调用 `dispose()`。定位器在每次操作时重新查找元素，适合页面重新渲染后的交互。
+
+用 `exposeFunction()` 允许页面调用本次脚本的闭包。`exposeBinding()` 还会提供来源信息。示例只向顶层文档提供计算结果。
+
+```js
+const multiplier = 3
+const binding = await page.exposeBinding("multiply", ({frame}, n) => {
+    if (frame !== page.mainFrame() || !Number.isFinite(n)) throw Error("Invalid call")
+    return multiplier * n
+})
+try {
+    return await page.evaluate(() => window.multiply(7))
+} finally {
+    await binding.dispose()
+}
+```
+
+页面级绑定会安装到子框架，上下文级绑定还会安装到新标签。所有网页输入都应视为不可信数据，特别要避免直接转发到文件、命令或代理工具。绑定和对象句柄随脚本结束而释放。`addInitScript()` 的注册可跨脚本保留，调用返回对象的 `dispose()` 可停止向后续文档注入，已经执行的代码仍然生效。
+
 ### HTTP 请求与路由
 
 `page.request` 和 `page.context().request` 共享所在上下文的 Cookie，包含 HttpOnly。用 `request.newContext()` 可以在没有浏览器时单独请求 API，也可传入 `storageState` 对象初始化独立副本。在工作流里使用 `w.request`。这些调用通过 Rust 发出，网页的 CORS 规则不会限制它们。只在可信脚本中使用，授权浏览器脚本也意味着允许访问本机能连接的 HTTP 和 HTTPS 服务。
@@ -139,6 +162,22 @@ await page.reload()
 ```
 
 脚本结束或中断时释放脚本回调和响应。单次 API 响应正文最多 16 MiB，一次运行保留的响应合计最多 32 MiB。批量请求时及时调用 `response.dispose()`。请求检查 TLS 证书，暂不支持 API 代理或通过标签扩展访问整个浏览器的 Cookie。
+
+### WebSocket
+
+在打开连接前监听 `page.on("websocket", socket => …)` 或 `worker.on("websocket", socket => …)`。连接的 `framesent` 和 `framereceived` 事件提供 `payload`，文本是字符串，二进制是 `Uint8Array`。还可监听 `socketerror` 和 `close`。
+
+用 `page.routeWebSocket()` 或 `context.routeWebSocket()` 处理接下来由网页创建的连接。默认模拟服务器，不建立上游连接。调用 `connectToServer()` 时由浏览器连接真实服务，未注册消息处理器的方向自动转发。下例只改写页面发出的 `hello` 消息。
+
+```js
+await page.routeWebSocket("**/echo", socket => {
+    const server = socket.connectToServer()
+    socket.onMessage(data => server.send(data === "hello" ? "你好" : data))
+})
+await page.reload()
+```
+
+路由在当前脚本中有效，只接管页面和子框架中注册以后的新连接。Worker 连接支持观察。回调参数和结果受脚本的数据量限制。
 
 ## MCP
 
