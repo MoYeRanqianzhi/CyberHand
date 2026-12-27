@@ -495,7 +495,14 @@ impl Browser {
                 if let Some(issue) = &t.initialization_error {
                     return Some(Err(anyhow::anyhow!("{issue}")));
                 }
-                (t.initializing == 0 && (!s.engine.inspector() || t.worlds.contains_key(&t.native)))
+                // Juggler can publish an existing execution context
+                // before replaying the initial blank document's load.
+                // A listener registered after new_page belongs to the
+                // next navigation, not to that replay.
+                let initialized = s.engine != Engine::Firefox
+                    || t.announced && (t.info.url != "about:blank" || t.loaded);
+                (t.initializing == 0 && initialized
+                    && (!s.engine.inspector() || t.worlds.contains_key(&t.native)))
                     .then_some(Ok(()))
             }),
         )

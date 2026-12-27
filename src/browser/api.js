@@ -133,6 +133,16 @@ function __browserAPI(host,delay=__chDelay) {
         if (sessions.has(name)) return sessions.get(name)
         let id, timeout, navigationTimeout, selected, initial,baseURL, userAgent, product, family, connected=false
         const pages = new Map()
+        // A delayed context event may refer to a page whose close has
+        // already returned. Reuse its handle without resurrecting it.
+        const closedPages=new Map()
+        function retire(state){
+            state.owner=contexts.get(state.ctx)
+            state.closed=true
+            pages.delete(state.tab)
+            if(closedPages.size>=128)closedPages.delete(closedPages.keys().next().value)
+            closedPages.set(state.tab,state)
+        }
         const contexts = new Map()
         const handlers = new Map()
         let usedHandles=false
@@ -197,12 +207,13 @@ function __browserAPI(host,delay=__chDelay) {
             if (action === "close" || action === "detach") {
                 connected=false
                 sessions.delete(name)
-                for (const state of pages.values()) state.closed=true
-                pages.clear()
+                for(const ctx of Array.from(contexts.values()))await ctx._didClose()
+                for (const state of pages.values())retire(state)
+                await browserEvents.emit("disconnected",api)
             }
             const refresh=["open","attach","info","tab-list"].includes(action)
             const meta=refresh?row.result:row.browserInfo
-            if(meta){
+            if(meta && action!=="close" && action!=="detach"){
                 selected=meta.selected??row.selected
                 userAgent=meta.userAgent
                 product=meta.product??row.product
@@ -213,7 +224,7 @@ function __browserAPI(host,delay=__chDelay) {
                 for (const key of Object.keys(row.result.contexts || {})) nativeContexts.set(row.result.contexts[key],key)
                 const current = row.result.tabs
                 for (const [key, state] of pages) {
-                    if (!current.some(t => t.id === key)) { state.closed = true; pages.delete(key) }
+                    if (!current.some(t => t.id === key))retire(state)
                 }
                 for (const tab of current) {
                     const state = bind(tab.id,nativeContexts.get(tab.context))
@@ -381,11 +392,20 @@ function __browserAPI(host,delay=__chDelay) {
                     let error
                     try{await finishHar()}catch(e){error=e}
                     await send("context-close",{name:key})
-                    closed=true
-                    for (const s of members()) {s.closed=true;pages.delete(s.tab)}
+                    await ctx._didClose()
                     if(handlers.size)await retireSockets()
-                    contexts.delete(key)
                     if(error)throw error
+                },
+                async _didClose(){
+                    if(closed)return
+                    closed=true
+                    for(const s of members()){
+                        retire(s)
+                        await s.page._events.emit("close",s.page)
+                        await ctx._events.emit("pageclose",s.page)
+                    }
+                    contexts.delete(key)
+                    await ctx._events.emit("close",ctx)
                 },
                 _startHar:startHar,_finishHar:finishHar,
                 setDefaultTimeout(ms) { options.timeout=ms },
@@ -451,9 +471,9 @@ function __browserAPI(host,delay=__chDelay) {
             routing(ctx,wide)
             ctx.setHTTPCredentials=credentials=>wide("set-http-credentials",{credentials})
             ctx._events=__chEmitter(ctx,wide,async row=>{
-                const target=bind(row.tab,key)
+                const target=closedPages.get(row.tab)??bind(row.tab,key)
                 return target.page._decode(row)
-            },true,()=>options.timeout??timeout)
+            },true,()=>options.timeout??timeout,delay)
             contexts.set(key,ctx)
             return ctx
         }
@@ -476,11 +496,11 @@ function __browserAPI(host,delay=__chDelay) {
                     pages.set(row.tab,state)
                     state.tree.update(row.realms)
                 }
-                if (row.url) state.url=row.url
+                if (row.url && action!=="tab-close") state.url=row.url
                 if (action==="tab-select")selected=state.tab
                 if (action==="tab-close") {
                     if(selected===state.tab)selected=undefined
-                    state.closed=true;pages.delete(state.tab)
+                    retire(state)
                     if(handlers.size)await retireSockets()
                 }
                 return row.result
@@ -498,7 +518,7 @@ function __browserAPI(host,delay=__chDelay) {
                     // errors before the advance rejects with the first.
                     if(events.active())await events.after()
                     if(tab!==events && tab.active())await tab.after()
-                    if(parent.active() && !state.closed)await parent.after()
+                    if(parent.active() && !state.page.context().isClosed())await parent.after()
                 }
             }
             // Locator descriptors serialize regular expressions and nested
@@ -618,7 +638,7 @@ function __browserAPI(host,delay=__chDelay) {
                 }
             }
             const page={
-                ...lookup([]), _run:run, context:()=>context(state.ctx), id:()=>state.tab,
+                ...lookup([]), _run:run, context:()=>state.owner??context(state.ctx), id:()=>state.tab,
                 addLocatorHandler:state.overlays.add,removeLocatorHandler:state.overlays.remove,
                 _baseURL:()=>context(state.ctx)._options.baseURL??baseURL,
                 localStorage:storage("localstorage"),sessionStorage:storage("sessionstorage"),
@@ -653,8 +673,10 @@ function __browserAPI(host,delay=__chDelay) {
                     async tools(){return (await run("webmcp-list")).tools},
                     async callTool(name,params={}){return (await run("webmcp-call",{name,params})).output}
                 },
-                consoleMessages:opts=>run("console",opts),pageErrors:async opts=>(await run("page-errors",opts)).map(pageError),
-                clearConsoleMessages:()=>run("console",{clear:true}),clearPageErrors:()=>run("page-errors",{clear:true}),
+                consoleMessages:async opts=>(await run("console",{...opts,onlyMessages:true,limit:200,level:"debug"})).map(data=>decode({event:"console",data})),
+                pageErrors:async opts=>(await run("page-errors",{...opts,limit:200})).map(pageError),
+                async clearConsoleMessages(){await run("console",{onlyMessages:true,clear:true})},
+                async clearPageErrors(){await run("page-errors",{clear:true})},
                 waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:ms+1000}),
                 waitForURL:(url,opts)=>run("wait-for-url",{...opts,url:pattern(url)}),
                 waitForLoadState:(state="load",opts)=>run("wait-for-load-state",{...opts,state}),
@@ -725,11 +747,18 @@ function __browserAPI(host,delay=__chDelay) {
                         args:()=>(data.args||[]).map(value=>({jsonValue:async()=>value,toString:()=>String(value)})),
                         location:()=>({url:data.url||"",lineNumber:data.lineNumber??0,columnNumber:data.columnNumber??0})}
                     case "pageerror":return pageError(data)
-                    case "close":case "crash":case "load":case "domcontentloaded":return page
+                    case "weberror":{
+                        const error=pageError(data)
+                        return {page:()=>page,error:()=>error,location:()=>({url:data.url||"",line:data.lineNumber??0,column:data.columnNumber??0})}
+                    }
+                    case "pageclose":case "close":
+                        if(!state.closed)retire(state)
+                        return page
+                    case "pageload":case "crash":case "load":case "domcontentloaded":return page
                     default:return data
                 }
             }
-            const events=__chEmitter(page,raw,decode,false,()=>state.timeout??context(state.ctx)._options.timeout??timeout)
+            const events=__chEmitter(page,raw,decode,false,()=>state.timeout??context(state.ctx)._options.timeout??timeout,delay)
             // Keep the originating tab even after the page is removed from
             // the context. A pending save must leave the host available to
             // close that same page or to observe its popup being dismissed.
@@ -810,7 +839,7 @@ function __browserAPI(host,delay=__chDelay) {
                 if(!loaderId)return null
                 return traffic(await raw("request-metadata",{document:true,loaderId}))?.response??null
             }
-            page.requests=async()=>(await raw("requests",{static:true,limit:100,metadata:true})).map(row=>traffic(row).request)
+            page.requests=async()=>(await raw("requests",{all:true,static:true,limit:100,metadata:true})).map(row=>traffic(row).request)
             for (const action of ["click","dblclick","tap","hover","check","uncheck","focus","fill","press","type","getAttribute",
                 "setChecked","selectOption","setInputFiles","dispatchEvent","innerText","innerHTML","textContent","inputValue",
                 "isVisible","isHidden","isEnabled","isDisabled","isEditable","isChecked"])
@@ -843,6 +872,7 @@ function __browserAPI(host,delay=__chDelay) {
                 try{
                     if(recordHar)await ctx._startHar(recordHar.path,recordHar,"context")
                 }catch(error){await ctx.close();throw error}
+                await browserEvents.emit("context",ctx)
                 return ctx
             },
             async newPage(options={}) {
@@ -854,6 +884,7 @@ function __browserAPI(host,delay=__chDelay) {
             async action(action,params){return (await send(action,params)).result},
             setDefaultTimeout(ms){timeout=ms},setDefaultNavigationTimeout(ms){navigationTimeout=ms}
         }
+        const browserEvents=__chEmitter(api,null,null,false,()=>timeout,delay)
         sessions.set(name,api)
         return api
     }

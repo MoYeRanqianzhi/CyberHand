@@ -866,7 +866,7 @@ impl Page<'_> {
                 };
                 Ok(self.browser.wire.state(|s| {
                     let ids = scope(s, &self.session, self.browser.extension.is_some());
-                    let threshold = if p["all"] == true {
+                    let threshold = if p["all"] == true || p["filter"] == "all" {
                         0
                     } else {
                         s.find(&self.session)
@@ -877,19 +877,23 @@ impl Page<'_> {
                         ids.contains(&e.session)
                             && e.kind == kind
                             && (action != "page-errors" || e.data["exception"] == true)
+                            && (p["onlyMessages"] != true || e.data["exception"] != true)
                     };
-                    let out = s
+                    let mut out = s
                         .traffic
                         .entries
                         .iter()
+                        .rev()
                         .filter(|e| {
                             matches(e)
                                 && e.sequence >= threshold
                                 && e.sequence > p["since"].as_u64().unwrap_or(0)
                                 && level(e.data["type"].as_str().unwrap_or_default()) >= min
                         })
+                        .take(p["limit"].as_u64().unwrap_or(2048).min(2048) as usize)
                         .map(|e| e.data.clone())
                         .collect::<Vec<_>>();
+                    out.reverse();
                     if p["clear"] == true {
                         s.traffic.entries.retain(|e| !matches(e));
                         s.traffic.recount();

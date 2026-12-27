@@ -448,6 +448,24 @@ impl State {
                         t.chooser = None;
                     }
                     "Page.lifecycleEvent" if t.loader.as_deref() == p["loaderId"].as_str() => {
+                        // WebKit can report the load and DOM notifications
+                        // out of order for an already parsed document. Load
+                        // implies DOM readiness. Publish each transition
+                        // once, using the flags scoped to this loader.
+                        if self.engine.inspector()
+                            && t.announced
+                            && !t.storage_document
+                            && p["frameId"] == t.native
+                        {
+                            if !t.ready
+                                && matches!(p["name"].as_str(), Some("DOMContentLoaded" | "load"))
+                            {
+                                self.journal.push(&t.info, "domcontentloaded", Value::Null)
+                            }
+                            if !t.loaded && p["name"] == "load" {
+                                self.journal.push(&t.info, "load", Value::Null)
+                            }
+                        }
                         self.hars.lifecycle(t, &p["name"]);
                         match p["name"].as_str() {
                             Some("DOMContentLoaded") => t.ready = true,

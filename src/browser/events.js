@@ -1,8 +1,13 @@
 // Each subscription owns a cursor. Explicit waits register before returning
 // their promise. The bounded wait yields to other queued host operations,
 // including the click or navigation that will produce the next event.
-function __chEmitter(owner, command, decode, wide, timeout) {
+function __chEmitter(owner, command, decode, wide, timeout, delay) {
     const listeners=new Map()
+    // Browser and context teardown can finish after the native object
+    // disappears. These notifications originate in the owning script
+    // and never require a command on a closed transport.
+    const local=name=>!command || name==="error" || (wide && name==="close")
+    const active=()=>Array.from(listeners.keys()).some(name=>!local(name))
     let cursor,dispatching=false
     const add=(name,fn,once,first)=>{
         if (typeof fn!=="function") throw new TypeError("Expected an event listener")
@@ -15,6 +20,7 @@ function __chEmitter(owner, command, decode, wide, timeout) {
     }
     owner.on=owner.addListener=(name,fn)=>add(name,fn,false,false)
     owner.once=(name,fn)=>add(name,fn,true,false)
+    owner.prependOnceListener=(name,fn)=>add(name,fn,true,true)
     owner.prependListener=(name,fn)=>add(name,fn,false,true)
     owner.removeListener=owner.off=(name,fn)=>{
         const group=listeners.get(name)
@@ -33,10 +39,30 @@ function __chEmitter(owner, command, decode, wide, timeout) {
     }
     owner.listenerCount=name=>listeners.get(name)?.length??0
     owner.listeners=name=>(listeners.get(name)||[]).map(item=>item.fn)
+    owner.eventNames=()=>Array.from(listeners.keys())
     owner.waitForEvent=async(name,opts={})=>{
         const predicate=typeof opts==="function"?opts:opts.predicate
         const ms=opts.timeout??timeout()??30000
         const end=ms===0?Infinity:Date.now()+ms
+        if(local(name)){
+            let accept
+            const ready=new Promise((yes,no)=>{
+                accept=async value=>{
+                    try{if(!predicate || await predicate(value))yes(value)}catch(error){no(error)}
+                }
+                owner.on(name,accept)
+            })
+            const alarm=delay()
+            const waiting=ms?alarm.wait(ms):null
+            try{
+                if(!ms)return await ready
+                return await Promise.race([ready,waiting.then(()=>{throw new Error("Timed out waiting for "+name)})])
+            }finally{
+                owner.off(name,accept)
+                alarm.cancel()
+                if(waiting)await waiting
+            }
+        }
         let after=await command("event-cursor",{})
         for(;;){
             const waitMs=Math.max(0,Math.min(200,end-Date.now()))
@@ -58,18 +84,21 @@ function __chEmitter(owner, command, decode, wide, timeout) {
                 if(index!==-1)group.splice(index,1)
                 if(!group.length)listeners.delete(name)
             }
-            await item.fn(value)
+            try{await item.fn(value)}catch(error){
+                if(name==="error" || !listeners.has("error"))throw error
+                await emit("error",error)
+            }
         }
     }
     return {
-        active:()=>listeners.size>0,
+        active,
         emit,
         async before() {
-            if(listeners.size && cursor===undefined && !dispatching)
+            if(active() && cursor===undefined && !dispatching)
                 cursor=await command("event-cursor",{})
         },
         async after() {
-            if(!listeners.size || cursor===undefined || dispatching)return
+            if(!active() || cursor===undefined || dispatching)return
             dispatching=true
             try{
                 for(;;){
@@ -212,6 +241,7 @@ function __chTraffic(page,command) {
             },
             redirectedFrom:()=>seen.get(data.redirectedFrom)?.request??null,
             redirectedTo:()=>seen.get(data.redirectedTo)?.request??null,
+            existingResponse:()=>data.status?response:null,
             async response(){if(!data.status && !data.failure)await refresh("response");return data.status?response:null}
         }
         const response={

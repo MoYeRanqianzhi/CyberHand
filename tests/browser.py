@@ -2995,6 +2995,58 @@ def check_popup_commit(cli, origin):
     print("Popup identity, first committed URL and intentional blank documents passed.")
 
 
+def check_page_lifecycle(cli):
+    """Keep document, page, context and browser events distinct."""
+    r=cli("run-code",r"""async p=>{
+        const rows=[]
+        const pending=browser.waitForEvent("context",{timeout:3000})
+        const ctx=await browser.newContext()
+        ctx.setDefaultTimeout(3000)
+        rows.push(["context",await pending===ctx])
+        const page=await ctx.newPage()
+        const watch=(source,name,item)=>source.on(name,s=>rows.push([name,s===item]))
+        watch(ctx,"close",ctx)
+        watch(ctx,"pageclose",page)
+        watch(ctx,"pageload",page)
+        watch(page,"domcontentloaded",page)
+        watch(page,"load",page)
+        watch(page,"close",page)
+        page.once("error",e=>rows.push(["error",e.message]))
+        page.once("console",async m=>{throw Error("handled")})
+        const loaded=ctx.waitForEvent("pageload")
+        await page.goto("/first")
+        rows.push(["loaded",await loaded===page])
+        await page.evaluate(()=>console.log("readback"))
+        const messages=await page.consoleMessages()
+        rows.push(["console",messages.some(m=>m.text()==="readback"&&m.page()===page)])
+        const we=ctx.waitForEvent("weberror")
+        await page.evaluate(()=>setTimeout(()=>{throw Error("fail")},0))
+        const err=await we
+        rows.push(["web",err.page()===page,err.error().message,err.location()])
+        await page.goto("/second")
+        const present=messages=>messages.some(m=>m.text()==="readback")
+        const thrown=errors=>errors.some(e=>e.message==="fail")
+        rows.push(["history",present(await page.consoleMessages()),present(await page.consoleMessages({filter:"all"})),thrown(await page.pageErrors({filter:"all"}))])
+        await page.clearConsoleMessages()
+        rows.push(["clear",present(await page.consoleMessages({filter:"all"})),thrown(await page.pageErrors({filter:"all"}))])
+        await page.clearPageErrors()
+        rows.push(["errors",thrown(await page.pageErrors({filter:"all"}))])
+        const ended=ctx.waitForEvent("pageclose")
+        const closed=ctx.waitForEvent("close")
+        await page.close()
+        rows.push(["ended",await ended===page,page.isClosed(),ctx.isClosed(),ctx.pages().length])
+        await ctx.close()
+        rows.push(["done",await closed===ctx,ctx.isClosed(),page.context()===ctx])
+        return rows
+    }""")["result"]
+    loads=[["domcontentloaded",True],["load",True],["pageload",True]]
+    assert r[:7]==[["context",True],*loads,["loaded",True],["error","handled"],["console",True]],r
+    assert r[7][:3]==["web",True,"fail"] and set(r[7][3])=={"url","line","column"},r
+    assert r[8:]==[*loads,["history",False,True,True],["clear",False,True],["errors",False],
+        ["close",True],["pageclose",True],["ended",True,True,False,0],["close",True],["done",True,True,True]],r
+    print("Page lifecycle, context event identities, console history and independent error handling passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -3057,6 +3109,7 @@ def check(folder, binary, server, engine=None):
             check_har_fields(cli, a["tab"], root, engine or "chromium")
             check_har_update(cli, a["tab"], root)
             check_popup_commit(cli, origin)
+            check_page_lifecycle(cli)
             check_context_cookies(cli, engine, a["tab"])
             check_storage_copy(cli, a["tab"], engine)
             check_database_state(cli, a["tab"], engine)
@@ -3133,6 +3186,7 @@ def check(folder, binary, server, engine=None):
         check_har_fields(cli, a["tab"], root, engine or "chromium")
         check_har_update(cli, a["tab"], root)
         check_popup_commit(cli, origin)
+        check_page_lifecycle(cli)
         check_context_cookies(cli, engine, a["tab"])
         check_storage_copy(cli, a["tab"], engine)
         api = cli("run-code", """async page=>{

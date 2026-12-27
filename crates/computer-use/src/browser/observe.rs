@@ -246,18 +246,30 @@ impl State {
             if e.tab == tab && e.event == "close" {
                 closed = true
             }
+            // Context cursors cover multiple pages. A closing tab does
+            // not close its context and an exception keeps its page.
+            let name = match (query.context.is_some(), e.event.as_str()) {
+                (true, "close") => "pageclose",
+                (true, "load") => "pageload",
+                (true, "pageerror") => "weberror",
+                (_, name) => name,
+            };
             if query
                 .context
                 .as_ref()
                 .map_or(e.tab == tab, |id| *id == row.context)
-                && query.event.is_none_or(|name| name == e.event)
+                && query.event.is_none_or(|filter| filter == name)
             {
                 if events.len() >= query.limit || bytes + row.bytes > 1 << 20 {
                     more = true;
                     break;
                 }
                 bytes += row.bytes;
-                events.push(e.clone());
+                let mut event = e.clone();
+                if name != event.event {
+                    event.event = name.to_owned()
+                }
+                events.push(event);
             }
             cursor = e.cursor;
         }
