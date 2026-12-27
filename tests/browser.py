@@ -2643,6 +2643,7 @@ def check_file_assertions(cli, root):
         await check(p.locator("button")).toMatchAriaSnapshot({name:"missing.aria.yml"})
         const box=p.locator("div")
         try{await check(box).toHaveScreenshot("box.png")}catch(e){errors.push(e.message)}
+        if(!errors.at(-1)?.includes("box.png was missing. Created"))throw new Error("First box capture: "+JSON.stringify(errors))
         await check(box).toHaveScreenshot("box.png")
         const actual=await box.screenshot()
         expect(actual).toMatchSnapshot("box.png")
@@ -2693,6 +2694,9 @@ def check_file_assertions(cli, root):
         const check=expect.configure({timeout:1700})
         const errors=[]
         try{await check(p).toHaveScreenshot({name:"square.webp",...opts})}catch(e){errors.push(e.message)}
+        // Only the expected missing-baseline result confirms the file
+        // exists. Preserve a first-capture error before comparing again.
+        if(!errors[0]?.includes("was missing. Created"))throw new Error("First capture: "+JSON.stringify(errors))
         await check(p).toHaveScreenshot("square.webp",opts)
         const square=p.locator("#square")
         await square.evaluate(el=>setTimeout(()=>el.style.background="lime",220))
