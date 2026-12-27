@@ -3202,6 +3202,46 @@ def check_dialog_isolation(cli, tab):
     print("Simultaneous dialogs stayed bound to their own tabs.")
 
 
+def check_trace_network(cli, root, tab):
+    """A chunk only carries earlier network data from its own browser context."""
+    (root/"trace-data").mkdir()
+    cli("run-code",r"""async page=>{
+        const ctx=await browser.newContext()
+        const trace=ctx.tracing
+        await trace.start({snapshots:true,screenshots:true})
+        const har=await trace.startHar("shared-read.har")
+        const child=await ctx.newPage("/first")
+        await child.evaluate(async()=>{
+            await fetch("/bytes").then(r=>r.arrayBuffer())
+            await fetch("/echo",{method:"POST",body:"posted"}).then(r=>r.text())
+        })
+        await child.close()
+        await trace.stopChunk({path:"original.zip"})
+        await page.evaluate(async()=>{await fetch("/excluded")})
+        const later=await ctx.newPage("/headers")
+        await trace.startChunk({title:"Revisit"})
+        await later.title()
+        await har.dispose()
+        await trace.stop({path:"continued.zip"})
+        await ctx.close()
+    }""","--browser-root=trace-data")
+    folder=root/"trace-data"
+    for path in ["original.zip","continued.zip"]:
+        with zipfile.ZipFile(folder/path) as z:
+            entries=[json.loads(line)["snapshot"] for line in z.read("trace.network").splitlines()]
+            rows={r["request"]["url"].split("/")[-1]:r for r in entries}
+            assert "excluded" not in rows and ("headers" in rows)==(path=="continued.zip"),list(rows)
+            assert z.read(rows["bytes"]["response"]["content"]["_file"])==bytes(range(256))
+            assert z.read(rows["echo"]["request"]["postData"]["_file"])==b"posted"
+            assert z.read(rows["echo"]["response"]["content"]["_file"])==b"posted"
+            assert (b"Revisit" in z.read("trace.trace"))==(path=="continued.zip")
+    entries=json.loads((folder/"shared-read.har").read_bytes())["log"]["entries"]
+    content=next(r["response"]["content"] for r in entries if r["request"]["url"].endswith("/bytes"))
+    assert base64.b64decode(content["text"])==bytes(range(256))
+    cli("tab-select",tab)
+    print("Browser trace bodies survive page close, HAR sharing and chunk boundaries.")
+
+
 def check_api_tracing(cli, origin, tab, root):
     """Ensure client, page and browser recordings see only their own exchanges."""
     folder=root/"api-traces"
@@ -4281,6 +4321,7 @@ def check(folder, binary, server, engine=None):
             check_har_fields(cli, a["tab"], root, engine or "chromium")
             check_har_update(cli, a["tab"], root)
             check_api_tracing(cli, origin, a["tab"], root)
+            check_trace_network(cli, root, a["tab"])
             check_popup_commit(cli, origin)
             check_page_lifecycle(cli, a["tab"])
             check_dialog_events(cli)
@@ -4372,6 +4413,7 @@ def check(folder, binary, server, engine=None):
         check_har_fields(cli, a["tab"], root, engine or "chromium")
         check_har_update(cli, a["tab"], root)
         check_api_tracing(cli, origin, a["tab"], root)
+        check_trace_network(cli, root, a["tab"])
         check_popup_commit(cli, origin)
         check_page_lifecycle(cli, a["tab"])
         check_dialog_events(cli)

@@ -99,7 +99,7 @@ impl ApiTracing {
             }
             action => {
                 let trace = self.trace.as_mut().context("start API tracing first")?;
-                let chunk = trace.change(p, 0, &Value::Null, "")?;
+                let chunk = trace.change(p, &Value::Null, "")?;
                 if action == "tracing-stop" {
                     self.trace = None
                 }
@@ -346,7 +346,15 @@ impl Exchange<'_> {
                     post.insert("_file".into(), json!(name));
                 }
             }
-            trace.network("", "", wall, row, None)
+            // Unlike a browser page, a request context has no DOM that
+            // can reference an earlier chunk's response resources.
+            row["_monotonicTime"] = json!((wall - c.wall as f64).max(0.));
+            let data = super::network::line(row);
+            if c.network.len() < 2048 && c.reserve(data.len()) {
+                c.network.push(data)
+            } else {
+                c.truncated = true
+            }
         }
     }
 }

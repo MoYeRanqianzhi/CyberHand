@@ -3,6 +3,8 @@
 //! never-reused chunk ID prevents a late reply from entering a new trace.
 pub(super) mod api;
 mod dom;
+mod network;
+pub(in crate::browser) use network::Read;
 
 use super::{Browser, Page, actions::text, archive::Archive, wire::Wire};
 use anyhow::{Context, Result, bail, ensure};
@@ -11,7 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 use tokio::time::timeout;
@@ -34,22 +36,14 @@ struct Options {
     sources: bool,
 }
 
-struct Resource {
-    session: String,
-    request: String,
-    data: Value,
-    synthetic: Option<Arc<str>>,
-}
-
 struct Chunk {
     id: Uuid,
     start: Instant,
     wall: u64,
-    since: u64,
     trace: Vec<u8>,
     groups: Vec<String>,
-    resources: BTreeMap<String, Vec<u8>>,
-    network: Vec<Resource>,
+    resources: BTreeMap<String, Arc<[u8]>>,
+    network: Vec<Arc<[u8]>>,
     used: usize,
     actions: usize,
     truncated: bool,
@@ -59,6 +53,10 @@ pub(super) struct Trace {
     source: Option<(String, String)>,
     title: String,
     options: Options,
+    since: u64,
+    journal: Arc<Mutex<network::Journal>>,
+    start: Instant,
+    wall: u64,
     chunk: Option<Chunk>,
 }
 
@@ -74,44 +72,25 @@ impl Trace {
         }
     }
     pub fn accepts_network(&self, sequence: u64) -> bool {
-        self.options.dom
-            && self
-                .chunk
-                .as_ref()
-                .is_some_and(|c| !c.truncated && c.since < sequence)
+        self.options.dom && self.since < sequence && self.journal.lock().unwrap().accepts()
     }
     pub fn network(
         &mut self,
-        session: &str,
-        request: &str,
         started: f64,
         mut data: Value,
-        synthetic: Option<Arc<str>>,
-    ) {
-        let Some(c) = self.chunk.as_mut() else { return };
-        data["_monotonicTime"] = json!((started - c.wall as f64).max(0.));
-        if c.network.len() >= 2048
-            || !c.reserve(data.to_string().len() + synthetic.as_ref().map_or(0, |s| s.len()) + 128)
-        {
-            c.truncated = true;
-            return;
-        }
-        c.network.push(Resource {
-            session: session.into(),
-            request: request.into(),
-            data,
-            synthetic,
-        })
+        synthetic: Option<&str>,
+    ) -> Option<Read> {
+        data["_monotonicTime"] = json!((started - self.wall as f64).max(0.));
+        network::Journal::add(&self.journal, data, synthetic)
     }
 }
 
 impl Chunk {
-    fn new(title: &str, since: u64, viewport: &Value, family: &str) -> Self {
+    fn new(title: &str, viewport: &Value, family: &str, start: Instant, wall: u64) -> Self {
         let mut c = Self {
             id: Uuid::new_v4(),
-            start: Instant::now(),
-            wall: now(),
-            since,
+            start,
+            wall,
             trace: Vec::new(),
             groups: Vec::new(),
             resources: BTreeMap::new(),
@@ -125,7 +104,7 @@ impl Chunk {
             options["viewport"] = viewport.clone()
         }
         c.push(json!({"version":9,"type":"context-options","origin":"library","browserName":family,
-            "platform":std::env::consts::OS,"wallTime":c.wall,"monotonicTime":0,"title":title,"sdkLanguage":"javascript",
+            "platform":std::env::consts::OS,"wallTime":now(),"monotonicTime":c.time(),"title":title,"sdkLanguage":"javascript",
             "testIdAttributeName":"data-testid","options":options}));
         c
     }
@@ -157,7 +136,7 @@ impl Chunk {
             if !self.reserve(bytes.len() + name.len() + 160) {
                 return None;
             }
-            self.resources.insert(name.clone(), bytes);
+            self.resources.insert(name.clone(), bytes.into());
         }
         Some(name)
     }
@@ -207,7 +186,7 @@ impl Chunk {
             } else {
                 format!("resources/src@{hash:x}.txt")
             };
-            self.resources.insert(name, code.as_bytes().to_vec());
+            self.resources.insert(name, code.as_bytes().into());
         }
     }
     fn close_groups(&mut self) {
@@ -215,71 +194,8 @@ impl Chunk {
             self.end(&id, None)
         }
     }
-    async fn fill_bodies(&mut self, wire: &Wire, context: &str) {
-        // Never replay requests. If the renderer no longer has a body,
-        // preserve the request, response metadata and the reason instead.
-        for i in 0..self.network.len() {
-            if self.truncated {
-                break;
-            }
-            let r = &self.network[i];
-            let response = &r.data["response"];
-            if response["status"]
-                .as_u64()
-                .is_none_or(|v| v == 0 || v == 204 || (300..400).contains(&v))
-                || response["bodySize"].as_u64().is_some_and(|n| n > 8 << 20)
-                || r.data["request"]["method"] == "HEAD"
-            {
-                continue;
-            }
-            let data = if let Some(bytes) = &r.synthetic {
-                STANDARD.decode(bytes.as_bytes()).ok()
-            } else if wire.state(|s| {
-                s.find(&r.session)
-                    .is_some_and(|t| t.info.context == context)
-            }) {
-                match wire
-                    .call(
-                        &r.session,
-                        "Network.getResponseBody",
-                        json!({"requestId":r.request}),
-                    )
-                    .await
-                {
-                    Ok(value) if value["base64Encoded"] == true => {
-                        value["body"].as_str().and_then(|v| STANDARD.decode(v).ok())
-                    }
-                    Ok(mut value) => match value["body"].take() {
-                        Value::String(v) => Some(v.into_bytes()),
-                        _ => None,
-                    },
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
-            let Some(bytes) = data else {
-                self.network[i].data["response"]["content"]["_error"] =
-                    json!("response body unavailable");
-                continue;
-            };
-            let size = bytes.len();
-            if let Some(file) = self.store(bytes, "bin") {
-                let content = &mut self.network[i].data["response"]["content"];
-                content["_file"] = json!(file);
-                content["size"] = json!(size)
-            }
-        }
-    }
     fn pack(self) -> Result<Value> {
-        let mut network = vec![];
-        for r in self.network {
-            serde_json::to_writer(
-                &mut network,
-                &json!({"type":"resource-snapshot","snapshot":r.data}),
-            )?;
-            network.push(b'\n');
-        }
+        let network = self.network.concat();
         let mut archive = Archive::default();
         archive.add("trace.trace", &self.trace)?;
         archive.add("trace.network", &network)?;
@@ -541,49 +457,45 @@ impl Browser {
     pub(super) async fn trace_command(&self, tab: &str, p: &Value) -> Result<Value> {
         let context = self.setting_context(tab, p)?;
         let action = text(p, "action")?;
-        let chunk = self.wire.state(|s| -> Result<Option<Chunk>> {
-            let viewport = s
-                .targets
-                .iter()
-                .find(|t| t.info.context == context && t.info.kind == "page")
-                .map(|t| &t.settings.viewport)
-                .unwrap_or(&Value::Null);
-            if action == "tracing-start" {
-                ensure!(
-                    !s.traces.contains_key(&context),
-                    "this context is already tracing"
-                );
+        let chunk = self
+            .wire
+            .state(|s| -> Result<Option<(Chunk, network::Snapshot)>> {
+                let viewport = s
+                    .targets
+                    .iter()
+                    .find(|t| t.info.context == context && t.info.kind == "page")
+                    .map(|t| &t.settings.viewport)
+                    .unwrap_or(&Value::Null);
+                if action == "tracing-start" {
+                    ensure!(
+                        !s.traces.contains_key(&context),
+                        "this context is already tracing"
+                    );
 
-                let trace = Trace::start(p, s.sequence, viewport, s.engine.family())?;
-                s.traces.insert(context.clone(), trace);
-                return Ok(None);
-            }
-            let trace = s
-                .traces
-                .get_mut(&context)
-                .context("start tracing in this context first")?;
-            let result = trace.change(p, s.sequence, viewport, s.engine.family())?;
-            if action == "tracing-stop" {
-                s.traces.remove(&context);
-            }
-            Ok(result)
-        })?;
-        let Some(mut chunk) = chunk else {
+                    let trace = Trace::start(p, s.sequence, viewport, s.engine.family())?;
+                    s.traces.insert(context.clone(), trace);
+                    return Ok(None);
+                }
+                let trace = s
+                    .traces
+                    .get_mut(&context)
+                    .context("start tracing in this context first")?;
+                let result = trace
+                    .change(p, viewport, s.engine.family())?
+                    .map(|c| (c, network::Snapshot::new(&trace.journal)));
+                if action == "tracing-stop" {
+                    s.traces.remove(&context);
+                }
+                Ok(result)
+            })?;
+        let Some((mut chunk, network)) = chunk else {
             return Ok(Value::Null);
         };
         if p["discard"] == true {
             return Ok(Value::Null);
         }
         chunk.close_groups();
-        if timeout(
-            Duration::from_secs(8),
-            chunk.fill_bodies(&self.wire, &context),
-        )
-        .await
-        .is_err()
-        {
-            chunk.truncated = true
-        }
+        network.collect(&self.wire, &mut chunk).await;
         tokio::task::spawn_blocking(move || chunk.pack()).await?
     }
 }
@@ -614,32 +526,30 @@ impl Trace {
         } else {
             None
         };
-        let mut c = Chunk::new(title, sequence, viewport, family);
+        let mut c = Chunk::new(title, viewport, family, Instant::now(), now());
         if let Some(code) = &source {
             c.source(code)
         }
 
         Ok(Self {
             options,
+            since: sequence,
+            journal: Default::default(),
+            start: c.start,
+            wall: c.wall,
             owner,
             source,
             title: title.into(),
             chunk: Some(c),
         })
     }
-    fn change(
-        &mut self,
-        p: &Value,
-        sequence: u64,
-        viewport: &Value,
-        family: &str,
-    ) -> Result<Option<Chunk>> {
+    fn change(&mut self, p: &Value, viewport: &Value, family: &str) -> Result<Option<Chunk>> {
         let action = text(p, "action")?;
         let label = || p["title"].as_str().or_else(|| p["name"].as_str());
         if action == "tracing-start-chunk" {
             let title = label().unwrap_or(&self.title);
             ensure!(title.len() <= 4096, "trace title too long");
-            let mut c = Chunk::new(title, sequence, viewport, family);
+            let mut c = Chunk::new(title, viewport, family, self.start, self.wall);
             if let Some(code) = &self.source {
                 c.source(code)
             }

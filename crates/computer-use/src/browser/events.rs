@@ -383,7 +383,8 @@ impl State {
                         );
                     }
                     if let Some(trace) = self.traces.get_mut(&t.info.context) {
-                        self.traffic.trace_event(trace, t, self.sequence, method, p)
+                        self.traffic
+                            .trace_event(trace, &mut self.hars, t, self.sequence, method, p)
                     }
                 }
                 t.frame_event(method, p);

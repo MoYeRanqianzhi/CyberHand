@@ -661,7 +661,9 @@ ch browser tracing-stop checkout.zip
 
 脚本可在第一个页面创建前调用 `await context.tracing.start({screenshots:true, snapshots:{dom:true, aria:true, screen:true}})`，再调用 `group(name)`、`groupEnd()`、`stopChunk()`、`startChunk()` 或 `stop()`。脚本须明确启用需要的快照。用 `stopChunk({path:"example.zip"})` 或 `stop({path:"example.zip"})` 将归档保存到获准目录。省略路径、调用返回句柄的 `dispose()` 或开始新分段都会丢弃未导出的当前段。脚本发起的追踪在该次运行结束时清理。
 
-追踪可能包含表单、截图、网络凭据、页面文字和响应正文。脚本显式指定 `sources:true` 时还会附带执行的脚本。响应正文从原连接读取，标签关闭或缓存回收后可能缺失。每段保留的数据有上限，导出结果中 `truncated:true` 表示记录不完整。DOM 仅用于检查结构，不会执行其中的脚本。
+浏览器按上下文连续记录网络。每个分段包含自开始追踪以来的网络记录和正文，供后续快照还原此前加载的资源，也包括分段之间的请求。操作、控制台和截图只属于所在分段。API 客户端的网络记录也按段隔离。
+
+追踪可能包含表单、截图、网络凭据、页面文字和响应正文。脚本显式指定 `sources:true` 时还会附带执行的脚本。请求结束时从原连接读取正文，读取完成前关闭标签或回收缓存可能导致正文缺失。网络记录和分段均有容量上限，导出结果中 `truncated:true` 表示记录不完整。DOM 仅用于检查结构，不会执行其中的脚本。
 
 ### Chromium 性能追踪
 

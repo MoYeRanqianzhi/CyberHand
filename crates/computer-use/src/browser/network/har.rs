@@ -94,6 +94,7 @@ pub(crate) struct Recordings {
 pub(crate) struct ReadBody {
     index: u64,
     owners: Vec<Uuid>,
+    trace: Option<super::super::trace::Read>,
     pub session: String,
     pub native: String,
     pub post: bool,
@@ -357,21 +358,25 @@ impl Recordings {
         self.captures.remove(&id);
         self.queue.retain_mut(|item| {
             item.owners.retain(|v| *v != id);
-            !item.owners.is_empty()
+            !item.owners.is_empty() || item.trace.as_ref().is_some_and(|t| t.active())
         });
     }
 
     pub fn release(&mut self, run: Option<Uuid>) {
         self.captures
             .retain(|_, c| c.owner.is_none_or(|id| run.is_some_and(|r| id != r)));
-        self.queue
-            .retain(|item| item.owners.iter().any(|id| self.captures.contains_key(id)));
+        self.queue.retain(|item| {
+            item.trace.as_ref().is_some_and(|t| t.active())
+                || item.owners.iter().any(|id| self.captures.contains_key(id))
+        });
     }
 
     pub fn forget(&mut self, context: &str) {
         self.captures.retain(|_, c| c.context != context);
-        self.queue
-            .retain(|item| item.owners.iter().any(|id| self.captures.contains_key(id)));
+        self.queue.retain(|item| {
+            item.trace.as_ref().is_some_and(|t| t.active())
+                || item.owners.iter().any(|id| self.captures.contains_key(id))
+        });
     }
 
     pub fn opened(&mut self, t: &Target) {
@@ -501,6 +506,7 @@ impl Recordings {
                 }
                 self.queue.push_back(ReadBody {
                     owners,
+                    trace: None,
                     index: r.index,
                     session: t.session.clone(),
                     native: native.into(),
@@ -510,11 +516,39 @@ impl Recordings {
         }
     }
 
+    // The network journal has already allocated the unique request
+    // number. Share the queued renderer read if a HAR covers this hop.
+    pub(super) fn trace(&mut self, r: &Request, trace: super::super::trace::Read) {
+        if let Some(read) = self
+            .queue
+            .iter_mut()
+            .rev()
+            .take_while(|read| read.index == r.index)
+            .find(|read| !read.post)
+        {
+            read.trace = Some(trace);
+        } else {
+            self.queue.push_back(ReadBody {
+                owners: Vec::new(),
+                trace: Some(trace),
+                index: r.index,
+                session: r.session.clone(),
+                native: r.native.clone(),
+                post: false,
+            });
+        }
+    }
+
     pub fn next(&mut self, pending: usize) -> Option<ReadBody> {
         if pending >= BUSY {
             return None;
         }
-        self.queue.pop_front()
+        while let Some(read) = self.queue.pop_front() {
+            if !read.owners.is_empty() || read.trace.as_ref().is_some_and(|t| t.active()) {
+                return Some(read);
+            }
+        }
+        None
     }
 
     pub fn detached(&mut self, sessions: &[String]) {
@@ -545,6 +579,9 @@ impl Recordings {
     }
 
     pub fn complete(&mut self, read: ReadBody, data: &Value) {
+        if let Some(trace) = read.trace {
+            trace.complete(&data["result"])
+        }
         for id in read.owners {
             let Some(c) = self.captures.get_mut(&id) else {
                 continue;

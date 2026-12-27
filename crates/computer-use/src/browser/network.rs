@@ -1000,6 +1000,7 @@ impl Traffic {
     pub(super) fn trace_event(
         &self,
         trace: &mut super::trace::Trace,
+        bodies: &mut har::Recordings,
         t: &Target,
         sequence: u64,
         method: &str,
@@ -1031,19 +1032,19 @@ impl Traffic {
             && trace.accepts_network(r.start)
             && let Ok(Some(mut entry)) = r.har_metadata()
         {
-            if let Some(body) = r.data["requestBody"].as_str() {
-                entry["request"]["bodySize"] = json!(body.len());
-                entry["request"]["postData"] =
-                    json!({"text":body,"mimeType":mime(&r.data["requestHeaders"])});
+            if let Some(body) = r.data["requestBodyBase64"].as_str() {
+                har::entity(&mut entry, body, true, mime(&r.data["requestHeaders"]));
+            } else if let Some(body) = r.data["requestBody"].as_str() {
+                har::entity(&mut entry, body, false, mime(&r.data["requestHeaders"]));
             }
             entry["_frameref"] = r.data["frameId"].clone();
-            trace.network(
-                &t.session,
-                native,
+            if let Some(read) = trace.network(
                 r.data["time"].as_f64().unwrap_or_default() * 1000.,
                 entry,
-                r.synthetic.clone(),
-            );
+                r.synthetic.as_deref(),
+            ) {
+                bodies.trace(r, read);
+            }
         }
     }
 }
