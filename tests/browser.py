@@ -1277,6 +1277,33 @@ def check_network(cli, origin, tab):
     check_http_auth(cli, tab)
 
 
+def check_targeted_input(cli):
+    """Start with a cross-origin child that has received no earlier gestures."""
+    focus = cli("run-code", r"""async page=>{
+        await page.goto("/recorder")
+        const parent=page.getByLabel("Message")
+        const child=page.frameLocator("iframe").getByLabel("Message")
+        await parent.fill("parent")
+        await child.fill("child")
+        await child.pressSequentially("123")
+        const result=[await parent.inputValue(),await child.inputValue()]
+        await page.evaluate(()=>{
+            const field=document.querySelector("#secret")
+            field.onfocus=()=>document.querySelector("input").focus()
+        })
+        const field=page.locator("#secret")
+        for(const send of [()=>field.fill("hidden"),()=>field.pressSequentially("hidden")]){
+            try{await send();result.push(false)}
+            catch(e){result.push(e.message.includes("retain focus"))}
+        }
+        result.push(await parent.inputValue(),await field.inputValue())
+        await page.goto("/first")
+        return result
+    }""")["result"]
+    assert focus==["parent","child123",True,True,"parent",""],focus
+    print("Verified cross-origin input and refusal to type after redirected focus.")
+
+
 def check_inspector(cli, root, tab):
     """Exercise stable native identities on a local origin with an empty PATH."""
     assert cli("eval", "[innerWidth,innerHeight]")["result"] == [877, 533]
@@ -1580,6 +1607,7 @@ def check(folder, binary, server, engine=None):
         if engine:
             a = cli("open", "/first", "--config=browser.json")
             check_inspector(cli, root, a["tab"])
+            check_targeted_input(cli)
             check_clock(cli, a["tab"])
             check_init_scripts(cli)
             check_socket_routes(cli)
@@ -1632,6 +1660,7 @@ def check(folder, binary, server, engine=None):
         open_args = ["open", "/first", "--config=browser.json"]
         a = cli(*open_args, "--webmcp")
         check_auto_names(cli, root)
+        check_targeted_input(cli)
         check_coverage(cli, root, a["tab"])
         check_clock(cli, a["tab"])
         check_credentials(cli, root, a["tab"])

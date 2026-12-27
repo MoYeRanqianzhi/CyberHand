@@ -527,7 +527,7 @@ impl Page<'_> {
             }
             "press" | "keydown" | "keyup" | "type" | "insert-text" => {
                 if has_target {
-                    self.query(&target(p)?, "focus", p.clone()).await?;
+                    self.query(&target(p)?, "focus-input", p.clone()).await?;
                 }
                 match action {
                     "press" => self.press_delayed(text(p, "key")?, delay).await?,

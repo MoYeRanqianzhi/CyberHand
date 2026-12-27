@@ -188,6 +188,13 @@ function (steps, operation, options, ...refs) {
     if (operation==="hidden" || operation==="detached") return true
     return {retry:"No matching element"}
   }
+  // Native key and text commands go to the page's current focus. A
+  // focus handler can redirect it or detach the intended input before
+  // the command is sent. Stop here instead of typing into a neighbour.
+  function requireFocus(field) {
+    if (!field.isConnected || field.getRootNode().activeElement!==field)
+      throw Error("Target did not retain focus for input")
+  }
   switch (operation) {
     case "node": return el
     case "file-input": {
@@ -219,6 +226,12 @@ function (steps, operation, options, ...refs) {
     case "role": return role(el)
     case "read": return list()[0]
     case "focus": el.focus(); return true
+    case "focus-input": {
+      const field=el.control||el
+      field.focus()
+      requireFocus(field)
+      return true
+    }
     case "blur": el.blur(); return true
     case "scroll": el.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});return true
     case "select-text": {
@@ -273,6 +286,7 @@ function (steps, operation, options, ...refs) {
       field.dispatchEvent(new Event("change",{bubbles:true}))
       return {done:true}
     } else throw new Error("Expected an editable text field")
+    requireFocus(field)
     return {insert:true}
   }
   if (operation==="select") {

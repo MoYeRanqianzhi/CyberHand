@@ -241,9 +241,14 @@ impl<'b> Page<'b> {
         }
         args[0] = json!({"value":steps});
         let remote = matches!(operation, "node" | "nodes" | "file-input");
+        // WebKit denies focus in a cross-origin frame without a gesture
+        // in that frame. Grant it to the focus operation only. Merely
+        // looking up an element must not activate its document.
+        let gesture = matches!(operation, "focus" | "focus-input" | "fill" | "select-text");
         let response=self.call("Runtime.callFunctionOn",json!({
             "executionContextId":world, "functionDeclaration":QUERY,
-            "arguments":args, "awaitPromise":true, "returnByValue":!remote, "objectGroup":group.name
+            "arguments":args, "awaitPromise":true, "returnByValue":!remote, "objectGroup":group.name,
+            "userGesture":gesture
         })).await?;
         if remote && response.get("exceptionDetails").is_none() {
             if operation == "nodes" {
