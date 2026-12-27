@@ -54,6 +54,12 @@ pub(crate) fn prepare(
     }
     let mut transfer = None;
     let action = files::string(&p, "action")?.to_owned();
+    if action == "context-new"
+        && let Some(dir) = p.pointer_mut("/options/recordVideo/dir")
+    {
+        let name = dir.as_str().context("expected a video directory")?;
+        *dir = json!(files::browser_directory(root, access, name)?);
+    }
     if let Some(name) = p.get("bodyFile") {
         ensure!(action == "route", "bodyFile requires a route");
         let (_, input) =
@@ -104,6 +110,7 @@ pub(crate) fn prepare(
                     | "recording-stop"
                     | "video-stop"
                     | "video-start"
+                    | "page-video-save"
             )
         })
     });
@@ -148,6 +155,7 @@ pub(super) async fn execute(
     args: Value,
 ) -> Result<Output> {
     let (p, transfer, path) = if args.get("files").is_some()
+        || args.pointer("/options/recordVideo/dir").is_some()
         || args.get("filename").is_some()
         || args.get("params").is_some()
         || args.get("bodyFile").is_some()

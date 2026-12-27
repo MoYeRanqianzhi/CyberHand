@@ -2,6 +2,8 @@
 
 `cyberhand-computer-use` 是可直接嵌入其他项目的 Rust 桌面操作库。通过同一个 `Computer` 可以获取截图、执行键鼠动作、操作无障碍控件并显示带标签的光标。进程内调用无需安装 CyberHand CLI、启动常驻服务或配置模型。
 
+进程内浏览器使用 `browser::Browser::launch` 或 `Browser::connect`，通过稳定的标签 ID 获取 `Page`。先创建命名上下文再调用 `Browser::record_video`，该上下文之后打开的每个标签和弹窗会单独录制。用 `Browser::recorded_video` 保留对应的 `RecordedVideo`，等待 `close_context` 后可读出、另存或删除录像。未指定目录的临时录像随浏览器和最后一个录像句柄一起释放。需要用户提供目标浏览器，见[浏览器指南](https://github.com/MoYeRanqianzhi/CyberHand/blob/main/docs/browser.md)。
+
 C 或其他语言宿主可以单独构建 [C ABI、头文件和示例](https://github.com/MoYeRanqianzhi/CyberHand/tree/main/crates/computer-use-ffi)。该接口直接调用本库，支持内存截图、连续取帧以及从另一个线程取消操作。
 
 从源码构建需要 Rust 1.95 或更高版本、C 和 C++ 编译器、CMake 和 Perl。在 x86、x86_64 上还需要 NASM 编译 SIMD 指令。请将这些工具加入 `PATH`，并确保 CMake 支持本机工具链。Windows 可以使用 Git 自带的 Perl。libjpeg-turbo、libaom 和 Rust VP9 编码器静态链接，运行时无需另装编解码器。

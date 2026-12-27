@@ -95,6 +95,9 @@ impl ScriptCommands {
                         // Deliver any queued callback separately beforehand.
                         | "video-drain"
                         | "video-stop"
+                        | "page-video-save"
+                        | "page-video-delete"
+                        | "page-video-path"
                         | "remove-init-script"
                         | "unroute"
                         | "route"

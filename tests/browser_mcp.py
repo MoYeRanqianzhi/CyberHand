@@ -157,7 +157,48 @@ def exercise(binary, root, origin, *options):
             """)["result"]
             assert frames[0]>0 and frames[1]=="video/webm",frames
             assert b"V_VP9" in (root/"workspace"/"callback.webm").read_bytes()
+            browser("run",code='await browser.newContext({recordVideo:{dir:"../outside"}})', fail=True)
+            assert not (root/"outside").exists()
+            auto=browser("run",code="""
+                await page.title()
+                const noVideo=page.video()===null
+                const ctx=await browser.newContext({recordVideo:{dir:"videos",size:{width:240,height:180},fps:15,showActions:{cursor:"none"}}})
+                const p=await ctx.newPage(args.origin+"/first")
+                const v=p.video()
+                const path=await v.path()
+                const opened=p.waitForEvent("popup",{timeout:3000})
+                await p.evaluate(()=>{window.open("/popup")})
+                const child=await opened
+                await child.waitForURL("**/popup",{timeout:3000})
+                const childMovie=child.video()
+                const childPath=await childMovie.path()
+                let frames=0
+                await p.screencast.start({onFrame:()=>frames++})
+                await p.locator("button").click()
+                await p.screencast.stop()
+                await p.evaluate(()=>document.body.style.background="blue")
+                await p.waitForTimeout(200)
+                const saved=v.saveAs("first.webm")
+                await p.close()
+                const copied=await saved
+                await ctx.close()
+                const popup=await childMovie.saveAs("child.webm")
+                await childMovie.delete()
+                await childMovie.delete()
+                let gone=false
+                try{await childMovie.saveAs("gone.webm")}catch(e){gone=true}
+                await page.bringToFront()
+                return [noVideo,path,childPath,await v.path(),copied,popup,gone,frames]
+            """,args={"origin":origin})["result"]
+            assert auto[0] and auto[1]!=auto[2] and auto[1]==auto[3] and auto[6] and auto[7]>0,auto
+            assert Path(auto[1]).read_bytes()==(root/"workspace"/"first.webm").read_bytes()
+            assert auto[4]["frames"]>0 and auto[5]["frames"]>0 and auto[4]["width"]==240
+            assert b"V_VP9" in (root/"workspace"/"child.webm").read_bytes()
+            assert not Path(auto[2]).exists() and not (root/"workspace"/"gone.webm").exists()
+            assert len(list((root/"workspace"/"videos").glob("*.webm")))==1
+            print("Context videos, popup, overlapping frame stream, pending save and isolated delete passed.")
         else:
+            browser("run",code='await browser.newContext({recordVideo:{dir:"videos"}})',fail=True)
             browser("start_video",size={"width":192,"height":128})
             browser("video_chapter",title="Temporary",duration=220)
             movie=browser("stop_video")["result"]

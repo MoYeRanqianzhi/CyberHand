@@ -86,6 +86,8 @@ impl Browser {
         wire.state(|s| {
             if let Some(t) = s.targets.iter_mut().find(|t| t.native == doc.native) {
                 t.storage_document = true;
+                t.auto_video = false;
+                s.recordings.discard(&t.info.id);
                 t.info.kind = "page".into();
                 s.journal.forget(&t.info.id);
             }

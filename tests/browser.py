@@ -909,6 +909,8 @@ def check(folder, binary, server):
             assert min(decoded[3][:3])>215 and decoded[4][0]>200 and decoded[4][1]<40,decoded
             cli("goto","/first")
         print("Real browser decoded and sought through VP9 WebM and AV1 MP4 recordings.")
+        cli("run-code", 'async page=>browser.newContext({recordVideo:{dir:"blocked"}})', fail=True)
+        assert not (root/"blocked").exists()
         captured=cli("run-code",r"""async page=>{
             const frames=[]
             const layers=()=>page.evaluate(()=>document.documentElement.childElementCount)

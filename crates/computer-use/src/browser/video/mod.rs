@@ -2,6 +2,7 @@
 //! frames. It never waits for the codec, and neither the recording nor
 //! action decorations can shift to a different tab after selection.
 mod av1;
+mod context;
 mod encode;
 mod mp4;
 mod webm;
@@ -22,6 +23,9 @@ use std::{
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+pub(super) use context::Recordings;
+pub use context::{RecordedVideo, VideoOptions, VideoSize};
+
 #[derive(Clone, Copy)]
 struct Config {
     width: usize,
@@ -36,6 +40,18 @@ struct Movie {
     fps: u32,
     samples: Vec<Sample>,
     duration: u64,
+}
+// The context recorder can write the encoded bytes directly. Only a
+// caller that requests an inline artifact needs a base64 representation.
+struct Encoded {
+    bytes: Vec<u8>,
+    metadata: Value,
+}
+impl Encoded {
+    fn inline(mut self) -> Value {
+        self.metadata["base64"] = json!(STANDARD.encode(self.bytes));
+        self.metadata
+    }
 }
 struct Sample {
     ms: u64,
@@ -52,7 +68,7 @@ pub(super) struct Video {
     start: Instant,
     last: Option<u64>,
     dropped: u64,
-    encoder: Option<(SyncSender<Event>, oneshot::Receiver<Result<Value>>)>,
+    encoder: Option<(SyncSender<Event>, oneshot::Receiver<Result<Encoded>>)>,
     stream: Option<Stream>,
 }
 
@@ -129,7 +145,7 @@ impl Config {
 }
 
 impl Video {
-    fn encoder(config: Config) -> Result<(SyncSender<Event>, oneshot::Receiver<Result<Value>>)> {
+    fn encoder(config: Config) -> Result<(SyncSender<Event>, oneshot::Receiver<Result<Encoded>>)> {
         let (tx, rx) = mpsc::sync_channel(5);
         let (complete, done) = oneshot::channel();
         // Codec work also runs under the current process lifetime. An
@@ -142,8 +158,8 @@ impl Video {
                     let frames = movie.samples.len();
                     let ms = movie.duration;
                     let bytes = if config.mp4 { mp4::mux(movie)? } else { webm::mux(movie) };
-                    Ok(json!({"mime":config.mime(),"base64":STANDARD.encode(bytes),
-                        "width":config.width,"height":config.height,"fps":config.fps,"frames":frames,"duration":ms}))
+                    Ok(Encoded{bytes,metadata:json!({"mime":config.mime(),
+                        "width":config.width,"height":config.height,"fps":config.fps,"frames":frames,"duration":ms})})
                 });
                 let _ = complete.send(result);
             })?;
@@ -220,10 +236,10 @@ impl Video {
             self.last = Some(ms)
         }
     }
-    async fn finish(self, final_frame: Option<String>) -> Result<Value> {
+    async fn finish(self, final_frame: Option<String>) -> Result<Option<Encoded>> {
         let ms = self.start.elapsed().as_millis() as u64;
         let Some((tx, done)) = self.encoder else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
         tokio::task::spawn_blocking(move || {
             if let Some(jpeg) = final_frame {
@@ -233,8 +249,8 @@ impl Video {
         })
         .await?;
         let mut value = done.await.context("video encoder exited unexpectedly")??;
-        value["droppedFrames"] = json!(self.dropped);
-        Ok(value)
+        value.metadata["droppedFrames"] = json!(self.dropped);
+        Ok(Some(value))
     }
 }
 
@@ -275,7 +291,9 @@ impl Target {
         let release = |owner: Option<Uuid>| owner.is_some_and(|id| run.is_none_or(|run| run == id));
         if self.video.as_ref().is_some_and(|v| release(v.owner)) {
             self.video = None;
-            effects.push((self.session.clone(), "Page.stopScreencast", json!({})));
+            if !self.auto_video {
+                effects.push((self.session.clone(), "Page.stopScreencast", json!({})));
+            }
         }
         if self.decorations.as_ref().is_some_and(|d| release(d.owner)) {
             self.decorations = None
@@ -301,13 +319,17 @@ struct Starting<'a> {
 impl Drop for Starting<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.wire.state(|s| {
+            let shared = self.wire.state(|s| {
                 if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
-                    t.video = None
+                    t.video = None;
+                    return t.auto_video;
                 }
+                false
             });
-            self.wire
-                .release(self.session, "Page.stopScreencast", json!({}))
+            if !shared {
+                self.wire
+                    .release(self.session, "Page.stopScreencast", json!({}))
+            }
         }
     }
 }
@@ -346,7 +368,9 @@ impl Page<'_> {
                     session: &self.session,
                     armed: true,
                 };
-                self.call("Page.startScreencast",json!({"format":"jpeg","quality":quality,"maxWidth":config.width,"maxHeight":config.height,"everyNthFrame":1})).await?;
+                if !self.attached(|t| t.auto_video)? {
+                    self.call("Page.startScreencast",json!({"format":"jpeg","quality":quality,"maxWidth":config.width,"maxHeight":config.height,"everyNthFrame":1})).await?;
+                }
                 if self.attached(|t| t.video.as_ref().is_some_and(|v| v.last.is_none()))? {
                     let image = self
                         .call(
@@ -407,7 +431,9 @@ impl Page<'_> {
                         .filter(|s| s.len() <= 12 << 20)
                         .map(str::to_owned);
                 }
-                self.call("Page.stopScreencast", json!({})).await?;
+                if !self.attached(|t| t.auto_video)? {
+                    self.call("Page.stopScreencast", json!({})).await?;
+                }
                 let video = self
                     .browser
                     .wire
@@ -419,7 +445,11 @@ impl Page<'_> {
                     })
                     .context("recording stopped")?;
                 cleanup.armed = false;
-                video.finish(final_frame).await
+                Ok(video
+                    .finish(final_frame)
+                    .await?
+                    .map(Encoded::inline)
+                    .unwrap_or_default())
             }
             "video-show-actions" | "video-hide-actions" => {
                 let show = p["action"] == "video-show-actions";

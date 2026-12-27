@@ -55,6 +55,7 @@ use std::{collections::BTreeMap, time::Duration};
 use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
+pub use video::{RecordedVideo, VideoOptions, VideoSize};
 use wire::Wire;
 
 // URL globs match the whole URL. Escape all regular-expression syntax
@@ -289,6 +290,7 @@ impl Browser {
     pub async fn close_context(&mut self, name: &str) -> Result<()> {
         let id = self.contexts.get(name).context("no such owned context")?;
         let selected = self.context_name(self.selected()) == Some(name);
+        Box::pin(self.video_before_close(Some(id), None)).await;
         self.wire
             .call(
                 "",
@@ -303,13 +305,14 @@ impl Browser {
             s.traces.remove(id);
         });
         self.download_dirs.remove(id);
+        let videos = Box::pin(self.video_after_close(Some(id), None)).await;
         self.contexts.remove(name);
         // Closing a context invalidates its selection just as closing
         // an individual tab does. Never switch to another context here.
         if selected {
             self.selected.clear()
         }
-        Ok(())
+        videos
     }
 
     pub async fn new_page(&mut self, context: Option<&str>) -> Result<String> {
@@ -361,6 +364,7 @@ impl Browser {
     pub async fn close_page(&mut self, id: &str) -> Result<()> {
         let tab = self.page(Some(id))?;
         let native = tab.attached(|t| t.native.clone())?;
+        Box::pin(self.video_before_close(None, Some(id))).await;
         self.wire
             .call("", "Target.closeTarget", json!({"targetId":native}))
             .await?;
@@ -373,12 +377,14 @@ impl Browser {
         if id == self.selected {
             self.selected.clear();
         }
-        Ok(())
+        Box::pin(self.video_after_close(None, Some(id))).await
     }
 
     /// Gracefully drain a launched browser so it can flush persistent
     /// profile data. Closing an attached instance only disconnects.
     pub async fn close(mut self) -> Result<()> {
+        Box::pin(self.video_before_close(None, None)).await;
+        let videos = Box::pin(self.video_after_close(None, None)).await;
         if let Some(process) = &mut self.process {
             let _ = timeout(
                 Duration::from_secs(3),
@@ -389,7 +395,7 @@ impl Browser {
                 .await
                 .context("browser did not exit")??;
         }
-        Ok(())
+        videos
     }
 }
 

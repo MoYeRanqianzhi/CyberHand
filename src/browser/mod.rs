@@ -283,6 +283,10 @@ impl Pool {
         let name = session_name(&p)?.to_owned();
         if access == Access::Tool {
             ensure!(
+                p["options"]["recordVideo"].get("dir").is_none(),
+                "recordVideo.dir requires host file access"
+            );
+            ensure!(
                 p.get("files").is_none(),
                 "file transfer requires explicit host authorization"
             );
@@ -383,6 +387,13 @@ impl Pool {
             });
             let entry = state.as_ref().unwrap();
             let mut row = entry.describe(&name);
+            if entry
+                .browser
+                .recorded_video(entry.browser.selected())
+                .is_some()
+            {
+                row["recordVideo"] = json!(true);
+            }
             row["tab"] = json!(entry.browser.selected());
             row["result"] = json!({"tabs":entry.browser.tabs()});
             if p["_realms"] == true {
@@ -561,6 +572,9 @@ impl Instance {
                         Box::pin(self.browser.execute(json!({"action":"realms","tab":id}))).await?;
                     result["realms"] = row["result"].clone();
                     result["url"] = row["url"].clone();
+                    if row["recordVideo"] == true {
+                        result["recordVideo"] = json!(true)
+                    }
                 }
                 return Ok(result);
             }

@@ -40,6 +40,7 @@ pub(super) struct Target {
     pub input: super::input::Input,
     pub settings: super::settings::Settings,
     pub video: Option<super::video::Video>,
+    pub auto_video: bool,
     pub decorations: Option<super::video::Decorations>,
     pub overlay_worlds: HashMap<Uuid, i64>,
     // A navigation may overtake installation in a cold renderer even
@@ -65,6 +66,7 @@ pub(super) struct State {
     pub sequence: u64,
     pub traffic: super::network::Traffic,
     pub traces: HashMap<String, super::trace::Trace>,
+    pub recordings: super::video::Recordings,
     pub downloads: Vec<super::download::Item>,
     pub journal: super::observe::Journal,
     // A short rolling journal supports waits registered immediately before
@@ -104,6 +106,9 @@ impl State {
             "Page.screencastFrame" => {
                 if let Some(t) = self.targets.iter_mut().find(|t| t.session == session) {
                     t.screencast(p);
+                    if t.auto_video {
+                        self.recordings.frame(&t.info.id, p);
+                    }
                     effects.push((
                         session.to_owned(),
                         "Page.screencastFrameAck",
@@ -171,6 +176,7 @@ impl State {
                     input: Default::default(),
                     settings: Default::default(),
                     video: None,
+                    auto_video: false,
                     decorations: None,
                     overlay_worlds: HashMap::new(),
                     initializing: 0,
@@ -199,6 +205,13 @@ impl State {
                 let target = self.targets.last_mut().unwrap();
                 if let Some(defaults) = self.defaults.get(&target.info.context) {
                     defaults.inherit(target, &mut enable);
+                }
+                if kind == "page" {
+                    match self.recordings.attach(target) {
+                        Ok(Some(options)) => enable("Page.startScreencast", options),
+                        Err(e) => target.initialization_error = Some(e.to_string()),
+                        _ => {}
+                    }
                 }
                 // A newly opened window can synchronously block its
                 // opener until the initial renderer resumes, even when
@@ -232,6 +245,13 @@ impl State {
                     if retired.contains(&target.parent) {
                         retired.push(target.session.clone());
                     }
+                }
+                for target in self
+                    .targets
+                    .iter()
+                    .filter(|t| t.auto_video && retired.contains(&t.session))
+                {
+                    self.recordings.finish(&target.info.id);
                 }
                 self.targets.retain(|t| !retired.contains(&t.session));
                 for sid in &retired {

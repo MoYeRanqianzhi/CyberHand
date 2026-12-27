@@ -151,6 +151,7 @@ impl ScriptClient {
                 | "pdf"
                 | "download-save"
                 | "video-stop"
+                | "page-video-save"
                 | "tracing-stop"
                 | "tracing-stop-chunk"
         ) {

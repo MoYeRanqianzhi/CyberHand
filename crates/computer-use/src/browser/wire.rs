@@ -227,7 +227,7 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                         effects.splice(index..index,shared.inherited_scripts(&sid));
                     }
                     for ((session, method, params),script) in effects {
-                        if attaching && (script.is_some() || method=="Runtime.addBinding" || method=="Fetch.enable" ||
+                        if attaching && (script.is_some() || method=="Runtime.addBinding" || method=="Fetch.enable" || method=="Page.startScreencast" ||
                                 method.starts_with("Emulation.") || method=="Network.setExtraHTTPHeaders" || method=="Page.setBypassCSP")
                             && let Some(t)=shared.targets.iter_mut().find(|t| t.session==session && t.info.kind=="page"){
                             t.initializing+=1;

@@ -135,6 +135,9 @@ pub(super) fn resolve_files(base: &Path, value: &mut Value) -> Result<()> {
                         json!(base.join(item.as_str().context("expected extension directory")?));
                 }
             }
+            if let Some(dir) = group.get_mut("recordVideo").and_then(|v| v.get_mut("dir")) {
+                *dir = json!(base.join(dir.as_str().context("expected a video directory")?));
+            }
             if let Some(raw) = group.get("storageState").and_then(Value::as_str) {
                 let state = serde_json::from_slice(&read(
                     base.join(raw)
@@ -495,12 +498,13 @@ pub(crate) fn deliver(
         "screenshot"
             | "pdf"
             | "video-stop"
+            | "page-video-save"
             | "tracing-stop"
             | "tracing-stop-chunk"
             | "response-body"
             | "download-save"
     );
-    if artifact && out["result"].is_null() {
+    if artifact && (out["result"].is_null() || out["result"]["pending"] == true) {
         return Ok(());
     }
     let data = if artifact {
@@ -575,7 +579,7 @@ pub(crate) fn deliver(
             receipt[key] = out["result"][key].take();
         }
     }
-    if action == "video-stop" {
+    if matches!(action, "video-stop" | "page-video-save") {
         for key in [
             "width",
             "height",

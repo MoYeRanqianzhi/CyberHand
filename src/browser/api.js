@@ -81,6 +81,7 @@ function __browserAPI(host) {
                 }
             }
             if(row.realms)pages.get(row.realms.tab)?.tree.update(row.realms)
+            if(row.recordVideo && pages.has(row.tab))pages.get(row.tab).recordVideo=true
             if(handlers.size)await retireSockets()
             return row
         }
@@ -172,6 +173,7 @@ function __browserAPI(host) {
                     const row = await send("tab-new",params)
                     selected=row.tab
                     const state=bind(row.tab,key)
+                    state.recordVideo=!!row.recordVideo
                     state.tree.update(row.realms)
                     state.url=row.url || url || "about:blank"
                     state.viewport=options.viewport
@@ -249,6 +251,7 @@ function __browserAPI(host) {
                 const row=await send(action,p)
                 if (!state.tab && row.tab && action!=="tab-close") {
                     state.tab=row.tab
+                    state.recordVideo=!!row.recordVideo
                     pages.set(row.tab,state)
                     state.tree.update(row.realms)
                 }
@@ -443,6 +446,23 @@ function __browserAPI(host) {
                 }
             }
             const events=__chEmitter(page,raw,decode,false,()=>state.timeout??context(state.ctx)._options.timeout??timeout)
+            // Keep the originating tab even after the page is removed from
+            // the context. A pending save must leave the host available to
+            // close that same page or to observe its popup being dismissed.
+            page.video=()=>{
+                if(!state.recordVideo && !contexts.get(state.ctx)?._options.recordVideo)return null
+                const tab=state.tab
+                async function transfer(action,path){
+                    let result
+                    do {result=(await send(action,{tab,path})).result} while(result?.pending)
+                    return result
+                }
+                return state.movie??={
+                    path:()=>transfer("page-video-path"),
+                    saveAs:path=>transfer("page-video-save",path),
+                    delete:()=>transfer("page-video-delete")
+                }
+            }
             page.screencast={
                 async start(opts={}){
                     const {onFrame,...options}=opts

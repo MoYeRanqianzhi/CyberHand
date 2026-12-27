@@ -787,6 +787,7 @@ impl Gateway {
             .to_owned();
         let name = super::session_name(&p)?.to_owned();
         let needs_files = p.get("filename").is_some()
+            || p.pointer("/options/recordVideo/dir").is_some()
             || p.get("bodyFile").is_some()
             || p.get("files").is_some()
             || p.get("path").is_some()
@@ -801,6 +802,7 @@ impl Gateway {
                         | "route-from-har"
                         | "video-stop"
                         | "video-start"
+                        | "page-video-save"
                         | "tracing-stop"
                         | "tracing-stop-chunk"
                         | "recording-stop"

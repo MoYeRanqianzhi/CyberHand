@@ -161,6 +161,23 @@ ch browser video-stop
 
 脚本使用 `page.screencast.start({format:"webm", size:{width:800,height:600}})` 和 `stop()`。只需观察时可以传入 `{onFrame: async ({data, timestamp, viewportWidth, viewportHeight}) => { … }}`，`data` 是 JPEG 字节。回调在脚本等待浏览器操作时运行，繁忙时只保留最新一帧。脚本也可以调用 `showChapter`、`showActions`、`hideActions`、`showOverlay`、`hideOverlays` 和 `showOverlays`。自定义叠层支持基本文字标签及部分样式，无外部资源或脚本。
 
+要给整个上下文录制，在新建上下文时传入 `recordVideo`，也可以把它放进预设的 `contextOptions`。每个标签和弹窗都单独生成一个随机命名的 WebM，和当前选中的标签无关。关闭标签或上下文时会等待原件写入。下面的例子使用 Harness 或有文件权限的 MCP。
+
+```js
+const ctx = await browser.newContext({
+    recordVideo: {dir: "videos", size: {width: 800, height: 450}, fps: 25}
+})
+const tab = await ctx.newPage()
+const movie = tab.video()
+await tab.goto(args.url)
+const copy = movie.saveAs("preview.webm")
+await ctx.close()
+await copy
+return await movie.path()
+```
+
+未启用录制时 `page.video()` 返回 `null`。省略 `dir` 时原件放在临时目录，浏览器关闭后清理。在关闭页面后调用 `movie.delete()` 只删除该页的原件。直接 CLI 脚本不能任意选择本地路径，可以使用预设里的目录，或用 `await movie.saveAs()` 获取临时副本的文件信息。录像可能包含表单和登录信息，请按需启用并保管好输出目录。
+
 ### 框架、Worker 和页面回调
 
 按元素定位框架时使用 `page.frameLocator("iframe").getByRole("button")`。需要操作整个文档时，用 `page.frame("名称")`、`page.frame({url: /checkout/})` 或 `page.frames()`。同一个框架跨源导航后仍可使用，原文档的元素句柄会失效。`page.workers()` 列出页面的专用 Worker。创建事件可能早于 Worker 脚本的执行，需要等待应用自己的就绪信号。

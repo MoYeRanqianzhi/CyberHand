@@ -344,7 +344,8 @@ mod tests {
         let seed = json!({"cookies":[{"name":"seed","domain":"fixture.invalid","path":"/","value":"initial"}],"origins":[]});
         std::fs::write(root.path().join("seed.json"), seed.to_string())?;
         let settings = json!({"presets":{"small":{"executable":std::env::var("CH_TEST_BROWSER")?,
-            "isolated":true,"contextOptions":{"storageState":"seed.json","viewport":{"width":684,"height":480}}}}});
+            "isolated":true,"contextOptions":{"storageState":"seed.json","viewport":{"width":684,"height":480},
+            "recordVideo":{"dir":"videos","size":{"width":192,"height":128}}}}}});
         std::fs::write(root.path().join("browser.jsonc"), settings.to_string())?;
         let a = Browsers::default();
         let b = Browsers::default();
@@ -358,6 +359,11 @@ mod tests {
         )?;
         assert_ne!(one["browserId"], two["browserId"]);
         assert_ne!(one["controller"], two["controller"]);
+        let path = |row: &Value| json!({"action":"page-video-path","tab":row["tab"]});
+        let left = first.call(path(&one), None).await?;
+        let right = second.call(path(&two), None).await?;
+        assert_ne!(left["result"], right["result"]);
+        assert!(second.call(path(&one), None).await.is_err());
         assert!(one["controller"].as_str().unwrap().starts_with(&a.label()));
         assert_eq!(a.tasks()[0].preset.as_deref(), Some("small"));
         assert!(!a.tasks()[0].persistent);
@@ -445,6 +451,14 @@ mod tests {
             "Private"
         );
         tokio::join!(resumed.release(true), second.release(true));
+        for row in [left, right] {
+            let file = Path::new(row["result"].as_str().unwrap());
+            assert_eq!(
+                file.parent().unwrap(),
+                root.path().join("videos").canonicalize()?
+            );
+            assert!(std::fs::read(file)?.windows(5).any(|w| w == b"V_VP9"));
+        }
         Ok(())
     }
 }

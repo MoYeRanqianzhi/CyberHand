@@ -265,6 +265,10 @@ impl Profile {
                 "storageState must contain cookies and origins"
             );
         }
+        if let Some(video) = c.get("recordVideo").filter(|v| !v.is_null()) {
+            let _: cyberhand_computer_use::browser::VideoOptions =
+                serde_json::from_value(video.clone())?;
+        }
         for key in [
             "isMobile",
             "acceptDownloads",
@@ -377,6 +381,23 @@ impl Profile {
                 op["context"] = json!(key)
             }
             Box::pin(browser.execute(op)).await?;
+        }
+        if let Some(value) = ctx.get("recordVideo").filter(|v| !v.is_null()) {
+            let mut video: cyberhand_computer_use::browser::VideoOptions =
+                serde_json::from_value(value.clone())?;
+            if video.size.is_none()
+                && let (Some(w), Some(h)) = (
+                    ctx["viewport"]["width"].as_u64(),
+                    ctx["viewport"]["height"].as_u64(),
+                )
+            {
+                let scale = (800. / w.max(h) as f64).min(1.);
+                video.size = Some(cyberhand_computer_use::browser::VideoSize {
+                    width: (w as f64 * scale).round() as u32,
+                    height: (h as f64 * scale).round() as u32,
+                })
+            }
+            Box::pin(browser.record_video(name, video)).await?;
         }
         Ok(())
     }

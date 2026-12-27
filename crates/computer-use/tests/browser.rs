@@ -2,7 +2,7 @@
 //! No account, access to the user's running browser or external site is
 //! needed. Set CH_TEST_BROWSER to test a particular installed executable.
 use anyhow::Result;
-use cyberhand_computer_use::browser::{Browser, Launch};
+use cyberhand_computer_use::browser::{Browser, Launch, VideoOptions, VideoSize};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -11,6 +11,48 @@ fn launch() -> Launch {
         executable: std::env::var_os("CH_TEST_BROWSER").map(PathBuf::from),
         ..Launch::default()
     }
+}
+
+#[tokio::test]
+#[ignore = "needs a Chromium browser"]
+async fn context_movie_tracks_only_its_tab() -> Result<()> {
+    let mut browser = Browser::launch(launch()).await?;
+    let original = browser.selected().to_owned();
+    browser.new_context("capture").await?;
+    let dir = tempfile::tempdir()?;
+    browser
+        .record_video(
+            Some("capture"),
+            VideoOptions {
+                dir: Some(dir.path().join("movies")),
+                size: Some(VideoSize {
+                    width: 192,
+                    height: 128,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let tab = browser.new_page(Some("capture")).await?;
+    let movie = browser.recorded_video(&tab).unwrap();
+    assert!(browser.recorded_video(&original).is_none());
+    let copy = dir.path().join("view.webm");
+    browser
+        .page(Some(&tab))?
+        .goto("data:text/html,<body style='background:blue'>")
+        .await?;
+    assert!(!movie.path().exists());
+    tokio::try_join!(movie.save_as(&copy), browser.close_context("capture"))?;
+    assert_eq!(std::fs::read(movie.path())?, std::fs::read(&copy)?);
+    assert!(movie.save_as(&copy).await.is_err());
+    browser.close().await?;
+    // The embedding host still owns the video after the connection
+    // ends. Replaced files must not be exported or removed by its handle.
+    std::fs::write(movie.path(), b"replacement")?;
+    assert!(movie.delete().await.is_err());
+    assert!(movie.save_as(dir.path().join("extra.webm")).await.is_err());
+    assert_eq!(std::fs::read(movie.path())?, b"replacement");
+    Ok(())
 }
 
 #[tokio::test]

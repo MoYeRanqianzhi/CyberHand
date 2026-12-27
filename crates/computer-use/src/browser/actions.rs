@@ -54,6 +54,9 @@ impl Browser {
             .transpose()?;
         let mut tab = selected.unwrap_or(&self.selected).to_owned();
         let result = match action.as_str() {
+            "page-video-path" | "page-video-save" | "page-video-delete" => {
+                Box::pin(self.video_artifact(&tab, &action)).await?
+            }
             name if name.starts_with("tracing-") => {
                 Box::pin(self.trace_command(&tab, &request)).await?
             }
@@ -176,6 +179,9 @@ impl Browser {
         }
         response["result"] = result;
         if realms {
+            if self.recorded_video(&tab).is_some() {
+                response["recordVideo"] = json!(true);
+            }
             if matches!(
                 action.as_str(),
                 "info" | "tab-list" | "tab-new" | "tab-select"

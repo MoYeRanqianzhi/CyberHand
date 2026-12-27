@@ -298,6 +298,18 @@ pub(super) fn browser_output(root: &Path, access: FileAccess, name: &str) -> Res
     destination(resolve(&workspace(root)?, access, &[], name, true)?)
 }
 
+/// A context may create many videos. Resolve their shared parent here so
+/// even a late popup uses the same workspace policy as an explicit save.
+pub(super) fn browser_directory(root: &Path, access: FileAccess, name: &str) -> Result<PathBuf> {
+    let dir = resolve(&workspace(root)?, access, &[], name, true)?;
+    if !dir.try_exists()? {
+        fs::create_dir(&dir)?
+    }
+    let actual = resolve(&workspace(root)?, access, &[], name, true)?;
+    ensure!(actual.is_dir(), "expected a video directory");
+    Ok(actual)
+}
+
 // Pinning an image is a file read. Use exactly the same canonicalization
 // and descriptor checks, including links, as the other workspace tools.
 pub(super) fn annotation_picture(
