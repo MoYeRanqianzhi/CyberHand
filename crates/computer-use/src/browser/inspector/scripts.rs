@@ -1,0 +1,242 @@
+//! Replace a document's ordered script list as a unit. Juggler exposes an
+//! array of sources, while WebKit takes one bootstrap program per renderer.
+//! Neither protocol can unregister a native binding. Share one transport
+//! per world and explicitly revoke each logical name before teardown.
+use super::{Client, Scope, text};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+#[derive(Default)]
+pub(super) struct Scripts {
+    updating: std::sync::Arc<tokio::sync::Mutex<()>>,
+    next: u64,
+    entries: BTreeMap<u64, (String, String)>,
+    bindings: BTreeMap<String, String>,
+    channels: BTreeMap<String, String>,
+}
+
+impl Scripts {
+    // The renderer supplies the execution context. Never let a document
+    // name another world's channel or resurrect a removed callback.
+    pub(super) fn delivery<'a>(
+        &self,
+        world: &str,
+        channel: &str,
+        data: &'a str,
+    ) -> Option<(&'a str, &'a str)> {
+        if self.channels.get(world)? != channel {
+            return None;
+        }
+        let (name, payload) = data.split_once(':')?;
+        (self.bindings.get(name)? == world).then_some((name, payload))
+    }
+
+    fn prelude(&self, world: &str) -> String {
+        let mut source = String::new();
+        let Some(channel) = self.channels.get(world) else {
+            return source;
+        };
+        for (name, scope) in &self.bindings {
+            if scope != world {
+                continue;
+            }
+            // Each wrapper holds its own receive/dispose methods. Capture
+            // the native function now so replacing a public property does
+            // not silently redirect previously installed handlers.
+            source.push_str(&format!(
+                "if(!Object.hasOwn(globalThis,{key}))Object.defineProperty(globalThis,{key},{{configurable:true,value:((send)=>payload=>send({key}+':'+payload))(globalThis[{port}])}});\n",
+                key=json!(name),port=json!(channel)));
+        }
+        source
+    }
+
+    fn firefox(&self) -> Value {
+        let mut scripts = vec![json!({"worldName":"CyberHand","script":"void 0"})];
+        for world in self.channels.keys() {
+            let script = self.prelude(world);
+            if !script.is_empty() {
+                scripts.push(json!({"worldName":world,"script":script}));
+            }
+        }
+        for (world, source) in self.entries.values() {
+            scripts.push(json!({"worldName":world,"script":source}));
+        }
+        json!({"scripts":scripts})
+    }
+
+    fn webkit(&self) -> Value {
+        let mut source = self.prelude("");
+        for (world, script) in self.entries.values() {
+            if world.is_empty() {
+                // A failure in one registration must not prevent the next
+                // one from running. End line comments before the delimiter.
+                source.push_str("try {\n");
+                source.push_str(script);
+                source.push_str("\n} catch (error) { queueMicrotask(()=>{throw error}) }\n");
+            }
+        }
+        if source.is_empty() {
+            json!({})
+        } else {
+            json!({"source":source})
+        }
+    }
+}
+
+impl Client {
+    pub(super) async fn restore_webkit_scripts(&self, sid: &str, target: &str) -> Result<()> {
+        let (channel, params) = self.page(sid, |page| {
+            Ok((
+                page.scripts.channels.get("").cloned(),
+                page.scripts.webkit(),
+            ))
+        })?;
+        let scope = Scope::Renderer(sid, target);
+        if let Some(name) = channel {
+            self.send(scope, "Runtime.addBinding", json!({"name":name}))
+                .await?;
+        }
+        if params.get("source").is_some() {
+            self.send(scope, "Page.setBootstrapScript", params).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_scripts(&self, sid: &str) -> Result<()> {
+        let ff = self.firefox;
+        let params = self.page(sid, |page| {
+            Ok(if ff {
+                page.scripts.firefox()
+            } else {
+                page.scripts.webkit()
+            })
+        })?;
+        self.render(
+            sid,
+            if ff {
+                "Page.setInitScripts"
+            } else {
+                "Page.setBootstrapScript"
+            },
+            params,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn binding(&self, sid: &str, p: &Value) -> Result<Value> {
+        let world = p["executionContextName"].as_str().unwrap_or_default();
+        let key = text(p, "name")?;
+        let fresh = self.page(sid, |page| Ok(!page.scripts.channels.contains_key(world)))?;
+        if fresh {
+            let name = format!("__ch_pipe_{}", Uuid::new_v4().simple());
+            if self.firefox {
+                self.render(
+                    sid,
+                    "Page.addBinding",
+                    json!({"worldName":world,"name":name,"script":""}),
+                )
+                .await?;
+            } else {
+                ensure!(
+                    world.is_empty(),
+                    "WebKit native bindings only exist in the main world"
+                );
+                self.render(sid, "Runtime.addBinding", json!({"name":name}))
+                    .await?;
+            }
+            self.page(sid, |page| {
+                page.scripts.channels.insert(world.into(), name);
+                Ok(())
+            })?;
+        }
+        self.page(sid, |page| {
+            page.scripts.bindings.insert(key.into(), world.into());
+            Ok(json!({}))
+        })
+    }
+
+    async fn run_current(&self, sid: &str, world: &str, source: &str) -> Result<()> {
+        let (prefix, ids) = self.page(sid, |page| {
+            Ok((
+                page.scripts.prelude(world),
+                page.worlds
+                    .iter()
+                    .filter(|(_, w)| w.name == world)
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>(),
+            ))
+        })?;
+        for id in ids {
+            let params = json!({"contextId":id,"returnByValue":true,"expression":format!("{prefix}{source}\n;void 0")});
+            let result = self.evaluate(sid, "Runtime.evaluate", &params).await;
+            if self.page(sid, |page| Ok(page.worlds.contains_key(&id)))? {
+                super::super::value(result?)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn script(&self, sid: &str, method: &str, p: &Value) -> Result<Value> {
+        // Replacing the whole list is a read/modify/write transaction.
+        // A concurrent removal must not restore a retired registration.
+        let updating = self.page(sid, |page| Ok(page.scripts.updating.clone()))?;
+        let _guard = updating.lock().await;
+        match method {
+            "Runtime.addBinding" => return self.binding(sid, p).await,
+            "Inspector.retireScripts"
+            | "Runtime.removeBinding"
+            | "Page.removeScriptToEvaluateOnNewDocument" => {
+                let items = p
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(p));
+                self.page(sid, |page| {
+                    for item in items {
+                        if let Some(key) = item["name"].as_str() {
+                            page.scripts.bindings.remove(key);
+                        } else {
+                            let id = text(item, "identifier")?.parse::<u64>()?;
+                            page.scripts.entries.remove(&id);
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            _ => {
+                let world = p["worldName"].as_str().unwrap_or_default();
+                let source = text(p, "source")?;
+                let id = self.page(sid, |page| {
+                    let list = &mut page.scripts;
+                    list.next = list
+                        .next
+                        .checked_add(1)
+                        .context("script identifiers exhausted")?;
+                    list.entries
+                        .insert(list.next, (world.into(), source.into()));
+                    Ok(list.next)
+                })?;
+                let result = async {
+                    self.refresh_scripts(sid).await?;
+                    if p["runImmediately"] == true {
+                        self.run_current(sid, world, source).await?
+                    }
+                    Ok(json!({"identifier":id.to_string()}))
+                }
+                .await;
+                if result.is_err() {
+                    let _ = self.page(sid, |page| {
+                        page.scripts.entries.remove(&id);
+                        Ok(())
+                    });
+                    let _ = self.refresh_scripts(sid).await;
+                }
+                return result;
+            }
+        }
+        self.refresh_scripts(sid).await?;
+        Ok(json!({}))
+    }
+}

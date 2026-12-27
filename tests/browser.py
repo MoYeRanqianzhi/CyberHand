@@ -978,6 +978,9 @@ def check_storage_copy(cli, tab, engine):
         const seed={cookies:[{url:origin+"/",name:"test",value:"one"}],
             origins:[{origin,localStorage:[{name:"token",value:"source"}]}]}
         const ctx=await browser.newContext({storageState:seed})
+        const guard=await ctx.addInitScript(()=>{
+            if(location.pathname==="/")localStorage.setItem("unexpected-init","ran")
+        })
         const before=await ctx.storageState()
         const p=await ctx.newPage(origin+"/first")
         const data=await p.evaluate(()=>[first[1],document.cookie])
@@ -992,6 +995,7 @@ def check_storage_copy(cli, tab, engine):
         await p.close()
         const opts={indexedDB:true,opfs:true}
         const state=await ctx.storageState(opts)
+        await guard.dispose()
         const clone=await browser.newContext({storageState:state})
         const q=await clone.newPage(origin+"/first")
         const info=await q.evaluate(async()=>[first[1],(await indexedDB.databases()).map(o=>o.name)])
@@ -1013,6 +1017,7 @@ def check_storage_copy(cli, tab, engine):
     }""")["result"]
     before,data,info,original,cleared,copy,rejected,remaining=state
     assert before[0]["localStorage"]==[{"name":"token","value":"source"}],state
+    assert original[0]["localStorage"]==before[0]["localStorage"],state
     assert data==["source","test=one"] and info==["source",["fixture"]],state
     assert original==copy and cleared=={"cookies":[],"origins":[]},state
     assert rejected==(engine=="webkit"),state
@@ -1315,6 +1320,230 @@ def check_inspector(cli, root, tab):
     print("Inspector snapshots, handles, cross-origin frame input and navigation passed.")
 
 
+def check_init_scripts(cli):
+    """Keep context scripts and callbacks separate from page registrations."""
+    inheritance = cli("run-code", """async page=>{
+        await page.title()
+        const ctx=await browser.newContext({viewport:{width:657,height:499},extraHTTPHeaders:{"X-A":"original"}})
+        const init=await ctx.addInitScript(name=>{window.seed=name;window.seedCount=(window.seedCount??0)+1},"early")
+        await ctx.setExtraHTTPHeaders({"X-A":"ctx","X-B":"shared"})
+        if(ctx.pages().length!==0)throw Error("unexpected placeholder tab")
+        const created=ctx.waitForEvent("page",{timeout:3000})
+        const p=await ctx.newPage("/isolated")
+        if((await created)!==p)throw Error("unexpected page created")
+        await p.setExtraHTTPHeaders({"x-a":"local"})
+        await ctx.setExtraHTTPHeaders({"X-A":"changed","X-B":"shared"})
+        const fetchHeaders=async p=>p.evaluate(async()=>{
+            const headers=await (await fetch("/headers")).json()
+            return Object.fromEntries(Object.entries(headers).map(([k,v])=>[k.toLowerCase(),v]))
+        })
+        const a=await fetchHeaders(p)
+        const b=await ctx.newPage("/again")
+        const c=await fetchHeaders(b)
+        const opened=p.waitForEvent("popup",{timeout:3000})
+        await p.evaluate(()=>{window.open("/popup")})
+        const child=await opened
+        await child.waitForURL("**/popup",{timeout:3000})
+        await child.waitForLoadState()
+        const d=await fetchHeaders(child)
+        const read=p=>p.evaluate(()=>[window.first[0],window.early])
+        const r=[a["x-a"],a["x-b"],c["x-a"],d["x-a"],await read(p),await read(b),await read(child),await read(page)]
+        if((await child.evaluate(()=>window.seedCount))!==1)throw Error("popup init ran twice")
+        const local=await p.addInitScript(()=>window.localSeed="only here")
+        const address=new URL(p.url())
+        address.hostname="localhost"
+        await p.evaluate(src=>new Promise(done=>{
+            const f=document.createElement("iframe")
+            f.name="nested"
+            f.onload=()=>done(true)
+            f.src=src
+            document.body.append(f)
+        }),address.href)
+        const nested=p.frame("nested")
+        const seeds=target=>target.evaluate(()=>[window.early,window.localSeed??null])
+        r.push(await seeds(nested))
+        await init.dispose()
+        await init.dispose()
+        r.push(await seeds(nested))
+        await nested.goto(address.origin+"/second")
+        r.push(await seeds(nested))
+        await b.reload()
+        await child.reload()
+        r.push(await seeds(b),await seeds(child))
+        await local.dispose()
+        await p.reload()
+        r.push(await seeds(p),await seeds(await ctx.newPage("/after")))
+        await ctx.close()
+        await page.bringToFront()
+        return r
+    }""")["result"]
+    assert inheritance==["local","shared","changed","changed",[657,"early"],[657,"early"],[657,"early"],[877,None],
+                         ["early","only here"],["early","only here"],[None,"only here"]]+[[None,None]]*4,inheritance
+    print("Context overrides, first document scripts, popup inheritance and disposal passed.")
+    bindings=cli("run-code","""async page=>{
+        const seed=30
+        const ctx=await browser.newContext()
+        const got=[]
+        const wide=await ctx.exposeBinding("who",async({browserContext,page,frame},item)=>{
+            got.push([browserContext===ctx,page===frame.page(),frame.name(),item,await frame.title()])
+            return seed+item
+        })
+        const p=await ctx.newPage(page.url())
+        const local=await p.exposeFunction("plus",(a,b)=>a+b)
+        const ret=[await p.evaluate(()=>Promise.all([window.plus(4,5),window.who(1),window.who(2)]))]
+        let clash=false
+        try{await ctx.exposeFunction("plus",()=>1)}catch{clash=true}
+        ret.push(clash)
+        await p.reload()
+        ret.push(await p.evaluate(()=>window.plus("a","b")))
+        const addr=new URL(page.url())
+        addr.hostname="localhost"
+        await p.evaluate(src=>new Promise(resolve=>{
+           const f=document.createElement("iframe")
+           f.name="child"
+           f.onload=()=>resolve(true)
+           f.src=src
+           document.body.append(f)
+        }),addr.href)
+        const f=p.frame("child")
+        ret.push(await f.evaluate(()=>window.who(4)),await f.evaluate(()=>window.plus(5,6)))
+        const sibling=await ctx.newPage(page.url())
+        ret.push(await sibling.evaluate(async()=>[await window.who(7),typeof window.plus]))
+        const echo=await p.exposeFunction("echo",v=>v)
+        const echoed=await p.evaluate(async()=>{
+            const a={}
+            a.object=a
+            const r=await window.echo([a,NaN,new Date(0),new Uint8Array([7,9]),12n])
+            return [r[0]===r[0].object,Number.isNaN(r[1]),r[2].getTime(),r[3][1],String(r[4])]
+        })
+        await echo.dispose()
+        ret.push(echoed)
+        const fail=await p.exposeFunction("throws",()=>{throw Error("example error")})
+        ret.push(await p.evaluate(()=>window.throws().catch(e=>e.message)))
+        await fail.dispose()
+        await wide.dispose()
+        await local.dispose()
+        ret.push(await f.evaluate(()=>[typeof window.plus,typeof window.who]),await sibling.evaluate(()=>typeof window.who))
+        await ctx.close()
+        await page.bringToFront()
+        for(let i=0;i<48;i++)await page.exposeFunction("hostFn"+i,()=>i)
+        ret.push(await page.evaluate(()=>window.hostFn47()))
+        return [ret,got]
+    }""")["result"]
+    ret,got=bindings
+    assert ret==[[9,31,32],True,"ab",34,11,[37,"undefined"],[True,True,0,9,"12"],
+                "example error",["undefined","undefined"],"undefined",47],ret
+    assert sorted(got,key=lambda row:row[3])==[
+        [True,True,name,n,"Local only"] for name,n in [("",1),("",2),("child",4),("",7)]
+    ],got
+    leftover=cli("run-code","""async page=>{
+        const count=()=>page.evaluate(()=>Object.getOwnPropertyNames(window).filter(n=>n.startsWith("hostFn")).length)
+        const now=await count()
+        await page.reload()
+        return [now,await count()]
+    }""")["result"]
+    assert leftover==[0,0],leftover
+    print("Bindings, typed values, source frames, rejection and script cleanup passed.")
+
+
+def check_socket_routes(cli):
+    """Check delivery and cleanup after navigating intercepted pages."""
+    start=len(Page.visits)
+    routed=cli("run-code",r"""async page=>{
+        const ctx=await browser.newContext({baseURL:page.url()})
+        const calls=[]
+        const base=new URL(page.url())
+        base.protocol="ws:"
+        const prefix=base.origin
+        const wide=await ctx.routeWebSocket("**/echo-mock",ws=>{
+            calls.push([ws.url().endsWith("/echo-mock"),ws.protocols()])
+            ws.onMessage(data=>ws.send(typeof data==="string"?"context:"+data:new Uint8Array([data[1],data[0]])))
+            ws.onClose((code,reason)=>calls.push([code,reason]))
+        })
+        const p=await ctx.newPage(page.url())
+        const sibling=await ctx.newPage(page.url())
+        const exchange=(page,path,binary=false)=>page.evaluate(({url,binary})=>new Promise((resolve,reject)=>{
+            const socket=new WebSocket(url,["echo","text"])
+            socket.binaryType="arraybuffer"
+            socket.onopen=()=>socket.send(binary?new Uint8Array([4,7]):"hello")
+            socket.onerror=()=>reject(new Error("Socket error "+url))
+            socket.onmessage=e=>{
+                const result=typeof e.data==="string"?e.data:Array.from(new Uint8Array(e.data))
+                socket.onclose=()=>resolve(result)
+                socket.close(3012,"done")
+            }
+        }),{url:prefix+path,binary})
+        const local=await p.routeWebSocket(/echo-mock$/,ws=>ws.onMessage(data=>ws.send("local:"+data)))
+        const r=[await exchange(p,"/echo-mock"),await exchange(sibling,"/echo-mock",true)]
+        await local.dispose()
+        r.push(await exchange(p,"/echo-mock"))
+        const connected=await p.routeWebSocket(u=>u.pathname==="/echo-server",ws=>{
+            const server=ws.connectToServer()
+            ws.onMessage(data=>server.send("out:"+data))
+            server.onMessage(data=>ws.send("in:"+data))
+        })
+        r.push(await exchange(p,"/echo-server"),await exchange(p,"/echo-unmatched"))
+        await p.reload()
+        r.push(await exchange(p,"/echo-server"))
+        await connected.dispose()
+        let saved
+        const late=await p.routeWebSocket("/echo-late",ws=>{saved=ws})
+        await p.evaluate(url=>new Promise(resolve=>{
+            const socket=window.live=new WebSocket(url)
+            window.received=[]
+            socket.onmessage=e=>window.received.push(e.data)
+            socket.onopen=()=>resolve(true)
+        }),prefix+"/echo-late")
+        await saved.send("hi")
+        await saved.onMessage(value=>saved.send("late:"+value))
+        await saved.onClose(()=>calls.push("navigated"))
+        r.push(await p.evaluate(()=>new Promise(done=>{
+            live.addEventListener("message",()=>done(window.received))
+            live.send("later")
+        })))
+        await p.reload()
+        await late.dispose()
+        await wide.dispose()
+        r.push(await p.evaluate(()=>!globalThis[Symbol.for("CyberHand.WebSocket")]))
+        await ctx.close()
+        await page.bringToFront()
+        return [r,calls]
+    }""")["result"]
+    values,calls=routed
+    assert values==["local:hello",[7,4],"context:hello","in:out:hello","hello","in:out:hello",["hi","late:later"],True],values
+    assert calls==[[True,["echo","text"]],[3012,"done"]]*2+["navigated"],calls
+    assert [path for path in Page.visits[start:] if path.startswith("/echo-")]==["/echo-server","/echo-unmatched","/echo-server"]
+    print("Page and context WebSocket mocks, forwarding, rewrites and lifecycle passed.")
+    rules=cli("run-code", """async page=>{
+        const ctx=await browser.newContext()
+        let count=0
+        const rule=r=>r.fulfill({contentType:"text/html",body:"<title>context-"+(++count)+"</title>"})
+        await ctx.route("**/scope",rule,{times:2})
+        const a=await ctx.newPage("/scope")
+        const titles=[await a.title()]
+        await a.route("**/scope",r=>r.fulfill({contentType:"text/html",body:"<title>page</title>"}))
+        await a.goto("/scope")
+        titles.push(await a.title())
+        await a.unrouteAll()
+        const b=await ctx.newPage("/scope")
+        titles.push(await b.title())
+        await a.goto("/scope")
+        titles.push(await a.title())
+        await ctx.route("**/scope",rule)
+        await b.route("**/scope",r=>r.fallback())
+        await b.goto("/scope")
+        titles.push(await b.title())
+        await ctx.unroute("**/scope",rule)
+        await b.goto("/scope")
+        titles.push(await b.title())
+        await ctx.close()
+        await page.bringToFront()
+        return titles
+    }""")["result"]
+    assert rules==["context-1","page","context-2","Local only","context-3","Local only"],rules
+    print("Shared context rule limits, precedence, cross-scope fallback and unroute passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -1351,6 +1580,9 @@ def check(folder, binary, server, engine=None):
         if engine:
             a = cli("open", "/first", "--config=browser.json")
             check_inspector(cli, root, a["tab"])
+            check_clock(cli, a["tab"])
+            check_init_scripts(cli)
+            check_socket_routes(cli)
             check_download_stream(cli, root, a["tab"])
             check_network(cli, origin, a["tab"])
             check_context_cookies(cli, engine, a["tab"])
@@ -1584,127 +1816,7 @@ def check(folder, binary, server, engine=None):
         }""")["result"]
         assert realms==[True,True,True,True,"Clicked",True,True,"cross",2,"inside",True,1,True,42,43,0],realms
         print("Cross-origin frames, owner elements, trusted click and worker handles passed.")
-        inheritance = cli("run-code", """async page=>{
-            await page.title()
-            const ctx=await browser.newContext({viewport:{width:657,height:499},extraHTTPHeaders:{"X-A":"original"}})
-            const init=await ctx.addInitScript(name=>{window.seed=name},"early")
-            await ctx.setExtraHTTPHeaders({"X-A":"ctx","X-B":"shared"})
-            if(ctx.pages().length!==0)throw Error("unexpected placeholder tab")
-            const created=ctx.waitForEvent("page",{timeout:3000})
-            const p=await ctx.newPage("/isolated")
-            if((await created)!==p)throw Error("unexpected page created")
-            await p.setExtraHTTPHeaders({"x-a":"local"})
-            await ctx.setExtraHTTPHeaders({"X-A":"changed","X-B":"shared"})
-            const fetchHeaders=async p=>p.evaluate(async()=>{
-                const headers=await (await fetch("/headers")).json()
-                return Object.fromEntries(Object.entries(headers).map(([k,v])=>[k.toLowerCase(),v]))
-            })
-            const a=await fetchHeaders(p)
-            const b=await ctx.newPage("/again")
-            const c=await fetchHeaders(b)
-            const opened=p.waitForEvent("popup",{timeout:3000})
-            await p.evaluate(()=>{window.open("/popup")})
-            const child=await opened
-            await child.waitForURL("**/popup",{timeout:3000})
-            await child.waitForLoadState()
-            const d=await fetchHeaders(child)
-            const read=p=>p.evaluate(()=>[window.first[0],window.early])
-            const r=[a["x-a"],a["x-b"],c["x-a"],d["x-a"],await read(p),await read(b),await read(child),await read(page)]
-            const local=await p.addInitScript(()=>window.localSeed="only here")
-            const address=new URL(p.url())
-            address.hostname="localhost"
-            await p.evaluate(src=>new Promise(done=>{
-                const f=document.createElement("iframe")
-                f.name="nested"
-                f.onload=()=>done(true)
-                f.src=src
-                document.body.append(f)
-            }),address.href)
-            const nested=p.frame("nested")
-            const seeds=target=>target.evaluate(()=>[window.early,window.localSeed??null])
-            r.push(await seeds(nested))
-            await init.dispose()
-            await init.dispose()
-            r.push(await seeds(nested))
-            await nested.goto(address.origin+"/second")
-            r.push(await seeds(nested))
-            await b.reload()
-            await child.reload()
-            r.push(await seeds(b),await seeds(child))
-            await local.dispose()
-            await p.reload()
-            r.push(await seeds(p),await seeds(await ctx.newPage("/after")))
-            await ctx.close()
-            await page.bringToFront()
-            return r
-        }""")["result"]
-        assert inheritance==["local","shared","changed","changed",[657,"early"],[657,"early"],[657,"early"],[877,None],
-                             ["early","only here"],["early","only here"],[None,"only here"]]+[[None,None]]*4,inheritance
-        print("Context overrides, first document scripts, popup inheritance and disposal passed.")
-        bindings=cli("run-code","""async page=>{
-            const seed=30
-            const ctx=await browser.newContext()
-            const got=[]
-            const wide=await ctx.exposeBinding("who",async({browserContext,page,frame},item)=>{
-                got.push([browserContext===ctx,page===frame.page(),frame.name(),item,await frame.title()])
-                return seed+item
-            })
-            const p=await ctx.newPage(page.url())
-            const local=await p.exposeFunction("plus",(a,b)=>a+b)
-            const ret=[await p.evaluate(()=>Promise.all([window.plus(4,5),window.who(1),window.who(2)]))]
-            let clash=false
-            try{await ctx.exposeFunction("plus",()=>1)}catch{clash=true}
-            ret.push(clash)
-            await p.reload()
-            ret.push(await p.evaluate(()=>window.plus("a","b")))
-            const addr=new URL(page.url())
-            addr.hostname="localhost"
-            await p.evaluate(src=>new Promise(resolve=>{
-               const f=document.createElement("iframe")
-               f.name="child"
-               f.onload=()=>resolve(true)
-               f.src=src
-               document.body.append(f)
-            }),addr.href)
-            const f=p.frame("child")
-            ret.push(await f.evaluate(()=>window.who(4)),await f.evaluate(()=>window.plus(5,6)))
-            const sibling=await ctx.newPage(page.url())
-            ret.push(await sibling.evaluate(async()=>[await window.who(7),typeof window.plus]))
-            const echo=await p.exposeFunction("echo",v=>v)
-            const echoed=await p.evaluate(async()=>{
-                const a={}
-                a.object=a
-                const r=await window.echo([a,NaN,new Date(0),new Uint8Array([7,9]),12n])
-                return [r[0]===r[0].object,Number.isNaN(r[1]),r[2].getTime(),r[3][1],String(r[4])]
-            })
-            await echo.dispose()
-            ret.push(echoed)
-            const fail=await p.exposeFunction("throws",()=>{throw Error("example error")})
-            ret.push(await p.evaluate(()=>window.throws().catch(e=>e.message)))
-            await fail.dispose()
-            await wide.dispose()
-            await local.dispose()
-            ret.push(await f.evaluate(()=>[typeof window.plus,typeof window.who]),await sibling.evaluate(()=>typeof window.who))
-            await ctx.close()
-            await page.bringToFront()
-            for(let i=0;i<48;i++)await page.exposeFunction("hostFn"+i,()=>i)
-            ret.push(await page.evaluate(()=>window.hostFn47()))
-            return [ret,got]
-        }""")["result"]
-        ret,got=bindings
-        assert ret==[[9,31,32],True,"ab",34,11,[37,"undefined"],[True,True,0,9,"12"],
-                    "example error",["undefined","undefined"],"undefined",47],ret
-        assert sorted(got,key=lambda row:row[3])==[
-            [True,True,name,n,"Local only"] for name,n in [("",1),("",2),("child",4),("",7)]
-        ],got
-        leftover=cli("run-code","""async page=>{
-            const count=()=>page.evaluate(()=>Object.getOwnPropertyNames(window).filter(n=>n.startsWith("hostFn")).length)
-            const now=await count()
-            await page.reload()
-            return [now,await count()]
-        }""")["result"]
-        assert leftover==[0,0],leftover
-        print("Bindings, typed values, source frames, rejection and script cleanup passed.")
+        check_init_scripts(cli)
         sockets=cli("run-code",r"""async page=>{
             const url=page.url().replace("http:","ws:").replace(/\/[^/]*$/,"/echo")
             const seen=[]
@@ -1729,99 +1841,7 @@ def check(folder, binary, server, engine=None):
         }""")["result"]
         assert sockets==[True,"worker"],sockets
         print("Worker WebSocket identity and events passed.")
-        routed=cli("run-code",r"""async page=>{
-            const ctx=await browser.newContext({baseURL:page.url()})
-            const calls=[]
-            const base=new URL(page.url())
-            base.protocol="ws:"
-            const prefix=base.origin
-            const wide=await ctx.routeWebSocket("**/echo-mock",ws=>{
-                calls.push([ws.url().endsWith("/echo-mock"),ws.protocols()])
-                ws.onMessage(data=>ws.send(typeof data==="string"?"context:"+data:new Uint8Array([data[1],data[0]])))
-                ws.onClose((code,reason)=>calls.push([code,reason]))
-            })
-            const p=await ctx.newPage(page.url())
-            const sibling=await ctx.newPage(page.url())
-            const exchange=(page,path,binary=false)=>page.evaluate(({url,binary})=>new Promise((resolve,reject)=>{
-                const socket=new WebSocket(url,["echo","text"])
-                socket.binaryType="arraybuffer"
-                socket.onopen=()=>socket.send(binary?new Uint8Array([4,7]):"hello")
-                socket.onerror=()=>reject(new Error("Socket error "+url))
-                socket.onmessage=e=>{
-                    const result=typeof e.data==="string"?e.data:Array.from(new Uint8Array(e.data))
-                    socket.onclose=()=>resolve(result)
-                    socket.close(3012,"done")
-                }
-            }),{url:prefix+path,binary})
-            const local=await p.routeWebSocket(/echo-mock$/,ws=>ws.onMessage(data=>ws.send("local:"+data)))
-            const r=[await exchange(p,"/echo-mock"),await exchange(sibling,"/echo-mock",true)]
-            await local.dispose()
-            r.push(await exchange(p,"/echo-mock"))
-            const connected=await p.routeWebSocket(u=>u.pathname==="/echo-server",ws=>{
-                const server=ws.connectToServer()
-                ws.onMessage(data=>server.send("out:"+data))
-                server.onMessage(data=>ws.send("in:"+data))
-            })
-            r.push(await exchange(p,"/echo-server"),await exchange(p,"/echo-unmatched"))
-            await p.reload()
-            r.push(await exchange(p,"/echo-server"))
-            await connected.dispose()
-            let saved
-            const late=await p.routeWebSocket("/echo-late",ws=>{saved=ws})
-            await p.evaluate(url=>new Promise(resolve=>{
-                const socket=window.live=new WebSocket(url)
-                window.received=[]
-                socket.onmessage=e=>window.received.push(e.data)
-                socket.onopen=()=>resolve(true)
-            }),prefix+"/echo-late")
-            await saved.send("hi")
-            await saved.onMessage(value=>saved.send("late:"+value))
-            await saved.onClose(()=>calls.push("navigated"))
-            r.push(await p.evaluate(()=>new Promise(done=>{
-                live.addEventListener("message",()=>done(window.received))
-                live.send("later")
-            })))
-            await p.reload()
-            await late.dispose()
-            await wide.dispose()
-            r.push(await p.evaluate(()=>!globalThis[Symbol.for("CyberHand.WebSocket")]))
-            await ctx.close()
-            await page.bringToFront()
-            return [r,calls]
-        }""")["result"]
-        values,calls=routed
-        assert values==["local:hello",[7,4],"context:hello","in:out:hello","hello","in:out:hello",["hi","late:later"],True],values
-        assert calls==[[True,["echo","text"]],[3012,"done"]]*2+["navigated"],calls
-        assert [path for path in Page.visits if path.startswith("/echo-")]==["/echo-server","/echo-unmatched","/echo-server"]
-        print("Page and context WebSocket mocks, forwarding, rewrites and lifecycle passed.")
-        rules=cli("run-code", """async page=>{
-            const ctx=await browser.newContext()
-            let count=0
-            const rule=r=>r.fulfill({contentType:"text/html",body:"<title>context-"+(++count)+"</title>"})
-            await ctx.route("**/scope",rule,{times:2})
-            const a=await ctx.newPage("/scope")
-            const titles=[await a.title()]
-            await a.route("**/scope",r=>r.fulfill({contentType:"text/html",body:"<title>page</title>"}))
-            await a.goto("/scope")
-            titles.push(await a.title())
-            await a.unrouteAll()
-            const b=await ctx.newPage("/scope")
-            titles.push(await b.title())
-            await a.goto("/scope")
-            titles.push(await a.title())
-            await ctx.route("**/scope",rule)
-            await b.route("**/scope",r=>r.fallback())
-            await b.goto("/scope")
-            titles.push(await b.title())
-            await ctx.unroute("**/scope",rule)
-            await b.goto("/scope")
-            titles.push(await b.title())
-            await ctx.close()
-            await page.bringToFront()
-            return titles
-        }""")["result"]
-        assert rules==["context-1","page","context-2","Local only","context-3","Local only"],rules
-        print("Shared context rule limits, precedence, cross-scope fallback and unroute passed.")
+        check_socket_routes(cli)
         cli("goto","/recorder")
         cli("recording-start")
         cli("recording-start",fail=True)

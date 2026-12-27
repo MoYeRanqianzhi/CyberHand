@@ -8,6 +8,7 @@ mod dom;
 mod events;
 mod network;
 mod runtime;
+mod scripts;
 
 use super::{Engine, Launch, pipe::Pipe, wire::Transport};
 use anyhow::{Context, Result, bail, ensure};
@@ -70,6 +71,7 @@ struct Page {
     worlds: BTreeMap<i64, World>,
     objects: HashMap<String, (i64, String)>,
     network: network::Network,
+    scripts: scripts::Scripts,
     dialog: Option<String>,
     chooser: u64,
     paused: bool,

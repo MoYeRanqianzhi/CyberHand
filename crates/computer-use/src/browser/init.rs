@@ -75,6 +75,30 @@ impl Registration {
 }
 
 impl State {
+    // Firefox can execute the first popup document before attaching the
+    // page session. Install its context scripts before window.open. Only
+    // top-level windows with an opener use this early path, so private
+    // storage documents never run application code.
+    fn firefox_popups(&self, context: &str) -> Effect {
+        let scripts = self
+            .scripts
+            .iter()
+            .filter(|r| r.context == context && r.tab.is_none() && r.binding.is_none())
+            .map(|r| {
+                let source = format!(
+                    "if (globalThis.top===globalThis && globalThis.opener) {{\n{}\n}}",
+                    r.source
+                );
+                json!({"script":source})
+            })
+            .collect::<Vec<_>>();
+        (
+            String::new(),
+            "Browser.setInitScripts",
+            json!({"browserContextId":context,"scripts":scripts}),
+        )
+    }
+
     // The order in this list is also the order of installation in a
     // fresh renderer. Carry the public token separately from CDP data.
     pub fn inherited_scripts(&self, session: &str) -> Vec<(Effect, Option<Uuid>)> {
@@ -129,6 +153,10 @@ impl State {
         let script = self.scripts.remove(index);
         self.calls.remove(id);
         let mut effects = Vec::new();
+        if self.engine == super::Engine::Firefox && script.tab.is_none() && script.binding.is_none()
+        {
+            effects.push(self.firefox_popups(&script.context));
+        }
         for (sid, native) in &script.installed {
             effects.push((sid.clone(), REMOVE, json!({"identifier":native})));
         }
@@ -169,9 +197,33 @@ impl State {
             })
             .map(|r| r.id)
             .collect::<Vec<_>>();
-        ids.into_iter()
+        let mut cleanup: Vec<_> = ids
+            .into_iter()
             .flat_map(|id| self.remove_script(id))
-            .collect()
+            .collect();
+        if self.engine.inspector() {
+            // Both inspectors replace a whole script list at a time.
+            // Remove every callback from the next document in one write
+            // per session before tearing down live document wrappers.
+            let mut scripts: HashMap<String, Vec<Value>> = HashMap::new();
+            cleanup.retain(|(session, method, params)| {
+                if matches!(*method, REMOVE | "Runtime.removeBinding") {
+                    scripts
+                        .entry(session.clone())
+                        .or_default()
+                        .push(params.clone());
+                    return false;
+                }
+                true
+            });
+            cleanup.splice(
+                ..0,
+                scripts.into_iter().map(|(session, items)| {
+                    (session, "Inspector.retireScripts", Value::Array(items))
+                }),
+            );
+        }
+        cleanup
     }
 }
 
@@ -293,6 +345,14 @@ impl Browser {
             rec.source()
         } else if let Some(b) = &binding {
             b.source()
+        } else if wide && self.engine() == super::Engine::Firefox {
+            // Once attached, Firefox runs both context and page lists
+            // on subsequent navigations. Each document owns its marker.
+            let marker = json!(format!("__ch_init_{}", id.simple()));
+            format!(
+                "if (!Object.hasOwn(globalThis,{marker})) {{Object.defineProperty(globalThis,{marker},{{value:true}});\n{}\n}}",
+                text(p, "code")?
+            )
         } else {
             text(p, "code")?.to_owned()
         };
@@ -316,7 +376,7 @@ impl Browser {
         let clock = script.clock.is_some();
         let params = script.params();
         let binding_params = script.binding_params();
-        let sessions = self.wire.state(|s| -> Result<_> {
+        let (sessions, early) = self.wire.state(|s| -> Result<_> {
             if script.recording.is_some() {
                 ensure!(
                     !s.scripts
@@ -355,17 +415,22 @@ impl Browser {
                 .map(|t| t.session.clone())
                 .collect::<Vec<_>>();
             ensure!(wide || !sessions.is_empty(), "page closed");
+            let early = (s.engine == super::Engine::Firefox && wide && script.binding.is_none())
+                .then(|| script.context.clone());
             if script.clock.is_some() {
                 s.scripts.insert(0, script);
             } else {
                 s.scripts.push(script);
             }
-            Ok(sessions)
+            Ok((sessions, early.map(|context| s.firefox_popups(&context))))
         })?;
         let mut installing = Installing {
             browser: self,
             id: Some(id),
         };
+        if let Some((sid, method, params)) = early {
+            self.wire.call(&sid, method, params).await?;
+        }
         for session in sessions {
             if let Some(params) = &binding_params {
                 self.wire

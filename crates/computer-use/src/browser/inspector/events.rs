@@ -239,6 +239,9 @@ impl State {
             "Page.frameDetached" => {
                 let frame = page.frame(&raw);
                 page.frames.remove(&raw);
+                if !firefox {
+                    page.retire_worlds(sid, &frame, None, &mut self.events);
+                }
                 emit(method, json!({"frameId":frame}))
             }
             "Page.navigationCommitted" | "Page.frameNavigated" => {
@@ -307,6 +310,12 @@ impl State {
                     info["name"].as_str().unwrap_or_default()
                 };
                 let frame = page.frame(info["frameId"].as_str().unwrap_or_default());
+                if !firefox {
+                    // WebKit replaces the injected script for a world
+                    // without sending executionContextDestroyed. Retire
+                    // old receivers before publishing the new context.
+                    page.retire_worlds(sid, &frame, Some(name), &mut self.events);
+                }
                 self.world_id += 1;
                 let id = self.world_id;
                 page.worlds.insert(
@@ -350,12 +359,22 @@ impl State {
                 } else {
                     "contextId"
                 }];
-                let Some((id, _)) = page.worlds.iter().find(|(_, w)| w.raw == *raw) else {
+                let Some((id, world)) = page.worlds.iter().find(|(_, w)| w.raw == *raw) else {
+                    return Ok(());
+                };
+                let data = p[if firefox { "payload" } else { "argument" }]
+                    .as_str()
+                    .unwrap_or_default();
+                let Some((name, payload)) = page.scripts.delivery(
+                    &world.name,
+                    p["name"].as_str().unwrap_or_default(),
+                    data,
+                ) else {
                     return Ok(());
                 };
                 emit(
                     "Runtime.bindingCalled",
-                    json!({"name":p["name"],"executionContextId":id,"payload":p[if firefox{"payload"}else{"argument"}]}),
+                    json!({"name":name,"executionContextId":id,"payload":payload}),
                 )
             }
             "Runtime.console" => {
@@ -396,5 +415,32 @@ impl State {
         };
         self.events.push_back(normalized);
         Ok(())
+    }
+}
+
+impl Page {
+    fn retire_worlds(
+        &mut self,
+        sid: &str,
+        frame: &str,
+        name: Option<&str>,
+        events: &mut std::collections::VecDeque<Value>,
+    ) {
+        let ids = self
+            .worlds
+            .iter()
+            .filter(|(_, world)| {
+                world.frame == frame && name.is_none_or(|scope| scope == world.name)
+            })
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.remove_world(id);
+            events.push_back(event(
+                sid,
+                "Runtime.executionContextDestroyed",
+                json!({"executionContextId":id}),
+            ));
+        }
     }
 }

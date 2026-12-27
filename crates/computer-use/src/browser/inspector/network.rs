@@ -14,6 +14,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Network {
     inflight: HashMap<String, Value>,
+    pub(super) headers: Option<Value>,
     pub(super) intercept: bool,
     pub(super) bypass: bool,
 }
@@ -285,6 +286,7 @@ impl Client {
                 }
                 self.page(sid, |page| {
                     page.network.bypass = true;
+                    page.scripts = Default::default();
                     Ok(json!({}))
                 })
             }
@@ -306,7 +308,12 @@ impl Client {
                 } else {
                     p["headers"].clone()
                 };
-                self.render(sid, method, json!({"headers":headers})).await
+                let options = json!({"headers":headers});
+                self.render(sid, method, options.clone()).await?;
+                self.page(sid, |page| {
+                    page.network.headers = Some(options);
+                    Ok(json!({}))
+                })
             }
             "Fetch.enable" | "Fetch.disable" => {
                 ensure!(

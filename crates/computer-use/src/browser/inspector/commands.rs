@@ -32,6 +32,20 @@ impl Client {
         Ok(json!({}))
     }
 
+    pub(super) async fn webkit_world(&self, scope: Scope<'_>, name: &str) -> Result<()> {
+        // Worlds are registered for the whole WebKit process. A popup
+        // sharing its opener's process still needs its own network, event
+        // and script setup after the first page has created this world.
+        if let Err(error) = self
+            .send(scope, "Page.createUserWorld", json!({"name":name}))
+            .await
+            && error.root_cause().to_string() != "World with the given name already exists"
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     async fn webkit_target(&self, sid: &str, target: &str, provisional: bool) -> Result<()> {
         let scope = Scope::Renderer(sid, target);
         self.send(scope, "Page.enable", json!({})).await?;
@@ -45,9 +59,9 @@ impl Client {
                 Ok(())
             })?;
         }
+        self.send(scope, "Runtime.enable", json!({})).await?;
+        self.webkit_world(scope, "CyberHand").await?;
         for (method, params) in [
-            ("Runtime.enable", json!({})),
-            ("Page.createUserWorld", json!({"name":"CyberHand"})),
             ("Console.enable", json!({})),
             ("Network.enable", json!({})),
             // A retained response can be read after navigation. Keep it
@@ -63,8 +77,15 @@ impl Client {
         ] {
             self.send(scope, method, params).await?;
         }
-        if provisional && self.page(sid, |page| Ok(page.network.intercept))? {
-            self.webkit_interception(scope, true).await?;
+        if provisional {
+            self.restore_webkit_scripts(sid, target).await?;
+            if let Some(headers) = self.page(sid, |page| Ok(page.network.headers.clone()))? {
+                self.send(scope, "Network.setExtraHTTPHeaders", headers)
+                    .await?;
+            }
+            if self.page(sid, |page| Ok(page.network.intercept))? {
+                self.webkit_interception(scope, true).await?;
+            }
         }
         Ok(())
     }
@@ -116,6 +137,10 @@ impl Client {
                 )
             }
             "Target.setAutoAttach" => self.enable().await,
+            "Browser.setInitScripts" if ff => {
+                options["scripts"] = p["scripts"].clone();
+                self.root(method, options).await
+            }
             "Inspector.auth" if ff => self.root("Browser.setHTTPCredentials", p.clone()).await,
             "Target.createBrowserContext" => {
                 let data = if ff {
@@ -265,6 +290,7 @@ impl Client {
         let ff = self.firefox;
         match method {
             "Inspector.initialize" => self.initialize(sid).await,
+            "Runtime.addBinding" | "Runtime.removeBinding" | "Page.addScriptToEvaluateOnNewDocument" | "Page.removeScriptToEvaluateOnNewDocument" | "Inspector.retireScripts" => self.script(sid,method,p).await,
             "Inspector.auth" if !ff => self.proxy(sid, "Emulation.setAuthCredentials", p.clone()).await,
             "Inspector.provisional" => {
                 let target = text(p, "targetId")?;
