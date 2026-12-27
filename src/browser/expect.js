@@ -1,7 +1,8 @@
 // Each script or workflow owns its defaults, extensions and soft failures.
 // Match failures name the assertion without printing page or request data.
 function __chExpect(delay,host) {
-    const snapshots=__chSnapshots(host,delay)
+    let snapshots=__chSnapshots(host,delay)
+    let test
     const failures=[]
     const own=(obj,key)=>Object.prototype.hasOwnProperty.call(obj,key)
     const pattern=(text,re)=>typeof text==="string" && new RegExp(re.source,re.flags).test(text)
@@ -83,8 +84,14 @@ function __chExpect(delay,host) {
     function capture(error) {
         if(failures.length<16)failures.push(String(error?.message??error).slice(0,256))
     }
-    function finish() {
-        if(failures.length)throw new Error("Soft assertions failed: "+failures.join("\n"))
+    function finish(consume=false) {
+        if(failures.length){
+            const message=failures.join("\n")
+            // The test runner reports each case separately. Ordinary
+            // scripts retain their failures until the invocation ends.
+            if(consume)failures.length=0
+            throw new Error("Soft assertions failed: "+message)
+        }
     }
     // Keep every probe inside the current interpreter. A successful
     // user action is never replayed by a locator assertion.
@@ -195,18 +202,23 @@ function __chExpect(delay,host) {
                 Object.defineProperty(result,key,{get:()=>api(actual,options,negated,key)})
             return result
         }
-        const settings=opts=>({...defaults,...(typeof opts==="string"?{message:opts}:opts)})
+        const settings=opts=>({timeout:5000,...test?.project.expect,...defaults,
+            ...(typeof opts==="string"?{message:opts}:opts),_case:test})
         const expect=(actual,opts)=>api(actual,settings(opts))
         return Object.assign(expect,asymmetricMatchers(false),{
             not:asymmetricMatchers(true),
             poll:(fn,opts)=>api(fn,settings(opts),false,"poll"),
             soft:(value,opts)=>api(value,{...settings(opts),soft:true}),
-            configure:opts=>create(settings(opts),custom),
+            configure:opts=>create({...defaults,...opts},custom),
             extend:extra=>create(defaults,{...custom,...extra}),
-            _finish:finish
+            _finish:finish,_matchers:custom,
+            _test(info){
+                test=info
+                snapshots=__chSnapshots(host,delay)
+            }
         })
     }
-    return create({timeout:5000},{})
+    return create({},{})
 }
 
 // String text assertions collapse layout whitespace. Regular expressions

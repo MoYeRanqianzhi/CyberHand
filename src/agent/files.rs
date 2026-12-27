@@ -301,7 +301,7 @@ pub(super) fn browser_output(root: &Path, access: FileAccess, name: &str) -> Res
 /// Create missing parents one at a time under the same authorization
 /// as a single browser directory. Resolve each newly created component
 /// again before descending so a link cannot redirect later creations.
-pub(super) fn browser_parents(root: &Path, access: FileAccess, name: &str) -> Result<()> {
+pub(crate) fn browser_parents(root: &Path, access: FileAccess, name: &str) -> Result<()> {
     let input = Path::new(name);
     ensure!(input.file_name().is_some(), "expected an output file name");
     ensure!(
@@ -346,7 +346,7 @@ pub(super) fn har_destination(
 
 /// A context may create many videos. Resolve their shared parent here so
 /// even a late popup uses the same workspace policy as an explicit save.
-pub(super) fn browser_directory(root: &Path, access: FileAccess, name: &str) -> Result<PathBuf> {
+pub(crate) fn browser_directory(root: &Path, access: FileAccess, name: &str) -> Result<PathBuf> {
     let dir = resolve(&workspace(root)?, access, &[], name, true)?;
     if !dir.try_exists()?
         && let Err(error) = fs::create_dir(&dir)

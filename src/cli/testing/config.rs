@@ -1,0 +1,486 @@
+//! Resolve file, project and command-line defaults once. Worker options
+//! are data. Launch authority remains with the host's browser presets.
+use super::{Args, collect, source};
+use anyhow::{Context, Result, bail, ensure};
+use globset::GlobBuilder;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path, PathBuf},
+};
+
+pub(super) struct Options {
+    pub home: PathBuf,
+    pub root: PathBuf,
+    pub config: Value,
+    pub projects: Vec<Project>,
+    pub workers: usize,
+    pub output: PathBuf,
+    pub last_run: PathBuf,
+    pub reporters: Vec<String>,
+    pub shard: Option<(usize, usize)>,
+    pub seed: Option<u64>,
+    pub max_failures: usize,
+    pub global_timeout: u64,
+    pub fail_flaky: bool,
+    pub forbid_only: bool,
+    pub quiet: bool,
+}
+
+pub(super) struct Project {
+    pub name: String,
+    pub settings: Value,
+    pub directory: PathBuf,
+    pub workers: usize,
+    pub retries: usize,
+    pub repeat: usize,
+    pub timeout: u64,
+    pub dependencies: Vec<usize>,
+    pub teardown: bool,
+    pub selected: bool,
+    pub included: bool,
+}
+
+fn file(args: &Args) -> Result<(PathBuf, Option<PathBuf>)> {
+    let location = args
+        .config
+        .as_deref()
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .context("missing test configuration or directory")?;
+    if location.is_file() {
+        return Ok((location.parent().unwrap().to_owned(), Some(location)));
+    }
+    for prefix in ["cyberhand", "playwright"] {
+        for ext in ["ts", "js", "mts", "mjs", "cts", "cjs", "json", "jsonc"] {
+            let path = location.join(format!("{prefix}.config.{ext}"));
+            if path.try_exists()? {
+                ensure!(
+                    path.is_file() && !path.is_symlink(),
+                    "expected a regular test configuration"
+                );
+                return Ok((location, Some(path)));
+            }
+        }
+    }
+    Ok((location, None))
+}
+
+async fn read(path: &Path) -> Result<Value> {
+    if matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("json" | "jsonc")
+    ) {
+        let text = source::read(path)?;
+        let mut bytes = text.trim_start_matches('\u{feff}').as_bytes().to_vec();
+        crate::config::strip_jsonc(&mut bytes)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    } else {
+        collect(path, source::module(path, true)?, true).await
+    }
+}
+
+pub(super) fn relative(path: &Path) -> Result<&Path> {
+    ensure!(!path.as_os_str().is_empty() && path.components().all(|part|matches!(part,Component::Normal(name) if !name.eq_ignore_ascii_case(".git") && !name.to_string_lossy().contains(':')) || part==Component::CurDir),
+        "expected a relative path inside the test workspace");
+    Ok(path)
+}
+
+fn concurrency(count: &str) -> Result<usize> {
+    let n = if let Some(percent) = count.strip_suffix('%') {
+        let value = percent.parse::<usize>()?;
+        ensure!(
+            (1..=100).contains(&value),
+            "expected a CPU percentage from 1% through 100%"
+        );
+        (std::thread::available_parallelism().map_or(1, usize::from) * value / 100).clamp(1, 64)
+    } else {
+        count.parse()?
+    };
+    ensure!((1..=64).contains(&n), "use 1 to 64 workers");
+    Ok(n)
+}
+
+pub(super) fn number(value: &Value, key: &str, default: u64) -> Result<u64> {
+    let Some(item) = value.get(key) else {
+        return Ok(default);
+    };
+    item.as_u64()
+        .filter(|v| *v <= u32::MAX as u64)
+        .with_context(|| format!("expected nonnegative integer {key}"))
+}
+
+fn flag(value: &Value, key: &str) -> Result<bool> {
+    value.get(key).map_or(Ok(false), |item| {
+        item.as_bool()
+            .with_context(|| format!("expected boolean {key}"))
+    })
+}
+
+fn settings(args: &Args, config: &Value) -> Result<Vec<Value>> {
+    if let Some(browser) = args.browser.as_deref() {
+        ensure!(
+            config.get("projects").is_none(),
+            "choose --project for a multi-project configuration"
+        );
+        return Ok(["chromium", "firefox", "webkit"]
+            .iter()
+            .filter(|b| browser == "all" || browser == **b)
+            .map(|b| json!({"name":b,"use":{"browserName":b}}))
+            .collect());
+    }
+    match config.get("projects") {
+        Some(value) => Ok(value.as_array().context("expected projects array")?.clone()),
+        None => Ok(vec![json!({})]),
+    }
+}
+
+fn reporters(args: &Args, config: &Value) -> Result<Vec<String>> {
+    let mut names = args.reporter.clone();
+    if names.is_empty() {
+        match config.get("reporter") {
+            None => {}
+            Some(Value::String(name)) => names.push(name.clone()),
+            Some(Value::Array(rows)) => {
+                for row in rows {
+                    names.push(
+                        row.as_str()
+                            .or_else(|| row[0].as_str())
+                            .context("invalid reporter")?
+                            .to_owned(),
+                    )
+                }
+            }
+            _ => bail!("invalid reporter configuration"),
+        }
+    }
+    for name in &args.add_reporter {
+        if !names.contains(name) {
+            names.push(name.clone())
+        }
+    }
+    for name in &names {
+        ensure!(
+            matches!(
+                name.as_str(),
+                "json" | "html" | "junit" | "dot" | "list" | "line" | "failures" | "null"
+            ),
+            "unsupported reporter {name}"
+        )
+    }
+    Ok(names)
+}
+
+impl Options {
+    pub async fn load(args: &Args, home: PathBuf) -> Result<Self> {
+        let (root, path) = file(args)?;
+        let mut config = match &path {
+            Some(path) => read(path)
+                .await
+                .with_context(|| format!("reading {}", path.display()))?,
+            None => json!({}),
+        };
+        ensure!(config.is_object(), "expected a test configuration object");
+        for key in ["globalSetup", "globalTeardown", "webServer"] {
+            ensure!(
+                config.get(key).is_none(),
+                "{key} requires a supported test setup project"
+            )
+        }
+        let workers = if args.debug {
+            1
+        } else if let Some(value) = args.workers.as_deref() {
+            concurrency(value)?
+        } else if let Some(value) = config.get("workers") {
+            concurrency(
+                &value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned),
+            )?
+        } else {
+            concurrency("50%")?
+        };
+        let output = args
+            .output
+            .clone()
+            .or_else(|| config["outputDir"].as_str().map(PathBuf::from))
+            .unwrap_or_else(|| "test-results".into());
+        relative(&output)?;
+        let last_run = args
+            .last_failed_file
+            .clone()
+            .unwrap_or_else(|| output.join(".last-run.json"));
+        relative(&last_run)?;
+        let max_failures = if args.fail_fast || args.debug {
+            1
+        } else {
+            args.max_failures
+                .unwrap_or(number(&config, "maxFailures", 0)? as usize)
+        };
+        let global_timeout = args
+            .global_timeout
+            .unwrap_or(number(&config, "globalTimeout", 0)?);
+        ensure!(
+            global_timeout <= u32::MAX as u64,
+            "global timeout too large"
+        );
+        let fail_flaky = args.fail_on_flaky_tests || flag(&config, "failOnFlakyTests")?;
+        let forbid_only = args.forbid_only || flag(&config, "forbidOnly")?;
+        let quiet = args.quiet || flag(&config, "quiet")?;
+        let reporters = reporters(args, &config)?;
+        let shard = if let Some(value) = &args.shard {
+            let (index, count) = value
+                .split_once('/')
+                .context("expected shard current/total")?;
+            Some((index.parse::<usize>()?, count.parse::<usize>()?))
+        } else if config["shard"].is_object() {
+            Some((
+                number(&config["shard"], "current", 0)? as usize,
+                number(&config["shard"], "total", 0)? as usize,
+            ))
+        } else {
+            None
+        };
+        if let Some((i, n)) = shard {
+            ensure!(
+                i > 0 && i <= n && n <= u32::MAX as usize,
+                "invalid shard current/total"
+            )
+        }
+        let seed = match args.shuffle.as_deref() {
+            Some("random") => Some((uuid::Uuid::new_v4().as_u128() & 0xffff_ffff) as u64),
+            Some(n) => Some(n.parse()?),
+            None => None,
+        };
+        let mut projects = vec![];
+        let mut names = BTreeSet::new();
+        let selectors = args
+            .project
+            .iter()
+            .map(|pattern| {
+                Ok(GlobBuilder::new(pattern)
+                    .case_insensitive(true)
+                    .build()?
+                    .compile_matcher())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut matched = BTreeSet::new();
+        for mut row in settings(args, &config)? {
+            ensure!(row.is_object(), "expected a project object");
+            let name = row
+                .get("name")
+                .map_or(Ok(""), |v| v.as_str().context("invalid project name"))?
+                .to_owned();
+            ensure!(names.insert(name.clone()), "duplicate project name {name}");
+            for (i, matcher) in selectors.iter().enumerate() {
+                if matcher.is_match(&name) {
+                    matched.insert(i);
+                }
+            }
+            let selected = selectors.is_empty() || selectors.iter().any(|m| m.is_match(&name));
+            for key in [
+                "testDir",
+                "testMatch",
+                "testIgnore",
+                "grep",
+                "grepInvert",
+                "timeout",
+                "repeatEach",
+                "retries",
+                "metadata",
+                "expect",
+                "fullyParallel",
+                "snapshotDir",
+                "snapshotPathTemplate",
+                "ignoreSnapshots",
+            ] {
+                if row.get(key).is_none()
+                    && let Some(value) = config.get(key)
+                {
+                    row[key] = value.clone()
+                }
+            }
+            let directory = root
+                .join(row["testDir"].as_str().unwrap_or("."))
+                .canonicalize()
+                .with_context(|| format!("missing testDir in {name}"))?;
+            ensure!(
+                directory.is_dir() && directory.starts_with(&root),
+                "testDir must be inside the configuration directory"
+            );
+            let timeout = if args.debug {
+                0
+            } else {
+                args.timeout.unwrap_or(number(&row, "timeout", 30000)?)
+            };
+            let retries = args.retries.unwrap_or(number(&row, "retries", 0)? as usize);
+            let repeat = args
+                .repeat_each
+                .unwrap_or(number(&row, "repeatEach", 1)? as usize);
+            ensure!(
+                timeout <= u32::MAX as u64 && retries <= 100 && (1..=10000).contains(&repeat),
+                "invalid timeout, retries or repeat count"
+            );
+            let cap = match row.get("workers") {
+                None => workers,
+                Some(value) => concurrency(
+                    &value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned),
+                )?
+                .min(workers),
+            };
+            let mut options = config.get("use").cloned().unwrap_or_else(|| json!({}));
+            ensure!(options.is_object(), "expected use options");
+            if let Some(extra) = row.get("use") {
+                options.as_object_mut().unwrap().extend(
+                    extra
+                        .as_object()
+                        .context("expected project use options")?
+                        .clone(),
+                );
+            }
+            if let Some(value) = &args.preset {
+                options["preset"] = json!(value)
+            }
+            if let Some(value) = &args.trace {
+                options["trace"] = json!(value)
+            }
+            if args.headed || args.debug {
+                options["headless"] = json!(false)
+            }
+            if options["browserName"].is_null() {
+                options["browserName"] = options
+                    .get("defaultBrowserType")
+                    .cloned()
+                    .unwrap_or(json!("chromium"))
+            }
+            row["use"] = options;
+            row["name"] = json!(name);
+            row["testDir"] = json!(directory);
+            row["outputDir"] = json!(root.join(&output));
+            row["timeout"] = json!(timeout);
+            row["retries"] = json!(retries);
+            row["repeatEach"] = json!(repeat);
+            row["fullyParallel"] = json!(args.fully_parallel || flag(&row, "fullyParallel")?);
+            row["ignoreSnapshots"] = json!(args.ignore_snapshots || flag(&row, "ignoreSnapshots")?);
+            projects.push(Project {
+                name,
+                settings: row,
+                directory,
+                workers: cap,
+                timeout,
+                retries,
+                repeat,
+                selected,
+                included: selected,
+                dependencies: vec![],
+                teardown: false,
+            });
+        }
+        for (i, pattern) in args.project.iter().enumerate() {
+            ensure!(matched.contains(&i), "no project matched {pattern}")
+        }
+        if !args.no_deps {
+            dependencies(&mut projects)?
+        }
+        config["projects"] = Value::Array(projects.iter().map(|p| p.settings.clone()).collect());
+        config["workers"] = json!(workers);
+        config["rootDir"] = json!(root);
+        config["configFile"] = json!(path);
+        config["globalTimeout"] = json!(global_timeout);
+        config["maxFailures"] = json!(max_failures);
+        config["forbidOnly"] = json!(forbid_only);
+        config["failOnFlakyTests"] = json!(fail_flaky);
+        config["quiet"] = json!(quiet);
+        Ok(Self {
+            home,
+            root,
+            config,
+            projects,
+            workers,
+            output,
+            last_run,
+            reporters,
+            shard,
+            seed,
+            max_failures,
+            global_timeout,
+            fail_flaky,
+            forbid_only,
+            quiet,
+        })
+    }
+}
+
+// A teardown waits for every consumer of its setup, including indirect
+// dependents. Build this ordering separately from the success condition
+// so a failed dependent can still be cleaned up.
+fn dependencies(projects: &mut [Project]) -> Result<()> {
+    let mut teardowns = vec![];
+    for index in 0..projects.len() {
+        let resolve = |name: &Value| -> Result<usize> {
+            let s = name.as_str().context("expected a project name")?;
+            projects
+                .iter()
+                .position(|p| p.name == s)
+                .with_context(|| format!("unknown project {s}"))
+        };
+        if let Some(name) = projects[index].settings.get("teardown") {
+            teardowns.push((index, resolve(name)?))
+        }
+        let deps = projects[index]
+            .settings
+            .get("dependencies")
+            .map(|values| {
+                values
+                    .as_array()
+                    .context("invalid dependencies")?
+                    .iter()
+                    .map(resolve)
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        projects[index].dependencies = deps;
+    }
+    let mut closure = projects
+        .iter()
+        .map(|p| p.dependencies.iter().copied().collect::<BTreeSet<_>>())
+        .collect::<Vec<_>>();
+    for k in 0..projects.len() {
+        let from = closure[k].clone();
+        for set in &mut closure {
+            if set.contains(&k) {
+                set.extend(&from)
+            }
+        }
+    }
+    for (i, deps) in closure.iter().enumerate() {
+        ensure!(!deps.contains(&i), "circular project dependencies");
+        if projects[i].selected {
+            for &dep in deps {
+                projects[dep].included = true
+            }
+        }
+    }
+    for (setup, end) in teardowns {
+        ensure!(
+            setup != end
+                && projects[end].dependencies.is_empty()
+                && closure.iter().all(|c| !c.contains(&end)),
+            "teardown projects cannot have dependencies or dependents"
+        );
+        projects[end].teardown = true;
+        if projects[setup].included {
+            projects[end].included = true;
+            projects[end].dependencies.extend(
+                closure
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, set)| (i == setup || set.contains(&setup)).then_some(i)),
+            );
+        }
+    }
+    Ok(())
+}

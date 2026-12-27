@@ -1,0 +1,263 @@
+"""Run the embedded test runner with an empty PATH and disposable projects.
+
+Set CH_TEST_BROWSER, CH_TEST_FIREFOX and CH_TEST_WEBKIT to include the
+corresponding real browsers. Configuration, fixtures and HTTP-only tests
+do not require any browser installation.
+"""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from xml.etree import ElementTree
+from zipfile import ZipFile
+
+
+class Server(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Set-Cookie", "visited=yes; Path=/")
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({
+            "path": self.path, "cookie": self.headers.get("Cookie"),
+            "header": self.headers.get("X-Project")
+        }).encode())
+
+
+def check(exe, root, server):
+    home = root / "settings"
+    home.mkdir()
+    env = dict(os.environ, CYBERHAND_HOME=str(home), PATH="")
+    origin = f"http://127.0.0.1:{server.server_port}"
+
+    def write(name, code):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(code, encoding="utf-8")
+
+    def run(folder, *args, fail=False):
+        result = subprocess.run([exe, "test", *args], cwd=root / folder,
+                                capture_output=True, env=env, timeout=90)
+        assert result.stdout, (args, result.returncode, result.stderr)
+        data = json.loads(result.stdout)
+        assert (result.returncode != 0) == fail == (data.get("status") == "error"), (args, data)
+        return data
+
+    write("fixtures/playwright.config.ts", """
+        import {defineConfig} from '@playwright/test'
+        export default defineConfig({testDir: './tests', workers:2, use:{fruit:'fig'},
+            projects:[{name:'east'},{name:'west'}]})
+    """)
+    write("fixtures/tests/group.spec.ts", """import { test as base, expect, mergeTests, mergeExpects } from '@playwright/test'
+type Data = { thing:string, fruit:string, seed:string }
+const log=[]
+const a=base.extend<Data>({
+    fruit:['apple',{option:true}],
+    seed:[async ({},use,info)=>{log.push(info.project.name);await use('A');log.push('done')},{scope:'worker'}],
+    thing:async ({seed,fruit},use)=>{log.push('thing');await use(seed+fruit);log.push('drop')},
+    automatic:[async ({},use)=>{log.push('auto');await use();log.push('after')},{auto:true}]
+})
+const b=base.extend({count:2})
+const test=mergeTests(a,b).extend({thing:async({thing},use)=>await use(thing+'!')})
+const check=mergeExpects(expect.extend({toBeTwo(n){return {pass:n===2,message:()=>'expected two'}}}))
+test.beforeAll(({seed})=>log.push(seed))
+test.beforeEach(()=>log.push('beforeEach'))
+test.afterEach(()=>log.push('afterEach'))
+test('first', {tag:'@a'}, async ({thing:t,count},info)=>{
+    expect(t).toBe('Afig!')
+    expect(log).toEqual([info.project.name,'A','auto','beforeEach','thing'])
+    const result:number=await test.step('step',async step=>{
+        await step.attach('bytes',{body:new Uint8Array([0,255])})
+        return count
+    })
+    check(result).toBeTwo()
+    await test.step.skip('later',()=>{throw Error('must skip')})
+})
+test('next <script>alert(0)</script>',({thing},info)=>{
+    expect(thing).toBe('Afig!')
+    expect(log.slice(5)).toEqual(['afterEach','drop','after','auto','beforeEach','thing'])
+    expect(info.titlePath[0]).toBe('group.spec.ts')
+})
+test.describe.skip('disabled',()=>test('not run',()=>{throw Error('must skip')}))
+""")
+    r = run("fixtures", "--list", "--project=e*", "--grep=@a")
+    assert r["total"] == 1 and r["tests"][0]["line"] == 16, r
+    assert not (root / "fixtures/test-results").exists()
+    r = run("fixtures", "group.spec.ts:16", "--list")
+    assert r["total"] == 2
+    r = run("fixtures", "--reporter=html,junit,json")
+    assert (r["expected"], r["skipped"]) == (4, 2), r
+    html = Path(r["reports"]["html"]).read_text(encoding="utf-8")
+    assert "<script>" not in html and "&lt;script&gt;" in html
+    assert len(ElementTree.parse(r["reports"]["junit"]).findall("testcase")) == 6
+    assert json.loads(Path(r["reports"]["json"]).read_bytes())["tests"] == r["tests"]
+    attempts = [t["results"][0] for t in r["tests"]]
+    assert attempts[0]["workerIndex"] == attempts[1]["workerIndex"] != attempts[3]["workerIndex"]
+    assert {a["parallelIndex"] for a in attempts} == {0, 1}
+    for attempt in attempts[::3]:
+        steps = attempt["steps"]
+        assert [s["status"] for s in steps] == ["passed", "skipped"]
+        assert Path(steps[0]["attachments"][0]["path"]).read_bytes() == bytes([0, 255])
+    print("TypeScript, collection, projects, hooks, fixture teardown, attachments and reports passed.")
+
+    write("rerun/example.test.js", """import {test,expect} from 'cyberhand/test'
+test.describe.serial('serial',()=>{
+    let count=0
+    test.describe.configure({retries:1})
+    test('a',()=>expect(++count).toBe(1))
+    test('b',({},info)=>expect(info.retry).toBe(1))
+    test('c',()=>expect(count).toBe(1))
+})
+test('timeout', async ()=>test.step('deadline',async()=>await expect.poll(()=>false,{timeout:5000}).toBe(true),{timeout:70}))
+test('soft',()=>expect.soft(1).toBe(0))
+test('next',({},info)=>expect(info.retry).toBe(0))
+test.fail('known',()=>expect(1).toBe(0))
+""")
+    r = run("rerun", fail=True)
+    assert [t["outcome"] for t in r["tests"]] == ["expected", "flaky", "expected", "unexpected", "unexpected", "expected", "expected"], r
+    a, b, c, timeout = [test["results"] for test in r["tests"][:4]]
+    assert len(a) == len(b) == 2 and len(c) == 1
+    assert a[1]["workerIndex"] == b[1]["workerIndex"] != a[0]["workerIndex"]
+    assert a[0]["parallelIndex"] == b[1]["parallelIndex"]
+    assert timeout[0]["status"] == "timedOut", timeout
+    assert run("rerun", "--last-failed", fail=True)["total"] == 2
+    assert run("rerun", "-g", "serial", "--fail-on-flaky-tests", fail=True)["flaky"] == 1
+    assert run("rerun", "-x", fail=True)["unexpected"] == 1
+    r = run("rerun", "--global-timeout=50", "-g", "timeout", fail=True)
+    assert r["timedOut"], r
+    print("Serial retry boundaries, worker replacement, last failures and hard timeouts passed.")
+
+    write("filters/a.spec.js", """test.only('picked',()=>{})
+test('ignored',()=>{throw Error('must not run')})""")
+    assert run("filters")["expected"] == 1
+    assert "forbidden" in run("filters", "--forbid-only", fail=True)["error"]
+    write("filters/a.spec.js", """for(let i=0;i<7;++i)test('test '+i,()=>{})""")
+    parts = [run("filters", "--fully-parallel", "--repeat-each=2", "--shuffle=73",
+                 f"--shard={i}/3", "--list") for i in range(1, 4)]
+    ids = [t["testId"] for p in parts for t in p["tests"]]
+    assert len(ids) == len(set(ids)) == 14
+    write("filters/list", "a.spec.js:123:55 > test 3\n")
+    assert run("filters", "--test-list=list")["total"] == 1
+    assert run("filters", "--test-list-invert=list")["total"] == 6
+    write("filters/a.spec.js", """test('escape',({},info)=>info.outputPath('..','bad'))
+test('attachment',async({},info)=>await info.attach('x',{path:'../other'}))
+test('outer',()=>expect('x').toMatchSnapshot('../bad.txt'))""")
+    assert run("filters", fail=True)["unexpected"] == 3
+    assert not (root / "bad.txt").exists()
+    write("filters/a.spec.js", """import {readFileSync} from 'node:fs'
+test('invalid',()=>{})""")
+    assert "unsupported test module" in run("filters", "--list", fail=True)["error"]
+    write("filters/a.spec.js", """await request.newContext()
+test('invalid',()=>{})""")
+    assert "external operations" in run("filters", "--list", fail=True)["error"]
+    print("Focus, sharding, repeat, list filters, workspace and collection restrictions passed.")
+
+    write("snapshots/values.spec.js", """import {test,expect} from 'cyberhand/test'
+test('one',()=>expect('abc').toMatchSnapshot())
+test('two',()=>expect('def').toMatchSnapshot())
+test('suffix',({},info)=>{
+    info.snapshotSuffix='wide'
+    expect(info.snapshotPath('label.aria.yml',{kind:'aria'})).toMatch(/label-wide[.]aria[.]yml$/)
+    expect('f').toMatchSnapshot('label.txt')
+})""")
+    assert run("snapshots","--ignore-snapshots")["expected"] == 3
+    folder = root / "snapshots/values.spec.js-snapshots"
+    assert not folder.exists()
+    assert run("snapshots",fail=True)["unexpected"] == 3
+    assert {x.name: x.read_bytes() for x in folder.iterdir()} == {
+        "one-1.txt": b"abc", "two-1.txt": b"def", "label-wide.txt": b"f"}
+    assert run("snapshots")["expected"] == 3
+    if os.name != "nt":
+        (root / "snapshots/linked").symlink_to(root, target_is_directory=True)
+        run("snapshots", "--output=linked", fail=True)
+        assert not (root / ".last-run.json").exists()
+    print("Test-specific baselines, compound extensions and output boundaries passed.")
+
+    write("api/cyberhand.config.jsonc", """{
+        // These projects share no request cookies.
+        "use":{"baseURL":""" + json.dumps(origin) + ""","extraHTTPHeaders":{"X-Project":"test"}},
+        "projects":[{"name":"setup","testMatch":"*.setup.js","teardown":"cleanup"},
+                    {"name":"main","testMatch":"*.spec.js","dependencies":["setup"]},
+                    {"name":"cleanup","testMatch":"*.teardown.js"}],
+    }""")
+    write("api/data.setup.js", "test('initialize',()=>{})")
+    write("api/data.teardown.js", "test('finish',()=>{})")
+    write("api/http.spec.js", """for(const path of ['/one','/two'])test('read '+path,async({request})=>{
+        const response=await request.get(path)
+        expect(await response.json()).toEqual({path,cookie:null,header:'test'})
+        expect((await request.cookies())[0].name).toBe('visited')
+    })""")
+    r = run("api", "--project=main")
+    assert r["expected"] == 4, r
+    slots = [t["results"][0]["workerIndex"] for t in r["tests"]]
+    assert slots == [0, 1, 1, 2], slots
+    assert run("api", "--project=main", "--no-deps")["expected"] == 2
+    write("api/data.setup.js", "test('initialize',()=>{throw Error('setup failure')})")
+    r = run("api", "--project=main", fail=True)
+    assert (r["unexpected"], r["skipped"], r["expected"]) == (1, 2, 1), r
+    print("HTTP-only fixtures, project dependencies, teardown on failure and JSONC passed.")
+
+    presets = {}
+    for name, suffix in [("chromium", "BROWSER"), ("firefox", "FIREFOX"), ("webkit", "WEBKIT")]:
+        path = os.environ.get("CH_TEST_" + suffix)
+        if path:
+            presets[name] = {"browserName": name, "executable": path}
+    if not presets:
+        return
+    write("settings/browser.json", json.dumps({"presets": presets}))
+    write("pages/playwright.config.js", """import {defineConfig} from '@playwright/test'
+export default defineConfig({
+    workers:3,
+    use:{baseURL:""" + json.dumps(origin) + """,trace:'on',screenshot:'on',video:{mode:'on',size:{width:320,height:240}}},
+    projects:""" + json.dumps(list(presets)) + """.map(name=>({name,use:{
+        browserName:name,preset:name,viewport:{width:600,height:400},testIdAttribute:'tid'
+    }}))
+})""")
+    write("pages/example.spec.js", """import {test,expect} from 'playwright/test'
+let last
+test('page',async({browser,context,page,browserName},info)=>{
+    expect(browser.browserType().name()).toBe(browserName)
+    last=browser.id()
+    expect(page.context()).toBe(context)
+    await page.goto('/first')
+    await page.setContent('<button tid="a">Go</button>')
+    await expect(page.getByTestId('a')).toHaveText('Go')
+    expect(await page.evaluate(()=>innerWidth)).toBe(600)
+    const path=info.outputPath('nested','sample.png')
+    await page.screenshot({path})
+    await info.attach('sample',{path})
+    expect((await context.cookies()).length).toBeGreaterThan(0)
+})
+test('fresh',async({browser,context,page})=>{
+    expect(browser.id()).toBe(last)
+    expect(await context.cookies()).toHaveLength(0)
+    expect(page.url()).toBe('about:blank')
+})
+""")
+    r = run("pages", "--timeout=60000")
+    assert r["expected"] == 2 * len(presets), r
+    for test in r["tests"]:
+        files = {row["name"]: Path(row["path"]) for row in test["results"][0]["attachments"]}
+        assert files["screenshot"].read_bytes().startswith(b"\x89PNG")
+        with ZipFile(files["trace"]) as archive:
+            assert "trace.trace" in archive.namelist()
+        assert files["video"].read_bytes().startswith(b"\x1aE\xdf\xa3")
+    print("Shared browser, isolated context, automatic trace, screenshot and video passed for", list(presets))
+
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                check(Path(sys.argv[1]).resolve(), Path(folder), server)
+        finally:
+            server.shutdown()

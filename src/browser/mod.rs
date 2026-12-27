@@ -297,7 +297,7 @@ impl Pool {
 
     // The host pins the workspace for the connection. Session names,
     // interpreter arguments and page events cannot change its directory.
-    async fn workspace_call(
+    pub(crate) async fn workspace_call(
         &self,
         home: &Path,
         owner: &Controller,

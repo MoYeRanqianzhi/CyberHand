@@ -1,0 +1,266 @@
+// Test declarations are collected without opening a browser. The host
+// schedules groups of case IDs. Replaying the same declarations in a
+// fresh interpreter gives each worker its own lexical and fixture state.
+function __chSuite(api) {
+    const signal=command=>{
+        try{return tools.testRunner(command)}
+        catch(error){throw new Error(error.error??String(error))}
+    }
+    const list=value=>value===undefined?[]:Array.isArray(value)?value:[value]
+    const annotation=(type,description)=>({type,description})
+    function group(title,details,mode){
+        return {title,details,mode,use:{},modifiers:[],beforeAll:[],beforeEach:[],afterEach:[],afterAll:[]}
+    }
+    const root=group("",{})
+    const stack=[root],cases=[],titles=new Set()
+    let current,stepPath=[],stages=[],active,aborted
+    // Scope-private sentinels distinguish control flow from user errors
+    // even when the error has the same name as a modifier.
+    const skip={},skipStep={}
+    function here(){
+        if(!current)throw new Error("No running test")
+        return current
+    }
+    function collecting(){
+        if(active)throw new Error("Tests, fixtures and hooks must be declared before execution")
+        return stack.at(-1)
+    }
+    function modify(name,condition=true,description){
+        if(!condition)return
+        const options={name,condition,description}
+        if(!current){collecting().modifiers.push(options);return}
+        const info=here()
+        info.annotations.push(annotation(name,description))
+        if(name==="slow")info.setTimeout(info.timeout*3)
+        else if(name==="fail")info.expectedStatus="failed"
+        else {info.expectedStatus="skipped";throw skip}
+    }
+    function addCase(definitions,kind,title,...values){
+        collecting()
+        const fn=values.pop(),details=values[0]??{}
+        if(typeof title!=="string"||!title||typeof fn!=="function")throw new TypeError("Expected a test title and callback")
+        const path=[...stack.slice(1).map(g=>g.title).filter(Boolean),title]
+        const key=JSON.stringify(path)
+        if(titles.has(key))throw new Error("Duplicate test title "+path.join(" › "))
+        titles.add(key)
+        cases.push({id:cases.length,title,path,kind,fn,details,definitions,groups:[...stack],location:__chCallLocation()})
+    }
+    function describe(mode,kind,title,...values){
+        collecting()
+        if(typeof title==="function"){values=[title];title=""}
+        const fn=values.pop()
+        if(typeof title!=="string"||typeof fn!=="function")throw new Error("Expected a describe callback")
+        const g=group(title,values[0]??{},mode)
+        g.kind=kind
+        g.id=cases.length
+        stack.push(g)
+        try{
+            if(fn()?.then)throw new TypeError("Describe callbacks must be synchronous")
+        }finally{stack.pop()}
+    }
+    function configure(options){
+        const suite=collecting()
+        if(options.mode!==undefined && !["default","serial","parallel"].includes(options.mode))
+            throw new Error("Unknown describe mode")
+        for(const key of ["mode","retries","timeout"])if(options[key]!==undefined)suite[key]=options[key]
+    }
+    const describeApi=mode=>{
+        const fn=(...a)=>describe(mode,null,...a)
+        for(const kind of ["only","skip","fixme"])fn[kind]=(...a)=>describe(mode,kind,...a)
+        return fn
+    }
+    const describeRoot=Object.assign(describeApi(undefined),{
+        configure,serial:describeApi("serial"),parallel:describeApi("parallel")
+    })
+    function failure(e){
+        return {message:String(e?.message??e?.error??e).slice(0,4096),stack:String(e?.stack??"").slice(0,8192)}
+    }
+    async function step(title,fn,options={}){
+        const info=here()
+        const prefix=stepPath
+        const path=[...prefix,title]
+        const row={title,titlePath:path,location:options.location??__chCallLocation(),annotations:[],attachments:[]}
+        const handle={
+            titlePath:path,annotations:row.annotations,
+            async attach(name,data){row.attachments.push(await info.attach(name,data))},
+            skip(condition=true,description){
+                if(condition){row.annotations.push(annotation("skip",description));throw skipStep}
+            }
+        }
+        const start=Date.now()
+        info.steps.push(row)
+        stepPath=path
+        const deadline=options.timeout>0
+        if(deadline)signal({event:"step",timeout:options.timeout})
+        try{
+            const value=await fn(handle)
+            row.status="passed"
+            return value
+        }catch(e){
+            if(e===skipStep||e===skip)row.status="skipped"
+            else {row.status="failed";row.error=failure(e)}
+            if(e!==skipStep)throw e
+        }finally{
+            stepPath=prefix
+            row.duration=Date.now()-start
+            if(deadline)signal({event:"stepEnd"})
+        }
+    }
+    step.skip=(title,fn,options)=>step(title,s=>s.skip(),options)
+    function create(definitions){
+        const test=(...args)=>addCase(definitions,null,...args)
+        test._definitions=definitions
+        test.extend=fixtures=>create([...definitions,fixtures])
+        test.only=(...args)=>addCase(definitions,"only",...args)
+        for(const name of ["skip","fixme","fail","slow"]){
+            test[name]=(value,...rest)=>{
+                if(typeof value==="string" && typeof rest.at(-1)==="function")
+                    return addCase(definitions,name,value,...rest)
+                return modify(name,value,...rest)
+            }
+        }
+        test.fail.only=(title,...args)=>{
+            addCase(definitions,"fail",title,...args)
+            cases.at(-1).only=true
+        }
+        for(const hook of ["beforeAll","beforeEach","afterEach","afterAll"]){
+            test[hook]=(...args)=>{
+                const fn=args.at(-1)
+                if(typeof fn!=="function")throw new TypeError("Expected a hook function")
+                collecting()[hook].push({fn,title:args.length>1?args[0]:hook,definitions})
+            }
+        }
+        test.use=options=>Object.assign(collecting().use,options)
+        test.abort=message=>{here();aborted=new Error(message??"Test aborted");throw aborted}
+        test.setTimeout=timeout=>current?current.setTimeout(timeout):configure({timeout})
+        return Object.assign(test,{describe:describeRoot,info:here,step,expect:api.expect})
+    }
+    function metadata(item){
+        const row={id:item.id,path:item.path,location:item.location,only:!!item.only,tags:[],annotations:[]}
+        for(const entry of [...item.groups,item]){
+            if(entry.kind==="only")row.only=true
+            if(["skip","fixme"].includes(entry.kind))row.skip=entry.kind
+            row.tags.push(...list(entry.details.tag))
+            row.annotations.push(...list(entry.details.annotation))
+            if(entry.mode!==undefined){row.mode=entry.mode;row.suite=entry.id??0}
+            if(entry.retries!==undefined)row.retries=entry.retries
+            if(entry.timeout!==undefined)row.timeout=entry.timeout
+            for(const m of entry.modifiers??[])if(m.condition===true && ["skip","fixme"].includes(m.name))row.skip=m.name
+        }
+        for(const tag of row.tags)if(typeof tag!=="string"||!tag.startsWith("@"))throw new Error("Test tags must start with @")
+        for(const title of item.path)row.tags.push(...(title.match(/(?:^|\s)@\S+/g)??[]).map(s=>s.trim()))
+        return row
+    }
+    function makeInfo(item,options){
+        const info={...options,fn:item.fn,status:"passed",expectedStatus:"passed",errors:[],steps:[],attachments:[],
+            snapshotSuffix:"",duration:0}
+        const start=Date.now()
+        info.setTimeout=ms=>{
+            if(!Number.isSafeInteger(ms)||ms<0)throw new Error("Expected a nonnegative timeout in milliseconds")
+            signal({event:"timeout",timeout:ms})
+            info.timeout=ms
+        }
+        for(const key of ["skip","fixme","slow","fail"])info[key]=(...v)=>modify(key,...v)
+        info.attach=async(name,options)=>{
+            const {body,path,contentType}=options??{}
+            const attachment=signal({event:"attach",name,path,contentType,
+                text:typeof body==="string"?body:undefined,
+                base64:body instanceof Uint8Array?__chBase64(body):undefined})
+            info.attachments.push(attachment)
+            return attachment
+        }
+        info.outputPath=(...parts)=>signal({event:"outputPath",parts})
+        info.snapshotPath=(...parts)=>{
+            const options=typeof parts.at(-1)==="object"?parts.pop():{}
+            return signal({event:"snapshotPath",parts,suffix:info.snapshotSuffix,kind:options.kind})
+        }
+        info._record=e=>{
+            if(e===skip){if(!info.errors.length)info.status="skipped";return}
+            const err=failure(e)
+            info.error??=err
+            info.errors.push(err)
+            info.status="failed"
+        }
+        info._elapsed=()=>{info.duration=Date.now()-start}
+        return info
+    }
+    async function run(){
+        active=true
+        if(args.collect){
+            for(let i=0;i<cases.length;i+=32)signal({event:"collect",cases:cases.slice(i,i+32).map(metadata)})
+            return cases.length
+        }
+        const worker=__chFixtures(api,signal)
+        const selected=args.ids.map(id=>cases[id])
+        for(let index=0;index<selected.length;index++){
+            const item=selected[index]
+            if(!item)throw new Error("The test list changed between collection and execution")
+            const info=current=makeInfo(item,signal({event:"begin",id:item.id,path:item.path}))
+            api.expect._test(info)
+            aborted=undefined
+            const scope=worker.scope(item,info)
+            const entered=[]
+            async function hooks(suite,name,cleanup){
+                for(const hook of suite[name]){
+                    try{await scope.invoke(hook.fn,name.endsWith("All"),hook.definitions)}
+                    catch(e){
+                        if(!cleanup)throw e
+                        info._record(e)
+                    }
+                }
+            }
+            try{
+                for(const suite of item.groups)if(["skip","fixme"].includes(suite.kind))modify(suite.kind)
+                if(item.kind && item.kind!=="only")modify(item.kind)
+                for(const suite of item.groups){
+                    for(const m of suite.modifiers){
+                        const yes=typeof m.condition==="function"?await scope.invoke(m.condition):m.condition
+                        modify(m.name,yes,m.description)
+                    }
+                }
+                await scope.auto(true)
+                for(const suite of item.groups){
+                    if(stages.includes(suite))continue
+                    stages.push(suite)
+                    await hooks(suite,"beforeAll",false)
+                }
+                await scope.auto()
+                for(const suite of item.groups){
+                    entered.push(suite)
+                    await hooks(suite,"beforeEach",false)
+                }
+                await scope.invoke(item.fn)
+            }catch(e){info._record(e)}
+            if(aborted && !info.errors.length)info._record(aborted)
+            info._elapsed()
+            for(const suite of entered.reverse())await hooks(suite,"afterEach",true)
+            try{api.expect._finish(true)}catch(e){info._record(e)}
+            await scope.close()
+            const unexpected=()=>info.status!=="skipped" && info.status!==info.expectedStatus
+            const next=selected[index+1]
+            // A failure retires the worker. Unwind nested suites before
+            // the next attempt gets a new interpreter and browser.
+            while(stages.length && (unexpected()||!next?.groups.includes(stages.at(-1))))
+                await hooks(stages.pop(),"afterAll",true)
+            if(!next||unexpected())await worker.close(info)
+            try{api.expect._finish(true)}catch(e){info._record(e)}
+            info._elapsed()
+            const {status,expectedStatus,errors,steps,attachments,annotations}=info
+            current=undefined
+            signal({event:"end",status,expectedStatus,errors,steps,attachments,annotations})
+            if(unexpected())break
+        }
+        return null
+    }
+    function defineConfig(...parts){
+        const result={}
+        for(const part of parts){
+            const use={...result.use,...part.use}
+            Object.assign(result,part,{use})
+        }
+        return JSON.parse(JSON.stringify(result,(_,v)=>v instanceof RegExp?{$regex:v.source,flags:v.flags}:v))
+    }
+    const test=create([])
+    return {...api,test,defineConfig,run,mergeTests:(...tests)=>create(tests.flatMap(t=>t._definitions)),
+        mergeExpects:(...checks)=>checks.reduce((base,item)=>base.extend(item._matchers??{}),api.expect)}
+}

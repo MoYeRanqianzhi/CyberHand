@@ -72,6 +72,10 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 openh264 = "0.9.10"
+oxc_allocator = "0.159"
+oxc_ast = "0.159"
+oxc_parser = { version = "0.159", default-features = false }
+oxc_span = "0.159"
 psychoscript = { version = "0.10.3", default-features = false, features = ["compiler"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

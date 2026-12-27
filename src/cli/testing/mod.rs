@@ -1,0 +1,202 @@
+//! Test files register cases in a browser-free pass. The scheduler
+//! replays only selected groups in isolated interpreters. Rust owns
+//! timeouts and all resources, including during fixture teardown.
+mod config;
+mod discover;
+mod report;
+mod source;
+mod worker;
+
+use crate::script::{Event, Script};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::time::Instant;
+
+#[derive(clap::Args)]
+pub(super) struct Args {
+    /// File patterns, optionally followed by :line or :line:column.
+    filters: Vec<String>,
+    /// Test directory or JS, TS, JSON or JSONC configuration file.
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+    /// Restrict execution to projects. Wildcards are accepted.
+    #[arg(long,num_args=1..)]
+    project: Vec<String>,
+    /// Create a project for each selected engine without a project list.
+    #[arg(long,value_parser=["chromium","firefox","webkit","all"])]
+    browser: Option<String>,
+    /// Named browser launch settings from the host's private catalog.
+    #[arg(long)]
+    preset: Option<String>,
+    /// Collect and filter tests without running hooks, fixtures or cases.
+    #[arg(long)]
+    list: bool,
+    /// Run cases matching a title, file name, project or tag.
+    #[arg(short, long)]
+    grep: Option<String>,
+    /// Exclude cases matching a regular expression.
+    #[arg(short = 'G', long)]
+    grep_invert: Option<String>,
+    /// Include tests and suites named in a text file.
+    #[arg(long)]
+    test_list: Option<PathBuf>,
+    /// Exclude tests and suites named in a text file.
+    #[arg(long)]
+    test_list_invert: Option<PathBuf>,
+    /// Number of concurrent workers or percentage of logical cores.
+    #[arg(short = 'j', long)]
+    workers: Option<String>,
+    /// Allow independent tests from a single file to run in parallel.
+    #[arg(long)]
+    fully_parallel: bool,
+    /// Run each case this many times.
+    #[arg(long)]
+    repeat_each: Option<usize>,
+    /// Retry an unexpected outcome in a fresh worker.
+    #[arg(long)]
+    retries: Option<usize>,
+    /// Run just one partition, for example 2/3.
+    #[arg(long)]
+    shard: Option<String>,
+    /// Randomize group order. Supply a seed for a reproducible order.
+    #[arg(long,num_args=0..=1,default_missing_value="random")]
+    shuffle: Option<String>,
+    /// Stop after this many unexpected failures (0 disables the limit).
+    #[arg(long)]
+    max_failures: Option<usize>,
+    /// Stop after the first failure.
+    #[arg(short = 'x')]
+    fail_fast: bool,
+    /// Fail collection if a test or suite uses .only.
+    #[arg(long)]
+    forbid_only: bool,
+    /// Return a failure when a retry passes an initially failing case.
+    #[arg(long)]
+    fail_on_flaky_tests: bool,
+    /// Succeed when filters select no tests.
+    #[arg(long)]
+    pass_with_no_tests: bool,
+    /// Do not automatically include dependency and teardown projects.
+    #[arg(long)]
+    no_deps: bool,
+    /// Run only failures from the last completed invocation.
+    #[arg(long)]
+    last_failed: bool,
+    /// Path to the last-run index inside the project.
+    #[arg(long)]
+    last_failed_file: Option<PathBuf>,
+    /// Test timeout in milliseconds. Zero disables it.
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// Suite timeout in milliseconds. Zero disables it.
+    #[arg(long)]
+    global_timeout: Option<u64>,
+    /// Show browser windows.
+    #[arg(long)]
+    headed: bool,
+    /// Use one visible worker without a test timeout and stop at the first failure.
+    #[arg(long)]
+    debug: bool,
+    /// Browser tracing mode.
+    #[arg(long)]
+    trace: Option<String>,
+    /// Skip screenshot and snapshot comparisons.
+    #[arg(long)]
+    ignore_snapshots: bool,
+    /// Directory for test artifacts inside the configuration root.
+    #[arg(long)]
+    output: Option<PathBuf>,
+    /// Comma-separated reporters, for example json,html,junit.
+    #[arg(long, value_delimiter = ',')]
+    reporter: Vec<String>,
+    /// Include additional reporters alongside configured ones.
+    #[arg(long, value_delimiter = ',')]
+    add_reporter: Vec<String>,
+    /// Omit per-test progress lines.
+    #[arg(long)]
+    quiet: bool,
+}
+
+fn script(path: &Path, code: String, args: Value) -> Result<Script> {
+    Script::named(
+        code,
+        args,
+        vec!["browser", "testRunner"],
+        0,
+        Some(path.to_str().context("invalid test file name")?),
+    )
+}
+
+// Collection and configuration are pure. Refuse browser work before
+// dispatch, including operations that might otherwise open a local file.
+async fn collect(path: &Path, code: String, config: bool) -> Result<Value> {
+    let mut script = script(path, code, json!({"collect":true}))?;
+    let mut cases = vec![];
+    let run = async {
+        loop {
+            match script.next().await {
+                Event::Done(result) => {
+                    let value = result?;
+                    if config {
+                        ensure!(
+                            value.is_object(),
+                            "expected export default defineConfig(...)"
+                        );
+                        return Ok(value);
+                    }
+                    ensure!(
+                        value.as_u64() == Some(cases.len() as u64),
+                        "inconsistent test count"
+                    );
+                    return Ok(Value::Array(cases));
+                }
+                Event::Call(mut call) => {
+                    ensure!(
+                        !config && call.name == "testRunner" && call.args["event"] == "collect",
+                        "test collection and configuration cannot perform external operations"
+                    );
+                    let batch = call.args["cases"]
+                        .as_array_mut()
+                        .context("invalid test declarations")?;
+                    ensure!(
+                        cases.len() + batch.len() <= 10000,
+                        "too many tests in a single file"
+                    );
+                    cases.append(batch);
+                    let _ = call.reply.send(Ok(Value::Null));
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .context("test collection timed out")?
+}
+
+impl Args {
+    pub async fn execute(self, home: PathBuf, out: &mut Value) -> Result<()> {
+        *out = json!({});
+        let start = Instant::now();
+        let options = config::Options::load(&self, home).await?;
+        let plan = discover::plan(&self, &options).await?;
+        let count = plan.iter().map(|group| group.cases.len()).sum::<usize>();
+        if count == 0 && !self.pass_with_no_tests && options.shard.is_none() && !self.last_failed {
+            bail!("no tests found")
+        }
+        if self.list {
+            let cases = plan
+                .iter()
+                .flat_map(|group| group.cases.iter().map(|case| group.describe(case)))
+                .collect::<Vec<_>>();
+            *out = json!({"status":"ok","total":count,"tests":cases,"seed":options.seed});
+            return Ok(());
+        }
+        let results = worker::run(&options, plan, start).await?;
+        *out = report::finish(&options, results, start.elapsed())?;
+        Ok(())
+    }
+}

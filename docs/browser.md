@@ -376,6 +376,56 @@ expect(await cart.screenshot()).toMatchSnapshot("device.png")
 
 `toHaveScreenshot` 默认隐藏光标、禁用动画并按 CSS 像素截图。它等待两次连续的观察稳定后比较 PNG 或无损 WebP，还可指定 `stylePath`。`toMatchSnapshot` 同步比较字符串或字节，不重新截图。图像阈值 `threshold` 默认为 0.2，取值 0 到 1。只要尺寸不同就会失败。默认不允许有差异像素，同时设置数量和比例时必须两项都满足。Rust 可用 `PixelTolerance::compare` 直接比较两份编码图像。
 
+## 运行测试
+
+在项目根目录运行 `ch test`。下面的用例可以保存为 `form.spec.ts`。它只用到本地页面和内置断言。
+
+```ts
+import { test, expect } from '@playwright/test'
+
+test('填写姓名', { tag: '@form' }, async ({ page }, info) => {
+  await page.setContent('<label>姓名<input></label>')
+  const field = page.getByLabel('姓名')
+  await test.step('输入', async () => {
+    await field.fill('小林')
+    await expect(field).toHaveValue('小林')
+  })
+  await page.screenshot({ path: info.outputPath('form.png') })
+})
+```
+
+```sh
+ch test --list
+ch test form.spec.ts --grep @form --workers 2 --retries 1
+ch test --browser all --trace retain-on-failure --reporter html,junit
+ch test --last-failed
+```
+
+默认收集 `*.spec.js`、`*.test.ts` 等 JS、TS 文件，也识别 `.mjs`、`.cjs`、`.mts` 和 `.cts`。可用 `文件名:行号`、`--grep-invert`、`--test-list` 和 `--project` 筛选。用 `--fully-parallel` 拆开独立用例，`--repeat-each 2` 重复运行，`--shard 1/3` 选择第一片。显式串行组保持顺序，失败时在新 Worker 中从组首重试。普通用例失败时只重试该用例。每个 Worker 拥有独立解释器和浏览器控制者。
+
+可用 `-c` 指定目录或配置文件。自动查找时优先使用 `cyberhand.config.*`，其次使用 `playwright.config.*`，支持 JS、TS、JSON 和 JSONC。为不同引擎配置[命名预设](#复用设置和初始登录态)后，可以使用下面的配置。
+
+```ts
+import { defineConfig } from 'cyberhand/test'
+
+export default defineConfig({
+  testDir: './tests',
+  workers: 2,
+  use: { screenshot: 'only-on-failure', trace: 'on-first-retry' },
+  retries: 1,
+  projects: [
+    { name: 'desktop', use: { browserName: 'chromium', preset: 'desktop' } },
+    { name: 'gecko', use: { browserName: 'firefox', preset: 'gecko' } }
+  ]
+})
+```
+
+首个参数解构声明所需的夹具。只用 `request` 的测试无需安装浏览器。浏览器由 Worker 共享，`context`、`page` 和独立的 `request` 随用例释放。用 `test.extend()` 定义夹具，`await use(value)` 前面准备资源，后面释放资源。依赖按逆序释放。可在 `beforeAll` 和 `afterAll` 中使用 Worker 夹具。项目可以用 `dependencies` 指定前置项目，用 `teardown` 指定清理项目。
+
+配置目录也是文件操作的授权范围，请只运行可信的项目。脚本可访问网络并操作浏览器。收集时禁止外部操作。内置解释器支持可擦除类型的 TypeScript，识别 `@playwright/test`、`playwright/test`、`playwright` 和 `cyberhand/test` 的内置导入，不提供 Node.js 环境或任意 npm 包。自定义浏览器路径放在宿主预设中。测试和配置文件各限 128 KiB。
+
+标准输出是一条 JSON 回执。每个用例的 `results` 保留历次尝试、步骤、错误、耗时和附件。重试成功标记为 `flaky`，需要严格检查时加 `--fail-on-flaky-tests`。报告及附件写入 `test-results` 下独立的运行目录，路径见 `reports` 和 `attachments`。截图、录像、源码和网络追踪可能含敏感信息。文件快照默认在测试文件旁的 `文件名-snapshots` 目录，首次生成基线仍会报告失败，审核后再执行。硬超时会中止解释器并关闭其浏览器，未执行的 JS 清理代码不会继续运行。
+
 ## 脚本断言
 
 `ch run`、`browser run-code` 和 Harness 可以使用 `expect`。普通值同步检查，页面、定位器、请求结果、Promise 和轮询断言需要 `await`。

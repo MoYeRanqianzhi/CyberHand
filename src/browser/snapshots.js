@@ -22,10 +22,10 @@ function __chSnapshots(host,delay){
         const update=opts.updateSnapshots??"missing"
         if(!["missing","none"].includes(update))throw new TypeError("updateSnapshots must be missing or none")
         // An invalid option does not consume the next generated name.
-        if(name===undefined)name="snapshot-"+(++index)+extension
+        if(name===undefined)name=(opts.autoName??"snapshot")+"-"+(++index)+extension
         if(!name || typeof name!=="string")throw new TypeError("Expected a snapshot name")
         if(opts.snapshotDir)name=opts.snapshotDir+"/"+name
-        const request={name,update,tolerance:{threshold,maxDiffPixels,maxDiffPixelRatio}}
+        const request={name,update,suffix:opts.suffix,tolerance:{threshold,maxDiffPixels,maxDiffPixelRatio}}
         return {opts,request}
     }
     function compare(request){
@@ -49,7 +49,16 @@ function __chSnapshots(host,delay){
         return text
     }
     return function attach(actual,result,verify,negated,settings,retry){
-        const defaults=key=>({snapshotDir:settings.snapshotDir,updateSnapshots:settings.updateSnapshots,...settings[key]})
+        const defaults=key=>({snapshotDir:settings.snapshotDir,updateSnapshots:settings.updateSnapshots,
+            suffix:settings._case?.snapshotSuffix,autoName:settings._case?._snapshotName,...settings[key]})
+        if(settings._case?.project.ignoreSnapshots){
+            result.toMatchSnapshot=()=>{}
+            if(!(actual instanceof Promise)&&actual?._run){
+                result.toHaveScreenshot=async()=>{}
+                result.toMatchAriaSnapshot=async()=>{}
+            }
+            return
+        }
         function check(matcher,request,row){
             const success=row.missing || row.stable===false ? negated : row.pass
             verify(success,matcher,()=>detail(request.name,row))

@@ -1,0 +1,475 @@
+//! A slot is stable across retries. A worker, its interpreter, browser
+//! pool and controller are retired together on any unexpected outcome.
+//! All futures run on the CLI thread, including cancellation cleanup.
+use super::{
+    config::{Options, number},
+    discover::{Case, Group},
+    report::{Paths, Results},
+    script,
+};
+use crate::{
+    browser::{Controller, Pool, command},
+    script::{Event, Script},
+};
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use serde_json::{Value, json};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{sync::Notify, time::Instant};
+
+fn deadline(start: Instant, millis: u64) -> Option<Instant> {
+    (millis != 0).then(|| start + Duration::from_millis(millis))
+}
+
+struct Run<'a> {
+    options: &'a Options,
+    base: PathBuf,
+    next: Cell<usize>,
+    failures: Cell<usize>,
+    stop: Notify,
+    global: Option<Instant>,
+    timed_out: Cell<bool>,
+}
+
+impl Run<'_> {
+    fn stopped(&self) -> bool {
+        if self.global.is_some_and(|time| time <= Instant::now()) {
+            self.timed_out.set(true)
+        }
+        self.timed_out.get()
+            || self.options.max_failures != 0 && self.failures.get() >= self.options.max_failures
+    }
+    fn failure(&self) {
+        self.failures.set(self.failures.get() + 1);
+        if self.stopped() {
+            self.stop.notify_waiters()
+        }
+    }
+}
+
+struct Active {
+    start: Instant,
+    timeout: u64,
+    steps: Vec<Instant>,
+    paths: Paths,
+}
+
+struct Worker<'a> {
+    run: &'a Run<'a>,
+    group: &'a Group,
+    cases: &'a [Case],
+    index: usize,
+    slot: usize,
+    retry: usize,
+    current: Option<Active>,
+    rows: Vec<Value>,
+}
+
+fn unexpected(row: &Value) -> bool {
+    row["status"] != "skipped" && row["status"] != row["expectedStatus"]
+}
+
+impl Worker<'_> {
+    fn begin(&mut self, p: &Value) -> Result<Value> {
+        // A fresh worker may finish a retry and then continue the file.
+        // Only serial suites repeat every case at the same retry index.
+        ensure!(self.current.is_none(), "overlapping test cases");
+        let case = self
+            .cases
+            .get(self.rows.len())
+            .context("unexpected test case")?;
+        if !self.rows.is_empty()
+            && (case.serial().is_none() || case.serial() != self.cases[0].serial())
+        {
+            self.retry = 0;
+        }
+        ensure!(
+            p["id"] == case.id() && p["path"] == json!(case.path()),
+            "test list changed after collection"
+        );
+        let options = self.run.options;
+        let paths = Paths::new(options, &self.run.base, self.group, case, self.retry)?;
+        let mut info = self.group.describe(case);
+        info["project"] = options.projects[self.group.project].settings.clone();
+        info["config"] = options.config.clone();
+        info["workerIndex"] = json!(self.index);
+        info["parallelIndex"] = json!(self.slot);
+        info["retry"] = json!(self.retry);
+        info["outputDir"] = json!(options.root.join(&paths.output));
+        info["snapshotDir"] = json!(options.root.join(&paths.snapshot));
+        info["_snapshotName"] = json!(paths.automatic);
+        self.current = Some(Active {
+            start: Instant::now(),
+            timeout: case.timeout,
+            steps: vec![],
+            paths,
+        });
+        Ok(info)
+    }
+    fn finish(&mut self, mut row: Value) -> Result<()> {
+        let active = self.current.take().context("no active test")?;
+        row["duration"] = json!(active.start.elapsed().as_millis());
+        row["workerIndex"] = json!(self.index);
+        row["parallelIndex"] = json!(self.slot);
+        row["retry"] = json!(self.retry);
+        self.rows.push(row);
+        Ok(())
+    }
+    fn control(&mut self, mut p: Value) -> Result<Value> {
+        let event = p["event"].as_str().context("missing test event")?;
+        if event == "begin" {
+            return self.begin(&p);
+        }
+        let current = self.current.as_mut().context("no running test")?;
+        match event {
+            "dependencies" => {
+                return Ok(json!(super::source::dependencies(
+                    p["source"].as_str().context("missing callback")?
+                )?));
+            }
+            "timeout" => current.timeout = number(&p, "timeout", 0)?,
+            "step" => current
+                .steps
+                .push(Instant::now() + Duration::from_millis(number(&p, "timeout", 0)?)),
+            "stepEnd" => {
+                current.steps.pop().context("no timed step")?;
+            }
+            "attach" | "outputPath" | "snapshotPath" => {
+                return current.paths.handle(&self.run.options.root, &p);
+            }
+            "end" => {
+                ensure!(
+                    matches!(p["status"].as_str(), Some("passed" | "failed" | "skipped"))
+                        && matches!(
+                            p["expectedStatus"].as_str(),
+                            Some("passed" | "failed" | "skipped")
+                        ),
+                    "invalid test status"
+                );
+                p.as_object_mut().unwrap().remove("event");
+                self.finish(p)?;
+            }
+            _ => bail!("unknown test event"),
+        }
+        Ok(Value::Null)
+    }
+    async fn browser(&self, pool: &Pool, owner: &Controller, mut p: Value) -> Result<Value> {
+        let current = self
+            .current
+            .as_ref()
+            .context("browser operation outside a test")?;
+        let options = self.run.options;
+        if p["action"] == "compare-snapshot" {
+            let name = p["name"].as_str().context("expected a snapshot name")?;
+            p["name"] = json!(
+                current
+                    .paths
+                    .snapshot_path(Path::new(name), p["suffix"].as_str().unwrap_or(""))?
+            );
+        }
+        let bytes = command::return_contents(&p);
+        let value = pool
+            .workspace_call(&options.home, owner, Some(&options.root), p)
+            .await?;
+        ensure!(
+            command::within_result_limit(&value, bytes),
+            "narrow the result of the browser command"
+        );
+        Ok(value)
+    }
+    async fn drive(&mut self, pool: &Pool, owner: &Controller, mut script: Script) -> Result<()> {
+        let mut idle = Instant::now() + Duration::from_secs(30);
+        loop {
+            let local = self.current.as_ref().map_or(Some(idle), |case| {
+                deadline(case.start, case.timeout)
+                    .into_iter()
+                    .chain(case.steps.iter().copied())
+                    .min()
+            });
+            let end = local.into_iter().chain(self.run.global).min();
+            let stop = async {
+                if let Some(time) = end {
+                    tokio::time::sleep_until(time).await
+                } else {
+                    std::future::pending::<()>().await
+                }
+            };
+            let run = self.run;
+            ensure!(!run.stopped(), "test run stopped");
+            let next = async {
+                match script.next().await {
+                    Event::Done(result) => {
+                        result?;
+                        ensure!(
+                            self.current.is_none()
+                                && (self.rows.len() == self.cases.len()
+                                    || self.rows.last().is_some_and(unexpected)),
+                            "test worker exited before reporting all results"
+                        );
+                        return Ok(true);
+                    }
+                    Event::Call(call) => {
+                        let answer = if call.name == "browser" {
+                            Box::pin(self.browser(pool, owner, call.args)).await
+                        } else {
+                            self.control(call.args)
+                        };
+                        let _ = call
+                            .reply
+                            .send(answer.map_err(|e| json!({"error":format!("{e:#}")})));
+                    }
+                }
+                Ok(false)
+            };
+            tokio::select! {
+                biased;
+                _=run.stop.notified()=>bail!("test run stopped"),
+                _=stop=>bail!("test or step timed out"),
+                result=next=>if result?{return Ok(())}
+            }
+            if self.current.is_some() {
+                idle = Instant::now() + Duration::from_secs(30)
+            }
+        }
+    }
+    async fn execute(mut self) -> Result<Vec<Value>> {
+        let pool = Pool::default();
+        let owner = Controller::new("test", &uuid::Uuid::new_v4().to_string());
+        let ids = self.cases.iter().map(Case::id).collect::<Vec<_>>();
+        let program = script(
+            &self.group.file,
+            (*self.group.code).clone(),
+            json!({"ids":ids}),
+        )?;
+        let result = Box::pin(self.drive(&pool, &owner, program)).await;
+        pool.release_all(&owner).await;
+        let closed = Box::pin(pool.close(&owner)).await;
+        if let Err(error) = result.and(closed) {
+            // A deadline also interrupts a browser call or a non-yielding
+            // script. A new interpreter handles any remaining tests.
+            let message = format!("{error:#}");
+            let status = if self.run.stopped() {
+                "interrupted"
+            } else if message == "test or step timed out" {
+                "timedOut"
+            } else {
+                "failed"
+            };
+            let issue = json!({"message":message});
+            if self.current.is_some() {
+                self.finish(json!({"status":status,"expectedStatus":"passed","errors":[issue]}))?;
+            } else if let Some(last) = self.rows.last_mut() {
+                last["status"] = json!(status);
+                last["expectedStatus"] = json!("passed");
+                last["errors"] = json!([issue]);
+            } else {
+                self.rows.push(json!({"status":status,"expectedStatus":"passed","errors":[issue],"workerIndex":self.index,
+                    "parallelIndex":self.slot,"retry":self.retry,"duration":0}));
+            }
+        }
+        ensure!(!self.rows.is_empty(), "worker returned no results");
+        Ok(self.rows)
+    }
+}
+
+fn outcome(attempts: &[Value]) -> &'static str {
+    let Some(last) = attempts.last() else {
+        return "skipped";
+    };
+    if matches!(last["status"].as_str(), Some("skipped" | "interrupted")) {
+        return "skipped";
+    }
+    if unexpected(last) {
+        return "unexpected";
+    }
+    if attempts.iter().any(unexpected) {
+        "flaky"
+    } else {
+        "expected"
+    }
+}
+
+fn describe(group: &Group, attempts: Vec<Vec<Value>>) -> Vec<Value> {
+    group
+        .cases
+        .iter()
+        .zip(attempts)
+        .map(|(case, rows)| {
+            let mut item = group.describe(case);
+            item["outcome"] = json!(outcome(&rows));
+            item["results"] = Value::Array(rows);
+            item
+        })
+        .collect()
+}
+
+async fn execute(run: &Run<'_>, group: &Group, slot: usize) -> Result<Vec<Value>> {
+    let mut attempts = vec![vec![]; group.cases.len()];
+    let mut offset = 0;
+    let mut retry = 0;
+    while offset < group.cases.len() && !run.stopped() {
+        if group.cases[offset].skip().is_some() {
+            attempts[offset].push(
+                json!({"status":"skipped","expectedStatus":"skipped","retry":retry,"duration":0}),
+            );
+            offset += 1;
+            continue;
+        }
+        let index = run.next.get();
+        run.next.set(index + 1);
+        let remaining = &group.cases[offset..];
+        let worker = Worker {
+            run,
+            group,
+            cases: remaining,
+            index,
+            slot,
+            retry,
+            current: None,
+            rows: vec![],
+        };
+        let rows = Box::pin(worker.execute()).await?;
+        let failed = rows.last().is_some_and(unexpected);
+        for row in rows {
+            attempts[offset].push(row);
+            offset += 1;
+        }
+        if !failed || run.stopped() {
+            continue;
+        }
+        let failure = offset - 1;
+        let limit = group.cases[failure].retries;
+        let serial = group.cases[failure].serial();
+        retry = attempts[failure]
+            .last()
+            .and_then(|row| row["retry"].as_u64())
+            .unwrap_or(0) as usize;
+        if retry < limit {
+            retry += 1;
+            offset = failure;
+            while serial.is_some() && offset > 0 && group.cases[offset - 1].serial() == serial {
+                offset -= 1;
+            }
+        } else {
+            run.failure();
+            while serial.is_some()
+                && offset < group.cases.len()
+                && group.cases[offset].serial() == serial
+            {
+                offset += 1;
+            }
+            retry = 0;
+        }
+    }
+    Ok(describe(group, attempts))
+}
+
+fn progress(options: &Options, tests: &[Value]) {
+    if options.quiet {
+        return;
+    }
+    for reporter in &options.reporters {
+        if !matches!(reporter.as_str(), "dot" | "line" | "list" | "failures") {
+            continue;
+        }
+        for test in tests {
+            let status = test["outcome"].as_str().unwrap();
+            if reporter == "dot" {
+                eprint!(
+                    "{}",
+                    match status {
+                        "expected" => ".",
+                        "flaky" => "±",
+                        "skipped" => "°",
+                        _ => "F",
+                    }
+                );
+            } else if reporter != "failures" || status == "unexpected" {
+                eprintln!("[{}] {} {}", test["project"], status, test["titlePath"]);
+            }
+        }
+    }
+}
+
+pub(super) async fn run(options: &Options, groups: Vec<Group>, start: Instant) -> Result<Results> {
+    let run = Run {
+        options,
+        base: options
+            .output
+            .join(uuid::Uuid::new_v4().simple().to_string()),
+        next: Cell::new(0),
+        failures: Cell::new(0),
+        stop: Notify::new(),
+        global: deadline(start, options.global_timeout),
+        timed_out: Cell::new(false),
+    };
+    let mut pending = (0..groups.len()).collect::<BTreeSet<_>>();
+    let mut results = BTreeMap::new();
+    let mut available = (0..options.workers).collect::<BTreeSet<_>>();
+    let mut active = vec![0usize; options.projects.len()];
+    let mut remaining = active.clone();
+    let mut failed = vec![false; active.len()];
+    for group in &groups {
+        remaining[group.project] += 1
+    }
+    let mut running = FuturesUnordered::new();
+    // Allocate actual free slots rather than deriving indices from queue
+    // positions. Two overlapping groups can never share a parallelIndex.
+    while !pending.is_empty() || !running.is_empty() {
+        while !available.is_empty() {
+            let Some(&index) = pending.iter().find(|&&idx| {
+                let id = groups[idx].project;
+                let project = &options.projects[id];
+                active[id] < project.workers
+                    && project.dependencies.iter().all(|&dep| remaining[dep] == 0)
+            }) else {
+                break;
+            };
+            pending.remove(&index);
+            let group = &groups[index];
+            let id = group.project;
+            let project = &options.projects[id];
+            if run.stopped()
+                || !project.teardown && project.dependencies.iter().any(|&dep| failed[dep])
+            {
+                failed[id] = true;
+                remaining[id] -= 1;
+                results.insert(index, describe(group, vec![vec![]; group.cases.len()]));
+                continue;
+            }
+            let slot = available.pop_first().unwrap();
+            active[id] += 1;
+            let shared = &run;
+            running.push(async move { (index, slot, execute(shared, group, slot).await) });
+        }
+        if running.is_empty() {
+            ensure!(pending.is_empty(), "circular project execution order");
+            break;
+        }
+        let (index, slot, output) = running.next().await.unwrap();
+        let output = output?;
+        progress(options, &output);
+        let id = groups[index].project;
+        available.insert(slot);
+        active[id] -= 1;
+        remaining[id] -= 1;
+        failed[id] |= output.iter().any(|row| {
+            row["outcome"] == "unexpected" || options.fail_flaky && row["outcome"] == "flaky"
+        });
+        results.insert(index, output);
+    }
+    if !options.quiet && options.reporters.iter().any(|v| v == "dot") {
+        eprintln!()
+    }
+    drop(running);
+    Ok(Results {
+        base: run.base,
+        tests: results.into_values().flatten().collect(),
+        timed_out: run.timed_out.get(),
+    })
+}

@@ -17,6 +17,12 @@ pub(crate) const SOURCE_BYTES: usize = 128 << 10;
 const CALLS: usize = 4096;
 pub(crate) const PENDING: usize = 64;
 const WORKFLOW: &str = include_str!("workflow.js");
+const SUITE: &str = concat!(
+    include_str!("cli/testing/suite.js"),
+    "\n",
+    include_str!("cli/testing/fixtures.js"),
+);
+const SUITE_PRELUDE: &str = "const __chTestAPI=__chSuite({browser,request,chromium,firefox,webkit,expect,selectors,devices,errors});const {test,mergeTests,mergeExpects,defineConfig}=__chTestAPI;";
 const LOCATOR_TEXT: &str = cyberhand_computer_use::browser::Locator::JAVASCRIPT_FORMATTER;
 const BROWSER: &str = concat!(
     include_str!("browser/api.js"),
@@ -41,7 +47,7 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/websocket.js"),
 );
-const PRELUDE: &str = "const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices,errors}=__browserAPI(tools.browser);const AbortController=class{constructor(){__chAbortController(this)}};try{\n";
+const PRELUDE: &str = "const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices,errors}=__browserAPI(tools.browser);const AbortController=class{constructor(){__chAbortController(this)}};";
 
 /// Workflow identity is captured in Rust closures, never read from JS
 /// arguments. A retained method cannot reopen a finished group.
@@ -321,7 +327,7 @@ impl Budget {
                     .map(HostValue::from_json)
                     .map_err(HostValue::from_json)
             };
-            if snapshot {
+            if snapshot || name == "testRunner" {
                 Returned::Block(Box::pin(reply))
             } else {
                 Returned::Pending(Box::pin(reply))
@@ -428,14 +434,31 @@ impl Script {
         let functions = budget.clone();
         let lines = code.lines().count() as u32;
         let browser = tools.contains(&"browser");
+        let testing = tools.contains(&"testRunner");
+        let typescript = testing
+            && file.is_some_and(|name| {
+                name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".cts")
+            });
         if browser {
             // Keep the library outside the user's lexical block. A script
             // can shadow page or browser with a handle to another session.
+            code.insert_str(0, "try{\n");
+            if testing {
+                // Keep the registration library outside the user block.
+                // The one-line prefix preserves the browser call sites
+                // used by traces, test selection and debugger breakpoints.
+                code.insert_str(0, SUITE_PRELUDE);
+                code.push_str("\n;return await __chTestAPI.run()\n");
+            }
             code.insert_str(0, PRELUDE);
             code.push_str("\n}finally{expect._finish()}\n");
             code.push_str(BROWSER);
             code.push('\n');
             code.push_str(LOCATOR_TEXT);
+            if testing {
+                code.push('\n');
+                code.push_str(SUITE);
+            }
         }
         if slots > 0 {
             // The helper is a hoisted declaration. Appending it leaves
@@ -454,7 +477,7 @@ impl Script {
                         + BROWSER.len()
                         + LOCATOR_TEXT.len()
                         + PRELUDE.len()
-                        + 32,
+                        + if testing {SUITE_PRELUDE.len()+SUITE.len()+128} else {32},
                 ),
                 max_heap_bytes: Some(32 << 20),
                 max_output_bytes: Some(4096),
@@ -579,7 +602,10 @@ impl Script {
             });
         let running = Box::pin(async move {
             let output = runtime
-                .execute_async(code.as_str(), &ProgramOptions::default())
+                .execute_async(
+                    code.as_str(),
+                    &ProgramOptions::default().typescript(typescript),
+                )
                 .await?;
             let value = output.json().map_err(|error| {
                 let site = error

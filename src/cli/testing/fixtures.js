@@ -1,0 +1,233 @@
+// Fixture descriptors keep their identity across tests. Each invocation
+// has its own test cache and reads only the worker fixtures it needs.
+// A suspended use() holds the fixture's lexical state until teardown.
+function __chFixtures(api,signal){
+    const workers=new Map(),cleanup=[],params=new Map(),layers=new Map()
+    const system={}
+    const optionNames=["acceptDownloads","baseURL","bypassCSP","clientCertificates","colorScheme","contrast",
+        "deviceScaleFactor","extraHTTPHeaders","forcedColors","geolocation","hasTouch","httpCredentials",
+        "ignoreHTTPSErrors","isMobile","javaScriptEnabled","locale","offline","permissions","proxy",
+        "reducedMotion","screen","serviceWorkers","storageState","timezoneId","userAgent","viewport"]
+    const workerOptions=["browserName","defaultBrowserType","headless","channel","launchOptions","connectOptions","preset"]
+    function dependencies(fn){
+        if(!params.has(fn))params.set(fn,signal({event:"dependencies",source:String(fn)}))
+        return params.get(fn)
+    }
+    function describe(layer){
+        if(layers.has(layer))return layers.get(layer)
+        const entries=new Map()
+        for(const [name,input] of Object.entries(layer)){
+            const pair=Array.isArray(input)&&input.length===2&&input[1]!==null&&typeof input[1]==="object"&&
+                ["scope","auto","option","timeout","title","box"].some(k=>Object.hasOwn(input[1],k))
+            const [value,options]=pair?input:[input,{}]
+            if(options.scope!==undefined && !["worker","test"].includes(options.scope))throw new Error("Invalid fixture scope for "+name)
+            entries.set(name,{value,options})
+        }
+        layers.set(layer,entries)
+        return entries
+    }
+    async function unwind(stack,info){
+        while(stack.length){
+            try{await stack.pop()()}catch(error){info._record(error)}
+        }
+    }
+    function scope(item,info){
+        const tests=new Map(),teardown=[]
+        const {config,project,parallelIndex,workerIndex}=info
+        const workerInfo={config,project,parallelIndex,workerIndex}
+        const options=Object.assign({},project.use,...item.groups.map(g=>g.use))
+        function capture(value,name){
+            const {mode,...settings}=typeof value==="string"?{mode:value}:value
+            const {retry}=info
+            const failed=()=>info.status!=="skipped"&&info.status!==info.expectedStatus
+            const keep=()=>{
+                if(mode==="on"||mode==="on-first-retry"||mode==="on-all-retries")return true
+                if(mode==="retain-on-failure-and-retries"&&retry>0)return true
+                return failed() && (!mode.includes("first")||retry===0)
+            }
+            if(!["on","off","on-first-retry","on-all-retries","retain-on-failure","retain-on-first-failure",
+                "retain-on-failure-and-retries","only-on-failure","on-first-failure"].includes(mode))
+                throw new Error("Unknown "+name+" mode")
+            if(mode==="off"||mode==="on-first-retry"&&retry!==1||mode==="on-all-retries"&&retry===0||
+                mode==="retain-on-first-failure"&&retry!==0)return
+            return {settings,keep}
+        }
+        // Write artifacts directly through the workspace bridge. Passing
+        // recordings back through JavaScript would duplicate large files
+        // and exceed the interpreter's bounded message size.
+        async function artifact(name,filename,contentType,save){
+            const path=info.outputPath(filename)
+            await save(path)
+            info.attachments.push({name,path,contentType})
+        }
+        async function tracing(owner,value,prefix){
+            const trace=capture(value,"trace")
+            if(!trace)return
+            const {screenshots=true,snapshots=true,sources=true}=trace.settings
+            await owner.tracing.start({title:info.title,screenshots,snapshots,sources})
+            teardown.push(async()=>{
+                if(owner.isClosed?.())return
+                if(trace.keep())await artifact("trace",prefix+"trace.zip","application/zip",path=>owner.tracing.stop({path}))
+                else await owner.tracing.stop()
+            })
+        }
+        const read=(keys,source)=>{
+            const values={}
+            for(const key of keys)if(source[key]!==undefined)values[key]=source[key]
+            return values
+        }
+        const defaults={browserName:options.defaultBrowserType??"chromium",defaultBrowserType:"chromium",
+            headless:true,launchOptions:{},contextOptions:{},actionTimeout:0,navigationTimeout:0,testIdAttribute:"data-testid",
+            trace:"off",video:"off",screenshot:"off"}
+        function registrations(definitions){
+            const map=new Map()
+            function add(name,entry,worker){
+                const previous=map.get(name)
+                const scope=entry.options.scope
+                if(previous && scope!==undefined && previous.worker!==(scope==="worker"))
+                    throw new Error("Cannot change fixture scope for "+name)
+                map.set(name,{name,entry,previous,worker:scope===undefined?(previous?.worker??worker):scope==="worker"})
+            }
+            for(const name of [...optionNames,...workerOptions,...Object.keys(defaults),"playwright","browser","context","request","page"]){
+                if(map.has(name))continue
+                system[name]??={options:{option:true},builtin:true}
+                add(name,system[name],workerOptions.includes(name)||name==="browser"||name==="playwright")
+            }
+            for(const layer of definitions)
+                for(const [name,entry] of describe(layer))add(name,entry,false)
+            // A configured option replaces its default. An explicit
+            // undefined in test.use restores the project value.
+            for(const [name,record] of map){
+                if(record.entry.builtin)continue
+                if(record.entry.options.option && options[name]!==undefined)
+                    add(name,{value:options[name],options:{}},record.worker)
+            }
+            for(const g of item.groups)for(const [name,entry] of describe(g.use)){
+                if(entry.value!==undefined && (!map.get(name)?.entry.builtin || typeof entry.value==="function"))
+                    add(name,entry,false)
+            }
+            return map
+        }
+        const primary=registrations(item.definitions)
+        async function build(record,map,workerOnly,chain){
+            const {name,entry,worker}=record
+            if(workerOnly&&!worker)throw new Error("Test fixture "+name+" cannot be used in worker scope")
+            if(chain.includes(entry))throw new Error("Fixture cycle at "+name)
+            const cache=worker?workers:tests
+            if(cache.has(entry))return cache.get(entry)
+            const dispose=worker?cleanup:teardown
+            const get=key=>{
+                const dep=key===name?record.previous:map.get(key)
+                if(!dep)throw new Error("Unknown fixture "+key+" required by "+name)
+                return build(dep,map,worker,[...chain,entry])
+            }
+            const resolve=async keys=>{
+                const result=Object.create(null)
+                for(const key of keys)result[key]=await get(key)
+                return result
+            }
+            async function start(){
+                if(!entry.builtin){
+                    if(typeof entry.value!=="function")return entry.value
+                    const deps=await resolve(dependencies(entry.value))
+                    // Observe rejection immediately, including an exception
+                    // between the first use() and its caller awaiting it.
+                    let ready,fail,release,called=false,finished=false,issue
+                    const setup=new Promise((yes,no)=>{ready=yes;fail=no})
+                    const held=new Promise(yes=>{release=yes})
+                    function use(value){
+                        if(called)throw new Error(name+" called use() more than once")
+                        called=true
+                        ready(value)
+                        return held
+                    }
+                    const task=Promise.resolve().then(()=>entry.value(deps,use,worker?workerInfo:info)).then(()=>{
+                        if(!called)fail(new Error(name+" finished without calling use()"))
+                        else if(!finished)issue=new Error(name+" must await use()")
+                    },error=>{if(called)issue=error;else fail(error)})
+                    const value=await setup
+                    dispose.push(async()=>{
+                        finished=true
+                        release()
+                        await task
+                        if(issue!==undefined)throw issue
+                    })
+                    return value
+                }
+                if(name==="playwright")return api
+                if(name==="browser"){
+                    const launch=await resolve(workerOptions)
+                    const type=api[launch.browserName]
+                    if(!type?.launch)throw new Error("Unknown browser "+launch.browserName)
+                    const browser=await type.launch({...launch.launchOptions,headless:launch.headless,
+                        channel:launch.channel??launch.launchOptions.channel,preset:launch.preset??launch.launchOptions.preset})
+                    dispose.push(async()=>{if(browser.isConnected())await browser.close()})
+                    return browser
+                }
+                if(name==="context"||name==="request"){
+                    const fields=name==="request"?["baseURL","extraHTTPHeaders","httpCredentials","ignoreHTTPSErrors","proxy","storageState","userAgent","clientCertificates"]:optionNames
+                    const settings={...read(fields,await get("contextOptions")),...read(fields,await resolve(fields))}
+                    if(name==="request"){
+                        const client=await api.request.newContext(settings)
+                        dispose.push(()=>client.dispose())
+                        await tracing(client,await get("trace"),"api-")
+                        return client
+                    }
+                    const browser=await get("browser")
+                    const video=capture(await get("video"),"video")
+                    const screenshot=capture(await get("screenshot"),"screenshot")
+                    if(video)settings.recordVideo={size:video.settings.size}
+                    const context=await browser.newContext(settings)
+                    const movies=new Set()
+                    if(video)context.on("page",page=>{if(page.video())movies.add(page.video())})
+                    dispose.push(async()=>{
+                        if(video)for(const page of context.pages())if(page.video())movies.add(page.video())
+                        await context.close()
+                        if(video?.keep()){
+                            let n=0
+                            for(const movie of movies)
+                                await artifact("video","video-"+(++n)+".webm","video/webm",path=>movie.saveAs(path))
+                        }
+                    })
+                    await tracing(context,await get("trace"),"")
+                    if(screenshot)dispose.push(async()=>{
+                        if(!screenshot.keep()||context.isClosed())return
+                        let n=0
+                        for(const page of context.pages()){
+                            if(page.isClosed())continue
+                            await artifact("screenshot","screenshot-"+(++n)+".png","image/png",
+                                path=>page.screenshot({...screenshot.settings,type:"png",path}))
+                        }
+                    })
+                    const timeout=await get("actionTimeout"),navigation=await get("navigationTimeout")
+                    if(timeout)context.setDefaultTimeout(timeout)
+                    if(navigation)context.setDefaultNavigationTimeout(navigation)
+                    api.selectors.setTestIdAttribute(await get("testIdAttribute"))
+                    return context
+                }
+                if(name==="page")return (await get("context")).newPage()
+                return options[name]===undefined?defaults[name]:options[name]
+            }
+            const promise=start()
+            cache.set(entry,promise)
+            return promise
+        }
+        return {
+            async auto(workerOnly=false){
+                for(const record of primary.values())if(record.entry.options.auto && (!workerOnly||record.worker))
+                    await build(record,primary,workerOnly,[])
+            },
+            async invoke(fn,workerOnly=false,definitions=item.definitions){
+                const map=definitions===item.definitions?primary:registrations(definitions)
+                const values=Object.create(null)
+                for(const key of dependencies(fn)){
+                    if(!map.has(key))throw new Error("Unknown fixture "+key)
+                    values[key]=await build(map.get(key),map,workerOnly,[])
+                }
+                return fn(values,info)
+            },
+            close:()=>unwind(teardown,info)
+        }
+    }
+    return {scope,close:info=>unwind(cleanup,info)}
+}
