@@ -922,6 +922,46 @@ def check_coverage(cli, root, first):
     print("Coverage counts, CSS ranges, navigation, tabs and script cleanup passed.")
 
 
+def check_context_cookies(cli, engine):
+    """Observe the browser jar, the document and the Rust client separately."""
+    result=cli("run-code", r"""async page=>{
+        const origin=await page.evaluate(()=>location.origin)
+        const ctx=await browser.newContext()
+        const tab=await ctx.newPage(origin+"/first")
+        const expiry=Math.floor(Date.now()/1000)+7200
+        await ctx.addCookies([
+            {name:"token",value:"first",url:origin+"/",httpOnly:true,expires:expiry},
+            {name:"token",value:"other",domain:"127.0.0.1",path:"/other"},
+            {name:"session",value:"test",url:origin+"/"}
+        ])
+        const first=await ctx.cookies(origin+"/first")
+        const token=first.find(c=>c.name==="token")
+        const doc=await tab.evaluate(()=>document.cookie)
+        await ctx.clearCookies({name:/^TOKEN$/i,path:"/"})
+        const after=(await ctx.cookies()).map(c=>c.value).sort()
+        await ctx.request.get(origin+"/api-login")
+        const login=await tab.evaluate(()=>document.cookie)
+        const secret=(await ctx.cookies()).find(c=>c.name==="secret")
+        await ctx.clearCookies()
+        let rejected=false
+        try {
+            await ctx.addCookies([{name:"chip",value:"partition",secure:true,sameSite:"None",
+                domain:"127.0.0.1",path:"/",partitionKey:"https://localhost"}])
+        } catch (e) {
+            if(!String(e).includes("partitioned cookies"))throw e
+            rejected=true
+        }
+        const partitions=(await ctx.cookies()).map(c=>c.partitionKey)
+        await ctx.close()
+        return [first.length,token.httpOnly,token.expires===expiry,doc,after,
+            login.includes("other=two"),login.includes("secret"),secret.httpOnly,rejected,partitions]
+    }""")["result"]
+    assert result[:8] == [2,True,True,"session=test",["other","test"],True,False,True],result
+    unsupported=engine=="firefox" or (engine=="webkit" and sys.platform!="darwin")
+    assert result[8:] == ([True,[]] if unsupported else [False,["https://localhost"]]),result
+    print("Cookie expiry, URL selection, HttpOnly, exact deletion and partition boundaries passed.")
+
+
 def check_http_auth(cli):
     """Use two distinct browser origins and fresh, private context stores."""
     auth = cli("run-code", """async page=>{
@@ -1208,6 +1248,7 @@ def check(folder, binary, server, engine=None):
             check_inspector(cli, root, a["tab"])
             check_download_stream(cli, root, a["tab"])
             check_network(cli, origin)
+            check_context_cookies(cli, engine)
             return
         standalone=cli("""
             const api=await request.newContext({baseURL:args.origin,extraHTTPHeaders:{"x-context":"api"}})
@@ -1261,6 +1302,7 @@ def check(folder, binary, server, engine=None):
         check_browser_root(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
         check_network(cli, origin)
+        check_context_cookies(cli, engine)
         api = cli("run-code", """async page=>{
             const api=page.request
             const ctx=page.context()

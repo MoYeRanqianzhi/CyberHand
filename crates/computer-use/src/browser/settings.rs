@@ -664,6 +664,11 @@ impl Page<'_> {
         let snapshot: StorageState =
             serde_json::from_value(state.clone()).context("invalid browser storage state")?;
         snapshot.validate()?;
+        if self.browser.inspector() {
+            for row in &snapshot.cookies {
+                super::inspector::cookie(row, self.browser.engine() == super::Engine::Firefox)?;
+            }
+        }
         // Reject malformed structured records before clearing a live
         // context. Validation runs without opening a database.
         for entry in state["origins"].as_array().unwrap() {
@@ -817,7 +822,19 @@ impl Page<'_> {
                     .iter()
                     .any(|k| p.get(k).is_some())
                 {
-                    for cookie in self.cookies(p).await? {
+                    let mut rows = self.cookies(p).await?;
+                    if self.browser.inspector() {
+                        // Neither native context API deletes a single
+                        // cookie. Expire precisely the selected tuples and
+                        // retain their security and partition attributes.
+                        for row in &mut rows {
+                            row["value"] = json!("");
+                            row["expires"] = json!(1);
+                        }
+                        self.set_cookies(&rows).await?;
+                        return Ok(Value::Null);
+                    }
+                    for cookie in rows {
                         let mut params = json!({"name":cookie["name"],"domain":cookie["domain"],"path":cookie["path"]});
                         if let Some(key) = cookie.get("partitionKey") {
                             params["partitionKey"] = key.clone();

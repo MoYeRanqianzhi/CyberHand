@@ -238,17 +238,7 @@ impl Client {
                 )
                 .await
             }
-            "Storage.getCookies" => {
-                self.root(
-                    if ff {
-                        "Browser.getCookies"
-                    } else {
-                        "Playwright.getAllCookies"
-                    },
-                    options,
-                )
-                .await
-            }
+            "Storage.getCookies" => self.read_cookies(options, &Value::Null).await,
             "Storage.clearCookies" => {
                 self.root(
                     if ff {
@@ -260,18 +250,7 @@ impl Client {
                 )
                 .await
             }
-            "Storage.setCookies" => {
-                options["cookies"] = p["cookies"].clone();
-                self.root(
-                    if ff {
-                        "Browser.setCookies"
-                    } else {
-                        "Playwright.setCookies"
-                    },
-                    options,
-                )
-                .await
-            }
+            "Storage.setCookies" => self.write_cookies(options, &p["cookies"]).await,
             _ => bail!(
                 "{} does not support {method}",
                 if ff { "Firefox" } else { "WebKit" }

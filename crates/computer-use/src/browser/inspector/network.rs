@@ -252,6 +252,7 @@ impl Client {
     pub(super) async fn network(&self, sid: &str, method: &str, p: &Value) -> Result<Value> {
         let ff = self.firefox;
         match method {
+            "Network.getCookies" => self.read_cookies(self.context(sid)?, &p["urls"]).await,
             "Network.getResponseBody" => {
                 let data = self.render(sid, method, fields(p, &["requestId"])).await?;
                 if !ff {

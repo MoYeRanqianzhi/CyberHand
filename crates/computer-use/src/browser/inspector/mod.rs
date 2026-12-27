@@ -3,6 +3,7 @@
 //! it. A command is bound to the renderer that received it. A replacement
 //! never inherits an unresolved call, an object or an execution world.
 mod commands;
+mod cookies;
 mod dom;
 mod events;
 mod network;
@@ -10,6 +11,7 @@ mod runtime;
 
 use super::{Engine, Launch, pipe::Pipe, wire::Transport};
 use anyhow::{Context, Result, bail, ensure};
+pub(super) use cookies::cookie;
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{

@@ -104,6 +104,8 @@ ch browser -s docs close
 
 `context.clearCookies({name: /^test-/, path: "/"})` 只清除同时符合名称和路径的 Cookie。名称、域和路径均接受完整字符串或正则表达式。脚本中的 `context.addCookies()` 和 `context.cookies()` 使用包含协议的站点字符串表示 `partitionKey`。原生状态文件保留浏览器提供的分区属性。
 
+Chromium 支持读写分区 Cookie。Firefox 的 Juggler 以及 Windows 和 Linux 上的 WebKit 无法保留分区键，向这些引擎添加或导入分区 Cookie 会报错，防止原本隔离的 Cookie 变为普通 Cookie。
+
 `context.storageState()` 默认导出 Cookie 和本地存储。添加 `{indexedDB: true, opfs: true}` 可保存数据库和网站私有文件系统。CLI 用 `state-save state.json --indexed-db --opfs`。MCP 的 `browser_storage_state` 支持同名布尔选项。即使已经换站或关页，独立浏览器也能从当前上下文访问过的顶层网站读取数据。扩展只读取授权的当前标签。
 
 ```js

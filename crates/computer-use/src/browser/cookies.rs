@@ -38,7 +38,7 @@ fn alive(row: &Value) -> bool {
         .is_none_or(|n| n == -1. || n > now())
 }
 
-fn matches(row: &Value, url: &Url) -> bool {
+pub(super) fn matches(row: &Value, url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
     let domain = row["domain"].as_str().unwrap_or_default();
     let path = row["path"].as_str().unwrap_or("/");
@@ -53,13 +53,12 @@ fn matches(row: &Value, url: &Url) -> bool {
                 .path()
                 .strip_prefix(path)
                 .is_some_and(|rest| path.ends_with('/') || rest.starts_with('/')))
-        && row.get("partitionKey").is_none()
 }
 
 pub(super) fn header(cookies: &[Value], url: &Url) -> String {
     let mut selected = cookies
         .iter()
-        .filter(|c| alive(c) && matches(c, url))
+        .filter(|c| alive(c) && c.get("partitionKey").is_none() && matches(c, url))
         .collect::<Vec<_>>();
     selected.sort_by_key(|c| std::cmp::Reverse(c["path"].as_str().unwrap_or("").len()));
     selected
@@ -128,48 +127,70 @@ pub(super) fn from_header(url: &Url, raw: &str) -> Option<Value> {
     Some(row)
 }
 
+// Keep expired entries until the backend applies them. Setting an
+// already expired cookie is a scoped delete, including for HttpOnly.
+pub(super) fn normalize(value: &Value) -> Result<Value> {
+    let mut c = value.clone();
+    let name = text(&c, "name")?;
+    let v = text(&c, "value")?;
+    ensure!(
+        !name.is_empty()
+            && name.len() + v.len() <= 4096
+            && !name.contains([';', '='])
+            && !v.contains(';')
+            && !name.chars().chain(v.chars()).any(char::is_control),
+        "invalid cookie"
+    );
+    if let Some(raw) = c["url"].as_str() {
+        let url = super::route::origin(raw)?;
+        ensure!(c.get("domain").is_none(), "provide cookie url or domain");
+        c.as_object_mut().unwrap().remove("url");
+        c["domain"] = json!(url.host_str());
+        if c.get("path").is_none() {
+            c["path"] = json!(default_path(&url))
+        }
+        if c.get("secure").is_none() {
+            c["secure"] = json!(url.scheme() == "https")
+        }
+    }
+    let d = text(&c, "domain")?.to_ascii_lowercase();
+    ensure!(
+        !d.is_empty() && (!d.starts_with('.') || psl::domain(&d.as_bytes()[1..]).is_some()),
+        "invalid cookie domain"
+    );
+    c["domain"] = json!(d);
+    if c.get("path").is_none() {
+        c["path"] = json!("/")
+    }
+    ensure!(text(&c, "path")?.starts_with('/'), "invalid cookie path");
+    if let Some(expires) = c.get("expires") {
+        ensure!(
+            expires
+                .as_f64()
+                .is_some_and(|v| v == -1. || (0. ..=253402300799.).contains(&v)),
+            "invalid cookie expiration"
+        );
+    }
+    for key in ["secure", "httpOnly"] {
+        ensure!(
+            c.get(key).is_none_or(Value::is_boolean),
+            "expected a boolean cookie attribute"
+        );
+    }
+    ensure!(
+        c.get("sameSite")
+            .is_none_or(|s| matches!(s.as_str(), Some("Lax" | "None" | "Strict"))),
+        "invalid cookie sameSite"
+    );
+    Ok(c)
+}
+
 #[derive(Default)]
 pub(super) struct Jar(Vec<Value>);
 
 impl Jar {
     pub fn add(&mut self, cookies: &[Value]) -> Result<()> {
-        let mut batch = Vec::new();
-        for value in cookies {
-            let mut c = value.clone();
-            let name = text(&c, "name")?;
-            let v = text(&c, "value")?;
-            ensure!(
-                !name.is_empty()
-                    && name.len() + v.len() <= 4096
-                    && !name.contains([';', '='])
-                    && !v.contains(';')
-                    && !name.chars().chain(v.chars()).any(char::is_control),
-                "invalid cookie"
-            );
-            if let Some(raw) = c["url"].as_str() {
-                let url = super::route::origin(raw)?;
-                ensure!(c.get("domain").is_none(), "provide cookie url or domain");
-                c.as_object_mut().unwrap().remove("url");
-                c["domain"] = json!(url.host_str());
-                if c.get("path").is_none() {
-                    c["path"] = json!(default_path(&url))
-                }
-                if c.get("secure").is_none() {
-                    c["secure"] = json!(url.scheme() == "https")
-                }
-            }
-            let d = text(&c, "domain")?.to_ascii_lowercase();
-            ensure!(
-                !d.is_empty() && (!d.starts_with('.') || psl::domain(&d.as_bytes()[1..]).is_some()),
-                "invalid cookie domain"
-            );
-            c["domain"] = json!(d);
-            if c.get("path").is_none() {
-                c["path"] = json!("/")
-            }
-            ensure!(text(&c, "path")?.starts_with('/'), "invalid cookie path");
-            batch.push(c);
-        }
+        let batch = cookies.iter().map(normalize).collect::<Result<Vec<_>>>()?;
         self.0.retain(alive);
         for c in batch {
             self.0.retain(|o| {
