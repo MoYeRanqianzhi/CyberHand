@@ -188,6 +188,13 @@ function (steps, operation, options, ...refs) {
   }
   switch (operation) {
     case "node": return el
+    case "file-input": {
+      const input=el.control??el
+      if(input.localName!=="input"||input.type!=="file")throw Error("Expected a file input")
+      if(options.count>1&&!input.multiple&&!input.webkitdirectory)
+        throw Error("File input does not allow multiple files")
+      return input
+    }
     case "attached": return true
     case "detached": return false
     case "hovered": return el.matches(":hover")

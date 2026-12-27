@@ -169,6 +169,13 @@ impl Page<'_> {
         } else {
             None
         };
+        if action == "handle-chooser" {
+            let node = self.chooser_node(p)?;
+            let object = self
+                .resolve_backend(&node["backendNodeId"], world, &group)
+                .await?;
+            return self.remember_remote(run, world, &object).await;
+        }
         if action == "handle-frame-owner" {
             let backend = self.owner_backend(text(p, "child")?).await?;
             let object = self.resolve_backend(&backend, world, &group).await?;

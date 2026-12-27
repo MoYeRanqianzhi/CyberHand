@@ -188,6 +188,185 @@ impl Drop for Release<'_, '_> {
 }
 
 impl Page<'_> {
+    /// The sequence number identifies a particular intercepted chooser,
+    /// even if the same input opens a second dialog before a reply arrives.
+    pub(super) fn chooser_node(&self, request: &Value) -> Result<Value> {
+        let node = self
+            .attached(|t| t.chooser.clone())?
+            .context("no pending file chooser")?;
+        if let Some(id) = request.get("chooserId") {
+            ensure!(node["chooserId"] == *id, "file chooser was superseded");
+        }
+        Ok(node)
+    }
+
+    /// Set the contents of a file input using already-authorized absolute
+    /// paths. An empty list clears the input and preserves the tab binding.
+    pub async fn set_input_files(
+        &self,
+        target: &Locator,
+        paths: &[std::path::PathBuf],
+    ) -> Result<()> {
+        self.file_input(Some(target), false, &json!({"files":paths}))
+            .await
+    }
+
+    pub(super) async fn file_input(
+        &self,
+        target: Option<&Locator>,
+        drop: bool,
+        p: &Value,
+    ) -> Result<()> {
+        let paths = p["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let payloads = p["payloads"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        ensure!(
+            p.get("files").is_none() || p["files"].is_array(),
+            "expected file paths"
+        );
+        ensure!(
+            p.get("payloads").is_none() || p["payloads"].is_array(),
+            "expected file payloads"
+        );
+        ensure!(paths.len() + payloads.len() <= 256, "at most 256 files");
+        ensure!(
+            paths.is_empty() || payloads.is_empty(),
+            "choose files by path or by content"
+        );
+        ensure!(
+            paths.iter().all(|v| v
+                .as_str()
+                .is_some_and(|s| std::path::Path::new(s).is_absolute())),
+            "provide absolute file paths"
+        );
+        // In-memory payloads never become host filenames. The browser
+        // constructs the File objects in the element's execution context.
+        let mut remaining = 16usize << 20;
+        for file in payloads {
+            let name = super::actions::text(file, "name")?;
+            ensure!(
+                !name.is_empty() && !name.contains(['/', '\\', '\0']),
+                "expected a file name without directories"
+            );
+            super::actions::text(file, "mimeType")?;
+            let data = super::actions::text(file, "base64")?;
+            remaining = remaining
+                .checked_sub(data.len())
+                .context("file payloads exceed 16 MiB of Base64")?;
+        }
+        let count = paths.len() + payloads.len();
+        let (node, point) = if drop {
+            ensure!(
+                p.get("data").is_none()
+                    || p["data"]
+                        .as_object()
+                        .is_some_and(|m| m.values().all(Value::is_string)),
+                "expected MIME types and string values"
+            );
+            ensure!(
+                count > 0 || p["data"].as_object().is_some_and(|m| !m.is_empty()),
+                r#"At least one of "files" or "data" is required"#
+            );
+            let target = target.context("drop requires a target")?;
+            let point = self
+                .query(
+                    target,
+                    "drop",
+                    json!({"position":p["position"], "timeout":p["timeout"]}),
+                )
+                .await?;
+            let node = self
+                .query(target, "node", json!({"timeout":p["timeout"]}))
+                .await?;
+            (node, point)
+        } else if let Some(target) = target {
+            let input = self
+                .query(
+                    target,
+                    "file-input",
+                    json!({"count":count,"timeout":p["timeout"]}),
+                )
+                .await?;
+            (input, Value::Null)
+        } else {
+            let chooser = self.chooser_node(p)?;
+            ensure!(
+                count <= 1 || chooser["mode"] == "selectMultiple",
+                "file input does not allow multiple files"
+            );
+            (chooser, Value::Null)
+        };
+        let backend = &node["backendNodeId"];
+        ensure!(backend.is_number(), "file input not available");
+        let pending = if target.is_none() {
+            Some(node.clone())
+        } else {
+            self.attached(|t| t.chooser.clone())?
+        };
+        // Clearing must also remove File objects created in the renderer.
+        // A native empty path list can leave those objects untouched.
+        if !drop && !paths.is_empty() {
+            self.call(
+                "DOM.setFileInputFiles",
+                json!({"backendNodeId":backend,"files":paths}),
+            )
+            .await?;
+        } else {
+            let group = super::locator::Group {
+                page: self,
+                name: uuid::Uuid::new_v4().to_string(),
+            };
+            let world = self.world(false).await?;
+            let obj=self.call("DOM.resolveNode",json!({"backendNodeId":backend,"executionContextId":world,"objectGroup":group.name})).await?;
+            let mut args = vec![
+                json!({"value":point}),
+                json!({"value":p["data"]}),
+                json!({"value":payloads}),
+            ];
+            if !paths.is_empty() {
+                // Let the browser obtain MIME, modification time and bytes.
+                // A detached file input avoids injecting a path into the
+                // document or sending the payload over the protocol twice.
+                let input=self.call("Runtime.callFunctionOn",json!({
+                    "executionContextId":world,"objectGroup":group.name,
+                    "functionDeclaration":"()=>Object.assign(document.createElement('input'),{type:'file',multiple:true})"
+                })).await?;
+                let id = super::actions::text(&input["result"], "objectId")?;
+                self.call(
+                    "DOM.setFileInputFiles",
+                    json!({"objectId":id,"files":paths}),
+                )
+                .await?;
+                args.push(json!({"objectId":id}));
+            }
+            let result = self
+                .call(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId":obj["object"]["objectId"], "arguments":args,
+                        "functionDeclaration":include_str!("files.js"),"returnByValue":true
+                    }),
+                )
+                .await?;
+            super::value(result)?;
+        }
+        if !drop {
+            self.browser.wire.state(|s| {
+                if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session)
+                    && t.chooser == pending
+                    && pending
+                        .as_ref()
+                        .is_some_and(|v| v["backendNodeId"] == *backend)
+                {
+                    t.chooser = None
+                }
+            });
+        }
+        Ok(())
+    }
+
     fn input<T>(&self, edit: impl FnOnce(&mut Input) -> T) -> Result<T> {
         self.browser
             .wire

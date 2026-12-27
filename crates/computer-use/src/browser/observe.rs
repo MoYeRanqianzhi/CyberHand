@@ -170,7 +170,7 @@ impl State {
             "Page.javascriptDialogOpening" => ("dialog", p.clone()),
             "Page.fileChooserOpened" => (
                 "filechooser",
-                json!({"multiple":p["mode"]=="selectMultiple","frameId":p["frameId"]}),
+                json!({"multiple":p["mode"]=="selectMultiple","frameId":p["frameId"],"chooserId":self.sequence}),
             ),
             "Page.frameAttached" => ("frameattached", p.clone()),
             "Page.frameDetached" if p["reason"] != "swap" => ("framedetached", p.clone()),

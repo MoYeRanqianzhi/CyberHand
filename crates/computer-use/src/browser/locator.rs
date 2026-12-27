@@ -240,7 +240,7 @@ impl<'b> Page<'b> {
             }
         }
         args[0] = json!({"value":steps});
-        let remote = matches!(operation, "node" | "nodes");
+        let remote = matches!(operation, "node" | "nodes" | "file-input");
         let response=self.call("Runtime.callFunctionOn",json!({
             "executionContextId":world, "functionDeclaration":QUERY,
             "arguments":args, "awaitPromise":true, "returnByValue":!remote, "objectGroup":group.name

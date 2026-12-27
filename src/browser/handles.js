@@ -129,6 +129,7 @@ function __chHandles() {
         }
         selectors(page,s=>page.locator(s))
         page._frameOwner=async child=>handle(await run("handle-frame-owner",{child}))
+        page._chooserElement=async chooserId=>handle(await run("handle-chooser",{chooserId}))
         page.evaluateHandle=(fn,arg)=>evaluate(fn,arg,{remote:true})
         page.evaluate=(fn,arg)=>evaluate(fn,arg)
         page.waitForFunction=(fn,arg,opts)=>evaluate(fn,arg,{...opts,wait:true})

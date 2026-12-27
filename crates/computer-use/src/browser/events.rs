@@ -337,7 +337,11 @@ impl State {
                     }
                     "Page.javascriptDialogOpening" => t.dialog = Some(p.clone()),
                     "Page.javascriptDialogClosed" => t.dialog = None,
-                    "Page.fileChooserOpened" => t.chooser = Some(p.clone()),
+                    "Page.fileChooserOpened" => {
+                        let mut chooser = p.clone();
+                        chooser["chooserId"] = json!(self.sequence);
+                        t.chooser = Some(chooser)
+                    }
                     "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
                         let frame = &p["frame"];
                         t.loader = frame["loaderId"].as_str().map(str::to_owned);

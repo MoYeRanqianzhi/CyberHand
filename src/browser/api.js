@@ -4,6 +4,17 @@
 // so later selections cannot silently redirect an existing handle.
 function __browserAPI(host) {
     const list = value => Array.isArray(value) ? value : [value]
+    // Only the paths branch requests access to host files. An empty
+    // array clears the input and requires no workspace authorization.
+    function fileArgs(input){
+        const files=list(input)
+        if(!files.length)return {}
+        if(files.every(item=>typeof item==="string"))return {files}
+        return {payloads:files.map(item=>{
+            if(!(item?.buffer instanceof Uint8Array))throw new TypeError("Expected a file with Uint8Array bytes")
+            return {name:item.name,mimeType:item.mimeType,base64:__chBase64(item.buffer),lastModified:item.lastModified}
+        })}
+    }
     const pattern = value => value instanceof RegExp ? {regex:value.source, flags:value.flags} : value
     const source = fn => typeof fn === "function" ? fn.toString() : String(fn)
     const attachHandles=__chHandles()
@@ -412,7 +423,8 @@ function __browserAPI(host) {
                     getAttribute:(name,opts)=>op("attribute",{...opts,name}),
                     setChecked:(checked,opts)=>op(checked?"check":"uncheck",opts),
                     selectOption:(values,opts)=>op("select",{...opts,values:values??[]}),
-                    setInputFiles:(files,opts)=>op("upload",{...opts,files:list(files)}),
+                    async setInputFiles(files,opts){await op("upload",{...opts,...fileArgs(files)})},
+                    async drop({files=[],data},opts){await op("drop",{...opts,data,...fileArgs(files)})},
                     dragTo:(to,opts)=>op("drag",{...opts,to:steps(to)}),
                     dispatchEvent:(type,eventInit,opts)=>op("dispatch",{...opts,type,init:eventInit}),
                     async highlight(opts={}) {
@@ -535,8 +547,15 @@ function __browserAPI(host) {
                     case "popup":case "page":return portable(data)
                     case "dialog":return {type:()=>data.type,message:()=>data.message,defaultValue:()=>data.defaultPrompt||"",page:()=>page,
                         accept:text=>raw("dialog-accept",text===undefined?{}:{text}),dismiss:()=>raw("dialog-dismiss")}
-                    case "filechooser":return {page:()=>page,isMultiple:()=>data.multiple,
-                        setFiles:(files,opts)=>raw("upload",{...opts,files:list(files)}),cancel:()=>raw("cancel-file-chooser")}
+                    case "filechooser":{
+                        const frame=state.tree.get(data.frameId)??state.page
+                        const chooserId=data.chooserId
+                        return frame._chooserElement(chooserId).then(element=>({
+                            page:()=>state.page,element:()=>element,isMultiple:()=>data.multiple,
+                            async setFiles(files,opts){await frame._run("upload",{...opts,...fileArgs(files),chooserId})},
+                            async cancel(){await frame._run("cancel-file-chooser",{chooserId})}
+                        }))
+                    }
                     case "download":return {page:()=>page,url:()=>data.url,suggestedFilename:()=>data.suggestedFilename,id:()=>data.id,
                         saveAs:path=>raw("download-save",{id:data.id,path}),path:async()=>(await raw("download-save",{id:data.id})).path,
                         failure:async()=>{const row=await raw("download",{id:data.id});return row.state==="completed"?null:row.state},

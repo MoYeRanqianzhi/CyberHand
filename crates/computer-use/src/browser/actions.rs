@@ -523,9 +523,7 @@ impl Page<'_> {
                 // The chooser is intercepted before any OS dialog opens.
                 // Cancelling preserves the previous FileList. Setting it
                 // to an empty list instead would silently clear the input.
-                let node = self
-                    .attached(|t| t.chooser.clone())?
-                    .context("no pending file chooser")?;
+                let node = self.chooser_node(p)?;
                 let group = super::locator::Group {
                     page: self,
                     name: uuid::Uuid::new_v4().to_string(),
@@ -550,51 +548,8 @@ impl Page<'_> {
                 });
             }
             "upload" | "drop" => {
-                let files = p["files"]
-                    .as_array()
-                    .map(|v| v.as_slice())
-                    .unwrap_or_default();
-                ensure!(
-                    files.len() <= 256
-                        && files.iter().all(|v| v
-                            .as_str()
-                            .is_some_and(|s| std::path::Path::new(s).is_absolute())),
-                    "provide absolute file paths"
-                );
-                if action == "upload" {
-                    let node = if has_target {
-                        self.node(&target(p)?).await?
-                    } else {
-                        self.attached(|t| t.chooser.clone())?
-                            .context("no pending file chooser. Provide the file input target")?
-                    };
-                    ensure!(
-                        node["backendNodeId"].is_number(),
-                        "file input not available"
-                    );
-                    self.call(
-                        "DOM.setFileInputFiles",
-                        json!({"backendNodeId":node["backendNodeId"],"files":files}),
-                    )
-                    .await?;
-                    self.browser.wire.state(|s| {
-                        if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
-                            t.chooser = None
-                        }
-                    });
-                } else {
-                    let point = self.query(&target(p)?, "drop", p.clone()).await?;
-                    let items = p["data"]
-                        .as_object()
-                        .into_iter()
-                        .flatten()
-                        .map(|(mime, data)| json!({"mimeType":mime,"data":data}))
-                        .collect::<Vec<_>>();
-                    for kind in ["dragEnter", "dragOver", "drop"] {
-                        self.browser.wire.call(&self.top,"Input.dispatchDragEvent",json!({"type":kind,"x":number(&point,"x")?+self.offset[0],"y":number(&point,"y")?+self.offset[1],
-                            "data":{"items":items,"files":files,"dragOperationsMask":1}})).await?;
-                    }
-                }
+                let locator = has_target.then(|| target(p)).transpose()?;
+                Box::pin(self.file_input(locator.as_ref(), action == "drop", p)).await?;
             }
             "screenshot" | "pdf" => return self.capture(action, p).await,
             "downloads" | "download" | "download-save" | "download-cancel" | "download-delete" => {

@@ -165,6 +165,18 @@ return {title: await preview.title(), tab: preview.id()}
 
 在 Harness 的动态工作流中，使用 `w.browser`、`w.page` 或 `w.tools.browser`。工作流结束后会清理它创建的浏览器。使用外层 `browser` 会操作外层会话。
 
+### 上传与拖放
+
+`locator.setInputFiles()` 和文件选择器的 `setFiles()` 可以接收已授权的路径，也可以直接传入含 `name`、`mimeType` 和 `Uint8Array` 的内存文件。空数组会清空输入框，`chooser.cancel()` 会保留已选文件。通过 `chooser.element()` 可以取得打开选择器的输入框。出现新的选择器后，先前的选择器不能再操作它。
+
+```js
+const note = {name: "note.txt", mimeType: "text/plain", buffer: new TextEncoder().encode("演示")}
+await page.locator("input[type=file]").setInputFiles(note)
+await page.locator("#drop-zone").drop({files: note, data: {"text/plain": "备注"}})
+```
+
+拖放时，页面的 `dragover` 监听器需要调用 `preventDefault()` 接收数据。目标拒绝时会收到 `dragleave`，脚本会抛出异常。内存文件不会写入工作区。路径和内存文件请分开提交。
+
 ### 组合定位器
 
 要逐行取表格的第二列，在 `nth(1)` 之后调用 `within()`。每个父元素都会单独计算一次子查询。组合定位器、`filter({has})` 和 `filter({hasNot})` 要在同一页的同一框架内使用。

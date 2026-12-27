@@ -283,6 +283,89 @@ def check_origin_storage(cli, tab):
     print("Visited origins, OPFS copies, pre-page state, replacement and sibling isolation passed.")
 
 
+def check_file_events(cli, root, tab):
+    """Use browser-side data transfers and preserve the chooser identity."""
+    site=root/"drops"
+    site.mkdir()
+    (site/"real.txt").write_text("from disk",encoding="utf8")
+    script=r"""async page=>{
+        const ctx=await browser.newContext()
+        const p=await ctx.newPage()
+        await p.setContent('<label for="photo">Add photo</label><input id="photo" type=file multiple>'+
+            '<input type=file id="other"><div id="zone">Drag</div><div id="reject">No</div>')
+        await p.evaluate(()=>{
+            window.historyLog=[]
+            for(const ev of ["dragenter","dragover","drop","dragleave","input","change","cancel"]){
+                document.addEventListener(ev,e=>{
+                    historyLog.push(e.target.id+"-"+e.type)
+                    if(e.type==="dragover"&&e.target.id==="zone")e.preventDefault()
+                    if(e.type==="drop"){
+                        const t=e.dataTransfer
+                        window.dropped={files:[...t.files],text:t.getData("text/plain"),url:t.getData("text/uri-list")}
+                    }
+                })
+            }
+        })
+        const payload={name:"abc.bin",mimeType:"application/example",buffer:new Uint8Array([65,66,67]),lastModified:1234}
+        const photo=p.locator("#photo")
+        const contents=()=>photo.evaluate(async el=>Promise.all([...el.files].map(async f=>[f.name,f.type,await f.text(),f.lastModified])))
+        const get=()=>p.evaluate(async()=>[dropped.text,dropped.url,await Promise.all(dropped.files.map(async f=>[f.name,await f.text()]))])
+        await p.locator("label").setInputFiles([payload,{...payload,name:"empty.bin",buffer:new Uint8Array(0)}])
+        const added=await contents()
+        await photo.setInputFiles([])
+        const empty=await contents()
+        const open=async selector=>{
+            const event=p.waitForEvent("filechooser",{timeout:2000})
+            await p.locator(selector).click()
+            return await event
+        }
+        const older=await open("#other")
+        const chooser=await open("#photo")
+        const values=[chooser.isMultiple(),chooser.page()===p,await chooser.element().getAttribute("id")]
+        let errors=0
+        try{await older.setFiles(payload)}catch{errors++}
+        await chooser.setFiles(payload)
+        const held=await contents()
+        const third=await open("#photo")
+        await third.cancel()
+        const intact=await contents()
+        let zone=p.locator("#zone")
+        await zone.drop({files:payload,data:{"text/plain":"item","text/uri-list":"https://example.invalid/"}})
+        const memory=await get()
+        try{await zone.drop({})}catch{errors++}
+        try{await p.locator("#reject").drop({data:{"text/plain":"test"}})}catch(e){
+            if(String(e).includes("did not accept"))errors++
+        }
+        try{await p.locator("#other").setInputFiles([payload,payload])}catch{errors++}
+        try{await zone.drop({files:"../forbidden.txt"})}catch{errors++}
+        const log=await p.evaluate(()=>historyLog)
+        await ctx.close()
+        return [added,empty,values,errors,held,intact,memory,log]
+    }"""
+    result=cli("run-code",script)["result"]
+    base=["abc.bin","application/example","ABC",1234]
+    log=["photo-input","photo-change"]*3+["photo-cancel","zone-dragenter","zone-dragover","zone-drop",
+                                          "reject-dragenter","reject-dragover","reject-dragleave"]
+    assert result==[[base,["empty.bin","application/example","",1234]],[],[True,True,"photo"],5,[base],[base],
+                    ["item","https://example.invalid/",[["abc.bin","ABC"]]],log],result
+    disk=cli("run-code",r"""async page=>{
+        const ctx=await browser.newContext()
+        const p=await ctx.newPage()
+        await p.setContent("<button>Zone</button>")
+        await p.evaluate(()=>{
+            document.ondragover=e=>e.preventDefault()
+            document.ondrop=e=>{window.file=e.dataTransfer.files[0]}
+        })
+        await p.locator("button").drop({files:"real.txt"})
+        const data=await p.evaluate(async()=>[file.name,await file.text()])
+        await ctx.close()
+        return data
+    }""","--browser-root=drops")["result"]
+    assert disk==["real.txt","from disk"],disk
+    cli("tab-select",tab)
+    print("In-memory uploads, file selection, stale choosers, drop acceptance and scoped paths passed.")
+
+
 def check_scoped_locators(cli, tab):
     """Resolve each branch in its own parent and release only owned highlights."""
     result=cli("run-code", r"""async page=>{
@@ -861,6 +944,7 @@ def check(folder, binary, server):
         check_origin_storage(cli, a["tab"])
         check_page_storage(cli, a["tab"])
         check_scoped_locators(cli, a["tab"])
+        check_file_events(cli, root, a["tab"])
         check_database_state(cli, a["tab"])
         check_browser_root(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
