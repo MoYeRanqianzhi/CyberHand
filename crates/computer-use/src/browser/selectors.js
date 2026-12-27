@@ -184,6 +184,71 @@ function (steps, operation, options, ...refs) {
     }
     return selected
   }
+  // Choose a step only after resolving it with the very same matching
+  // rules the caller will use later. Duplicate test IDs, hidden names
+  // and selectors matching in another open shadow tree are common.
+  function normalized(el) {
+    if(!el.isConnected)throw Error("The selected element is no longer attached")
+    const sole=step=>{
+      const nodes=query(document,step)
+      return nodes.length===1 && nodes[0]===el
+    }
+    const element=el.localName
+    if(["body","html"].includes(element))return [{by:"css",value:element}]
+    const attribute=options.attribute||"data-testid"
+    for(const attr of attribute.split(",").map(s=>s.trim())){
+      const value=el.getAttribute(attr)
+      const step={by:"testId",value,options:{attribute}}
+      if(value && value.length<=256 && sole(step))return [step]
+    }
+    const named=(by,value,opts={})=>{
+      if(!value || value.length>160 || opts.name?.length>160)return
+      for(const settings of [opts,{...opts,exact:true}]){
+        const step={by,value,options:settings}
+        if(sole(step))return [step]
+      }
+    }
+    const r=role(el),name=label(el)
+    const semantic=!["none","generic","presentation","paragraph"].includes(r) &&
+        !(el.placeholder && name===tidy(el.placeholder))
+    if(semantic && name){
+      const candidate=named("role",r,{name})
+      if(candidate)return candidate
+    }
+    if(!["iframe","frame"].includes(element)){
+      for(const [by,value] of [["label",name],["placeholder",el.getAttribute("placeholder")],
+          ["altText",el.getAttribute("alt")],["title",el.getAttribute("title")],["text",tidy(el.textContent)]]){
+        const candidate=named(by,value)
+        if(candidate)return candidate
+      }
+    }
+    if(semantic && !name){
+      const step={by:"role",value:r}
+      if(sole(step))return [step]
+    }
+    const tag=CSS.escape(element)
+    const candidates=[]
+    if(el.id)candidates.push("#"+CSS.escape(el.id))
+    if(el.getAttribute("name")){
+      const value=el.getAttribute("name")
+      if(!/[\x00-\x1f]/.test(value))candidates.push(tag+'[name='+JSON.stringify(value)+']')
+    }
+    for(const value of candidates){
+      const step={by:"css",value}
+      if(sole(step))return [step]
+    }
+    // A shadow host can only be crossed by a new query step. Keep
+    // nth relative to the chosen host rather than the whole document.
+    const host=el.getRootNode().host
+    const path=host?normalized(host):[]
+    const step={by:"css",value:tag}
+    const matches=query(host||document,step)
+    const index=matches.indexOf(el)
+    if(index<0)throw Error("Cannot address this element")
+    path.push(step)
+    if(matches.length>1)path.push({by:"nth",value:index})
+    return path
+  }
   // Inspector snapshots and locator checks use the same computed names.
   if (operation==="semantics") return {label,role,visible,disabled,tidy}
   const items=resolve(steps)
@@ -349,21 +414,7 @@ function (steps, operation, options, ...refs) {
       const C=/^mouse|click/.test(options.type)?MouseEvent:/^key/.test(options.type)?KeyboardEvent:CustomEvent
       return el.dispatchEvent(new C(options.type,init))
     }
-    case "generate-locator": {
-      const attr=options.attribute||"data-testid"
-      if (el.hasAttribute(attr)) return [{by:"testId",value:el.getAttribute(attr),options:{attribute:attr}}]
-      const named={by:"role",value:role(el),options:{name:label(el),exact:true}}
-      if (named.options.name && query(document,named).length===1) return [named]
-      let path=""
-      for (let cur=el;cur?.nodeType===1;cur=cur.parentElement) {
-        const key=cur.id?"#"+CSS.escape(cur.id):cur.localName
-        const same=cur.parentElement && Array.from(cur.parentElement.children).filter(x=>x.localName===cur.localName)
-        const pos=!cur.id&&same?.length>1?":nth-of-type("+(same.indexOf(cur)+1)+")":""
-        path=key+pos+(path?" > "+path:"")
-        if (query(document,{by:"css",value:path}).length===1) break
-      }
-      return [{by:"css",value:path}]
-    }
+    case "generate-locator": return normalized(el)
   }
   if (!options.force && !visible(el)) return {retry:"Element is not visible"}
   if (!options.force && !["hover","scroll","drop","drag"].includes(operation) && disabled(el))

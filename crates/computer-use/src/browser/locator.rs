@@ -77,6 +77,10 @@ impl Locator {
                 json!({"by":by,"value":&cap[2],"options":options}),
             ]));
         }
+        if let Some(name) = selector.strip_prefix("aria-ref=") {
+            ensure!(REF.is_match(name), "invalid ARIA reference");
+            return Ok(Self(vec![json!({"by":"ref","value":name})]));
+        }
         if REF.is_match(selector) {
             return Ok(Self(vec![json!({"by":"ref","value":selector})]));
         }
@@ -131,6 +135,98 @@ impl Locator {
             "invalid locator steps"
         );
         Ok(Self(steps.clone()))
+    }
+}
+
+/// A locator independent of a snapshot, backend node IDs and document
+/// handles. Follow each frame owner in order before resolving the target.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NormalizedLocator {
+    pub frames: Vec<Locator>,
+    pub target: Locator,
+}
+
+impl NormalizedLocator {
+    /// Re-enter each current child document, even after a frame reload.
+    pub async fn frame<'a>(&self, root: &Page<'a>) -> Result<Page<'a>> {
+        let mut frame = root.clone();
+        for owner in &self.frames {
+            frame = frame.frame(owner).await?;
+        }
+        Ok(frame)
+    }
+}
+
+impl Page<'_> {
+    /// Resolve a single element into an independently reusable locator.
+    /// The test ID setting accepts the same comma-separated attribute
+    /// names as selectors.setTestIdAttribute in a script.
+    pub async fn normalize(&self, locator: &Locator, attribute: &str) -> Result<NormalizedLocator> {
+        let mut page = self.clone();
+        if page.frame.is_none()
+            && let Some(reference) = locator
+                .leading_reference()
+                .and_then(|name| page.aria_reference(name))
+            && page.frame_id().await? != reference.frame
+        {
+            page = page.frame_by_id(&reference.frame).await?;
+        }
+        let result = page
+            .resolve(locator, "generate-locator", &json!({"attribute":attribute}))
+            .await;
+        let steps = if let Some(name) = locator.leading_reference() {
+            result.with_context(|| format!("No element matching aria-ref={name}"))?
+        } else {
+            result?
+        };
+        ensure!(steps.get("retry").is_none(), "No element matching locator");
+        page.portable_locator(Locator::from_value(&steps)?, attribute)
+            .await
+    }
+
+    /// Resolve each frame owner in its own parent document. The native
+    /// ID is only used to adopt that element in the isolated world. It
+    /// never appears in the returned selector chain.
+    pub(super) async fn portable_locator(
+        &self,
+        target: Locator,
+        attribute: &str,
+    ) -> Result<NormalizedLocator> {
+        let mut frames = vec![];
+        if let Some(id) = &self.frame {
+            let tree = self.frames();
+            let mut child = id;
+            loop {
+                let frame = tree
+                    .iter()
+                    .find(|f| &f.id == child)
+                    .context("selected frame detached")?;
+                let Some(parent) = &frame.parent_id else {
+                    break;
+                };
+                ensure!(frames.len() < 128, "invalid frame hierarchy");
+                let page = self.frame_by_id(parent).await?;
+                let backend = page.owner_backend(child).await?;
+                let group = Group {
+                    page: &page,
+                    name: uuid::Uuid::new_v4().to_string(),
+                };
+                let world = page.world(false).await?;
+                let node = page.resolve_backend(&backend, world, &group.name).await?;
+                let object = node["objectId"]
+                    .as_str()
+                    .context("selected frame owner detached")?;
+                let steps=value(page.call("Runtime.callFunctionOn",json!({
+                    "executionContextId":world,"returnByValue":true,"functionDeclaration":QUERY,
+                    "arguments":[{"value":[{"by":"ref","value":0}]},{"value":"generate-locator"},
+                        {"value":{"attribute":attribute}},{"objectId":object}]
+                })).await?)?;
+                frames.push(Locator::from_value(&steps)?);
+                child = parent;
+            }
+            frames.reverse()
+        }
+        Ok(NormalizedLocator { frames, target })
     }
 }
 

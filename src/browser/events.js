@@ -131,6 +131,31 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
     }
 }
 
+// Format script source as text. User-facing names and selector strings
+// are quoted data, including line breaks and single quotes.
+function __chLocatorText(frames,steps) {
+    const quote=value=>"'"+JSON.stringify(value).slice(1,-1).replace(/\\"/g,'"').replace(/'/g,"\\'").replace(/\u2028/g,"\\u2028").replace(/\u2029/g,"\\u2029")+"'"
+    function print(value){
+        if(typeof value==="string")return quote(value)
+        if(value?.regex!==undefined)return "new RegExp("+quote(value.regex)+", "+quote(value.flags||"")+")"
+        return JSON.stringify(value)
+    }
+    function render({by,value,options={},engine}){
+        if(by==="css")return "locator("+quote(value)+")"
+        if(by==="xpath")return "locator("+quote("xpath="+value)+")"
+        if(by==="nth")return value===0?"first()":value===-1?"last()":"nth("+value+")"
+        if(by==="custom")return "locator("+quote(engine+"="+value)+")"
+        if(["role","text","testId","placeholder","label","title","altText","ref"].includes(by)){
+            const keys=Object.keys(options).filter(k=>k!=="attribute" && /^[A-Za-z]+$/.test(k) && options[k]!==undefined)
+            const args=keys.map(k=>k+": "+print(options[k]))
+            return "getBy"+by[0].toUpperCase()+by.slice(1)+"("+print(value)+(args.length?", { "+args.join(", ")+" }":"")+")"
+        }
+        if(by==="and" || by==="or" || by==="within")return by+"("+value.map(render).join(".")+")"
+        return by==="filter"?"filter("+print(value)+")":"locator("+print([{by,value}])+")"
+    }
+    return [...frames.map(path=>path.map(render).join(".")+".contentFrame()"),...steps.map(render)].join(".")
+}
+
 function __chMatchURL(expected) {
     if(typeof expected==="function")return expected
     if(expected instanceof RegExp)return value=>{expected.lastIndex=0;return expected.test(value.url())}

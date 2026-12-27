@@ -2413,6 +2413,9 @@ def check_aria_snapshots(cli):
         expect(inside.cursor).toBe("pointer")
         expect(inside.ref).toMatch(/^f\d+e\d+$/)
         const selected=p.getByRef(inside.ref)
+        const portable=await selected.normalize()
+        expect(portable.toString()).toContain("contentFrame().locator('iframe').contentFrame().getByRole('button'")
+        expect(await portable.textContent()).toBe("Nested")
         expect((await selected.ariaSnapshotJSON({boxes:true}))[0].box).toEqual(inside.box)
         expect(find(await p.ariaSnapshotJSON({mode:"ai"}),"Nested").ref).toBe(inside.ref)
         expect(await p.ariaSnapshot({mode:"ai",depth:1})).not.toContain("Nested")
@@ -3315,6 +3318,48 @@ def check_route_files(cli, root):
     print("Workspace file routes, isolated handler failures and byte-accurate continue, fallback and fetch passed.")
 
 
+def check_normalize(cli, tab):
+    """Normalize live nodes before replacing them and compare portable locators."""
+    r=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage()
+        await p.setContent('<button id="send">Submit</button><button data-testid="save">Save</button>'+
+            '<input placeholder="Notes"><span data-testid="dup">Hello</span><span data-testid="dup">Bye</span>'+
+            '<iframe name="child" srcdoc="<button>Inside</button>"></iframe><div id="shadow"></div>')
+        await p.evaluate(()=>document.querySelector("#shadow").attachShadow({mode:"open"}).innerHTML="<button>I'm here</button>")
+        const rows=[]
+        for(const l of [p.locator("#send"),p.locator("button").nth(1),p.locator("input"),p.locator("span").last(),p.locator("#shadow").locator("button")]){
+            const normal=await l.normalize()
+            rows.push([normal.toString(),await normal.count()])
+        }
+        const child=p.frameLocator("iframe").locator("button")
+        await child.waitFor({timeout:3500})
+        const nested=await child.normalize()
+        rows.push([nested.toString(),await nested.count()])
+        const snap=await p.ariaSnapshot({mode:"ai"})
+        const id=/button "Inside".*?ref=(f\d+e\d+)/.exec(snap)
+        if(!id)throw Error('Nested reference missing')
+        const ref=p.locator("aria-ref="+id[1])
+        const normal=await ref.describe("test").normalize()
+        await child.evaluate(el=>el.replaceWith(el.cloneNode(true)))
+        let rejected=false
+        try{await ref.normalize()}catch(e){rejected=true}
+        rows.push([normal.toString(),await normal.count(),rejected])
+        selectors.setTestIdAttribute("data-qa")
+        await p.locator("input").evaluate(el=>el.setAttribute("data-qa","custom"))
+        rows.push((await p.locator("input").normalize()).toString())
+        let missing=false
+        try{await p.getByRef("e1000").normalize()}catch(e){missing=e.message.includes("No element matching aria-ref=e1000")}
+        rows.push(missing)
+        await p.close()
+        return rows
+    }""")["result"]
+    inside='locator(\'iframe[name="child"]\').contentFrame().getByRole(\'button\', { name: \'Inside\' })'
+    assert r==[["getByRole('button', { name: 'Submit' })",1],["getByTestId('save')",1],["getByPlaceholder('Notes')",1],
+        ["getByText('Bye')",1],["getByRole('button', { name: 'I\\'m here' })",1],[inside,1],[inside,1,True],"getByTestId('custom')",True],r
+    cli("tab-select",tab)
+    print("Portable frame locators, duplicate IDs, open shadow trees and stale references passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -3355,6 +3400,7 @@ def check(folder, binary, server, engine=None):
             check_web_assertions(cli)
             check_locator_handlers(cli)
             check_aria_snapshots(cli)
+            check_normalize(cli, a["tab"])
             check_screenshots(cli, root, engine or "chromium")
             check_file_assertions(cli, root)
             check_selector_engines(cli, root)
@@ -3434,6 +3480,7 @@ def check(folder, binary, server, engine=None):
         check_web_assertions(cli)
         check_locator_handlers(cli)
         check_aria_snapshots(cli)
+        check_normalize(cli, a["tab"])
         check_screenshots(cli, root, engine or "chromium")
         check_file_assertions(cli, root)
         check_selector_engines(cli, root)

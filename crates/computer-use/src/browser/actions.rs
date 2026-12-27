@@ -315,6 +315,15 @@ impl Page<'_> {
                 return Ok(result);
             }
             "title" => return Ok(json!(self.title().await?)),
+            "normalize-locator" => {
+                return Ok(json!(
+                    self.normalize(
+                        &target(p)?,
+                        p["attribute"].as_str().unwrap_or("data-testid")
+                    )
+                    .await?
+                ));
+            }
             "url" => return Ok(json!(self.url().await?)),
             "content" => {
                 return self

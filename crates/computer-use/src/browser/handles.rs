@@ -180,7 +180,12 @@ impl Page<'_> {
         )
     }
 
-    async fn resolve_backend(&self, backend: &Value, world: i64, group: &str) -> Result<Value> {
+    pub(super) async fn resolve_backend(
+        &self,
+        backend: &Value,
+        world: i64,
+        group: &str,
+    ) -> Result<Value> {
         let object = self
             .call(
                 "DOM.resolveNode",

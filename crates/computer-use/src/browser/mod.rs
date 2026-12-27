@@ -71,7 +71,7 @@ pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};
 pub use har::{HarArchive, HarContent, HarFilter, HarMode, HarOptions, read_har};
 pub use launch::{Engine, Launch};
-pub use locator::Locator;
+pub use locator::{Locator, NormalizedLocator};
 pub use network::har::HarRecording;
 pub use observe::{BrowserEvent, EventBatch};
 pub use realm::Frame;
