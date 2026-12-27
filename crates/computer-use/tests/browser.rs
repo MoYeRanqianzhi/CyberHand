@@ -15,6 +15,50 @@ fn launch() -> Launch {
 
 #[tokio::test]
 #[ignore = "needs a Chromium browser"]
+async fn frozen_review_keeps_the_snapshot_cursor_and_document_identity() -> Result<()> {
+    let mut browser = Browser::launch(launch()).await?;
+    let page = browser.page(None)?;
+    // A delta is returned only when smaller than the complete tree.
+    page.goto("data:text/html,<main><button>Before</button><h1>Stable</h1><button>B</button><button>C</button><button>D</button></main>").await?;
+    let initial = page.snapshot(Default::default()).await?;
+    let preview = page.review_frame(false).await?;
+    assert_eq!(preview.mime, "image/jpeg");
+    assert!(preview.snapshot.is_none());
+    let review = page.review_frame(true).await?;
+    assert_eq!(review.document, preview.document);
+    assert_eq!(review.mime, "image/png");
+    assert!(
+        review
+            .snapshot
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| n.name == "Before")
+    );
+    page.evaluate("document.querySelector('button').textContent='After'")
+        .await?;
+    let diff = page
+        .snapshot(cyberhand_computer_use::browser::SnapshotOptions {
+            since: Some(initial.id.clone()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(diff.base.as_ref(), Some(&initial.id));
+    page.goto("data:text/html,<title>Next</title>").await?;
+    assert_ne!(page.document_id()?, review.document);
+    let tab = browser.new_page(None).await?;
+    let page = browser.page(Some(&tab))?;
+    let close = page.evaluate("setTimeout(()=>window.close(),25)");
+    let (_, _) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(page.wait_closed(), close)
+    })
+    .await?;
+    assert!(browser.page(Some(&tab)).is_err());
+    browser.close().await
+}
+
+#[tokio::test]
+#[ignore = "needs a Chromium browser"]
 async fn context_movie_tracks_only_its_tab() -> Result<()> {
     let mut browser = Browser::launch(launch()).await?;
     let original = browser.selected().to_owned();

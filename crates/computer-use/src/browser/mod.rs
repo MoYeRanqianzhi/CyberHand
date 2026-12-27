@@ -39,6 +39,7 @@ mod video;
 mod webmcp;
 mod wire;
 
+pub use actions::ReviewFrame;
 use anyhow::{Context, Result, bail, ensure};
 pub use callbacks::ScriptCommands;
 pub use download::Download;
@@ -415,6 +416,22 @@ pub struct Page<'a> {
 impl Page<'_> {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Wait until this specific attachment closes, is revoked or loses
+    /// its connection. An unrelated tab cannot keep the waiter alive.
+    pub async fn wait_closed(&self) {
+        let _ = self
+            .browser
+            .wire
+            .wait(|s| s.find(&self.session).is_none().then_some(()))
+            .await;
+    }
+
+    /// Opaque identity of the current document, stable across scrolls.
+    /// A new loader invalidates input prepared from the previous view.
+    pub fn document_id(&self) -> Result<String> {
+        self.attached(|t| t.loader.clone().unwrap_or_else(|| self.session.clone()))
     }
 
     fn attached<T>(&self, read: impl FnOnce(&events::Target) -> T) -> Result<T> {

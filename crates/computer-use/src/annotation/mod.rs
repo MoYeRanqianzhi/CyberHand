@@ -17,6 +17,52 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+/// Paint a set of edits over an immutable PNG using the same geometry,
+/// font and compositing rules as a live board. This path never opens a
+/// desktop session, and the image supplies the entire coordinate space.
+pub fn annotate_png(input: &[u8], edits: Vec<Edit>) -> Result<Vec<u8>> {
+    use crate::desktop::Display;
+    use std::{collections::BTreeMap, time::Instant};
+    use tiny_skia::{Pixmap, PixmapPaint, Transform};
+    // Bound the decoded allocation before constructing the pixmap.
+    ensure!(
+        input.len() >= 24 && input.starts_with(b"\x89PNG\r\n\x1a\n") && &input[12..16] == b"IHDR",
+        "expected PNG data"
+    );
+    let width = u32::from_be_bytes(input[16..20].try_into()?);
+    let height = u32::from_be_bytes(input[20..24].try_into()?);
+    ensure!(
+        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 16_777_216,
+        "annotation image exceeds 16 megapixels"
+    );
+    let mut pixels = Pixmap::decode_png(input)?;
+    if edits.is_empty() {
+        return Ok(input.to_vec());
+    }
+    let display = Display {
+        id: "image".into(),
+        origin: [0, 0],
+        width: width as i32,
+        height: height as i32,
+        primary: true,
+    };
+    let now = Instant::now();
+    let (scope, _) =
+        scene::Scope::default().prepare(edits, std::slice::from_ref(&display), None, now)?;
+    let scopes = BTreeMap::from([("image".into(), scope)]);
+    if let Some(image) = render::Renderer::default().compose(&scopes, &display, now)? {
+        pixels.draw_pixmap(
+            image.offset[0],
+            image.offset[1],
+            image.pixels.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    }
+    Ok(pixels.encode_png()?)
+}
+
 /// Explicit user controls for a whole board. Keeping these out of `Edit`
 /// prevents a per-conversation batch from reaching other agents' layers.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, ValueEnum)]
@@ -247,4 +293,44 @@ pub fn parse(words: &[String]) -> Result<Vec<Edit>> {
         }
     }
     Ok(vec![edit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tiny_skia::{Color, Pixmap};
+
+    #[test]
+    fn png_edits_are_bounded_and_use_image_coordinates() -> Result<()> {
+        let mut background = Pixmap::new(160, 100).unwrap();
+        background.fill(Color::WHITE);
+        let original = background.encode_png()?;
+        assert_eq!(annotate_png(&original, vec![])?, original);
+        let edits = parse(&[
+            "batch".into(),
+            r##"[{"type":"rect","points":[[8,8],[78,44]],"fill":true,"color":"#cc0044"},
+            {"type":"text","points":[[10,60]],"size":18,"text":"Review","color":"#007799"}]"##
+                .into(),
+        ])?;
+        let result = Pixmap::decode_png(&annotate_png(&original, edits)?)?;
+        assert_eq!(result.pixel(0, 0), background.pixel(0, 0));
+        assert_ne!(result.pixel(40, 24), background.pixel(40, 24));
+        assert_ne!(
+            &result.pixels()[160 * 50..],
+            &background.pixels()[160 * 50..]
+        );
+        let mut bad = Edit::new(Kind::Arrow);
+        bad.points = vec![[0, 0], [160, 90]];
+        assert!(annotate_png(&original, vec![bad]).is_err());
+        assert!(annotate_png(b"not an image", vec![]).is_err());
+        let mut oversized = original;
+        oversized[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(
+            annotate_png(&oversized, vec![])
+                .unwrap_err()
+                .to_string()
+                .contains("megapixels")
+        );
+        Ok(())
+    }
 }

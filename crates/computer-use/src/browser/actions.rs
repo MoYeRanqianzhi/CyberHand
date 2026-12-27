@@ -7,6 +7,18 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 
+/// A CSS-pixel viewport for live monitoring or frozen review. The
+/// optional accessibility tree is diagnostic and never replaces a
+/// caller's incremental snapshot or grants new element references.
+#[derive(Debug, serde::Serialize)]
+pub struct ReviewFrame {
+    pub document: String,
+    pub mime: String,
+    pub base64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<super::Snapshot>,
+}
+
 pub(super) fn text<'a>(p: &'a Value, name: &str) -> Result<&'a str> {
     p[name]
         .as_str()
@@ -638,6 +650,45 @@ impl Page<'_> {
             }
             sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Capture a JPEG preview or a lossless review image with its ARIA
+    /// tree. Discard a capture that crosses a document navigation.
+    pub async fn review_frame(&self, annotate: bool) -> Result<ReviewFrame> {
+        let document = self.document_id()?;
+        let options = if annotate {
+            json!({"scale":"css"})
+        } else {
+            json!({"scale":"css","type":"jpeg","quality":68})
+        };
+        let (mut image, snapshot) =
+            tokio::try_join!(self.capture("screenshot", &options), async {
+                if !annotate {
+                    return Ok(None);
+                }
+                self.read_snapshot(
+                    SnapshotOptions {
+                        boxes: true,
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await
+                .map(Some)
+            })?;
+        ensure!(
+            self.document_id()? == document,
+            "document changed during review capture"
+        );
+        let Value::String(base64) = image["base64"].take() else {
+            bail!("browser returned an empty review frame")
+        };
+        Ok(ReviewFrame {
+            document,
+            mime: text(&image, "mime")?.to_owned(),
+            base64,
+            snapshot,
+        })
     }
 
     async fn capture(&self, action: &str, p: &Value) -> Result<Value> {
