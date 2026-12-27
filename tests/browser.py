@@ -9,12 +9,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -61,6 +63,14 @@ class Page(BaseHTTPRequestHandler):
 
     def do_GET(self):
         Page.visits.append(self.path)
+        if (self.path=="/viewer/index.html" or re.fullmatch(r"/viewer/resources/[a-f0-9]{64}\.jpg",self.path)) and hasattr(self.server,"viewer"):
+            body=(self.server.viewer / self.path.removeprefix("/viewer/")).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type","image/jpeg" if self.path.endswith(".jpg") else "text/html")
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.startswith("/echo") and self.headers.get("Upgrade", "").lower() == "websocket":
             self.echo_socket()
             return
@@ -780,6 +790,67 @@ def check(folder, binary, server):
         cli("recording-read",fail=True)
         cli("goto","/first")
         print("Recorded trusted actions replayed in a fresh context with substituted secrets.")
+        before=cli("snapshot")["result"]["id"]
+        injection="</script><script>window.unsafe=1</script>"
+        cli("tracing-start","--title="+injection,"--aria-snapshots","--screen-snapshots")
+        cli("tracing-start",fail=True)
+        cli("tracing-group","Checkout")
+        cli("fill","input","trace value")
+        delta=cli("snapshot","--since="+before)["result"]
+        assert delta["base"]==before,delta
+        cli("run-code",r"""async page=>{
+            await page.evaluate(async()=>{
+                console.log("visit trace")
+                await fetch("/bytes").then(r=>r.arrayBuffer())
+            })
+            const ctx=await browser.newContext()
+            const child=await ctx.newPage("/excluded")
+            await child.evaluate(()=>console.log("excluded trace"))
+            await child.getByLabel("Message").fill("excluded text")
+            await ctx.close()
+            await page.bringToFront()
+        }""")
+        cli("click",".no-such","--timeout=80",fail=True)
+        cli("tracing-group-end")
+        info=cli("tracing-stop-chunk","trace.zip")["result"]
+        assert not info["truncated"] and info["actions"]>=5,info
+        with zipfile.ZipFile(root/"trace.zip") as z:
+            assert z.testzip() is None
+            trace=z.read("trace.trace")
+            assert b"excluded" not in trace and b"visit trace" in trace,trace[:500]
+            rows=[json.loads(line) for line in trace.splitlines()]
+            assert rows[0]["title"]==injection
+            assert {"before","after","console","aria-snapshot","frame-snapshot","screencast-frame","screenshot"}<={r["type"] for r in rows},rows[:5]
+            assert any(r.get("snapshot",{}).get("isMainFrame") and r["snapshot"]["html"][0]=="HTML" for r in rows)
+            assert any(r.get("error") for r in rows)
+            assert any(r.get("parentId") and r.get("method")=="fill" for r in rows)
+            assert any(b"Message" in z.read("resources/"+r["file"]) for r in rows if r["type"]=="aria-snapshot")
+            assert all(z.read("resources/"+r["file"]).startswith(b"\xff\xd8") for r in rows if r["type"]=="screenshot")
+            entries=[json.loads(line)["snapshot"] for line in z.read("trace.network").splitlines()]
+            assert not any("excluded" in r["request"]["url"] for r in entries)
+            body=next(r for r in entries if r["request"]["url"]==origin+"/bytes")["response"]["content"]
+            assert z.read("resources/"+body["_file"])==bytes(range(256))
+            # All paths in the archive are fixed or content-addressed.
+            assert all(n in ("index.html","trace.network","trace.trace") or
+                       re.fullmatch(r"resources/[a-f0-9]{64}\.[a-z]+",n) for n in z.namelist())
+            z.extractall(root/"viewer")
+        cli("tracing-start-chunk","Second")
+        cli("title")
+        cli("tracing-stop","chunk.zip")
+        with zipfile.ZipFile(root/"chunk.zip") as z:
+            assert b"Second" in z.read("trace.trace") and b"Checkout" not in z.read("trace.trace")
+        cli("tracing-stop",fail=True)
+        # Exercise the extracted viewer through the local fixture. The
+        # browser's file: navigation policy must stay in force.
+        server.viewer=root/"viewer"
+        cli("goto","/viewer/index.html")
+        observed=cli("run-code", """async page=>{
+            await page.getByRole("button",{name:"Network"}).click()
+            return await page.evaluate(()=>[window.unsafe===undefined,document.querySelector("#title").textContent,document.querySelector("summary").textContent])
+        }""")["result"]
+        assert observed[0] and injection in observed[1] and "/bytes" in observed[2],observed
+        cli("goto","/first")
+        print("Trace chunks, errors, network bodies, snapshot cursors, context boundaries and offline viewer passed.")
         simple = cli("""await expect(page).toHaveTitle("Local only")
             const buttons = await page.getByRole("button").allTextContents()
             return [buttons, await page.evaluate(()=>window.first[0])]""", entry="run")

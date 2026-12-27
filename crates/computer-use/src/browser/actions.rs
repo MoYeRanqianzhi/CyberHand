@@ -33,7 +33,19 @@ impl Browser {
     /// Execute a JSON browser command. The returned object identifies the
     /// instance and tab alongside the result. An explicit ID always wins
     /// over selection and a stale explicit ID never falls back to it.
-    pub async fn execute(&mut self, mut request: Value) -> Result<Value> {
+    pub async fn execute(&mut self, request: Value) -> Result<Value> {
+        let trace = self.begin_trace(&request);
+        if let Some(action) = &trace {
+            Box::pin(action.capture(self, "before")).await;
+        }
+        let result = Box::pin(self.dispatch(request)).await;
+        if let Some(action) = trace {
+            Box::pin(action.finish(self, &result)).await;
+        }
+        result
+    }
+
+    async fn dispatch(&mut self, mut request: Value) -> Result<Value> {
         let action = text(&request, "action")?.to_owned();
         let realms = request["_realms"] == true;
         let selected = request
@@ -42,6 +54,9 @@ impl Browser {
             .transpose()?;
         let mut tab = selected.unwrap_or(&self.selected).to_owned();
         let result = match action.as_str() {
+            name if name.starts_with("tracing-") => {
+                Box::pin(self.trace_command(&tab, &request)).await?
+            }
             "route"
             | "route-answer"
             | "route-from-har"

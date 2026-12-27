@@ -43,6 +43,42 @@ const TOOLS: &[Spec] = &[
     ),
     ("sessions", "List this conversation's browsers", "", ""),
     (
+        "start_tracing",
+        "Start a trace of actions in this browser context",
+        "",
+        "title screenshots snapshots ariaSnapshots screenSnapshots",
+    ),
+    (
+        "stop_tracing",
+        "Export the active trace as a ZIP with an offline viewer",
+        "",
+        "filename",
+    ),
+    (
+        "start_tracing_chunk",
+        "Start a new trace chunk, discarding an unsaved chunk",
+        "",
+        "title",
+    ),
+    (
+        "stop_tracing_chunk",
+        "Export this trace chunk without ending tracing",
+        "",
+        "filename",
+    ),
+    (
+        "tracing_group",
+        "Group subsequent trace actions",
+        "name",
+        "",
+    ),
+    (
+        "tracing_group_end",
+        "Finish the most recent trace group",
+        "",
+        "",
+    ),
+    (
         "start_recording",
         "Record trusted user actions in this tab until stopped",
         "",
@@ -402,7 +438,8 @@ fn property(key: &str) -> Value {
         "all" | "clear" | "static" | "accept" | "headed" | "webmcp" | "fullPage"
         | "omitBackground" | "doubleClick" | "slowly" | "submit" | "interactive" | "boxes"
         | "indexedDB" | "sessionStorage" | "httpOnly" | "secure" | "landscape"
-        | "printBackground" | "omitContent" => json!({"type":"boolean"}),
+        | "printBackground" | "omitContent" | "screenshots" | "snapshots" | "ariaSnapshots"
+        | "screenSnapshots" => json!({"type":"boolean"}),
         "paths" | "items" | "values" | "modifiers" | "headers" => {
             json!({"type":"array","items":{"type":"string"}})
         }
@@ -478,6 +515,15 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
             action = format!("tab-{verb}");
         }
         "navigate" => action = "goto".into(),
+        "start_tracing" => {
+            action = "tracing-start".into();
+            let obj = p.as_object_mut().unwrap();
+            obj.entry("screenshots").or_insert(json!(true));
+            obj.entry("snapshots").or_insert(json!(true));
+        }
+        "stop_tracing" => action = "tracing-stop".into(),
+        "start_tracing_chunk" => action = "tracing-start-chunk".into(),
+        "stop_tracing_chunk" => action = "tracing-stop-chunk".into(),
         "start_recording" => action = "recording-start".into(),
         "stop_recording" => action = "recording-stop".into(),
         "read_recording" => action = "recording-read".into(),
@@ -719,6 +765,7 @@ impl Gateway {
                         | "route-from-har"
                         | "video-stop"
                         | "tracing-stop"
+                        | "tracing-stop-chunk"
                         | "recording-stop"
                         | "download-save"
                 );

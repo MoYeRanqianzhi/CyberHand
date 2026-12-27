@@ -13,6 +13,7 @@
 //! # Ok(()) }
 //! ```
 mod actions;
+mod archive;
 mod binding;
 mod callbacks;
 mod context;
@@ -33,6 +34,7 @@ mod request;
 mod route;
 mod settings;
 mod snapshot;
+mod trace;
 mod webmcp;
 mod wire;
 
@@ -285,6 +287,7 @@ impl Browser {
 
     pub async fn close_context(&mut self, name: &str) -> Result<()> {
         let id = self.contexts.get(name).context("no such owned context")?;
+        let selected = self.context_name(self.selected()) == Some(name);
         self.wire
             .call(
                 "",
@@ -296,9 +299,15 @@ impl Browser {
             s.forget_downloads(id);
             s.defaults.remove(id);
             s.forget_scripts(id);
+            s.traces.remove(id);
         });
         self.download_dirs.remove(id);
         self.contexts.remove(name);
+        // Closing a context invalidates its selection just as closing
+        // an individual tab does. Never switch to another context here.
+        if selected {
+            self.selected.clear()
+        }
         Ok(())
     }
 

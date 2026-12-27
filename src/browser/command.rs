@@ -44,6 +44,9 @@ Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              downloads  download ID  download-save ID FILE  download-cancel ID  download-delete ID
              event-cursor  events --after=N  wait-for-event EVENT [--after=N]
              recording-start  recording-read  recording-stop [FILE]
+             tracing-start [--title=NAME] [--aria-snapshots]  tracing-stop [FILE]
+             tracing-start-chunk [TITLE]  tracing-stop-chunk [FILE]
+             tracing-group NAME  tracing-group-end
              dialog  dialog-accept [TEXT]  dialog-dismiss  highlight  hide-highlight
              press KEY  keydown KEY  keyup KEY  type TEXT  insert-text TEXT
              mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
@@ -225,7 +228,9 @@ fn positionals(action: &str) -> &'static [&'static str] {
         }
         "console" => &["level"],
         "requests" => &["filter"],
-        "video-chapter" => &["title"],
+        "video-chapter" | "tracing-start-chunk" => &["title"],
+        "tracing-group" => &["name"],
+        "tracing-stop-chunk" => &["filename"],
         "download" | "download-cancel" | "download-delete" => &["id"],
         "download-save" => &["id", "filename"],
         "extension" => &["directory"],
@@ -299,6 +304,11 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "landscape"
                     | "printBackground"
                     | "asFunction"
+                    | "snapshots"
+                    | "ariaSnapshots"
+                    | "screenSnapshots"
+                    | "screenshots"
+                    | "sources"
                     | "cursor"
                     | "raw"
                     | "annotate"
@@ -440,6 +450,11 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
     if action == "screenshot" && p["hires"] != true && p.get("scale").is_none() {
         p["scale"] = json!("css");
     }
+    if action == "tracing-start" {
+        let obj = p.as_object_mut().unwrap();
+        obj.entry("screenshots").or_insert(json!(true));
+        obj.entry("snapshots").or_insert(json!(true));
+    }
     let output = p["filename"].as_str().map(PathBuf::from);
     if let Some(path) = &output {
         ensure!(!path.try_exists()?, "output already exists");
@@ -457,8 +472,17 @@ pub(crate) fn deliver(
 ) -> Result<()> {
     let artifact = matches!(
         action,
-        "screenshot" | "pdf" | "video-stop" | "tracing-stop" | "response-body" | "download-save"
+        "screenshot"
+            | "pdf"
+            | "video-stop"
+            | "tracing-stop"
+            | "tracing-stop-chunk"
+            | "response-body"
+            | "download-save"
     );
+    if artifact && out["result"].is_null() {
+        return Ok(());
+    }
     let data = if artifact {
         out["result"]["base64"].as_str()
     } else {
@@ -523,6 +547,11 @@ pub(crate) fn deliver(
     let mut receipt = json!({"path":dest,"bytes":bytes.len(),"mime":mime});
     if action == "recording-stop" {
         for key in ["inputs", "actions", "truncated"] {
+            receipt[key] = out["result"][key].take();
+        }
+    }
+    if matches!(action, "tracing-stop" | "tracing-stop-chunk") {
+        for key in ["actions", "truncated"] {
             receipt[key] = out["result"][key].take();
         }
     }

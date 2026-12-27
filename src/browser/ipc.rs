@@ -147,7 +147,12 @@ impl ScriptClient {
         let mut row = request(pipe, p, Access::Tool, &self.owner).await?;
         if matches!(
             action.as_str(),
-            "screenshot" | "pdf" | "download-save" | "video-stop" | "tracing-stop"
+            "screenshot"
+                | "pdf"
+                | "download-save"
+                | "video-stop"
+                | "tracing-stop"
+                | "tracing-stop-chunk"
         ) {
             super::command::deliver(&mut row, None, &action, false)?;
         }

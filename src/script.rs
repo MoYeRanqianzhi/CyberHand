@@ -70,6 +70,7 @@ pub(crate) enum Event {
 #[derive(Default)]
 struct Budget {
     browser_run: uuid::Uuid,
+    browser_source: Option<String>,
     calls: AtomicUsize,
     pending: AtomicUsize,
     workflows: AtomicUsize,
@@ -109,6 +110,10 @@ impl Budget {
                 // A callback is scoped to this interpreter, including
                 // across local IPC calls. Never accept its owner from JS.
                 args.as_object_mut().unwrap().remove("_script");
+                args.as_object_mut().unwrap().remove("_source");
+                if args["action"] == "tracing-start" && args["sources"] == true {
+                    args["_source"] = json!(budget.browser_source);
+                }
                 if args["action"]
                     .as_str()
                     .is_some_and(|v| v.starts_with("api-") || v.starts_with("handle-"))
@@ -125,6 +130,7 @@ impl Budget {
                                 | "expose-binding"
                                 | "route-websocket"
                                 | "recording-start"
+                                | "tracing-start"
                                 | "resume-operation"
                                 | "abandon-operation"
                         )
@@ -269,6 +275,7 @@ impl Script {
         let (tx, rx) = mpsc::channel(PENDING * 2);
         let budget = Arc::new(Budget {
             browser_run: uuid::Uuid::new_v4(),
+            browser_source: tools.contains(&"browser").then(|| code.clone()),
             ..Budget::default()
         });
         let functions = budget.clone();

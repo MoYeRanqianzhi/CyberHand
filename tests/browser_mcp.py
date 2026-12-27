@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from http.server import ThreadingHTTPServer
 from browser import Page
 
@@ -90,6 +91,43 @@ def exercise(binary, root, origin, *options):
         assert current["tabs"]==1 and current["selected"]==main["tab"],current
         browser("click", "b", target=field, fail=True, timeout=300)
         browser("close", "b", browserId=main["browserId"], fail=True)
+        browser("start_tracing",title="Thread A")
+        browser("stop_tracing","b",fail=True)
+        browser("tracing_group",name="Typing")
+        browser("evaluate",function="()=>console.log('trace A')")
+        browser("evaluate","b",function="()=>console.log('trace B')")
+        browser("tracing_group_end")
+        browser("stop_tracing",filename="../cross.zip",fail=True)
+        if "--browser-root" in options:
+            browser("stop_tracing",filename="actions.zip")
+            with zipfile.ZipFile(root/"workspace"/"actions.zip") as z:
+                trace=z.read("trace.trace")
+                assert b"trace A" in trace and b"trace B" not in trace
+            result=browser("run",code="""
+                const original=browser.page((await browser.info()).selected)
+                const ctx=await browser.newContext()
+                const t=ctx.tracing
+                await t.start({snapshots:{dom:true,aria:true,screen:true},sources:true})
+                const group=await t.group("First tab")
+                const tab=await ctx.newPage(args.url)
+                await group.dispose()
+                await tab.close()
+                const zip=await t.stopChunk({path:"initial.zip"})
+                await t.startChunk({title:"Second"})
+                await ctx.newPage(args.url)
+                await t.stop({path:"second.zip"})
+                await ctx.close()
+                await original.bringToFront()
+                return zip.mime
+            """,args={"url":origin+"/traced"})
+            assert result["result"]=="application/zip",result
+            with zipfile.ZipFile(root/"workspace"/"initial.zip") as z:
+                assert b"tracing" in z.read("resources/source-run.js")
+                assert b"First tab" in z.read("trace.trace") and b"/traced" in z.read("trace.network")
+        else:
+            browser("stop_tracing",filename="actions.zip",fail=True)
+            trace=browser("stop_tracing")["result"]
+            assert base64.b64decode(trace["base64"]).startswith(b"PK")
         assert browser("run_code_unsafe", code="async page=>page.getByLabel('Message').inputValue()")["result"] == "one"
         browser("run_code_unsafe", code="async page=>require('node:fs')", fail=True)
         browser("run", code="return await tools.browser({action:'open',session:'s',executable:'x'})", fail=True)

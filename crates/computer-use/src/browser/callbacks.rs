@@ -36,6 +36,7 @@ impl ScriptCommands {
                 defaults.routes.release("", run);
             }
             let mut cleanup = s.release_bindings(run);
+            s.traces.retain(|_, trace| trace.retain(run));
             cleanup.extend(s.targets.iter_mut().flat_map(|t| {
                 let mut effects = t.routes.release(&t.session, run);
                 effects.extend(t.handles.release(&t.session, run));

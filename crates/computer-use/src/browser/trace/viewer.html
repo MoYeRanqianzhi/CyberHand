@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>CyberHand · Trace</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:#172233;font:14px system-ui,sans-serif}
+header,nav,button{display:flex;align-items:center;gap:10px}header{background:#152332;color:white;padding:14px 20px}
+header b{font-size:16px}#title{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+main{display:grid;grid-template-columns:minmax(230px,26%) 1fr;height:calc(100vh - 54px)}
+aside,section{overflow:auto}aside,nav{background:white;border-right:1px solid #d2dbe5}
+nav{padding:8px;position:sticky;top:0;flex-wrap:wrap;border-bottom:1px solid #d2dbe5}
+button,input{border:1px solid transparent;font:inherit;padding:7px 12px;border-radius:5px;background:#eef2f7;color:#1f364a}
+button{cursor:pointer}button:hover{background:#dce7f1}button[aria-pressed=true]{background:#005f62;color:white}
+aside button{width:100%;background:transparent;justify-content:space-between;text-align:left;overflow-wrap:anywhere}
+button small{white-space:nowrap}input{width:100%;background:white;border-color:#b4c2cf}
+article{margin:16px}pre{border:1px solid #d2dbe5;background:white;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;padding:16px}
+img{max-width:100%;max-height:58vh;display:block;margin:0 auto 12px;box-shadow:0 2px 12px #17223324}
+.error{color:#b32626}#notice{color:#ffda98}a{color:#00696b}
+@media(max-width:680px){main{grid-template-columns:1fr;grid-template-rows:35% 65%}header{padding:12px}}
+</style>
+<header><b>CyberHand</b><span id="title"></span><span id="notice"></span></header>
+<main><aside><nav><input type="search" aria-label="Filter actions" placeholder="Filter actions"></nav><div id="actions"></div></aside>
+<section><nav id="views"></nav><article></article></section></main>
+<script>
+"use strict"
+// Capture data has no authority over the reader. Only hash-named
+// resources in the archive can be displayed as screenshots.
+const $=s=>document.querySelector(s)
+function lines(b64) {
+  const text=new TextDecoder().decode(Uint8Array.from(atob(b64),c=>c.charCodeAt(0)))
+  return text.split("\n").filter(Boolean).map(JSON.parse)
+}
+const trace=lines("__TRACE__"),network=lines("__NETWORK__").map(e=>e.snapshot)
+const actions=new Map(),consoleRows=[],images=[]
+for(const e of trace){
+  if(e.type==="before")actions.set(e.callId,{...e,details:[]})
+  if(e.type==="screencast-frame")images.push(e)
+  if(e.type==="console")consoleRows.push(e)
+  const d=e.snapshot??e,a=actions.get(d.callId)
+  if(e.type==="after"&&a)Object.assign(a,{endTime:e.endTime,error:e.error})
+  else if(a&&e.type!=="before")a.details.push({...d,type:e.type})
+}
+$("#title").textContent=trace[0].title+"  ·  "+new Date(trace[0].wallTime).toLocaleString()
+if(__TRUNCATED__)$("#notice").textContent="Partial recording"
+let current,view="After"
+function add(parent,tag,text,click){
+  const el=document.createElement(tag)
+  if(text!==undefined)el.textContent=text
+  if(click)el.onclick=click
+  parent.append(el)
+  return el
+}
+function render(){
+  for(const b of $("#views").children)b.setAttribute("aria-pressed",b.textContent===view)
+  const root=$("article")
+  root.replaceChildren()
+  if(view==="Network"||view==="Console"){
+    const rows=view==="Network"?network:consoleRows
+    for(const r of rows){
+      const d=add(root,"details")
+      add(d,"summary",r.request?[r.response.status,r.request.method,r.request.url].join(" "):r.messageType+" · "+r.text)
+      add(d,"pre",JSON.stringify(r,null,2))
+    }
+    if(!rows.length)add(root,"p","No events recorded")
+    return
+  }
+  if(!current){add(root,"p","No actions recorded");return}
+  const a=current
+  add(root,"h2",a.title)
+  if(a.error)add(root,"pre",a.error.message).className="error"
+  const phase=view.toLowerCase()
+  const events=a.details.filter(e=>e.phase===phase)
+  const shot=events.find(e=>e.type==="screenshot")??images.find(e=>e.timestamp>=a.startTime && e.timestamp<=a.endTime)
+  if(shot&&/^[a-f0-9]{64}\.jpg$/.test(shot.file)){
+    const image=add(root,"img")
+    image.alt=view+" "+a.title
+    image.src="resources/"+shot.file
+  }
+  add(root,"pre",JSON.stringify({params:a.params,stack:a.stack,events:events.filter(e=>e.type!=="screenshot")},null,2))
+  for(const e of events)if(e.type==="aria-snapshot"&&/^[a-f0-9]{64}\.yml$/.test(e.file))
+    add(root,"a","ARIA snapshot").href="resources/"+e.file
+  for(const e of a.details)if(e.type==="log")add(root,"pre",e.message)
+}
+for(const label of ["Before","After","Network","Console"])add($("#views"),"button",label,()=>{view=label;render()})
+function select(a){
+  current=a
+  for(const b of $("#actions").children)b.setAttribute("aria-pressed",b===a.button)
+  if(!["Before","After"].includes(view))view="After"
+  render()
+}
+for(const a of actions.values()){
+  const b=add($("#actions"),"button",a.title,()=>select(a))
+  a.button=b
+  a.depth=a.parentId?(actions.get(a.parentId)?.depth??0)+1:0
+  b.style.paddingLeft=12+Math.min(5,a.depth)*14+"px"
+  if(a.error)b.className="error"
+  add(b,"small",a.endTime!==undefined?Math.round(a.endTime-a.startTime)+" ms":"Incomplete")
+}
+$("input").oninput=e=>{
+  const query=e.target.value.toLowerCase()
+  for(const a of actions.values())a.button.style.display=a.title.toLowerCase().includes(query)?"":"none"
+}
+select(actions.values().next().value)
+</script>
+</html>

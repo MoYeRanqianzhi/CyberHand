@@ -758,6 +758,102 @@ fn mime(headers: &Value) -> &str {
         .unwrap_or("application/octet-stream")
 }
 
+impl Request {
+    fn har_metadata(&self) -> Result<Option<Value>> {
+        let d = &self.data;
+        let url = d["url"].as_str().unwrap_or_default();
+        let Ok(parsed) = url::Url::parse(url) else {
+            return Ok(None);
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Ok(None);
+        }
+        let date = time::OffsetDateTime::from_unix_timestamp_nanos(
+            (d["time"].as_f64().unwrap_or(0.) * 1e9) as i128,
+        )?
+        .format(&time::format_description::well_known::Rfc3339)?;
+        let query = parsed
+            .query_pairs()
+            .map(|(k, v)| json!({"name":k,"value":v}))
+            .collect::<Vec<_>>();
+        let version = d["protocol"].as_str().unwrap_or("HTTP/1.1");
+        let request = json!({"method":d["method"],"url":url,"httpVersion":version,"cookies":[],
+                "headers":pairs(&d["requestHeaders"]),"queryString":query,"headersSize":-1,"bodySize":0});
+        let content = json!({"mimeType":d["mime"].as_str().unwrap_or(""),"size":0});
+        let redirect = d["responseHeaders"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            .and_then(|(_, v)| v.as_str())
+            .unwrap_or_default();
+        let duration = d["duration"].as_f64().unwrap_or(0.).max(0.);
+        let mut entry = json!({"startedDateTime":date,"time":duration,"request":request,
+                "response":{"status":d["status"].as_u64().unwrap_or(0),"statusText":d["statusText"].as_str().unwrap_or(""),
+                    "httpVersion":version,"cookies":[],"headers":pairs(&d["responseHeaders"]),"content":content,"redirectURL":redirect,
+                    "headersSize":-1,"bodySize":d["bytes"].as_u64().unwrap_or(0)},
+                "cache":{},"timings":{"send":0,"wait":duration,"receive":0},"_resourceType":d["resourceType"]});
+        if let Some(failure) = d["failure"].as_str() {
+            entry["response"]["_failureText"] = json!(failure);
+        }
+        Ok(Some(entry))
+    }
+}
+
+impl Traffic {
+    // Freeze metadata before a tab closes or a caller clears their own
+    // request list. Body retrieval stays scoped to the issuing renderer.
+    pub(super) fn trace_event(
+        &self,
+        trace: &mut super::trace::Trace,
+        t: &Target,
+        sequence: u64,
+        method: &str,
+        p: &Value,
+    ) {
+        if matches!(
+            method,
+            "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" | "Log.entryAdded"
+        ) {
+            if let Some(entry) = self.entries.back().filter(|e| e.sequence == sequence) {
+                trace.console(&t.info.id, &entry.data);
+            }
+            return;
+        }
+        if !matches!(
+            method,
+            "Network.loadingFinished" | "Network.loadingFailed" | "Network.requestWillBeSent"
+        ) {
+            return;
+        }
+        let Some(native) = p["requestId"].as_str() else {
+            return;
+        };
+        if let Some(r) = self
+            .requests
+            .iter()
+            .rev()
+            .find(|r| r.end == sequence && r.session == t.session && r.native == native)
+            && trace.accepts_network(r.start)
+            && let Ok(Some(mut entry)) = r.har_metadata()
+        {
+            if let Some(body) = r.data["requestBody"].as_str() {
+                entry["request"]["bodySize"] = json!(body.len());
+                entry["request"]["postData"] =
+                    json!({"text":body,"mimeType":mime(&r.data["requestHeaders"])});
+            }
+            entry["_frameref"] = r.data["frameId"].clone();
+            trace.network(
+                &t.session,
+                native,
+                r.data["time"].as_f64().unwrap_or_default() * 1000.,
+                entry,
+                r.synthetic.clone(),
+            );
+        }
+    }
+}
+
 impl Page<'_> {
     pub(super) async fn har(&self, action: &str, p: &Value) -> Result<Value> {
         if action == "har-start" {
@@ -787,31 +883,17 @@ impl Page<'_> {
         let mut entries = Vec::new();
         let mut bytes = 0;
         for r in requests {
-            let d = &r.data;
-            let url = d["url"].as_str().unwrap_or_default();
-            let Ok(parsed) = url::Url::parse(url) else {
+            let Some(mut entry) = r.har_metadata()? else {
                 continue;
             };
-            if !matches!(parsed.scheme(), "http" | "https") {
-                continue;
-            }
-            let date = time::OffsetDateTime::from_unix_timestamp_nanos(
-                (d["time"].as_f64().unwrap_or(0.) * 1e9) as i128,
-            )?
-            .format(&time::format_description::well_known::Rfc3339)?;
-            let query = parsed
-                .query_pairs()
-                .map(|(k, v)| json!({"name":k,"value":v}))
-                .collect::<Vec<_>>();
-            let version = d["protocol"].as_str().unwrap_or("HTTP/1.1");
-            let mut request = json!({"method":d["method"],"url":url,"httpVersion":version,"cookies":[],
-                "headers":pairs(&d["requestHeaders"]),"queryString":query,"headersSize":-1,"bodySize":0});
+            let d = &r.data;
+            let request = &mut entry["request"];
             if d["hasPostData"] == true {
                 let post = self.request_body(&r).await?;
                 request["bodySize"] = json!(post.as_str().map(str::len).unwrap_or(0));
                 request["postData"] = json!({"mimeType":mime(&d["requestHeaders"]),"text":post});
             }
-            let mut content = json!({"mimeType":d["mime"].as_str().unwrap_or(""),"size":0});
+            let content = &mut entry["response"]["content"];
             if r.end != 0
                 && r.response != 0
                 && d["redirectedTo"].is_null()
@@ -827,26 +909,10 @@ impl Page<'_> {
                     Ok(value) => {
                         content["encoding"] = json!("base64");
                         content["text"] = value["base64"].clone();
-                        content["size"] = json!(STANDARD.decode(text(&content, "text")?)?.len());
+                        content["size"] = json!(STANDARD.decode(text(content, "text")?)?.len());
                     }
                     Err(e) => content["_error"] = json!(e.to_string()),
                 }
-            }
-            let redirect = d["responseHeaders"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-                .and_then(|(_, v)| v.as_str())
-                .unwrap_or_default();
-            let duration = d["duration"].as_f64().unwrap_or(0.).max(0.);
-            let mut entry = json!({"startedDateTime":date,"time":duration,"request":request,
-                "response":{"status":d["status"].as_u64().unwrap_or(0),"statusText":d["statusText"].as_str().unwrap_or(""),
-                    "httpVersion":version,"cookies":[],"headers":pairs(&d["responseHeaders"]),"content":content,"redirectURL":redirect,
-                    "headersSize":-1,"bodySize":d["bytes"].as_u64().unwrap_or(0)},
-                "cache":{},"timings":{"send":0,"wait":duration,"receive":0},"_resourceType":d["resourceType"]});
-            if let Some(failure) = d["failure"].as_str() {
-                entry["response"]["_failureText"] = json!(failure);
             }
             bytes += entry.to_string().len();
             ensure!(

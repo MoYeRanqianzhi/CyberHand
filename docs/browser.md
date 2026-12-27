@@ -125,6 +125,25 @@ ch browser run-code --filename=replay.js --arg-file=inputs.json
 
 导出结果的 `inputs` 列出需要补充的参数名。识别为密码、验证码的输入、上传文件和部分带敏感参数的网址会用占位符代替。按参数名准备 JSON 对象，例如 `{"secret1":"测试值"}`。没有参数时可省略 `--arg-file`。参数不全时回放会在执行操作前报错。普通表单、网址和元素文字仍可能含有隐私信息，分享或回放前应检查代码。若 `truncated` 为真，请分段录制。回放会实际操作网页。
 
+### 追踪和离线查看
+
+在同一个浏览器上下文中开始和停止追踪。CLI 和 MCP 默认在操作前后截屏、采集 DOM 结构并记录网络活动。用 `--aria-snapshots` 增加无障碍树，`--screen-snapshots` 将截图明确标记到相应操作的前后阶段。解压 ZIP 后直接打开其中的 `index.html`，可按操作筛选，查看截图、结构、失败原因、请求和控制台消息。
+
+```sh
+ch browser tracing-start --title="购物流程" --aria-snapshots --screen-snapshots
+ch browser tracing-group "查看商品"
+ch browser click "button"
+ch browser tracing-group-end
+ch browser tracing-stop-chunk products.zip
+ch browser tracing-start-chunk "结算"
+ch browser snapshot
+ch browser tracing-stop checkout.zip
+```
+
+脚本可在第一个页面创建前调用 `await context.tracing.start({screenshots:true, snapshots:{dom:true, aria:true, screen:true}})`，再调用 `group(name)`、`groupEnd()`、`stopChunk()`、`startChunk()` 或 `stop()`。脚本须明确启用需要的快照。开始新分段会丢弃未导出的当前段。直接 CLI 脚本用返回值中的临时文件路径，Harness 和 MCP 可在获准的目录内指定 `{path:"example.zip"}`。脚本发起的追踪在该次运行结束时清理。
+
+追踪可能包含表单、截图、网络凭据、页面文字和响应正文。脚本显式指定 `sources:true` 时还会附带执行的脚本。响应正文从原连接读取，标签关闭或缓存回收后可能缺失。每段保留的数据有上限，导出结果中 `truncated:true` 表示记录不完整。DOM 仅用于检查结构，不会执行其中的脚本。
+
 ### 框架、Worker 和页面回调
 
 按元素定位框架时使用 `page.frameLocator("iframe").getByRole("button")`。需要操作整个文档时，用 `page.frame("名称")`、`page.frame({url: /checkout/})` 或 `page.frames()`。同一个框架跨源导航后仍可使用，原文档的元素句柄会失效。`page.workers()` 列出页面的专用 Worker。创建事件可能早于 Worker 脚本的执行，需要等待应用自己的就绪信号。

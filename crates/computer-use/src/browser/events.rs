@@ -61,6 +61,7 @@ pub(super) struct State {
     pub calls: super::binding::Calls,
     pub sequence: u64,
     pub traffic: super::network::Traffic,
+    pub traces: HashMap<String, super::trace::Trace>,
     pub downloads: Vec<super::download::Item>,
     pub journal: super::observe::Journal,
     // A short rolling journal supports waits registered immediately before
@@ -243,6 +244,9 @@ impl State {
                 };
                 if !t.storage_document {
                     self.traffic.record(t, method, p, self.sequence);
+                    if let Some(trace) = self.traces.get_mut(&t.info.context) {
+                        self.traffic.trace_event(trace, t, self.sequence, method, p)
+                    }
                 }
                 t.frame_event(method, p);
                 if method == "Page.frameNavigated" {

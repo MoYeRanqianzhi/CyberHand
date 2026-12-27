@@ -211,6 +211,21 @@ function __browserAPI(host) {
                 _options:options
             }
             ctx.request=__chRequestContext(wide,ctx)
+            // Keep the tracing scope even when the last tab has closed
+            // or when start() precedes the first page in this context.
+            const disposable=async(action,params,finish)=>{
+                await wide(action,params)
+                let done
+                return {dispose:()=>done??=wide(finish,{})}
+            }
+            ctx.tracing={
+                start:opts=>disposable("tracing-start",opts,"tracing-stop"),
+                stop:opts=>wide("tracing-stop",opts),
+                startChunk:opts=>disposable("tracing-start-chunk",opts,"tracing-stop-chunk"),
+                stopChunk:opts=>wide("tracing-stop-chunk",opts),
+                group:(name,opts)=>disposable("tracing-group",{...opts,name},"tracing-group-end"),
+                groupEnd:()=>wide("tracing-group-end",{})
+            }
             routing(ctx,wide)
             ctx.setHTTPCredentials=credentials=>wide("set-http-credentials",{credentials})
             ctx._events=__chEmitter(ctx,wide,async row=>{

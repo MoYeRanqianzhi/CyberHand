@@ -168,6 +168,16 @@ fn layout(data: &Value) -> HashMap<u64, [f64; 4]> {
 
 impl Page<'_> {
     pub async fn snapshot(&self, options: SnapshotOptions) -> Result<Snapshot> {
+        self.read_snapshot(options, true).await
+    }
+
+    // Diagnostic snapshots must not replace a caller's previous diff
+    // baseline or grant new references to actions outside that snapshot.
+    pub(super) async fn read_snapshot(
+        &self,
+        options: SnapshotOptions,
+        publish: bool,
+    ) -> Result<Snapshot> {
         let root = if let Some(root) = &options.root {
             Some(
                 self.node(root).await?["backendNodeId"]
@@ -344,6 +354,9 @@ impl Page<'_> {
             removed: vec![],
             order: vec![],
         };
+        if !publish {
+            return Ok(next);
+        }
         let mut scope = serde_json::to_value(&options)?;
         scope["since"] = Value::Null;
         scope["frame"] = json!(frame);
