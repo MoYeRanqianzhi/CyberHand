@@ -85,23 +85,33 @@ function __browserAPI(host) {
         function context(key, options={}) {
             if (contexts.has(key)) return contexts.get(key)
             const members = () => Array.from(pages.values()).filter(s => s.ctx===key && !s.closed)
+            let closed=false
+            async function wide(action,params) {
+                if(closed)throw new Error("Browser context was closed")
+                const target=members()[0]
+                return (await send(action,{...params,contextWide:true,context:key??"",tab:target?.tab})).result
+            }
             const ctx = {
-                name:key, browser:()=>api,
+                name:key, browser:()=>api,isClosed:()=>closed,
                 pages:()=>members().map(s=>s.page),
                 async newPage(url) {
                     const params={}
                     if (key !== undefined) params.context = key
-                    if (url !== undefined) params.url = url
+                    if(closed)throw new Error("Browser context was closed")
+                    if (url !== undefined && !handlers.size) params.url = url
                     await ctx._events.before()
                     const row = await send("tab-new",params)
                     selected=row.tab
                     const state=bind(row.tab,key)
                     state.url=row.url || url || "about:blank"
                     state.viewport=options.viewport
+                    if(url!==undefined && params.url===undefined)await state.page.goto(url)
                     await ctx._events.after()
                     return state.page
                 },
                 async close() {
+                    if(closed)return
+                    closed=true
                     if (key === undefined) return api.close()
                     await send("context-close",{name:key})
                     for (const s of members()) {s.closed=true;pages.delete(s.tab)}
@@ -113,10 +123,6 @@ function __browserAPI(host) {
                     const page=ctx.pages()[0] || await ctx.newPage()
                     return page._run(action,params)
                 },
-                async _each(action, params) {
-                    if (!ctx.pages().length) await ctx.newPage()
-                    for (const page of ctx.pages()) await page._run(action,params)
-                },
                 cookies:urls=>ctx._run("cookie-list", urls===undefined?{}:{urls:list(urls)}),
                 addCookies:cookies=>ctx._run("cookie-add",{cookies}),
                 clearCookies:filter=>ctx._run("cookie-clear",filter),
@@ -124,18 +130,13 @@ function __browserAPI(host) {
                 setStorageState:state=>ctx._run("state-load",{state}),
                 grantPermissions:(permissions,opts)=>ctx._run("grant-permissions",{...opts,permissions}),
                 clearPermissions:()=>ctx._run("clear-permissions"),
-                setExtraHTTPHeaders:headers=>ctx._each("set-headers",{headers}),
-                setOffline:offline=>ctx._each("network-state-set",{state:offline?"offline":"online"}),
-                setGeolocation:geo=>ctx._each(geo?"set-geolocation":"clear-geolocation",geo||{}),
-                addInitScript:(fn,arg)=>ctx._each("add-init-script",{code:init(fn,arg)}),
+                setExtraHTTPHeaders:headers=>wide("set-headers",{headers}),
+                setOffline:offline=>wide("network-state-set",{state:offline?"offline":"online"}),
+                setGeolocation:geo=>wide(geo?"set-geolocation":"clear-geolocation",geo||{}),
+                addInitScript:(fn,arg)=>wide("add-init-script",{code:init(fn,arg)}),
                 _options:options
             }
-            const control=async(action,params)=>{
-                const member=members()[0]
-                if(!member)throw new Error("Open a page in this context first")
-                return (await send(action,{...params,tab:member.tab})).result
-            }
-            ctx._events=__chEmitter(ctx,control,async row=>{
+            ctx._events=__chEmitter(ctx,wide,async row=>{
                 const target=bind(row.tab,key)
                 return target.page._decode(row)
             },true,()=>options.timeout??timeout)

@@ -199,8 +199,10 @@ impl State {
             if e.tab == tab && e.event == "close" {
                 closed = true
             }
-            if (e.tab == tab
-                || query.context && current.is_some_and(|t| t.info.context == row.context))
+            if query
+                .context
+                .as_ref()
+                .map_or(e.tab == tab, |id| *id == row.context)
                 && query.event.is_none_or(|name| name == e.event)
             {
                 if events.len() >= query.limit || bytes + row.bytes > 1 << 20 {
@@ -213,7 +215,7 @@ impl State {
             cursor = e.cursor;
         }
         ensure!(
-            current.is_some() || closed && !events.is_empty(),
+            query.context.is_some() || current.is_some() || closed && !events.is_empty(),
             "browser tab closed or authorization revoked"
         );
         Ok(EventBatch {
@@ -228,7 +230,7 @@ struct Query<'a> {
     after: u64,
     event: Option<&'a str>,
     limit: usize,
-    context: bool,
+    context: Option<String>,
 }
 
 impl Browser {
@@ -263,8 +265,13 @@ impl Browser {
     }
 
     pub(super) async fn event_command(&self, tab: &str, action: &str, p: &Value) -> Result<Value> {
+        let context = (p["contextWide"] == true)
+            .then(|| self.setting_context(tab, p))
+            .transpose()?;
         if action == "event-cursor" {
-            self.page(Some(tab))?;
+            if context.is_none() {
+                self.page(Some(tab))?;
+            }
             return Ok(json!(self.event_cursor()));
         }
         let one = action == "wait-for-event";
@@ -281,7 +288,7 @@ impl Browser {
         let query = Query {
             after,
             event,
-            context: p["contextWide"] == true,
+            context,
             limit: if one {
                 1
             } else {
@@ -321,7 +328,7 @@ impl Page<'_> {
                     after,
                     event: Some(event),
                     limit: 1,
-                    context: false,
+                    context: None,
                 },
                 wait,
             )

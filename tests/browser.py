@@ -59,7 +59,8 @@ class Page(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(dict(self.headers)).encode())
             return
         data = b"""<!doctype html><title>Local only</title>
-            <script>window.first=[innerWidth,localStorage.getItem('token')]</script>
+            <script>window.first=[innerWidth,localStorage.getItem('token')]
+                    window.early=window.seed||null</script>
             <input aria-label="Message"><button>Submit</button>"""
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -223,6 +224,38 @@ def check(folder, binary, server):
             return values
         }""")
         assert result["result"] == ["before", "different", 713, origin+"/first"], result
+        inheritance = cli("run-code", """async page=>{
+            await page.title()
+            const ctx=await browser.newContext({viewport:{width:657,height:499},extraHTTPHeaders:{"X-A":"original"}})
+            await ctx.addInitScript(name=>{window.seed=name},"early")
+            await ctx.setExtraHTTPHeaders({"X-A":"ctx","X-B":"shared"})
+            if(ctx.pages().length!==0)throw Error("unexpected placeholder tab")
+            const created=ctx.waitForEvent("page",{timeout:3000})
+            const p=await ctx.newPage("/isolated")
+            if((await created)!==p)throw Error("unexpected page created")
+            await p.setExtraHTTPHeaders({"x-a":"local"})
+            await ctx.setExtraHTTPHeaders({"X-A":"changed","X-B":"shared"})
+            const fetchHeaders=async p=>p.evaluate(async()=>{
+                const headers=await (await fetch("/headers")).json()
+                return Object.fromEntries(Object.entries(headers).map(([k,v])=>[k.toLowerCase(),v]))
+            })
+            const a=await fetchHeaders(p)
+            const b=await ctx.newPage("/again")
+            const c=await fetchHeaders(b)
+            const opened=p.waitForEvent("popup",{timeout:3000})
+            await p.evaluate(()=>{window.open("/popup")})
+            const child=await opened
+            await child.waitForURL("**/popup",{timeout:3000})
+            await child.waitForLoadState()
+            const d=await fetchHeaders(child)
+            const read=p=>p.evaluate(()=>[window.first[0],window.early])
+            const r=[a["x-a"],a["x-b"],c["x-a"],d["x-a"],await read(p),await read(b),await read(child),await read(page)]
+            await ctx.close()
+            await page.bringToFront()
+            return r
+        }""")["result"]
+        assert inheritance==["local","shared","changed","changed",[657,"early"],[657,"early"],[657,"early"],[877,None]],inheritance
+        print("Context overrides, first document scripts and popup inheritance passed.")
         simple = cli("""await expect(page).toHaveTitle("Local only")
             const buttons = await page.getByRole("button").allTextContents()
             return [buttons, await page.evaluate(()=>window.first[0])]""", entry="run")

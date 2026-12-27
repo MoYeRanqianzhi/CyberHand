@@ -14,6 +14,7 @@
 //! ```
 mod actions;
 mod callbacks;
+mod context;
 mod download;
 mod events;
 mod extension;
@@ -81,7 +82,7 @@ pub struct Browser {
 impl Browser {
     pub async fn launch(options: Launch) -> Result<Self> {
         let (process, url) = options.start().await?;
-        let mut browser = Self::connect(&url).await?;
+        let mut browser = Self::connect_native(&url, true).await?;
         browser.process = Some(process);
         browser.init_downloads("").await?;
         Ok(browser)
@@ -90,6 +91,10 @@ impl Browser {
     /// Attach to a user-supplied browser WebSocket, without taking process
     /// ownership. Never pass an endpoint supplied by a document or script.
     pub async fn connect(url: &str) -> Result<Self> {
+        Self::connect_native(url, false).await
+    }
+
+    async fn connect_native(url: &str, owned: bool) -> Result<Self> {
         let parsed = Url::parse(url)?;
         ensure!(
             matches!(parsed.scheme(), "ws" | "wss") && parsed.has_host(),
@@ -109,16 +114,17 @@ impl Browser {
             "discover":true,
             "filter":[{"type":"page"},{"type":"worker"},{"type":"shared_worker"},{"type":"service_worker"}]
         })).await?;
-        Self::from_wire(wire).await
+        Self::from_wire(wire, owned).await
     }
 
-    async fn from_wire(wire: Wire) -> Result<Self> {
+    async fn from_wire(wire: Wire, owned: bool) -> Result<Self> {
+        wire.state(|s| s.owned = owned);
         let version = wire.call("", "Browser.getVersion", json!({})).await?;
         wire.call(
             "",
             "Target.setAutoAttach",
             json!({
-                "autoAttach":true,"flatten":true,"waitForDebuggerOnStart":false,
+                "autoAttach":true,"flatten":true,"waitForDebuggerOnStart":owned,
                 "filter":[{"type":"page"},{"type":"service_worker"},{"type":"shared_worker"}]
             }),
         )
@@ -147,6 +153,10 @@ impl Browser {
     }
     pub fn extension(&self) -> Option<Extension> {
         self.extension
+    }
+    /// Whether this connection owns the browser process and its initial profile.
+    pub fn owned(&self) -> bool {
+        self.process.is_some()
     }
     pub fn product(&self) -> &str {
         &self.product
@@ -273,7 +283,10 @@ impl Browser {
                 json!({"browserContextId":id}),
             )
             .await?;
-        self.wire.state(|s| s.forget_downloads(id));
+        self.wire.state(|s| {
+            s.forget_downloads(id);
+            s.defaults.remove(id);
+        });
         self.download_dirs.remove(id);
         self.contexts.remove(name);
         Ok(())
@@ -300,6 +313,27 @@ impl Browser {
         )
         .await
         .context("new page did not attach")??;
+        let result = timeout(
+            Duration::from_secs(10),
+            self.wire.wait(|s| {
+                let Some(t) = s.targets.iter().find(|t| t.info.id == id) else {
+                    return Some(Err(anyhow::anyhow!("page closed during initialization")));
+                };
+                if let Some(issue) = &t.initialization_error {
+                    return Some(Err(anyhow::anyhow!("{issue}")));
+                }
+                (t.initializing == 0).then_some(Ok(()))
+            }),
+        )
+        .await
+        .context("browser context initialization timed out")
+        .and_then(|v| v)
+        .and_then(|v| v);
+        if let Err(e) = result {
+            self.wire
+                .release("", "Target.closeTarget", json!({"targetId":native}));
+            return Err(e);
+        }
         self.selected = id.clone();
         Ok(id)
     }

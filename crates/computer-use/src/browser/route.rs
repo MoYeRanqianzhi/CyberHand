@@ -192,7 +192,7 @@ fn header(name: &str, value: &str) -> Result<Value> {
     Ok(json!({"name":name,"value":value}))
 }
 
-fn headers(source: &Value) -> Result<Vec<Value>> {
+pub(super) fn headers(source: &Value) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     if let Some(fields) = source.as_object() {
         for (name, value) in fields {

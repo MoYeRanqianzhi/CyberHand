@@ -200,7 +200,7 @@ impl Invitation {
                 if let Ok(Ok(socket)) = timeout(Duration::from_secs(2),accept_hdr_async(stream,check)).await { break socket; }
             };
             drop(self.listener);
-            let mut browser = Browser::from_wire(Wire::websocket(socket)).await?;
+            let mut browser = Browser::from_wire(Wire::websocket(socket), false).await?;
             browser.extension = Some(self.extension);
             Ok::<_,anyhow::Error>(browser)
         }).await.context("no approved extension connection. Check installation, browser profile and the consent page")?

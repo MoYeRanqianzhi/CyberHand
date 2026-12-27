@@ -320,12 +320,12 @@ impl Profile {
         Ok(())
     }
 
-    pub async fn apply(&self, browser: &mut Browser, initial: bool) -> Result<()> {
+    // Install defaults when a context is created. Storage and permissions
+    // are seeded once a live tab exists. Reopening a tab must not restore
+    // a previous sign-in or undo dynamic context changes.
+    pub async fn configure(&self, browser: &mut Browser, name: Option<&str>) -> Result<()> {
         let ctx = &self.context;
         let mut operations = Vec::new();
-        if initial && let Some(enabled) = ctx.get("acceptDownloads") {
-            operations.push(json!({"action":"accept-downloads","enabled":enabled}));
-        }
         if let Some(view) = ctx.get("viewport").filter(|v| !v.is_null()) {
             operations.push(json!({"action":"resize","width":view["width"],"height":view["height"],"deviceScaleFactor":ctx["deviceScaleFactor"],
                 "isMobile":ctx["isMobile"],"hasTouch":ctx["hasTouch"],"screen":ctx["screen"]}));
@@ -340,9 +340,7 @@ impl Profile {
         for (field, action, name) in [
             ("locale", "set-locale", "locale"),
             ("timezoneId", "set-timezone", "timezoneId"),
-            ("permissions", "grant-permissions", "permissions"),
             ("extraHTTPHeaders", "set-headers", "headers"),
-            ("httpCredentials", "set-http-credentials", "credentials"),
             ("userAgent", "set-user-agent", "userAgent"),
             ("javaScriptEnabled", "javascript", "enabled"),
             ("bypassCSP", "bypass-csp", "enabled"),
@@ -357,11 +355,28 @@ impl Profile {
         if ctx["offline"] == true {
             operations.push(json!({"action":"network-state-set","state":"offline"}));
         }
-        if initial && let Some(state) = ctx.get("storageState") {
-            operations.push(json!({"action":"state-load","state":state}));
-        }
-        for op in operations {
+        for mut op in operations {
+            if browser.owned() || name.is_some() {
+                op["contextWide"] = json!(true);
+            }
+            if let Some(key) = name {
+                op["context"] = json!(key)
+            }
             Box::pin(browser.execute(op)).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn seed(&self, browser: &mut Browser) -> Result<()> {
+        for (field, action, param) in [
+            ("acceptDownloads", "accept-downloads", "enabled"),
+            ("permissions", "grant-permissions", "permissions"),
+            ("httpCredentials", "set-http-credentials", "credentials"),
+            ("storageState", "state-load", "state"),
+        ] {
+            if let Some(value) = self.context.get(field) {
+                Box::pin(browser.execute(json!({"action":action,(param):value}))).await?;
+            }
         }
         Ok(())
     }

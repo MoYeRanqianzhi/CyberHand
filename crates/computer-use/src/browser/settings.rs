@@ -1,10 +1,7 @@
 //! Network and storage effects are scoped to a page or its browser
 //! context. An extension session cannot export a user's entire profile
 //! or manipulate another origin through an unselected browser target.
-use super::{
-    Page,
-    actions::{number, text},
-};
+use super::{Page, actions::text};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -12,7 +9,8 @@ use url::Url;
 
 #[derive(Default, Clone)]
 pub(super) struct Settings {
-    media: BTreeMap<String, String>,
+    pub headers: Value,
+    pub media: BTreeMap<String, String>,
     pub viewport: Value,
     pub session_scripts: BTreeMap<String, String>,
     pub har: Option<u64>,
@@ -377,39 +375,6 @@ impl Page<'_> {
         Ok(())
     }
 
-    async fn media(&self, action: &str, p: &Value) -> Result<()> {
-        let mut media = self.attached(|t| t.settings.media.clone())?;
-        for (key, field, css) in [
-            ("color-scheme", "colorScheme", "prefers-color-scheme"),
-            ("reduced-motion", "reducedMotion", "prefers-reduced-motion"),
-            ("forced-colors", "forcedColors", "forced-colors"),
-            ("contrast", "contrast", "prefers-contrast"),
-            ("media", "media", "media"),
-        ] {
-            if action == format!("clear-{key}") || p.get(field).is_some_and(Value::is_null) {
-                media.remove(css);
-            } else if let Some(value) = p[field].as_str().or_else(|| {
-                (action == format!("set-{key}"))
-                    .then(|| p["value"].as_str())
-                    .flatten()
-            }) {
-                media.insert(css.into(), value.into());
-            }
-        }
-        let features = media
-            .iter()
-            .filter(|(k, _)| *k != "media")
-            .map(|(name, value)| json!({"name":name,"value":value}))
-            .collect::<Vec<_>>();
-        self.call("Emulation.setEmulatedMedia",json!({"media":media.get("media").map(String::as_str).unwrap_or_default(),"features":features})).await?;
-        self.browser.wire.state(|s| {
-            if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
-                t.settings.media = media;
-            }
-        });
-        Ok(())
-    }
-
     pub(super) async fn settings(&self, action: &str, p: &Value) -> Result<Value> {
         match action {
             "cookie-list" => return Ok(json!(self.cookies(p).await?)),
@@ -456,33 +421,6 @@ impl Page<'_> {
             }
             "state-save" => return self.state(p).await,
             "state-load" => self.restore(&p["state"]).await?,
-            "resize" => {
-                let w = number(p, "width")?;
-                let h = number(p, "height")?;
-                let ratio = p["deviceScaleFactor"].as_f64().unwrap_or(1.);
-                ensure!(
-                    (1.0..=16384.).contains(&w)
-                        && (1.0..=16384.).contains(&h)
-                        && (0.1..=8.0).contains(&ratio)
-                        && w * h * ratio * ratio <= 100_000_000.,
-                    "invalid viewport"
-                );
-                let metrics = json!({"width":w as i64,"height":h as i64,"deviceScaleFactor":ratio,"mobile":p["isMobile"]==true,
-                    "screenWidth":p["screen"]["width"].as_u64().unwrap_or(w as u64),
-                    "screenHeight":p["screen"]["height"].as_u64().unwrap_or(h as u64)});
-                self.call("Emulation.setDeviceMetricsOverride", metrics.clone())
-                    .await?;
-                self.call(
-                    "Emulation.setTouchEmulationEnabled",
-                    json!({"enabled":p["hasTouch"]==true||p["isMobile"]==true}),
-                )
-                .await?;
-                self.browser.wire.state(|s| {
-                    if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
-                        t.settings.viewport = metrics;
-                    }
-                });
-            }
             "viewport" => return self
                 .evaluate(
                     "({width:innerWidth,height:innerHeight,deviceScaleFactor:devicePixelRatio})",
@@ -497,63 +435,6 @@ impl Page<'_> {
                 )
                 .await?;
             }
-            "set-media"
-            | "clear-media"
-            | "set-color-scheme"
-            | "clear-color-scheme"
-            | "set-contrast"
-            | "clear-contrast"
-            | "set-forced-colors"
-            | "clear-forced-colors"
-            | "set-reduced-motion"
-            | "clear-reduced-motion"
-            | "emulate-media" => self.media(action, p).await?,
-            "set-geolocation" => {
-                self.call("Emulation.setGeolocationOverride",json!({"latitude":number(p,"latitude")?,"longitude":number(p,"longitude")?,"accuracy":p["accuracy"].as_f64().unwrap_or(0.)})).await?;
-            }
-            "clear-geolocation" => {
-                self.call("Emulation.clearGeolocationOverride", json!({}))
-                    .await?;
-            }
-            "set-timezone" => {
-                self.call(
-                    "Emulation.setTimezoneOverride",
-                    json!({"timezoneId":text(p,"timezoneId")?}),
-                )
-                .await?;
-            }
-            "set-locale" => {
-                self.call(
-                    "Emulation.setLocaleOverride",
-                    json!({"locale":text(p,"locale")?}),
-                )
-                .await?;
-            }
-            "set-user-agent" => {
-                let mut params = json!({"userAgent":text(p,"userAgent")?});
-                for name in ["acceptLanguage", "platform", "userAgentMetadata"] {
-                    if let Some(value) = p.get(name) {
-                        params[name] = value.clone();
-                    }
-                }
-                self.call("Emulation.setUserAgentOverride", params).await?;
-            }
-            "set-headers" => {
-                self.call(
-                    "Network.setExtraHTTPHeaders",
-                    json!({"headers":p["headers"]}),
-                )
-                .await?;
-            }
-            "network-state-set" => {
-                let state = text(p, "state")?;
-                ensure!(
-                    matches!(state, "offline" | "online"),
-                    "expected online or offline"
-                );
-                self.call("Network.emulateNetworkConditions",json!({"offline":state=="offline","latency":p["latency"].as_f64().unwrap_or(0.),
-                    "downloadThroughput":p["download"].as_f64().unwrap_or(-1.),"uploadThroughput":p["upload"].as_f64().unwrap_or(-1.)})).await?;
-            }
             "grant-permissions" => {
                 let mut args = json!({"permissions":p["permissions"]});
                 if let Some(origin) = p.get("origin") {
@@ -565,17 +446,6 @@ impl Page<'_> {
             "clear-permissions" => {
                 self.context_command("Browser.resetPermissions", json!({}))
                     .await?;
-            }
-            "bypass-csp" => {
-                self.call("Page.setBypassCSP", json!({"enabled":p["enabled"]==true}))
-                    .await?;
-            }
-            "javascript" => {
-                self.call(
-                    "Emulation.setScriptExecutionDisabled",
-                    json!({"value":p["enabled"]==false}),
-                )
-                .await?;
             }
             _ => bail!("unknown browser action: {action}"),
         }

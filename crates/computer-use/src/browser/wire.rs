@@ -107,6 +107,10 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<()> {
     let mut sequence = 0u64;
     let mut pending = HashMap::<u64, Response>::new();
+    // Unsolicited attachments do not have a waiting caller. Track
+    // initialization replies here so a first navigation can wait for
+    // installation without blocking the reader on its own response.
+    let mut initializing = HashMap::<u64, (String, &'static str)>::new();
     loop {
         let mut commands = Vec::new();
         tokio::select! {
@@ -127,7 +131,15 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                 };
                 let mut data: Value = serde_json::from_str(&text).context("invalid browser message")?;
                 if let Some(id) = data["id"].as_u64() {
-                    if let Some(reply) = pending.remove(&id) {
+                    if let Some((session,method))=initializing.remove(&id) {
+                        if let Some(t)=state.lock().unwrap().targets.iter_mut().find(|t|t.session==session){
+                            t.initializing-=1;
+                            if let Some(err)=data.get("error"){
+                                t.initialization_error=Some(format!("{method}: {}",err["message"]));
+                            }
+                        }
+                        update.send_modify(|v| *v=v.wrapping_add(1));
+                    }else if let Some(reply) = pending.remove(&id) {
                         let value = if let Some(error) = data.get("error") {
                             Err(anyhow::anyhow!("{}",error["message"].as_str().or_else(|| error.as_str()).unwrap_or("browser command failed")))
                         } else {
@@ -136,8 +148,20 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                         let _ = reply.send(value);
                     }
                 } else {
-                    let effects = state.lock().unwrap().event(data);
+                    let mut shared=state.lock().unwrap();
+                    let attaching=data["method"]=="Target.attachedToTarget";
+                    let detaching=data["method"]=="Target.detachedFromTarget";
+                    let effects=shared.event(data);
+                    if detaching {
+                        initializing.retain(|_,(sid,_)|shared.find(sid).is_some());
+                    }
                     for (session, method, params) in effects {
+                        if attaching && (method=="Page.addScriptToEvaluateOnNewDocument" || method=="Fetch.enable" ||
+                                method.starts_with("Emulation.") || method=="Network.setExtraHTTPHeaders" || method=="Page.setBypassCSP")
+                            && let Some(t)=shared.targets.iter_mut().find(|t| t.session==session && t.info.kind=="page"){
+                            t.initializing+=1;
+                            initializing.insert(sequence+commands.len() as u64,(session.clone(),method));
+                        }
                         commands.push((message(&session, method, params), None));
                     }
                     update.send_modify(|v| *v = v.wrapping_add(1));

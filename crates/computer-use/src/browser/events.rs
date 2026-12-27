@@ -35,6 +35,10 @@ pub(super) struct Target {
     pub cache: super::snapshot::Cache,
     pub input: super::input::Input,
     pub settings: super::settings::Settings,
+    // A navigation may overtake installation in a cold renderer even
+    // when the protocol messages were written in the correct order.
+    pub initializing: usize,
+    pub initialization_error: Option<String>,
     // Only internal, hidden targets created for local storage reads use a
     // synthetic response. No application page can opt into interception.
     pub storage_document: bool,
@@ -47,6 +51,8 @@ pub(super) struct Target {
 pub(super) struct State {
     pub disconnected: Option<String>,
     pub targets: Vec<Target>,
+    pub owned: bool,
+    pub defaults: HashMap<String, super::context::Defaults>,
     pub sequence: u64,
     pub traffic: super::network::Traffic,
     pub downloads: Vec<super::download::Item>,
@@ -103,7 +109,11 @@ impl State {
                     id: Uuid::new_v4().to_string(),
                     url: field(info, "url"),
                     title: field(info, "title"),
-                    context: field(info, "browserContextId"),
+                    context: info["browserContextId"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| self.find(session).map(|t| t.info.context.clone()))
+                        .unwrap_or_default(),
                     opener,
                     kind: kind.clone(),
                 };
@@ -121,6 +131,8 @@ impl State {
                     cache: Default::default(),
                     input: Default::default(),
                     settings: Default::default(),
+                    initializing: 0,
+                    initialization_error: None,
                     storage_document: false,
                     navigation: 0,
                     routes: Default::default(),
@@ -136,12 +148,16 @@ impl State {
                     );
                     enable(
                         "Target.setAutoAttach",
-                        json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":false}),
+                        json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":self.owned}),
                     );
                 }
                 enable("Runtime.enable", json!({}));
                 enable("Log.enable", json!({}));
                 enable("Network.enable", json!({"maxPostDataSize":65536}));
+                let target = self.targets.last_mut().unwrap();
+                if let Some(defaults) = self.defaults.get(&target.info.context) {
+                    defaults.inherit(target, &mut enable);
+                }
                 // A newly opened window can synchronously block its
                 // opener until the initial renderer resumes, even when
                 // the attachment did not report a paused debugger.

@@ -48,6 +48,28 @@ impl Browser {
                 json!({"product":self.product,"extension":self.extension,"tabs":self.refresh_tabs().await,
                 "selected":self.selected,"contexts":self.contexts})
             }
+            "resize"
+            | "add-init-script"
+            | "emulate-media"
+            | "set-media"
+            | "clear-media"
+            | "set-color-scheme"
+            | "clear-color-scheme"
+            | "set-reduced-motion"
+            | "clear-reduced-motion"
+            | "set-forced-colors"
+            | "clear-forced-colors"
+            | "set-contrast"
+            | "clear-contrast"
+            | "set-geolocation"
+            | "clear-geolocation"
+            | "set-timezone"
+            | "set-locale"
+            | "set-user-agent"
+            | "set-headers"
+            | "network-state-set"
+            | "bypass-csp"
+            | "javascript" => self.configure(&tab, &action, &request).await?,
             "context-new" => json!(self.new_context(text(&request, "name")?).await?),
             "context-close" => {
                 self.close_context(text(&request, "name")?).await?;
@@ -218,14 +240,6 @@ impl Page<'_> {
                         .await;
                 }
                 return self.evaluate(code).await;
-            }
-            "add-init-script" => {
-                return self
-                    .call(
-                        "Page.addScriptToEvaluateOnNewDocument",
-                        json!({"source":text(p,"code")?}),
-                    )
-                    .await;
             }
             "remove-init-script" => {
                 return self
