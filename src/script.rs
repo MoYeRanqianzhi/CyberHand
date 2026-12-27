@@ -27,6 +27,7 @@ const PRELUDE: &str =
 pub(crate) struct Scope {
     closed: AtomicBool,
     pending: AtomicUsize,
+    pub browser: std::sync::OnceLock<crate::browser::host::Client>,
 }
 
 impl Scope {
@@ -91,6 +92,7 @@ impl Budget {
             if args.to_string().len() > SOURCE_BYTES {
                 return fail("arguments exceed 128 KiB");
             }
+            let mut abandoned = false;
             if let Some(scope) = &scope {
                 // Close synchronously. A stop issued before yielding must
                 // also exclude requests already waiting in the Rust queue.
@@ -102,7 +104,8 @@ impl Budget {
                     // A fully awaited callback owns no running or queued
                     // work. It can finish while another group's foreground
                     // call still borrows the host, even during a question.
-                    if scope.pending.load(Ordering::Acquire) == 0 {
+                    abandoned = scope.pending.load(Ordering::Acquire) != 0;
+                    if !abandoned && scope.browser.get().is_none() {
                         return Returned::Now(Ok(HostValue::Bool(false)));
                     }
                 } else {
@@ -131,7 +134,7 @@ impl Budget {
             Returned::Pending(Box::pin(async move {
                 let receipt = rx.await.map_err(|_| HostValue::Interrupt)?;
                 if control {
-                    return Ok(HostValue::Bool(true));
+                    return Ok(HostValue::Bool(abandoned));
                 }
                 budget.pending.fetch_sub(1, Ordering::Relaxed);
                 if let Some(scope) = scope {

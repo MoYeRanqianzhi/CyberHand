@@ -240,7 +240,7 @@ Without a pin the current Harness instance keeps a separate temporary drawing."
     /// Continue the stopped request, preserving the editor draft.
     #[command(visible_alias = "retry")]
     Continue,
-    /// List active child, shell and desktop task IDs.
+    /// List active child, shell, desktop and browser instance IDs.
     Tasks,
     /// Request an orderly stop, or cancel just one task by ID.
     Stop { id: Option<String> },
@@ -916,6 +916,7 @@ impl App {
             "compacting":compaction.is_some_and(|state| state.active()),
             "compaction_state":compaction
         });
+        status["browser_controller"] = json!(self.engine.browsers.label());
         // Expose enough editor state for keyboard and CLI clients to
         // coordinate actions without returning draft or presentation text.
         let message = self
@@ -1259,6 +1260,7 @@ impl App {
             }
             Tasks => {
                 let mut reply = self.remote_status();
+                reply["browsers"] = json!(self.engine.browsers.tasks());
                 reply["tasks"] = json!(
                     self.engine
                         .run
@@ -1414,11 +1416,12 @@ impl App {
                 }
             }
             Stop { id: Some(id) } => {
-                if !self
-                    .engine
-                    .run
-                    .as_ref()
-                    .is_some_and(|run| run.control.stop_task(&id).is_ok())
+                if !self.engine.browsers.stop(&id)
+                    && !self
+                        .engine
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| run.control.stop_task(&id).is_ok())
                 {
                     return error("unknown_task");
                 }

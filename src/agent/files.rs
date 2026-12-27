@@ -281,6 +281,23 @@ pub(super) fn regular(path: &Path) -> Result<fs::File> {
     open_regular(path, FileAccess::Workspace)
 }
 
+/// Keep approval bound to the opened bytes. A browser can read its file
+/// input well after the tool returns, when a workspace name may have
+/// been replaced. Give it a private snapshot owned by the live session.
+pub(super) fn browser_input(
+    root: &Path,
+    access: FileAccess,
+    name: &str,
+) -> Result<(PathBuf, fs::File)> {
+    let path = resolve(&workspace(root)?, access, &[], name, false)?;
+    let file = open_regular(&path, access)?;
+    Ok((path, file))
+}
+
+pub(super) fn browser_output(root: &Path, access: FileAccess, name: &str) -> Result<PathBuf> {
+    destination(resolve(&workspace(root)?, access, &[], name, true)?)
+}
+
 // Pinning an image is a file read. Use exactly the same canonicalization
 // and descriptor checks, including links, as the other workspace tools.
 pub(super) fn annotation_picture(

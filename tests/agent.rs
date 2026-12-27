@@ -5898,3 +5898,60 @@ async fn stdio_mcp_receives_cancellation_before_the_embedding_host_returns() -> 
     assert_eq!(cancel["params"]["requestId"], request["id"]);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires CH_TEST_BROWSER"]
+async fn harness_browser_tools_workflows_and_workspace_are_isolated() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/main","max_subagents":2,"file_access":"workspace"}))?;
+    peer.write(
+        "browser.json",
+        json!({"presets":{"test":{"executable":std::env::var("CH_TEST_BROWSER")?}}}),
+    )?;
+    let (_control, run) = peer.harness()?;
+    let model = async {
+        let request = peer.request().await?;
+        assert!(request.has("browser"));
+        request.calls(&[("browser",json!({"action":"open","preset":"test","url":"data:text/html,<title>Main</title><input type=file>"}))]).await?;
+        let next = peer.request().await?;
+        let first = next.last()?;
+        assert!(
+            first["controller"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("Harness ")),
+            "{first}"
+        );
+        let code = r#"
+            await tools.write({path:"sample.txt",content:"private sample"})
+            await page.locator("input").setInputFiles("sample.txt")
+            const read=await page.locator("input").evaluate(el=>el.files[0].text())
+            let protectedPath=false
+            try{await page.locator("input").setInputFiles("../unapproved")}catch(e){protectedPath=true}
+            const h=workflow(async w=>{
+                await w.browser.open({preset:"test",url:"data:text/html,<title>Separate</title>"})
+                return [await w.page.title(), w.browser.id()]
+            })
+            const inner=await h.wait()
+            const sessions=await browser.list()
+            await page.screenshot({path:"proof.png"})
+            return [read,protectedPath,inner[0],inner[1]!==sessions[0].browserId,sessions.length,await page.title()]
+        "#;
+        next.calls(&[("run", json!({"code":code}))]).await?;
+        let parent = peer.request().await?;
+        let result = parent.last()?;
+        assert_eq!(
+            result["result"],
+            json!(["private sample", true, "Separate", true, 1, "Main"]),
+            "{result}"
+        );
+        assert!(fs::read(parent.workspace().join("proof.png"))?.starts_with(b"\x89PNG"));
+        parent
+            .calls(&[("browser", json!({"action":"close"}))])
+            .await?;
+        let close = peer.request().await?;
+        assert_eq!(close.last()?["closed"], true);
+        close.handoff("done").await
+    };
+    tokio::try_join!(run, model)?;
+    Ok(())
+}

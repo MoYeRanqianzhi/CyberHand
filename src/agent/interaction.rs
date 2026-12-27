@@ -3,6 +3,7 @@
 //! both requests belong to the same conversation.
 pub use super::conversation::Conversation;
 use super::{Host, Message, Output, Part, files, voice};
+pub use crate::browser::host::{BrowserTask, Browsers};
 use crate::config::{FileAccess, Model};
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_agent_core::Record;
@@ -474,6 +475,7 @@ pub struct Interaction {
     pub(super) speech: bool,
     pub(super) live_screen: Option<watch::Sender<bool>>,
     pub(super) harness: bool,
+    pub(super) browsers: Browsers,
     pub(super) painter: Option<cyberhand_computer_use::cursor::PointerPainter>,
     pub(super) annotations: Option<cyberhand_computer_use::annotation::Board>,
     #[cfg(target_os = "linux")]
@@ -506,6 +508,7 @@ impl Interaction {
                 speech,
                 live_screen: None,
                 harness: false,
+                browsers: Browsers::default(),
                 painter: None,
                 annotations: None,
                 #[cfg(target_os = "linux")]
@@ -520,6 +523,14 @@ impl Interaction {
     /// keep their own tools and discovery scope.
     pub fn with_harness_skill(mut self) -> Self {
         self.harness = true;
+        self
+    }
+
+    /// Retain isolated browser sessions between requests from one editor.
+    /// An embedding creates a separate controller for each independent
+    /// application instance, even if the editors share their settings.
+    pub fn with_browsers(mut self, browsers: Browsers) -> Self {
+        self.browsers = browsers;
         self
     }
 

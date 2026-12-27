@@ -16,6 +16,7 @@ use std::{
 };
 use tokio::{sync::Mutex, time::Instant};
 pub(crate) mod command;
+pub(crate) mod host;
 pub(crate) mod ipc;
 mod profile;
 
@@ -60,9 +61,13 @@ impl Controller {
 pub(crate) enum Access {
     Direct,
     Tool,
+    // The embedding host resolved any files through its own policy.
+    // Launch parameters still have the same restrictions as a script.
+    HostTool,
 }
 
 struct Instance {
+    registration: Option<host::Registration>,
     browser: Browser,
     profile: profile::Profile,
     label: String,
@@ -72,13 +77,14 @@ struct Instance {
     // inherit its current login state, including deliberate logouts.
     initialized: BTreeSet<String>,
     contexts: BTreeMap<String, profile::Profile>,
+    uploads: Vec<tempfile::TempDir>,
 }
 
 type Slot = Rc<Mutex<Option<Instance>>>;
 type Entries = BTreeMap<(String, String), Slot>;
 
 #[derive(Default, Clone)]
-pub(crate) struct Pool(Rc<RefCell<Entries>>);
+pub(crate) struct Pool(Rc<RefCell<Entries>>, Option<host::Directory>);
 
 fn session_name(p: &Value) -> Result<&str> {
     let name = p
@@ -107,6 +113,28 @@ impl Instance {
 }
 
 impl Pool {
+    pub async fn release_all(&self, owner: &Controller) {
+        let names: Vec<_> = self
+            .0
+            .borrow()
+            .keys()
+            .filter(|(id, _)| id == &owner.key)
+            .map(|(_, name)| name.clone())
+            .collect();
+        for name in names {
+            self.release(owner, &name).await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        let entries = std::mem::take(&mut *self.0.borrow_mut());
+        futures_util::future::join_all(entries.into_values().map(|slot| async move {
+            if let Some(entry) = slot.lock().await.take() {
+                let _ = entry.browser.close().await;
+            }
+        }))
+        .await;
+    }
     pub async fn release(&self, owner: &Controller, name: &str) {
         let slot = self
             .0
@@ -205,7 +233,18 @@ impl Pool {
         home: &Path,
         owner: &Controller,
         access: Access,
+        p: Value,
+    ) -> Result<Value> {
+        self.transfer(home, owner, access, p, None).await
+    }
+
+    async fn transfer(
+        &self,
+        home: &Path,
+        owner: &Controller,
+        access: Access,
         mut p: Value,
+        upload: Option<tempfile::TempDir>,
     ) -> Result<Value> {
         let action = p["action"]
             .as_str()
@@ -282,6 +321,9 @@ impl Pool {
                 return Err(error);
             }
             *state = Some(Instance {
+                registration: self.1.as_ref().map(|directory| {
+                    directory.register(owner, &name, &browser, action == "attach")
+                }),
                 browser,
                 profile,
                 label,
@@ -289,6 +331,7 @@ impl Pool {
                 attached: action == "attach",
                 initialized: BTreeSet::from([String::new()]),
                 contexts: BTreeMap::new(),
+                uploads: Vec::new(),
             });
             let entry = state.as_ref().unwrap();
             let mut row = entry.describe(&name);
@@ -317,7 +360,22 @@ impl Pool {
             return Ok(row);
         }
         entry.last = Instant::now();
-        let response = Box::pin(entry.perform(&action, p)).await;
+        if let Some(files) = upload {
+            ensure!(
+                entry.uploads.len() < 64,
+                "file transfer limit for this browser reached"
+            );
+            entry.uploads.push(files);
+        }
+        let mut stop = entry.registration.as_ref().map(|reg| reg.stopped.clone());
+        let response = tokio::select! {
+            biased;
+            _=async{
+                if let Some(rx)=&mut stop {let _=rx.wait_for(|v|*v).await;}
+                else{std::future::pending::<()>().await;}
+            }=>Err(anyhow::anyhow!("browser stopped by user")),
+            value=Box::pin(entry.perform(&action,p))=>value,
+        };
         entry.last = Instant::now();
         let mut result = response?;
         result["session"] = json!(name);

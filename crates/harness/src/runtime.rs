@@ -125,6 +125,7 @@ impl Drop for Dictation {
 pub struct Engine {
     pub proxy: Option<EventLoopProxy<Event>>,
     pub conversation: interaction::Conversation,
+    pub browsers: interaction::Browsers,
     // A published explanation remains visible after the request and when
     // the editor is hidden. Each participant still owns a separate journal.
     pub annotations: cyberhand_computer_use::annotation::Board,
@@ -234,6 +235,7 @@ impl Engine {
             });
             let ui = ui
                 .with_harness_skill()
+                .with_browsers(self.browsers.clone())
                 .with_annotations(self.annotations.clone())
                 .with_conversation(self.conversation.clone());
             #[cfg(target_os = "linux")]

@@ -49,6 +49,7 @@ impl Foreground {
 fn methods(setup: &Setup<'_>) -> Vec<&'static str> {
     let mut names = vec![
         "computer_use",
+        "browser",
         "annotate",
         "read",
         "write",
@@ -82,7 +83,7 @@ pub(super) fn tool(setup: &Setup<'_>) -> Tool {
     Tool {
         name: "run".into(),
         description: format!(
-            "Run JavaScript with top-level await. Call await tools.NAME({{...}}) with the listed tool's arguments. Foreground methods are {}. Omit background and live. Return compact JSON after filtering results, e.g. return (await tools.read({{path:args.path}})).text.length. Only the return value and receipt reach you as tool output. Media still goes to the next model turn. Foreground errors reject the promise. Await all calls. No modules or direct system access.{agents}",
+            "Run JavaScript with top-level await. Call await tools.NAME({{...}}) with the listed tool's arguments. Foreground methods are {}. Omit background and live. Use await browser.open({{url:args.url}}), await page.getByRole('button',{{name:'Save'}}).click(), await expect(page).toHaveTitle('Saved') or browser.session(name) for a separate browser. A workflow's w.browser and w.page own disposable sessions. Return compact JSON after filtering results, e.g. return (await tools.read({{path:args.path}})).text.length. Only the return value and receipt reach you as tool output. Media still goes to the next model turn. Foreground errors reject the promise. Await all calls. No modules or direct system access.{agents}",
             methods(setup).join(", ")
         ),
         parameters: json!({
@@ -183,6 +184,7 @@ impl Host {
         // an exception and an abandoned promise all release the same jobs.
         let abandoned = !run.children.is_empty();
         run.cancel(None).await;
+        self.browser.release(false).await;
         self.script_context.as_mut().unwrap().drain().await;
         let recorded = run.flush(self);
         let (executed, partial) = self.script_context.take().unwrap().delivery.get();
@@ -383,6 +385,9 @@ impl Run {
     ) {
         let scope = call.scope.as_ref().expect("workflow");
         self.cancel(Some(scope)).await;
+        if let Some(client) = scope.browser.get() {
+            client.release(true).await;
+        }
         for pending in [queue, waiting] {
             for _ in 0..pending.len() {
                 let item = pending.pop_front().unwrap();
@@ -463,7 +468,7 @@ impl Run {
                                     let _ = reply.send(Err(cancelled()));
                                 }
                             } else {
-                                p.work = host.begin_tools(&p.calls, self.blocked.clone());
+                                p.work = host.begin_tools(&p.calls, self.blocked.clone(),p.scope.as_deref());
                                 pending = Some(p);
                             }
                         }
@@ -518,8 +523,8 @@ impl Run {
             let (calls, replies) = self.batch(group);
             if !calls.is_empty() {
                 pending = Some(Pending {
+                    work: host.begin_tools(&calls, self.blocked.clone(), scope.as_deref()),
                     scope,
-                    work: host.begin_tools(&calls, self.blocked.clone()),
                     calls,
                     replies,
                 });

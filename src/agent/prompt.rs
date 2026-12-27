@@ -53,6 +53,7 @@ pub(super) struct Setup<'a> {
     pub observe: bool,
     pub speech: Option<bool>,
     pub scripts: bool,
+    pub browser: bool,
 }
 
 /// Open a manual microphone buffer for the interactive main agent. The
@@ -93,6 +94,7 @@ pub async fn live_audio(
         observe: model.supports_input(Modality::LiveVideo),
         speech: Some(speech),
         scripts: true,
+        browser: true,
     };
     let agent = std::path::absolute(home)?.join("agent");
     let instructions = setup.instructions(
@@ -243,6 +245,7 @@ impl Host {
             observe: self.live_observation.is_some(),
             speech: self.interaction.as_ref().map(|ui| ui.speech),
             scripts: self.env.harness && self.interaction.is_some() && !self.duplex,
+            browser: self.env.harness && !self.duplex,
         }
     }
 

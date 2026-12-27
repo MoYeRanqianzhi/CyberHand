@@ -2245,6 +2245,16 @@ impl App {
                             ..Item::new(label, StopTask(task.id))
                         }
                     })
+                    .chain(self.engine.browsers.tasks().into_iter().map(|browser| {
+                        let label = format!(
+                            "{}  {}  {}",
+                            browser.product, browser.controller, browser.session
+                        );
+                        Item {
+                            hint: browser.id.clone(),
+                            ..Item::new(label, StopTask(browser.id))
+                        }
+                    }))
                     .collect();
                 let panel = if rows.is_empty() {
                     Panel::notice(c.tr("没有运行中的工具任务", "No active tool tasks"))
@@ -2260,11 +2270,12 @@ impl App {
                 self.panel(events, panel)?;
             }
             StopTask(id) => {
-                let sent = self
-                    .engine
-                    .run
-                    .as_ref()
-                    .is_some_and(|run| run.control.stop_task(&id).is_ok());
+                let sent = self.engine.browsers.stop(&id)
+                    || self
+                        .engine
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| run.control.stop_task(&id).is_ok());
                 let notice = if sent {
                     c.tr("已请求停止指定任务", "Task cancellation requested")
                 } else {

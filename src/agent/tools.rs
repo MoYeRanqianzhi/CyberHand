@@ -401,6 +401,9 @@ impl super::prompt::Setup<'_> {
                 &["server"],
             ));
         }
+        if self.browser {
+            tools.push(super::browser::tool());
+        }
         if self.scripts {
             tools.push(super::run::tool(self));
         }
@@ -468,8 +471,34 @@ impl Host {
         &mut self,
         calls: &[ToolCall],
         blocked: Rc<Cell<bool>>,
+        scope: Option<&crate::script::Scope>,
     ) -> Option<Work> {
         let first = &calls[0];
+        if first.name == "browser" && self.setup().browser {
+            let client = if let Some(group) = scope {
+                group
+                    .browser
+                    .get_or_init(|| self.browser.workflow(&uuid::Uuid::new_v4()))
+                    .clone()
+            } else {
+                self.browser.clone()
+            };
+            let jobs: Vec<_> = calls
+                .iter()
+                .take(4)
+                .take_while(|c| c.name == "browser")
+                .map(|call| {
+                    let args = arguments(call);
+                    let root = self.env.root.clone();
+                    let access = self.env.config.agent.file_access;
+                    let client = client.clone();
+                    async move { super::browser::execute(client, root, access, args?).await }
+                })
+                .collect();
+            return Some(Box::pin(async move {
+                Ok(futures_util::future::join_all(jobs).await)
+            }));
+        }
         let desktop = |c: &ToolCall| matches!(c.name.as_str(), "computer_use" | "computer_exec");
         if desktop(first) {
             let mut jobs = Vec::new();
@@ -535,7 +564,8 @@ impl Host {
         let mut results = Vec::with_capacity(calls.len());
         while !calls.is_empty() {
             self.check()?;
-            let mut group = if let Some(work) = self.begin_tools(calls, input_blocked.clone()) {
+            let mut group = if let Some(work) = self.begin_tools(calls, input_blocked.clone(), None)
+            {
                 work.await?
             } else if matches!(calls[0].name.as_str(), "show" | "speak")
                 && self.interaction.is_some()

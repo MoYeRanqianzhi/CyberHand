@@ -1,6 +1,7 @@
 //! Built-in main agent. It owns conversation state and delegates only the
 //! requested desktop goal. No recording device, shell, MCP process, desktop
 //! connection or model is started merely by importing the library.
+mod browser;
 mod children;
 pub mod compaction;
 mod conversation;
@@ -171,6 +172,8 @@ struct Environment {
     user_instructions: Option<String>,
     skills: Arc<Vec<(PathBuf, String, String)>>,
     harness: bool,
+    browsers: interaction::Browsers,
+    main_session: String,
     stopped: watch::Sender<bool>,
     desktop_started: Notify,
     registry: Option<interaction::Registry>,
@@ -252,6 +255,7 @@ impl Output {
 
 struct Host {
     env: Rc<Environment>,
+    browser: crate::browser::host::Client,
     log: Session,
     profile: String,
     // The resolved value includes CLI and interactive overrides. Keep it
@@ -303,6 +307,9 @@ impl Host {
     fn new(env: Rc<Environment>, log: Session, profile: String, images: bool) -> Self {
         let pointers = desktop::pointers(&log);
         Self {
+            browser: env
+                .browsers
+                .client(&env.home, &log.id, log.id != env.main_session),
             env,
             log,
             profile,
@@ -1115,6 +1122,11 @@ async fn run_request(
         user_instructions,
         skills,
         harness,
+        browsers: ui
+            .as_ref()
+            .map(|ui| ui.browsers.clone())
+            .unwrap_or_default(),
+        main_session: id.clone(),
         home,
         shell,
         config,
@@ -1209,6 +1221,7 @@ async fn run_request(
     // between tools. A text-only closing request must never retain input.
     let closed = duplex.map(|call| call.close(&mut host)).transpose();
     let restored = env.computer.release_pointer();
+    host.browser.release(env.user_stopped()).await;
     host.mcp.clear();
     closed?;
     if !env.user_stopped() {

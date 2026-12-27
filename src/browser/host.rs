@@ -1,0 +1,425 @@
+//! A Harness creates a new async runtime for each request. Keep browser
+//! transports on their own event loop so a continued conversation can
+//! reuse its tabs, without sharing them with a different editor instance.
+use super::{Access, Controller, Pool};
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    task::{JoinSet, LocalSet},
+    time::sleep_until,
+};
+use uuid::Uuid;
+
+enum Job {
+    Stop {
+        owner: Controller,
+        session: String,
+        id: String,
+    },
+    Call {
+        owner: Controller,
+        home: PathBuf,
+        request: Value,
+        upload: Option<tempfile::TempDir>,
+        reply: oneshot::Sender<Result<Value>>,
+        permit: OwnedSemaphorePermit,
+    },
+    Release {
+        owner: Controller,
+        close: bool,
+        done: Option<oneshot::Sender<()>>,
+    },
+}
+
+struct Service {
+    id: Uuid,
+    sender: Mutex<Option<mpsc::UnboundedSender<Job>>>,
+    slots: Arc<Semaphore>,
+    directory: Directory,
+}
+
+/// Public scheduling information only. URLs, titles, profile locations
+/// and debugger addresses never enter the task palette or remote status.
+#[derive(Clone, serde::Serialize)]
+pub struct BrowserTask {
+    pub id: String,
+    pub controller: String,
+    pub session: String,
+    pub product: String,
+    pub attached: bool,
+}
+
+struct Live {
+    info: BrowserTask,
+    owner: Controller,
+    stop: watch::Sender<bool>,
+}
+
+#[derive(Default, Clone)]
+pub(super) struct Directory(Arc<Mutex<BTreeMap<String, Live>>>);
+pub(super) struct Registration {
+    directory: Directory,
+    id: String,
+    pub stopped: watch::Receiver<bool>,
+}
+
+impl Directory {
+    pub fn register(
+        &self,
+        owner: &Controller,
+        session: &str,
+        browser: &super::Browser,
+        attached: bool,
+    ) -> Registration {
+        let info = BrowserTask {
+            id: browser.id().to_owned(),
+            controller: owner.label.clone(),
+            session: session.into(),
+            product: browser.product().into(),
+            attached,
+        };
+        let id = info.id.clone();
+        let (stop, stopped) = watch::channel(false);
+        self.0.lock().unwrap().insert(
+            id.clone(),
+            Live {
+                info,
+                owner: owner.clone(),
+                stop,
+            },
+        );
+        Registration {
+            directory: self.clone(),
+            id,
+            stopped,
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.directory.0.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// One local, lazily started browser controller per interactive application.
+/// Clones share this controller. Creating another value, even for the same
+/// home and journal, always creates an independent namespace.
+#[derive(Clone)]
+pub struct Browsers(Arc<Service>);
+
+impl Default for Browsers {
+    fn default() -> Self {
+        Self(Arc::new(Service {
+            id: Uuid::new_v4(),
+            sender: Mutex::default(),
+            slots: Arc::new(Semaphore::new(64)),
+            directory: Directory::default(),
+        }))
+    }
+}
+
+impl Browsers {
+    /// A short public label suitable for displaying beside the application.
+    /// It is neither an address nor an authorization token.
+    pub fn label(&self) -> String {
+        format!("Harness {}", &self.0.id.simple().to_string()[..8])
+    }
+    pub fn tasks(&self) -> Vec<BrowserTask> {
+        self.0
+            .directory
+            .0
+            .lock()
+            .unwrap()
+            .values()
+            .map(|live| live.info.clone())
+            .collect()
+    }
+
+    /// Request cancellation without waiting on a slow web page. Both the
+    /// stop signal and the eventual close are pinned to this instance ID.
+    pub fn stop(&self, id: &str) -> bool {
+        let job = {
+            let live = self.0.directory.0.lock().unwrap();
+            let Some(entry) = live.get(id) else {
+                return false;
+            };
+            if entry.stop.send_replace(true) {
+                return true;
+            }
+            Job::Stop {
+                owner: entry.owner.clone(),
+                session: entry.info.session.clone(),
+                id: id.to_owned(),
+            }
+        };
+        self.submit(job).is_ok()
+    }
+
+    pub(crate) fn client(&self, home: &Path, id: &str, child: bool) -> Client {
+        let kind = if child { "agent" } else { "chat" };
+        let owner = Controller::new(
+            &format!("{} {kind}", self.label()),
+            &format!("{}\0{}\0{id}", self.0.id, home.display()),
+        );
+        Client(Arc::new(Lease {
+            service: self.clone(),
+            owner,
+            home: home.to_owned(),
+            ephemeral: child,
+        }))
+    }
+
+    // Control messages do not consume the work budget. Even if every
+    // renderer is busy, a stop must be able to retire its own targets.
+    fn submit(&self, job: Job) -> Result<()> {
+        let mut sender = self.0.sender.lock().unwrap();
+        if sender.as_ref().is_none_or(|s| s.is_closed()) {
+            if matches!(job, Job::Release { .. }) {
+                return Ok(());
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let service = Arc::downgrade(&self.0);
+            std::thread::Builder::new()
+                .name("cyberhand-browser".into())
+                .stack_size(8 << 20)
+                .spawn(move || {
+                    runtime.block_on(LocalSet::new().run_until(serve(service, rx)));
+                })?;
+            *sender = Some(tx);
+        }
+        sender
+            .as_ref()
+            .unwrap()
+            .send(job)
+            .map_err(|_| anyhow::anyhow!("browser controller stopped"))
+    }
+}
+
+struct Lease {
+    service: Browsers,
+    owner: Controller,
+    home: PathBuf,
+    ephemeral: bool,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.service.submit(Job::Release {
+            owner: self.owner.clone(),
+            close: self.ephemeral,
+            done: None,
+        });
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Client(Arc<Lease>);
+impl Client {
+    pub fn workflow(&self, id: &Uuid) -> Self {
+        let owner = Controller::new(
+            &format!("{} workflow", self.0.owner.label),
+            &format!("{}\0{id}", self.0.owner.key),
+        );
+        Self(Arc::new(Lease {
+            service: self.0.service.clone(),
+            owner,
+            home: self.0.home.clone(),
+            ephemeral: true,
+        }))
+    }
+    pub async fn release(&self, close: bool) {
+        let (done, wait) = oneshot::channel();
+        let _ = self.0.service.submit(Job::Release {
+            owner: self.0.owner.clone(),
+            close,
+            done: Some(done),
+        });
+        let _ = wait.await;
+    }
+    pub async fn call(&self, request: Value, upload: Option<tempfile::TempDir>) -> Result<Value> {
+        let permit = self
+            .0
+            .service
+            .0
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .context("browser controller busy")?;
+        let (reply, rx) = oneshot::channel();
+        self.0.service.submit(Job::Call {
+            owner: self.0.owner.clone(),
+            home: self.0.home.clone(),
+            request,
+            upload,
+            reply,
+            permit,
+        })?;
+        rx.await.context("browser operation interrupted")?
+    }
+}
+
+async fn serve(service: std::sync::Weak<Service>, mut rx: mpsc::UnboundedReceiver<Job>) {
+    let pool = Pool(
+        Default::default(),
+        service.upgrade().map(|s| s.directory.clone()),
+    );
+    let mut jobs = JoinSet::new();
+    loop {
+        let idle = pool.empty() && jobs.is_empty();
+        let deadline = if idle {
+            Some(tokio::time::Instant::now() + Duration::from_secs(4))
+        } else {
+            pool.deadline()
+        };
+        tokio::select! {
+            value=rx.recv()=>{
+                let Some(value)=value else{break};
+                let pool=pool.clone();
+                jobs.spawn_local(async move{
+                    match value{
+                        Job::Stop{owner,session,id}=>{
+                            let _=pool.call(Path::new(""),&owner,Access::Tool,json!({"action":"close","session":session,"browserId":id})).await;
+                        }
+                        Job::Call{owner,home,request,upload,mut reply,permit}=>{
+                            let _slot=permit;
+                            let session=super::session_name(&request).map(String::from).ok();
+                            let result=tokio::select!{
+                                biased;
+                                _=reply.closed()=>None,
+                                result=pool.transfer(&home,&owner,Access::HostTool,request,upload)=>Some(result)
+                            };
+                            if let Some(result)=result && reply.send(result).is_ok(){return}
+                            if let Some(name)=session{pool.release(&owner,&name).await;}
+                        }
+                        Job::Release{owner,close,done}=>{
+                            pool.release_all(&owner).await;
+                            if close{let _=pool.close(&owner).await;}
+                            if let Some(done)=done{let _=done.send(());}
+                        }
+                    }
+                });
+            }
+            _=jobs.join_next(), if !jobs.is_empty()=>pool.reap().await,
+            _=async{if let Some(deadline)=deadline{sleep_until(deadline).await}else{std::future::pending::<()>().await}}=>{
+                if idle{
+                    // Compare the queue and retire its sender under the
+                    // same lock as submit. A command is never retried.
+                    let Some(s)=service.upgrade() else{break};
+                    let mut tx=s.sender.lock().unwrap();
+                    if rx.is_empty(){*tx=None;break}
+                }else{pool.reap().await;}
+            }
+        }
+    }
+    jobs.shutdown().await;
+    pool.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    #[ignore = "requires CH_TEST_BROWSER"]
+    async fn editor_identity_outlives_a_request_but_never_binds_another_editor() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let settings = json!({"presets":{"small":{"executable":std::env::var("CH_TEST_BROWSER")?,
+            "viewport":{"width":684,"height":480}}}});
+        std::fs::write(root.path().join("browser.jsonc"), settings.to_string())?;
+        let a = Browsers::default();
+        let b = Browsers::default();
+        let first = a.client(root.path(), "chat", false);
+        let second = b.client(root.path(), "chat", false);
+        let start =
+            json!({"action":"open","preset":"small","url":"data:text/html,<title>Private</title>"});
+        let (one, two) = tokio::try_join!(
+            first.call(start.clone(), None),
+            second.call(start.clone(), None)
+        )?;
+        assert_ne!(one["browserId"], two["browserId"]);
+        assert_ne!(one["controller"], two["controller"]);
+        assert!(one["controller"].as_str().unwrap().starts_with(&a.label()));
+        assert!(
+            second
+                .call(json!({"action":"close","browserId":one["browserId"]}), None)
+                .await
+                .is_err()
+        );
+        let other = a.client(root.path(), "other", false);
+        assert_eq!(
+            other
+                .call(json!({"action":"list","all":true}), None)
+                .await?["sessions"],
+            json!([])
+        );
+        first
+            .call(json!({"action":"eval","code":"document.title='A'"}), None)
+            .await?;
+        drop(first);
+        let resumed = a.client(root.path(), "chat", false);
+        assert_eq!(
+            resumed.call(json!({"action":"title"}), None).await?["result"],
+            "A"
+        );
+        assert_eq!(
+            resumed.call(json!({"action":"viewport"}), None).await?["result"]["width"],
+            684
+        );
+        assert_eq!(
+            second.call(json!({"action":"title"}), None).await?["result"],
+            "Private"
+        );
+        let workflow = resumed.workflow(&Uuid::new_v4());
+        let third = workflow.call(start, None).await?;
+        assert_ne!(third["browserId"], one["browserId"]);
+        assert_eq!(a.tasks().len(), 2);
+        assert_eq!(b.tasks().len(), 1);
+        assert!(!b.stop(third["browserId"].as_str().unwrap()));
+        let wait = workflow.call(json!({"action":"wait-for-timeout","ms":20000}), None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), wait)
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(5), workflow.release(true)).await?;
+        assert_eq!(
+            workflow.call(json!({"action":"list"}), None).await?["sessions"],
+            json!([])
+        );
+        assert_eq!(
+            resumed.call(json!({"action":"title"}), None).await?["result"],
+            "A"
+        );
+        let stopped = async {
+            let long = resumed.call(json!({"action":"wait-for-timeout","ms":20000}), None);
+            let interrupt = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(a.stop(one["browserId"].as_str().unwrap()));
+            };
+            let (out, ()) = tokio::join!(long, interrupt);
+            assert!(out.unwrap_err().to_string().contains("stopped"));
+            while !a.tasks().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), stopped).await?;
+        assert_eq!(
+            second.call(json!({"action":"title"}), None).await?["result"],
+            "Private"
+        );
+        tokio::join!(resumed.release(true), second.release(true));
+        Ok(())
+    }
+}

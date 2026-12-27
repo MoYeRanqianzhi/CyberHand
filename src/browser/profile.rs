@@ -47,7 +47,21 @@ impl Profile {
                 )
             }
         }
-        let defaults = &p["configuration"];
+        let catalog: Value;
+        let defaults = if let Some(preset) = p.get("preset") {
+            ensure!(p.get("configuration").is_none(), "choose preset or config");
+            let key = preset.as_str().context("expected preset name")?;
+            // The only source of named settings is the host's private
+            // catalog. A model-supplied string never becomes a path.
+            catalog = crate::config::read_jsonc(home, "browser")?;
+            let value = catalog["presets"]
+                .get(key)
+                .context("unknown browser preset")?;
+            ensure!(value.is_object(), "invalid browser preset");
+            value
+        } else {
+            &p["configuration"]
+        };
         ensure!(
             defaults.is_null() || defaults.is_object(),
             "configuration must be an object"
@@ -199,7 +213,10 @@ impl Profile {
         let profile = Self {
             launch,
             idle_timeout,
-            name: p["configName"].as_str().map(String::from),
+            name: p["preset"]
+                .as_str()
+                .or_else(|| p["configName"].as_str().filter(|_| direct))
+                .map(String::from),
             context,
         };
         profile.validate()?;
