@@ -382,6 +382,7 @@ impl Pool {
             row["tab"] = json!(entry.browser.selected());
             row["result"] = json!({"tabs":entry.browser.tabs()});
             if p["_realms"] == true {
+                row["baseURL"] = json!(entry.profile.base_url());
                 row["realms"] = Box::pin(
                     state
                         .as_mut()
@@ -415,6 +416,7 @@ impl Pool {
             return Ok(row);
         }
         entry.last = Instant::now();
+        let script_info = p["_realms"] == true && action == "info";
         if let Some(files) = upload {
             ensure!(
                 entry.uploads.len() < 64,
@@ -436,6 +438,9 @@ impl Pool {
         };
         entry.last = Instant::now();
         let mut result = response?;
+        if script_info {
+            result["baseURL"] = json!(entry.profile.base_url())
+        }
         result["session"] = json!(name);
         result["controller"] = json!(entry.label);
         Ok(result)

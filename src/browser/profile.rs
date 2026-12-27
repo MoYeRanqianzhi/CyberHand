@@ -16,6 +16,9 @@ pub(super) struct Profile {
 }
 
 impl Profile {
+    pub fn base_url(&self) -> Option<&str> {
+        self.context["baseURL"].as_str()
+    }
     pub fn parse(
         home: &Path,
         owner: &Controller,

@@ -20,12 +20,15 @@ function __browserAPI(host) {
 
     function session(name) {
         if (sessions.has(name)) return sessions.get(name)
-        let id, timeout, navigationTimeout, selected, initial
+        let id, timeout, navigationTimeout, selected, initial,baseURL
         const pages = new Map()
         const contexts = new Map()
         const handlers = new Map()
         let usedHandles=false
         const nativeContexts = new Map()
+        async function retireSockets(){
+            for(const handler of handlers.values())if(handler.retire)await handler.retire()
+        }
         async function send(action, params = {}) {
             const options = {...params, action, _realms:true}
             if(action.startsWith("handle-"))usedHandles=true
@@ -57,6 +60,7 @@ function __browserAPI(host) {
             }
             catch (error) { throw new Error(error.error || error.message || String(error)) }
             if (row.browserId) id = row.browserId
+            if (row.baseURL)baseURL=row.baseURL
             if (action === "close" || action === "detach") {
                 sessions.delete(name)
                 for (const state of pages.values()) state.closed=true
@@ -77,6 +81,7 @@ function __browserAPI(host) {
                 }
             }
             if(row.realms)pages.get(row.realms.tab)?.tree.update(row.realms)
+            if(handlers.size)await retireSockets()
             return row
         }
         function bind(tab,ctx) {
@@ -94,10 +99,10 @@ function __browserAPI(host) {
             return state
         }
         function routing(owner,raw) {
-            async function expose(name,fn,source){
+            async function expose(name,fn,source,operation="expose-binding"){
                 if(typeof fn!=="function")throw new TypeError("Expected a callback")
-                const {identifier}=await raw("expose-binding",{name})
-                handlers.set(identifier,{invoke:async item=>{
+                const {identifier}=await raw(operation,{name})
+                handlers.set(identifier,{retire:operation==="route-websocket"?fn.retire:null,invoke:async item=>{
                     const state=bind(item.tab,nativeContexts.get(item.context))
                     state.tree.update(item.realms)
                     const frame=state.tree.get(item.frame)
@@ -119,6 +124,10 @@ function __browserAPI(host) {
             }
             owner.exposeBinding=(name,fn)=>expose(name,fn,true)
             owner.exposeFunction=(name,fn)=>expose(name,fn,false)
+            owner.routeWebSocket=(match,fn)=>{
+                const base=(owner._options??owner.context()._options).baseURL??baseURL
+                return expose(undefined,__chSocketRule(match,fn,base),true,"route-websocket")
+            }
             owner.routeFromHAR=(har,opts)=>raw("route-from-har",typeof har==="string"?{...opts,filename:har}:{...opts,har})
             owner.route=async(match,fn,opts={})=>{
                 if(typeof fn!=="function")throw new TypeError("Expected a route handler")
@@ -176,6 +185,7 @@ function __browserAPI(host) {
                     if (key === undefined) return api.close()
                     await send("context-close",{name:key})
                     for (const s of members()) {s.closed=true;pages.delete(s.tab)}
+                    if(handlers.size)await retireSockets()
                     contexts.delete(key)
                 },
                 setDefaultTimeout(ms) { options.timeout=ms },
@@ -232,6 +242,7 @@ function __browserAPI(host) {
                 if (action==="tab-close") {
                     if(selected===state.tab)selected=undefined
                     state.closed=true;pages.delete(state.tab)
+                    if(handlers.size)await retireSockets()
                 }
                 return row.result
             }

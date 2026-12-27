@@ -17,29 +17,44 @@ pub(super) struct Binding {
     pub run: Uuid,
     pub name: String,
     key: String,
+    socket: bool,
+    wide: bool,
 }
 
 impl Binding {
     pub fn new(p: &Value) -> Result<Self> {
-        let name = text(p, "name")?;
+        let socket = p["action"] == "route-websocket";
+        let name = if socket {
+            Uuid::new_v4().to_string()
+        } else {
+            text(p, "name")?.to_owned()
+        };
         ensure!(
             !name.is_empty() && name.len() <= 1024,
             "invalid binding name"
         );
         Ok(Self {
             run: run_id(p)?,
-            name: name.to_owned(),
+            name,
+            socket,
+            wide: p["contextWide"] == true,
             key: format!("__ch_{}", Uuid::new_v4().simple()),
         })
     }
     pub fn source(&self) -> String {
         format!(
-            "({})({},{},({}),({}))",
+            "({})({},{},({}),({}),({}),{})",
             include_str!("binding.js"),
             json!(self.name),
             json!(self.key),
             include_str!("return.js"),
-            include_str!("argument.js")
+            include_str!("argument.js"),
+            if self.socket {
+                include_str!("websocket.js")
+            } else {
+                "null"
+            },
+            self.wide
         )
     }
     pub fn params(&self) -> Value {

@@ -185,7 +185,7 @@ impl Browser {
             return Ok(Value::Null);
         }
         let id = Uuid::new_v4();
-        let binding = (p["action"] == "expose-binding")
+        let binding = (p["action"] == "expose-binding" || p["action"] == "route-websocket")
             .then(|| Binding::new(p))
             .transpose()?;
         let binding_params = binding.as_ref().map(Binding::params);

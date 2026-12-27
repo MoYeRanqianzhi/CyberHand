@@ -641,6 +641,71 @@ def check(folder, binary, server):
         }""")["result"]
         assert sockets==["hi","hi",[0,255,4],[0,255,4],True,True,"worker"],sockets
         print("WebSocket identity, text, binary, close and worker events passed.")
+        routed=cli("run-code",r"""async page=>{
+            const ctx=await browser.newContext({baseURL:page.url()})
+            const calls=[]
+            const base=new URL(page.url())
+            base.protocol="ws:"
+            const prefix=base.origin
+            const wide=await ctx.routeWebSocket("**/echo-mock",ws=>{
+                calls.push([ws.url().endsWith("/echo-mock"),ws.protocols()])
+                ws.onMessage(data=>ws.send(typeof data==="string"?"context:"+data:new Uint8Array([data[1],data[0]])))
+                ws.onClose((code,reason)=>calls.push([code,reason]))
+            })
+            const p=await ctx.newPage(page.url())
+            const sibling=await ctx.newPage(page.url())
+            const exchange=(page,path,binary=false)=>page.evaluate(({url,binary})=>new Promise((resolve,reject)=>{
+                const socket=new WebSocket(url,["echo","text"])
+                socket.binaryType="arraybuffer"
+                socket.onopen=()=>socket.send(binary?new Uint8Array([4,7]):"hello")
+                socket.onerror=()=>reject(new Error("Socket error "+url))
+                socket.onmessage=e=>{
+                    const result=typeof e.data==="string"?e.data:Array.from(new Uint8Array(e.data))
+                    socket.onclose=()=>resolve(result)
+                    socket.close(3012,"done")
+                }
+            }),{url:prefix+path,binary})
+            const local=await p.routeWebSocket(/echo-mock$/,ws=>ws.onMessage(data=>ws.send("local:"+data)))
+            const r=[await exchange(p,"/echo-mock"),await exchange(sibling,"/echo-mock",true)]
+            await local.dispose()
+            r.push(await exchange(p,"/echo-mock"))
+            const connected=await p.routeWebSocket(u=>u.pathname==="/echo-server",ws=>{
+                const server=ws.connectToServer()
+                ws.onMessage(data=>server.send("out:"+data))
+                server.onMessage(data=>ws.send("in:"+data))
+            })
+            r.push(await exchange(p,"/echo-server"),await exchange(p,"/echo-unmatched"))
+            await p.reload()
+            r.push(await exchange(p,"/echo-server"))
+            await connected.dispose()
+            let saved
+            const late=await p.routeWebSocket("/echo-late",ws=>{saved=ws})
+            await p.evaluate(url=>new Promise(resolve=>{
+                const socket=window.live=new WebSocket(url)
+                window.received=[]
+                socket.onmessage=e=>window.received.push(e.data)
+                socket.onopen=()=>resolve(true)
+            }),prefix+"/echo-late")
+            await saved.send("hi")
+            await saved.onMessage(value=>saved.send("late:"+value))
+            await saved.onClose(()=>calls.push("navigated"))
+            r.push(await p.evaluate(()=>new Promise(done=>{
+                live.addEventListener("message",()=>done(window.received))
+                live.send("later")
+            })))
+            await p.reload()
+            await late.dispose()
+            await wide.dispose()
+            r.push(await p.evaluate(()=>!globalThis[Symbol.for("CyberHand.WebSocket")]))
+            await ctx.close()
+            await page.bringToFront()
+            return [r,calls]
+        }""")["result"]
+        values,calls=routed
+        assert values==["local:hello",[7,4],"context:hello","in:out:hello","hello","in:out:hello",["hi","late:later"],True],values
+        assert calls==[[True,["echo","text"]],[3012,"done"]]*2+["navigated"],calls
+        assert [path for path in Page.visits if path.startswith("/echo-")]==["/echo-server","/echo-unmatched","/echo-server"]
+        print("Page and context WebSocket mocks, forwarding, rewrites and lifecycle passed.")
         rules=cli("run-code", """async page=>{
             const ctx=await browser.newContext()
             let count=0

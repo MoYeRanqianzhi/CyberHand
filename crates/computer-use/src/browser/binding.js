@@ -1,6 +1,6 @@
 // This wrapper executes in a document. It only knows its own callback
 // name. The browser supplies the actual execution context to the host.
-(name,key,encode,decode)=>{
+(name,key,encode,decode,mount,wide)=>{
     const send=globalThis[key]
     if(typeof send!=="function" || send.receive)return
     const pending=new Map(), previous=Object.getOwnPropertyDescriptor(globalThis,name)
@@ -23,8 +23,10 @@
         if(error!==null)call.reject(new Error(error))
         else try{call.resolve(decode(data,[]))}catch(e){call.reject(e)}
     }})
+    const unmount=mount?.(exposed,wide)
     Object.defineProperty(send,"dispose",{value:()=>{
         closed=true
+        unmount?.()
         for(const call of pending.values())call.reject(new Error("The exposed function was removed"))
         pending.clear()
         if(Object.getOwnPropertyDescriptor(globalThis,name)?.value===exposed){
@@ -33,5 +35,5 @@
         }
         if(globalThis[key]===send)delete globalThis[key]
     }})
-    Object.defineProperty(globalThis,name,{configurable:true,writable:true,value:exposed})
+    if(!mount)Object.defineProperty(globalThis,name,{configurable:true,writable:true,value:exposed})
 }

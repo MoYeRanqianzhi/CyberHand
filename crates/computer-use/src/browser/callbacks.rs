@@ -79,6 +79,7 @@ impl ScriptCommands {
                         | "route-answer"
                         | "binding-answer"
                         | "expose-binding"
+                        | "route-websocket"
                         | "remove-init-script"
                         | "unroute"
                         | "route"

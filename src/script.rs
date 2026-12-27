@@ -27,6 +27,8 @@ const BROWSER: &str = concat!(
     include_str!("browser/handles.js"),
     "\n",
     include_str!("browser/realm.js"),
+    "\n",
+    include_str!("browser/websocket.js"),
 );
 const PRELUDE: &str =
     "const {browser,page,request,chromium,firefox,webkit,expect}=__browserAPI(tools.browser);{\n";
@@ -121,6 +123,7 @@ impl Budget {
                                 | "route-answer"
                                 | "binding-answer"
                                 | "expose-binding"
+                                | "route-websocket"
                                 | "resume-operation"
                                 | "abandon-operation"
                         )
