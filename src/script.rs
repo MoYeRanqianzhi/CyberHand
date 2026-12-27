@@ -30,7 +30,7 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/websocket.js"),
 );
-const PRELUDE: &str = "const {browser,page,request,chromium,firefox,webkit,expect,selectors}=__browserAPI(tools.browser);{\n";
+const PRELUDE: &str = "const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices}=__browserAPI(tools.browser);{\n";
 
 /// Workflow identity is captured in Rust closures, never read from JS
 /// arguments. A retained method cannot reopen a finished group.
@@ -349,6 +349,28 @@ impl Script {
                     ("require", HostValue::Undefined),
                 ];
                 if browser {
+                    // Send only names at startup. Materialize the chosen
+                    // data locally, without opening a browser, touching
+                    // disk or sharing a JS object between workflows.
+                    let devices = cyberhand_computer_use::browser::devices();
+                    globals.push((
+                        "__chDeviceNames",
+                        HostValue::from_json(&json!(devices.keys().collect::<Vec<_>>())),
+                    ));
+                    globals.push((
+                        "__chDevice",
+                        HostFunction::new(move |args, _| {
+                            let [HostValue::String(name)] = args.as_slice() else {
+                                return HostValue::Undefined;
+                            };
+                            name.as_str()
+                                .and_then(|key| devices.get(key))
+                                .map_or(HostValue::Undefined, |value| {
+                                    HostValue::from_json(&json!(value))
+                                })
+                        })
+                        .into(),
+                    ));
                     // Browser sessions can outlive an interpreter. Use
                     // this value only for names, never for authorization.
                     globals.push((
@@ -446,6 +468,38 @@ mod tests {
                         Ok(call.args)
                     };
                     let _ = call.reply.send(value);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_devices_are_local_even_when_read_before_forking() -> Result<()> {
+        let mut script = Script::with_workflows(
+            r#"
+            devices["iPhone 15"].viewport.width=801
+            const first=workflow(async w=>{
+                w.devices["iPhone 15"].viewport.width=802
+                return w.devices["iPhone 15"].viewport.width
+            })
+            const second=workflow(async w=>w.devices["iPhone 15"].viewport.width)
+            return [Object.keys(devices).length,devices["iPhone 15"].viewport.width,
+                await first.wait(),await second.wait(),devices.missing===undefined]
+            "#
+            .into(),
+            json!({}),
+            vec!["browser"],
+            2,
+        )?;
+        loop {
+            match script.next().await {
+                Event::Done(value) => {
+                    assert_eq!(value?, json!([207, 801, 802, 393, true]));
+                    return Ok(());
+                }
+                Event::Call(call) => {
+                    assert_eq!(call.name, "close");
+                    let _ = call.reply.send(Ok(Value::Null));
                 }
             }
         }

@@ -98,6 +98,37 @@ ch browser -s docs close
 - `--config=文件` 直接接收预设的内容，外层无需 `presets`。配置中的相对路径按所在文件的目录解析。命令行参数中的路径按当前工作目录解析。可在 `launchOptions.executablePath` 指定浏览器路径。
 - 登录态、HAR、网络日志和页面内容可能含有凭据。预设中的登录态会提供给能够选用该预设的调用者。请保管好配置目录和导出文件，避免把密钥放在命令行、控制者名称或模型消息中。
 
+### 设备预设
+
+`ch browser devices` 列出 207 个内置名称，无需安装或启动浏览器。设备数据来自 `microsoft/playwright` 的 `e37c015` 版本，来源与许可见 [LICENSE.devices](../crates/computer-use/LICENSE.devices)。设备只定义环境，每次启动仍有独立的浏览器身份和数据。设备中的 `defaultBrowserType` 是建议值，引擎由启动参数决定。
+
+```sh
+ch browser devices "iPhone 15"
+ch browser -s phone open --browser=webkit --device="iPhone 15" https://example.org
+ch browser -s phone get-config
+ch browser -s phone close
+ch browser -s small open --mobile --viewport-size=390x655
+ch browser -s small close
+```
+
+`--mobile` 在 Chromium 系列使用 Pixel 10，在 WebKit 使用 iPhone 17。Firefox 需要明确的设备名称。`--mobile` 与 `--device` 互斥。设备适用于新启动的浏览器和新建上下文，不可用于 `attach`。命令行指定的设备替换预设中的设备设置，同一次调用显式指定的视口和 User-Agent 优先。未指定视口的独立浏览器默认使用 1280×720，传 `viewport: null` 使用浏览器窗口大小，此时不能指定像素比或启用移动布局。
+
+```js
+const phone = await browser.newContext({device: "Pixel 10"})
+const sideways = await browser.newContext({
+    ...devices["iPhone 15 landscape"], locale: "zh-CN"
+})
+const p = await phone.newPage("https://example.org")
+const dimensions = await p.evaluate(() => [innerWidth, innerHeight, screen.width, screen.height])
+await sideways.close()
+await phone.close()
+return dimensions
+```
+
+设备的 `viewport` 和 `screen` 分别表示可用视口与屏幕，单位均为 CSS 像素。没有移动视口声明的网页可能按 980 像素宽布局，再缩放显示。Firefox 的移动模式可能把屏幕尺寸报告为视口尺寸。用 `page.viewportSize()` 查看配置的视口，`reset-viewport` 恢复当前上下文的默认尺寸。
+
+工作流可通过 `w.devices` 获取自己的设备配置。Harness 的 `browser` 工具支持 `devices` 操作和 `open` 的 `device`、`mobile` 参数。MCP 启动时可给 `ch mcp --browser` 增加 `--device`、`--mobile` 或 `--viewport-size`，默认值同时用于自动启动和 `browser_open`。`browser_devices` 可按 `name` 查询单项。Rust 嵌入者通过 `browser::devices()` 查询目录，用 `Browser::emulate_device` 在导航前应用到指定的自有上下文。
+
 ### 环境模拟与作用范围
 
 `contextOptions` 和 `browser.newContext(options)` 接受 `locale`、`timezoneId`、`userAgent`、`viewport`、`screen`、`deviceScaleFactor`、`isMobile`、`hasTouch`、`colorScheme`、`reducedMotion`、`forcedColors`、`contrast`、`offline`、`javaScriptEnabled` 和 `bypassCSP`。上下文设置也适用于以后创建的标签。仅在需要测试的网站上启用 `bypassCSP`。

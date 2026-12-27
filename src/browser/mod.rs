@@ -384,6 +384,9 @@ impl Pool {
         {
             self.response_for_route(owner, &mut p)?;
         }
+        if action == "devices" {
+            return profile::device_info(&p);
+        }
         if action == "list" {
             return Ok(self.list(owner, access == Access::Direct && p["all"] == true));
         }

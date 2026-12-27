@@ -2,10 +2,97 @@
 //! most emulation at context scope. A WebKit page proxy lives across
 //! navigations but each renderer needs its own copy before it resumes.
 use super::{Client, Scope, fields};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 impl Client {
+    // A mobile document without a viewport meta tag lays out at 980 CSS
+    // pixels and scales to fit. Juggler waits for an unscaled innerWidth
+    // even in this case. Accept a resize only after its native reply or
+    // after observing the requested physical viewport in every affected
+    // page's isolated world. Never rewrite the document to force reflow.
+    pub(super) async fn firefox_viewport(
+        &self,
+        sid: Option<&str>,
+        metrics: &Value,
+        reset: bool,
+    ) -> Result<Value> {
+        let viewport = if reset {
+            json!({"viewportSize":null})
+        } else {
+            json!({"viewportSize":fields(metrics,&["width","height"]),
+                "screenSize":{"width":metrics["screenWidth"],"height":metrics["screenHeight"]},
+                "deviceScaleFactor":metrics["deviceScaleFactor"],"isMobile":metrics["mobile"]})
+        };
+        let (scope, method, params) = if let Some(sid) = sid {
+            (Scope::Renderer(sid, ""), "Page.setViewportSize", viewport)
+        } else {
+            let mut options = fields(metrics, &["browserContextId"]);
+            options["viewport"] = viewport;
+            (Scope::Browser, "Browser.setDefaultViewport", options)
+        };
+        if metrics["mobile"] != true {
+            return self.send(scope, method, params).await;
+        }
+        let context = metrics["browserContextId"].as_str().unwrap_or_default();
+        let targets = self.state(|s| {
+            s.pages
+                .iter()
+                .filter(|(id, page)| {
+                    page.worker.is_none() && sid.map_or(page.context == context, |key| key == *id)
+                })
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()
+        });
+        if targets.is_empty() {
+            return self.send(scope, method, params).await;
+        }
+        let (done, stop) = tokio::sync::oneshot::channel();
+        let command = self.request(scope, method, params, Some(stop));
+        tokio::pin!(command);
+        let verify = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let mut matched = true;
+                for tab in &targets {
+                    let world = self.page(tab, |page| page.world(&page.native, "CyberHand"));
+                    let Ok(world) = world else {
+                        matched = false;
+                        break;
+                    };
+                    let query = json!({"contextId":world,"returnByValue":true,
+                        "expression":"[outerWidth,outerHeight,devicePixelRatio]"});
+                    let result = self.evaluate(tab, "Runtime.evaluate", &query).await?;
+                    let size = &result["result"]["value"];
+                    if size[0] != metrics["width"]
+                        || size[1] != metrics["height"]
+                        || (size[2].as_f64().unwrap_or_default()
+                            - metrics["deviceScaleFactor"].as_f64().unwrap_or_default())
+                        .abs()
+                            > 0.01
+                    {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            result = &mut command => result,
+            checked = tokio::time::timeout(Duration::from_secs(5), verify) => {
+                let _ = done.send(());
+                command.await?;
+                checked.context("Firefox mobile viewport did not settle")??;
+                Ok(json!({}))
+            }
+        }
+    }
+
     pub(super) async fn emulate_context(
         &self,
         method: &str,

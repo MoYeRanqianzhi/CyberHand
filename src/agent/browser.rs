@@ -26,6 +26,8 @@ pub(super) fn tool() -> Tool {
                 "action":{"type":"string"},"session":{"type":"string","description":"Name for this controller, default is default."},
                 "browserId":{"type":"string"},"tab":{"type":"string"},"browser":{"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]},
                 "preset":{"type":"string"},"extension":{"enum":["cyberhand","playwright"]},
+                "device":{"type":"string","description":"Device preset for open. Use devices to list names."},
+                "mobile":{"type":"boolean","description":"Use a default phone on Chromium or WebKit."},
                 "url":{"type":"string"},"target":{"type":"string"},"text":{"type":"string"},"key":{"type":"string"},
                 "query":{"type":"string"},"code":{"type":"string"},"since":{"type":"string"},"name":{"type":"string"},
                 "filename":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},

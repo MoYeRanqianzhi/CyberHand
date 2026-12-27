@@ -2,7 +2,8 @@
 //! Reading the same configuration twice should start two isolated browsers
 //! unless its author explicitly asked to reopen the same data directory.
 use super::{Access, Browser, Controller, Engine, Launch};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+use cyberhand_computer_use::browser::devices;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,56 @@ pub(super) struct Profile {
     pub idle_timeout: u64,
     pub name: Option<String>,
     context: Value,
+}
+
+// Apply a device as one independent set of defaults. A new device
+// replaces an inherited screen even when its catalog record only
+// supplies a viewport. Explicit fields in the same options win.
+fn apply_device(
+    engine: Engine,
+    context: &mut Value,
+    device: Option<&Value>,
+    mobile: bool,
+) -> Result<()> {
+    ensure!(
+        !mobile || device.is_none(),
+        "choose either --mobile or --device"
+    );
+    let name = if mobile {
+        ensure!(
+            engine != Engine::Firefox,
+            "--mobile is unavailable with Firefox. Select an explicit device or viewport"
+        );
+        if engine == Engine::WebKit {
+            "iPhone 17"
+        } else {
+            "Pixel 10"
+        }
+    } else if let Some(value) = device {
+        value.as_str().context("device must be a name")?
+    } else {
+        return Ok(());
+    };
+    let item = devices()
+        .get(name)
+        .context("unknown device. Use browser devices to list names")?;
+    let row = serde_json::to_value(item)?;
+    context.as_object_mut().unwrap().remove("screen");
+    for (key, value) in row.as_object().unwrap() {
+        context[key] = value.clone();
+    }
+    context["device"] = json!(name);
+    Ok(())
+}
+
+pub(super) fn device_info(p: &Value) -> Result<Value> {
+    let result = if let Some(name) = p.get("name") {
+        let name = name.as_str().context("device must be a name")?;
+        json!(devices().get(name).context("unknown device")?)
+    } else {
+        json!(devices().keys().collect::<Vec<_>>())
+    };
+    Ok(json!({"result":result}))
 }
 
 impl Profile {
@@ -185,37 +236,40 @@ impl Profile {
             idle_timeout <= 604_800_000,
             "use at most seven days for idleTimeout, or 0 for unlimited"
         );
-        let mut context = defaults["browser"]
+        let configured = defaults["browser"]
             .get("contextOptions")
             .or_else(|| defaults.get("contextOptions"))
             .cloned()
             .unwrap_or(json!({}));
-        ensure!(context.is_object(), "contextOptions must be an object");
-        if let Some(device) = option("device")
-            .and_then(Value::as_str)
-            .or_else(|| (option("mobile") == Some(&Value::Bool(true))).then_some("Pixel 10"))
-        {
-            let (width, height, ratio, mobile) = match device {
-                "Pixel 10" | "Pixel 9" | "Pixel 8" | "Pixel 7" => (412, 915, 2.625, true),
-                "Pixel 5" => (393, 851, 2.75, true),
-                "iPhone 15" | "iPhone 15 Pro" | "iPhone 16" => (393, 852, 3., true),
-                "iPhone 17" | "iPhone 16 Pro" => (402, 874, 3., true),
-                "iPhone 12" | "iPhone 13" | "iPhone 14" => (390, 844, 3., true),
-                "iPhone SE" => (375, 667, 2., true),
-                "iPad" | "iPad (gen 7)" => (810, 1080, 2., true),
-                "Desktop Chrome" | "Desktop Edge" | "Desktop Firefox" | "Desktop Safari" => {
-                    (1280, 720, 1., false)
-                }
-                _ => bail!(
-                    "unknown device, provide explicit viewport, deviceScaleFactor, isMobile and hasTouch"
-                ),
-            };
-            context["viewport"] = json!({"width":width,"height":height});
-            context["deviceScaleFactor"] = json!(ratio);
-            context["isMobile"] = json!(mobile);
-            context["hasTouch"] = json!(mobile);
+        ensure!(configured.is_object(), "contextOptions must be an object");
+        for source in [&defaults["browser"], &configured] {
+            ensure!(
+                source.get("mobile").is_none_or(Value::is_boolean),
+                "mobile must be a boolean"
+            );
         }
-        for key in [
+        let explicit = p.get("device").is_some() || p["mobile"] == true;
+        let mut context = json!({});
+        if !explicit {
+            apply_device(
+                browser,
+                &mut context,
+                defaults
+                    .get("device")
+                    .or_else(|| defaults["browser"].get("device"))
+                    .or_else(|| configured.get("device")),
+                option("mobile")
+                    .or_else(|| defaults["browser"].get("mobile"))
+                    .or_else(|| configured.get("mobile"))
+                    == Some(&Value::Bool(true)),
+            )?;
+        }
+        for (key, value) in configured.as_object().unwrap() {
+            if key != "device" && key != "mobile" {
+                context[key] = value.clone();
+            }
+        }
+        let fields = [
             "baseURL",
             "viewport",
             "screen",
@@ -238,10 +292,26 @@ impl Profile {
             "bypassCSP",
             "storageState",
             "acceptDownloads",
-        ] {
-            if let Some(value) = option(key) {
-                context[key] = value.clone();
+        ];
+        // Merge an entire layer at a time. A device supplied at open
+        // replaces both nested and top-level preset geometry, while
+        // explicit values alongside it still win over the device.
+        for (source, set_device) in [(defaults, false), (p, explicit)] {
+            if set_device {
+                apply_device(browser, &mut context, p.get("device"), p["mobile"] == true)?;
             }
+            for key in fields {
+                if let Some(value) = source.get(key) {
+                    context[key] = value.clone();
+                }
+            }
+        }
+        ensure!(
+            p["action"] != "attach" || context.get("device").is_none(),
+            "device presets require a new browser. Use a separate isolated session"
+        );
+        if p["action"] != "attach" && context.get("viewport").is_none() {
+            context["viewport"] = json!({"width":1280,"height":720});
         }
         let profile = Self {
             launch,
@@ -258,6 +328,32 @@ impl Profile {
 
     fn validate(&self) -> Result<()> {
         let c = &self.context;
+        if c.get("viewport") == Some(&Value::Null) {
+            ensure!(
+                c.get("deviceScaleFactor").is_none(),
+                "deviceScaleFactor requires a non-null viewport"
+            );
+            ensure!(
+                c["isMobile"] != true,
+                "isMobile requires a non-null viewport"
+            );
+        }
+        for key in ["viewport", "screen"] {
+            if let Some(value) = c.get(key).filter(|v| !v.is_null()) {
+                ensure!(
+                    ["width", "height"]
+                        .iter()
+                        .all(|&k| value[k].as_u64().is_some_and(|n| (1..=16384).contains(&n))),
+                    "{key} requires integer width and height in 1..=16384"
+                );
+            }
+        }
+        if let Some(ratio) = c.get("deviceScaleFactor") {
+            ensure!(
+                ratio.as_f64().is_some_and(|d| (0.1..=8.).contains(&d)),
+                "invalid deviceScaleFactor"
+            );
+        }
         if let Some(base) = c.get("baseURL") {
             let url = reqwest::Url::parse(base.as_str().context("expected baseURL string")?)?;
             ensure!(
@@ -294,8 +390,27 @@ impl Profile {
     pub fn context(&self, options: &Value) -> Result<Self> {
         let mut profile = self.clone();
         if !options.is_null() {
+            // A spread device descriptor can omit screen. Never reuse the
+            // screen or device label from the parent in that case.
+            if options.get("defaultBrowserType").is_some() && options.get("viewport").is_some() {
+                let target = profile.context.as_object_mut().unwrap();
+                target.remove("device");
+                target.remove("screen");
+            }
+            ensure!(
+                options.get("mobile").is_none_or(Value::is_boolean),
+                "mobile must be a boolean"
+            );
+            apply_device(
+                self.launch.browser,
+                &mut profile.context,
+                options.get("device"),
+                options["mobile"] == true,
+            )?;
             for (name, value) in options.as_object().context("expected context options")? {
-                profile.context[name] = value.clone();
+                if name != "device" && name != "mobile" {
+                    profile.context[name] = value.clone();
+                }
             }
         }
         profile.validate()?;
@@ -308,7 +423,9 @@ impl Profile {
         let mut description = json!({"browser":self.launch.browser,"config":self.name,"headed":self.launch.headed,
             "persistent":self.launch.profile.is_some(),"idleTimeout":self.idle_timeout});
         for key in [
+            "device",
             "viewport",
+            "screen",
             "deviceScaleFactor",
             "isMobile",
             "hasTouch",
@@ -352,6 +469,8 @@ impl Profile {
         if let Some(view) = ctx.get("viewport").filter(|v| !v.is_null()) {
             operations.push(json!({"action":"resize","width":view["width"],"height":view["height"],"deviceScaleFactor":ctx["deviceScaleFactor"],
                 "isMobile":ctx["isMobile"],"hasTouch":ctx["hasTouch"],"screen":ctx["screen"]}));
+        } else if let Some(touch) = ctx.get("hasTouch") {
+            operations.push(json!({"action":"set-touch","hasTouch":touch}));
         }
         if ["colorScheme", "contrast", "reducedMotion", "forcedColors"]
             .iter()
@@ -414,6 +533,49 @@ impl Profile {
         if let Some(value) = self.context.get("acceptDownloads") {
             Box::pin(browser.execute(json!({"action":"accept-downloads","enabled":value}))).await?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_layers_replace_geometry_without_changing_other_options() -> Result<()> {
+        let owner = Controller::new("test", "profiles");
+        let parse =
+            |p: &Value| Profile::parse(Path::new("."), &owner, "default", p, Access::Direct);
+        let mut p = json!({"action":"open","configuration":{
+            "device":"iPhone 15","viewport":{"width":777,"height":666},
+            "browser":{"contextOptions":{"locale":"de-DE","userAgent":"First","hasTouch":false}}
+        }});
+        let profile = parse(&p)?;
+        assert_eq!(profile.context["viewport"]["width"], 777);
+        assert_eq!(profile.context["userAgent"], "First");
+        assert_eq!(profile.context["screen"]["height"], 852);
+        p["device"] = json!("Blackberry PlayBook");
+        p["userAgent"] = json!("Second");
+        let next = parse(&p)?;
+        assert_eq!(next.context["viewport"]["width"], 600);
+        assert_eq!(next.context["userAgent"], "Second");
+        assert_eq!(next.context["locale"], "de-DE");
+        assert!(next.context.get("screen").is_none());
+        let child = profile.context(&json!(devices()["Blackberry PlayBook"]))?;
+        assert!(child.context.get("screen").is_none());
+        assert!(child.context.get("device").is_none());
+        assert_eq!(profile.context["screen"]["height"], 852);
+        assert_eq!(
+            profile.context(&json!({"device":"Pixel 10"}))?.context["viewport"]["width"],
+            360
+        );
+        assert!(parse(&json!({"action":"attach","device":"Pixel 10"})).is_err());
+        assert!(
+            parse(&json!({"action":"attach"}))?
+                .context
+                .get("viewport")
+                .is_none()
+        );
         Ok(())
     }
 }

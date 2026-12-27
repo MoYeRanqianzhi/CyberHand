@@ -18,6 +18,14 @@ function __browserAPI(host) {
     const pattern = value => value instanceof RegExp ? {regex:value.source, flags:value.flags} : value
     const source = fn => typeof fn === "function" ? fn.toString() : String(fn)
     const attachHandles=__chHandles()
+    // Keep enumeration cheap and return the same local descriptor on
+    // repeated reads. A workflow may customize its own nested viewport.
+    const devices={}
+    for(const key of __chDeviceNames){
+        let descriptor
+        Object.defineProperty(devices,key,{enumerable:true,configurable:true,
+            get:()=>descriptor??=__chDevice(key),set:value=>{descriptor=value}})
+    }
     // Each run and workflow has its own selector configuration. A
     // retained locator keeps the attribute it was constructed with.
     let testIdAttribute="data-testid"
@@ -698,7 +706,7 @@ function __browserAPI(host) {
     })
     const engines={chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit")}
     const browser=session()
-    return {browser,page:browser.page(),request:__chRequestFactory(host),...engines,expect:__chExpect,selectors}
+    return {browser,page:browser.page(),request:__chRequestFactory(host),...engines,expect:__chExpect,selectors,devices}
 }
 
 // Auto-retry the observation, never the user's preceding action. A failed

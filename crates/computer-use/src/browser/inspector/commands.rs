@@ -139,6 +139,9 @@ impl Client {
                 )
             }
             "Target.setAutoAttach" => self.enable().await,
+            "Emulation.setDeviceMetricsOverride" if ff => {
+                self.firefox_viewport(None, p, false).await
+            }
             "Emulation.setGeolocationOverride"
             | "Emulation.setLocaleOverride"
             | "Emulation.setTimezoneOverride"
@@ -429,25 +432,24 @@ impl Client {
             "Emulation.setEmulatedMedia" => self.media(sid, p).await,
             "Emulation.clearDeviceMetricsOverride" => {
                 if ff {
-                    return self.render(sid,"Page.setViewportSize",json!({"viewportSize":null})).await;
+                    return self.firefox_viewport(Some(sid), p, true).await;
                 }
                 self.proxy(sid, method, json!({})).await?;
+                self.proxy(sid,"Emulation.setOrientationOverride",json!({})).await?;
                 self.webkit_override(sid, "screen", "Page.setScreenSizeOverride", json!({})).await?;
                 Ok(json!({}))
             }
             "Emulation.setDeviceMetricsOverride" => {
                 if ff {
-                    self.render(
-                        sid,
-                        "Page.setViewportSize",
-                        json!({"viewportSize":fields(p,&["width","height"]),
-                        "screenSize":{"width":p["screenWidth"],"height":p["screenHeight"]},"deviceScaleFactor":p["deviceScaleFactor"],"isMobile":p["mobile"]}),
-                    )
-                    .await
+                    self.firefox_viewport(Some(sid), p, false).await
                 } else {
                     let mut options = fields(p, &["width", "height", "deviceScaleFactor"]);
                     options["fixedLayout"] = p["mobile"].clone();
                     self.proxy(sid, method, options).await?;
+                    let orientation = if p["mobile"]==true {
+                        json!({"angle":if p["width"].as_u64()>p["height"].as_u64(){90}else{0}})
+                    } else {json!({})};
+                    self.proxy(sid,"Emulation.setOrientationOverride",orientation).await?;
                     self.webkit_override(sid,"screen","Page.setScreenSizeOverride",json!({"width":p["screenWidth"],"height":p["screenHeight"]})).await?;
                     Ok(json!({}))
                 }

@@ -60,6 +60,10 @@ fn applicable(engine: Engine, kind: &str, method: &str) -> bool {
 }
 
 impl Defaults {
+    pub fn viewport(&self) -> &Value {
+        &self.settings.viewport
+    }
+
     pub fn scripts_disabled(&self) -> bool {
         self.commands
             .get("Emulation.setScriptExecutionDisabled")
@@ -99,7 +103,10 @@ impl Defaults {
         target.settings.agent.clone_from(&self.settings.agent);
         target.settings.viewport.clone_from(&self.settings.viewport);
         for (&method, params) in &self.commands {
-            if !native_context(engine, method) && applicable(engine, &target.info.kind, method) {
+            if !native_context(engine, method)
+                && !(engine == Engine::Firefox && method == "Emulation.setDeviceMetricsOverride")
+                && applicable(engine, &target.info.kind, method)
+            {
                 enable(method, params.clone());
             }
         }
@@ -146,6 +153,15 @@ impl Settings {
             "resize" => {
                 let w = number(p, "width")?;
                 let h = number(p, "height")?;
+                ensure!(
+                    w.fract() == 0.
+                        && h.fract() == 0.
+                        && (p["screen"].is_null()
+                            || ["width", "height"].iter().all(|&key| p["screen"][key]
+                                .as_u64()
+                                .is_some_and(|n| (1..=16384).contains(&n)))),
+                    "viewport and screen require integer dimensions in 1..=16384"
+                );
                 // setViewportSize changes dimensions, leaving device
                 // scale and the touch policy of the context in place.
                 let ratio = p["deviceScaleFactor"]
@@ -165,6 +181,16 @@ impl Settings {
                 self.viewport = json!({"width":w as i64,"height":h as i64,"deviceScaleFactor":ratio,"mobile":mobile,
                     "screenWidth":p["screen"]["width"].as_u64().unwrap_or(w as u64),
                     "screenHeight":p["screen"]["height"].as_u64().unwrap_or(h as u64)});
+                if !engine.inspector() {
+                    let portrait = mobile
+                        && self.viewport["screenWidth"].as_u64()
+                            <= self.viewport["screenHeight"].as_u64();
+                    self.viewport["screenOrientation"] = if portrait {
+                        json!({"type":"portraitPrimary","angle":0})
+                    } else {
+                        json!({"type":"landscapePrimary","angle":if mobile {90} else {0}})
+                    };
+                }
                 let mut calls = vec![("Emulation.setDeviceMetricsOverride", self.viewport.clone())];
                 if let Some(touch) = p["hasTouch"].as_bool().or_else(|| p["isMobile"].as_bool()) {
                     calls.push((
@@ -174,6 +200,10 @@ impl Settings {
                 }
                 return Ok(calls);
             }
+            "set-touch" => (
+                "Emulation.setTouchEmulationEnabled",
+                json!({"enabled":p["hasTouch"].as_bool().context("expected hasTouch")?}),
+            ),
             "emulate-media"
             | "set-media"
             | "clear-media"
@@ -382,6 +412,20 @@ impl Browser {
             if wide {
                 let mut next = defaults.settings.clone();
                 let commands = next.configure(s.engine, &s.user_agent, action, p)?;
+                if s.engine == Engine::Firefox && action == "resize" {
+                    for t in s.targets.iter_mut().filter(|t| {
+                        t.info.kind == "page"
+                            && t.info.context == context
+                            && t.settings.viewport_override
+                    }) {
+                        calls.push((
+                            t.session.clone(),
+                            "Emulation.clearDeviceMetricsOverride",
+                            defaults.settings.viewport.clone(),
+                        ));
+                        t.settings.viewport_override = false;
+                    }
+                }
                 defaults.settings = next;
                 for (method, params) in commands {
                     match method {
@@ -392,7 +436,22 @@ impl Browser {
                             defaults.commands.insert(method, params.clone());
                         }
                     }
-                    if native_context(s.engine, method) {
+                    // Juggler applies the context size before the first
+                    // document. Its page command instead waits for the
+                    // current layout viewport, which can intentionally
+                    // differ from the requested mobile viewport.
+                    let default_view = s.engine == Engine::Firefox
+                        && method == "Emulation.setDeviceMetricsOverride";
+                    if default_view || native_context(s.engine, method) {
+                        if default_view {
+                            for t in s
+                                .targets
+                                .iter_mut()
+                                .filter(|t| t.info.kind == "page" && t.info.context == context)
+                            {
+                                t.settings.viewport.clone_from(&defaults.settings.viewport);
+                            }
+                        }
                         // WebKit's provider retains its last coordinates
                         // for new requests after a one-shot native error.
                         // Guard just the affected pages until the next fix.
@@ -477,6 +536,10 @@ impl Browser {
                     );
                     if method == HEADERS {
                         params = merge_headers(&defaults.settings.headers, &next.headers)
+                    }
+                    if s.engine == Engine::Firefox && method == "Emulation.setDeviceMetricsOverride"
+                    {
+                        next.viewport_override = true;
                     }
                     calls.push((t.session.clone(), method, params));
                 }

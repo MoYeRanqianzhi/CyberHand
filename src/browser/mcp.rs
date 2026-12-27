@@ -22,6 +22,15 @@ pub(crate) struct Options {
     /// Settings name from browser.jsonc for new isolated browsers.
     #[arg(long, requires = "browser", value_name = "NAME")]
     browser_preset: Option<String>,
+    /// Default device for isolated browser sessions.
+    #[arg(long = "device", requires = "browser", value_name = "NAME")]
+    device: Option<String>,
+    /// Use a Pixel 10 on Chromium or an iPhone 17 on WebKit.
+    #[arg(long = "mobile", requires = "browser", conflicts_with = "device")]
+    mobile: bool,
+    /// Set the default CSS viewport after applying a device.
+    #[arg(long, requires = "browser", value_name = "WIDTHxHEIGHT", value_parser = super::command::viewport_size)]
+    viewport_size: Option<Value>,
     /// Print a private annotation link to host stderr instead of opening a window.
     #[arg(long, requires = "browser")]
     browser_review_stdio: bool,
@@ -36,7 +45,7 @@ const TOOLS: &[Spec] = &[
         "open",
         "Start a new isolated browser",
         "",
-        "url browser preset headed webmcp",
+        "url browser preset headed webmcp device mobile viewport",
     ),
     (
         "attach",
@@ -45,6 +54,12 @@ const TOOLS: &[Spec] = &[
         "browser extension",
     ),
     ("sessions", "List this conversation's browsers", "", ""),
+    (
+        "devices",
+        "List device names or read one device's settings without launching a browser",
+        "",
+        "name",
+    ),
     (
         "clock",
         "Control time in the selected browser context. Use Unix milliseconds or ISO dates for time, milliseconds or HH:MM:SS for ticks.",
@@ -498,6 +513,10 @@ const TOOLS: &[Spec] = &[
 
 fn property(key: &str) -> Value {
     match key {
+        "viewport" => {
+            json!({"type":"object","additionalProperties":false,"required":["width","height"],
+            "properties":{"width":{"type":"integer","minimum":1,"maximum":16384},"height":{"type":"integer","minimum":1,"maximum":16384}}})
+        }
         "target" | "startTarget" | "endTarget" => {
             json!({"type":"string","description":"Use a current snapshot ref, CSS selector or getByRole locator."})
         }
@@ -513,6 +532,7 @@ fn property(key: &str) -> Value {
         "time" | "latency" | "download" | "upload" | "x" | "y" | "startX" | "startY" | "endX"
         | "endY" | "deltaX" | "deltaY" | "expires" => json!({"type":"number"}),
         "all"
+        | "mobile"
         | "contextWide"
         | "clear"
         | "static"
@@ -581,7 +601,7 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
 pub(crate) fn catalog() -> Vec<Value> {
     TOOLS.iter().map(|spec|{
         let name=spec.0;
-        let read=matches!(name,"snapshot"|"find"|"get_config"|"route_list"|"sessions"|"debug_status"|"webmcp_list"|"generate_locator"|"annotate")||name.starts_with("verify_");
+        let read=matches!(name,"snapshot"|"find"|"get_config"|"route_list"|"sessions"|"devices"|"debug_status"|"webmcp_list"|"generate_locator"|"annotate")||name.starts_with("verify_");
         json!({"name":format!("browser_{name}"),"description":spec.1,
             "inputSchema":{"type":"object","additionalProperties":false,"properties":properties(spec),"required":spec.2.split_whitespace().collect::<Vec<_>>()},
             "annotations":{"readOnlyHint":read&&!spec.3.contains("filename"),"openWorldHint":true}})
@@ -862,17 +882,29 @@ pub(crate) struct Gateway {
     home: PathBuf,
     root: Option<PathBuf>,
     preset: Option<String>,
+    device: Option<String>,
+    mobile: bool,
+    viewport: Option<Value>,
 }
 
 impl Gateway {
     pub fn new(home: PathBuf, options: Options) -> Result<Self> {
         let root = super::workspace(options.browser_root)?;
+        if let Some(device) = &options.device {
+            ensure!(
+                cyberhand_computer_use::browser::devices().contains_key(device),
+                "unknown device"
+            );
+        }
         Ok(Self {
             review_stdio: options.browser_review_stdio,
             pool: Pool::default(),
             home,
             root,
             preset: options.browser_preset,
+            device: options.device,
+            mobile: options.mobile,
+            viewport: options.viewport_size,
         })
     }
     pub async fn shutdown(&self) {
@@ -892,6 +924,28 @@ impl Gateway {
         }
     }
 
+    // Explicit opens and the first implicit navigation use the same
+    // defaults. A per-session device never changes another controller.
+    fn defaults(&self, p: &mut Value) {
+        if p.get("viewport").is_none()
+            && let Some(size) = &self.viewport
+        {
+            p["viewport"] = size.clone();
+        }
+        if p.get("preset").is_none()
+            && let Some(preset) = &self.preset
+        {
+            p["preset"] = json!(preset);
+        }
+        if p.get("device").is_none() && p.get("mobile").is_none() {
+            if let Some(device) = &self.device {
+                p["device"] = json!(device);
+            } else if self.mobile {
+                p["mobile"] = json!(true);
+            }
+        }
+    }
+
     // A browser name never grants filesystem access. Resolve input and
     // output names against the directory selected at server startup.
     async fn command(&self, owner: &Controller, mut p: Value) -> Result<Value> {
@@ -904,16 +958,14 @@ impl Gateway {
             self.root.is_some() || !agent::browser::needs_files(&p),
             "browser file access requires --browser-root"
         );
-        if action == "open"
-            && p.get("preset").is_none()
-            && let Some(preset) = &self.preset
-        {
-            p["preset"] = json!(preset);
+        if action == "open" {
+            self.defaults(&mut p);
         }
         if !matches!(
             action.as_str(),
             "open"
                 | "list"
+                | "devices"
                 | "attach"
                 | "close"
                 | "close-all"
@@ -933,9 +985,7 @@ impl Gateway {
                 .any(|s| s["session"] == name)
             {
                 let mut open = json!({"action":"open","session":name});
-                if let Some(preset) = &self.preset {
-                    open["preset"] = json!(preset);
-                }
+                self.defaults(&mut open);
                 self.pool
                     .call(&self.home, owner, Access::Tool, open)
                     .await?;

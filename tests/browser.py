@@ -1886,7 +1886,7 @@ def check_media(cli, tab, engine):
     resized = [{"width":716,"height":511},[716,511,716,511,2,True,True,engine!="firefox",True,True,True]]
     cleared = [resized[0],resized[1][:6]+[False]*5]
     assert media[:5]==[initial,resized,resized,cleared,initial],media
-    assert media[5][0] is None and media[5][1][5:] == [True]+[False]*5 and media[6]==initial,media
+    assert media[5]==[initial[0],initial[1][:6]+[False]*5] and media[6]==initial,media
     print("Viewport, screen, scale and media across renderer changes and reset passed.")
 
     tapped=cli("run-code",r"""async page=>{
@@ -2009,6 +2009,74 @@ def check_workers(cli):
     print("Worker isolation, interrupted evaluation and navigation cleanup passed.")
 
 
+def check_devices(cli, tab, engine):
+    """Compare configured metrics to live pages, including a tab without a viewport tag."""
+    names = cli("devices")["result"]
+    assert len(names) == len(set(names)) == 207 and "iPhone 15 landscape" in names
+    phone = cli("devices","iPhone 15")["result"]
+    assert phone["screen"] == {"width":393,"height":852} and phone["viewport"] == {"width":393,"height":659}
+    assert cli('return devices["iPhone 15"]',entry="run")["result"] == phone
+    cli("devices","unknown-device",fail=True)
+    cli("-s","device","open","--mobile","--device=Pixel 10","--config=browser.json",fail=True)
+    cli("-s","device","open","--device=missing","--config=browser.json",fail=True)
+    cli("-s","device","open","--viewport-size=0x300","--config=browser.json",fail=True)
+    if engine=="firefox":
+        cli("-s","device","open","--mobile","--config=browser.json",fail=True)
+        device,flag="Pixel 10","--device=Pixel 10"
+    else:
+        device,flag=("iPhone 17" if engine=="webkit" else "Pixel 10"),"--mobile"
+    data=cli("devices",device)["result"]
+    def mobile(*args,**kw):
+        return cli("-s","device",*args,**kw)
+    mobile("open","/first","--config=browser.json",flag,"--viewport-size=402x695")
+    try:
+        settings=mobile("get-config")["result"]
+        assert settings["device"]==device and settings["viewport"]=={"width":402,"height":695},settings
+        first=mobile("run-code",r"""async page=>{
+            const initial=page.viewportSize()
+            await page.setViewportSize({width:405,height:680})
+            await page.setContent('<meta name="viewport" content="width=device-width,initial-scale=1">')
+            return [initial,page.viewportSize(),await page.evaluate(()=>[innerWidth,innerHeight,devicePixelRatio,navigator.userAgent])]
+        }""")["result"]
+        assert first==[settings["viewport"],{"width":405,"height":680},[405,680,data["deviceScaleFactor"],data["userAgent"]]],first
+        mobile("resize","420","701","--context-wide")
+        assert mobile("eval","[innerWidth,innerHeight]")["result"]==[420,701]
+    finally:
+        mobile("close")
+    assert cli("eval","innerWidth","--tab="+tab)["result"] == 877
+    values=cli("run-code",r"""async page=>{
+        const one=await browser.newContext({device:"iPhone 15"})
+        const two=await browser.newContext({...devices["Pixel 10"],viewport:{width:415,height:691},userAgent:"PhoneDemo/1"})
+        const create=async ctx=>{
+            const p=await ctx.newPage("/first")
+            await p.setContent('<meta name="viewport" content="width=device-width,initial-scale=1"><button>OK</button>')
+            return p
+        }
+        const read=async p=>[p.viewportSize(),await p.evaluate(()=>[innerWidth,innerHeight,screen.width,screen.height,
+            devicePixelRatio,navigator.userAgent,screen.orientation.type,"ontouchstart" in window||!!window.TouchEvent])]
+        const a=await create(one)
+        const b=await create(two)
+        const out=[await read(a),await read(b)]
+        await a.setViewportSize({width:671,height:345})
+        out.push(await read(a),await read(b))
+        await one.close()
+        await two.close()
+        for (const invalid of [{device:"unknown"},{viewport:null,deviceScaleFactor:2},{viewport:null,isMobile:true},
+                {viewport:{width:123,height:55.8}},{device:"Pixel 10",mobile:true}]){
+            try{await browser.newContext(invalid);out.push(false)}catch{out.push(true)}
+        }
+        await page.bringToFront()
+        return out
+    }""")["result"]
+    def expected(w,h,sw,sh,ua,orientation="portrait-primary"):
+        screen=[w,h] if engine=="firefox" else [sw,sh]
+        return [{"width":w,"height":h},[w,h,*screen,3,ua,orientation,True]]
+    one=expected(393,659,393,852,phone["userAgent"])
+    two=expected(415,691,360,808,"PhoneDemo/1")
+    assert values==[one,two,expected(671,345,671,345,phone["userAgent"],"landscape-primary"),two]+[True]*5,values
+    print("Device catalog, explicit and generic phones, rotated pages and isolated overrides passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -2051,6 +2119,7 @@ def check(folder, binary, server, engine=None):
                 check_location_revocation(cli)
             check_emulation(cli)
             check_media(cli, a["tab"], engine)
+            check_devices(cli, a["tab"], engine)
             check_recording(cli, root, a["tab"], origin)
             check_clock(cli, a["tab"])
             check_init_scripts(cli)
@@ -2109,6 +2178,7 @@ def check(folder, binary, server, engine=None):
         check_permissions(cli)
         check_emulation(cli)
         check_media(cli, a["tab"], engine)
+        check_devices(cli, a["tab"], engine)
         check_coverage(cli, root, a["tab"])
         check_clock(cli, a["tab"])
         check_credentials(cli, root, a["tab"])

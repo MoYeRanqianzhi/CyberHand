@@ -146,6 +146,9 @@ pub(super) struct Settings {
     pub headers: Value,
     pub media: BTreeMap<String, String>,
     pub viewport: Value,
+    // Juggler retains a page override even after its context changes.
+    // An explicit size equal to the current default is still an override.
+    pub viewport_override: bool,
     pub session_scripts: BTreeMap<String, String>,
     pub har: Option<u64>,
 }
@@ -940,13 +943,39 @@ impl Page<'_> {
                 )
                 .await,
             "reset-viewport" => {
-                self.call("Emulation.clearDeviceMetricsOverride", json!({}))
+                let (engine, viewport) = self.browser.wire.state(|s| {
+                    let default = s
+                        .targets
+                        .iter()
+                        .find(|t| t.session == self.session)
+                        .and_then(|t| s.defaults.get(&t.info.context))
+                        .map(|d| d.viewport().clone())
+                        .unwrap_or_default();
+                    (s.engine, default)
+                });
+                // Restore the same geometry a new page inherits. Only
+                // Firefox has a native context-wide viewport to fall
+                // back to when removing a page override.
+                if engine == super::Engine::Firefox || viewport.is_null() {
+                    self.call(
+                        "Emulation.clearDeviceMetricsOverride",
+                        if engine == super::Engine::Firefox {
+                            viewport.clone()
+                        } else {
+                            json!({})
+                        },
+                    )
                     .await?;
+                } else {
+                    self.call("Emulation.setDeviceMetricsOverride", viewport.clone())
+                        .await?;
+                }
                 // Touch capability is independent of window geometry.
                 // Firefox, in particular, shares it across the context.
                 self.browser.wire.state(|s| {
                     if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
-                        t.settings.viewport = Value::Null;
+                        t.settings.viewport = viewport;
+                        t.settings.viewport_override = false;
                     }
                 });
             }

@@ -21,6 +21,7 @@ mod context;
 mod cookies;
 mod coverage;
 mod credentials;
+mod devices;
 mod download;
 mod events;
 mod extension;
@@ -54,6 +55,7 @@ pub use coverage::{
     ScriptCoverage, StyleCoverage, UsedRange,
 };
 pub use credentials::{CredentialOptions, VirtualCredential, VirtualCredentials};
+pub use devices::{Device, Viewport, devices};
 pub use download::Download;
 pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};

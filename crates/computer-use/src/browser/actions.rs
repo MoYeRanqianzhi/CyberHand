@@ -109,6 +109,7 @@ impl Browser {
                 Box::pin(self.init_script(&tab, &request)).await?
             }
             "resize"
+            | "set-touch"
             | "emulate-media"
             | "set-media"
             | "clear-media"

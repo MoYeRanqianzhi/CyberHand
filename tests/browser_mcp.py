@@ -57,7 +57,26 @@ def exercise(binary, root, origin, *options):
             return
         assert {"browser_navigate", "browser_click", "browser_run_code_unsafe",
                 "browser_route", "browser_network_request", "browser_tabs",
-                "browser_generate_locator", "browser_webmcp_call"} <= names
+                "browser_generate_locator", "browser_webmcp_call", "browser_devices"} <= names
+        if "--device" in options or "--mobile" in options:
+            assert len(browser("devices")["result"])==207
+            device="Pixel 10" if "--mobile" in options else "iPhone 15"
+            phone=browser("devices",name=device)["result"]
+            browser("devices",name="missing",fail=True)
+            assert not browser("sessions")["sessions"]
+            browser("navigate",url=origin+"/first")
+            expected={"width":390,"height":655} if "--viewport-size" in options else phone["viewport"]
+            assert browser("get_config")["result"]["viewport"]==expected
+            assert browser("evaluate",function="()=>navigator.userAgent")["result"]==phone["userAgent"]
+            browser("open","b",device="unknown",fail=True)
+            browser("open","b",device="iPhone 15",mobile=True,fail=True)
+            browser("open","b",device="Desktop Firefox",viewport={"width":650,"height":455})
+            assert browser("evaluate","b",function="()=>[innerWidth,innerHeight]")["result"]==[650,455]
+            assert browser("get_config")["result"]["device"]==device
+            browser("close","b")
+            browser("close")
+            print("Device lookup, MCP defaults and isolated explicit overrides passed.")
+            return
         first=browser("run",code="""
             const client=await request.newContext({baseURL:args.origin})
             await client.get("/api-login")
@@ -432,6 +451,8 @@ if __name__ == "__main__":
                     {"presets": {"testing": {"executable": os.environ["CH_TEST_BROWSER"]}}}))
                 exercise(executable, root, url)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
+                exercise(executable, root, url, *args, "--mobile")
+                exercise(executable, root, url, *args, "--device", "iPhone 15", "--viewport-size", "390x655")
                 exercise(executable, root, url, *args)
                 exercise(executable, root, url, *args, "--browser-root", str(root / "workspace"))
         finally:

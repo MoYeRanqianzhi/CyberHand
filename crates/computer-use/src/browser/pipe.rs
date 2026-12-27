@@ -375,6 +375,32 @@ mod tests {
         assert_eq!(browser.page(None)?.title().await?, "Apply");
         browser.close_context("private").await?;
         assert!(browser.page(Some(&second)).is_err());
+        // An empty context acquires its device before the first page.
+        // Changing a private copy leaves the catalog and sibling intact.
+        let mut phone = crate::browser::devices()["Pixel 10"].clone();
+        phone.viewport.width = 410;
+        browser.new_context("phone").await?;
+        browser.emulate_device(Some("phone"), &phone).await?;
+        browser.new_page(Some("phone")).await?;
+        let mobile = browser.page(None)?;
+        mobile
+            .goto(
+                "data:text/html,<meta name=viewport content='width=device-width,initial-scale=1'>",
+            )
+            .await?;
+        assert_eq!(
+            mobile
+                .evaluate("[innerWidth,innerHeight,devicePixelRatio,navigator.userAgent]")
+                .await?,
+            json!([410, 732, 3, phone.user_agent])
+        );
+        assert_eq!(crate::browser::devices()["Pixel 10"].viewport.width, 360);
+        browser.close_context("phone").await?;
+        browser.select(&first).await?;
+        assert_ne!(
+            browser.page(None)?.evaluate("navigator.userAgent").await?,
+            phone.user_agent
+        );
         let third = browser.new_page(None).await?;
         browser.close_page(&third).await?;
         assert!(browser.page(Some(&third)).is_err());

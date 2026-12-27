@@ -16,6 +16,8 @@ pub(crate) const HELP: &str = r##"Examples
   ch browser open https://example.org --browser=chrome
   ch browser open --browser=firefox --executable=ABSOLUTE_PATH
   ch browser open --browser=webkit
+  ch browser devices "Pixel 10"
+  ch browser open --device="iPhone 15" --browser=webkit
   ch browser -s work open --config=browser.json --persistent
   ch browser --controller research -s documents open --preset=reader
   ch browser -s work snapshot --depth=4 --boxes
@@ -78,7 +80,8 @@ Storage      state-save [FILE] [--indexed-db] [--opfs] [--credentials]  state-lo
              cookie-list|get|set|delete|clear
              localstorage-list|get|set|delete|clear  sessionstorage-list|get|set|delete|clear
 WebAuthn     credentials-install  credentials-create RP  credentials-get [RP]  credentials-delete ID
-Emulation    resize WIDTH HEIGHT  set-color-scheme  set-media  set-reduced-motion
+Devices      devices [NAME]  open --device=NAME | --mobile  --viewport-size=WIDTHxHEIGHT
+Emulation    resize WIDTH HEIGHT  reset-viewport  set-color-scheme  set-media  set-reduced-motion
              set-forced-colors  set-contrast  network-state-set online|offline
 
 Use a snapshot ref, CSS, XPath or a role locator as TARGET. Refuse stale tabs and refs.
@@ -180,6 +183,17 @@ fn option_name(raw: &str) -> String {
     name
 }
 
+/// The CLI and the MCP launcher accept the same CSS-pixel spelling.
+pub(super) fn viewport_size(raw: &str) -> Result<Value> {
+    let (width, height) = raw.split_once('x').context("expected WIDTHxHEIGHT")?;
+    let (width, height) = (width.parse::<u32>()?, height.parse::<u32>()?);
+    ensure!(
+        (1..=16384).contains(&width) && (1..=16384).contains(&height),
+        "invalid viewport"
+    );
+    Ok(json!({"width":width,"height":height}))
+}
+
 fn argument(key: &str, raw: &str) -> Result<Value> {
     Ok(match key {
         "ticks" if !raw.contains(':') => json!(raw.parse::<f64>()?),
@@ -206,6 +220,7 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
 fn positionals(action: &str) -> &'static [&'static str] {
     match action {
         "open" | "goto" | "tab-new" | "wait-for-url" => &["url"],
+        "devices" => &["name"],
         "coverage-start" => &["kind"],
         "credentials-create" | "credentials-get" => &["rpId"],
         "credentials-delete" => &["id"],
@@ -293,6 +308,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
             let key = option_name(raw);
             let key = match key.as_str() {
                 "isolatedContext" => "context",
+                "viewportSize" => "viewport",
                 "indexedDb" => "indexedDB",
                 "baseUrl" => "baseURL",
                 "javascriptEnabled" => "javaScriptEnabled",
@@ -385,7 +401,11 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 let raw = v
                     .or_else(|| args.next().map(String::as_str))
                     .with_context(|| format!("--{raw} expects a value"))?;
-                argument(key, raw)?
+                if key == "viewport" && !raw.trim_start().starts_with('{') && raw.contains('x') {
+                    viewport_size(raw)?
+                } else {
+                    argument(key, raw)?
+                }
             };
             if key == "path" && action == "drop" {
                 files.push(value);
@@ -693,7 +713,9 @@ impl Args {
         let owner = Controller::cli(self.controller.as_deref())?;
         let base64 = p["base64"] == true;
         let raw = p["raw"] == true;
-        let mut out = if action == "run-code" {
+        let mut out = if action == "devices" {
+            super::profile::device_info(&p)?
+        } else if action == "run-code" {
             let root = p
                 .get("browserRoot")
                 .map(|value| {
