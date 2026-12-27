@@ -12,10 +12,13 @@
 //! browser.close().await?;
 //! # Ok(()) }
 //! ```
+mod actions;
 mod events;
 mod extension;
+mod input;
 mod launch;
 mod locator;
+mod settings;
 mod snapshot;
 mod wire;
 
@@ -31,6 +34,27 @@ use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
 use wire::Wire;
+
+// URL globs match the whole URL. Escape all regular-expression syntax
+// before recognizing a single-component * or a recursive **.
+fn pattern(glob: &str) -> Result<regex::Regex> {
+    let mut chars = glob.chars().peekable();
+    let mut pattern = String::from("^");
+    while let Some(c) = chars.next() {
+        match c {
+            '*' if chars.next_if_eq(&'*').is_some() => pattern.push_str(".*"),
+            '*' => pattern.push_str("[^/]*"),
+            '{' => pattern.push_str("(?:"),
+            '}' => pattern.push(')'),
+            ',' if pattern.rfind("(?:") > pattern.rfind(')') => pattern.push('|'),
+            _ => pattern.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    pattern.push('$');
+    Ok(regex::RegexBuilder::new(&pattern)
+        .size_limit(1 << 20)
+        .build()?)
+}
 
 /// A native browser instance. Dropping a launched browser releases only
 /// its own child process. An attached browser always remains open.
@@ -321,7 +345,21 @@ impl Page<'_> {
                         }),
                         _ => t.loaded,
                     };
-                    (t.dialog.is_some() || (t.loader.as_deref() == Some(loader) && reached))
+                    let replayed = s.history.iter().rev().any(|(_, e)| {
+                        e["sessionId"] == self.session
+                            && e["method"] == "Page.lifecycleEvent"
+                            && e["params"]["loaderId"] == loader
+                            && e["params"]["name"]
+                                == match until {
+                                    "load" => "load",
+                                    "domcontentloaded" => "DOMContentLoaded",
+                                    "commit" => "commit",
+                                    _ => "networkIdle",
+                                }
+                    });
+                    (t.dialog.is_some()
+                        || replayed
+                        || (t.loader.as_deref() == Some(loader) && reached))
                         .then_some(Ok(()))
                 }),
             )

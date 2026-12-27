@@ -33,6 +33,8 @@ pub(super) struct Target {
     pub ready: bool,
     pub worlds: HashMap<String, i64>,
     pub cache: super::snapshot::Cache,
+    pub input: super::input::Input,
+    pub settings: super::settings::Settings,
 }
 
 #[derive(Default)]
@@ -105,6 +107,8 @@ impl State {
                     ready: false,
                     worlds: HashMap::new(),
                     cache: Default::default(),
+                    input: Default::default(),
+                    settings: Default::default(),
                 });
                 let mut enable = |method, params| effects.push((sid.clone(), method, params));
                 if matches!(kind.as_str(), "page" | "iframe") {
@@ -165,6 +169,20 @@ impl State {
                         t.loader = frame["loaderId"].as_str().map(str::to_owned);
                         t.cache = Default::default();
                         t.info.url = field(frame, "url");
+                        t.ready = false;
+                        t.loaded = false;
+                        t.chooser = None;
+                    }
+                    // For a fast first navigation Page.enable can race
+                    // the commit. Chrome then replays lifecycle events
+                    // without a corresponding frameNavigated notification.
+                    "Page.lifecycleEvent"
+                        if p["name"] == "commit"
+                            && p["frameId"] == t.native
+                            && t.loader.as_deref() != p["loaderId"].as_str() =>
+                    {
+                        t.loader = p["loaderId"].as_str().map(str::to_owned);
+                        t.cache = Default::default();
                         t.ready = false;
                         t.loaded = false;
                         t.chooser = None;

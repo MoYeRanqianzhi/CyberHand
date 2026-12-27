@@ -1,0 +1,541 @@
+//! Trusted keyboard, pointer and touch input addressed to the selected
+//! browser target. A gesture keeps a release guard from the first down
+//! until the final up. Interrupted waits cannot leave the page dragging.
+use super::{Locator, Page};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{collections::HashMap, time::Duration};
+use tokio::time::sleep;
+
+#[derive(Default)]
+pub(super) struct Input {
+    x: f64,
+    y: f64,
+    buttons: u8,
+    modifiers: u8,
+    keys: HashMap<String, Value>,
+}
+
+fn modifier(key: &str) -> u8 {
+    match key {
+        "Alt" | "AltLeft" | "AltRight" => 1,
+        "Control" | "Ctrl" | "ControlLeft" | "ControlRight" | "ControlOrMeta" => 2,
+        "Meta" | "MetaLeft" | "MetaRight" => 4,
+        "Shift" | "ShiftLeft" | "ShiftRight" => 8,
+        _ => 0,
+    }
+}
+
+fn button_mask(button: &str) -> Result<u8> {
+    match button {
+        "left" => Ok(1),
+        "right" => Ok(2),
+        "middle" => Ok(4),
+        "back" => Ok(8),
+        "forward" => Ok(16),
+        _ => bail!("expected left, right, middle, back or forward"),
+    }
+}
+
+fn key_data(input: &str, down: bool, modifiers: u8) -> Result<Value> {
+    let input = match input {
+        "ControlOrMeta" | "Ctrl" => "Control",
+        "Esc" => "Escape",
+        "Space" => " ",
+        "Return" => "Enter",
+        v => v,
+    };
+    let mut key = input.to_owned();
+    let mut code = key.clone();
+    let mut location = 0;
+    let vk = match input {
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Enter" => 13,
+        "Pause" => 19,
+        "CapsLock" => 20,
+        "Escape" => 27,
+        " " => {
+            code = "Space".into();
+            32
+        }
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "End" => 35,
+        "Home" => 36,
+        "ArrowLeft" => 37,
+        "ArrowUp" => 38,
+        "ArrowRight" => 39,
+        "ArrowDown" => 40,
+        "Insert" => 45,
+        "Delete" => 46,
+        "ContextMenu" => 93,
+        "NumLock" => 144,
+        "ScrollLock" => 145,
+        "PrintScreen" => 44,
+        value if modifier(value) != 0 => {
+            location = if input.ends_with("Right") { 2 } else { 1 };
+            let (base, vk) = match modifier(value) {
+                1 => ("Alt", 18),
+                2 => ("Control", 17),
+                4 => ("Meta", 91),
+                _ => ("Shift", 16),
+            };
+            key = base.to_string();
+            code = format!("{base}{}", if location == 2 { "Right" } else { "Left" });
+            vk
+        }
+        f if f.starts_with('F') && f.len() > 1 => {
+            let n = f[1..].parse::<i32>()?;
+            ensure!((1..=24).contains(&n), "invalid function key");
+            111 + n
+        }
+        "NumpadEnter" => {
+            location = 3;
+            key = "Enter".into();
+            13
+        }
+        num if num.starts_with("Numpad")
+            && num.len() == 7
+            && num.as_bytes()[6].is_ascii_digit() =>
+        {
+            location = 3;
+            key = num[6..].to_owned();
+            96 + i32::from(num.as_bytes()[6] - b'0')
+        }
+        _ => {
+            let raw = input
+                .strip_prefix("Key")
+                .or_else(|| input.strip_prefix("Digit"))
+                .unwrap_or(input);
+            ensure!(raw.chars().count() == 1, "unknown key {input}");
+            let c = raw.chars().next().unwrap();
+            key = raw.to_string();
+            if c.is_ascii_alphabetic() {
+                code = format!("Key{}", c.to_ascii_uppercase());
+                if modifiers & 8 != 0 {
+                    key.make_ascii_uppercase();
+                } else if raw != input {
+                    key.make_ascii_lowercase();
+                }
+                c.to_ascii_uppercase() as i32
+            } else if c.is_ascii_digit() {
+                code = format!("Digit{c}");
+                if modifiers & 8 != 0 {
+                    key = String::from(b")!@#$%^&*("[(c as u8 - b'0') as usize] as char);
+                }
+                c as i32
+            } else {
+                let pairs = [
+                    ("-_", "Minus", 189),
+                    ("=+", "Equal", 187),
+                    ("[{", "BracketLeft", 219),
+                    ("]}", "BracketRight", 221),
+                    ("\\|", "Backslash", 220),
+                    (";:", "Semicolon", 186),
+                    ("'\"", "Quote", 222),
+                    (",<", "Comma", 188),
+                    (".>", "Period", 190),
+                    ("/?", "Slash", 191),
+                    ("\x60~", "Backquote", 192),
+                ];
+                if let Some((pair, name, vk)) = pairs.iter().find(|(p, _, _)| p.contains(c)) {
+                    code = (*name).into();
+                    if modifiers & 8 != 0 {
+                        key = pair[1..].into();
+                    }
+                    *vk
+                } else {
+                    code.clear();
+                    0
+                }
+            }
+        }
+    };
+    let mut params = json!({"key":key,"code":code,"location":location,"modifiers":modifiers,
+        "windowsVirtualKeyCode":vk,"isKeypad":location==3});
+    let text = if key == "Enter" {
+        "\r"
+    } else if key.chars().count() == 1 {
+        &key
+    } else {
+        ""
+    };
+    if down && !text.is_empty() && modifiers & 7 == 0 {
+        params["type"] = json!("keyDown");
+        params["text"] = json!(text);
+        params["unmodifiedText"] = json!(text);
+    } else {
+        params["type"] = json!(if down { "rawKeyDown" } else { "keyUp" });
+    }
+    Ok(params)
+}
+
+struct Release<'p, 'b> {
+    page: &'p Page<'b>,
+    actions: Vec<(&'static str, Value)>,
+}
+
+impl Drop for Release<'_, '_> {
+    fn drop(&mut self) {
+        for (method, params) in self.actions.drain(..).rev() {
+            self.page
+                .browser
+                .wire
+                .release(&self.page.top, method, params);
+        }
+    }
+}
+
+impl Page<'_> {
+    fn input<T>(&self, edit: impl FnOnce(&mut Input) -> T) -> Result<T> {
+        self.browser
+            .wire
+            .state(|s| {
+                s.targets
+                    .iter_mut()
+                    .find(|t| t.session == self.top)
+                    .map(|t| edit(&mut t.input))
+            })
+            .context("input target closed")
+    }
+
+    async fn inject(&self, method: &str, params: Value) -> Result<()> {
+        self.attached(|_| ())?;
+        let wire = &self.browser.wire;
+        tokio::select! {
+            result = wire.call(&self.top,method,params) => {result?;}
+            // Modal dialogs can suspend the input command itself. Leave
+            // the dialog intact so a separate call can answer it.
+            state = wire.wait(|s| match s.find(&self.session) {
+                None=>Some(false),
+                Some(t) if t.dialog.is_some()=>Some(true),
+                _=>None,
+            }) => ensure!(state?,"page closed during input"),
+        }
+        Ok(())
+    }
+
+    pub async fn insert_text(&self, text: &str) -> Result<()> {
+        self.inject("Input.insertText", json!({"text":text})).await
+    }
+
+    pub async fn fill(&self, target: &Locator, text: &str) -> Result<()> {
+        self.fill_with(target, text, &json!({})).await
+    }
+
+    pub(super) async fn fill_with(
+        &self,
+        target: &Locator,
+        text: &str,
+        options: &Value,
+    ) -> Result<()> {
+        let mut params = options.clone();
+        params["text"] = json!(text);
+        let status = self.query(target, "fill", params).await?;
+        if status["insert"] == true {
+            if text.is_empty() {
+                self.press("Delete").await?;
+            } else {
+                self.insert_text(text).await?;
+            }
+        }
+        if options["submit"] == true {
+            self.press("Enter").await?;
+        }
+        Ok(())
+    }
+
+    pub async fn key(&self, key: &str, down: bool) -> Result<()> {
+        let (old, repeating) = self.input(|i| (i.modifiers, i.keys.contains_key(key)))?;
+        let new = if down {
+            old | modifier(key)
+        } else {
+            old & !modifier(key)
+        };
+        let mut event = key_data(key, down, new)?;
+        event["autoRepeat"] = json!(down && repeating);
+        let up = key_data(key, false, old)?;
+        let mut guard = Release {
+            page: self,
+            actions: vec![],
+        };
+        if down && !repeating {
+            guard.actions.push(("Input.dispatchKeyEvent", up.clone()));
+        }
+        self.inject("Input.dispatchKeyEvent", event).await?;
+        self.input(|i| {
+            i.modifiers = new;
+            if down {
+                i.keys.insert(key.to_string(), up);
+            } else {
+                i.keys.remove(key);
+            }
+        })?;
+        guard.actions.clear();
+        Ok(())
+    }
+
+    pub async fn press(&self, chord: &str) -> Result<()> {
+        self.press_delayed(chord, 0).await
+    }
+
+    pub(super) async fn press_delayed(&self, chord: &str, delay: u64) -> Result<()> {
+        ensure!(delay <= 60_000, "key delay exceeds 60000 ms");
+        let mut held = Release {
+            page: self,
+            actions: vec![],
+        };
+        let mut modifiers = self.input(|i| i.modifiers)?;
+        let mut rest = chord;
+        while rest != "+"
+            && let Some((key, tail)) = rest.split_once('+')
+        {
+            let mask = modifier(key);
+            ensure!(mask != 0, "expected a modifier before +");
+            if modifiers & mask == 0 {
+                held.actions
+                    .push(("Input.dispatchKeyEvent", key_data(key, false, modifiers)?));
+                modifiers |= mask;
+                self.inject("Input.dispatchKeyEvent", key_data(key, true, modifiers)?)
+                    .await?;
+            }
+            rest = tail;
+        }
+        held.actions
+            .push(("Input.dispatchKeyEvent", key_data(rest, false, modifiers)?));
+        self.inject(
+            "Input.dispatchKeyEvent",
+            key_data(rest, true, modifiers | modifier(rest))?,
+        )
+        .await?;
+        if delay > 0 {
+            sleep(Duration::from_millis(delay)).await;
+        }
+        while let Some((method, params)) = held.actions.last() {
+            self.inject(method, params.clone()).await?;
+            held.actions.pop();
+        }
+        Ok(())
+    }
+
+    pub async fn type_text(&self, text: &str, delay: u64) -> Result<()> {
+        ensure!(delay <= 60_000, "typing delay exceeds 60000 ms");
+        for c in text.chars() {
+            match c {
+                '\n' => self.press("Enter").await?,
+                '\t' => self.press("Tab").await?,
+                c if c.is_ascii_graphic() || c == ' ' => self.press(&c.to_string()).await?,
+                c => self.insert_text(&c.to_string()).await?,
+            }
+            if delay != 0 {
+                sleep(Duration::from_millis(delay)).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn move_to(&self, x: f64, y: f64, steps: usize) -> Result<()> {
+        ensure!(
+            (1..=2048).contains(&steps) && x.is_finite() && y.is_finite(),
+            "invalid mouse path"
+        );
+        let (sx, sy, buttons, modifiers) = self.input(|i| (i.x, i.y, i.buttons, i.modifiers))?;
+        for k in 1..=steps {
+            let t = k as f64 / steps as f64;
+            let (x, y) = (sx + (x - sx) * t, sy + (y - sy) * t);
+            let button = match buttons {
+                1 => "left",
+                2 => "right",
+                4 => "middle",
+                _ => "none",
+            };
+            self.inject(
+                "Input.dispatchMouseEvent",
+                json!({"type":"mouseMoved","x":x,"y":y,
+                "button":button,"buttons":buttons,"modifiers":modifiers}),
+            )
+            .await?;
+            self.input(|i| {
+                i.x = x;
+                i.y = y;
+            })?;
+        }
+        Ok(())
+    }
+
+    pub async fn mouse_button(&self, button: &str, down: bool, count: u32) -> Result<()> {
+        let mask = button_mask(button)?;
+        let (x, y, old, modifiers) = self.input(|i| (i.x, i.y, i.buttons, i.modifiers))?;
+        let buttons = if down { old | mask } else { old & !mask };
+        let mut event = json!({"x":x,"y":y,"button":button,"buttons":buttons,"clickCount":count,"modifiers":modifiers});
+        event["type"] = json!(if down {
+            "mousePressed"
+        } else {
+            "mouseReleased"
+        });
+        let mut guard = Release {
+            page: self,
+            actions: vec![],
+        };
+        if down {
+            guard.actions.push(("Input.dispatchMouseEvent",json!({"type":"mouseReleased","x":x,"y":y,"button":button,"buttons":old,"clickCount":count,"modifiers":modifiers})));
+        }
+        self.inject("Input.dispatchMouseEvent", event).await?;
+        self.input(|i| i.buttons = buttons)?;
+        guard.actions.clear();
+        Ok(())
+    }
+
+    pub async fn wheel(&self, dx: f64, dy: f64) -> Result<()> {
+        let (x, y, buttons, modifiers) = self.input(|i| (i.x, i.y, i.buttons, i.modifiers))?;
+        self.inject("Input.dispatchMouseEvent",json!({"type":"mouseWheel","x":x,"y":y,"deltaX":dx,"deltaY":dy,"buttons":buttons,"modifiers":modifiers})).await
+    }
+
+    pub async fn tap(&self, x: f64, y: f64) -> Result<()> {
+        let mut held = Release {
+            page: self,
+            actions: vec![(
+                "Input.dispatchTouchEvent",
+                json!({"type":"touchCancel","touchPoints":[]}),
+            )],
+        };
+        self.inject(
+            "Input.dispatchTouchEvent",
+            json!({"type":"touchStart","touchPoints":[{"x":x,"y":y}]}),
+        )
+        .await?;
+        self.inject(
+            "Input.dispatchTouchEvent",
+            json!({"type":"touchEnd","touchPoints":[]}),
+        )
+        .await?;
+        held.actions.clear();
+        Ok(())
+    }
+
+    pub async fn click(&self, target: &Locator) -> Result<()> {
+        self.gesture(Some(target), "click", &json!({})).await
+    }
+
+    fn point(&self, point: &Value) -> Result<(f64, f64)> {
+        Ok((
+            point["x"].as_f64().context("missing x")? + self.offset[0],
+            point["y"].as_f64().context("missing y")? + self.offset[1],
+        ))
+    }
+
+    pub(super) async fn gesture(
+        &self,
+        target: Option<&Locator>,
+        action: &str,
+        options: &Value,
+    ) -> Result<()> {
+        let start = match target {
+            Some(l) => self.query(l, action, options.clone()).await?,
+            None => options.clone(),
+        };
+        if options["trial"] == true {
+            return Ok(());
+        }
+        let check = match action {
+            "check" => Some(true),
+            "uncheck" => Some(false),
+            _ => None,
+        };
+        if check.is_some_and(|v| start["checked"] == v) {
+            return Ok(());
+        }
+        let (x, y) = self.point(&start)?;
+        if action == "tap" {
+            return self.tap(x, y).await;
+        }
+        let button = options["button"].as_str().unwrap_or("left");
+        let count = if action == "dblclick" {
+            2
+        } else {
+            options["clickCount"].as_u64().unwrap_or(1)
+        };
+        ensure!((1..=64).contains(&count), "invalid click count");
+        let delay = options["delay"].as_u64().unwrap_or(0);
+        ensure!(delay <= 60_000, "pointer delay exceeds 60000 ms");
+        let mask = button_mask(button)?;
+        let (buttons, mut modifiers) = self.input(|i| (i.buttons, i.modifiers))?;
+        for key in options["modifiers"].as_array().into_iter().flatten() {
+            let bit = modifier(key.as_str().context("expected keyboard modifier")?);
+            ensure!(bit != 0, "invalid keyboard modifier");
+            modifiers |= bit;
+        }
+        self.move_to(x, y, 1).await?;
+        if action == "hover" {
+            return Ok(());
+        }
+        for i in 1..=count {
+            let mut held = Release {
+                page: self,
+                actions: vec![(
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mouseReleased","button":button,"buttons":buttons,"x":x,"y":y,"modifiers":modifiers,"clickCount":i}),
+                )],
+            };
+            self.inject("Input.dispatchMouseEvent",json!({"type":"mousePressed","x":x,"y":y,"clickCount":i,"button":button,"buttons":buttons|mask,"modifiers":modifiers})).await?;
+            if delay > 0 {
+                sleep(Duration::from_millis(delay)).await;
+            }
+            if action == "drag" {
+                let end = if let Some(to) = options.get("to") {
+                    let dest = Locator::from_value(to)?;
+                    self.query(
+                        &dest,
+                        "drag",
+                        json!({"position":options["targetPosition"],"timeout":options["timeout"]}),
+                    )
+                    .await?
+                } else {
+                    json!({"x":options["toX"],"y":options["toY"]})
+                };
+                let (tx, ty) = self.point(&end)?;
+                let steps = options["steps"].as_u64().unwrap_or(12);
+                ensure!((2..=2048).contains(&steps), "drag steps must be 2..2048");
+                for k in 1..=steps {
+                    let t = k as f64 / steps as f64;
+                    let (mx, my) = (x + (tx - x) * t, y + (ty - y) * t);
+                    self.inject("Input.dispatchMouseEvent",json!({"type":"mouseMoved","x":mx,"y":my,"button":button,"buttons":buttons|mask,"modifiers":modifiers})).await?;
+                    self.input(|s| {
+                        s.x = mx;
+                        s.y = my;
+                    })?;
+                    held.actions[0].1["x"] = json!(mx);
+                    held.actions[0].1["y"] = json!(my);
+                }
+            }
+            self.inject("Input.dispatchMouseEvent", held.actions[0].1.clone())
+                .await?;
+            held.actions.clear();
+        }
+        if let (Some(expected), Some(target)) = (check, target) {
+            ensure!(
+                self.query(target, "checked", json!({})).await? == expected,
+                "control did not reach the requested checked state"
+            );
+        }
+        Ok(())
+    }
+
+    /// Clear any individually held buttons and keys left by a sequence of
+    /// explicit down calls, e.g. when a program is cancelled between calls.
+    pub fn release_input(&self) {
+        let _=self.input(|state|{
+            for (_,event) in state.keys.drain() {
+                self.browser.wire.release(&self.top,"Input.dispatchKeyEvent",event);
+            }
+            for (bit,button) in [(1,"left"),(2,"right"),(4,"middle"),(8,"back"),(16,"forward")] {
+                if state.buttons&bit!=0 {
+                    state.buttons&=!bit;
+                    self.browser.wire.release(&self.top,"Input.dispatchMouseEvent",json!({"type":"mouseReleased","button":button,"x":state.x,"y":state.y,"buttons":state.buttons}));
+                }
+            }
+            state.modifiers=0;
+        });
+    }
+}

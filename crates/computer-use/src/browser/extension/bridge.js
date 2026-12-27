@@ -32,6 +32,7 @@ const networking = new Set(["Network.enable","Network.disable","Network.getRespo
 // worker management, file reads via IO.* or arbitrary protocol tunneling.
 function authorize(lease, method, p) {
   const grants = lease.client.grants
+  if (method === "Input.dispatchDragEvent" && p.data?.files?.length && !grants.has("files")) fail("File drop not granted")
   if (extensions.has(method) || method.startsWith("Accessibility.")) return
   if ((method === "DOM.setFileInputFiles" || method === "Page.setInterceptFileChooserDialog") && grants.has("files")) return
   if (grants.has("network") && (networking.has(method) || method.startsWith("Fetch."))) {

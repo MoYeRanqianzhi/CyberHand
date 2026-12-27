@@ -115,3 +115,126 @@ async fn snapshots_and_queries() -> Result<()> {
     assert!(p.is_visible(&named).await?);
     b.close().await
 }
+
+#[tokio::test]
+#[ignore = "needs a Chromium browser"]
+async fn trusted_input_and_shadow_dom() -> Result<()> {
+    use cyberhand_computer_use::browser::Locator;
+    let b = Browser::launch(launch()).await?;
+    let p = b.page(None)?;
+    p.goto("data:text/html,<label>Message<input></label><button>Post</button><section></section>")
+        .await?;
+    p.evaluate(r#"document.querySelector('section').attachShadow({mode:'open'}).innerHTML='<button>Other</button>';
+    window.receipts=[]; document.addEventListener('click',e=>receipts.push(e.isTrusted)); 1"#).await?;
+    let field = Locator::parse("getByLabel('Message')")?;
+    assert_eq!(p.count(&Locator::css("button")).await?, 2);
+    p.fill(&field, "消息").await?;
+    p.press("End").await?;
+    p.type_text(" test+", 0).await?;
+    assert_eq!(
+        p.evaluate_on(Some(&field), "el=>el.value", json!(null))
+            .await?,
+        "消息 test+"
+    );
+    p.press("Control+a").await?;
+    p.insert_text("replacement").await?;
+    assert_eq!(
+        p.evaluate("document.querySelector('input').value").await?,
+        "replacement"
+    );
+    p.fill(&field, "").await?;
+    assert_eq!(
+        p.evaluate("document.querySelector('input').value").await?,
+        ""
+    );
+    p.click(&Locator::text("Post", true)).await?;
+    p.click(&Locator::role("button", Some("Other"))).await?;
+    assert_eq!(p.evaluate("receipts").await?, json!([true, true]));
+    b.close().await
+}
+
+// Serve a loopback origin so storage, navigation, authentication and
+// routing exercise the browser's real network stack and security model.
+async fn site() -> Result<String> {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let home = format!("http://{}/", server.local_addr()?);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = server.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).await;
+                let _=socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><title>Fixture</title><main><label>User<input></label><input type=checkbox><select><option>A</option><option>B</option></select><button>Done</button></main>").await;
+            });
+        }
+    });
+    Ok(home)
+}
+
+#[tokio::test]
+#[ignore = "needs a Chromium browser"]
+async fn storage_emulation_and_artifacts() -> Result<()> {
+    let mut b = Browser::launch(launch()).await?;
+    let url = site().await?;
+    b.execute(json!({"action":"goto","url":url})).await?;
+    b.execute(json!({"action":"fill-form","fields":[
+        {"target":"getByLabel('User')","value":"Example"},
+        {"target":"[type=checkbox]","type":"checkbox","value":true},
+        {"target":"select","type":"select","value":"B"}
+    ]}))
+    .await?;
+    assert_eq!(b.page(None)?.evaluate("Array.from(document.querySelectorAll('input,select'),e=>e.type==='checkbox'?e.checked:e.value)").await?,json!(["Example",true,"B"]));
+    b.execute(json!({"action":"set-color-scheme","value":"dark"}))
+        .await?;
+    b.execute(json!({"action":"resize","width":784,"height":632}))
+        .await?;
+    assert_eq!(
+        b.page(None)?
+            .evaluate("[innerWidth,innerHeight,matchMedia('(prefers-color-scheme:dark)').matches]")
+            .await?,
+        json!([784, 632, true])
+    );
+    b.execute(json!({"action":"cookie-set","name":"fixture","value":"alpha"}))
+        .await?;
+    b.execute(json!({"action":"localstorage-set","key":"language","value":"中文"}))
+        .await?;
+    b.execute(json!({"action":"sessionstorage-set","key":"step","value":"next"}))
+        .await?;
+    let state = b
+        .execute(json!({"action":"state-save","sessionStorage":true,"indexedDB":true}))
+        .await?;
+    assert_eq!(state["result"]["cookies"][0]["name"], "fixture");
+    b.execute(json!({"action":"tab-new","url":url,"context":"isolated"}))
+        .await?;
+    assert_eq!(
+        b.execute(json!({"action":"cookie-list"})).await?["result"],
+        json!([])
+    );
+    b.execute(json!({"action":"state-load","state":state["result"]}))
+        .await?;
+    assert_eq!(
+        b.page(None)?
+            .evaluate("[document.cookie,localStorage.language,sessionStorage.step]")
+            .await?,
+        json!(["fixture=alpha", "中文", "next"])
+    );
+    for (args, magic) in [
+        (json!({"action":"pdf"}), "JVBER"),
+        (json!({"action":"screenshot","fullPage":true}), "iVBOR"),
+        (
+            json!({"action":"screenshot","target":"button","type":"jpeg"}),
+            "/9j/",
+        ),
+    ] {
+        assert!(
+            b.execute(args).await?["result"]["base64"]
+                .as_str()
+                .unwrap()
+                .starts_with(magic)
+        );
+    }
+    b.close().await
+}

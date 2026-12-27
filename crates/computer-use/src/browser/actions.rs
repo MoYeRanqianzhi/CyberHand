@@ -1,0 +1,562 @@
+//! Shared command surface. Transport-specific code is responsible for
+//! resolving local paths, authorizing access and delivering binary results.
+//! Every command in this module is scoped to an existing browser instance.
+use super::{Browser, Locator, Page, SnapshotOptions};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::{Instant, sleep, timeout};
+
+pub(super) fn text<'a>(p: &'a Value, name: &str) -> Result<&'a str> {
+    p[name]
+        .as_str()
+        .with_context(|| format!("expected string {name}"))
+}
+pub(super) fn number(p: &Value, name: &str) -> Result<f64> {
+    p[name]
+        .as_f64()
+        .with_context(|| format!("expected number {name}"))
+}
+pub(super) fn target(p: &Value) -> Result<Locator> {
+    Locator::from_value(
+        p.get("target")
+            .or_else(|| p.get("ref"))
+            .or_else(|| p.get("selector"))
+            .context("expected target selector or snapshot ref")?,
+    )
+}
+pub(super) fn duration(p: &Value) -> Duration {
+    Duration::from_millis(p["timeout"].as_u64().unwrap_or(30_000).min(300_000))
+}
+
+impl Browser {
+    /// Execute a JSON browser command. The returned object identifies the
+    /// instance and tab alongside the result. An explicit ID always wins
+    /// over selection and a stale explicit ID never falls back to it.
+    pub async fn execute(&mut self, mut request: Value) -> Result<Value> {
+        let action = text(&request, "action")?.to_owned();
+        let selected = request
+            .get("tab")
+            .map(|v| v.as_str().context("tab must be a stable ID"))
+            .transpose()?;
+        let mut tab = selected.unwrap_or(&self.selected).to_owned();
+        let result = match action.as_str() {
+            "info" | "tab-list" => {
+                json!({"product":self.product,"extension":self.extension,"tabs":self.tabs(),
+                "selected":self.selected,"contexts":self.contexts})
+            }
+            "context-new" => json!(self.new_context(text(&request, "name")?).await?),
+            "context-close" => {
+                self.close_context(text(&request, "name")?).await?;
+                Value::Null
+            }
+            "tab-new" => {
+                tab = self.new_page(request["context"].as_str()).await?;
+                if let Some(url) = request["url"].as_str() {
+                    self.page(Some(&tab))?.goto(url).await?;
+                }
+                json!({"id":tab})
+            }
+            "tab-select" | "tab-close" => {
+                let id = if let Some(index) = request["index"].as_u64() {
+                    let tabs = self.tabs();
+                    tabs.get(index as usize)
+                        .context("no tab at that index")?
+                        .id
+                        .clone()
+                } else {
+                    tab.clone()
+                };
+                if action == "tab-select" {
+                    self.select(&id).await?;
+                } else {
+                    self.close_page(&id).await?;
+                }
+                tab = self.selected.clone();
+                json!({"id":id})
+            }
+            _ => {
+                let mut page = self.page(Some(&tab))?;
+                if let Some(frame) = request.get("frame") {
+                    page = page.frame(&Locator::from_value(frame)?).await?;
+                }
+                for frame in request["frames"].as_array().into_iter().flatten() {
+                    page = page.frame(&Locator::from_value(frame)?).await?;
+                }
+                // The same operation deadline covers lookup, hit testing,
+                // protocol calls and waits. Keeping a small cleanup margin
+                // lets the more specific locator timeout reach the caller.
+                let limit = duration(&request) + Duration::from_millis(100);
+                timeout(limit, Box::pin(page.perform(&action, &mut request)))
+                    .await
+                    .with_context(|| {
+                        format!("{action} timed out. Inspect the page before repeating it")
+                    })??
+            }
+        };
+        let mut response = json!({"browserId":self.id,"tab":tab});
+        response["result"] = result;
+        if let Some(dialog) = self.wire.state(|s| {
+            s.targets
+                .iter()
+                .find(|t| t.info.id == tab)
+                .and_then(|t| t.dialog.clone())
+        }) {
+            response["dialog"] = dialog;
+        }
+        Ok(response)
+    }
+}
+
+impl Page<'_> {
+    async fn perform(&self, action: &str, p: &mut Value) -> Result<Value> {
+        let until = p["waitUntil"].as_str().unwrap_or("load");
+        let has_target = p
+            .get("target")
+            .or_else(|| p.get("ref"))
+            .or_else(|| p.get("selector"))
+            .is_some();
+        let delay = p["delay"].as_u64().unwrap_or(0);
+        match action {
+            "goto" => return self.navigate(text(p, "url")?, until).await,
+            "title" => return Ok(json!(self.title().await?)),
+            "url" => return Ok(json!(self.url().await?)),
+            "content" => {
+                return self
+                    .evaluate("new XMLSerializer().serializeToString(document)")
+                    .await;
+            }
+            "set-content" => {
+                self.evaluate_on(
+                    None,
+                    "html => {document.open();document.write(html);document.close()}",
+                    p["html"].clone(),
+                )
+                .await?;
+                self.wait_ready(until).await?;
+            }
+            "go-back" | "go-forward" | "reload" => {
+                let previous = self.attached(|t| t.loader.clone())?;
+                let before = self.url().await?;
+                if action == "reload" {
+                    self.call("Page.reload", json!({"ignoreCache":p["ignoreCache"]==true}))
+                        .await?;
+                } else {
+                    let history = self.call("Page.getNavigationHistory", json!({})).await?;
+                    let current = history["currentIndex"]
+                        .as_i64()
+                        .context("no history index")?;
+                    let index = current + if action == "go-back" { -1 } else { 1 };
+                    let Some(entry) = history["entries"].get(index as usize) else {
+                        return Ok(Value::Null);
+                    };
+                    self.call(
+                        "Page.navigateToHistoryEntry",
+                        json!({"entryId":entry["id"]}),
+                    )
+                    .await?;
+                }
+                loop {
+                    if self.attached(|t| t.loader != previous || t.dialog.is_some())?
+                        || self.url().await.is_ok_and(|url| url != before)
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(25)).await;
+                }
+                self.wait_ready(until).await?;
+            }
+            "bring-to-front" => {
+                self.call("Page.bringToFront", json!({})).await?;
+            }
+            "frames" => {
+                return Ok(self.call("Page.getFrameTree", json!({})).await?["frameTree"].take());
+            }
+            "snapshot" | "find" => {
+                if has_target {
+                    p["root"] = json!(target(p)?);
+                }
+                if action == "find" {
+                    text(p, "query")?;
+                }
+                let options: SnapshotOptions = serde_json::from_value(p.clone())?;
+                return Ok(serde_json::to_value(self.snapshot(options).await?)?);
+            }
+            "eval" => {
+                let code = text(p, "code")?;
+                if has_target || p.get("arg").is_some() || p["function"] == true {
+                    let query = has_target.then(|| target(p)).transpose()?;
+                    return self
+                        .evaluate_on(query.as_ref(), code, p["arg"].clone())
+                        .await;
+                }
+                return self.evaluate(code).await;
+            }
+            "add-init-script" => {
+                return self
+                    .call(
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({"source":text(p,"code")?}),
+                    )
+                    .await;
+            }
+            "remove-init-script" => {
+                return self
+                    .call(
+                        "Page.removeScriptToEvaluateOnNewDocument",
+                        json!({"identifier":text(p,"id")?}),
+                    )
+                    .await;
+            }
+            "add-script" | "add-style" => {
+                let script = action == "add-script";
+                self.evaluate_on(None,r#"async p=>{
+                    const element=document.createElement(p.script?'script':p.url?'link':'style')
+                    if (p.type) element.type=p.type
+                    if(p.url){
+                       if(p.script) element.src=p.url
+                       else {element.rel='stylesheet';element.href=p.url}
+                    } else element.textContent=p.content
+                    const ready=p.url?new Promise((ok,no)=>{element.onload=()=>ok();element.onerror=()=>no(new Error('resource failed'))}):null
+                    document.head.append(element)
+                    if(ready) await ready
+                }"#,json!({"script":script,"url":p["url"],"type":p["type"],"content":p["content"]})).await?;
+            }
+            "request-gc" => return self.call("HeapProfiler.collectGarbage", json!({})).await,
+            "dialog" => return Ok(json!(self.attached(|t| t.dialog.clone())?)),
+            "dialog-accept" | "dialog-dismiss" => {
+                let mut params = json!({"accept":action=="dialog-accept"});
+                if let Some(v) = p.get("text") {
+                    params["promptText"] = v.clone();
+                }
+                self.call("Page.handleJavaScriptDialog", params).await?;
+            }
+            "wait-for-timeout" => {
+                let ms = p["ms"].as_u64().context("expected ms")?;
+                ensure!(ms <= 300_000, "wait exceeds 300000 ms");
+                sleep(Duration::from_millis(ms)).await;
+            }
+            "wait-for-load-state" => {
+                self.wait_ready(p["state"].as_str().unwrap_or("load"))
+                    .await?
+            }
+            "wait-for" | "wait-for-function" | "wait-for-url" => {
+                if let Some(text) = p["text"].as_str() {
+                    p["target"] = json!(Locator::text(text, false));
+                }
+                let state = p["state"].as_str().unwrap_or("visible");
+                ensure!(
+                    matches!(
+                        state,
+                        "visible"
+                            | "hidden"
+                            | "attached"
+                            | "detached"
+                            | "enabled"
+                            | "disabled"
+                            | "checked"
+                            | "editable"
+                    ),
+                    "unknown wait state"
+                );
+                loop {
+                    let result = match action {
+                        "wait-for-url" => {
+                            json!(super::pattern(text(p, "url")?)?.is_match(&self.url().await?))
+                        }
+                        "wait-for-function" => {
+                            self.evaluate_on(None, text(p, "code")?, p["arg"].clone())
+                                .await?
+                        }
+                        _ => self.query(&target(p)?, state, p.clone()).await?,
+                    };
+                    if !result.is_null() && result != false && result != "" && result != 0 {
+                        return Ok(result);
+                    }
+                    sleep(Duration::from_millis(50)).await;
+                }
+            }
+            "click" | "dblclick" | "hover" | "drag" | "check" | "uncheck" | "tap" => {
+                let query = has_target.then(|| target(p)).transpose()?;
+                self.gesture(query.as_ref(), action, p).await?;
+            }
+            "focus" | "blur" | "select-text" | "scroll" | "dispatch" | "highlight"
+            | "generate-locator" | "count" | "all" | "texts" | "visible" | "hidden"
+            | "attached" | "detached" | "enabled" | "disabled" | "editable" | "checked"
+            | "focused" | "bounding-box" | "text-content" | "inner-text" | "inner-html"
+            | "outer-html" | "attribute" | "css" | "input-value" | "accessible-name" | "role"
+            | "read" | "select" => return self.query(&target(p)?, action, p.take()).await,
+            "hide-highlight" => {
+                if has_target {
+                    return self.query(&target(p)?, action, p.take()).await;
+                }
+                self.call(
+                    "Runtime.evaluate",
+                    json!({"contextId":self.world(false).await?,
+                    "expression":"globalThis.__chHighlights?.forEach(remove=>remove())"}),
+                )
+                .await?;
+            }
+            "fill" | "clear" => {
+                self.fill_with(
+                    &target(p)?,
+                    if action == "clear" {
+                        ""
+                    } else {
+                        text(p, "text")?
+                    },
+                    p,
+                )
+                .await?
+            }
+            "fill-form" => {
+                let fields = p["fields"].as_array().context("expected a fields array")?;
+                ensure!(fields.len() <= 256, "at most 256 fields");
+                for (i, field) in fields.iter().enumerate() {
+                    let locator = target(field)?;
+                    let value = &field["value"];
+                    let result=match field["type"].as_str().unwrap_or("textbox") {
+                        "textbox"|"text"=>self.fill(&locator,text(field,"value")?).await,
+                        "checkbox"|"radio"=>self.gesture(Some(&locator),if value==false || value=="false" {"uncheck"}else{"check"},field).await,
+                        "combobox"|"select"=>self.query(&locator,"select",json!({"values":value})).await.map(|_|()),
+                        "slider"=>self.evaluate_on(Some(&locator),"(el,v)=>{el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}))}",value.clone()).await.map(|_|()),
+                        _=>bail!("unsupported field type at index {i}")
+                    };
+                    result.with_context(|| format!("form field {i} failed"))?;
+                }
+            }
+            "press" | "keydown" | "keyup" | "type" | "insert-text" => {
+                if has_target {
+                    self.query(&target(p)?, "focus", p.clone()).await?;
+                }
+                match action {
+                    "press" => self.press_delayed(text(p, "key")?, delay).await?,
+                    "keydown" | "keyup" => self.key(text(p, "key")?, action == "keydown").await?,
+                    "type" => self.type_text(text(p, "text")?, delay).await?,
+                    _ => self.insert_text(text(p, "text")?).await?,
+                }
+                if p["submit"] == true {
+                    self.press("Enter").await?;
+                }
+            }
+            "mousemove" => {
+                self.move_to(
+                    number(p, "x")?,
+                    number(p, "y")?,
+                    p["steps"].as_u64().unwrap_or(1) as usize,
+                )
+                .await?
+            }
+            "mousewheel" => self.wheel(number(p, "dx")?, number(p, "dy")?).await?,
+            "mousedown" | "mouseup" => {
+                self.mouse_button(
+                    p["button"].as_str().unwrap_or("left"),
+                    action == "mousedown",
+                    p["clickCount"].as_u64().unwrap_or(1) as u32,
+                )
+                .await?
+            }
+            "upload" | "drop" => {
+                let files = p["files"]
+                    .as_array()
+                    .map(|v| v.as_slice())
+                    .unwrap_or_default();
+                ensure!(
+                    files.len() <= 256
+                        && files.iter().all(|v| v
+                            .as_str()
+                            .is_some_and(|s| std::path::Path::new(s).is_absolute())),
+                    "provide absolute file paths"
+                );
+                if action == "upload" {
+                    let node = if has_target {
+                        self.node(&target(p)?).await?
+                    } else {
+                        self.attached(|t| t.chooser.clone())?
+                            .context("no pending file chooser. Provide the file input target")?
+                    };
+                    ensure!(
+                        node["backendNodeId"].is_number(),
+                        "file input not available"
+                    );
+                    self.call(
+                        "DOM.setFileInputFiles",
+                        json!({"backendNodeId":node["backendNodeId"],"files":files}),
+                    )
+                    .await?;
+                    self.browser.wire.state(|s| {
+                        if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
+                            t.chooser = None
+                        }
+                    });
+                } else {
+                    let point = self.query(&target(p)?, "drop", p.clone()).await?;
+                    let items = p["data"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(mime, data)| json!({"mimeType":mime,"data":data}))
+                        .collect::<Vec<_>>();
+                    for kind in ["dragEnter", "dragOver", "drop"] {
+                        self.browser.wire.call(&self.top,"Input.dispatchDragEvent",json!({"type":kind,"x":number(&point,"x")?+self.offset[0],"y":number(&point,"y")?+self.offset[1],
+                            "data":{"items":items,"files":files,"dragOperationsMask":1}})).await?;
+                    }
+                }
+            }
+            "screenshot" | "pdf" => return self.capture(action, p).await,
+            _ => return self.settings(action, p).await,
+        }
+        Ok(Value::Null)
+    }
+
+    async fn wait_ready(&self, state: &str) -> Result<()> {
+        ensure!(
+            matches!(
+                state,
+                "load" | "domcontentloaded" | "commit" | "networkidle"
+            ),
+            "unknown wait state"
+        );
+        let mut idle = Instant::now();
+        let mut count = 0;
+        loop {
+            if self.attached(|t| t.dialog.is_some())? {
+                return Ok(());
+            }
+            if let Ok(ready) = self.evaluate("document.readyState").await {
+                if state == "commit"
+                    || state == "domcontentloaded" && ready != "loading"
+                    || state == "load" && ready == "complete"
+                {
+                    return Ok(());
+                }
+                if state == "networkidle" && ready == "complete" {
+                    let requests = self.browser.wire.state(|s| {
+                        s.history
+                            .iter()
+                            .rfind(|(_, e)| {
+                                e["sessionId"] == self.session
+                                    && matches!(
+                                        e["method"].as_str(),
+                                        Some(
+                                            "Network.requestWillBeSent"
+                                                | "Network.loadingFinished"
+                                                | "Network.loadingFailed"
+                                        )
+                                    )
+                            })
+                            .map(|(id, _)| *id)
+                            .unwrap_or(0)
+                    });
+                    if requests != count {
+                        count = requests;
+                        idle = Instant::now();
+                    }
+                    if idle.elapsed() >= Duration::from_millis(500) {
+                        return Ok(());
+                    }
+                }
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn capture(&self, action: &str, p: &Value) -> Result<Value> {
+        if action == "pdf" {
+            let mut params = json!({});
+            for name in [
+                "landscape",
+                "displayHeaderFooter",
+                "printBackground",
+                "scale",
+                "paperWidth",
+                "paperHeight",
+                "marginTop",
+                "marginBottom",
+                "marginLeft",
+                "marginRight",
+                "pageRanges",
+                "headerTemplate",
+                "footerTemplate",
+                "preferCSSPageSize",
+                "generateTaggedPDF",
+                "generateDocumentOutline",
+            ] {
+                if let Some(v) = p.get(name) {
+                    params[name] = v.clone();
+                }
+            }
+            let mut output = self.call("Page.printToPDF", params).await?;
+            return Ok(json!({"mime":"application/pdf","base64":output["data"].take()}));
+        }
+        let format = p["type"].as_str().unwrap_or("png");
+        ensure!(
+            matches!(format, "png" | "jpeg" | "webp"),
+            "expected png, jpeg or webp"
+        );
+        let mut params = json!({"format":format,"captureBeyondViewport":true,"fromSurface":true});
+        if let Some(quality) = p.get("quality") {
+            params["quality"] = quality.clone();
+        }
+        let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+        let view = &metrics["cssLayoutViewport"];
+        let mut clip = if p["fullPage"] == true {
+            metrics["cssContentSize"].clone()
+        } else if p.get("target").or_else(|| p.get("ref")).is_some() {
+            let l = target(p)?;
+            self.query(&l, "scroll", p.clone()).await?;
+            let mut rect = self.query(&l, "bounding-box", p.clone()).await?;
+            let scroll = self.call("Page.getLayoutMetrics", json!({})).await?;
+            for (key, offset, axis) in [("x", "pageX", 0), ("y", "pageY", 1)] {
+                rect[key] = json!(
+                    number(&rect, key)?
+                        + number(&scroll["cssLayoutViewport"], offset)?
+                        + self.offset[axis]
+                );
+            }
+            rect
+        } else if let Some(rect) = p.get("clip") {
+            rect.clone()
+        } else {
+            json!({"x":view["pageX"],"y":view["pageY"],"width":view["clientWidth"],"height":view["clientHeight"]})
+        };
+        let (width, height) = (number(&clip, "width")?, number(&clip, "height")?);
+        ensure!(
+            width > 0. && height > 0. && width * height <= 100_000_000.,
+            "invalid or oversized screenshot"
+        );
+        clip["scale"] = json!(if p["scale"] == "css" {
+            1. / self
+                .evaluate("devicePixelRatio")
+                .await?
+                .as_f64()
+                .unwrap_or(1.)
+        } else {
+            1.
+        });
+        params["clip"] = clip;
+        let _background = if p["omitBackground"] == true {
+            self.call(
+                "Emulation.setDefaultBackgroundColorOverride",
+                json!({"color":{"r":0,"g":0,"b":0,"a":0}}),
+            )
+            .await?;
+            Some(Background(self))
+        } else {
+            None
+        };
+        let mut output = self.call("Page.captureScreenshot", params).await?;
+        Ok(json!({"mime":format!("image/{format}"),"base64":output["data"].take()}))
+    }
+}
+
+struct Background<'a, 'b>(&'a Page<'b>);
+impl Drop for Background<'_, '_> {
+    fn drop(&mut self) {
+        self.0.browser.wire.release(
+            &self.0.session,
+            "Emulation.setDefaultBackgroundColorOverride",
+            json!({}),
+        );
+    }
+}
