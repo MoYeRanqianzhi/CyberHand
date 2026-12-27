@@ -25,6 +25,8 @@ const BROWSER: &str = concat!(
     include_str!("browser/request.js"),
     "\n",
     include_str!("browser/handles.js"),
+    "\n",
+    include_str!("browser/realm.js"),
 );
 const PRELUDE: &str =
     "const {browser,page,request,chromium,firefox,webkit,expect}=__browserAPI(tools.browser);{\n";

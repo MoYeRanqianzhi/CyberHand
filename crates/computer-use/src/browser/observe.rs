@@ -94,10 +94,11 @@ impl State {
             self.journal.forget(&t.info.id);
             self.journal.push(&t.info, "close", Value::Null);
         } else if t.info.kind.contains("worker") {
+            let page = self.page_owner(session);
             let owner = self
                 .targets
                 .iter()
-                .find(|x| x.session == t.parent)
+                .find(|x| Some(&x.info.id) == page.as_ref())
                 .unwrap_or(t);
             self.journal
                 .push(&owner.info, "workerclosed", json!(t.info));
@@ -121,10 +122,11 @@ impl State {
                     }
                 }
                 "worker" | "service_worker" | "shared_worker" => {
+                    let page = self.page_owner(&t.session);
                     let owner = self
                         .targets
                         .iter()
-                        .find(|x| x.session == t.parent)
+                        .find(|x| Some(&x.info.id) == page.as_ref())
                         .unwrap_or(t);
                     self.journal.push(
                         &owner.info,
@@ -146,6 +148,11 @@ impl State {
         if target.storage_document {
             return;
         }
+        let worker = target
+            .info
+            .kind
+            .contains("worker")
+            .then(|| target.info.id.clone());
         while target.info.kind != "page" && !target.parent.is_empty() {
             let Some(parent) = self.targets.iter().find(|x| x.session == target.parent) else {
                 return;
@@ -153,7 +160,10 @@ impl State {
             target = parent;
         }
         let owner = &target.info;
-        for (name, value) in self.traffic.notices(session, self.sequence, method, p) {
+        for (name, mut value) in self.traffic.notices(session, self.sequence, method, p) {
+            if let Some(id) = &worker {
+                value["workerId"] = json!(id);
+            }
             self.journal.push(owner, name, value);
         }
         let (name, data) = match method {
@@ -163,7 +173,7 @@ impl State {
                 json!({"multiple":p["mode"]=="selectMultiple","frameId":p["frameId"]}),
             ),
             "Page.frameAttached" => ("frameattached", p.clone()),
-            "Page.frameDetached" => ("framedetached", p.clone()),
+            "Page.frameDetached" if p["reason"] != "swap" => ("framedetached", p.clone()),
             "Page.frameNavigated" => ("framenavigated", p["frame"].clone()),
             "Page.navigatedWithinDocument" => {
                 ("framenavigated", json!({"id":p["frameId"],"url":p["url"]}))

@@ -25,6 +25,7 @@ mod launch;
 mod locator;
 mod network;
 mod observe;
+mod realm;
 mod request;
 mod route;
 mod settings;
@@ -40,6 +41,7 @@ pub use extension::{Approval, Extension, Invitation};
 pub use launch::{Engine, Launch};
 pub use locator::Locator;
 pub use observe::{BrowserEvent, EventBatch};
+pub use realm::Frame;
 pub use request::{ApiRequestContext, ApiResponse};
 use serde_json::{Value, json};
 pub use snapshot::{Snapshot, SnapshotOptions};
@@ -436,7 +438,17 @@ impl Page<'_> {
             ),
             "invalid navigation wait state"
         );
-        let result = self.call("Page.navigate", json!({"url":url})).await?;
+        let mut params = json!({"url":url});
+        if let Some(frame) = &self.frame {
+            params["frameId"] = json!(frame)
+        }
+        // A cross-site navigation may retire the current child session
+        // before its reply. The tab owns the frame across renderer swaps.
+        let result = self
+            .browser
+            .wire
+            .call(&self.top, "Page.navigate", params)
+            .await?;
         if let Some(error) = result["errorText"].as_str() {
             bail!("navigation failed: {error}");
         }
@@ -444,24 +456,27 @@ impl Page<'_> {
             timeout(
                 Duration::from_secs(30),
                 self.browser.wire.wait(|s| {
-                    let Some(t) = s.find(&self.session) else {
+                    let Some(t) = s.find(&self.top) else {
                         return Some(Err(anyhow::anyhow!("page closed during navigation")));
                     };
+                    let frame = result["frameId"].as_str().unwrap_or(&t.native);
                     let reached = match until {
-                        "commit" => true,
-                        "domcontentloaded" => t.ready,
-                        "networkidle" => s.history.iter().any(|(_, e)| {
-                            e["sessionId"] == self.session
-                                && e["method"] == "Page.lifecycleEvent"
-                                && e["params"]["loaderId"] == loader
-                                && e["params"]["name"] == "networkIdle"
-                        }),
-                        _ => t.loaded,
+                        "commit" => s
+                            .frames_for(&self.top)
+                            .iter()
+                            .any(|f| f.id == frame && f.loader_id.as_deref() == Some(loader)),
+                        "domcontentloaded" => t.loader.as_deref() == Some(loader) && t.ready,
+                        "networkidle" => false,
+                        _ => t.loader.as_deref() == Some(loader) && t.loaded,
                     };
                     let replayed = s.history.iter().rev().any(|(_, e)| {
-                        e["sessionId"] == self.session
-                            && e["method"] == "Page.lifecycleEvent"
+                        e["method"] == "Page.lifecycleEvent"
+                            && e["params"]["frameId"] == frame
                             && e["params"]["loaderId"] == loader
+                            && e["sessionId"]
+                                .as_str()
+                                .and_then(|sid| s.find(sid))
+                                .is_some_and(|child| s.under(child, &self.top))
                             && e["params"]["name"]
                                 == match until {
                                     "load" => "load",
@@ -470,10 +485,7 @@ impl Page<'_> {
                                     _ => "networkIdle",
                                 }
                     });
-                    (t.dialog.is_some()
-                        || replayed
-                        || (t.loader.as_deref() == Some(loader) && reached))
-                        .then_some(Ok(()))
+                    (t.dialog.is_some() || replayed || reached).then_some(Ok(()))
                 }),
             )
             .await

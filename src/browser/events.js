@@ -158,7 +158,8 @@ function __chTraffic(page,command) {
             },
             isNavigationRequest:()=>data.resourceType==="Document",
             failure:()=>data.failure?{errorText:data.failure}:null,
-            frame:()=>page.mainFrame(),
+            frame:()=>page._resolveFrame?.(data.frameId)??page.mainFrame(),
+            serviceWorker:()=>page._worker?.(data.workerId)??null,
             timing:()=>({...data.timing,startTime:data.time*1000,responseEnd:data.duration??-1}),
             async sizes(){
                 const row=await refresh("finished")
@@ -234,4 +235,43 @@ async function __chRoute(fn,request,answer,predicate,api) {
     await fn(route,request)
     if(!done)throw new Error("Route handler returned without a decision")
     return await done
+}
+
+// Subordinate objects use their page's cursor, so a worker or socket
+// listener sees the same ordering as a listener on the enclosing page.
+function __chChildEvents(owner,parent,aliases,belongs,convert=(_,v)=>v){
+    const listeners=[]
+    function remove(entry){
+        parent.off(entry.event,entry.wrap)
+        const index=listeners.indexOf(entry)
+        if(index>=0)listeners.splice(index,1)
+    }
+    function add(name,fn,once){
+        const event=aliases[name]??name
+        const item={name,event,fn,wrap:async value=>{
+            if(!belongs(name,value))return
+            if(once)remove(item)
+            await fn(convert(name,value))
+        }}
+        parent.on(event,item.wrap)
+        listeners.push(item)
+        return owner
+    }
+    owner.on=owner.addListener=(name,fn)=>add(name,fn,false)
+    owner.once=(name,fn)=>add(name,fn,true)
+    owner.off=owner.removeListener=(name,fn)=>{
+        const item=listeners.slice().reverse().find(i=>i.fn===fn && i.name===name)
+        if(item)remove(item)
+        return owner
+    }
+    owner.removeAllListeners=async name=>{
+        for(const item of listeners.slice())if(name===undefined||item.name===name)remove(item)
+        return owner
+    }
+    owner.waitForEvent=async(name,options={})=>{
+        const predicate=typeof options==="function"?options:options.predicate
+        const data=await parent.waitForEvent(aliases[name]??name,{timeout:options.timeout,
+            predicate:async event=>belongs(name,event)&&(!predicate||await predicate(convert(name,event)))})
+        return convert(name,data)
+    }
 }

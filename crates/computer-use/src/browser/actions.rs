@@ -35,6 +35,7 @@ impl Browser {
     /// over selection and a stale explicit ID never falls back to it.
     pub async fn execute(&mut self, mut request: Value) -> Result<Value> {
         let action = text(&request, "action")?.to_owned();
+        let realms = request["_realms"] == true;
         let selected = request
             .get("tab")
             .map(|v| v.as_str().context("tab must be a stable ID"))
@@ -117,6 +118,15 @@ impl Browser {
                 if request.get("_script").is_some() {
                     page.run = Some(super::callbacks::run_id(&request)?);
                 }
+                if let Some(id) = request["worker"].as_str() {
+                    ensure!(
+                        action.starts_with("handle-") || action == "eval",
+                        "expected worker evaluation"
+                    );
+                    page = page.worker(id).await?;
+                } else if let Some(id) = request["frameId"].as_str() {
+                    page = page.frame_by_id(id).await?;
+                }
                 if let Some(frame) = request.get("frame")
                     && !action.starts_with("webmcp-")
                 {
@@ -146,6 +156,16 @@ impl Browser {
             response["url"] = json!(url);
         }
         response["result"] = result;
+        if realms {
+            if matches!(
+                action.as_str(),
+                "info" | "tab-list" | "tab-new" | "tab-select"
+            ) && let Ok(page) = self.page(Some(&tab))
+            {
+                let _ = timeout(Duration::from_secs(2), page.refresh_tree()).await;
+            }
+            response["realms"] = self.realm_data(&tab);
+        }
         if let Some(dialog) = self.wire.state(|s| {
             s.targets
                 .iter()
@@ -233,6 +253,12 @@ impl Page<'_> {
             "bring-to-front" => {
                 self.call("Page.bringToFront", json!({})).await?;
             }
+            "realms" => {
+                self.refresh_tree().await?;
+                return Ok(self.browser.realm_data(&self.id));
+            }
+            "workers" => return Ok(json!(self.workers())),
+            "content-frame" => return Ok(self.node(&target(p)?).await?["frameId"].clone()),
             "frames" => {
                 return Ok(self.call("Page.getFrameTree", json!({})).await?["frameTree"].take());
             }
@@ -339,12 +365,22 @@ impl Page<'_> {
                 let query = has_target.then(|| target(p)).transpose()?;
                 self.gesture(query.as_ref(), action, p).await?;
             }
+            "bounding-box" => {
+                let mut rect = self.query(&target(p)?, "bounding-box", p.take()).await?;
+                if let Some(x) = rect["x"].as_f64() {
+                    rect["x"] = json!(x + self.offset[0])
+                }
+                if let Some(y) = rect["y"].as_f64() {
+                    rect["y"] = json!(y + self.offset[1])
+                }
+                return Ok(rect);
+            }
             "focus" | "blur" | "select-text" | "scroll" | "dispatch" | "highlight"
             | "generate-locator" | "count" | "all" | "texts" | "visible" | "hidden"
             | "attached" | "detached" | "enabled" | "disabled" | "editable" | "checked"
-            | "focused" | "bounding-box" | "text-content" | "inner-text" | "inner-html"
-            | "outer-html" | "attribute" | "css" | "input-value" | "accessible-name" | "role"
-            | "read" | "select" => return self.query(&target(p)?, action, p.take()).await,
+            | "focused" | "text-content" | "inner-text" | "inner-html" | "outer-html"
+            | "attribute" | "css" | "input-value" | "accessible-name" | "role" | "read"
+            | "select" => return self.query(&target(p)?, action, p.take()).await,
             "hide-highlight" => {
                 if has_target {
                     return self.query(&target(p)?, action, p.take()).await;

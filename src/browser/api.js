@@ -21,7 +21,7 @@ function __browserAPI(host) {
         let usedHandles=false
         const nativeContexts = new Map()
         async function send(action, params = {}) {
-            const options = {...params, action}
+            const options = {...params, action, _realms:true}
             if(action.startsWith("handle-"))usedHandles=true
             if(usedHandles)options._handles=true
             if(handlers.size)options._callbacks=true
@@ -70,6 +70,7 @@ function __browserAPI(host) {
                     state.opener = tab.opener
                 }
             }
+            if(row.realms)pages.get(row.realms.tab)?.tree.update(row.realms)
             return row
         }
         function bind(tab,ctx) {
@@ -82,6 +83,7 @@ function __browserAPI(host) {
             const state = {tab,ctx,closed:false}
             if(!tab)initial=state
             if (tab) pages.set(tab,state)
+            state.tree=__chRealms(state,makePage,attachHandles)
             state.page = makePage(state,[])
             return state
         }
@@ -120,6 +122,7 @@ function __browserAPI(host) {
             const ctx = {
                 name:key, browser:()=>api,isClosed:()=>closed,
                 pages:()=>members().map(s=>s.page),
+                serviceWorkers:()=>Array.from(new Map(members().flatMap(s=>s.tree.workers("service_worker")).map(w=>[w.id(),w])).values()),
                 async newPage(url) {
                     const params={}
                     if (key !== undefined) params.context = key
@@ -129,6 +132,7 @@ function __browserAPI(host) {
                     const row = await send("tab-new",params)
                     selected=row.tab
                     const state=bind(row.tab,key)
+                    state.tree.update(row.realms)
                     state.url=row.url || url || "about:blank"
                     state.viewport=options.viewport
                     if(url!==undefined && params.url===undefined)await state.page.goto(url)
@@ -175,10 +179,12 @@ function __browserAPI(host) {
             contexts.set(key,ctx)
             return ctx
         }
-        function makePage(state,frames) {
+        function makePage(state,frames,frame) {
             async function raw(action, params={}) {
                 if (state.closed && action!=="events") throw new Error("Page was closed")
+                if(frame?.detached)throw new Error("Frame detached")
                 const p={...params,frames}
+                if(frame?.parentId)p.frameId=frame.id
                 if (state.tab) p.tab=state.tab
                 const opts=context(state.ctx)._options
                 const nav=["goto","reload","go-back","go-forward","wait-for-url"].includes(action)
@@ -188,6 +194,7 @@ function __browserAPI(host) {
                 if (!state.tab && row.tab && action!=="tab-close") {
                     state.tab=row.tab
                     pages.set(row.tab,state)
+                    state.tree.update(row.realms)
                 }
                 if (row.url) state.url=row.url
                 if (action==="tab-select")selected=state.tab
@@ -199,10 +206,13 @@ function __browserAPI(host) {
             }
             async function run(action,params={}) {
                 const parent=context(state.ctx)._events
+                const tab=state.page._events
                 if(parent.active())await parent.before()
+                if(tab!==events && tab.active())await tab.before()
                 if(events.active())await events.before()
                 const value=await raw(action,params)
                 if(events.active())await events.after()
+                if(tab!==events && tab.active())await tab.after()
                 if(parent.active() && !state.closed)await parent.after()
                 return value
             }
@@ -226,7 +236,7 @@ function __browserAPI(host) {
             function lookup(prefix) {
                 const methods = {
                     locator:(selector,opts)=>loc(prefix.concat(steps(selector),opts?[filter(opts)]:[])),
-                    frameLocator:selector=>makePage(state,frames.concat([prefix.concat(steps(selector))]))
+                    frameLocator:selector=>makePage(state,frames.concat([prefix.concat(steps(selector))]),frame)
                 }
                 for (const by of ["role","text","label","placeholder","altText","title","testId","ref"]) {
                     const method="getBy"+by[0].toUpperCase()+by.slice(1)
@@ -247,7 +257,7 @@ function __browserAPI(host) {
                     nth:i=>nested({by:"nth",value:i}), filter:opts=>nested(filter(opts)),
                     and:other=>nested({by:"and",value:steps(other)}),
                     or:other=>nested({by:"or",value:steps(other)}),
-                    contentFrame:()=>makePage(state,frames.concat([target])),
+                    contentFrame:()=>makePage(state,frames.concat([target]),frame),
                     async all(){return Array.from({length:await locator.count()},(_,i)=>locator.nth(i))},
                     allInnerTexts:()=>op("texts",{inner:true}),
                     allTextContents:()=>op("texts"),
@@ -279,12 +289,18 @@ function __browserAPI(host) {
                 ...lookup([]), _run:run, context:()=>context(state.ctx), id:()=>state.tab,
                 get request(){return page.context().request},
                 goto:(url,opts)=>navigate("goto",{...opts,url}),
-                title:()=>run("title"),url:()=>state.url, currentURL:()=>run("url"),
+                title:()=>run("title"),url:()=>frame?.url??state.url, currentURL:()=>run("url"),
                 content:()=>run("content"),setContent:(html,opts)=>run("set-content",{...opts,html}),
                 reload:opts=>navigate("reload",opts),goBack:opts=>navigate("go-back",opts),goForward:opts=>navigate("go-forward",opts),
                 close:()=>run("tab-close"),isClosed:()=>state.closed,
                 opener:async()=>pages.get(state.opener)?.page ?? null,
-                bringToFront:()=>run("tab-select"),mainFrame:()=>state.page,
+                bringToFront:()=>run("tab-select"),mainFrame:state.tree.main,
+                page:()=>state.page,frame:state.tree.find,frames:state.tree.frames,workers:()=>state.tree.workers(),
+                name:()=>frame?.name??"",isDetached:()=>state.closed || !!frame?.detached,
+                parentFrame:()=>frame?.parentId?state.tree.get(frame.parentId):null,
+                childFrames:()=>state.tree.children(frame?.id),_frameId:()=>frame?.id,_loader:()=>frame?.loaderId,
+                _resolveFrame:state.tree.get,_worker:state.tree.byWorker,
+                _contentFrame:async target=>state.tree.get(await run("content-frame",{target})),
                 addScriptTag:opts=>run("add-script",opts),addStyleTag:opts=>run("add-style",opts),
                 addInitScript:(fn,arg)=>run("add-init-script",{code:init(fn,arg)}),
                 setDefaultTimeout(ms){state.timeout=ms},setDefaultNavigationTimeout(ms){state.navigationTimeout=ms},
@@ -315,6 +331,21 @@ function __browserAPI(host) {
                 touchscreen:{tap:(x,y)=>run("tap",{x,y})}
             }
             const attachLocator=attachHandles(page,run,loc)
+            if(frame){
+                page.frameElement=async()=>{
+                    const parent=page.parentFrame()
+                    if(!parent)throw new Error("Main frame has no owner element")
+                    return parent._frameOwner(frame.id)
+                }
+            }
+            if(frames.length){
+                const owner=frames[frames.length-1]
+                const parent=()=>makePage(state,frames.slice(0,-1),frame)
+                page.owner=()=>parent().locator(owner)
+                page.nth=index=>parent().locator(owner).nth(index).contentFrame()
+                page.first=()=>page.nth(0)
+                page.last=()=>page.nth(-1)
+            }
             routing(page,raw)
             const traffic=__chTraffic(page,raw)
             async function navigate(action,opts){
@@ -330,6 +361,8 @@ function __browserAPI(host) {
             function decode(row){
                 const data=row.data
                 switch(row.event){
+                    case "framenavigated":case "frameattached":case "framedetached":return state.tree.frame(data)
+                    case "worker":case "serviceworker":case "workerclosed":return state.tree.worker(data)
                     case "request":case "requestfinished":case "requestfailed": return traffic(data)?.request
                     case "response": return traffic(data)?.response
                     case "popup":case "page":return portable(data)
@@ -341,7 +374,7 @@ function __browserAPI(host) {
                         saveAs:path=>raw("download-save",{id:data.id,path}),path:async()=>(await raw("download-save",{id:data.id})).path,
                         failure:async()=>{const row=await raw("download",{id:data.id});return row.state==="completed"?null:row.state},
                         delete:()=>raw("download-delete",{id:data.id}),cancel:()=>raw("download-cancel",{id:data.id})}
-                    case "console":return {type:()=>data.type,text:()=>data.text,page:()=>page,timestamp:()=>data.timestamp,
+                    case "console":return {worker:()=>state.tree.byWorker(data.workerId),type:()=>data.type,text:()=>data.text,page:()=>page,timestamp:()=>data.timestamp,
                         args:()=>(data.args||[]).map(value=>({jsonValue:async()=>value,toString:()=>String(value)})),
                         location:()=>({url:data.url||"",lineNumber:data.lineNumber??0,columnNumber:data.columnNumber??0})}
                     case "pageerror":return new Error(data.text)
@@ -350,15 +383,17 @@ function __browserAPI(host) {
                 }
             }
             const events=__chEmitter(page,raw,decode,false,()=>state.timeout??context(state.ctx)._options.timeout??timeout)
+            page._events=events
             page._decode=decode
             page.waitForRequest=(match,opts)=>page.waitForEvent("request",{...opts,predicate:__chMatchURL(match)})
             page.waitForResponse=(match,opts)=>page.waitForEvent("response",{...opts,predicate:__chMatchURL(match)})
             page.waitForNavigation=async opts=>{
                 const match=opts?.url?__chMatchURL(opts.url):null
-                const frame=await page.waitForEvent("framenavigated",{...opts,predicate:f=>!f.parentId && (!match || match({url:()=>f.url}))})
+                const navigated=await page.waitForEvent("framenavigated",{...opts,predicate:f=>f===(frame?page:page.mainFrame()) && (!match || match(f))})
                 await page.waitForLoadState(opts?.waitUntil??"load",opts)
-                if(!frame.loaderId)return null
-                return traffic(await raw("request-metadata",{document:true,loaderId:frame.loaderId}))?.response??null
+                const loaderId=navigated._loader()
+                if(!loaderId)return null
+                return traffic(await raw("request-metadata",{document:true,loaderId}))?.response??null
             }
             page.requests=async()=>(await raw("requests",{static:true,limit:100,metadata:true})).map(row=>traffic(row).request)
             for (const action of ["click","dblclick","tap","hover","check","uncheck","focus","fill","press","type","getAttribute",

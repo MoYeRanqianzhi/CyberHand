@@ -225,6 +225,20 @@ impl Traffic {
         self.entries.retain(|r| !sessions.contains(&r.session));
         self.recount();
     }
+    // Chromium reports requestWillBeSent and often the response headers
+    // through the outgoing renderer. The incoming one owns the body and
+    // loadingFinished. Match only this frame under the same attachment.
+    pub fn move_documents(&mut self, from: &str, to: &str, frame: &str) {
+        for r in &mut self.requests {
+            if r.session == from
+                && r.data["frameId"] == frame
+                && r.data["resourceType"] == "Document"
+                && r.end == 0
+            {
+                r.session = to.to_owned();
+            }
+        }
+    }
     fn recount(&mut self) {
         self.bytes = self.requests.iter().map(|r| r.bytes).sum();
         self.entry_bytes = self.entries.iter().map(|r| r.bytes).sum();
@@ -404,14 +418,15 @@ impl Page<'_> {
         self.browser
             .wire
             .wait(|s| {
-                let Some(t) = s.find(&self.session) else {
+                let Some(t) = s.find(&self.top) else {
                     return Some(Err(anyhow::anyhow!("tab closed")));
                 };
-                let sessions = scope(s, &self.session, self.browser.extension.is_some());
+                let sessions = scope(s, &self.top, self.browser.extension.is_some());
                 let loader = p["loaderId"].as_str().or(t.loader.as_deref());
                 let r = s.traffic.requests.iter().rev().find(|r| {
                     if document {
-                        r.session == self.session
+                        sessions.contains(&r.session)
+                            && r.data["frameId"] == self.frame.as_deref().unwrap_or(&t.native)
                             && r.data["resourceType"] == "Document"
                             && r.data["loaderId"].as_str() == loader
                     } else {
@@ -550,7 +565,43 @@ impl Page<'_> {
                 "Network.getResponseBody",
                 json!({"requestId":r.native}),
             )
-            .await?;
+            .await;
+        let response = match response {
+            Ok(reply) => reply,
+            // A document moving back into its parent process may have
+            // lost its Network body store along with the old renderer.
+            // Page resources are URL-based, so verify the same document
+            // on both sides of the call. Never issue another HTTP request.
+            Err(error)
+                if r.data["resourceType"] == "Document" && self.browser.extension.is_none() =>
+            {
+                let current = || {
+                    self.frames().iter().any(|frame| {
+                        frame.parent_id.is_some()
+                            && r.data["frameId"] == frame.id
+                            && frame.loader_id.as_deref() == r.data["loaderId"].as_str()
+                            && frame.loader_id.is_some()
+                            && r.data["url"] == frame.url
+                    })
+                };
+                if !current() {
+                    return Err(error);
+                }
+                let mut reply = self
+                    .browser
+                    .wire
+                    .call(
+                        &r.session,
+                        "Page.getResourceContent",
+                        json!({"frameId":r.data["frameId"],"url":r.data["url"]}),
+                    )
+                    .await?;
+                ensure!(current(), "frame document changed during body retrieval");
+                reply["body"] = reply["content"].take();
+                reply
+            }
+            Err(error) => return Err(error),
+        };
         let content = text(&response, "body")?;
         let mime = r.data["mime"]
             .as_str()
@@ -582,7 +633,7 @@ impl Page<'_> {
                     .browser
                     .wire
                     .state(|s| {
-                        let sessions = scope(s, &self.session, self.browser.extension.is_some());
+                        let sessions = scope(s, &self.top, self.browser.extension.is_some());
                         s.traffic
                             .requests
                             .iter()

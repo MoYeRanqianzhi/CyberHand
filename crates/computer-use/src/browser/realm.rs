@@ -1,0 +1,321 @@
+//! A frame may move from its parent's process to a separate renderer
+//! without changing identity. Resolve the current session and every
+//! ancestor before addressing it. Worker sessions are scoped in the same
+//! way, but have a global execution world and no DOM.
+use super::{
+    Browser, Page,
+    actions::text,
+    events::{State, Tab, Target},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+/// A live frame in one tab. A frame ID survives ordinary navigations,
+/// while objects in the previous frame document do not.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Frame {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub url: String,
+    pub name: String,
+    pub loader_id: Option<String>,
+}
+
+impl Frame {
+    pub fn new(id: &str, parent: Option<&str>) -> Self {
+        Self {
+            id: id.to_owned(),
+            parent_id: parent.map(String::from),
+            url: String::new(),
+            name: String::new(),
+            loader_id: None,
+        }
+    }
+    fn update(&mut self, data: &Value) {
+        for (key, dest) in [("url", &mut self.url), ("name", &mut self.name)] {
+            if let Some(v) = data[key].as_str() {
+                *dest = v.into()
+            }
+        }
+        if let Some(v) = data["urlFragment"].as_str() {
+            self.url.push_str(v)
+        }
+        if let Some(loader) = data["loaderId"].as_str() {
+            self.loader_id = Some(loader.into())
+        }
+        if let Some(parent) = data["parentId"].as_str() {
+            self.parent_id = Some(parent.into())
+        }
+    }
+}
+
+impl Target {
+    pub fn frame_info(&mut self, id: &str) -> &mut Frame {
+        if let Some(i) = self.frames.iter().position(|f| f.id == id) {
+            return &mut self.frames[i];
+        }
+        self.frames.push(Frame::new(id, None));
+        self.frames.last_mut().unwrap()
+    }
+    pub fn frame_event(&mut self, method: &str, p: &Value) {
+        let id = p["frameId"].as_str().unwrap_or_default();
+        match method {
+            "Page.frameAttached" => {
+                self.frame_info(id).parent_id = p["parentFrameId"].as_str().map(String::from)
+            }
+            "Page.frameNavigated" => {
+                let f = &p["frame"];
+                if let Some(id) = f["id"].as_str() {
+                    self.frame_info(id).update(f);
+                }
+            }
+            "Page.navigatedWithinDocument" => self.frame_info(id).update(p),
+            "Page.frameDetached" if p["reason"] != "swap" => {
+                self.frames.retain(|f| f.id != id);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl State {
+    // A worker created by a nested out-of-process frame still sends its
+    // events to the containing page. Never cross an attachment boundary.
+    pub(super) fn page_owner(&self, session: &str) -> Option<String> {
+        let mut target = self.find(session)?;
+        while !target.parent.is_empty() {
+            target = self.find(&target.parent)?;
+        }
+        Some(target.info.id.clone())
+    }
+
+    pub(super) fn under(&self, target: &Target, top: &str) -> bool {
+        if target.session == top {
+            return true;
+        }
+        let mut parent = target.parent.as_str();
+        for _ in 0..self.targets.len() {
+            if parent.is_empty() {
+                return false;
+            }
+            if parent == top {
+                return true;
+            }
+            let Some(t) = self.find(parent) else {
+                return false;
+            };
+            parent = &t.parent;
+        }
+        false
+    }
+
+    pub(super) fn frames_for(&self, top: &str) -> Vec<Frame> {
+        let Some(root) = self.find(top) else {
+            return Vec::new();
+        };
+        let mut main = Frame::new(&root.native, None);
+        main.url.clone_from(&root.info.url);
+        main.loader_id.clone_from(&root.loader);
+        let mut frames = vec![main];
+        for t in self
+            .targets
+            .iter()
+            .filter(|t| self.under(t, top) && matches!(t.info.kind.as_str(), "page" | "iframe"))
+        {
+            for f in &t.frames {
+                if let Some(old) = frames.iter_mut().find(|v| v.id == f.id) {
+                    if !f.url.is_empty() {
+                        old.url.clone_from(&f.url)
+                    }
+                    if !f.name.is_empty() {
+                        old.name.clone_from(&f.name)
+                    }
+                    if f.parent_id.is_some() {
+                        old.parent_id.clone_from(&f.parent_id)
+                    }
+                    if f.loader_id.is_some() {
+                        old.loader_id.clone_from(&f.loader_id)
+                    }
+                } else {
+                    frames.push(f.clone())
+                }
+            }
+        }
+        frames
+    }
+
+    fn workers_for(&self, top: &str) -> Vec<Tab> {
+        let Some(t) = self.find(top) else {
+            return Vec::new();
+        };
+        self.targets
+            .iter()
+            .filter(|c| match c.info.kind.as_str() {
+                "worker" => self.under(c, top),
+                "service_worker" | "shared_worker" => c.info.context == t.info.context,
+                _ => false,
+            })
+            .map(|c| c.info.clone())
+            .collect()
+    }
+}
+
+impl Browser {
+    pub(super) fn realm_data(&self, tab: &str) -> Value {
+        self.wire.state(|s| {
+            let Some(t) = s
+                .targets
+                .iter()
+                .find(|t| t.info.id == tab && t.info.kind == "page" && !t.storage_document)
+            else {
+                return Value::Null;
+            };
+            json!({"tab":tab,"frames":s.frames_for(&t.session),"workers":s.workers_for(&t.session)})
+        })
+    }
+}
+
+impl<'a> Page<'a> {
+    /// Frame metadata for the current attachment, including cross-origin
+    /// subframes. Populated by lifecycle events and the initial frame tree.
+    pub fn frames(&self) -> Vec<Frame> {
+        self.browser.wire.state(|s| s.frames_for(&self.top))
+    }
+
+    pub fn workers(&self) -> Vec<Tab> {
+        self.browser.wire.state(|s| s.workers_for(&self.top))
+    }
+
+    /// Evaluate an expression in a running worker belonging to this
+    /// page or its browser context. The worker cannot access page DOM.
+    pub async fn evaluate_worker(&self, id: &str, expression: &str) -> Result<Value> {
+        self.worker(id).await?.evaluate(expression).await
+    }
+
+    pub(super) async fn refresh_tree(&self) -> Result<()> {
+        let data = self.call("Page.getFrameTree", json!({})).await?;
+        let mut todo = vec![&data["frameTree"]];
+        self.browser.wire.state(|s| {
+            if let Some(target) = s.targets.iter_mut().find(|t| t.session == self.session) {
+                while let Some(row) = todo.pop() {
+                    let frame = &row["frame"];
+                    if let Some(key) = frame["id"].as_str() {
+                        target.frame_info(key).update(frame);
+                    }
+                    if let Some(children) = row["childFrames"].as_array() {
+                        todo.extend(children.iter().rev())
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) async fn worker(&self, id: &str) -> Result<Self> {
+        let tab = self
+            .workers()
+            .into_iter()
+            .find(|w| w.id == id)
+            .context("worker closed or not owned by this page")?;
+        let session = self
+            .browser
+            .wire
+            .state(|s| {
+                s.targets
+                    .iter()
+                    .find(|t| t.info.id == tab.id)
+                    .map(|t| t.session.clone())
+            })
+            .context("worker closed")?;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.browser.wire.wait(|s| match s.find(&session) {
+                None => Some(Err(anyhow::anyhow!("worker closed"))),
+                Some(t) if !t.worlds.is_empty() => Some(Ok(())),
+                _ => None,
+            }),
+        )
+        .await
+        .context("worker did not initialize")???;
+        Ok(Self {
+            session,
+            id: tab.id,
+            frame: Some(String::new()),
+            ..self.clone()
+        })
+    }
+
+    pub(super) async fn owner_backend(&self, child: &str) -> Result<Value> {
+        let me = self.frame_id().await?;
+        ensure!(
+            self.frames()
+                .iter()
+                .any(|f| f.id == child && f.parent_id.as_deref() == Some(&me)),
+            "not a child of this frame"
+        );
+        let data = self
+            .call("DOM.getFrameOwner", json!({"frameId":child}))
+            .await?;
+        Ok(data["backendNodeId"].clone())
+    }
+
+    /// Resolve a frame ID through its complete path in this tab. Offsets
+    /// use the content edge of the owner rather than its outer border.
+    pub async fn frame_by_id(&self, id: &str) -> Result<Page<'a>> {
+        let frames = self.frames();
+        let top = &frames.first().context("no main frame")?.id;
+        let mut path = Vec::new();
+        let mut next = id;
+        while next != top {
+            ensure!(path.len() < 128, "invalid frame hierarchy");
+            let f = frames
+                .iter()
+                .find(|f| f.id == next)
+                .context("frame detached or belongs to another page")?;
+            path.push(&f.id);
+            next = f.parent_id.as_deref().context("missing parent frame")?;
+        }
+        let root = self
+            .browser
+            .wire
+            .state(|s| s.find(&self.top).map(|t| t.info.id.clone()))
+            .context("owner page closed")?;
+        let mut page = self.browser.page(Some(&root))?;
+        page.run = self.run;
+        for key in path.into_iter().rev() {
+            let backend = page.owner_backend(key).await?;
+            let group = super::locator::Group {
+                page: &page,
+                name: uuid::Uuid::new_v4().to_string(),
+            };
+            let owner = page
+                .call(
+                    "DOM.resolveNode",
+                    json!({"backendNodeId":backend,
+                "executionContextId":page.world(false).await?,"objectGroup":group.name}),
+                )
+                .await?;
+            let point=super::value(page.call("Runtime.callFunctionOn",json!({
+                "objectId":text(&owner["object"],"objectId")?,"returnByValue":true,
+                "functionDeclaration":"function(){const r=this.getBoundingClientRect();return [r.left+this.clientLeft,r.top+this.clientTop]}"
+            })).await?)?;
+            drop(group);
+            page.offset[0] += point[0].as_f64().context("invalid iframe position")?;
+            page.offset[1] += point[1].as_f64().context("invalid iframe position")?;
+            if let Some((sid, target)) = self.browser.wire.state(|s| {
+                s.targets
+                    .iter()
+                    .find(|t| t.info.kind == "iframe" && t.native == *key && s.under(t, &self.top))
+                    .map(|t| (t.session.clone(), t.info.id.clone()))
+            }) {
+                page.session = sid;
+                page.id = target;
+            }
+            page.frame = Some(key.clone());
+        }
+        Ok(page)
+    }
+}

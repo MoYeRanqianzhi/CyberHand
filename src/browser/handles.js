@@ -85,8 +85,8 @@ function __chHandles() {
             })
             if(row.element){
                 selectors(obj,selector=>obj.locator(selector))
-                obj.ownerFrame=async()=>page.mainFrame()
-                obj.contentFrame=async()=>await obj.evaluate(el=>el.localName==="iframe"||el.localName==="frame")?page.frameLocator(obj):null
+                obj.contentFrame=()=>page._contentFrame(target)
+                obj.ownerFrame=async()=>page._frameId()?page:page.mainFrame()
                 obj.waitForElementState=async(state,opts)=>{
                     if(state==="stable"){
                         return obj.evaluate(async el=>{
@@ -127,6 +127,7 @@ function __chHandles() {
             }
         }
         selectors(page,s=>page.locator(s))
+        page._frameOwner=async child=>handle(await run("handle-frame-owner",{child}))
         page.evaluateHandle=(fn,arg)=>evaluate(fn,arg,{remote:true})
         page.evaluate=(fn,arg)=>evaluate(fn,arg)
         page.waitForFunction=(fn,arg,opts)=>evaluate(fn,arg,{...opts,wait:true})

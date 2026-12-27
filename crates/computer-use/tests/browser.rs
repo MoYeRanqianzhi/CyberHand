@@ -56,6 +56,45 @@ async fn tabs_and_contexts() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "needs a Chromium browser"]
+async fn frame_and_worker_ownership() -> Result<()> {
+    let mut browser = Browser::launch(launch()).await?;
+    let first = browser.selected().to_owned();
+    let other = browser.new_page(Some("other")).await?;
+    let page = browser.page(Some(&first))?;
+    page.goto("data:text/html,<iframe srcdoc='<title>Child</title>'></iframe>")
+        .await?;
+    let frame = page
+        .frames()
+        .into_iter()
+        .find(|f| f.parent_id.is_some())
+        .unwrap();
+    assert_eq!(page.frame_by_id(&frame.id).await?.title().await?, "Child");
+    let before = browser.event_cursor();
+    // Target attachment can precede execution of the worker's script.
+    page.evaluate(r#"new Promise((resolve,reject)=>{
+        const src = new Blob(['self.answer = 42; postMessage("ready")'],{type:'application/javascript'})
+        window.worker = new Worker(URL.createObjectURL(src))
+        worker.onmessage = () => resolve(true)
+        worker.onerror = reject
+    })"#).await?;
+    let event = page
+        .wait_for_event(before, "worker", std::time::Duration::from_secs(5))
+        .await?;
+    let id = event.data["id"].as_str().unwrap();
+    assert_eq!(page.evaluate_worker(id, "self.answer").await?, 42);
+    let peer = browser.page(Some(&other))?;
+    assert!(peer.evaluate_worker(id, "self.answer").await.is_err());
+    assert!(peer.frame_by_id(&frame.id).await.is_err());
+    let before = browser.event_cursor();
+    page.evaluate("worker.terminate()").await?;
+    page.wait_for_event(before, "workerclosed", std::time::Duration::from_secs(5))
+        .await?;
+    assert!(page.evaluate_worker(id, "self.answer").await.is_err());
+    browser.close().await
+}
+
+#[tokio::test]
+#[ignore = "needs a Chromium browser"]
 async fn exclusive_profile_and_ownership() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let opts = Launch {

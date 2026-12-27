@@ -169,6 +169,11 @@ impl Page<'_> {
         } else {
             None
         };
+        if action == "handle-frame-owner" {
+            let backend = self.owner_backend(text(p, "child")?).await?;
+            let object = self.resolve_backend(&backend, world, &group).await?;
+            return self.remember_remote(run, world, &object).await;
+        }
         if action == "handle-properties" {
             let remote = owner.context("expected object handle")?;
             let mut values = Vec::new();

@@ -379,6 +379,17 @@ impl Pool {
             let mut row = entry.describe(&name);
             row["tab"] = json!(entry.browser.selected());
             row["result"] = json!({"tabs":entry.browser.tabs()});
+            if p["_realms"] == true {
+                row["realms"] = Box::pin(
+                    state
+                        .as_mut()
+                        .unwrap()
+                        .browser
+                        .execute(json!({"action":"realms"})),
+                )
+                .await?["result"]
+                    .take()
+            }
             return Ok(row);
         }
         let entry = state
@@ -470,7 +481,7 @@ impl Instance {
                 profile.resolve_url(&mut p)?;
                 let url = p.as_object_mut().unwrap().remove("url");
                 let old = self.browser.selected().to_owned();
-                let result = Box::pin(self.browser.execute(p.clone())).await?;
+                let mut result = Box::pin(self.browser.execute(p.clone())).await?;
                 let id = self.browser.selected().to_owned();
                 let configured=async {
                     let first=!self.initialized.contains(&name);
@@ -490,6 +501,12 @@ impl Instance {
                         let _ = self.browser.select(&old).await;
                     }
                     return Err(e);
+                }
+                if p["_realms"] == true {
+                    let row =
+                        Box::pin(self.browser.execute(json!({"action":"realms","tab":id}))).await?;
+                    result["realms"] = row["result"].clone();
+                    result["url"] = row["url"].clone();
                 }
                 return Ok(result);
             }

@@ -147,6 +147,7 @@ function (steps, operation, options, ...refs) {
     case "node": return el
     case "attached": return true
     case "detached": return false
+    case "hovered": return el.matches(":hover")
     case "visible": return visible(el)
     case "hidden": return !visible(el)
     case "enabled": return !disabled(el)

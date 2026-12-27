@@ -23,6 +23,7 @@ pub(super) type Effect = (String, &'static str, Value);
 
 pub(super) struct Target {
     pub info: Tab,
+    pub frames: Vec<super::Frame>,
     pub session: String,
     pub native: String,
     pub parent: String,
@@ -118,8 +119,13 @@ impl State {
                     opener,
                     kind: kind.clone(),
                 };
+                if kind == "iframe" && self.find(session).is_some() {
+                    self.traffic
+                        .move_documents(session, &sid, &field(info, "targetId"));
+                }
                 self.targets.push(Target {
                     info: tab,
+                    frames: Vec::new(),
                     native: field(info, "targetId"),
                     parent: session.to_owned(),
                     session: sid.clone(),
@@ -178,6 +184,14 @@ impl State {
             "Target.detachedFromTarget" => {
                 let mut retired = vec![field(p, "sessionId")];
                 self.target_closed(&retired[0]);
+                if let Some(t) = self
+                    .targets
+                    .iter()
+                    .find(|t| t.session == retired[0] && t.info.kind == "iframe")
+                {
+                    self.traffic
+                        .move_documents(&t.session, &t.parent, &t.native);
+                }
                 // A disappearing parent can take down worker and iframe
                 // sessions without producing a separate event for each.
                 for target in &self.targets {
@@ -211,6 +225,7 @@ impl State {
                 if !t.storage_document {
                     self.traffic.record(t, method, p, self.sequence);
                 }
+                t.frame_event(method, p);
                 if method == "Page.frameNavigated" {
                     t.webmcp.forget(&p["frame"]["id"]);
                 }
@@ -291,10 +306,15 @@ impl State {
                     }
                     "Runtime.executionContextCreated" => {
                         let c = &p["context"];
-                        if c["auxData"]["isDefault"] == true
+                        if (c["auxData"]["isDefault"] == true || t.info.kind.contains("worker"))
                             && let Some(id) = c["id"].as_i64()
                         {
-                            t.worlds.insert(field(&c["auxData"], "frameId"), id);
+                            let frame = if t.info.kind.contains("worker") {
+                                String::new()
+                            } else {
+                                field(&c["auxData"], "frameId")
+                            };
+                            t.worlds.insert(frame, id);
                         }
                         return effects;
                     }

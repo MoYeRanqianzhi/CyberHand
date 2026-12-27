@@ -467,6 +467,23 @@ impl Page<'_> {
             modifiers |= bit;
         }
         self.move_to(x, y, 1).await?;
+        if self.frame.is_some()
+            && options["force"] != true
+            && let Some(l) = target
+        {
+            // A fresh cross-process frame can finish layout before its
+            // surface accepts input. Only repeat motion, never a press.
+            // A covering element in an ancestor also prevents hover.
+            let deadline = tokio::time::Instant::now() + super::actions::duration(options);
+            while self.query(l, "hovered", options.clone()).await? != true {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "iframe is obscured or unable to receive input"
+                );
+                sleep(Duration::from_millis(16)).await;
+                self.move_to(x, y, 1).await?;
+            }
+        }
         if action == "hover" {
             return Ok(());
         }

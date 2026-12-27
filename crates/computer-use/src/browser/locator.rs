@@ -169,29 +169,10 @@ impl<'b> Page<'b> {
         let id = description["frameId"]
             .as_str()
             .context("locator does not belong to an iframe")?;
-        let box_ = self.query(locator, "bounding-box", json!({})).await?;
-        let (session, owner) = self
-            .browser
-            .wire
-            .state(|s| {
-                s.targets
-                    .iter()
-                    .find(|t| t.info.kind == "iframe" && t.native == id)
-                    .map(|t| (t.session.clone(), t.info.id.clone()))
-            })
-            .unwrap_or_else(|| (self.session.clone(), self.id.clone()));
-        Ok(Page {
-            browser: self.browser,
-            run: self.run,
-            id: owner,
-            session,
-            frame: Some(id.to_owned()),
-            top: self.top.clone(),
-            offset: [
-                self.offset[0] + box_["x"].as_f64().unwrap_or_default(),
-                self.offset[1] + box_["y"].as_f64().unwrap_or_default(),
-            ],
-        })
+        if !self.frames().iter().any(|f| f.id == id) {
+            self.refresh_tree().await?;
+        }
+        self.frame_by_id(id).await
     }
 
     async fn resolve(&self, locator: &Locator, operation: &str, options: &Value) -> Result<Value> {

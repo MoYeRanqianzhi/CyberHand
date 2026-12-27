@@ -368,6 +368,68 @@ def check(folder, binary, server):
         }""")["result"]
         assert handles==[[3,7],"item!",8,"pinnedSubmit",["!INPUT","!BUTTON"],["input","button"],None,True,True,True,True,"pinned",{"n":42},True,None],handles
         print("Remote object, element identity, nested arguments, tab scope and disposal passed.")
+        realms=cli("run-code","""async page=>{
+            const main=page.mainFrame()
+            const address=new URL(page.url())
+            address.hostname="localhost"
+            address.pathname="/child"
+            await page.evaluate(src=>new Promise(done=>{
+                const f=document.createElement("iframe")
+                f.src=src
+                f.name="cross"
+                f.onload=()=>done(true)
+                f.style="margin:40px;border:8px solid green"
+                document.body.append(f)
+            }),address.href)
+            const frame=page.frame("cross")||page.frame({url:/child/})
+            if(!frame)throw Error("No frame "+JSON.stringify(page.frames().map(f=>[f.url(),f.name()])))
+            const owner=await frame.frameElement()
+            await frame.evaluate(()=>document.querySelector('button').onclick=()=>document.title="Clicked")
+            await frame.getByRole("button").click()
+            const handle=await frame.locator("input").elementHandle()
+            let denied=false
+            try{await page.evaluate(e=>e.value,handle)}catch{denied=true}
+            const result=[frame.page()===page,main===frame.parentFrame(),main.childFrames().includes(frame),(await owner.contentFrame())===frame,
+                await frame.title(),(await handle.ownerFrame())===frame,denied,frame.name(),page.frames().length]
+            await page.frameLocator("iframe").locator("input").fill("inside")
+            result.push(await frame.locator("input").inputValue())
+            const original=page.url()
+            for(const url of [address.origin+"/second",original,address.href]){
+                const reply=await frame.goto(url,{timeout:5000})
+                if(reply?.status()!==200 || reply.frame()!==frame || !(await reply.text()).includes("Local only"))
+                    throw Error("Lost response during frame navigation")
+                if(frame.url()!==url || page.url()!==original || page.frame("cross")!==frame || frame.isDetached())
+                    throw Error("Renderer swap changed the frame or its parent")
+            }
+            let removed
+            page.once("framedetached",f=>{removed=f})
+            await owner.evaluate(el=>el.remove())
+            await page.waitForTimeout(60)
+            if(removed!==frame)throw Error("Lost detached frame identity")
+            result.push(frame.isDetached(),page.frames().length)
+            const opened=page.waitForEvent("worker",{timeout:3000})
+            await page.evaluate(()=>new Promise((ready,reject)=>{
+                const src=URL.createObjectURL(new Blob(["self.answer=42;postMessage('ready')"],{type:"application/javascript"}))
+                window.worker=new Worker(src)
+                window.worker.onmessage=()=>ready(true)
+                window.worker.onerror=reject
+            }))
+            const worker=await opened
+            const object=await worker.evaluateHandle(()=>({answer:self.answer}))
+            result.push(page.workers().includes(worker),await worker.evaluate(()=>self.answer),await object.evaluate(o=>o.answer+1))
+            let noted
+            worker.once("console",m=>{noted=m.text()})
+            const log=worker.waitForConsoleMessage({timeout:3000})
+            await worker.evaluate(()=>console.log("from worker"))
+            if((await log).text()!=="from worker" || noted!=="from worker")throw Error("worker console")
+            const closed=worker.waitForClose({timeout:3000})
+            await page.evaluate(()=>window.worker.terminate())
+            await closed
+            result.push(page.workers().length)
+            return result
+        }""")["result"]
+        assert realms==[True,True,True,True,"Clicked",True,True,"cross",2,"inside",True,1,True,42,43,0],realms
+        print("Cross-origin frames, owner elements, trusted click and worker handles passed.")
         inheritance = cli("run-code", """async page=>{
             await page.title()
             const ctx=await browser.newContext({viewport:{width:657,height:499},extraHTTPHeaders:{"X-A":"original"}})
