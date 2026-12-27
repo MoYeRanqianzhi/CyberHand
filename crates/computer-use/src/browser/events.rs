@@ -133,6 +133,7 @@ impl State {
                 .or_else(|| self.find(session).map(|t| t.info.context.as_str()))
                 .unwrap_or_default();
             if context != default && !self.cdp_contexts.contains(context) {
+                self.sessions.foreign_target();
                 // Detach before installing domains, running scripts or
                 // writing target metadata to any listener's history.
                 if method == "Target.attachedToTarget" && p["sessionId"].is_string() {

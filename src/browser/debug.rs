@@ -163,6 +163,7 @@ impl Debugger {
                 action,
                 "events"
                     | "cdp-events"
+                    | "cdp-tracing-read"
                     | "event-cursor"
                     | "realms"
                     | "resume-operation"

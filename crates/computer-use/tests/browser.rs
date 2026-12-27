@@ -3,8 +3,8 @@
 //! needed. Set CH_TEST_BROWSER to test a particular installed executable.
 use anyhow::Result;
 use cyberhand_computer_use::browser::{
-    Browser, ClockAction, CoverageKind, CoverageReport, HarContent, HarFilter, HarOptions, Launch,
-    VideoOptions, VideoSize, read_har,
+    Browser, ChromiumTracingOptions, ClockAction, CoverageKind, CoverageReport, HarContent,
+    HarFilter, HarOptions, Launch, VideoOptions, VideoSize, read_har,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -14,6 +14,44 @@ fn launch() -> Launch {
         executable: std::env::var_os("CH_TEST_BROWSER").map(PathBuf::from),
         ..Launch::default()
     }
+}
+
+#[tokio::test]
+#[ignore = "needs a Chromium browser"]
+async fn chromium_traces_return_json_and_release_the_recorder_on_drop() -> Result<()> {
+    let browser = Browser::launch(launch()).await?;
+    let page = browser.page(None)?;
+    let first = browser
+        .start_tracing(Some(&page), ChromiumTracingOptions::default())
+        .await?;
+    assert!(
+        browser
+            .start_tracing(None, ChromiumTracingOptions::default())
+            .await
+            .is_err()
+    );
+    drop(first);
+    let trace = browser
+        .start_tracing(
+            None,
+            ChromiumTracingOptions {
+                categories: Some(vec!["-*".into(), "blink.user_timing".into()]),
+                ..Default::default()
+            },
+        )
+        .await?;
+    page.evaluate("performance.mark('ch_fixture'); true")
+        .await?;
+    let bytes = trace.stop().await?;
+    let recording: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert!(
+        recording["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "ch_fixture")
+    );
+    browser.close().await
 }
 
 #[tokio::test]
@@ -88,8 +126,7 @@ async fn har_guards_end_with_their_native_context() -> Result<()> {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["request"]["url"], "http://127.0.0.1/fixture");
     assert_eq!(
-        entries[0]["response"]["content"]["text"],
-        "PHRpdGxlPlNhbXBsZTwvdGl0bGU+",
+        entries[0]["response"]["content"]["text"], "PHRpdGxlPlNhbXBsZTwvdGl0bGU+",
         "{entries:?}"
     );
     assert!(

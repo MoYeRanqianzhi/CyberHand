@@ -15,6 +15,8 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+mod trace;
+pub use trace::{ChromiumTrace, ChromiumTracingOptions};
 
 const CLOSED: &str = "Target page, context or browser has been closed";
 
@@ -40,6 +42,9 @@ struct Channel {
     // None is reserved for the native, borrowed Rust API. Script
     // sessions must match the current run even if their UUID is known.
     owner: Option<Uuid>,
+    // The script cannot address this trusted channel with a raw send.
+    // Its only operations are start and stop on the owning browser.
+    trace: Option<trace::ScriptTrace>,
     closed: bool,
     events: VecDeque<(usize, CdpEvent)>,
     bytes: usize,
@@ -80,19 +85,27 @@ impl Channel {
 }
 
 #[derive(Default)]
-pub(super) struct Sessions(HashMap<Uuid, Channel>);
+pub(super) struct Sessions {
+    channels: HashMap<Uuid, Channel>,
+    outputs: HashMap<Uuid, trace::Output>,
+}
 
 impl Sessions {
     fn live(&self, id: Uuid, owner: Option<Uuid>) -> Result<&Channel> {
-        self.0
+        self.channels
             .get(&id)
             .filter(|c| !c.closed && c.owner == owner)
             .context(CLOSED)
     }
 
     pub(super) fn release(&mut self, run: Option<Uuid>) -> Vec<Effect> {
-        self.0
-            .extract_if(|_, c| c.owner.is_some() && (run.is_none() || c.owner == run))
+        self.outputs
+            .retain(|_, output| run.is_some_and(|owner| output.run != owner));
+        self.channels
+            .extract_if(|_, c| {
+                let owner = c.owner.or_else(|| c.trace.as_ref().map(|t| t.run));
+                owner.is_some() && (run.is_none() || owner == run)
+            })
             .map(|(_, c)| c.cleanup())
             .collect()
     }
@@ -112,7 +125,7 @@ impl State {
                 return true;
             }
             if method == "Target.detachedFromTarget" {
-                for c in self.sessions.0.values_mut() {
+                for c in self.sessions.channels.values_mut() {
                     if params["sessionId"] == c.root {
                         c.closed = true;
                         return true;
@@ -123,7 +136,7 @@ impl State {
         }
         let Some(c) = self
             .sessions
-            .0
+            .channels
             .values_mut()
             .find(|c| c.root == sid || c.session == sid)
         else {
@@ -187,7 +200,7 @@ impl<'a> CdpSession<'a> {
         );
         let wire = &browser.wire;
         ensure!(
-            wire.state(|s| s.sessions.0.len() < 32),
+            wire.state(|s| s.sessions.channels.len() < 32),
             "too many live CDP sessions"
         );
         // Using a private parent separates explicit attachments from
@@ -202,6 +215,7 @@ impl<'a> CdpSession<'a> {
             session: root.clone(),
             target: target.clone(),
             owner,
+            trace: None,
             closed: false,
             events: VecDeque::new(),
             bytes: 0,
@@ -209,10 +223,10 @@ impl<'a> CdpSession<'a> {
             visible: HashSet::new(),
         };
         let registered = wire.state(|s| {
-            if s.sessions.0.len() >= 32 {
+            if s.sessions.channels.len() >= 32 {
                 return false;
             }
-            s.sessions.0.insert(id, channel);
+            s.sessions.channels.insert(id, channel);
             true
         });
         if !registered {
@@ -230,7 +244,7 @@ impl<'a> CdpSession<'a> {
                 .await?;
             let session = text(&reply, "sessionId")?.to_owned();
             wire.state(|s| -> Result<()> {
-                let c = s.sessions.0.get_mut(&id).context(CLOSED)?;
+                let c = s.sessions.channels.get_mut(&id).context(CLOSED)?;
                 ensure!(!c.closed, CLOSED);
                 c.session = session;
                 Ok(())
@@ -251,14 +265,14 @@ impl<'a> CdpSession<'a> {
         self.wire
             .wait(|s| {
                 s.sessions
-                    .0
+                    .channels
                     .get(&id)
                     .is_none_or(|c| c.closed || c.lost || !c.events.is_empty())
                     .then_some(())
             })
             .await?;
         self.wire.state(|s| {
-            let c = s.sessions.0.get_mut(&id).context(CLOSED)?;
+            let c = s.sessions.channels.get_mut(&id).context(CLOSED)?;
             ensure!(!std::mem::take(&mut c.lost), "CDP event queue overflow");
             Ok(c.events.pop_front().map(|(bytes, event)| {
                 c.bytes -= bytes;
@@ -276,7 +290,7 @@ impl<'a> CdpSession<'a> {
 impl Drop for CdpSession<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.id.take()
-            && let Some(c) = self.wire.state(|s| s.sessions.0.remove(&id))
+            && let Some(c) = self.wire.state(|s| s.sessions.channels.remove(&id))
         {
             self.wire.release_all(vec![c.cleanup()]);
         }
@@ -287,7 +301,7 @@ async fn detach(wire: &Wire, id: Uuid, owner: Option<Uuid>) -> Result<()> {
     let (root, closed) = wire
         .state(|s| {
             s.sessions
-                .0
+                .channels
                 .get(&id)
                 .filter(|c| c.owner == owner)
                 .map(|c| (c.root.clone(), c.closed))
@@ -297,7 +311,7 @@ async fn detach(wire: &Wire, id: Uuid, owner: Option<Uuid>) -> Result<()> {
     ensure!(!closed, CLOSED);
     wire.call("", "Target.detachFromTarget", json!({"sessionId":root}))
         .await?;
-    wire.state(|s| s.sessions.0.remove(&id));
+    wire.state(|s| s.sessions.channels.remove(&id));
     guard.id.take();
     Ok(())
 }
@@ -471,8 +485,17 @@ fn script_method(method: &str, page: bool) -> bool {
 
 impl Browser {
     pub(super) async fn cdp_command(&self, tab: &str, action: &str, p: &Value) -> Result<Value> {
-        let owner = Some(super::callbacks::run_id(p)?);
+        let run = super::callbacks::run_id(p)?;
+        let owner = Some(run);
         let wire = &self.wire;
+        if matches!(action, "cdp-tracing-start" | "cdp-tracing-stop") {
+            return self
+                .chromium_trace_command(tab, action == "cdp-tracing-start", p, run)
+                .await;
+        }
+        if action == "cdp-tracing-read" {
+            return self.chromium_trace_read(p, run);
+        }
         if action == "cdp-new" {
             let target = if p["browserWide"] == true {
                 None
@@ -493,7 +516,7 @@ impl Browser {
             if wait != 0 {
                 let ready = wire.wait(|s| {
                     s.sessions
-                        .0
+                        .channels
                         .values()
                         .any(|c| c.owner == owner && (c.closed || c.lost || !c.events.is_empty()))
                         .then_some(())
@@ -507,7 +530,7 @@ impl Browser {
             let mut more = false;
             let cleanup=wire.state(|s|{
                 let mut retired=Vec::new();
-                for (id,c) in &mut s.sessions.0{
+                for (id,c) in &mut s.sessions.channels{
                     if c.owner!=owner{continue;}
                     let mut batch=Vec::new();
                     while bytes<512<<10 && let Some((len,event))=c.events.pop_front(){
@@ -522,7 +545,7 @@ impl Browser {
                     }
                     more|=!c.events.is_empty();
                 }
-                retired.into_iter().filter_map(|id|s.sessions.0.remove(&id).map(Channel::cleanup)).collect()
+                retired.into_iter().filter_map(|id|s.sessions.channels.remove(&id).map(Channel::cleanup)).collect()
             });
             wire.release_all(cleanup);
             return Ok(json!({"rows":rows,"more":more}));

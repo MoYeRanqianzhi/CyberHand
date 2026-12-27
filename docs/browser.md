@@ -641,6 +641,21 @@ ch browser tracing-stop checkout.zip
 
 追踪可能包含表单、截图、网络凭据、页面文字和响应正文。脚本显式指定 `sources:true` 时还会附带执行的脚本。响应正文从原连接读取，标签关闭或缓存回收后可能缺失。每段保留的数据有上限，导出结果中 `truncated:true` 表示记录不完整。DOM 仅用于检查结构，不会执行其中的脚本。
 
+### Chromium 性能追踪
+
+在当前控制者启动的 Chromium 中，可以为 DevTools 的 Performance 面板录制原生 JSON。指定页面后使用该页面的调试连接，省略页面则使用浏览器连接。用 `screenshots: true` 录制画面。自定义 `categories` 会替换默认分类，前缀 `-` 表示排除。
+
+```js
+await browser.startTracing(page, {screenshots: true, path: "perf/load.json"})
+await page.goto("https://example.org")
+const bytes = await browser.stopTracing()
+return {size: bytes.length}
+```
+
+文件路径可选，需要工作区授权。缺少的父目录会自动创建。停止时返回同一份 JSON 的 `Uint8Array`，可用 `bytes.toString()` 读取文本。脚本单个返回缓冲区最多 24 MiB，仍受本次运行的堆预算限制。长时间录制可缩短采样区间或减少分类。Rust 宿主用 `Browser::start_tracing` 和 `ChromiumTrace::stop` 获取原始字节，收集上限为 64 MiB。
+
+Chromium 的性能追踪覆盖整个进程，即使指定页面也可能包含其他标签的数据。每个进程同时只能录制一次。脚本不能追踪通过扩展或 CDP 接入的浏览器，存在其他控制者的私有上下文时也会拒绝录制。发现其他控制者的私有目标、脚本退出或取消时，尚未发布的录制会被丢弃。使用 Rust 原生接口时，宿主须确认有权查看整个进程。
+
 ### 视频和帧流
 
 在要录制的标签上执行以下命令。开始时指定文件名，停止时才写入文件。`.webm` 使用 VP9，`.mp4` 使用 AV1。录制使用浏览器的页面帧，不包含桌面、地址栏和音频。浏览器静止时保留上一帧的显示时长。过载时回执中的 `droppedFrames` 会报告编码队列丢弃的帧数。

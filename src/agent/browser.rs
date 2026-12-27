@@ -54,6 +54,8 @@ fn file_path(action: &str) -> bool {
             | "har-save"
             | "route-from-har"
             | "download-save"
+            | "cdp-tracing-start"
+            | "cdp-tracing-stop"
             | "tracing-stop"
             | "tracing-stop-chunk"
             | "recording-stop"
@@ -333,6 +335,9 @@ pub(crate) fn prepare(
                 }
                 return Ok((p, transfer, out));
             }
+            if matches!(action.as_str(), "cdp-tracing-start" | "cdp-tracing-stop") {
+                files::browser_parents(root, access, path)?;
+            }
             out = Some(files::browser_output(root, access, path)?);
             if matches!(action.as_str(), "har-start" | "har-stop" | "har-save")
                 && let Some(dir) = p.get("resourcesDir")
@@ -361,7 +366,10 @@ pub(crate) fn prepare(
                 );
                 p["resourcesDir"] = json!(dir);
             }
-            if matches!(action.as_str(), "video-start" | "har-start") {
+            if matches!(
+                action.as_str(),
+                "video-start" | "har-start" | "cdp-tracing-start"
+            ) {
                 out = None
             }
         }
@@ -405,7 +413,7 @@ pub(super) async fn execute(
     ensure!(
         command::within_result_limit(
             &data,
-            scripted && matches!(action.as_str(), "pdf" | "screenshot")
+            scripted && matches!(action.as_str(), "pdf" | "screenshot" | "cdp-tracing-stop")
         ),
         "large browser result. Specify a filename or narrow the query"
     );

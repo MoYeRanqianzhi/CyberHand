@@ -101,8 +101,37 @@ function __chCDP(send,timeout,delay,errors){
         clients.set(id,{events,api})
         return api
     }
+    // The browser owns one native recorder. Keep its optional output
+    // name here so Rust can check it both before recording and when the
+    // completed bytes are published. A failed second start cannot change it.
+    let tracePath
+    async function startTracing(page,opts={}){
+        const target=page==null?null:targets.get(page)
+        if(page!=null && (!target || target.frame || target.state.closed))
+            throw new TypeError("expected a live page from this browser")
+        const {screenshots,categories,path}=opts
+        await send("cdp-tracing-start",{tab:target?.state.tab,browserWide:!target,screenshots,categories,path})
+        tracePath=path
+    }
+    async function stopTracing(){
+        const row=await send("cdp-tracing-stop",{path:tracePath,_bytes:true})
+        tracePath=undefined
+        const {size,identifier}=row.result
+        const data=__chBrowserBuffer(size)
+        for(let offset=0;offset<size;){
+            const chunk=__chBytes((await send("cdp-tracing-read",{identifier,offset})).result)
+            if(!chunk.length)throw new Error("Incomplete Chromium trace")
+            data.set(chunk,offset)
+            offset+=chunk.length
+        }
+        data.toString=(encoding="utf8")=>{
+            if(encoding==="base64")return data.toBase64()
+            return new TextDecoder(encoding).decode(data)
+        }
+        return data
+    }
     return {
-        bind:(page,state,frame)=>targets.set(page,{state,frame}),open,drain,
+        bind:(page,state,frame)=>targets.set(page,{state,frame}),open,drain,startTracing,stopTracing,
         active:()=>clients.size>0,
         async close(){for(const id of Array.from(clients.keys()))await retire(id)}
     }

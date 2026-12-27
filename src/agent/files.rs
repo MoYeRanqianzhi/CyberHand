@@ -298,6 +298,35 @@ pub(super) fn browser_output(root: &Path, access: FileAccess, name: &str) -> Res
     destination(resolve(&workspace(root)?, access, &[], name, true)?)
 }
 
+/// Create missing parents one at a time under the same authorization
+/// as a single browser directory. Resolve each newly created component
+/// again before descending so a link cannot redirect later creations.
+pub(super) fn browser_parents(root: &Path, access: FileAccess, name: &str) -> Result<()> {
+    let input = Path::new(name);
+    ensure!(input.file_name().is_some(), "expected an output file name");
+    ensure!(
+        access != FileAccess::Workspace || !input.components().any(|c| c == Component::ParentDir),
+        "parent traversal is not allowed"
+    );
+    let path = workspace(root)?.join(input);
+    let mut missing = Vec::new();
+    for parent in path.ancestors().skip(1) {
+        if parent.try_exists()? {
+            break;
+        }
+        ensure!(missing.len() < 128, "browser output path is too deep");
+        missing.push(parent);
+    }
+    for dir in missing.into_iter().rev() {
+        browser_directory(
+            root,
+            access,
+            dir.to_str().context("invalid output directory")?,
+        )?;
+    }
+    Ok(())
+}
+
 /// Only an explicit HAR update can replace an existing archive. Check
 /// both read and write permissions before handing the original bytes
 /// to the archive validator. New destinations remain create-only.

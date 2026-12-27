@@ -909,6 +909,7 @@ function __browserAPI(host,delay=__chDelay) {
             version:()=>product?.split("/").at(-1),
             browserType:()=>engines[family],
             newBrowserCDPSession:()=>cdp.open(),
+            startTracing:cdp.startTracing,stopTracing:cdp.stopTracing,
             async open(opts={}) {await send("open",typeof opts==="string"?{url:opts}:opts);return api},
             async attach(opts={}) {
                 await send("attach",opts)

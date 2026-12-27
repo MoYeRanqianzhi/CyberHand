@@ -3534,6 +3534,78 @@ def check_persistent_context(cli, root, config, engine):
     print("Reusable named profiles, temporary contexts, instance replacement, exclusive access and page-owned cleanup passed.")
 
 
+def check_chromium_tracing(cli, root):
+    """Check the original DevTools JSON, including file and JS byte parity."""
+    folder=root/"performance"
+    folder.mkdir()
+    opts=["--browser-root=performance"]
+    cli("run-code",'async p=>browser.startTracing(p,{path:"x.json"})',fail=True)
+    cli("run-code",'async p=>browser.startTracing(p,{path:"../denied/data.json"})',*opts,fail=True)
+    assert not (root/"denied").exists()
+    # Abandon a live recorder. Its attachment must retire before a new
+    # run claims the same process-wide Chromium resource.
+    cli("run-code",r"""async p=>{
+        await browser.startTracing(p,{path:"discard.json"})
+        throw new Error("discard")
+    }""",*opts,fail=True)
+    assert not (folder/"discard.json").exists()
+    r=cli("run-code",r"""async p=>{
+        const path="one/two/trace.json"
+        const blocked=async fn=>{try{await fn();return false}catch(e){return e.message}}
+        const second=await p.context().newPage()
+        await p.bringToFront()
+        await browser.startTracing(p,{path,categories:["-*","blink.user_timing"]})
+        const duplicate=await blocked(()=>browser.startTracing(second))
+        await p.evaluate(()=>{performance.mark("mark-from-user")})
+        const data=await browser.stopTracing()
+        const inactive=await blocked(()=>browser.stopTracing())
+        const exists=await blocked(()=>browser.startTracing(p,{path}))
+        await second.setContent('<input type=file>')
+        await second.locator("input").setInputFiles(path)
+        // Compare every byte to the authorized file, without having
+        // to serialize an entire trace as the script return value.
+        await second.evaluate(async()=>{
+            window.fileBytes=new Uint8Array(await document.querySelector("input").files[0].arrayBuffer())
+        })
+        const equal=await second.evaluate(()=>fileBytes.length)===data.length
+        for(let offset=0;offset<data.length;offset+=32768){
+            const same=await second.evaluate(({offset,encoded})=>{
+                const block=atob(encoded)
+                for(let i=0;i<block.length;i++)if(fileBytes[offset+i]!==block.charCodeAt(i))return false
+                return true
+            },{offset,encoded:data.slice(offset,offset+32768).toBase64()})
+            if(!same)throw new Error("different trace bytes")
+        }
+        await second.close()
+        await p.bringToFront()
+        return [data instanceof Uint8Array,equal,data.length,data.toString().includes("mark-from-user"),duplicate,inactive,exists]
+    }""",*opts)["result"]
+    raw=(folder/"one"/"two"/"trace.json").read_bytes()
+    assert r[:4]==[True,True,len(raw),True] and all(r[4:]),r
+    assert any(e["name"]=="mark-from-user" for e in json.loads(raw)["traceEvents"])
+    r=cli("run-code",r"""async p=>{
+        await browser.startTracing()
+        await p.goto("/first")
+        const data=await browser.stopTracing()
+        await browser.startTracing(p,{screenshots:true,path:"frames.json"})
+        await p.evaluate(()=>new Promise(resolve=>{
+            let i=0
+            const frame=()=>{
+                document.body.style.background=i%2?"#008c82":"#ffd21e"
+                if(++i<20)requestAnimationFrame(frame)
+                else resolve(true)
+            }
+            requestAnimationFrame(frame)
+        }))
+        const timeline=await browser.stopTracing()
+        return [data.toString().includes("traceEvents"),timeline.length]
+    }""",*opts)["result"]
+    raw=(folder/"frames.json").read_bytes()
+    assert r==[True,len(raw)],r
+    assert any("screenshot" in e["cat"] for e in json.loads(raw)["traceEvents"])
+    print("Chromium traces, custom marks, screenshots, byte equality, cancellation and scoped paths passed.")
+
+
 def check_cdp_sessions(cli, origin):
     """Session attachment and discovery must not duplicate ordinary tabs."""
     r=cli("run-code",r"""async p=>{
@@ -3710,6 +3782,25 @@ def check_cdp(cli, root, origin):
         assert len(denials)==6 and all(key in message for key,message in zip(
             ["cdpEndpoint","cdpEndpoint","configured CDP header","Chromium","host preset","host preset"],denials)),denials
         assert cli("-s","source","eval","window.count")["result"]==3
+        # A performance trace can include all renderers, even with an
+        # explicit page argument. Never expose another controller's data.
+        isolation=cli("-s","source","run-code",r"""async p=>{
+            const other=await chromium.connectOverCDP({preset:"local",noDefaults:true})
+            const errors=[]
+            const denied=async fn=>{try{await fn()}catch(e){errors.push(e.message)}}
+            try{
+                await denied(()=>other.startTracing())
+                await browser.startTracing(p,{categories:["-*","blink.user_timing"]})
+                const foreign=await other.newContext()
+                await foreign.newPage()
+                await denied(()=>browser.stopTracing())
+                await denied(()=>browser.startTracing())
+                await foreign.close()
+            }finally{await other.close()}
+            return errors
+        }""")["result"]
+        assert len(isolation)==3 and all(key in message for key,message in zip(
+            ["launched by","discarded","private context"],isolation)),isolation
         rejected=cli("-s","invalid","attach","--preset=local","--cdp="+endpoint,fail=True)
         assert "cdpEndpoint" in rejected["error"],rejected
         # Each controller can see the shared profile and only its own
@@ -3886,6 +3977,7 @@ def check(folder, binary, server, engine=None):
         check_string_evaluation(cli)
         check_cdp(cli, root, origin)
         check_cdp_sessions(cli, origin)
+        check_chromium_tracing(cli, root)
         check_auto_names(cli, root)
         check_targeted_input(cli)
         check_web_assertions(cli)

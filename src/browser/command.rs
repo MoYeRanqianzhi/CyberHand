@@ -616,7 +616,7 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
 pub(crate) fn return_contents(p: &Value) -> bool {
     p.get("_site").is_some()
         && match p["action"].as_str() {
-            Some("pdf" | "screenshot") => p["_bytes"] == true,
+            Some("pdf" | "screenshot" | "cdp-tracing-stop") => p["_bytes"] == true,
             Some("state-save" | "api-storage-state") => true,
             _ => false,
         }
@@ -644,7 +644,15 @@ pub(crate) fn publish(
     if matches!(action, "har-stop" | "har-save") {
         attachments(out, path, resources)?;
     }
-    if scripted {
+    if action == "cdp-tracing-stop" && scripted {
+        // The script consumes the original bytes in bounded reads.
+        // Transfer the encoded copy only to the authorized file writer.
+        let mut file = json!({"result":{"mime":"application/json"}});
+        file["result"]["base64"] = out["result"]["base64"].take();
+        deliver(&mut file, Some(path), action, false)?;
+        out["artifact"] = file["result"].take();
+        Ok(())
+    } else if scripted {
         let mut file = json!({"result":out["result"]});
         deliver(&mut file, Some(path), action, false)?;
         out["artifact"] = file["result"].take();
@@ -742,6 +750,7 @@ pub(crate) fn deliver(
                 | "pdf"
                 | "video-stop"
                 | "page-video-save"
+                | "cdp-tracing-stop"
                 | "tracing-stop"
                 | "tracing-stop-chunk"
                 | "response-body"

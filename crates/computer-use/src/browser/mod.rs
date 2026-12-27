@@ -81,7 +81,7 @@ pub use observe::{BrowserEvent, EventBatch};
 pub use realm::Frame;
 pub use request::{ApiRequestContext, ApiResponse};
 use serde_json::{Value, json};
-pub use session::{CdpEvent, CdpSession};
+pub use session::{CdpEvent, CdpSession, ChromiumTrace, ChromiumTracingOptions};
 pub use settings::{
     OriginEntry, OriginFile, OriginStorage, StorageOptions, StorageState, WebStorage,
 };
