@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 impl Client {
-    fn world(&self, sid: &str, p: &Value) -> Result<(i64, World, String)> {
+    pub(super) fn world(&self, sid: &str, p: &Value) -> Result<(i64, World, String)> {
         self.page(sid, |page| {
             let mut group = p["objectGroup"].as_str().unwrap_or_default().to_owned();
             let id = if let Some(object) = p["objectId"].as_str() {
@@ -32,7 +32,7 @@ impl Client {
         })
     }
 
-    fn remember(&self, sid: &str, id: i64, group: &str, obj: &Value) -> Result<()> {
+    pub(super) fn remember(&self, sid: &str, id: i64, group: &str, obj: &Value) -> Result<()> {
         if let Some(object) = obj["objectId"].as_str() {
             self.page(sid, |page| {
                 ensure!(
@@ -47,7 +47,7 @@ impl Client {
         }
         Ok(())
     }
-    async fn release(&self, sid: &str, world: &Value, object: &str) -> Result<Value> {
+    pub(super) async fn release(&self, sid: &str, world: &Value, object: &str) -> Result<Value> {
         if self.firefox {
             self.render(
                 sid,
@@ -61,7 +61,7 @@ impl Client {
         }
     }
 
-    async fn evaluate(&self, sid: &str, method: &str, p: &Value) -> Result<Value> {
+    pub(super) async fn evaluate(&self, sid: &str, method: &str, p: &Value) -> Result<Value> {
         let (id, world, group) = self.world(sid, p)?;
         let call = method == "Runtime.callFunctionOn";
         let mut reply = if self.firefox {
@@ -230,7 +230,10 @@ impl Client {
                     self.render(sid, method, fields(p, &["objectId", "ownProperties"]))
                         .await?
                 };
-                for entry in data["properties"].as_array().into_iter().flatten() {
+                for entry in data["properties"].as_array_mut().into_iter().flatten() {
+                    if self.firefox {
+                        entry["enumerable"] = json!(true)
+                    }
                     self.remember(sid, id, &group, &entry["value"])?;
                 }
                 Ok(json!({"result":data["properties"].take()}))

@@ -212,9 +212,17 @@ impl Page<'_> {
         };
         let epoch = self.attached(|t| t.cache.epoch.clone())?;
         let frame = self.frame_id().await?;
-        let tree = self
-            .call("Accessibility.getFullAXTree", json!({"frameId":frame}))
-            .await?;
+        let inspector = self.browser.inspector();
+        let tree = if inspector {
+            self.call(
+                "Inspector.snapshot",
+                json!({"frameId":frame,"boxes":options.boxes}),
+            )
+            .await?
+        } else {
+            self.call("Accessibility.getFullAXTree", json!({"frameId":frame}))
+                .await?
+        };
         let nodes = tree["nodes"]
             .as_array()
             .context("missing accessibility tree")?;
@@ -227,7 +235,7 @@ impl Page<'_> {
             Some(id) => nodes.iter().find(|n| n["backendDOMNodeId"] == id),
         }
         .context("no accessibility subtree for this node")?;
-        let boxes = if options.boxes {
+        let boxes = if options.boxes && !inspector {
             layout(
                 &self
                     .call("DOMSnapshot.captureSnapshot", json!({"computedStyles":[]}))
@@ -239,7 +247,7 @@ impl Page<'_> {
         let mut stack = vec![(start, 0)];
         let mut rows = Vec::new();
         let mut bytes = 0usize;
-        let mut truncated = false;
+        let mut truncated = tree["truncated"] == true;
         while let Some((node, depth)) = stack.pop() {
             if options.depth.is_some_and(|max| depth > max) {
                 continue;
@@ -306,7 +314,12 @@ impl Page<'_> {
                     depth,
                     states,
                     reference: backend.map(|id| format!("{epoch}{id}")),
-                    bounds: backend.and_then(|id| boxes.get(&id).copied()),
+                    bounds: if inspector {
+                        node.get("box")
+                            .and_then(|bounds| serde_json::from_value(bounds.clone()).ok())
+                    } else {
+                        backend.and_then(|id| boxes.get(&id).copied())
+                    },
                     value: node["value"]["value"].clone(),
                 };
                 bytes += serde_json::to_vec(&row)?.len();

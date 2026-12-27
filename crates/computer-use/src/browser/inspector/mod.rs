@@ -3,6 +3,7 @@
 //! it. A command is bound to the renderer that received it. A replacement
 //! never inherits an unresolved call, an object or an execution world.
 mod commands;
+mod dom;
 mod events;
 mod runtime;
 
@@ -64,6 +65,7 @@ struct Page {
     worlds: BTreeMap<i64, World>,
     objects: HashMap<String, (i64, String)>,
     dialog: Option<String>,
+    chooser: u64,
     paused: bool,
     provisional: HashMap<String, Vec<Value>>,
 }

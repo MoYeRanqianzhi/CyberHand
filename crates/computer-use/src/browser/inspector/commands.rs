@@ -418,6 +418,13 @@ impl Client {
                     self.render(sid, "Page.setTouchEmulationEnabled", p.clone()).await
                 }
             }
+            "Inspector.chooser" => {
+                // Closing the input or its tab during interception is normal.
+                let _ = self.dom(sid, method, p).await;
+                Ok(json!({}))
+            }
+            "Inspector.snapshot" => self.dom(sid, method, p).await,
+            _ if method.starts_with("DOM.") => self.dom(sid, method, p).await,
             _ => self.runtime(sid, method, p).await,
         }
     }

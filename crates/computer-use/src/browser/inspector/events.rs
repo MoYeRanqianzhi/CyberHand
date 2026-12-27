@@ -155,6 +155,14 @@ impl Client {
                         }
                         return Ok(None);
                     }
+                    if method == "Page.fileChooserOpened" {
+                        // Resolving a DOM object takes several protocol
+                        // calls. Only the newest chooser can receive files.
+                        page.chooser += 1;
+                        let mut p = p;
+                        p["sequence"] = json!(page.chooser);
+                        return Ok(Some(event(&sid, "Inspector.chooser", p)));
+                    }
                     s.document(&sid, &method, p, firefox)?;
                 }
             }

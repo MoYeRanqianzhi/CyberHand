@@ -896,15 +896,58 @@ def check_coverage(cli, root, first):
     print("Coverage counts, CSS ranges, navigation, tabs and script cleanup passed.")
 
 
-def check(folder, binary, server):
+def check_inspector(cli, root, tab):
+    """Exercise stable native identities on a local origin with an empty PATH."""
+    assert cli("eval", "[innerWidth,innerHeight]")["result"] == [877, 533]
+    snapshot = cli("snapshot", "--boxes")["result"]
+    button = next(n for n in snapshot["nodes"] if n["role"] == "button")
+    assert button["name"] == "Submit" and button["box"][2] > 10, button
+    # A WebKit button click need not focus the element. Observe the
+    # browser event on the target instead of relying on focus policy.
+    cli("eval", "document.querySelector('button').onclick=e=>document.title=e.isTrusted?'trusted':'script';true")
+    cli("click", button["ref"])
+    assert cli("title")["result"] == "trusted"
+    assert cli("snapshot", "button")["result"]["nodes"][0]["ref"] == button["ref"]
+    answer = cli("run-code", r"""async page=>{
+        const button=page.getByRole("button")
+        const handle=await button.elementHandle()
+        const object=await page.evaluateHandle(()=>({x:7,sub:{y:2}}))
+        const props=await object.getProperties()
+        const number=await props.get("x").jsonValue()
+        await page.evaluate(()=>document.querySelector("button").outerHTML="<button>Submit</button>")
+        const old=await handle.evaluate(el=>el.isConnected)
+        let rejected=false
+        try{await handle.click({timeout:200})}catch(e){rejected=true}
+        await handle.dispose()
+        await object.dispose()
+        return [await button.evaluate(node=>node.textContent),number,old,rejected]
+    }""")["result"]
+    assert answer == ["Submit", 7, False, True], answer
+    cli("click", button["ref"], "--timeout=150", fail=True)
+    cli("click", "button")
+    cli("goto", "/recorder")
+    frame = cli("run-code", r"""async page=>{
+        const frame=page.frameLocator("iframe")
+        await frame.getByRole("button").evaluate(node=>{node.onclick=e=>node.textContent=String(e.isTrusted)})
+        await frame.getByRole("button").click()
+        return await frame.getByRole("button").evaluate(n=>n.textContent)
+    }""")["result"]
+    assert frame == "true", frame
+    cli("go-back")
+    assert cli("url")["result"].endswith("/first")
+    check_file_events(cli, root, tab)
+    print("Inspector snapshots, handles, cross-origin frame input and navigation passed.")
+
+
+def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
     shutil.copy2(binary, executable)
     origin = "http://127.0.0.1:" + str(server.server_port)
     config = {
         "browser": {
-            "browserName": "chromium",
-            "launchOptions": {"executablePath": os.environ["CH_TEST_BROWSER"]},
+            "browserName": engine or "chromium",
+            "launchOptions": {"executablePath": os.environ["CH_TEST_" + (engine or "browser").upper()]},
             "contextOptions": {
                 "viewport": {"width": 877, "height": 533},
                 "baseURL": origin,
@@ -929,6 +972,10 @@ def check(folder, binary, server):
         return row
 
     try:
+        if engine:
+            a = cli("open", "/first", "--config=browser.json")
+            check_inspector(cli, root, a["tab"])
+            return
         standalone=cli("""
             const api=await request.newContext({baseURL:args.origin,extraHTTPHeaders:{"x-context":"api"}})
             const login=await api.get("/api-login")
@@ -1945,5 +1992,9 @@ if __name__ == "__main__":
         try:
             with tempfile.TemporaryDirectory() as folder:
                 check(folder, Path(sys.argv[1]).resolve(), server)
+            for engine in ("firefox", "webkit"):
+                if os.environ.get("CH_TEST_" + engine.upper()):
+                    with tempfile.TemporaryDirectory() as folder:
+                        check(folder, Path(sys.argv[1]).resolve(), server, engine)
         finally:
             server.shutdown()

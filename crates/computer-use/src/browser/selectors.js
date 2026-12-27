@@ -132,6 +132,8 @@ function (steps, operation, options, ...refs) {
     }
     return selected
   }
+  // Inspector snapshots and locator checks use the same computed names.
+  if (operation==="semantics") return {label,role,visible,disabled,tidy}
   const items=resolve(steps)
   const list = () => items.map(el=>({role:role(el),name:label(el),text:el.textContent,value:el.value,visible:visible(el),box:rect(el)}))
   if (operation==="all") return list()
