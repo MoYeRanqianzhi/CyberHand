@@ -67,6 +67,9 @@ pub(super) struct Video {
     config: Config,
     start: Instant,
     last: Option<u64>,
+    // CDP emits changed frames only. Carry the last change within an
+    // already sampled interval to the next tick if the page goes still.
+    deferred: Option<(u64, String)>,
     dropped: u64,
     encoder: Option<(SyncSender<Event>, oneshot::Receiver<Result<Encoded>>)>,
     stream: Option<Stream>,
@@ -186,6 +189,7 @@ impl Video {
             encoder: encode.then(|| Self::encoder(config)).transpose()?,
             start: Instant::now(),
             last: None,
+            deferred: None,
             dropped: 0,
             config,
         })
@@ -193,12 +197,17 @@ impl Video {
     fn frame(&mut self, p: &Value) {
         let ms = self.start.elapsed().as_millis() as u64;
         let fps = self.config.fps as u64;
-        if self.last.is_some_and(|t| t * fps / 1000 == ms * fps / 1000) {
-            return;
-        }
         let Some(image) = p["data"].as_str() else {
             return;
         };
+        let tick = ms * fps / 1000;
+        if self.last.is_some_and(|t| t * fps / 1000 == tick) {
+            if self.encoder.is_some() && image.len() <= 12 << 20 {
+                let next = ((tick + 1) * 1000).div_ceil(fps);
+                self.deferred = Some((next, image.to_owned()));
+            }
+            return;
+        }
         if let Some(s) = self.stream.as_mut()
             && image.len() <= 2 << 20
         {
@@ -223,6 +232,14 @@ impl Video {
             self.last = Some(ms);
             return;
         };
+        // A newer image in the next interval supersedes our candidate.
+        // Only enqueue the candidate when there is a gap to fill.
+        if let Some((at, jpeg)) = self.deferred.take()
+            && at * fps / 1000 < tick
+            && tx.try_send(Event::Frame { ms: at, jpeg }).is_err()
+        {
+            self.dropped += 1;
+        }
         if image.len() > 12 << 20
             || tx
                 .try_send(Event::Frame {
@@ -242,6 +259,11 @@ impl Video {
             return Ok(None);
         };
         tokio::task::spawn_blocking(move || {
+            if let Some((at, jpeg)) = self.deferred
+                && at <= ms
+            {
+                let _ = tx.send(Event::Frame { ms: at, jpeg });
+            }
             if let Some(jpeg) = final_frame {
                 let _ = tx.send(Event::Frame { ms, jpeg });
             }

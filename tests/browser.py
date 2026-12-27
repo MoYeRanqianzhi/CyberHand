@@ -1069,34 +1069,37 @@ def check(folder, binary, server):
         cli("goto","/first")
         print("Trace chunks, errors, network bodies, snapshot cursors, context boundaries and offline viewer passed.")
         cli("goto","/first")
-        for ext in ("webm","mp4"):
-            path=root/("clip."+ext)
-            capture=cli("video-start",path.name,"--size=320x192","--fps=15")["result"]
+        for ext, fps in (("webm",15),("mp4",15),("webm",2),("mp4",2)):
+            path=root/(f"clip{fps}."+ext)
+            capture=cli("video-start",path.name,"--size=320x192",f"--fps={fps}")["result"]
             assert not path.exists()
-            cli("video-start",fail=True)
-            cli("tab-new","/other","--isolated-context=quiet")
-            cli("video-stop",fail=True)
-            cli("context-close","quiet")
-            cli("tab-select",a["tab"])
-            cli("video-show-actions","--cursor=none","--position=bottom-left","--duration=320","--highlight-style=outline: 2px solid red")
-            cli("fill","input","visible")
-            cli("click","button")
-            cli("video-chapter","Review <script>","--duration=310","--description=Only here")
-            cli("video-hide-actions")
+            if fps==15:
+                cli("video-start",fail=True)
+                cli("tab-new","/other","--isolated-context=quiet")
+                cli("video-stop",fail=True)
+                cli("context-close","quiet")
+                cli("tab-select",a["tab"])
+                cli("video-show-actions","--cursor=none","--position=bottom-left","--duration=320","--highlight-style=outline: 2px solid red")
+                cli("fill","input","visible")
+                cli("click","button")
+                cli("video-chapter","Review <script>","--duration=310","--description=Only here")
+                cli("video-hide-actions")
+            # At 2 fps this is usually the second image in the first
+            # interval. No further paint is needed for it to persist.
             cli("eval","document.body.style.backgroundColor='rgb(254,0,0)'")
-            cli("wait-for-timeout","200")
+            cli("wait-for-timeout","200" if fps==15 else "1250")
             saved=cli("video-stop")["result"]
             assert capture["mime"]==saved["mime"]
-            assert saved["mime"]=="video/"+ext and saved["frames"]>=3 and saved["duration"]>=500
+            assert saved["mime"]=="video/"+ext and saved["frames"]>=(3 if fps==15 else 2) and saved["duration"]>=500
             assert saved["width"]==320 and saved["height"]==192 and saved["bytes"]==path.stat().st_size
             assert (b"V_VP9" if ext=="webm" else b"av01") in path.read_bytes()
             cli("video-start",path.name,fail=True)
             server.movie=path
-            decoded=cli("run-code",r"""async page=>await page.evaluate(async url=>{
+            decoded=cli("run-code",r"""async (page,fps)=>await page.evaluate(async fps=>{
                 const video=document.createElement("video")
                 video.preload="auto"
                 video.muted=true
-                const content=await (await fetch(url)).blob()
+                const content=await (await fetch("/movie")).blob()
                 video.src=URL.createObjectURL(content)
                 await new Promise((yes,no)=>{video.onloadeddata=yes;video.onerror=()=>no(new Error(video.error.message))})
                 const canvas=document.createElement("canvas")
@@ -1108,12 +1111,12 @@ def check(folder, binary, server):
                 await new Promise((yes,no)=>{
                     video.onseeked=yes
                     video.onerror=()=>no(new Error(video.error.message))
-                    video.currentTime=video.duration-0.08
+                    video.currentTime=fps===2 ? 0.85 : video.duration-0.08
                 })
                 const end=sample()
                 URL.revokeObjectURL(video.src)
                 return [video.videoWidth,video.videoHeight,video.duration,first,end]
-            },"/movie")""")["result"]
+            },fps)""",f"--arg={fps}")["result"]
             assert decoded[:2]==[320,192] and abs(decoded[2]-saved["duration"]/1000)<.12,decoded
             assert min(decoded[3][:3])>215 and decoded[4][0]>200 and decoded[4][1]<40,decoded
             cli("goto","/first")
