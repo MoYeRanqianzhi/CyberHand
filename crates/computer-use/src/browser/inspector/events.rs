@@ -1,0 +1,377 @@
+//! Translate browser events at the pipe boundary. All consumers, including
+//! the recorder and the trace journal, see the same attachment identities.
+use super::{Client, Page, Pending, State, World, text};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+
+fn event(sid: &str, method: &str, params: Value) -> Value {
+    json!({"sessionId":sid,"method":method,"params":params})
+}
+
+impl Client {
+    pub(super) fn receive(&self, mut message: Value) -> Result<Option<Value>> {
+        let firefox = self.firefox;
+        let sid = message[if firefox { "sessionId" } else { "pageProxyId" }]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let mut renderer = String::new();
+        if message["method"] == "Target.dispatchMessageFromTarget" {
+            renderer = text(&message["params"], "targetId")?.into();
+            message = serde_json::from_str(text(&message["params"], "message")?)?;
+        }
+        self.state(|s| {
+            if let Some(id) = message["id"].as_u64() {
+                let Some(pending) = s.pending.get(&id) else { return Ok(None) };
+                if !firefox && !pending.renderer.is_empty() {
+                    if renderer.is_empty() && message.get("error").is_none() {
+                        return Ok(None);
+                    }
+                    if !renderer.is_empty() && (pending.renderer != renderer || pending.session != sid) {
+                        return Ok(None);
+                    }
+                }
+                let Pending { reply, .. } = s.pending.remove(&id).unwrap();
+                let result = if let Some(error) = message.get("error") {
+                    Err(anyhow::anyhow!("{}", error["message"].as_str().or_else(|| error.as_str()).unwrap_or("inspector command failed")))
+                } else {
+                    Ok(message["result"].take())
+                };
+                let _ = reply.send(result);
+                return Ok(None);
+            }
+            let method = text(&message, "method")?.to_owned();
+            let p = message["params"].take();
+            match method.as_str() {
+                "Browser.attachedToTarget" => {
+                    let sid = text(&p, "sessionId")?;
+                    let info = &p["targetInfo"];
+                    s.pages.insert(
+                        sid.into(),
+                        Page {
+                            native: text(info, "targetId")?.into(),
+                            context: info["browserContextId"].as_str().unwrap_or_default().into(),
+                            ..Page::default()
+                        },
+                    );
+                    s.events.push_back(event("", "Target.attachedToTarget", p))
+                }
+                "Browser.detachedFromTarget" => s.detach(text(&p, "sessionId")?),
+                "Playwright.pageProxyCreated" => {
+                    let sid = text(&p, "pageProxyId")?;
+                    let context = text(&p, "browserContextId")?;
+                    s.pages.insert(
+                        sid.into(),
+                        Page {
+                            native: sid.into(),
+                            context: if s.contexts.contains(context) { context.into() } else { String::new() },
+                            opener: p["openerId"].as_str().map(String::from),
+                            ..Page::default()
+                        },
+                    );
+                }
+                "Playwright.pageProxyDestroyed" => s.detach(text(&p, "pageProxyId")?),
+                "Target.targetCreated" => {
+                    let info = &p["targetInfo"];
+                    if info["type"] != "page" {
+                        return Ok(None);
+                    }
+                    let target = text(info, "targetId")?;
+                    let page = s.pages.get_mut(&sid).context("missing page proxy")?;
+                    if info["isProvisional"] == true {
+                        page.provisional.insert(target.to_owned(), vec![]);
+                        return Ok(Some(event(&sid, "Inspector.provisional", info.clone())));
+                    }
+                    page.target = target.into();
+                    page.paused = info["isPaused"] == true;
+                    s.events.push_back(event(
+                        "",
+                        "Target.attachedToTarget",
+                        json!({
+                            "sessionId":sid,"waitingForDebugger":page.paused,"targetInfo":{
+                                "type":"page","targetId":sid,"openerId":page.opener,
+                                "browserContextId":page.context,"url":"about:blank"
+                            }
+                        }),
+                    ))
+                }
+                "Target.didCommitProvisionalTarget" => {
+                    let old = text(&p, "oldTargetId")?;
+                    let new = text(&p, "newTargetId")?;
+                    s.retire(&sid, old);
+                    let Some(page) = s.pages.get_mut(&sid) else { return Ok(None) };
+                    page.target = new.into();
+                    page.clear();
+                    page.frames.clear();
+                    page.root.clear();
+                    s.events.push_back(event(&sid, "Runtime.executionContextsCleared", json!({})));
+                    for data in page.provisional.remove(new).unwrap_or_default() {
+                        s.document(&sid, text(&data, "method")?, data["params"].clone(), false)?;
+                    }
+                }
+                "Target.targetDestroyed" => {
+                    let id = text(&p, "targetId")?;
+                    s.retire(&sid, id);
+                    if let Some(page) = s.pages.get_mut(&sid) {
+                        page.provisional.remove(id);
+                        if page.target == id && p["crashed"] == true {
+                            s.detach(&sid)
+                        }
+                    }
+                }
+                "Browser.downloadCreated" => {
+                    if let Some(page) = s.pages.values().find(|page| p["pageTargetId"] == page.native) {
+                        s.events.push_back(event(
+                            "",
+                            "Browser.downloadWillBegin",
+                            json!({
+                                "guid":p["uuid"],"url":p["url"],"suggestedFilename":p["suggestedFileName"],"frameId":page.native
+                            }),
+                        ))
+                    }
+                }
+                "Browser.downloadFinished" | "Playwright.downloadFinished" => {
+                    let failed = p["canceled"] == true || p["error"].as_str().is_some_and(|v| !v.is_empty());
+                    s.events.push_back(event(
+                        "",
+                        "Browser.downloadProgress",
+                        json!({
+                            "guid":p["uuid"],"state":if failed{"canceled"}else{"completed"}
+                        }),
+                    ))
+                }
+                "Playwright.provisionalLoadFailed" => s
+                    .events
+                    .push_back(event(text(&p, "pageProxyId")?, "Page.navigationFailed", json!({"loaderId":p["loaderId"],"errorText":p["error"]}))),
+                _ => {
+                    let Some(page) = s.pages.get_mut(&sid) else { return Ok(None) };
+                    if !renderer.is_empty() && renderer != page.target {
+                        // A provisional renderer may disappear without
+                        // committing. Its events cannot invalidate the
+                        // current document until the proxy switches over.
+                        if let Some(queue) = page.provisional.get_mut(&renderer) {
+                            ensure!(queue.len() < 2048, "too many provisional renderer events");
+                            queue.push(json!({"method":method,"params":p}))
+                        }
+                        return Ok(None);
+                    }
+                    s.document(&sid, &method, p, firefox)?;
+                }
+            }
+            Ok(None)
+        })
+    }
+}
+
+impl State {
+    fn retire(&mut self, sid: &str, renderer: &str) {
+        self.pending.retain(|_, call| {
+            call.session != sid || (!renderer.is_empty() && call.renderer != renderer)
+        })
+    }
+    fn detach(&mut self, sid: &str) {
+        if self.pages.remove(sid).is_some() {
+            self.retire(sid, "");
+            self.events.push_back(event(
+                "",
+                "Target.detachedFromTarget",
+                json!({"sessionId":sid}),
+            ))
+        }
+    }
+
+    pub(super) fn tree(&mut self, sid: &str, tree: &Value) -> Result<()> {
+        let mut todo = vec![tree];
+        while let Some(branch) = todo.pop() {
+            let frame = &branch["frame"];
+            let Some(page) = self.pages.get(sid) else {
+                bail!("browser tab closed")
+            };
+            if !page.frames.contains_key(text(frame, "id")?) {
+                self.document(sid, "Page.frameNavigated", json!({"frame":frame}), false)?;
+            }
+            todo.extend(branch["childFrames"].as_array().into_iter().flatten());
+        }
+        Ok(())
+    }
+    fn document(&mut self, sid: &str, method: &str, mut p: Value, firefox: bool) -> Result<()> {
+        let page = self.pages.get_mut(sid).context("browser tab closed")?;
+        let emit = |method: &str, p: Value| event(sid, method, p);
+        let raw = p["frameId"].as_str().unwrap_or_default().to_owned();
+        let normalized = match method {
+            "Page.frameAttached" => {
+                if p["parentFrameId"].is_null() {
+                    page.root = raw.clone()
+                }
+                let parent = p["parentFrameId"].as_str().map(|id| page.frame(id));
+                let id = page.frame(&raw);
+                page.frames
+                    .insert(raw, json!({"id":id,"parentId":parent,"url":"about:blank"}));
+                emit(
+                    "Page.frameAttached",
+                    json!({"frameId":id,"parentFrameId":parent}),
+                )
+            }
+            "Page.frameDetached" => {
+                let frame = page.frame(&raw);
+                page.frames.remove(&raw);
+                emit(method, json!({"frameId":frame}))
+            }
+            "Page.navigationCommitted" | "Page.frameNavigated" => {
+                let (id, mut frame) = if firefox {
+                    let parent = page
+                        .frames
+                        .get(&raw)
+                        .map(|f| f["parentId"].clone())
+                        .unwrap_or_default();
+                    (
+                        raw,
+                        json!({"name":p["name"],"url":p["url"],"parentId":parent,"loaderId":p["navigationId"]}),
+                    )
+                } else {
+                    let frame = p["frame"].take();
+                    (text(&frame, "id")?.to_owned(), frame)
+                };
+                if let Some(parent) = frame["parentId"].as_str() {
+                    frame["parentId"] = json!(page.frame(parent))
+                } else {
+                    page.root = id.clone();
+                    page.frames.clear()
+                }
+                frame["id"] = json!(page.frame(&id));
+                page.frames.insert(id, frame.clone());
+                emit("Page.frameNavigated", json!({"frame":frame}))
+            }
+            "Page.navigationAborted" => emit(
+                "Page.navigationFailed",
+                json!({"loaderId":p["navigationId"],"errorText":p["errorText"]}),
+            ),
+            "Page.sameDocumentNavigation" | "Page.navigatedWithinDocument" => {
+                if let Some(frame) = page.frames.get_mut(&raw) {
+                    frame["url"] = p["url"].clone()
+                }
+                p["frameId"] = json!(page.frame(&raw));
+                emit("Page.navigatedWithinDocument", p)
+            }
+            "Page.eventFired" | "Page.domContentEventFired" | "Page.loadEventFired" => {
+                let Some(frame) = page.frames.get(&raw) else {
+                    return Ok(());
+                };
+                let name = match method {
+                    "Page.domContentEventFired" => "DOMContentLoaded",
+                    "Page.loadEventFired" => "load",
+                    _ => text(&p, "name")?,
+                };
+                emit(
+                    "Page.lifecycleEvent",
+                    json!({"frameId":frame["id"],"loaderId":frame["loaderId"],"name":name}),
+                )
+            }
+            "Runtime.executionContextsCleared" => {
+                page.clear();
+                emit(method, p)
+            }
+            "Runtime.executionContextCreated" => {
+                let (raw, info) = if firefox {
+                    (&p["executionContextId"], &p["auxData"])
+                } else {
+                    (&p["context"]["id"], &p["context"])
+                };
+                let name = if info["type"] == "normal" {
+                    ""
+                } else {
+                    info["name"].as_str().unwrap_or_default()
+                };
+                let frame = page.frame(info["frameId"].as_str().unwrap_or_default());
+                self.world_id += 1;
+                let id = self.world_id;
+                page.worlds.insert(
+                    id,
+                    World {
+                        raw: raw.clone(),
+                        frame: frame.clone(),
+                        name: name.into(),
+                    },
+                );
+                emit(
+                    method,
+                    json!({"context":{"id":id,"name":name,"auxData":{"frameId":frame,"isDefault":name.is_empty()}}}),
+                )
+            }
+            "Runtime.executionContextDestroyed" => {
+                let Some((&id, _)) = page
+                    .worlds
+                    .iter()
+                    .find(|(_, w)| w.raw == p["executionContextId"])
+                else {
+                    return Ok(());
+                };
+                page.remove_world(id);
+                emit(method, json!({"executionContextId":id}))
+            }
+            "Page.dialogOpened" | "Dialog.javascriptDialogOpening" => {
+                page.dialog = p["dialogId"].as_str().map(String::from);
+                if firefox {
+                    p["defaultPrompt"] = p["defaultValue"].take()
+                }
+                emit("Page.javascriptDialogOpening", p)
+            }
+            "Page.dialogClosed" | "Dialog.javascriptDialogClosed" => {
+                page.dialog = None;
+                emit("Page.javascriptDialogClosed", p)
+            }
+            "Page.bindingCalled" | "Runtime.bindingCalled" => {
+                let raw = &p[if firefox {
+                    "executionContextId"
+                } else {
+                    "contextId"
+                }];
+                let Some((id, _)) = page.worlds.iter().find(|(_, w)| w.raw == *raw) else {
+                    return Ok(());
+                };
+                emit(
+                    "Runtime.bindingCalled",
+                    json!({"name":p["name"],"executionContextId":id,"payload":p[if firefox{"payload"}else{"argument"}]}),
+                )
+            }
+            "Runtime.console" => {
+                p["stackTrace"] = json!({"callFrames":[p["location"]]});
+                emit("Runtime.consoleAPICalled", p)
+            }
+            "Page.uncaughtError" => emit(
+                "Runtime.exceptionThrown",
+                json!({"exceptionDetails":{
+                    "text":p["message"],"url":p["location"]["url"],"lineNumber":p["location"]["lineNumber"],"columnNumber":p["location"]["columnNumber"]
+                }}),
+            ),
+            "Console.messageAdded" => {
+                let m = &p["message"];
+                if m["source"] == "javascript" && m["level"] == "error" {
+                    emit(
+                        "Runtime.exceptionThrown",
+                        json!({"exceptionDetails":{"text":m["text"],"url":m["url"],"lineNumber":m["line"]}}),
+                    )
+                } else {
+                    let args = if m["parameters"].is_array() {
+                        m["parameters"].clone()
+                    } else {
+                        json!([{"value":m["text"]}])
+                    };
+                    emit(
+                        "Runtime.consoleAPICalled",
+                        json!({"type":m["level"],"args":args,"stackTrace":m["stackTrace"]}),
+                    )
+                }
+            }
+            _ if method.starts_with("Network.") => {
+                if !raw.is_empty() {
+                    p["frameId"] = json!(page.frame(&raw))
+                }
+                emit(method, p)
+            }
+            _ => return Ok(()),
+        };
+        self.events.push_back(normalized);
+        Ok(())
+    }
+}

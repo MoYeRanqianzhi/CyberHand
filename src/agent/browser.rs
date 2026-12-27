@@ -24,7 +24,7 @@ pub(super) fn tool() -> Tool {
             "type":"object","additionalProperties":false,"required":["action"],
             "properties":{
                 "action":{"type":"string"},"session":{"type":"string","description":"Name for this controller, default is default."},
-                "browserId":{"type":"string"},"tab":{"type":"string"},"browser":{"type":"string"},
+                "browserId":{"type":"string"},"tab":{"type":"string"},"browser":{"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]},
                 "preset":{"type":"string"},"extension":{"enum":["cyberhand","playwright"]},
                 "url":{"type":"string"},"target":{"type":"string"},"text":{"type":"string"},"key":{"type":"string"},
                 "query":{"type":"string"},"code":{"type":"string"},"since":{"type":"string"},"name":{"type":"string"},

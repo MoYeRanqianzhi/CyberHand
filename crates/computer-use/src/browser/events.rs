@@ -62,6 +62,7 @@ pub(super) struct State {
     pub disconnected: Option<String>,
     pub targets: Vec<Target>,
     pub owned: bool,
+    pub engine: super::Engine,
     pub defaults: HashMap<String, super::context::Defaults>,
     pub credentials: HashMap<String, super::credentials::Store>,
     pub scripts: Vec<super::init::Registration>,
@@ -198,21 +199,25 @@ impl State {
                     webmcp: Default::default(),
                 });
                 let mut enable = |method, params| effects.push((sid.clone(), method, params));
-                if matches!(kind.as_str(), "page" | "iframe") {
-                    enable("Page.enable", json!({}));
-                    enable("Page.setLifecycleEventsEnabled", json!({"enabled":true}));
-                    enable(
-                        "Page.setInterceptFileChooserDialog",
-                        json!({"enabled":true}),
-                    );
-                    enable(
-                        "Target.setAutoAttach",
-                        json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":self.owned}),
-                    );
+                if self.engine.inspector() {
+                    enable("Inspector.initialize", json!({}));
+                } else {
+                    if matches!(kind.as_str(), "page" | "iframe") {
+                        enable("Page.enable", json!({}));
+                        enable("Page.setLifecycleEventsEnabled", json!({"enabled":true}));
+                        enable(
+                            "Page.setInterceptFileChooserDialog",
+                            json!({"enabled":true}),
+                        );
+                        enable(
+                            "Target.setAutoAttach",
+                            json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":self.owned}),
+                        );
+                    }
+                    enable("Runtime.enable", json!({}));
+                    enable("Log.enable", json!({}));
+                    enable("Network.enable", json!({"maxPostDataSize":65536}));
                 }
-                enable("Runtime.enable", json!({}));
-                enable("Log.enable", json!({}));
-                enable("Network.enable", json!({"maxPostDataSize":65536}));
                 let target = self.targets.last_mut().unwrap();
                 if let Some(defaults) = self.defaults.get(&target.info.context) {
                     defaults.inherit(target, &mut enable);
@@ -227,7 +232,9 @@ impl State {
                 // A newly opened window can synchronously block its
                 // opener until the initial renderer resumes, even when
                 // the attachment did not report a paused debugger.
-                let resume = p["waitingForDebugger"] == true || info["openerId"].is_string();
+                let resume = self.engine.inspector()
+                    || p["waitingForDebugger"] == true
+                    || info["openerId"].is_string();
                 let deferred = self
                     .credentials
                     .get(&target.info.context)
@@ -237,7 +244,7 @@ impl State {
                 }
                 // Separate from Network.enable so a paused target can
                 // start before the browser allocates durable payloads.
-                if kind == "page" {
+                if !self.engine.inspector() && kind == "page" {
                     effects.push((
                         sid.clone(),
                         "Network.configureDurableMessages",
@@ -335,6 +342,9 @@ impl State {
                         effects.push(effect);
                         return effects;
                     }
+                    "Page.navigatedWithinDocument" if p["frameId"] == t.native => {
+                        t.info.url = field(p, "url")
+                    }
                     "Page.javascriptDialogOpening" => t.dialog = Some(p.clone()),
                     "Page.javascriptDialogClosed" => t.dialog = None,
                     "Page.fileChooserOpened" => {
@@ -347,6 +357,9 @@ impl State {
                         t.loader = frame["loaderId"].as_str().map(str::to_owned);
                         t.cache = Default::default();
                         t.info.url = field(frame, "url");
+                        if self.engine.inspector() {
+                            t.info.title.clear()
+                        }
                         if t.info.kind == "page"
                             && let Some(recorder) =
                                 self.scripts.iter_mut().find_map(|s| s.recorder(&t.info.id))

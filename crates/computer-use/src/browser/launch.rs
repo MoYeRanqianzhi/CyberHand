@@ -25,12 +25,87 @@ pub enum Engine {
     Chrome,
     #[serde(alias = "edge")]
     Msedge,
+    /// A Firefox build exposing the Juggler protocol.
+    Firefox,
+    /// The WebKit MiniBrowser or Windows WebKit inspector shell.
+    WebKit,
 }
 
 impl Engine {
+    /// Browser engine family used for protocol capabilities and traces.
+    pub fn family(self) -> &'static str {
+        match self {
+            Self::Firefox => "firefox",
+            Self::WebKit => "webkit",
+            Self::Chrome | Self::Msedge | Self::Chromium => "chromium",
+        }
+    }
+    pub(super) fn inspector(self) -> bool {
+        matches!(self, Self::Firefox | Self::WebKit)
+    }
+
+    // Use only an existing, versioned browser installation. Stock Firefox
+    // and arbitrary copies of Safari do not expose these inspector pipes.
+    fn inspector_executable(self, headed: bool) -> Result<PathBuf> {
+        #[cfg(windows)]
+        let _ = headed;
+        #[cfg(windows)]
+        let (cache, firefox, webkit) = (
+            env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            "firefox/firefox.exe",
+            "Playwright.exe",
+        );
+        #[cfg(target_os = "linux")]
+        let (cache, firefox, webkit) = (
+            env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))),
+            "firefox/firefox",
+            if headed {
+                "minibrowser-gtk/bin/MiniBrowser"
+            } else {
+                "minibrowser-wpe/bin/MiniBrowser"
+            },
+        );
+        let (prefix, relative) = if self == Self::Firefox {
+            ("firefox-", firefox)
+        } else {
+            ("webkit-", webkit)
+        };
+        let root = env::var_os("PLAYWRIGHT_BROWSERS_PATH")
+            .map(PathBuf::from)
+            .or_else(|| cache.map(|p| p.join("ms-playwright")));
+        root.filter(|root| root.is_absolute())
+            .and_then(|root| {
+                fs::read_dir(root)
+                    .ok()?
+                    .flatten()
+                    .filter_map(|entry| {
+                        let revision = entry
+                            .file_name()
+                            .to_str()?
+                            .strip_prefix(prefix)?
+                            .parse::<u32>()
+                            .ok()?;
+                        let path = entry.path().join(relative);
+                        path.is_file().then_some((revision, path))
+                    })
+                    .max_by_key(|(n, _)| *n)
+                    .map(|(_, path)| path)
+            })
+            .with_context(|| {
+                format!(
+                    "no installed {self:?} inspector build, provide an absolute executable path"
+                )
+            })
+    }
+
     /// Locate an installed target even in a standalone process with no
     /// PATH. Browser selection never downloads or installs an application.
     pub fn executable(self) -> Result<PathBuf> {
+        if self.inspector() {
+            return self.inspector_executable(false);
+        }
         #[cfg(windows)]
         let paths: Vec<_> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
             .into_iter()
@@ -45,6 +120,7 @@ impl Engine {
                     }
                     Self::Chrome => vec![chrome],
                     Self::Msedge => vec![edge],
+                    Self::Firefox | Self::WebKit => vec![],
                 }
             })
             .collect();
@@ -61,6 +137,7 @@ impl Engine {
                 ],
                 Self::Chrome => vec![chrome, "/opt/google/chrome/chrome".into()],
                 Self::Msedge => vec![edge, "/opt/microsoft/msedge/msedge".into()],
+                Self::Firefox | Self::WebKit => vec![],
             }
         };
         paths
@@ -87,10 +164,71 @@ pub struct Launch {
     pub extensions: Vec<PathBuf>,
 }
 
-pub(super) struct Process {
-    pub child: Child,
+pub(super) enum Leader {
+    Standard {
+        child: Box<Child>,
+        #[cfg(windows)]
+        _job: crate::windows_job::Group,
+    },
     #[cfg(windows)]
-    _job: crate::windows_job::Group,
+    Native {
+        process: std::os::windows::io::OwnedHandle,
+        _job: crate::windows_job::Group,
+    },
+}
+
+impl Leader {
+    pub(super) fn spawn(cmd: &mut Command) -> Result<Self> {
+        #[cfg(windows)]
+        crate::windows_job::prepare(cmd);
+        let child = cmd
+            .kill_on_drop(true)
+            .spawn()
+            .context("launching browser")?;
+        Ok(Self::Standard {
+            #[cfg(windows)]
+            _job: crate::windows_job::Group::attach(&child)
+                .context("tracking browser process tree")?,
+            child: Box::new(child),
+        })
+    }
+
+    pub(super) async fn wait(&mut self) -> Result<()> {
+        match self {
+            Self::Standard { child, .. } => {
+                child.wait().await?;
+            }
+            #[cfg(windows)]
+            Self::Native { process, .. } => {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::{
+                    Foundation::WAIT_OBJECT_0,
+                    System::Threading::{INFINITE, WaitForSingleObject},
+                };
+                let process = process.try_clone()?;
+                // SAFETY: the worker owns only a duplicate of the process
+                // handle. The job still drops if the outer wait is cancelled.
+                tokio::task::spawn_blocking(move || unsafe {
+                    if WaitForSingleObject(process.as_raw_handle(), INFINITE) == WAIT_OBJECT_0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                })
+                .await??;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) enum Endpoint {
+    WebSocket(String),
+    Pipe(super::pipe::Pipe),
+}
+
+pub(super) struct Process {
+    pub leader: Leader,
     _lock: File,
     pub(super) temporary: Option<TempDir>,
 }
@@ -142,10 +280,44 @@ pub(super) fn command(exe: &Path) -> Result<Command> {
     Ok(cmd)
 }
 
+// The bundled Linux MiniBrowser uses its own libraries and process
+// directory. Point the browser at those resources directly so launching
+// it never depends on a shell, dirname or readlink on PATH.
+#[cfg(target_os = "linux")]
+fn webkit_command(exe: &Path) -> Result<Command> {
+    ensure!(
+        exe.is_absolute() && exe.is_file(),
+        "expected an absolute WebKit executable path"
+    );
+    let Some(parent) = exe.parent() else {
+        bail!("missing WebKit directory")
+    };
+    let root = if parent.ends_with("bin") {
+        parent.parent().context("missing WebKit directory")?
+    } else {
+        parent
+    };
+    let bin = root.join("bin");
+    let lib = root.join("lib");
+    if !exe.ends_with("MiniBrowser") || !bin.join("MiniBrowser").is_file() || !lib.is_dir() {
+        return command(exe);
+    }
+    let mut cmd = command(&bin.join("MiniBrowser"))?;
+    cmd.env("WEBKIT_EXEC_PATH", bin)
+        .env("WEBKIT_INJECTED_BUNDLE_PATH", &lib)
+        .env("WEBKIT_INSPECTOR_RESOURCES_PATH", root.join("share"))
+        .env(
+            "LD_LIBRARY_PATH",
+            env::join_paths([lib, root.join("sys/lib")])?,
+        );
+    Ok(cmd)
+}
+
 impl Launch {
-    pub(super) async fn start(&self) -> Result<(Process, String)> {
+    pub(super) async fn start(&self) -> Result<(Process, Endpoint)> {
         let exe = match &self.executable {
             Some(exe) => exe.clone(),
+            None if self.browser.inspector() => self.browser.inspector_executable(self.headed)?,
             None => self.browser.executable()?,
         };
         let temporary = self
@@ -171,9 +343,68 @@ impl Launch {
             .open(dir.join("CyberHand.lock"))?;
         lock.try_lock()
             .context("browser profile in use by another controller")?;
+        #[cfg(target_os = "linux")]
+        let mut cmd = if self.browser == Engine::WebKit {
+            webkit_command(&exe)?
+        } else {
+            command(&exe)?
+        };
+        #[cfg(windows)]
+        let mut cmd = command(&exe)?;
+        if let Some(proxy) = &self.proxy {
+            let parsed = Url::parse(proxy)?;
+            ensure!(
+                matches!(parsed.scheme(), "http" | "https" | "socks4" | "socks5")
+                    && parsed.has_host()
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none(),
+                "invalid proxy URL"
+            );
+        }
+        if self.browser.inspector() {
+            ensure!(
+                self.extensions.is_empty() && !self.webmcp,
+                "extensions and WebMCP require Chromium"
+            );
+            if self.browser == Engine::Firefox {
+                cmd.args(["-no-remote", "-profile"])
+                    .arg(dir)
+                    .args(["-juggler-pipe", "-silent"]);
+                if !self.headed {
+                    cmd.arg("-headless");
+                }
+            } else {
+                // Without a starter page the shell has no default
+                // context backed by the selected profile directory.
+                cmd.arg("--inspector-pipe").arg(format!(
+                    "--user-data-dir={}",
+                    dir.to_str().context("browser profile must be UTF-8")?
+                ));
+                if !self.headed {
+                    cmd.arg("--headless");
+                }
+                if let Some(proxy) = &self.proxy {
+                    cmd.arg(format!(
+                        "--{}proxy={proxy}",
+                        if cfg!(windows) { "curl-" } else { "" }
+                    ));
+                }
+            }
+            if self.browser == Engine::WebKit {
+                cmd.arg("about:blank");
+            }
+            let (leader, pipe) = super::pipe::spawn(&mut cmd)?;
+            return Ok((
+                Process {
+                    leader,
+                    _lock: lock,
+                    temporary,
+                },
+                Endpoint::Pipe(pipe),
+            ));
+        }
         let endpoint = dir.join("DevToolsActivePort");
         let old = fs::read_to_string(&endpoint).ok();
-        let mut cmd = command(&exe)?;
         cmd.arg(format!(
             "--user-data-dir={}",
             dir.to_str().context("browser profile must be UTF-8")?
@@ -196,14 +427,6 @@ impl Launch {
             cmd.arg("--enable-features=WebMCP");
         }
         if let Some(proxy) = &self.proxy {
-            let parsed = Url::parse(proxy)?;
-            ensure!(
-                matches!(parsed.scheme(), "http" | "https" | "socks4" | "socks5")
-                    && parsed.has_host()
-                    && parsed.username().is_empty()
-                    && parsed.password().is_none(),
-                "invalid proxy URL"
-            );
             cmd.arg(format!("--proxy-server={proxy}"));
         }
         if !self.extensions.is_empty() {
@@ -222,24 +445,19 @@ impl Launch {
         // Only an explicitly launched browser belongs to the host.
         // Opening the extension approval UI in an existing user profile
         // uses an independent command and does not transfer ownership.
-        #[cfg(windows)]
-        crate::windows_job::prepare(&mut cmd);
-        let child = cmd
-            .arg("about:blank")
-            .kill_on_drop(true)
-            .spawn()
-            .context("launching browser")?;
         let mut process = Process {
-            #[cfg(windows)]
-            _job: crate::windows_job::Group::attach(&child)
-                .context("tracking browser process tree")?,
-            child,
+            leader: Leader::spawn(cmd.arg("about:blank"))?,
             _lock: lock,
             temporary,
         };
+        let child = match &mut process.leader {
+            Leader::Standard { child, .. } => child,
+            #[cfg(windows)]
+            _ => unreachable!(),
+        };
         let url = timeout(Duration::from_secs(20), async {
             loop {
-                if let Some(status) = process.child.try_wait()? {
+                if let Some(status) = child.try_wait()? {
                     bail!("browser exited before startup ({status}). Check whether the profile is already open");
                 }
                 // A persisted profile can contain a stale port. Only use
@@ -256,6 +474,6 @@ impl Launch {
                 sleep(Duration::from_millis(20)).await;
             }
         }).await.context("browser did not publish its debugging endpoint")??;
-        Ok((process, url))
+        Ok((process, Endpoint::WebSocket(url)))
     }
 }

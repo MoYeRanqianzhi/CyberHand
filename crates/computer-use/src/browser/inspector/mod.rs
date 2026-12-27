@@ -1,0 +1,312 @@
+//! Native inspector transports. Juggler addresses a page by session. The
+//! WebKit shell has a stable page proxy and a replaceable renderer behind
+//! it. A command is bound to the renderer that received it. A replacement
+//! never inherits an unresolved call, an object or an execution world.
+mod commands;
+mod events;
+mod runtime;
+
+use super::{Engine, Launch, pipe::Pipe, wire::Transport};
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot};
+
+pub(super) struct Inspector {
+    client: Client,
+    input: mpsc::Receiver<Result<Value>>,
+    work: FuturesUnordered<BoxFuture<'static, Value>>,
+    // Attachment effects arrive as a contiguous batch ending in resume.
+    // Keep only this batch ordered, leaving user calls concurrent.
+    startup: HashMap<String, oneshot::Receiver<()>>,
+}
+
+#[derive(Clone)]
+struct Client {
+    firefox: bool,
+    renderer: Option<String>,
+    proxy: Option<String>,
+    output: mpsc::Sender<Value>,
+    state: Arc<Mutex<State>>,
+}
+
+#[derive(Default)]
+struct State {
+    sequence: u64,
+    world_id: i64,
+    // The map belongs to a single private pipe, never to a process-wide
+    // registry. Small protocol IDs are routinely reused across browsers.
+    pages: HashMap<String, Page>,
+    pending: HashMap<u64, Pending>,
+    events: VecDeque<Value>,
+    contexts: std::collections::HashSet<String>,
+}
+
+struct Pending {
+    session: String,
+    renderer: String,
+    reply: oneshot::Sender<Result<Value>>,
+}
+
+#[derive(Default)]
+struct Page {
+    native: String,
+    context: String,
+    target: String,
+    opener: Option<String>,
+    root: String,
+    frames: BTreeMap<String, Value>,
+    worlds: BTreeMap<i64, World>,
+    objects: HashMap<String, (i64, String)>,
+    dialog: Option<String>,
+    paused: bool,
+    provisional: HashMap<String, Vec<Value>>,
+}
+
+#[derive(Clone)]
+struct World {
+    raw: Value,
+    frame: String,
+    name: String,
+}
+
+impl Page {
+    // The shared frame API names the top frame after its stable target.
+    // Preserve the native ID for the inverse translation when navigating.
+    fn frame(&self, raw: &str) -> String {
+        if raw == self.root {
+            self.native.clone()
+        } else {
+            raw.to_owned()
+        }
+    }
+    fn raw_frame(&self, key: &str) -> Result<&str> {
+        if key == self.native {
+            ensure!(!self.root.is_empty(), "frame has no active document");
+            Ok(&self.root)
+        } else {
+            self.frames
+                .get_key_value(key)
+                .map(|(k, _)| k.as_str())
+                .context("frame detached")
+        }
+    }
+    fn world(&self, frame: &str, name: &str) -> Result<i64> {
+        self.worlds
+            .iter()
+            .rev()
+            .find(|(_, w)| w.frame == frame && w.name == name)
+            .map(|(id, _)| *id)
+            .context("frame has no active document")
+    }
+    fn clear(&mut self) {
+        self.worlds.clear();
+        self.objects.clear();
+    }
+    fn remove_world(&mut self, id: i64) {
+        self.worlds.remove(&id);
+        self.objects.retain(|_, (world, _)| *world != id);
+    }
+}
+
+// A WebKit renderer message is wrapped in an acknowledged proxy command.
+// Both envelopes carry the same ID. A successful outer receipt never
+// resolves the inner call, but a failed delivery must reject it promptly.
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Browser,
+    Proxy(&'a str),
+    Renderer(&'a str, &'a str),
+}
+
+impl Inspector {
+    pub(super) fn new(pipe: Pipe, options: &Launch) -> Self {
+        Self {
+            client: Client {
+                firefox: options.browser == Engine::Firefox,
+                renderer: None,
+                proxy: options.proxy.clone(),
+                output: pipe.output,
+                state: Arc::default(),
+            },
+            input: pipe.input,
+            work: FuturesUnordered::new(),
+            startup: HashMap::new(),
+        }
+    }
+    fn enqueue(&mut self, command: Value) -> Result<()> {
+        ensure!(
+            self.work.len() < 1024,
+            "too many pending browser operations"
+        );
+        let mut client = self.client.clone();
+        let session = command["sessionId"].as_str().unwrap_or_default();
+        let method = command["method"].as_str().unwrap_or_default();
+        if !client.firefox && !session.is_empty() && method != "Inspector.provisional" {
+            client.renderer =
+                client.state(|s| s.pages.get(session).map(|page| page.target.clone()));
+        }
+        let before = self.startup.remove(session);
+        let after = if method == "Inspector.initialize"
+            || (before.is_some() && method != "Runtime.runIfWaitingForDebugger")
+        {
+            let (tx, rx) = oneshot::channel();
+            self.startup.insert(session.to_owned(), rx);
+            Some(tx)
+        } else {
+            None
+        };
+        self.work.push(Box::pin(async move {
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            let id = &command["id"];
+            let method = command["method"].as_str().unwrap_or_default();
+            let session = command["sessionId"].as_str().unwrap_or_default();
+            let result = client.command(session, method, &command["params"]).await;
+            drop(after);
+            match result {
+                Ok(result) => json!({"id":id,"result":result}),
+                Err(error) => json!({"id":id,"error":{"message":format!("{error:#}")}}),
+            }
+        }));
+        Ok(())
+    }
+}
+
+impl Transport for Inspector {
+    async fn receive(&mut self) -> Result<Option<Value>> {
+        loop {
+            if let Some(event) = self.client.state(|s| s.events.pop_front()) {
+                return Ok(Some(event));
+            }
+            // Poll native calls and events together. An outstanding eval,
+            // route or dialog must not hold up input from the same page.
+            tokio::select! {
+                biased;
+                Some(reply) = self.work.next(), if !self.work.is_empty() => {
+                    if !reply["id"].is_null() { return Ok(Some(reply)); }
+                    if let Some(error)=reply.get("error") { bail!("initializing browser target: {}",error["message"]) }
+                }
+                value = self.input.recv() => {
+                    let Some(value) = value else { return Ok(None) };
+                    let action = self.client.receive(value?)?;
+                    if let Some(action)=action { self.enqueue(action)? }
+                }
+            }
+        }
+    }
+    async fn send(&mut self, command: Value) -> Result<()> {
+        self.enqueue(command)
+    }
+    async fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+    async fn close(&mut self) {}
+}
+
+impl Client {
+    fn state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        f(&mut self.state.lock().unwrap())
+    }
+    fn page<T>(&self, sid: &str, f: impl FnOnce(&mut Page) -> Result<T>) -> Result<T> {
+        self.state(|s| {
+            let page = s.pages.get_mut(sid).context("browser tab closed")?;
+            // An async operation may yield while resolving a receiver.
+            // Never continue that operation in a replacement renderer.
+            ensure!(
+                self.renderer
+                    .as_ref()
+                    .is_none_or(|target| target == &page.target),
+                "Execution context was destroyed."
+            );
+            f(page)
+        })
+    }
+    async fn send(&self, scope: Scope<'_>, method: &str, params: Value) -> Result<Value> {
+        let (tx, rx) = oneshot::channel();
+        let (session, renderer) = match scope {
+            Scope::Browser => ("", ""),
+            Scope::Proxy(sid) => (sid, ""),
+            Scope::Renderer(sid, target) => (sid, target),
+        };
+        let (id, mut data) = self.state(|s| -> Result<_> {
+            s.sequence = s
+                .sequence
+                .checked_add(1)
+                .context("inspector sequence exhausted")?;
+            let id = s.sequence;
+            if s.pending.len() >= 1024 {
+                s.pending.retain(|_, p| !p.reply.is_closed());
+                ensure!(
+                    s.pending.len() < 1024,
+                    "too many pending inspector commands"
+                );
+            }
+            s.pending.insert(
+                id,
+                Pending {
+                    session: session.into(),
+                    renderer: renderer.into(),
+                    reply: tx,
+                },
+            );
+            Ok((id, json!({"id":id,"method":method,"params":params})))
+        })?;
+        if !session.is_empty() {
+            if self.firefox {
+                data["sessionId"] = json!(session)
+            } else {
+                if !renderer.is_empty() {
+                    data = json!({"id":id,"method":"Target.sendMessageToTarget","params":{
+                        "targetId":renderer,"message":serde_json::to_string(&data)?
+                    }});
+                }
+                data["pageProxyId"] = json!(session)
+            }
+        }
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            self.output
+                .send(data)
+                .await
+                .map_err(|_| anyhow::anyhow!("browser pipe closed"))?;
+            rx.await.context("inspector disconnected")?
+        })
+        .await;
+        self.state(|s| s.pending.remove(&id));
+        result
+            .context("inspector command timed out")?
+            .with_context(|| method.to_owned())
+    }
+    async fn root(&self, method: &str, params: Value) -> Result<Value> {
+        self.send(Scope::Browser, method, params).await
+    }
+    async fn proxy(&self, sid: &str, method: &str, params: Value) -> Result<Value> {
+        self.send(Scope::Proxy(sid), method, params).await
+    }
+    async fn render(&self, sid: &str, method: &str, params: Value) -> Result<Value> {
+        let target = self.page(sid, |p| Ok(p.target.clone()))?;
+        self.send(Scope::Renderer(sid, &target), method, params)
+            .await
+    }
+}
+
+fn fields(source: &Value, keys: &[&str]) -> Value {
+    let mut out = json!({});
+    for key in keys {
+        if let Some(value) = source.get(key) {
+            out[key] = value.clone()
+        }
+    }
+    out
+}
+fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v[key]
+        .as_str()
+        .with_context(|| format!("inspector message missing {key}"))
+}

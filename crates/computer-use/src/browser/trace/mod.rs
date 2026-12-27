@@ -105,7 +105,7 @@ impl Trace {
 }
 
 impl Chunk {
-    fn new(title: &str, since: u64, viewport: &Value) -> Self {
+    fn new(title: &str, since: u64, viewport: &Value, family: &str) -> Self {
         let mut c = Self {
             id: Uuid::new_v4(),
             start: Instant::now(),
@@ -123,7 +123,7 @@ impl Chunk {
         if viewport["width"].is_number() {
             options["viewport"] = viewport.clone()
         }
-        c.push(json!({"version":9,"type":"context-options","origin":"library","browserName":"chromium",
+        c.push(json!({"version":9,"type":"context-options","origin":"library","browserName":family,
             "platform":std::env::consts::OS,"wallTime":c.wall,"monotonicTime":0,"title":title,"sdkLanguage":"javascript",
             "testIdAttributeName":"data-testid","options":options}));
         c
@@ -550,7 +550,7 @@ impl Browser {
                 } else {
                     None
                 };
-                let mut c = Chunk::new(title, s.sequence, viewport);
+                let mut c = Chunk::new(title, s.sequence, viewport, s.engine.family());
                 if let Some(code) = &source {
                     c.source(code)
                 }
@@ -573,7 +573,7 @@ impl Browser {
             if action == "tracing-start-chunk" {
                 let title = label().unwrap_or(&trace.title);
                 ensure!(title.len() <= 4096, "trace title too long");
-                let mut c = Chunk::new(title, s.sequence, viewport);
+                let mut c = Chunk::new(title, s.sequence, viewport, s.engine.family());
                 if let Some(code) = &trace.source {
                     c.source(code)
                 }

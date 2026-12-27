@@ -291,6 +291,15 @@ impl Page<'_> {
                 if action == "reload" {
                     self.call("Page.reload", json!({"ignoreCache":p["ignoreCache"]==true}))
                         .await?;
+                } else if self.browser.inspector() {
+                    let method = if action == "go-back" {
+                        "Page.goBack"
+                    } else {
+                        "Page.goForward"
+                    };
+                    if self.call(method, json!({})).await?["success"] == false {
+                        return Ok(Value::Null);
+                    }
                 } else {
                     let history = self.call("Page.getNavigationHistory", json!({})).await?;
                     let current = history["currentIndex"]

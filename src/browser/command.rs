@@ -14,6 +14,8 @@ use std::{
 
 pub(crate) const HELP: &str = r##"Examples
   ch browser open https://example.org --browser=chrome
+  ch browser open --browser=firefox --executable=ABSOLUTE_PATH
+  ch browser open --browser=webkit
   ch browser -s work open --config=browser.json --persistent
   ch browser --controller research -s documents open --preset=reader
   ch browser -s work snapshot --depth=4 --boxes

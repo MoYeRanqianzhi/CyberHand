@@ -152,6 +152,10 @@ impl Invitation {
         data: Option<&Path>,
     ) -> Result<()> {
         ensure!(
+            !matches!(engine, Engine::Firefox | Engine::WebKit),
+            "browser extensions require Chromium"
+        );
+        ensure!(
             !profile.is_empty()
                 && !matches!(profile, "." | "..")
                 && !profile.contains(['/', '\\', ':'])

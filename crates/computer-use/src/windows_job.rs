@@ -41,15 +41,13 @@ pub struct Group {
 }
 
 impl Group {
-    /// Attach a child spawned immediately after [prepare] and resume it.
-    /// On failure the caller must drop the suspended child.
-    pub fn attach(child: &Child) -> Result<Self> {
-        let process = child.raw_handle().context("missing child handle")?;
-        let pid = child.id().context("missing child pid")?;
+    // The native pipe launcher assigns the job atomically via the
+    // process attribute list. The ordinary launcher assigns it while
+    // the leader is suspended. Both use the same lifetime contract.
+    pub(crate) fn create() -> Result<Self> {
         // The job has no name and its handle is not inheritable. Closing
         // the last handle on timeout, cancellation or host exit tears down
-        // all associated processes. The suspended leader has a separate
-        // kill-on-drop guard for errors before assignment succeeds.
+        // all associated processes.
         unsafe {
             let raw = CreateJobObjectW(null(), null());
             if raw.is_null() {
@@ -66,8 +64,27 @@ impl Group {
                 (&raw const info).cast(),
                 size_of_val(&info) as u32,
             ) == 0
-                || AssignProcessToJobObject(raw, process) == 0
             {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(job)
+        }
+    }
+
+    pub(crate) fn handle(&self) -> &OwnedHandle {
+        &self._job
+    }
+
+    /// Attach a child spawned immediately after [prepare] and resume it.
+    /// On failure the caller must drop the suspended child.
+    pub fn attach(child: &Child) -> Result<Self> {
+        let process = child.raw_handle().context("missing child handle")?;
+        let pid = child.id().context("missing child pid")?;
+        let job = Self::create()?;
+        // The suspended leader has a separate kill-on-drop guard for
+        // errors before assignment succeeds.
+        unsafe {
+            if AssignProcessToJobObject(job.handle().as_raw_handle(), process) == 0 {
                 return Err(io::Error::last_os_error().into());
             }
             // Tokio exposes only the process handle. At this point the

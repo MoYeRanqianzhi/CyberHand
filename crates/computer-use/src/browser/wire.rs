@@ -27,6 +27,51 @@ enum Work {
     Cleanup(Vec<Effect>),
 }
 
+// A transport returns one normalized message at a time. It may need to
+// service several native calls for one operation, while still delivering
+// unsolicited events (especially modal dialogs) to the shared pump.
+pub(super) trait Transport: Send + 'static {
+    fn receive(&mut self) -> impl Future<Output = Result<Option<Value>>> + Send;
+    fn send(&mut self, command: Value) -> impl Future<Output = Result<()>> + Send;
+    fn flush(&mut self) -> impl Future<Output = Result<()>> + Send;
+    fn close(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+impl<T> Transport for WebSocketStream<T>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    async fn receive(&mut self) -> Result<Option<Value>> {
+        while let Some(frame) = self.next().await {
+            match frame? {
+                Message::Text(text) => {
+                    return Ok(Some(
+                        serde_json::from_str(&text).context("invalid browser message")?,
+                    ));
+                }
+                Message::Close(_) => break,
+                Message::Ping(_) => SinkExt::flush(self).await?,
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+    async fn send(&mut self, command: Value) -> Result<()> {
+        let bytes = serde_json::to_string(&command)?;
+        if bytes.len() > 64 << 20 {
+            bail!("browser command exceeds 64 MiB")
+        }
+        self.feed(Message::Text(bytes.into())).await?;
+        Ok(())
+    }
+    async fn flush(&mut self) -> Result<()> {
+        Ok(SinkExt::flush(self).await?)
+    }
+    async fn close(&mut self) {
+        let _ = WebSocketStream::close(self, None).await;
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Wire {
     tx: mpsc::Sender<Work>,
@@ -57,6 +102,10 @@ impl Wire {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        Self::start(socket)
+    }
+
+    pub(super) fn start(socket: impl Transport) -> Self {
         let (tx, rx) = mpsc::channel(64);
         let (update, changed) = watch::channel(0);
         let state = Arc::new(Mutex::new(State::default()));
@@ -165,8 +214,8 @@ impl Wire {
     }
 }
 
-async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
-    mut socket: WebSocketStream<T>,
+async fn pump(
+    mut socket: impl Transport,
     mut rx: mpsc::Receiver<Work>,
     state: &Mutex<State>,
     update: &watch::Sender<u64>,
@@ -200,19 +249,12 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                 Some(Work::Cleanup(effects))=>commands.extend(effects.into_iter()
                     .map(|(session,method,params)|(message(&session,method,params),None,None))),
                 None => {
-                    let _ = socket.close(None).await;
+                    socket.close().await;
                     return Ok(());
                 }
             },
-            frame = socket.next() => {
-                let Some(frame) = frame else { return Ok(()) };
-                let text = match frame? {
-                    Message::Text(text) => text,
-                    Message::Close(_) => return Ok(()),
-                    Message::Ping(_) => { socket.flush().await?; continue }
-                    _ => continue,
-                };
-                let mut data: Value = serde_json::from_str(&text).context("invalid browser message")?;
+            frame = socket.receive() => {
+                let Some(mut data) = frame? else { return Ok(()) };
                 if let Some(id) = data["id"].as_u64() {
                     if let Some(session)=authenticators.remove(&id){
                         let effects=state.lock().unwrap().credential_reply(&session,&data);
@@ -269,7 +311,7 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
                         effects.splice(index..index,shared.inherited_scripts(&sid));
                     }
                     for ((session, method, params),script) in effects {
-                        if attaching && (script.is_some() || method=="Runtime.addBinding" || method=="Fetch.enable" || method=="Page.startScreencast" ||
+                        if attaching && (shared.engine.inspector() || script.is_some() || method=="Runtime.addBinding" || method=="Fetch.enable" || method=="Page.startScreencast" ||
                                 method.starts_with("Emulation.") || method=="Network.setExtraHTTPHeaders" || method=="Page.setBypassCSP")
                             && let Some(t)=shared.targets.iter_mut().find(|t| t.session==session && t.info.kind=="page"){
                             t.initializing+=1;
@@ -313,11 +355,7 @@ async fn pump<T: AsyncRead + AsyncWrite + Unpin>(
             sequence = sequence
                 .checked_add(1)
                 .context("browser sequence exhausted")?;
-            let bytes = serde_json::to_string(&command)?;
-            if bytes.len() > 64 << 20 {
-                bail!("browser command exceeds 64 MiB")
-            }
-            socket.feed(Message::Text(bytes.into())).await?;
+            socket.send(command).await?;
         }
         socket.flush().await?;
     }

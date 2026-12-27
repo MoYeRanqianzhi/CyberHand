@@ -135,7 +135,13 @@ impl Profile {
                 scope.push_str(preset);
             }
             let key = format!("{:x}", Sha256::digest(scope));
-            Some(home.join("browser/profiles").join(key))
+            // Preserve the existing Chromium path. Other engines have
+            // incompatible on-disk formats even for the same logical name.
+            let mut root = home.join("browser/profiles");
+            if browser.family() != "chromium" {
+                root.push(browser.family())
+            }
+            Some(root.join(key))
         } else {
             None
         };

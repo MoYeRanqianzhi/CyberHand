@@ -27,10 +27,12 @@ mod extension;
 mod handles;
 mod init;
 mod input;
+mod inspector;
 mod launch;
 mod locator;
 mod network;
 mod observe;
+mod pipe;
 mod realm;
 mod record;
 mod request;
@@ -107,10 +109,27 @@ pub struct Browser {
 
 impl Browser {
     pub async fn launch(options: Launch) -> Result<Self> {
-        let (process, url) = options.start().await?;
-        let mut browser = Self::connect_native(&url, true).await?;
+        let (process, endpoint) = options.start().await?;
+        let mut browser = match endpoint {
+            launch::Endpoint::WebSocket(url) => Self::connect_native(&url, true).await?,
+            launch::Endpoint::Pipe(pipe) => {
+                let wire = Wire::start(inspector::Inspector::new(pipe, &options));
+                wire.state(|s| s.engine = options.browser);
+                timeout(Duration::from_secs(20), Self::from_wire(wire, true))
+                    .await
+                    .context("browser inspector did not start. Check the engine and executable")??
+            }
+        };
+        browser.wire.state(|s| s.engine = options.browser);
         browser.process = Some(process);
         browser.init_downloads("").await?;
+        if browser.inspector() {
+            if browser.selected.is_empty() {
+                browser.new_page(None).await?;
+            } else {
+                browser.wait_initialized(&browser.selected).await?;
+            }
+        }
         Ok(browser)
     }
 
@@ -172,6 +191,15 @@ impl Browser {
             extension: None,
             download_dirs: BTreeMap::new(),
         })
+    }
+
+    /// Selected launch channel or the Chromium family for a CDP attachment.
+    pub fn engine(&self) -> Engine {
+        self.wire.state(|s| s.engine)
+    }
+
+    fn inspector(&self) -> bool {
+        self.engine().inspector()
     }
 
     pub fn id(&self) -> &str {
@@ -350,23 +378,7 @@ impl Browser {
         )
         .await
         .context("new page did not attach")??;
-        let result = timeout(
-            Duration::from_secs(10),
-            self.wire.wait(|s| {
-                let Some(t) = s.targets.iter().find(|t| t.info.id == id) else {
-                    return Some(Err(anyhow::anyhow!("page closed during initialization")));
-                };
-                if let Some(issue) = &t.initialization_error {
-                    return Some(Err(anyhow::anyhow!("{issue}")));
-                }
-                (t.initializing == 0).then_some(Ok(()))
-            }),
-        )
-        .await
-        .context("browser context initialization timed out")
-        .and_then(|v| v)
-        .and_then(|v| v);
-        let result = match result {
+        let result = match self.wait_initialized(&id).await {
             Ok(()) => Box::pin(self.page(Some(&id))?.seed_pending_session()).await,
             Err(error) => Err(error),
         };
@@ -377,6 +389,24 @@ impl Browser {
         }
         self.selected = id.clone();
         Ok(id)
+    }
+
+    async fn wait_initialized(&self, id: &str) -> Result<()> {
+        timeout(
+            Duration::from_secs(10),
+            self.wire.wait(|s| {
+                let Some(t) = s.targets.iter().find(|t| t.info.id == id) else {
+                    return Some(Err(anyhow::anyhow!("page closed during initialization")));
+                };
+                if let Some(issue) = &t.initialization_error {
+                    return Some(Err(anyhow::anyhow!("{issue}")));
+                }
+                (t.initializing == 0 && (!s.engine.inspector() || t.worlds.contains_key(&t.native)))
+                    .then_some(Ok(()))
+            }),
+        )
+        .await
+        .context("browser context initialization timed out")??
     }
 
     pub async fn close_page(&mut self, id: &str) -> Result<()> {
@@ -409,7 +439,7 @@ impl Browser {
                 self.wire.call("", "Browser.close", json!({})),
             )
             .await;
-            timeout(Duration::from_secs(10), process.child.wait())
+            timeout(Duration::from_secs(10), process.leader.wait())
                 .await
                 .context("browser did not exit")??;
         } else {
@@ -515,6 +545,16 @@ impl Page<'_> {
                     let Some(t) = s.find(&self.top) else {
                         return Some(Err(anyhow::anyhow!("page closed during navigation")));
                     };
+                    if let Some((_, event)) = s.history.iter().rev().find(|(_, event)| {
+                        event["sessionId"] == self.top
+                            && event["method"] == "Page.navigationFailed"
+                            && event["params"]["loaderId"] == loader
+                    }) {
+                        return Some(Err(anyhow::anyhow!(
+                            "navigation failed: {}",
+                            event["params"]["errorText"]
+                        )));
+                    }
                     let frame = result["frameId"].as_str().unwrap_or(&t.native);
                     let reached = match until {
                         "commit" => s

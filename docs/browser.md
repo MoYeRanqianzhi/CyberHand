@@ -1,6 +1,6 @@
 # 浏览器自动化
 
-CyberHand 用 Rust 直接连接浏览器。CLI、Harness、脚本和 MCP 使用同一个浏览器内核。需要本机已安装的浏览器，无需额外的 Node.js 或 Playwright 驱动。当前可以启动 Chromium、Chrome 和 Edge。内置脚本支持部分 Playwright 写法，尚未覆盖整个 Playwright API。
+CyberHand 用 Rust 直接连接浏览器。CLI、Harness、脚本和 MCP 使用同一个浏览器内核。需要本机已安装的浏览器，无需额外的 Node.js 或 Playwright 驱动。可以启动 Chromium、Chrome、Edge，以及提供 Juggler 的 Firefox 和提供检查器管道的 WebKit。内置脚本支持部分 Playwright 写法，尚未覆盖整个 Playwright API。
 
 ## 第一次操作
 
@@ -15,6 +15,21 @@ ch browser close
 ```
 
 `snapshot` 给出可操作的引用。下一步可以直接 `click 引用`，也可以传 CSS、XPath 或角色定位器。页面变化后，传 `snapshot --since=快照ID` 查看差异。发生超时或引用失效时先重新观察，避免重复提交表单。
+
+## Firefox 与 WebKit
+
+`--browser=firefox` 和 `--browser=webkit` 使用目标浏览器的原生检查器。可指定 `--executable` 绝对路径，也可复用本机已有的 Playwright 浏览器缓存。自动查找按 `PLAYWRIGHT_BROWSERS_PATH` 或系统默认缓存位置选择已安装的最高修订号。普通 Firefox 和 Safari 不提供这里使用的协议。CyberHand 不会下载浏览器。
+
+```sh
+ch browser -s fox open --browser=firefox "data:text/html,<button>Apply</button>"
+ch browser -s fox click button
+ch browser -s fox close
+ch browser -s kit open --browser=webkit "data:text/html,<title>Kit</title>"
+ch browser -s kit title
+ch browser -s kit close
+```
+
+两个引擎使用独立管道，支持启动、导航、上下文、标签、页面求值、定位和输入、截图。扩展、CDP 接入、实验性 WebMCP、虚拟认证器和代码覆盖率需要 Chromium。不同引擎的自动持久目录独立，手动指定的资料目录必须与浏览器兼容，且同时只能由一个控制者打开。
 
 ## 多个控制者和浏览器
 

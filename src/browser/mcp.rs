@@ -560,6 +560,8 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
             (
                 k.to_owned(),
                 match (spec.0, k) {
+                    ("open","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]}),
+                    ("attach","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge"]}),
                     ("credentials", "operation") => json!({"type":"string","enum":["install","create","get","delete"]}),
                     ("clock", "operation") => json!({"type":"string","enum":["install","pauseAt","resume","setFixedTime","setSystemTime","runFor","fastForward","status","reset"]}),
                     ("clock", "time" | "ticks") => json!({"type":["number","string"]}),
@@ -606,6 +608,11 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
             _ => v.is_string(),
         };
         ensure!(valid, "invalid type for {k}");
+        if k == "browser"
+            && let Some(values) = prop["enum"].as_array()
+        {
+            ensure!(values.contains(v), "unsupported browser for {name}");
+        }
     }
     for key in spec.2.split_whitespace() {
         ensure!(obj.contains_key(key), "missing {key}");

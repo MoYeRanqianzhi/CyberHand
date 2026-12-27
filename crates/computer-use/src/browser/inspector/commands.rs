@@ -1,0 +1,493 @@
+//! Browser, page and trusted input calls. A command without an inspector
+//! equivalent fails at the boundary with the precise operation name.
+use super::{Client, Scope, fields, text};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use url::Url;
+
+impl Client {
+    async fn enable(&self) -> Result<Value> {
+        if !self.firefox {
+            return self.root("Playwright.enable", json!({})).await;
+        }
+        self.root("Browser.enable", json!({"attachToDefaultContext":true}))
+            .await?;
+        if let Some(proxy) = &self.proxy {
+            let proxy = Url::parse(proxy)?;
+            let scheme = if proxy.scheme() == "socks5" {
+                "socks"
+            } else {
+                proxy.scheme()
+            };
+            let port = proxy
+                .port_or_known_default()
+                .or_else(|| scheme.starts_with("socks").then_some(1080))
+                .context("proxy port required")?;
+            self.root(
+                "Browser.setBrowserProxy",
+                json!({"type":scheme,"host":proxy.host_str(),"port":port,"bypass":[]}),
+            )
+            .await?;
+        }
+        Ok(json!({}))
+    }
+
+    async fn webkit_target(&self, sid: &str, target: &str, provisional: bool) -> Result<()> {
+        let scope = Scope::Renderer(sid, target);
+        self.send(scope, "Page.enable", json!({})).await?;
+        let tree = self.send(scope, "Page.getResourceTree", json!({})).await?;
+        if !provisional {
+            self.state(|s| s.tree(sid, &tree["frameTree"]))?;
+        } else {
+            self.page(sid, |page| {
+                let messages = page.provisional.get_mut(target).context("provisional page closed")?;
+                messages.insert(0, json!({"method":"Page.frameNavigated","params":{"frame":tree["frameTree"]["frame"]}}));
+                Ok(())
+            })?;
+        }
+        for (method, params) in [
+            ("Runtime.enable", json!({})),
+            ("Page.createUserWorld", json!({"name":"CyberHand"})),
+            ("Console.enable", json!({})),
+            ("Network.enable", json!({})),
+            (
+                "Page.setInterceptFileChooserDialog",
+                json!({"enabled":true}),
+            ),
+        ] {
+            self.send(scope, method, params).await?;
+        }
+        Ok(())
+    }
+
+    async fn initialize(&self, sid: &str) -> Result<Value> {
+        if self.firefox {
+            // A named script materializes a separate realm on every
+            // frame, independent of page changes to the JS prototypes.
+            self.render(
+                sid,
+                "Page.setInitScripts",
+                json!({"scripts":[{"script":"void 0","worldName":"CyberHand"}]}),
+            )
+            .await?;
+            self.render(
+                sid,
+                "Page.setInterceptFileChooserDialog",
+                json!({"enabled":true}),
+            )
+            .await?;
+        } else {
+            self.proxy(sid, "Dialog.enable", json!({})).await?;
+            let target = self.page(sid, |p| Ok(p.target.clone()))?;
+            self.webkit_target(sid, &target, false).await?;
+        }
+        Ok(json!({}))
+    }
+
+    async fn command_root(&self, method: &str, p: &Value) -> Result<Value> {
+        let ff = self.firefox;
+        let mut options = fields(p, &["browserContextId"]);
+        if options["browserContextId"] == "" {
+            options = json!({})
+        }
+        match method {
+            "Browser.getVersion" => {
+                let data = self
+                    .root(
+                        if ff {
+                            "Browser.getInfo"
+                        } else {
+                            "Playwright.getInfo"
+                        },
+                        json!({}),
+                    )
+                    .await?;
+                Ok(
+                    json!({"product":data["version"].as_str().unwrap_or("WebKit"),"userAgent":data["userAgent"]}),
+                )
+            }
+            "Target.setAutoAttach" => self.enable().await,
+            "Target.createBrowserContext" => {
+                let data = if ff {
+                    self.root(
+                        "Browser.createBrowserContext",
+                        json!({"removeOnDetach":true}),
+                    )
+                    .await?
+                } else {
+                    if let Some(proxy) = &self.proxy {
+                        options["proxyServer"] = json!(proxy)
+                    }
+                    self.root("Playwright.createContext", options).await?
+                };
+                let id = text(&data, "browserContextId")?;
+                self.state(|s| s.contexts.insert(id.to_owned()));
+                Ok(data)
+            }
+            "Target.disposeBrowserContext" => {
+                let result = self
+                    .root(
+                        if ff {
+                            "Browser.removeBrowserContext"
+                        } else {
+                            "Playwright.deleteContext"
+                        },
+                        options,
+                    )
+                    .await?;
+                self.state(|s| {
+                    s.contexts
+                        .remove(p["browserContextId"].as_str().unwrap_or_default())
+                });
+                Ok(result)
+            }
+            "Target.createTarget" => {
+                ensure!(p["url"] == "about:blank", "new pages must start blank");
+                if p["background"] == true {
+                    options["background"] = json!(true)
+                }
+                let data = self
+                    .root(
+                        if ff {
+                            "Browser.newPage"
+                        } else {
+                            "Playwright.createPage"
+                        },
+                        options,
+                    )
+                    .await?;
+                Ok(json!({"targetId":data[if ff{"targetId"}else{"pageProxyId"}]}))
+            }
+            "Target.getTargetInfo" => {
+                let (id, context) = self
+                    .state(|s| {
+                        s.pages
+                            .values()
+                            .find(|page| p["targetId"] == page.native)
+                            .map(|page| (page.native.clone(), page.context.clone()))
+                    })
+                    .context("browser tab closed")?;
+                Ok(json!({"targetInfo":{"type":"page","targetId":id,"browserContextId":context}}))
+            }
+            "Target.closeTarget" => {
+                if ff {
+                    let sid = self
+                        .state(|s| {
+                            s.pages
+                                .iter()
+                                .find(|(_, page)| p["targetId"] == page.native)
+                                .map(|(sid, _)| sid.clone())
+                        })
+                        .context("browser tab closed")?;
+                    self.render(&sid, "Page.close", json!({})).await
+                } else {
+                    self.root("Playwright.closePage", json!({"pageProxyId":p["targetId"]}))
+                        .await
+                }
+            }
+            "Browser.close" => {
+                self.root(
+                    if ff {
+                        "Browser.close"
+                    } else {
+                        "Playwright.close"
+                    },
+                    json!({}),
+                )
+                .await
+            }
+            "Browser.setDownloadBehavior" => {
+                if ff {
+                    let mut downloads =
+                        json!({"behavior":if p["behavior"]=="deny"{"cancel"}else{"saveToDisk"}});
+                    if let Some(path) = p.get("downloadPath") {
+                        downloads["downloadsDir"] = path.clone()
+                    }
+                    options["downloadOptions"] = downloads;
+                    self.root("Browser.setDownloadOptions", options).await
+                } else {
+                    options["behavior"] = json!(if p["behavior"] == "deny" {
+                        "deny"
+                    } else {
+                        "allow"
+                    });
+                    if let Some(path) = p.get("downloadPath") {
+                        options["downloadPath"] = path.clone()
+                    }
+                    self.root("Playwright.setDownloadBehavior", options).await
+                }
+            }
+            "Browser.cancelDownload" => {
+                self.root(
+                    if ff {
+                        "Browser.cancelDownload"
+                    } else {
+                        "Playwright.cancelDownload"
+                    },
+                    json!({"uuid":p["guid"]}),
+                )
+                .await
+            }
+            "Storage.getCookies" => {
+                self.root(
+                    if ff {
+                        "Browser.getCookies"
+                    } else {
+                        "Playwright.getAllCookies"
+                    },
+                    options,
+                )
+                .await
+            }
+            "Storage.clearCookies" => {
+                self.root(
+                    if ff {
+                        "Browser.clearCookies"
+                    } else {
+                        "Playwright.deleteAllCookies"
+                    },
+                    options,
+                )
+                .await
+            }
+            "Storage.setCookies" => {
+                options["cookies"] = p["cookies"].clone();
+                self.root(
+                    if ff {
+                        "Browser.setCookies"
+                    } else {
+                        "Playwright.setCookies"
+                    },
+                    options,
+                )
+                .await
+            }
+            _ => bail!(
+                "{} does not support {method}",
+                if ff { "Firefox" } else { "WebKit" }
+            ),
+        }
+    }
+
+    pub(super) async fn command(&self, sid: &str, method: &str, p: &Value) -> Result<Value> {
+        if sid.is_empty() {
+            return self.command_root(method, p).await;
+        }
+        let ff = self.firefox;
+        match method {
+            "Inspector.initialize" => self.initialize(sid).await,
+            "Inspector.provisional" => {
+                let target = text(p, "targetId")?;
+                if let Err(error) = self.webkit_target(sid, target, true).await {
+                    if !self.state(|s| s.pages.get(sid).is_some_and(|page| page.provisional.contains_key(target))) {
+                        return Ok(json!({}));
+                    }
+                    return Err(error);
+                }
+                if p["isPaused"] == true {
+                    self.proxy(sid, "Target.resume", json!({"targetId":target})).await?;
+                }
+                Ok(json!({}))
+            }
+            "Runtime.runIfWaitingForDebugger" => {
+                let (target, paused) = self.page(sid, |page| Ok((page.target.clone(), std::mem::take(&mut page.paused))))?;
+                if paused {
+                    return self.proxy(sid, "Target.resume", json!({"targetId":target})).await;
+                }
+                Ok(json!({}))
+            }
+            "Page.getFrameTree" => self.page(sid, |page| {
+                let mut tree = json!({"frame":page.frames.get(&page.root).context("frame has no active document")?});
+                let mut stack = vec![(&mut tree, 0)];
+                while let Some((node, depth)) = stack.pop() {
+                    ensure!(depth < 128, "invalid frame tree");
+                    let children = page
+                        .frames
+                        .values()
+                        .filter(|f| f["parentId"] == node["frame"]["id"])
+                        .map(|frame| json!({"frame":frame}))
+                        .collect::<Vec<_>>();
+                    if !children.is_empty() {
+                        node["childFrames"] = Value::Array(children);
+                        stack.extend(node["childFrames"].as_array_mut().unwrap().iter_mut().map(|c| (c, depth + 1)));
+                    }
+                }
+                Ok(json!({"frameTree":tree}))
+            }),
+            "Page.navigate" => {
+                let (id, raw) = self.page(sid, |page| {
+                    let frame = p["frameId"].as_str().unwrap_or(&page.native);
+                    Ok((frame.to_owned(), page.raw_frame(frame)?.to_owned()))
+                })?;
+                if ff {
+                    let data = self.render(sid, "Page.navigate", json!({"url":p["url"],"frameId":raw})).await?;
+                    Ok(json!({"frameId":id,"loaderId":data["navigationId"]}))
+                } else {
+                    let mut options = json!({"pageProxyId":sid,"url":p["url"]});
+                    if p["frameId"].is_string() {
+                        options["frameId"] = json!(raw)
+                    }
+                    let data = self.root("Playwright.navigate", options).await?;
+                    Ok(json!({"frameId":id,"loaderId":data["loaderId"]}))
+                }
+            }
+            "Page.goBack" | "Page.goForward" => {
+                let options = if ff { json!({"frameId":self.page(sid,|page|Ok(page.root.clone()))?}) } else { json!({}) };
+                self.render(sid, method, options).await
+            }
+            "Page.reload" => self.render(sid, method, if ff { json!({}) } else { p.clone() }).await,
+            "Page.bringToFront" => {
+                if ff {
+                    return self.render(sid, method, json!({})).await;
+                }
+                let target = self.page(sid, |page| Ok(page.target.clone()))?;
+                self.proxy(sid, "Target.activate", json!({"targetId":target})).await
+            }
+            "Page.handleJavaScriptDialog" => {
+                if ff {
+                    let mut params = p.clone();
+                    params["dialogId"] = json!(self.page(sid, |page| page.dialog.clone().context("dialog closed"))?);
+                    self.render(sid, "Page.handleDialog", params).await
+                } else {
+                    self.proxy(sid, "Dialog.handleJavaScriptDialog", p.clone()).await
+                }
+            }
+            "Page.captureScreenshot" => {
+                let mut clip = fields(&p["clip"], &["x", "y", "width", "height"]);
+                let css = p["clip"]["scale"].as_f64().is_some_and(|scale| scale != 1.);
+                if ff {
+                    let mut options = json!({"clip":clip,"omitDeviceScaleFactor":css,"mimeType":format!("image/{}",text(p,"format")?)});
+                    if p["quality"].is_number() {
+                        options["quality"] = p["quality"].clone()
+                    }
+                    return self.render(sid, "Page.screenshot", options).await;
+                }
+                for key in ["x", "y", "width", "height"] {
+                    clip[key] = json!(clip[key].as_f64().context("invalid clip")?.round() as i64)
+                }
+                clip["coordinateSystem"] = json!("Page");
+                clip["omitDeviceScaleFactor"] = json!(css);
+                clip["format"] = p["format"].clone();
+                if p["quality"].is_number() {
+                    clip["quality"] = p["quality"].clone()
+                }
+                let data = self.render(sid, "Page.snapshotRect", clip).await?;
+                let (_, bytes) = text(&data, "dataURL")?.split_once(',').context("invalid screenshot")?;
+                Ok(json!({"data":bytes}))
+            }
+            "Input.insertText" => self.render(sid, "Page.insertText", p.clone()).await,
+            "Input.dispatchKeyEvent" => {
+                if ff {
+                    let mut params = fields(p, &["key", "code", "location", "text"]);
+                    params["keyCode"] = p["windowsVirtualKeyCode"].clone();
+                    params["repeat"] = json!(p["autoRepeat"] == true);
+                    params["type"] = json!(if p["type"] == "keyUp" { "keyup" } else { "keydown" });
+                    self.render(sid, "Page.dispatchKeyEvent", params).await
+                } else {
+                    let mut params = p.clone();
+                    params.as_object_mut().unwrap().remove("location");
+                    if params["type"] == "rawKeyDown" {
+                        params["type"] = json!("keyDown")
+                    }
+                    self.proxy(sid, method, params).await
+                }
+            }
+            "Input.dispatchTouchEvent" | "Input.dispatchMouseEvent" => self.pointer(sid, method, p).await,
+            "Emulation.setDeviceMetricsOverride" => {
+                if ff {
+                    self.render(
+                        sid,
+                        "Page.setViewportSize",
+                        json!({"viewportSize":fields(p,&["width","height"]),
+                        "screenSize":{"width":p["screenWidth"],"height":p["screenHeight"]},"deviceScaleFactor":p["deviceScaleFactor"],"isMobile":p["mobile"]}),
+                    )
+                    .await
+                } else {
+                    let mut options = fields(p, &["width", "height", "deviceScaleFactor"]);
+                    options["fixedLayout"] = p["mobile"].clone();
+                    self.proxy(sid, method, options).await?;
+                    self.render(sid, "Page.setScreenSizeOverride", json!({"width":p["screenWidth"],"height":p["screenHeight"]})).await
+                }
+            }
+            "Emulation.setTouchEmulationEnabled" => {
+                if ff {
+                    let mut params = self.context(sid)?;
+                    params["hasTouch"] = p["enabled"].clone();
+                    self.root("Browser.setTouchOverride", params).await
+                } else {
+                    self.render(sid, "Page.setTouchEmulationEnabled", p.clone()).await
+                }
+            }
+            _ => self.runtime(sid, method, p).await,
+        }
+    }
+    fn context(&self, sid: &str) -> Result<Value> {
+        self.page(sid, |page| {
+            Ok(if page.context.is_empty() {
+                json!({})
+            } else {
+                json!({"browserContextId":page.context})
+            })
+        })
+    }
+    async fn pointer(&self, sid: &str, method: &str, p: &Value) -> Result<Value> {
+        let mut params = p.clone();
+        let ff = self.firefox;
+        let modifiers = p["modifiers"].as_u64().unwrap_or_default();
+        // Juggler uses Alt, Control, Shift, Meta bits. WebKit uses
+        // Shift, Control, Alt, Meta in that order.
+        let bits = if ff { [1, 2, 8, 4] } else { [4, 2, 8, 1] };
+        params["modifiers"] = json!(
+            bits.into_iter()
+                .enumerate()
+                .filter(|(n, _)| modifiers & (1 << n) != 0)
+                .map(|(_, v)| v)
+                .sum::<u32>()
+        );
+        if method == "Input.dispatchTouchEvent" {
+            return if ff {
+                self.render(sid, "Page.dispatchTouchEvent", params).await
+            } else {
+                self.proxy(sid, method, params).await
+            };
+        }
+        for axis in ["x", "y"] {
+            params[axis] = json!(
+                p[axis]
+                    .as_f64()
+                    .context("invalid pointer position")?
+                    .round() as i64
+            )
+        }
+        if p["type"] == "mouseWheel" {
+            let mut params = fields(&params, &["x", "y", "modifiers", "deltaX", "deltaY"]);
+            return if ff {
+                params["deltaZ"] = json!(0);
+                self.render(sid, "Page.dispatchWheelEvent", params).await
+            } else {
+                self.proxy(sid, "Input.dispatchWheelEvent", params).await
+            };
+        }
+        let kind = match text(p, "type")? {
+            "mouseMoved" => "move",
+            "mousePressed" => "down",
+            "mouseReleased" => "up",
+            _ => bail!("unknown mouse event"),
+        };
+        if ff {
+            params["type"] = json!(format!("mouse{kind}"));
+            params["button"] = json!(match p["button"].as_str() {
+                Some("middle") => 1,
+                Some("right") => 2,
+                Some("back") => 3,
+                Some("forward") => 4,
+                _ => 0,
+            });
+            params["buttons"] = json!(p["buttons"].as_u64().unwrap_or_default());
+            self.render(sid, "Page.dispatchMouseEvent", params).await
+        } else {
+            params["type"] = json!(kind);
+            self.proxy(sid, method, params).await
+        }
+    }
+}
