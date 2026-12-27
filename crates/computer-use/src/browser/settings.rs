@@ -254,13 +254,18 @@ impl Browser {
                 s.journal.forget(&t.info.id);
             }
         });
+        if self.inspector() {
+            self.wait_initialized(&id).await?;
+        }
         let page = self.page(Some(&id))?;
         let Some(origin) = origin else {
             return Ok((doc, page));
         };
-        page.call("Page.enable", json!({})).await?;
-        page.call("Page.setLifecycleEventsEnabled", json!({"enabled":true}))
-            .await?;
+        if !self.inspector() {
+            page.call("Page.enable", json!({})).await?;
+            page.call("Page.setLifecycleEventsEnabled", json!({"enabled":true}))
+                .await?;
+        }
         page.call("Network.setBypassServiceWorker", json!({"bypass":true}))
             .await?;
         page.call("Network.setCacheDisabled", json!({"cacheDisabled":true}))
@@ -271,9 +276,14 @@ impl Browser {
         )
         .await?;
         page.goto(&format!("{origin}/")).await?;
+        let result = page.call("Runtime.callFunctionOn",json!({
+            "executionContextId":page.world(false).await?,"returnByValue":true,
+            "functionDeclaration":r#"(origin,id)=>location.origin===origin && document.querySelector('meta[name="cyberhand-storage"]')?.content===id"#,
+            "arguments":[{"value":origin},{"value":id}]
+        })).await?;
         ensure!(
-            page.evaluate("location.origin").await? == origin,
-            "storage document has an unexpected origin"
+            super::value(result)? == true,
+            "the storage document was not served by the local interceptor"
         );
         Ok((doc, page))
     }
@@ -595,6 +605,13 @@ impl Page<'_> {
         super::value(self.call("Runtime.callFunctionOn", params).await?)
     }
 
+    // WebKit exposes getDirectory() in nonpersistent contexts, but
+    // rejects every access. Only the profile-backed default context has
+    // an origin file system. Do not mistake unrelated I/O errors for it.
+    fn origin_files_available(&self) -> Result<bool> {
+        Ok(self.browser.engine() != super::Engine::WebKit || self.context_id()?.is_empty())
+    }
+
     async fn opfs(
         &self,
         origin: &str,
@@ -602,6 +619,9 @@ impl Page<'_> {
         bytes: usize,
         entries: usize,
     ) -> Result<Value> {
+        if !self.origin_files_available()? {
+            return Ok(json!([]));
+        }
         let params = json!({"executionContextId":self.world(false).await?,"returnByValue":true,"awaitPromise":true,
             "functionDeclaration":include_str!("opfs.js"),"arguments":[{"value":origin},{"value":restore},{"value":{"bytes":bytes,"entries":entries}}]});
         super::value(self.call("Runtime.callFunctionOn", params).await?)
@@ -656,6 +676,37 @@ impl Page<'_> {
         Ok(())
     }
 
+    // Inspectors without Storage.clearDataForOrigin can still clear
+    // these stores in the isolated world of this exact origin. Keep the
+    // browser's other contexts, service workers and permissions intact.
+    async fn clear_origin(&self, origin: &str) -> Result<()> {
+        let params = json!({"executionContextId":self.world(false).await?,"returnByValue":true,"awaitPromise":true,
+            "functionDeclaration":r#"async (origin,files)=>{
+                if (location.origin!==origin) throw Error("Storage origin changed")
+                for(const {name} of await indexedDB.databases()){
+                    await new Promise((ok,no)=>{
+                        const drop=indexedDB.deleteDatabase(name)
+                        drop.onsuccess=ok
+                        drop.onerror=()=>no(drop.error)
+                        drop.onblocked=()=>no(Error("Close open database connections before replacing storage"))
+                    })
+                }
+                if(files && navigator.storage?.getDirectory){
+                    const root=await navigator.storage.getDirectory()
+                    const keys=root.keys()
+                    while(true){
+                        const entry=await keys.next()
+                        if(entry.done)break
+                        await root.removeEntry(entry.value,{recursive:true})
+                    }
+                }
+                localStorage.clear()
+                sessionStorage.clear()
+            }"#,"arguments":[{"value":origin},{"value":self.origin_files_available()?}]});
+        super::value(self.call("Runtime.callFunctionOn", params).await?)?;
+        Ok(())
+    }
+
     async fn restore(&self, state: &Value, replace: bool) -> Result<()> {
         ensure!(
             self.browser.extension.is_none(),
@@ -664,6 +715,14 @@ impl Page<'_> {
         let snapshot: StorageState =
             serde_json::from_value(state.clone()).context("invalid browser storage state")?;
         snapshot.validate()?;
+        ensure!(
+            self.origin_files_available()?
+                || !snapshot
+                    .origins
+                    .iter()
+                    .any(|o| o.opfs.as_ref().is_some_and(|entries| !entries.is_empty())),
+            "private WebKit contexts do not support origin files"
+        );
         if self.browser.inspector() {
             for row in &snapshot.cookies {
                 super::inspector::cookie(row, self.browser.engine() == super::Engine::Firefox)?;
@@ -702,12 +761,24 @@ impl Page<'_> {
             // Send each command to a page in this partition. Using the
             // browser root would clear a different context's live data.
             for origin in &visited {
-                self.call(
-                    "Storage.clearDataForOrigin",
-                    json!({"origin":origin,
-                    "storageTypes":"local_storage,indexeddb,file_systems"}),
-                )
-                .await?;
+                if self.browser.inspector() {
+                    if let Some(page) = pages.get(origin) {
+                        page.clear_origin(origin).await?;
+                    } else {
+                        let (_doc, page) = self
+                            .browser
+                            .storage_document(&context, Some(origin))
+                            .await?;
+                        page.clear_origin(origin).await?;
+                    }
+                } else {
+                    self.call(
+                        "Storage.clearDataForOrigin",
+                        json!({"origin":origin,
+                        "storageTypes":"local_storage,indexeddb,file_systems"}),
+                    )
+                    .await?;
+                }
             }
             self.context_command("Storage.clearCookies", json!({}))
                 .await?;

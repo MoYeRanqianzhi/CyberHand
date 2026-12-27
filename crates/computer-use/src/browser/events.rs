@@ -1,6 +1,7 @@
 //! Renderer identities have three different lifetimes. A browser target
 //! survives navigation, a debugger session ends on revocation, and a DOM
 //! reference belongs to a document. Never address a new owner by tab index.
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -323,11 +324,17 @@ impl State {
                         return effects;
                     }
                     "Fetch.requestPaused" if t.storage_document => {
+                        // Verify the actual response with a per-attachment
+                        // marker before reading or restoring any origin.
+                        let html = format!(
+                            r#"<!doctype html><meta name="cyberhand-storage" content="{}"><link rel="icon" href="data:,">"#,
+                            t.info.id
+                        );
                         effects.push((session.to_owned(),"Fetch.fulfillRequest",json!({
                             "requestId":p["requestId"],"responseCode":200,
                             "responseHeaders":[{"name":"Content-Type","value":"text/html"},{"name":"Cache-Control","value":"no-store"},
-                                {"name":"Content-Security-Policy","value":"default-src 'none'"}],
-                            "body":"PCFkb2N0eXBlIGh0bWw+"
+                                {"name":"Content-Security-Policy","value":"default-src 'none'; img-src data:"}],
+                            "body":STANDARD.encode(html)
                         })));
                         return effects;
                     }

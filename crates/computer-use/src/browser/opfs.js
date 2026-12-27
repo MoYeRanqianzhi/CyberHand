@@ -30,7 +30,13 @@ async (origin, entries, remaining) => {
     }
     async function visit(folder,prefix,depth){
         if(depth>64)throw Error("Origin file tree is too deep")
-        for await(const [name,handle] of folder.entries()){
+        // Firefox isolated realms can call next() even when a wrapped
+        // iterator does not expose the realm's Symbol.asyncIterator.
+        const items=folder.entries()
+        while(true){
+            const entry=await items.next()
+            if(entry.done)break
+            const [name,handle]=entry.value
             const path=prefix+name
             if(path.length>4096 || output.length>=remaining.entries)throw Error("Too many origin file entries")
             if(handle.kind==="directory"){

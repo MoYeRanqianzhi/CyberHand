@@ -268,6 +268,26 @@ impl Client {
                 ))?);
                 self.render(sid, method, options).await
             }
+            "Network.setBypassServiceWorker" if p["bypass"] == true => {
+                // Hidden pages must not inherit any application scripts.
+                // Firefox exposes a bypass flag on the interception call.
+                // WebKit must keep interception online to serve local data.
+                if ff {
+                    self.render(
+                        sid,
+                        "Page.setInitScripts",
+                        json!({"scripts":[{"script":"void 0","worldName":"CyberHand"}]}),
+                    )
+                    .await?;
+                } else {
+                    self.render(sid, "Page.setBootstrapScript", json!({}))
+                        .await?;
+                }
+                self.page(sid, |page| {
+                    page.network.bypass = true;
+                    Ok(json!({}))
+                })
+            }
             "Network.setCacheDisabled" => {
                 if ff {
                     self.render(sid, "Page.setCacheDisabled", p.clone()).await
@@ -301,7 +321,7 @@ impl Client {
                         page.network.bypass,
                     ))
                 })?;
-                if active != enabled {
+                if active != enabled || (ff && enabled && bypass) {
                     if ff {
                         self.render(
                             sid,

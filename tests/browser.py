@@ -84,6 +84,18 @@ class Page(BaseHTTPRequestHandler):
         if self.path.startswith("/echo") and self.headers.get("Upgrade", "").lower() == "websocket":
             self.echo_socket()
             return
+        if self.path == "/storage-worker.js":
+            # If a private storage navigation reaches a Service Worker,
+            # this independent fetch makes that visible at the server.
+            self.send_response(200)
+            self.send_header("Content-Type","application/javascript")
+            self.end_headers()
+            self.wfile.write(b"""self.addEventListener("install",e=>e.waitUntil(self.skipWaiting()))
+                self.addEventListener("activate",e=>e.waitUntil(self.clients.claim()))
+                self.addEventListener("fetch",e=>{
+                    if(new URL(e.request.url).pathname==="/")e.respondWith(fetch("/unexpected-storage-fetch"))
+                })""")
+            return
         if self.path == "/protected":
             # Never include an incoming Authorization field in the response.
             local = self.headers["Host"].startswith("127.0.0.1:")
@@ -922,6 +934,61 @@ def check_coverage(cli, root, first):
     print("Coverage counts, CSS ranges, navigation, tabs and script cleanup passed.")
 
 
+def check_storage_copy(cli, tab, engine):
+    """Visit an origin with an active worker, then export it with no live page."""
+    hits = len(Page.visits)
+    state = cli("run-code", r"""async page=>{
+        const origin=await page.evaluate(()=>location.origin)
+        const seed={cookies:[{url:origin+"/",name:"test",value:"one"}],
+            origins:[{origin,localStorage:[{name:"token",value:"source"}]}]}
+        const ctx=await browser.newContext({storageState:seed})
+        const before=await ctx.storageState()
+        const p=await ctx.newPage(origin+"/first")
+        const data=await p.evaluate(()=>[first[1],document.cookie])
+        await p.evaluate(async()=>{
+            await navigator.serviceWorker.register("/storage-worker.js")
+            await navigator.serviceWorker.ready
+            const r=indexedDB.open("fixture",1)
+            r.onupgradeneeded=()=>r.result.createObjectStore("cache").put({n:1},"key")
+            await new Promise((yes,no)=>{r.onsuccess=yes;r.onerror=no})
+            r.result.close()
+        })
+        await p.close()
+        const opts={indexedDB:true,opfs:true}
+        const state=await ctx.storageState(opts)
+        const clone=await browser.newContext({storageState:state})
+        const q=await clone.newPage(origin+"/first")
+        const info=await q.evaluate(async()=>[first[1],(await indexedDB.databases()).map(o=>o.name)])
+        await ctx.setStorageState({cookies:[],origins:[]})
+        const cleared=await ctx.storageState(opts)
+        const intact=await clone.storageState(opts)
+        let rejected=false
+        try {
+            const files=[{type:"directory",path:"folder"}]
+            await clone.setStorageState({cookies:[],origins:[{origin,localStorage:[],opfs:files}]})
+        }catch(e){
+            if(!String(e).includes("private WebKit contexts"))throw e
+            rejected=true
+        }
+        const remaining=await clone.storageState(opts)
+        await clone.close()
+        await ctx.close()
+        return [before.origins,data,info,state.origins,cleared,intact.origins,rejected,remaining.origins]
+    }""")["result"]
+    before,data,info,original,cleared,copy,rejected,remaining=state
+    assert before[0]["localStorage"]==[{"name":"token","value":"source"}],state
+    assert data==["source","test=one"] and info==["source",["fixture"]],state
+    assert original==copy and cleared=={"cookies":[],"origins":[]},state
+    assert rejected==(engine=="webkit"),state
+    if rejected:
+        assert remaining==original,state
+    else:
+        assert remaining[0]["opfs"]==[{"type":"directory","path":"folder"}],state
+    assert not {"/","/unexpected-storage-fetch"}.intersection(Page.visits[hits:]),Page.visits[hits:]
+    cli("tab-select",tab)
+    print("Closed origins, Service Worker isolation and independent login copies passed.")
+
+
 def check_context_cookies(cli, engine):
     """Observe the browser jar, the document and the Rust client separately."""
     result=cli("run-code", r"""async page=>{
@@ -1249,6 +1316,7 @@ def check(folder, binary, server, engine=None):
             check_download_stream(cli, root, a["tab"])
             check_network(cli, origin)
             check_context_cookies(cli, engine)
+            check_storage_copy(cli, a["tab"], engine)
             return
         standalone=cli("""
             const api=await request.newContext({baseURL:args.origin,extraHTTPHeaders:{"x-context":"api"}})
@@ -1303,6 +1371,7 @@ def check(folder, binary, server, engine=None):
         assert cli("eval", "window.first")["result"] == [877, None]
         check_network(cli, origin)
         check_context_cookies(cli, engine)
+        check_storage_copy(cli, a["tab"], engine)
         api = cli("run-code", """async page=>{
             const api=page.request
             const ctx=page.context()
