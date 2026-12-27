@@ -13,6 +13,7 @@
 //! # Ok(()) }
 //! ```
 mod actions;
+mod download;
 mod events;
 mod extension;
 mod input;
@@ -26,6 +27,7 @@ mod webmcp;
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};
+pub use download::Download;
 pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};
 pub use launch::{Engine, Launch};
@@ -69,6 +71,7 @@ pub struct Browser {
     contexts: BTreeMap<String, String>,
     product: String,
     extension: Option<Extension>,
+    download_dirs: BTreeMap<String, tempfile::TempDir>,
 }
 
 impl Browser {
@@ -76,6 +79,7 @@ impl Browser {
         let (process, url) = options.start().await?;
         let mut browser = Self::connect(&url).await?;
         browser.process = Some(process);
+        browser.init_downloads("").await?;
         Ok(browser)
     }
 
@@ -122,6 +126,7 @@ impl Browser {
             contexts: BTreeMap::new(),
             product: version["product"].as_str().unwrap_or_default().to_owned(),
             extension: None,
+            download_dirs: BTreeMap::new(),
         })
     }
 
@@ -209,6 +214,14 @@ impl Browser {
             .as_str()
             .context("no new browser context")?
             .to_owned();
+        if let Err(e) = self.init_downloads(&id).await {
+            self.wire.release(
+                "",
+                "Target.disposeBrowserContext",
+                json!({"browserContextId":id}),
+            );
+            return Err(e);
+        }
         self.contexts.insert(name.into(), id.clone());
         Ok(id)
     }
@@ -222,6 +235,8 @@ impl Browser {
                 json!({"browserContextId":id}),
             )
             .await?;
+        self.wire.state(|s| s.forget_downloads(id));
+        self.download_dirs.remove(id);
         self.contexts.remove(name);
         Ok(())
     }

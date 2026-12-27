@@ -42,6 +42,21 @@ const TOOLS: &[Spec] = &[
         "browser extension",
     ),
     ("sessions", "List this conversation's browsers", "", ""),
+    ("downloads", "List this tab's private downloads", "", ""),
+    ("download", "Wait for a download to finish", "id", ""),
+    (
+        "download_save",
+        "Save a completed download within the browser workspace",
+        "id filename",
+        "",
+    ),
+    ("download_cancel", "Cancel a transfer in progress", "id", ""),
+    (
+        "download_delete",
+        "Discard a private downloaded copy",
+        "id",
+        "",
+    ),
     (
         "close",
         "Close this browser or disconnect from an approved extension",

@@ -211,6 +211,7 @@ impl Profile {
             "javaScriptEnabled",
             "bypassCSP",
             "storageState",
+            "acceptDownloads",
         ] {
             if let Some(value) = option(key) {
                 context[key] = value.clone();
@@ -246,6 +247,7 @@ impl Profile {
         }
         for key in [
             "isMobile",
+            "acceptDownloads",
             "hasTouch",
             "offline",
             "javaScriptEnabled",
@@ -284,6 +286,7 @@ impl Profile {
             "timezoneId",
             "colorScheme",
             "offline",
+            "acceptDownloads",
         ] {
             if let Some(value) = self.context.get(key) {
                 description[key] = value.clone();
@@ -303,6 +306,9 @@ impl Profile {
     pub async fn apply(&self, browser: &mut Browser, initial: bool) -> Result<()> {
         let ctx = &self.context;
         let mut operations = Vec::new();
+        if initial && let Some(enabled) = ctx.get("acceptDownloads") {
+            operations.push(json!({"action":"accept-downloads","enabled":enabled}));
+        }
         if let Some(view) = ctx.get("viewport").filter(|v| !v.is_null()) {
             operations.push(json!({"action":"resize","width":view["width"],"height":view["height"],"deviceScaleFactor":ctx["deviceScaleFactor"],
                 "isMobile":ctx["isMobile"],"hasTouch":ctx["hasTouch"],"screen":ctx["screen"]}));

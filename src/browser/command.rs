@@ -40,6 +40,7 @@ Observation  snapshot [TARGET] [--since=ID]  find TEXT [--regex]  read TARGET
 Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              fill TARGET TEXT  clear TARGET  select TARGET VALUE  drag FROM TO
              upload PATH... [--target=SELECTOR]  drop TARGET --path=FILE
+             downloads  download ID  download-save ID FILE  download-cancel ID  download-delete ID
              dialog  dialog-accept [TEXT]  dialog-dismiss  highlight  hide-highlight
              press KEY  keydown KEY  keyup KEY  type TEXT  insert-text TEXT
              mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
@@ -209,6 +210,8 @@ fn positionals(action: &str) -> &'static [&'static str] {
         "console" => &["level"],
         "requests" => &["filter"],
         "video-chapter" => &["title"],
+        "download" | "download-cancel" | "download-delete" => &["id"],
+        "download-save" => &["id", "filename"],
         "extension" => &["directory"],
         "call" => &["json"],
         "fill-form" => &["fields"],
@@ -245,6 +248,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 key,
                 "help"
                     | "isolated"
+                    | "acceptDownloads"
                     | "headed"
                     | "webmcp"
                     | "persistent"

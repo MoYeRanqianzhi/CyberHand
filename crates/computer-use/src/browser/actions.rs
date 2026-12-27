@@ -446,6 +446,13 @@ impl Page<'_> {
                 }
             }
             "screenshot" | "pdf" => return self.capture(action, p).await,
+            "downloads" | "download" | "download-save" | "download-cancel" | "download-delete" => {
+                return self.download(action, p).await;
+            }
+            "accept-downloads" => {
+                self.accept_downloads(p["enabled"].as_bool().context("expected enabled")?)
+                    .await?
+            }
             "webmcp-list" | "webmcp-call" => return self.webmcp(action, p).await,
             "har-save" | "har-start" | "har-stop" => return self.har(action, p).await,
             "route" | "route-from-har" | "route-list" | "unroute" | "set-http-credentials" => {

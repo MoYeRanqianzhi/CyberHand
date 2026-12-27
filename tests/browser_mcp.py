@@ -85,6 +85,25 @@ def exercise(binary, root, origin, *options):
         browser("file_upload")
         assert browser("evaluate", function="()=>window.cancelled")["result"] is True
         browser("file_upload", fail=True)
+        browser("evaluate", function="""()=>{const a=document.createElement('a');
+            a.href='/bytes';a.download='../remote.bin';a.click()}""")
+        for _ in range(50):
+            downloads = browser("downloads")["result"]
+            if downloads:
+                break
+            time.sleep(.05)
+        assert len(downloads) == 1, downloads
+        handle = downloads[0]["id"]
+        assert browser("download", id=handle)["result"]["state"] == "completed"
+        browser("download", "b", id=handle, fail=True)
+        assert not (root / "remote.bin").exists()
+        browser("download_save", id=handle, filename="../remote.bin", fail=True)
+        allowed = "--browser-root" in options
+        browser("download_save", id=handle, filename="approved.bin", fail=not allowed)
+        if allowed:
+            assert (root / "workspace" / "approved.bin").read_bytes() == bytes(range(256))
+        browser("download_delete", id=handle)
+        browser("download", id=handle, fail=True)
         assert browser("take_screenshot").startswith(b"\x89PNG")
         browser("take_screenshot", filename="../escape.png", fail=True)
         if "--browser-root" in options:

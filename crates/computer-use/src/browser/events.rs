@@ -49,6 +49,7 @@ pub(super) struct State {
     pub targets: Vec<Target>,
     pub sequence: u64,
     pub traffic: super::network::Traffic,
+    pub downloads: Vec<super::download::Item>,
     // A short rolling journal supports waits registered immediately before
     // an action, including popups whose event precedes the action receipt.
     pub history: VecDeque<(u64, Value)>,
@@ -83,6 +84,9 @@ impl State {
         let field = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_owned();
         self.sequence += 1;
         match method {
+            "Browser.downloadWillBegin" | "Browser.downloadProgress" => {
+                return self.download_event(method, p);
+            }
             "Target.attachedToTarget" => {
                 let kind = field(info, "type");
                 let sid = field(p, "sessionId");

@@ -39,6 +39,19 @@ class Page(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(bytes(range(256)))
             return
+        if self.path == "/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", "attachment; filename=stream.bin")
+            self.send_header("Content-Length", str(2 << 20))
+            self.end_headers()
+            try:
+                for _ in range(128):
+                    self.wfile.write(bytes(16384))
+                    time.sleep(.08)
+            except ConnectionError:
+                pass
+            return
         if self.path == "/headers":
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -137,6 +150,29 @@ def check(folder, binary, server):
             throw new Error("interrupt")
         }""", fail=True)
         assert cli("wait-for-function", "()=>window.up", "--timeout=1500")["result"]
+        first = cli("tab-new", "/first", "--isolated-context=transfers")["tab"]
+        assert first != a["tab"]
+        for endpoint in ["/bytes", "/stream"]:
+            cli("eval", f"""(()=>{{const link=document.createElement('a');
+               link.href='{endpoint}';link.download='duplicate.bin';link.click()}})()""")
+            for _ in range(40):
+                matches = [d for d in cli("downloads")["result"] if d["url"].endswith(endpoint)]
+                if matches:
+                    break
+                time.sleep(.05)
+            assert len(matches) == 1, matches
+            item = matches[0]["id"]
+            cli("download", item, "--tab="+a["tab"], fail=True)
+            if endpoint == "/stream":
+                cli("download-cancel", item)
+                assert cli("download", item, "--timeout=4000")["result"]["state"] == "canceled"
+            else:
+                cli("download-save", item, "copy.bin")
+                assert (root / "copy.bin").read_bytes() == bytes(range(256))
+        cli("context-close", "transfers")
+        cli("tab-select", a["tab"])
+        assert cli("downloads")["result"] == []
+        print("Private download, byte copy, tab isolation and cancellation passed.")
         cli("requests", "--clear")
         cli("console", "--clear")
         cli("eval", "console.warn('test', 43)")
