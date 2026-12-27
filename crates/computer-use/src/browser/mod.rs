@@ -49,6 +49,7 @@ mod session;
 mod settings;
 mod snapshot;
 mod trace;
+mod upload;
 mod video;
 mod webmcp;
 mod wire;
@@ -89,6 +90,7 @@ pub use snapshot::{Snapshot, SnapshotOptions};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::timeout;
 pub use trace::api::ApiTracing;
+pub use upload::file_content_type;
 use url::Url;
 use uuid::Uuid;
 pub use video::{RecordedVideo, VideoOptions, VideoSize};
@@ -271,6 +273,11 @@ impl Browser {
     /// Whether this connection owns the browser process and its initial profile.
     pub fn owned(&self) -> bool {
         self.process.is_some()
+    }
+    /// Whether native browser commands can use files from this host.
+    /// The extension still enforces its own per-connection file grants.
+    pub fn is_local(&self) -> bool {
+        self.extension.is_some() || self.wire.state(|s| s.owned || s.local_files)
     }
     /// The browser's original User-Agent, independent of context settings.
     /// A remote adapter may omit it.

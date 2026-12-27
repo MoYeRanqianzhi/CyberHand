@@ -73,6 +73,9 @@ pub(super) struct State {
     // contexts allocated on their own connection. The extension and
     // inspector transports already constrain the stream at its source.
     pub cdp_default: Option<String>,
+    // A socket on localhost can still be a forward to another machine.
+    // Only the host can opt an attached browser into native file paths.
+    pub local_files: bool,
     pub cdp_contexts: std::collections::HashSet<String>,
     pub sessions: super::session::Sessions,
     pub owned: bool,

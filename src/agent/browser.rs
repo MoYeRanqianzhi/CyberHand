@@ -101,41 +101,9 @@ fn route_file(root: &Path, access: FileAccess, name: &str, opts: &mut Value) -> 
             .as_object()
             .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case("content-type")))
     {
-        let path = Path::new(name);
-        let ext = path
-            .extension()
-            .and_then(|v| v.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let mime = match ext.as_str() {
-            "html" | "htm" => "text/html",
-            "txt" | "log" => "text/plain",
-            "csv" => "text/csv",
-            "md" => "text/markdown",
-            "css" => "text/css",
-            "js" | "mjs" | "cjs" => "text/javascript",
-            "json" | "map" => "application/json",
-            "webmanifest" => "application/manifest+json",
-            "wasm" => "application/wasm",
-            "xml" => "application/xml",
-            "svg" => "image/svg+xml",
-            "ico" => "image/x-icon",
-            "avif" => "image/avif",
-            "bmp" => "image/bmp",
-            "pdf" => "application/pdf",
-            "gz" => "application/gzip",
-            "zip" => "application/zip",
-            "woff" => "font/woff",
-            "woff2" => "font/woff2",
-            "ttf" => "font/ttf",
-            "otf" => "font/otf",
-            "vtt" => "text/vtt",
-            _ => match super::Part::file_mime(path, None) {
-                "text/plain" => "application/octet-stream",
-                media => media,
-            },
-        };
-        opts["contentType"] = json!(mime);
+        opts["contentType"] = json!(cyberhand_computer_use::browser::file_content_type(
+            Path::new(name)
+        ));
     }
     Ok(())
 }

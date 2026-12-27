@@ -239,7 +239,12 @@ pub(super) async fn attach(
                     default_data(engine)?
                 };
                 let url = debugging_address(root).await?;
-                return Browser::connect_over_cdp(&url, CdpOptions { headers, timeout }).await;
+                let options = CdpOptions {
+                    headers,
+                    timeout,
+                    is_local: profile.is_local.unwrap_or(true),
+                };
+                return Browser::connect_over_cdp(&url, options).await;
             }
             if p.get("extension").is_none() {
                 extension = Extension::Playwright
@@ -263,7 +268,12 @@ pub(super) async fn attach(
             }
         } else {
             ensure!(trusted, "a debugger URL must be supplied by the host");
-            return Browser::connect_over_cdp(&raw, CdpOptions { headers, timeout }).await;
+            let options = CdpOptions {
+                headers,
+                timeout,
+                is_local: profile.is_local.unwrap_or(false),
+            };
+            return Browser::connect_over_cdp(&raw, options).await;
         }
     } else if engine == Engine::Chromium {
         engine = Engine::Chrome;

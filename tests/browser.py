@@ -3915,6 +3915,48 @@ def check_cdp_sessions(cli, origin):
     print("Independent CDP sessions, events, frames, timeout, abort, pending calls and disposal passed.")
 
 
+def check_cdp_files(cli, root):
+    # More than two CDP blocks, including every non-text byte. The
+    # remote transfer and native path must appear as the same files.
+    raw=bytes(range(256))*3201
+    (root/"multi.bin").write_bytes(raw)
+    (root/"empty.txt").write_bytes(b"")
+    for local in (False,True):
+        result=cli("run-code",r"""async (p,local)=>{
+            const b=await chromium.connectOverCDP({preset:"local",noDefaults:true,isLocal:local})
+            try{
+                const ctx=await b.newContext()
+                const page=await ctx.newPage()
+                await page.setContent('<input type=file multiple><button>Target</button>')
+                await page.evaluate(()=>{
+                    const zone=document.querySelector("button")
+                    zone.ondragover=e=>e.preventDefault()
+                    zone.ondrop=e=>{window.drop=[...e.dataTransfer.files].map(x=>[x.name,x.size])}
+                })
+                const field=page.locator("input")
+                await field.setInputFiles(["multi.bin","empty.txt"])
+                const check=()=>field.evaluate(async node=>{
+                    const [first,second]=node.files
+                    const bytes=new Uint8Array(await first.arrayBuffer())
+                    return [first.name,first.size,bytes.every((n,i)=>n===(i%256)),second.name,second.type,second.size]
+                })
+                const initial=await check()
+                let blocked=false
+                try{await field.setInputFiles(["empty.txt","../blocked.bin"])}catch{blocked=true}
+                const after=await check()
+                await page.locator("button").drop({files:"multi.bin"})
+                const drop=await page.evaluate(()=>window.drop)
+                await field.setInputFiles([])
+                const left=await field.evaluate(node=>node.files.length)
+                await ctx.close()
+                return [initial,after,blocked,drop,left]
+            }finally{await b.close()}
+        }""","--browser-root=.","--arg="+json.dumps(local))["result"]
+        expected=["multi.bin",len(raw),True,"empty.txt","text/plain",0]
+        assert result==[expected,expected,True,[["multi.bin",len(raw)]],0],(local,result)
+    print("Remote CDP byte transfer, local paths, empty files, drop and denied replacement passed.")
+
+
 def check_cdp(cli, root, origin):
     """Use only the private test browser's published debugger endpoint."""
     (root/"home").mkdir(exist_ok=True)
@@ -3965,6 +4007,7 @@ def check_cdp(cli, root, origin):
         assert len(denials)==6 and all(key in message for key,message in zip(
             ["cdpEndpoint","cdpEndpoint","configured CDP header","Chromium","host preset","host preset"],denials)),denials
         assert cli("-s","source","eval","window.count")["result"]==3
+        check_cdp_files(cli,root)
         # A performance trace can include all renderers, even with an
         # explicit page argument. Never expose another controller's data.
         isolation=cli("-s","source","run-code",r"""async p=>{

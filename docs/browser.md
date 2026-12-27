@@ -286,6 +286,8 @@ try {
 
 `noDefaults: true` 跳过对默认上下文和它后续新标签的预设设置，新建的隔离上下文仍继承预设。接入时不会重定向现有浏览器的下载目录。启动或接入时指定 `slowMo` 或 `--slow-mo=300`，可以在输入和导航操作结束后增加相应毫秒数的观察时间。
 
+通过 HTTP 或 WebSocket 接入时，默认把上传和拖放的文件按块传给浏览器。单次合计上限 64 MiB，只支持普通文件。浏览器和 CyberHand 确实能访问相同路径时，用 `isLocal: true` 或 `--is-local` 直接交给浏览器读取。从本机资料目录接入默认使用本地路径。连接到本机端口也可能经过远程转发，请按实际的文件系统选择。脚本文件仍需工作区授权。
+
 ### 独立 CDP 会话
 
 用 `context.newCDPSession(page)` 订阅原生 Chromium 事件。参数也可为主框架或单独运行在其他进程的 iframe。与父框架共用进程的 iframe 没有独立会话。使用 `browser.newBrowserCDPSession()` 获取版本或订阅当前连接可见的目标。扩展、Firefox 和 WebKit 不提供这个接口。

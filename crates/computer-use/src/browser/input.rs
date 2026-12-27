@@ -307,7 +307,8 @@ impl Page<'_> {
         };
         // Clearing must also remove File objects created in the renderer.
         // A native empty path list can leave those objects untouched.
-        if !drop && !paths.is_empty() {
+        let local = self.browser.is_local();
+        if !drop && !paths.is_empty() && local {
             self.call(
                 "DOM.setFileInputFiles",
                 json!({"backendNodeId":backend,"files":paths}),
@@ -325,7 +326,9 @@ impl Page<'_> {
                 json!({"value":p["data"]}),
                 json!({"value":payloads}),
             ];
-            if !paths.is_empty() {
+            if !paths.is_empty() && !local {
+                args.push(Box::pin(self.remote_files(world, &group, paths)).await?);
+            } else if !paths.is_empty() {
                 // Let the browser obtain MIME, modification time and bytes.
                 // A detached file input avoids injecting a path into the
                 // document or sending the payload over the protocol twice.

@@ -21,12 +21,16 @@ use url::Url;
 pub struct CdpOptions {
     pub headers: BTreeMap<String, String>,
     pub timeout: Duration,
+    /// The browser and the embedding host share a filesystem. When
+    /// false, file uploads send bytes and never disclose host paths.
+    pub is_local: bool,
 }
 impl Default for CdpOptions {
     fn default() -> Self {
         Self {
             headers: BTreeMap::new(),
             timeout: Duration::from_secs(30),
+            is_local: false,
         }
     }
 }
@@ -138,7 +142,9 @@ impl Browser {
             if matches!(url.scheme(), "http" | "https") {
                 url = discover(url, &headers).await?;
             }
-            Self::handshake(url, headers, false).await
+            let browser = Self::handshake(url, headers, false).await?;
+            browser.wire.state(|s| s.local_files = options.is_local);
+            Ok(browser)
         };
         if options.timeout.is_zero() {
             task.await
@@ -307,6 +313,7 @@ mod tests {
         let opts = CdpOptions {
             headers: BTreeMap::from([("X-Fixture".into(), "ok".into())]),
             timeout: Duration::from_secs(3),
+            ..Default::default()
         };
         let client = Browser::connect_over_cdp(
             &format!("http://{address}/prefix/?client=lab"),

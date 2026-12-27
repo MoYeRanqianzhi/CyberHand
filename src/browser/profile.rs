@@ -13,6 +13,7 @@ pub(super) struct Profile {
     pub launch: Launch,
     pub connection: super::connection::Connection,
     pub no_defaults: bool,
+    pub is_local: Option<bool>,
     pub slow_mo: std::time::Duration,
     pub idle_timeout: u64,
     pub name: Option<String>,
@@ -395,6 +396,10 @@ impl Profile {
         let profile = Self {
             launch,
             no_defaults: p["action"] == "attach" && find("noDefaults") == Some(&Value::Bool(true)),
+            is_local: find("isLocal")
+                .or_else(|| defaults["browser"].get("isLocal"))
+                .map(|v| v.as_bool().context("isLocal must be a boolean"))
+                .transpose()?,
             slow_mo: std::time::Duration::from_secs_f64(slow_mo / 1000.0),
             connection: if p["action"] == "attach" {
                 super::connection::Connection::configured(defaults)?
