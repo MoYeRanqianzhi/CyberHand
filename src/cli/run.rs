@@ -58,6 +58,9 @@ pub(super) struct Args {
     /// Select the same browser controller as browser --controller.
     #[arg(long)]
     browser_controller: Option<String>,
+    /// Permit browser file operations inside an existing directory.
+    #[arg(long, value_name = "DIRECTORY")]
+    browser_root: Option<PathBuf>,
     /// Default browser name, independent of the desktop session.
     #[arg(long)]
     browser_session: Option<String>,
@@ -122,7 +125,8 @@ impl Args {
         let mut browser = ScriptClient::for_session(
             &json!({"session":self.browser_session,"browserId":self.browser_id}),
             Controller::cli(self.browser_controller.as_deref())?,
-        );
+            self.browser_root.take(),
+        )?;
         // Initial web automation must also work on a headless machine.
         // Acquire the desktop listener only once input actually needs it.
         let first = loop {

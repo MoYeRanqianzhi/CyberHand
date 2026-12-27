@@ -5,7 +5,10 @@ use super::{Access, Controller, Pool, review::Panels};
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_computer_use::ipc::LocalListener;
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     task::{JoinSet, LocalSet},
@@ -82,7 +85,7 @@ pub(crate) async fn call(home: &Path, p: Value, owner: &Controller) -> Result<Va
         }
         return Ok(json!({"sessions":[]}));
     };
-    request(&mut pipe, p, Access::Direct, owner).await
+    request(&mut pipe, p, Access::Direct, owner, None).await
 }
 
 async fn request(
@@ -90,10 +93,11 @@ async fn request(
     p: Value,
     access: Access,
     owner: &Controller,
+    root: Option<&Path>,
 ) -> Result<Value> {
     let review = access == Access::Direct && p["action"] == "show";
     let interactive = p.get("_site").is_some() || review;
-    let mut envelope = json!({"owner":owner,"direct":access==Access::Direct});
+    let mut envelope = json!({"owner":owner,"direct":access==Access::Direct,"root":root});
     envelope["request"] = p;
     timeout(Duration::from_secs(10), send(pipe, &envelope, REQUEST)).await??;
     let mut response = if interactive {
@@ -117,19 +121,21 @@ async fn request(
 /// Ctrl+C or an interpreter error between calls) releases held input.
 pub(crate) struct ScriptClient {
     owner: Controller,
+    root: Option<PathBuf>,
     pipe: Option<Box<dyn Channel>>,
     pub session: Option<String>,
     pub browser_id: Option<String>,
 }
 
 impl ScriptClient {
-    pub fn for_session(p: &Value, owner: Controller) -> Self {
-        Self {
+    pub fn for_session(p: &Value, owner: Controller, root: Option<PathBuf>) -> Result<Self> {
+        Ok(Self {
             owner,
+            root: super::workspace(root)?,
             pipe: None,
             session: p["session"].as_str().map(String::from),
             browser_id: p["browserId"].as_str().map(String::from),
-        }
+        })
     }
     pub async fn execute(&mut self, home: &Path, mut p: Value) -> Result<Value> {
         if p.get("session").is_none() {
@@ -152,17 +158,13 @@ impl ScriptClient {
             .as_str()
             .context("expected browser action")?
             .to_owned();
-        ensure!(
-            p.get("filename").is_none() && p.get("path").is_none(),
-            "only the host may select files. Use the returned artifact."
-        );
         if self.pipe.is_none() {
             self.pipe = connect(home, &p).await?;
         }
         let Some(pipe) = self.pipe.as_mut() else {
             return Ok(json!({"sessions":[]}));
         };
-        let mut row = request(pipe, p, Access::Tool, &self.owner).await?;
+        let mut row = request(pipe, p, Access::Tool, &self.owner, self.root.as_deref()).await?;
         if matches!(
             action.as_str(),
             "screenshot"
@@ -190,6 +192,13 @@ async fn exchange(
     panels: Panels,
 ) -> Result<()> {
     let mut envelope = timeout(Duration::from_secs(10), receive(&mut pipe, REQUEST)).await??;
+    // Only the outer envelope of the first request establishes a root.
+    // Later requests, including JSON copied from a page, cannot replace it.
+    let root = envelope["root"].as_str().map(PathBuf::from);
+    ensure!(
+        root.as_ref().is_none_or(|dir| dir.is_absolute()),
+        "expected absolute browser root"
+    );
     let owner: Controller = serde_json::from_value(envelope["owner"].take())?;
     ensure!(
         owner.key.len() == 64 && owner.key.bytes().all(|c| c.is_ascii_hexdigit()),
@@ -241,6 +250,7 @@ async fn exchange(
                 result=async {
                     if let Some(panel)=panel {Box::pin(panel.run()).await}
                     else if p["action"]=="show" && access==Access::Direct {panels.stop(&owner,&p).await}
+                    else if access==Access::Tool {Box::pin(pool.workspace_call(home,&owner,root.as_deref(),p)).await}
                     else {pool.call(home,&owner,access,p).await}
                 }=>{
                     match result{

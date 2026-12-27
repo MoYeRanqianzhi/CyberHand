@@ -35,6 +35,46 @@ pub(super) fn tool() -> Tool {
     }
 }
 
+// Only these operations interpret "path" as a host file. Cookie paths,
+// selector paths and URL paths need no filesystem permission.
+fn file_path(action: &str) -> bool {
+    matches!(
+        action,
+        "screenshot"
+            | "pdf"
+            | "state-save"
+            | "api-storage-state"
+            | "state-load"
+            | "har-stop"
+            | "har-save"
+            | "route-from-har"
+            | "download-save"
+            | "tracing-stop"
+            | "tracing-stop-chunk"
+            | "recording-stop"
+            | "video-stop"
+            | "video-start"
+            | "page-video-save"
+    )
+}
+
+pub(crate) fn needs_files(p: &Value) -> bool {
+    let action = p["action"].as_str().unwrap_or_default();
+    p.get("filename").is_some()
+        || p.get("files").is_some()
+        || p.get("bodyFile").is_some()
+        || p.pointer("/options/recordVideo/dir").is_some()
+        || (p.get("path").is_some() && file_path(action))
+        || (matches!(action, "context-new" | "api-new") && p["options"]["storageState"].is_string())
+        || (action == "open" && p["storageState"].is_string())
+}
+
+fn read_state(root: &Path, access: FileAccess, name: &str) -> Result<Value> {
+    let (_, file) = files::browser_input(root, access, name)?;
+    ensure!(file.metadata()?.len() <= 16 << 20, "state file too large");
+    Ok(serde_json::from_reader(file.take((16 << 20) + 1))?)
+}
+
 pub(crate) fn prepare(
     root: &Path,
     access: FileAccess,
@@ -54,6 +94,16 @@ pub(crate) fn prepare(
     }
     let mut transfer = None;
     let action = files::string(&p, "action")?.to_owned();
+    if matches!(action.as_str(), "open" | "context-new" | "api-new") {
+        let parent = if action == "open" {
+            &mut p
+        } else {
+            &mut p["options"]
+        };
+        if let Some(path) = parent["storageState"].as_str() {
+            parent["storageState"] = read_state(root, access, path)?;
+        }
+    }
     if action == "context-new"
         && let Some(dir) = p.pointer_mut("/options/recordVideo/dir")
     {
@@ -93,27 +143,9 @@ pub(crate) fn prepare(
         transfer = Some(folder);
     }
     let mut out = None;
-    let name = p.get("filename").or_else(|| {
-        p.get("path").filter(|_| {
-            matches!(
-                action.as_str(),
-                "screenshot"
-                    | "pdf"
-                    | "state-save"
-                    | "state-load"
-                    | "har-stop"
-                    | "har-save"
-                    | "route-from-har"
-                    | "download-save"
-                    | "tracing-stop"
-                    | "tracing-stop-chunk"
-                    | "recording-stop"
-                    | "video-stop"
-                    | "video-start"
-                    | "page-video-save"
-            )
-        })
-    });
+    let name = p
+        .get("filename")
+        .or_else(|| p.get("path").filter(|_| file_path(&action)));
     if let Some(name) = name {
         let path = name.as_str().context("expected file name")?;
         if action == "add-init-script" {
@@ -131,13 +163,11 @@ pub(crate) fn prepare(
             p["code"] = json!(source);
             p.as_object_mut().unwrap().remove("filename");
         } else if action == "state-load" || action == "route-from-har" {
-            let (_, file) = files::browser_input(root, access, path)?;
-            ensure!(file.metadata()?.len() <= 16 << 20, "state file too large");
             p[if action == "state-load" {
                 "state"
             } else {
                 "har"
-            }] = serde_json::from_reader(file.take((16 << 20) + 1))?;
+            }] = read_state(root, access, path)?;
         } else {
             out = Some(files::browser_output(root, access, path)?);
             if action == "video-start" {
@@ -154,24 +184,19 @@ pub(super) async fn execute(
     access: FileAccess,
     args: Value,
 ) -> Result<Output> {
-    let (p, transfer, path) = if args.get("files").is_some()
-        || args.pointer("/options/recordVideo/dir").is_some()
-        || args.get("filename").is_some()
-        || args.get("params").is_some()
-        || args.get("bodyFile").is_some()
-        || args.get("path").is_some()
-    {
+    let (p, transfer, path) = if needs_files(&args) || args.get("params").is_some() {
         let dir = root.clone();
         tokio::task::spawn_blocking(move || prepare(&dir, access, args)).await??
     } else {
         (args, None, None)
     };
     let action = files::string(&p, "action")?.to_owned();
+    let scripted = p.get("_site").is_some();
     let mut data = client.call(p, transfer).await?;
     let mut media = Vec::new();
     let path = video_output(&root, access, path, &action, &data)?;
     if let Some(path) = path {
-        command::deliver(&mut data, Some(&path), &action, false)?;
+        command::publish(&mut data, &path, &action, scripted)?;
     } else if action == "screenshot" {
         let mime = files::string(&data["result"], "mime")?.to_owned();
         let bytes = STANDARD.decode(files::string(&data["result"], "base64")?)?;

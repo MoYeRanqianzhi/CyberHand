@@ -157,6 +157,52 @@ class Page(BaseHTTPRequestHandler):
         pass
 
 
+def check_browser_root(cli, root, tab):
+    """The invoking host alone authorizes browser input and output files."""
+    scope=root/"browser-files"
+    scope.mkdir()
+    (scope/"fixture.txt").write_text("document",encoding="utf-8")
+    (root/"outer.json").write_text('{"cookies":[],"origins":[]}',encoding="utf-8")
+    cli("run-code",'async page=>page.context().storageState({path:"blocked.json"})',fail=True)
+    cli("run-code",'async page=>browser.newContext({storageState:"outer.json"})',fail=True)
+    cli("run-code",'async page=>page.screenshot({path:"../outer.png"})',"--browser-root=browser-files",fail=True)
+    assert not (root/"outer.png").exists()
+    script=r"""async page=>{
+        const ctx=await browser.newContext()
+        const p=await ctx.newPage("/first")
+        await p.evaluate(()=>{localStorage.setItem("k","stored")})
+        const first=await ctx.storageState({path:"saved.json"})
+        const newCtx=await browser.newContext({storageState:"saved.json"})
+        const copy=await newCtx.storageState()
+        const api=await request.newContext({storageState:"saved.json"})
+        const apiCopy=await api.storageState({path:"api.json"})
+        let errors=0
+        try{await ctx.setStorageState("../outer.json")}catch{errors++}
+        try{await ctx.storageState({path:"saved.json"})}catch{errors++}
+        try{await browser.newContext({storageState:"../outer.json"})}catch{errors++}
+        try{await request.newContext({storageState:"../outer.json"})}catch{errors++}
+        await ctx.setStorageState({cookies:[],origins:[]})
+        await ctx.setStorageState("api.json")
+        const actual=await p.evaluate(()=>localStorage.getItem("k"))
+        await p.setContent("<input type=file>")
+        await p.locator("input").setInputFiles("fixture.txt")
+        const text=await p.locator("input").evaluate(el=>el.files[0].text())
+        await p.screenshot({path:"ui.png"})
+        await newCtx.close()
+        await ctx.close()
+        await api.dispose()
+        return [errors,actual,text,first.origins,copy.origins,apiCopy.origins]
+    }"""
+    result=cli("run-code",script,"--browser-root=browser-files")["result"]
+    assert result[:3]==[4,"stored","document"] and result[3]==result[4]==result[5],result
+    assert (scope/"ui.png").read_bytes().startswith(b"\x89PNG")
+    assert (scope/"api.json").exists() and not (root/"blocked.json").exists()
+    answer=cli("--browser-root","browser-files",'return (await request.newContext({storageState:"saved.json"})).storageState({path:"check.json"})',entry="run")
+    assert answer["result"]["origins"]==result[3] and (scope/"check.json").exists()
+    cli("tab-select",tab)
+    print("Script workspace, uploads, state roundtrip, traversal and no-clobber checks passed.")
+
+
 def check_origin_storage(cli, tab):
     """Exercise a closed site, a live copy and replacement of the original."""
     result=cli("run-code",r"""async page=>{
@@ -590,6 +636,7 @@ def check(folder, binary, server):
         check_clock(cli, a["tab"])
         check_credentials(cli, root, a["tab"])
         check_origin_storage(cli, a["tab"])
+        check_browser_root(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
         cursor = cli("event-cursor")["result"]
         cli("eval", "console.log('cursor-check')")

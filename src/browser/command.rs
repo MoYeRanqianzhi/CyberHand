@@ -1,6 +1,6 @@
 //! Parse human-friendly browser verbs in the invoking process. Service
-//! requests carry validated JSON, never shell syntax, a working directory
-//! or a caller-selected destination for the service to write.
+//! requests carry validated JSON. A script's optional file root comes
+//! from the invoking process, outside the interpreter's request object.
 use super::{Controller, ipc};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -62,6 +62,7 @@ Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
 Scripting    eval EXPRESSION  eval FUNCTION TARGET  wait-for TEXT  wait-for-url URL
              run-code 'async page => await page.title()' or run-code --filename=task.js [--arg-file=inputs.json]
+             --browser-root=DIR permits script file operations within this directory
              pause-next  pause-at FILE:LINE  clear-breakpoint  debug-status  resume  step-over
 Network      requests [--filter=REGEX] [--static] [--all]  request INDEX  websockets
              request-headers  request-body  response-headers  response-body
@@ -522,6 +523,19 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
     Ok(output)
 }
 
+// A script that requests a state file also receives its serializable
+// snapshot. Direct commands return only the file receipt.
+pub(crate) fn publish(out: &mut Value, path: &Path, action: &str, scripted: bool) -> Result<()> {
+    if scripted && matches!(action, "state-save" | "api-storage-state") {
+        let mut file = json!({"result":out["result"]});
+        deliver(&mut file, Some(path), action, false)?;
+        out["artifact"] = file["result"].take();
+        Ok(())
+    } else {
+        deliver(out, Some(path), action, false)
+    }
+}
+
 /// Publish complete artifacts only. A caller supplies the file path, a
 /// page never chooses where its responses or downloads are saved.
 pub(crate) fn deliver(
@@ -669,7 +683,16 @@ impl Args {
         let base64 = p["base64"] == true;
         let raw = p["raw"] == true;
         let mut out = if action == "run-code" {
-            let mut client = ipc::ScriptClient::for_session(&p, owner);
+            let root = p
+                .get("browserRoot")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(PathBuf::from)
+                        .context("expected --browser-root directory")
+                })
+                .transpose()?;
+            let mut client = ipc::ScriptClient::for_session(&p, owner, root)?;
             let mut info = client.execute(&home, json!({"action":"info"})).await?;
             client.browser_id = info["browserId"].as_str().map(String::from);
             let code = p["code"]

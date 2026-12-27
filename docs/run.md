@@ -40,7 +40,7 @@ ch run --file inspect.js --args '{"window":"窗口 ID"}'
 
 ## 浏览器脚本
 
-`browser` 和 `page` 封装了 [Rust 浏览器操作](browser.md)。只操作无头浏览器时无需打开桌面。使用 `--browser-controller`、`--browser-session` 和 `--browser-id` 复用已有实例。以下脚本创建临时浏览器并在退出前关闭。
+`browser` 和 `page` 封装了 [Rust 浏览器操作](browser.md)。只操作无头浏览器时无需打开桌面。使用 `--browser-controller`、`--browser-session` 和 `--browser-id` 复用已有实例。用 `--browser-root 目录` 可授权当前脚本在该目录内进行[浏览器文件操作](browser.md#脚本事件和文件)。以下脚本创建临时浏览器并在退出前关闭。
 
 ```js
 await browser.open({url: "data:text/html,<input aria-label='Query'>"})

@@ -30,7 +30,7 @@ def exercise(binary, root, origin, *options):
             assert response["id"] == number, response
             return response
 
-        def browser(action, thread="a", fail=False, **args):
+        def browser(action, /, thread="a", fail=False, **args):
             send("tools/call", {"name": "browser_"+action, "arguments": args,
                                 "_meta": {"threadId": thread}}, 4)
             response = read(4)
@@ -103,6 +103,20 @@ def exercise(binary, root, origin, *options):
             browser("storage_state",credentials=True,opfs=True,filename="fixtures.json")
             exported=json.loads((root/"workspace"/"fixtures.json").read_bytes())
             assert exported["credentials"][0]["privateKey"]
+            assert browser("run",code="""
+                const clone=await browser.newContext({storageState:"fixtures.json"})
+                const state=await clone.storageState({credentials:true,path:"again.json"})
+                await clone.setStorageState({cookies:[],origins:[]})
+                const empty=await clone.credentials.get()
+                await clone.setStorageState("again.json")
+                const restored=await clone.credentials.get()
+                await clone.close()
+                return [state.credentials.length,empty.length,restored.length]
+            """)["result"]==[1,0,1]
+            browser("tabs", action="select", tab=main["tab"])
+        else:
+            browser("run",code='await request.newContext({storageState:"fixtures.json"})',fail=True)
+        browser("run",code='await browser.newContext({storageState:"../outside.json"})',fail=True)
         browser("credentials",operation="delete",id=fixture["id"])
         assert browser("credentials",operation="get")["result"]==[]
         assert "browser_clock" in names

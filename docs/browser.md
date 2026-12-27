@@ -134,6 +134,15 @@ ch browser -s live detach
 
 ## 脚本、事件和文件
 
+默认情况下，CLI 脚本不能为浏览器操作指定本地文件。需要读写文件时，启动脚本的用户可以用 `--browser-root` 授权一个已存在的目录。脚本参数和页面内容都不能扩大授权。这个目录用于上传、视频、追踪、截图、状态和其他浏览器文件操作。相对路径从该目录解析，输出文件不能已存在。只授权本次任务所需的文件。
+
+```sh
+ch browser run-code 'async page => (await page.context().storageState({path:"state.json"})).origins.length' --browser-root=./artifacts
+ch run --browser-root ./artifacts 'const ctx=await browser.newContext({storageState:"state.json"}); const count=(await ctx.cookies()).length; await ctx.close(); return count'
+```
+
+脚本调用 `storageState({path})` 后依然得到状态对象。也可以给 `setStorageState()` 或 `request.newContext({storageState})` 传入相对文件名。Harness 遵循当前工作区的文件权限，MCP 使用服务启动时的 `--browser-root`。
+
 `ch browser run-code` 接收形如 `async page => …` 的函数。`ch run` 接收允许顶层 `await` 和 `return` 的脚本，见[脚本与动态工作流](run.md)。在已打开的浏览器上使用下面的写法可以捕获点击时立即出现的弹窗。
 
 ```js
@@ -251,7 +260,7 @@ ch browser snapshot
 ch browser tracing-stop checkout.zip
 ```
 
-脚本可在第一个页面创建前调用 `await context.tracing.start({screenshots:true, snapshots:{dom:true, aria:true, screen:true}})`，再调用 `group(name)`、`groupEnd()`、`stopChunk()`、`startChunk()` 或 `stop()`。脚本须明确启用需要的快照。开始新分段会丢弃未导出的当前段。直接 CLI 脚本用返回值中的临时文件路径，Harness 和 MCP 可在获准的目录内指定 `{path:"example.zip"}`。脚本发起的追踪在该次运行结束时清理。
+脚本可在第一个页面创建前调用 `await context.tracing.start({screenshots:true, snapshots:{dom:true, aria:true, screen:true}})`，再调用 `group(name)`、`groupEnd()`、`stopChunk()`、`startChunk()` 或 `stop()`。脚本须明确启用需要的快照。开始新分段会丢弃未导出的当前段。CLI 脚本默认用返回值中的临时文件路径。有文件权限时，可在获准的目录内指定 `{path:"example.zip"}`。脚本发起的追踪在该次运行结束时清理。
 
 追踪可能包含表单、截图、网络凭据、页面文字和响应正文。脚本显式指定 `sources:true` 时还会附带执行的脚本。响应正文从原连接读取，标签关闭或缓存回收后可能缺失。每段保留的数据有上限，导出结果中 `truncated:true` 表示记录不完整。DOM 仅用于检查结构，不会执行其中的脚本。
 
@@ -272,7 +281,7 @@ ch browser video-stop
 
 脚本使用 `page.screencast.start({format:"webm", size:{width:800,height:600}})` 和 `stop()`。只需观察时可以传入 `{onFrame: async ({data, timestamp, viewportWidth, viewportHeight}) => { … }}`，`data` 是 JPEG 字节。回调在脚本等待浏览器操作时运行，繁忙时只保留最新一帧。脚本也可以调用 `showChapter`、`showActions`、`hideActions`、`showOverlay`、`hideOverlays` 和 `showOverlays`。自定义叠层支持基本文字标签及部分样式，无外部资源或脚本。
 
-要给整个上下文录制，在新建上下文时传入 `recordVideo`，也可以把它放进预设的 `contextOptions`。每个标签和弹窗都单独生成一个随机命名的 WebM，和当前选中的标签无关。关闭标签或上下文时会等待原件写入。下面的例子使用 Harness 或有文件权限的 MCP。
+要给整个上下文录制，在新建上下文时传入 `recordVideo`，也可以把它放进预设的 `contextOptions`。每个标签和弹窗都单独生成一个随机命名的 WebM，和当前选中的标签无关。关闭标签或上下文时会等待原件写入。下面的例子需要浏览器文件权限。
 
 ```js
 const ctx = await browser.newContext({
@@ -287,7 +296,7 @@ await copy
 return await movie.path()
 ```
 
-未启用录制时 `page.video()` 返回 `null`。省略 `dir` 时原件放在临时目录，浏览器关闭后清理。在关闭页面后调用 `movie.delete()` 只删除该页的原件。直接 CLI 脚本不能任意选择本地路径，可以使用预设里的目录，或用 `await movie.saveAs()` 获取临时副本的文件信息。录像可能包含表单和登录信息，请按需启用并保管好输出目录。
+未启用录制时 `page.video()` 返回 `null`。省略 `dir` 时原件放在临时目录，浏览器关闭后清理。在关闭页面后调用 `movie.delete()` 只删除该页的原件。CLI 脚本可以使用授权目录或预设里的目录，或用 `await movie.saveAs()` 获取临时副本的文件信息。录像可能包含表单和登录信息，请按需启用并保管好输出目录。
 
 ### 框架、Worker 和页面回调
 

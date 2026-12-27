@@ -1,7 +1,7 @@
 //! Browser MCP is an explicit capability of one stdio server. Neither an
 //! MCP argument nor a page can turn the default screenshot server into a
 //! browser controller. Each identified conversation owns its own pool keys.
-use super::{Access, Controller, Pool, command};
+use super::{Access, Controller, Pool};
 use crate::{
     agent,
     config::FileAccess,
@@ -851,14 +851,7 @@ pub(crate) struct Gateway {
 
 impl Gateway {
     pub fn new(home: PathBuf, options: Options) -> Result<Self> {
-        let root = options
-            .browser_root
-            .map(std::fs::canonicalize)
-            .transpose()?;
-        ensure!(
-            root.as_ref().is_none_or(|dir| dir.is_dir()),
-            "expected an existing browser workspace"
-        );
+        let root = super::workspace(options.browser_root)?;
         Ok(Self {
             review_stdio: options.browser_review_stdio,
             pool: Pool::default(),
@@ -892,44 +885,10 @@ impl Gateway {
             .context("expected browser action")?
             .to_owned();
         let name = super::session_name(&p)?.to_owned();
-        let needs_files = p.get("filename").is_some()
-            || p.pointer("/options/recordVideo/dir").is_some()
-            || p.get("bodyFile").is_some()
-            || p.get("files").is_some()
-            || p.get("path").is_some()
-                && matches!(
-                    action.as_str(),
-                    "screenshot"
-                        | "pdf"
-                        | "state-save"
-                        | "state-load"
-                        | "har-stop"
-                        | "har-save"
-                        | "route-from-har"
-                        | "video-stop"
-                        | "video-start"
-                        | "page-video-save"
-                        | "tracing-stop"
-                        | "tracing-stop-chunk"
-                        | "recording-stop"
-                        | "download-save"
-                );
-        let (mut p, transfer, out) = if needs_files {
-            let root = self
-                .root
-                .clone()
-                .context("browser file access requires --browser-root")?;
-            tokio::task::spawn_blocking(move || {
-                agent::browser::prepare(&root, FileAccess::Workspace, p)
-            })
-            .await??
-        } else {
-            ensure!(
-                p.get("params").is_none() || action == "webmcp-call",
-                "unexpected nested arguments"
-            );
-            (p.take(), None, None)
-        };
+        ensure!(
+            self.root.is_some() || !agent::browser::needs_files(&p),
+            "browser file access requires --browser-root"
+        );
         if action == "open"
             && p.get("preset").is_none()
             && let Some(preset) = &self.preset
@@ -967,21 +926,11 @@ impl Gateway {
                     .await?;
             }
         }
-        let mut answer =
-            Box::pin(
-                self.pool
-                    .transfer(&self.home, owner, Access::HostTool, p, transfer),
-            )
-            .await?;
-        let out = if let Some(root) = &self.root {
-            agent::browser::video_output(root, FileAccess::Workspace, out, &action, &answer)?
-        } else {
-            out
-        };
-        if let Some(path) = out {
-            command::deliver(&mut answer, Some(&path), &action, false)?;
-        }
-        Ok(answer)
+        Box::pin(
+            self.pool
+                .workspace_call(&self.home, owner, self.root.as_deref(), p),
+        )
+        .await
     }
 
     async fn script(&self, owner: &Controller, mut p: Value) -> Result<Value> {

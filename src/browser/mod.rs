@@ -2,6 +2,7 @@
 //! CLI command lines can reconnect through a local authenticated channel.
 //! Embedded agents keep their instances in process and never share a
 //! default tab, persistent profile or debugger endpoint with a sibling.
+use crate::{agent, config::FileAccess};
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_computer_use::browser::{Approval, Browser, Engine, Extension, Invitation, Launch};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,15 @@ pub(crate) mod mcp;
 mod profile;
 mod request;
 mod review;
+
+pub(crate) fn workspace(root: Option<std::path::PathBuf>) -> Result<Option<std::path::PathBuf>> {
+    let root = root.map(std::fs::canonicalize).transpose()?;
+    ensure!(
+        root.as_ref().is_none_or(|dir| dir.is_dir()),
+        "expected an existing browser workspace"
+    );
+    Ok(root)
+}
 
 // Storage exports and scripts need full virtual fixtures internally.
 // Omit their private portion when delivering a structured result to a
@@ -282,6 +292,50 @@ impl Pool {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    // The host pins the workspace for the connection. Session names,
+    // interpreter arguments and page events cannot change its directory.
+    async fn workspace_call(
+        &self,
+        home: &Path,
+        owner: &Controller,
+        root: Option<&Path>,
+        p: Value,
+    ) -> Result<Value> {
+        let action = p["action"]
+            .as_str()
+            .context("expected browser action")?
+            .to_owned();
+        ensure!(
+            p.get("params").is_none() || action == "webmcp-call",
+            "unexpected nested arguments"
+        );
+        let scripted = p.get("_site").is_some();
+        let (p, transfer, out) = if agent::browser::needs_files(&p) {
+            let dir = root
+                .context("browser file access requires --browser-root")?
+                .to_owned();
+            tokio::task::spawn_blocking(move || {
+                agent::browser::prepare(&dir, FileAccess::Workspace, p)
+            })
+            .await??
+        } else {
+            (p, None, None)
+        };
+        let access = if root.is_some() {
+            Access::HostTool
+        } else {
+            Access::Tool
+        };
+        let mut answer = Box::pin(self.transfer(home, owner, access, p, transfer)).await?;
+        if let Some(root) = root
+            && let Some(path) =
+                agent::browser::video_output(root, FileAccess::Workspace, out, &action, &answer)?
+        {
+            command::publish(&mut answer, &path, &action, scripted)?;
+        }
+        Ok(answer)
     }
 
     pub async fn call(
