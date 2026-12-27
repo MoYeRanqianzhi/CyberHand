@@ -254,6 +254,21 @@ await expect(page).toHaveURL(url => url.pathname === "/orders")
 
 `toHaveText([...])` 和 `toHaveClass([...])` 按顺序逐项检查整个列表。`toContainText([...])` 允许跳过中间项，`toContainClass()` 按完整类名检查。`toHaveJSProperty("data.item", value)` 在页面环境读取属性，支持点分路径。
 
+### 处理意外遮挡
+
+在动作和断言重试时，`page.addLocatorHandler()` 可以移除偶尔出现的遮罩。处理器接收原定位器，默认等它隐藏后再继续。触发器位于 iframe 时，移除整个 iframe 也会结束等待。处理器和等待时间都计入原操作的超时。
+
+```js
+const close = page.getByRole("button", {name: "稍后提醒"})
+await page.addLocatorHandler(close, async button => {
+    await button.click()
+}, {times: 2})
+await page.getByRole("button", {name: "下一步"}).click()
+await page.removeLocatorHandler(close)
+```
+
+始终可见的触发器应指定 `noWaitAfter: true`。同一页面的处理器依次执行，处理器内的操作不会再次触发处理器。使用 `force: true` 会跳过检查。处理器可以改变焦点和鼠标位置，需使用独立完成的定位器动作，避免把一次输入拆成多步。
+
 ## 脚本、事件和文件
 
 默认情况下，CLI 脚本不能为浏览器操作指定本地文件。需要读写文件时，启动脚本的用户可以用 `--browser-root` 授权一个已存在的目录。脚本参数和页面内容都不能扩大授权。这个目录用于上传、视频、追踪、截图、状态和其他浏览器文件操作。相对路径从该目录解析，输出文件不能已存在。只授权本次任务所需的文件。

@@ -168,6 +168,10 @@ impl<'b> Page<'b> {
     /// use the original page's coordinate space.
     pub async fn frame(&self, locator: &Locator) -> Result<Page<'b>> {
         let description = self.node(locator).await?;
+        self.frame_from_node(&description).await
+    }
+
+    pub(super) async fn frame_from_node(&self, description: &Value) -> Result<Page<'b>> {
         let id = description["frameId"]
             .as_str()
             .context("locator does not belong to an iframe")?;
@@ -177,7 +181,12 @@ impl<'b> Page<'b> {
         self.frame_by_id(id).await
     }
 
-    async fn resolve(&self, locator: &Locator, operation: &str, options: &Value) -> Result<Value> {
+    pub(super) async fn resolve(
+        &self,
+        locator: &Locator,
+        operation: &str,
+        options: &Value,
+    ) -> Result<Value> {
         let mut steps = locator.0.clone();
         let world = self.world(false).await?;
         let group = Group {
@@ -337,6 +346,11 @@ impl<'b> Page<'b> {
                 bail!("locator timed out: {reason}")
             }
             sleep(Duration::from_millis(if point.is_some() { 20 } else { 50 })).await;
+            // A stability sample is part of the same attempt. Do not
+            // move the pointer between samples or during a held drag.
+            if point.is_none() && options["_dragging"] != true {
+                self.browser.check_locators().await;
+            }
         }
     }
 

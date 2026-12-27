@@ -98,7 +98,7 @@ function __browserAPI(host,delay=__chDelay) {
         async function retireSockets(){
             for(const handler of handlers.values())if(handler.retire)await handler.retire()
         }
-        async function send(action, params = {}) {
+        async function send(action, params = {}, overlays) {
             const options = {...params, action, _realms:true}
             if(action==="handle-eval" || action==="handle-wait")options._cooperative=true
             if(action.startsWith("handle-"))usedHandles=true
@@ -109,6 +109,14 @@ function __browserAPI(host,delay=__chDelay) {
             const limit = ["goto","reload","go-back","go-forward","wait-for-url"].includes(action)
                 ? navigationTimeout ?? timeout : timeout
             if (limit !== undefined && options.timeout === undefined) options.timeout = limit
+            const check=overlays?.prepare(action,options)
+            if(check){
+                await check()
+                if(overlays.active()){
+                    options._callbacks=true
+                    options._locatorChecks=true
+                }
+            }
             let row
             try {
                 row = await host(options)
@@ -116,6 +124,14 @@ function __browserAPI(host,delay=__chDelay) {
                     if(row.browserId)id=row.browserId
                     const resume={continuation:row.continuation,browserId:id}
                     if(name!==undefined)resume.session=name
+                    if(row.locatorCheck){
+                        try{await check()}catch(error){
+                            await host({...resume,action:"abandon-operation"})
+                            throw error
+                        }
+                        row=await host({...resume,action:"resume-operation",_locatorChecks:overlays.active()})
+                        continue
+                    }
                     if(!row.callback){
                         row=await host({...resume,action:"resume-operation"})
                         continue
@@ -176,6 +192,7 @@ function __browserAPI(host,delay=__chDelay) {
                 return initial
             }
             const state = {tab,ctx,closed:false}
+            state.overlays=__chLocatorHandlers(state,delay)
             if(!tab)initial=state
             if (tab) pages.set(tab,state)
             state.tree=__chRealms(state,makePage,attachHandles)
@@ -350,7 +367,7 @@ function __browserAPI(host,delay=__chDelay) {
                 const nav=["goto","reload","go-back","go-forward","wait-for-url"].includes(action)
                 const limit=(nav ? state.navigationTimeout ?? opts.navigationTimeout : undefined) ?? state.timeout ?? opts.timeout
                 if (limit !== undefined && p.timeout===undefined) p.timeout=limit
-                const row=await send(action,p)
+                const row=await send(action,p,state.overlays)
                 if (!state.tab && row.tab && action!=="tab-close") {
                     state.tab=row.tab
                     state.ctx=row.browserInfo?.context??state.ctx
@@ -480,6 +497,7 @@ function __browserAPI(host,delay=__chDelay) {
             }
             const page={
                 ...lookup([]), _run:run, context:()=>context(state.ctx), id:()=>state.tab,
+                addLocatorHandler:state.overlays.add,removeLocatorHandler:state.overlays.remove,
                 _baseURL:()=>context(state.ctx)._options.baseURL??baseURL,
                 localStorage:storage("localstorage"),sessionStorage:storage("sessionstorage"),
                 get request(){return page.context().request},
@@ -709,4 +727,82 @@ function __browserAPI(host,delay=__chDelay) {
     const engines={chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit")}
     const browser=session()
     return {browser,page:browser.page(),request:__chRequestFactory(host),...engines,expect:__chExpect(delay),selectors,devices}
+}
+
+// Registrations are private to the live page object in this interpreter.
+// Visibility reads and callback actions never recursively check overlays.
+// Rust can ask for another check before retrying an action, including
+// after mouseover, but never after dispatching a press.
+function __chLocatorHandlers(state,delay){
+    const entries=new Set()
+    const actions=["click","dblclick","hover","tap","drag","check","uncheck","fill","clear",
+        "press","type","select","select-text","scroll","drop","upload","wait-for","assertion-value"]
+    let busy=false
+    function identity(locator){
+        if(!locator?._steps || locator.page()!==state.page)
+            throw new TypeError("Expected a locator for this page")
+        // Object insertion order has no effect on equivalent filters.
+        function canonical(value){
+            if(Array.isArray(value))return value.map(canonical)
+            if(value && typeof value==="object")
+                return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])]))
+            return value
+        }
+        return JSON.stringify(canonical([JSON.parse(locator._frameScope),locator._steps]))
+    }
+    async function add(locator,handler,{times=Infinity,noWaitAfter=false}={}){
+        const key=identity(locator)
+        if(typeof handler!=="function")throw new TypeError("Expected a locator handler")
+        if(times!==Infinity && (!Number.isInteger(times)||times<0))throw new TypeError("Invalid handler count")
+        if(times)entries.add({key,locator,handler,times,noWaitAfter})
+    }
+    async function remove(locator){
+        const key=identity(locator)
+        for(const entry of entries)if(entry.key===key)entries.delete(entry)
+    }
+    function active(){return !busy && entries.size>0}
+    function prepare(action,options){
+        if(!active() || options.force || !(options._expect || (options.target && actions.includes(action))))return
+        const budget=Math.min(300000,options.timeout===0?300000:options.timeout??30000)
+        const end=Date.now()+budget
+        function remaining(phase){
+            const left=end-Date.now()
+            if(left<=0)throw new Error("Timeout "+budget+"ms exceeded while "+phase)
+            return left
+        }
+        return async ()=>{
+            if(!active())return
+            let phase="checking locator handlers"
+            const timer=delay()
+            const alarm=timer.wait(remaining(phase))
+            // Keep a timed-out callback marked busy until it actually
+            // returns. It may be awaiting a promise owned by the script.
+            async function invoke(){
+                busy=true
+                try{
+                    for(const entry of Array.from(entries)){
+                        if(!entries.has(entry))continue
+                        const visible=async()=>entry.locator.isVisible({timeout:remaining(phase)})
+                        if(!await visible() || !entries.has(entry))continue
+                        phase="running locator handler"
+                        remaining(phase)
+                        if(--entry.times===0)entries.delete(entry)
+                        await entry.handler(entry.locator)
+                        if(!entry.noWaitAfter){
+                            phase="waiting for the locator handler trigger to be hidden"
+                            while(await visible())await delay(Math.min(50,remaining(phase)))
+                        }
+                    }
+                }finally{busy=false}
+            }
+            try{
+                await Promise.race([invoke(),alarm.then(()=>{throw new Error("Timeout "+budget+"ms exceeded while "+phase)})])
+                options.timeout=remaining(phase)
+            }finally{
+                timer.cancel()
+                await alarm
+            }
+        }
+    }
+    return {add,remove,active,prepare}
 }

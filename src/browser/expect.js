@@ -258,11 +258,11 @@ function __chWebAssertions(actual,result,verify,negated,same,options,retryProbe)
         return observe("toBeInViewport","intersection",opts,value=>value>0 && value+1e-9>=ratio,{},false)
     }
     result.toHaveCount=(wanted,opts)=>retry("toHaveCount",opts,async timeout=>
-        await actual._run("count",{timeout})===wanted)
+        await actual._run("count",{timeout,_expect:true})===wanted)
     result.toHaveTitle=(expected,opts)=>retry("toHaveTitle",opts,async timeout=>
-        match(await actual._run("title",{timeout}),expected,opts,true))
+        match(await actual._run("title",{timeout,_expect:true}),expected,opts,true))
     result.toHaveURL=(expected,opts)=>retry("toHaveURL",opts,async timeout=>{
-        const current=await actual._run("url",{timeout})
+        const current=await actual._run("url",{timeout,_expect:true})
         if(typeof expected==="function")return expected(new URL(current))
         const base=actual._baseURL()
         const target=base && typeof expected==="string"?new URL(expected,base).href:expected
@@ -297,7 +297,7 @@ function __chWebAssertions(actual,result,verify,negated,same,options,retryProbe)
                 if(parent==null)return [false]
             }
             return [true,parent[last]]
-        },name.split("."),{timeout})
+        },name.split("."),{timeout,_expect:true})
         return rows.length?rows[0] && same(rows[1],expected):negated
     })
     result.toHaveValues=(expected,opts)=>observe("toHaveValues","values",opts,values=>

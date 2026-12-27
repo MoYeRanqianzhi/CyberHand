@@ -107,6 +107,8 @@ pub struct Browser {
     contexts: BTreeMap<String, String>,
     product: String,
     extension: Option<Extension>,
+    // Present only on a suspended script command's private browser view.
+    locator_checks: Option<std::sync::Arc<callbacks::LocatorChecks>>,
     download_dirs: BTreeMap<String, std::sync::Arc<tempfile::TempDir>>,
 }
 
@@ -257,6 +259,7 @@ impl Browser {
             contexts: BTreeMap::new(),
             product: version["product"].as_str().unwrap_or_default().to_owned(),
             extension: None,
+            locator_checks: None,
             download_dirs: BTreeMap::new(),
         })
     }

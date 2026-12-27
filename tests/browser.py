@@ -2146,6 +2146,127 @@ def check_web_assertions(cli):
     print("Web assertions, description filters, clip ratios, strictness and retry on missing elements passed.")
 
 
+def check_locator_handlers(cli):
+    """Retry only before dispatch and isolate each handler from its caller."""
+    result=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage("/overlay")
+        await p.setContent('<button id=buy>Buy</button><aside hidden style="position:fixed;inset:0;background:#eee;z-index:1">'+
+            '<button id=dismiss style="margin:80px">Dismiss</button></aside><input id=field>')
+        await p.evaluate(()=>{
+            const buy=document.querySelector("#buy"),panel=document.querySelector("aside")
+            window.presses=0
+            window.hits=0
+            window.show=()=>{panel.hidden=false}
+            window.hide=()=>{panel.hidden=true;buy.hidden=false;document.querySelector("#field").disabled=false}
+            buy.onmouseover=()=>{if(window.remaining>0){--window.remaining;window.show()}}
+            buy.onmousedown=()=>window.presses++
+            buy.onclick=()=>window.hits++
+            document.querySelector("#dismiss").onclick=()=>setTimeout(window.hide,40)
+        })
+        const target=p.locator("#buy"),trigger=p.getByRole("button",{name:"Dismiss",exact:true})
+        let count=0
+        await p.addLocatorHandler(trigger,async loc=>{
+            expect(loc).toBe(trigger)
+            count++
+            await loc.click()
+        })
+        await p.evaluate(()=>window.remaining=2)
+        await target.click({timeout:3500})
+        expect([count,await p.evaluate(()=>window.presses),await p.evaluate(()=>window.hits)]).toEqual([2,1,1])
+        await p.evaluate(()=>{window.show();document.querySelector("#buy").hidden=true})
+        await expect(target).toBeVisible({timeout:2500})
+        await p.evaluate(()=>{document.querySelector("#buy").hidden=true;setTimeout(window.show,160)})
+        await target.waitFor({timeout:2500})
+        await p.evaluate(()=>{document.querySelector("#field").disabled=true;setTimeout(window.show,160)})
+        await p.locator("input").fill("written",{timeout:2500})
+        await expect(p.locator("input")).toHaveValue("written")
+        expect(count).toBe(5)
+        await p.evaluate(()=>window.show())
+        await target.click({force:true})
+        expect(count).toBe(5)
+        expect(await trigger.isVisible()).toBe(true)
+        await p.removeLocatorHandler(p.getByRole("button",{exact:true,name:"Dismiss"}))
+        let blocked=false
+        try{await target.click({timeout:250})}catch(e){blocked=true}
+        expect(blocked).toBe(true)
+        expect(await p.evaluate(()=>window.hits)).toBe(1)
+        await p.evaluate(()=>window.hide())
+        let checks=0
+        await p.addLocatorHandler(p.locator("body"),async()=>{checks++},{times:2,noWaitAfter:true})
+        for(let i=0;i<3;i++)await target.click()
+        const outcome=[count,checks,await p.evaluate(()=>window.hits)]
+        await p.close()
+        await page.bringToFront()
+        return outcome
+    }""")["result"]
+    assert result==[5,2,4],result
+    print("Locator handlers, post-hover targeting, retry, strict click counts, removal and force passed.")
+
+    result=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage("/timeout")
+        await p.setContent('<button id=buy>Buy</button><aside style="position:fixed;inset:0">Overlay</aside>')
+        const target=p.locator("#buy"),trigger=p.locator("aside")
+        let entered=0,release,finished
+        const resume=new Promise(r=>{release=r}),done=new Promise(r=>{finished=r})
+        await p.addLocatorHandler(trigger,async panel=>{
+            entered++
+            await resume
+            await panel.evaluate(el=>el.hidden=true)
+            finished()
+        })
+        const attempts=[]
+        for(let i=0;i<2;i++){
+            try{await target.click({timeout:320});attempts.push("clicked")}
+            catch(e){attempts.push(e.message)}
+        }
+        expect(entered).toBe(1)
+        release()
+        await done
+        await target.click()
+        await p.removeLocatorHandler(trigger)
+        await trigger.evaluate(el=>el.hidden=false)
+        let waited=0
+        await p.addLocatorHandler(trigger,async ()=>{waited++})
+        try{await target.click({timeout:330})}catch(e){attempts.push(e.message)}
+        await p.removeLocatorHandler(trigger)
+        await trigger.evaluate(el=>el.remove())
+        await p.evaluate(()=>{
+            const frame=document.createElement("iframe")
+            frame.srcdoc="<button>Child</button>"
+            document.body.appendChild(frame)
+        })
+        const child=p.frameLocator("iframe").getByRole("button",{name:"Child"})
+        await child.waitFor()
+        await p.addLocatorHandler(child,async ()=>{await p.locator("iframe").evaluate(el=>el.remove())})
+        await target.click({timeout:2000})
+        await expect(child).toBeHidden({timeout:500})
+        await expect(p.locator("iframe")).toHaveCount(0)
+        // An exception during a retry abandons the click, never its sibling handles.
+        const independent=await p.evaluateHandle(()=>({status:"alive"}))
+        await p.addLocatorHandler(p.locator("dialog"),async()=>{throw Error("manual approval")})
+        await p.evaluate(()=>{
+            window.clicks=0
+            const button=document.querySelector("button")
+            button.onclick=()=>window.clicks++
+            button.onmouseover=()=>document.body.appendChild(document.createElement("dialog")).showModal()
+        })
+        await p.mouse.move(500,250)
+        let rejected=false
+        try{await target.click({timeout:1600})}catch(e){rejected=e.message.includes("manual approval")}
+        expect([rejected,await p.evaluate(()=>window.clicks),await independent.evaluate(x=>x.status)]).toEqual([true,0,"alive"])
+        await independent.dispose()
+        let other=false
+        try{await page.addLocatorHandler(target,async ()=>{})}catch(e){other=true}
+        await p.close()
+        await page.bringToFront()
+        return {entered,waited,attempts,other}
+    }""")["result"]
+    assert result["other"] and result["entered"]==result["waited"]==1,result
+    assert len(result["attempts"])==3 and "clicked" not in result["attempts"],result
+    assert "Timeout 320ms" in result["attempts"][0] and "hidden" in result["attempts"][2],result
+    print("Handler deadlines, pending promises, detached frames and tab ownership passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -2184,6 +2305,7 @@ def check(folder, binary, server, engine=None):
             check_inspector(cli, root, a["tab"])
             check_targeted_input(cli)
             check_web_assertions(cli)
+            check_locator_handlers(cli)
             check_permissions(cli)
             if engine=="webkit":
                 check_location_revocation(cli)
@@ -2246,6 +2368,7 @@ def check(folder, binary, server, engine=None):
         check_auto_names(cli, root)
         check_targeted_input(cli)
         check_web_assertions(cli)
+        check_locator_handlers(cli)
         check_permissions(cli)
         check_emulation(cli)
         check_media(cli, a["tab"], engine)

@@ -83,10 +83,29 @@ impl Budget {
     // A polling assertion can run before the first browser opens. Sleep
     // on the runtime timer without a desktop lease or an IPC round trip.
     // Dropping the interpreter drops the pending timer along with it.
-    fn delay(self: &Arc<Self>, scope: Option<Arc<Scope>>) -> HostValue {
+    fn delay(
+        self: &Arc<Self>,
+        scope: Option<Arc<Scope>>,
+        cancel: Option<Arc<tokio::sync::Notify>>,
+    ) -> HostValue {
         let budget = self.clone();
         HostFunction::new(move |args, _| {
             let ms = match args.as_slice() {
+                // A callback may finish long before its deadline. Give
+                // each race its own cancellable timer, with no shared
+                // numeric identifiers that another workflow can guess.
+                [] if cancel.is_none() => {
+                    let signal = Arc::new(tokio::sync::Notify::new());
+                    let wait = budget.delay(scope.clone(), Some(signal.clone()));
+                    let stop = HostFunction::new(move |_, _| {
+                        signal.notify_one();
+                        HostValue::Undefined
+                    });
+                    return Returned::Now(Ok(HostValue::object([
+                        ("wait", wait),
+                        ("cancel", stop.into()),
+                    ])));
+                }
                 [HostValue::Number(ms)] if (0.0..=300_000.0).contains(ms) => ms.ceil() as u64,
                 _ => return Returned::Now(Err(HostValue::from("invalid polling delay"))),
             };
@@ -102,8 +121,16 @@ impl Budget {
             }
             budget.pending.fetch_add(1, Ordering::Relaxed);
             let budget = budget.clone();
+            let cancel = cancel.clone();
             Returned::Pending(Box::pin(async move {
-                let timer = tokio::time::sleep(std::time::Duration::from_millis(ms));
+                let timer = async {
+                    let sleep = tokio::time::sleep(std::time::Duration::from_millis(ms));
+                    if let Some(cancel) = cancel {
+                        tokio::select! { _=sleep=>{}, _=cancel.notified()=>{} }
+                    } else {
+                        sleep.await;
+                    }
+                };
                 let cancelled = if let Some(owner) = scope {
                     // Register before testing the flag so that stop cannot
                     // land between the test and the first poll of the timer.
@@ -307,7 +334,7 @@ impl Budget {
                     "agent",
                     budget.function("agent", tx.clone(), Some(group.clone())),
                 ),
-                ("delay", budget.delay(Some(group.clone()))),
+                ("delay", budget.delay(Some(group.clone()), None)),
                 ("close", budget.function("close", tx.clone(), Some(group))),
                 ("claim", claim.into()),
                 // Leave capacity for independent calls and stop messages.
@@ -404,7 +431,7 @@ impl Script {
                     ("require", HostValue::Undefined),
                 ];
                 if browser {
-                    globals.push(("__chDelay", functions.delay(None)));
+                    globals.push(("__chDelay", functions.delay(None, None)));
                     // Send only names at startup. Materialize the chosen
                     // data locally, without opening a browser, touching
                     // disk or sharing a JS object between workflows.

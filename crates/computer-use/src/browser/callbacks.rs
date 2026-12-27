@@ -5,16 +5,44 @@
 use super::{Browser, actions::text};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{collections::BTreeMap, future::Future, pin::Pin};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub(super) fn run_id(p: &Value) -> Result<Uuid> {
     Uuid::parse_str(text(p, "_script")?).context("invalid browser callback owner")
 }
 
+// A check is a rendezvous at a safe retry point. Each command owns
+// its pair of signals. A nested click in the handler runs on a fresh
+// view, so it cannot wake the outer action or re-enter the same handler.
+#[derive(Default)]
+pub(super) struct LocatorChecks {
+    requested: Notify,
+    resume: Notify,
+    retired: AtomicBool,
+}
+
+impl Browser {
+    pub(super) async fn check_locators(&self) {
+        if let Some(checks) = &self.locator_checks
+            && !checks.retired.load(Ordering::Acquire)
+        {
+            checks.requested.notify_one();
+            checks.resume.notified().await;
+        }
+    }
+}
+
 struct Pending {
     run: Uuid,
     cooperative: bool,
+    checks: Option<Arc<LocatorChecks>>,
+    checking: bool,
     frame: Option<Uuid>,
     browser: String,
     future: Pin<Box<dyn Future<Output = Result<Value>> + Send>>,
@@ -73,8 +101,21 @@ impl ScriptCommands {
                 });
             }
             if action == "abandon-operation" {
-                self.release(browser, Some(run));
+                // A locator check has no outstanding network interception
+                // to answer. Drop only this operation and keep sibling
+                // actions, bindings, handles and routes alive.
+                if !work.checking {
+                    self.release(browser, Some(run));
+                }
                 return Ok(json!({"browserId":browser.id,"result":null}));
+            }
+            if work.checking {
+                let checks = work.checks.as_ref().unwrap();
+                if p["_locatorChecks"] != true {
+                    checks.retired.store(true, Ordering::Release);
+                }
+                checks.resume.notify_one();
+                work.checking = false;
             }
             work
         } else {
@@ -118,6 +159,8 @@ impl ScriptCommands {
                 self.pending.len() < 32,
                 "too many suspended page operations"
             );
+            let checks = (p["_locatorChecks"] == true && p["force"] != true)
+                .then(|| Arc::new(LocatorChecks::default()));
             let mut view = Browser {
                 wire: browser.wire.clone(),
                 id: browser.id.clone(),
@@ -125,12 +168,15 @@ impl ScriptCommands {
                 selected: browser.selected.clone(),
                 contexts: browser.contexts.clone(),
                 extension: browser.extension,
+                locator_checks: checks.clone(),
                 process: None,
                 download_dirs: browser.download_dirs.clone(),
             };
             Pending {
                 run,
                 cooperative,
+                checks,
+                checking: false,
                 frame: None,
                 browser: browser.id.clone(),
                 future: Box::pin(async move { view.execute(p).await }),
@@ -149,6 +195,17 @@ impl ScriptCommands {
                 Ok(json!({"browserId":browser.id,"tab":task["tab"],"callback":task,"continuation":key.to_string()}))
             }
             result=&mut work.future=>result,
+            _=async {
+                match &work.checks {
+                    Some(checks)=>checks.requested.notified().await,
+                    None=>std::future::pending().await,
+                }
+            }=>{
+                let key=Uuid::new_v4();
+                work.checking=true;
+                self.pending.insert(key,work);
+                Ok(json!({"browserId":browser.id,"locatorCheck":true,"continuation":key.to_string()}))
+            }
             _=tokio::time::sleep(std::time::Duration::from_millis(20)), if work.cooperative=>{
                 let key=Uuid::new_v4();
                 self.pending.insert(key,work);

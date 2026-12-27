@@ -160,7 +160,7 @@ impl Browser {
                 tab = self.selected.clone();
                 json!({"id":id})
             }
-            _ => {
+            _ => 'command: {
                 let mut page = self.page(Some(&tab))?;
                 if request.get("_script").is_some() {
                     page.run = Some(super::callbacks::run_id(&request)?);
@@ -180,7 +180,26 @@ impl Browser {
                     page = page.frame(&Locator::from_value(frame)?).await?;
                 }
                 for frame in request["frames"].as_array().into_iter().flatten() {
-                    page = page.frame(&Locator::from_value(frame)?).await?;
+                    let owner = Locator::from_value(frame)?;
+                    // An immediate presence probe must not auto-wait for a
+                    // frame that has already been removed by its handler.
+                    let absent = match action.as_str() {
+                        "visible" | "attached" => Some(json!(false)),
+                        "hidden" | "detached" => Some(json!(true)),
+                        "count" => Some(json!(0)),
+                        "assertion-value" if request["list"] == true => Some(json!({"value":[]})),
+                        "assertion-value" => Some(json!({"missing":true})),
+                        _ => None,
+                    };
+                    page = if let Some(result) = absent {
+                        let node = page.resolve(&owner, "node", &json!({})).await?;
+                        if node.get("retry").is_some() {
+                            break 'command result;
+                        }
+                        page.frame_from_node(&node).await?
+                    } else {
+                        page.frame(&owner).await?
+                    };
                 }
                 // The same operation deadline covers lookup, hit testing,
                 // protocol calls and waits. Keeping a small cleanup margin
@@ -461,6 +480,7 @@ impl Page<'_> {
                         return Ok(result);
                     }
                     sleep(Duration::from_millis(50)).await;
+                    self.browser.check_locators().await;
                 }
             }
             "click" | "dblclick" | "hover" | "drag" | "check" | "uncheck" | "tap" => {
@@ -488,7 +508,9 @@ impl Page<'_> {
             | "attached" | "detached" | "enabled" | "disabled" | "editable" | "checked"
             | "focused" | "text-content" | "inner-text" | "inner-html" | "outer-html"
             | "attribute" | "css" | "input-value" | "accessible-name" | "role" | "read"
-            | "select" | "assertion-value" => return self.query(&target(p)?, action, p.take()).await,
+            | "select" | "assertion-value" => {
+                return self.query(&target(p)?, action, p.take()).await;
+            }
             "hide-highlight" => {
                 if has_target {
                     return self.query(&target(p)?, action, p.take()).await;

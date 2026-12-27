@@ -639,7 +639,7 @@ impl Page<'_> {
         if check.is_some_and(|v| start["checked"] == v) {
             return Ok(());
         }
-        let (x, y) = self.point(&start)?;
+        let (mut x, mut y) = self.point(&start)?;
         if Box::pin(self.decorate(action, Some((x, y)), &start["box"])).await?
             && let Some(locator) = target
         {
@@ -674,23 +674,36 @@ impl Page<'_> {
         let delay = options["delay"].as_u64().unwrap_or(0);
         ensure!(delay <= 60_000, "pointer delay exceeds 60000 ms");
         let mask = button_mask(button)?;
-        self.move_to(x, y, 1).await?;
-        if self.frame.is_some()
-            && options["force"] != true
-            && let Some(l) = target
-        {
-            // A fresh cross-process frame can finish layout before its
-            // surface accepts input. Only repeat motion, never a press.
-            // A covering element in an ancestor also prevents hover.
-            let deadline = tokio::time::Instant::now() + super::actions::duration(options);
-            while self.query(l, "hovered", options.clone()).await? != true {
-                ensure!(
-                    tokio::time::Instant::now() < deadline,
-                    "iframe is obscured or unable to receive input"
-                );
-                sleep(Duration::from_millis(16)).await;
-                self.move_to(x, y, 1).await?;
+        let deadline = tokio::time::Instant::now() + super::actions::duration(options);
+        loop {
+            self.move_to(x, y, 1).await?;
+            let Some(l) = target.filter(|_| options["force"] != true) else {
+                break;
+            };
+            // Moving the pointer can synchronously show an overlay or
+            // replace the original node. Revalidate before the first down.
+            // A frame must also receive hover through every ancestor.
+            let now = self.resolve(l, action, options).await?;
+            if check.is_some_and(|v| now["checked"] == v) {
+                return Ok(());
             }
+            if now.get("retry").is_none()
+                && self.point(&now)? == (x, y)
+                && (self.frame.is_none() || self.resolve(l, "hovered", options).await? == true)
+            {
+                break;
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "target moved, is obscured or unable to receive input"
+            );
+            sleep(Duration::from_millis(16)).await;
+            self.browser.check_locators().await;
+            let current = self.query(l, action, options.clone()).await?;
+            if check.is_some_and(|v| current["checked"] == v) {
+                return Ok(());
+            }
+            (x, y) = self.point(&current)?;
         }
         if action == "hover" {
             return Ok(());
@@ -713,7 +726,7 @@ impl Page<'_> {
                     self.query(
                         &dest,
                         "drag",
-                        json!({"position":options["targetPosition"],"timeout":options["timeout"]}),
+                        json!({"position":options["targetPosition"],"timeout":options["timeout"],"_dragging":true}),
                     )
                     .await?
                 } else {
