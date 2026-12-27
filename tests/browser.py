@@ -153,6 +153,45 @@ def check(folder, binary, server):
         }""")["result"]
         assert callbacks == [True,"Local only",True,"Question!",["one.dat",None]], callbacks
         print("Popup, close, prompt and download handlers passed.")
+        dynamic = cli("run-code", """async page=>{
+            page.setDefaultTimeout(3000)
+            let seen=0
+            await page.route("**/dynamic",async (route,req)=>{
+                seen++
+                await route.fulfill({status:202,json:{method:req.method(),body:req.postData(),seen}})
+            })
+            await page.route(/dynamic$/,route=>route.fallback(),{times:1})
+            const post=await page.evaluate(async()=>{
+                const r=await fetch("/dynamic",{method:"POST",body:"abc"});return [r.status,await r.json()]
+            })
+            await page.route("**/headers",async route=>{
+                await route.continue()
+                let denied=false
+                try {await route.abort()} catch {denied=true}
+                if(!denied)throw Error("duplicate answer accepted")
+            })
+            await page.route("**/headers",route=>route.fallback({headers:{"X-Run":"yes"}}))
+            const headers=await page.evaluate(()=>fetch("/headers").then(r=>r.json()))
+            await page.route("**/no-connection",route=>route.abort("connectionrefused"))
+            const blocked=await page.evaluate(()=>fetch("/no-connection").then(()=>false,()=>true))
+            await page.route("**/page-mock",route=>route.fulfill({contentType:"text/html",body:"<title>Routed</title>"}))
+            const response=await page.goto("/page-mock")
+            const title=await page.title()
+            await page.unrouteAll()
+            await page.goto("/first")
+            return [post,seen,headers["X-Run"],blocked,response.status(),title]
+        }""")["result"]
+        assert dynamic == [[202,{"method":"POST","body":"abc","seen":1}],1,"yes",True,200,"Routed"], dynamic
+        assert all(path not in Page.visits for path in ["/dynamic", "/no-connection", "/page-mock"])
+        err=cli("run-code", """async page=>{
+            page.setDefaultTimeout(2500)
+            await page.route("**/interrupted",()=>{throw new Error("cancel route")})
+            await page.evaluate(()=>fetch("/interrupted"))
+        }""",fail=True)
+        assert "cancel route" in err["error"],err
+        assert cli("route-list")["result"]==[]
+        assert cli("eval","fetch('/interrupted').then(r=>r.status)")["result"]==200
+        print("Dynamic fulfill, fallback, request edits, abort and callback cleanup passed.")
         available = cli("eval", "typeof (document.modelContext ?? navigator.modelContext)?.registerTool")["result"]
         if available == "function":
             cli("eval", """(document.modelContext ?? navigator.modelContext).registerTool({name:"fixture_echo",description:"Local echo",

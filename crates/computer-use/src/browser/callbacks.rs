@@ -1,0 +1,114 @@
+//! Browser commands can suspend on a request that only the script can
+//! answer. Park the original Rust future and return a one-use ticket to
+//! the interpreter. The next step resumes that same future, so input and
+//! navigation are never replayed. No detached command runs between steps.
+use super::{Browser, actions::text};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, future::Future, pin::Pin};
+use uuid::Uuid;
+
+pub(super) fn run_id(p: &Value) -> Result<Uuid> {
+    Uuid::parse_str(text(p, "_script")?).context("invalid browser callback owner")
+}
+
+struct Pending {
+    run: Uuid,
+    browser: String,
+    future: Pin<Box<dyn Future<Output = Result<Value>> + Send>>,
+}
+
+/// Pending page operations for one browser. The host must call
+/// [Self::release] when a script stops or its channel is disconnected.
+#[derive(Default)]
+pub struct ScriptCommands {
+    pending: BTreeMap<Uuid, Pending>,
+}
+
+impl ScriptCommands {
+    /// Stop all suspended actions for the specified run, or all scripts
+    /// if the entire controller is being retired. Leave static rules alone.
+    pub fn release(&mut self, browser: &Browser, run: Option<Uuid>) {
+        self.pending
+            .retain(|_, p| run.is_some_and(|id| p.run != id));
+        let effects = browser.wire.state(|s| {
+            s.targets
+                .iter_mut()
+                .flat_map(|t| t.routes.release(&t.session, run))
+                .collect::<Vec<_>>()
+        });
+        for (session, method, params) in effects {
+            browser.wire.release(&session, method, params);
+        }
+    }
+
+    /// Service an operation for a script. The embedding host supplies a
+    /// run identity. A callback reply always names the same browser.
+    pub async fn execute(&mut self, browser: &mut Browser, p: Value) -> Result<Value> {
+        let action = text(&p, "action")?;
+        let run = run_id(&p)?;
+        let mut work = if matches!(action, "resume-operation" | "abandon-operation") {
+            let id = Uuid::parse_str(text(&p, "continuation")?)?;
+            ensure!(
+                self.pending
+                    .get(&id)
+                    .is_some_and(|w| w.run == run && w.browser == browser.id),
+                "expired browser continuation"
+            );
+            let work = self.pending.remove(&id).unwrap();
+            if action == "abandon-operation" {
+                self.release(browser, Some(run));
+                return Ok(json!({"browserId":browser.id,"result":null}));
+            }
+            work
+        } else {
+            // Only page operations can be suspended. Context and target
+            // ownership always stays with the real browser.
+            if p["_callbacks"] != true
+                || matches!(
+                    action,
+                    "context-new"
+                        | "context-close"
+                        | "tab-new"
+                        | "tab-select"
+                        | "tab-close"
+                        | "route-answer"
+                        | "unroute"
+                        | "route"
+                )
+            {
+                return browser.execute(p).await;
+            }
+            ensure!(
+                self.pending.len() < 32,
+                "too many suspended page operations"
+            );
+            let mut view = Browser {
+                wire: browser.wire.clone(),
+                id: browser.id.clone(),
+                product: browser.product.clone(),
+                selected: browser.selected.clone(),
+                contexts: browser.contexts.clone(),
+                extension: browser.extension,
+                process: None,
+                download_dirs: browser.download_dirs.clone(),
+            };
+            Pending {
+                run,
+                browser: browser.id.clone(),
+                future: Box::pin(async move { view.execute(p).await }),
+            }
+        };
+        tokio::select! {
+            biased;
+            ready=browser.wire.wait(|s|s.targets.iter().any(|t|t.routes.waiting(run)).then_some(()))=>{
+                ready?;
+                let task=browser.wire.state(|s|s.targets.iter_mut().find_map(|t|t.routes.take(run,&t.info.id))).context("paused request disappeared")?;
+                let key=Uuid::new_v4();
+                self.pending.insert(key,work);
+                Ok(json!({"browserId":browser.id,"tab":task["tab"],"callback":task,"continuation":key.to_string()}))
+            }
+            result=&mut work.future=>result,
+        }
+    }
+}

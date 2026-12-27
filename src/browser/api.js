@@ -17,16 +17,35 @@ function __browserAPI(host) {
         let id, timeout, navigationTimeout, selected, initial
         const pages = new Map()
         const contexts = new Map()
+        const handlers = new Map()
         const nativeContexts = new Map()
         async function send(action, params = {}) {
             const options = {...params, action}
+            if(handlers.size)options._callbacks=true
             if (name !== undefined) options.session = name
             if (id && action !== "open" && action !== "attach") options.browserId = id
             const limit = ["goto","reload","go-back","go-forward","wait-for-url"].includes(action)
                 ? navigationTimeout ?? timeout : timeout
             if (limit !== undefined && options.timeout === undefined) options.timeout = limit
             let row
-            try { row = await host(options) }
+            try {
+                row = await host(options)
+                while(row.callback){
+                    if(row.browserId)id=row.browserId
+                    const resume={continuation:row.continuation,browserId:id}
+                    if(name!==undefined)resume.session=name
+                    try{
+                        const handler=handlers.get(row.callback.handler)
+                        if(!handler)throw new Error("The route handler is no longer active")
+                        await handler.invoke(row.callback)
+                    }catch(error){
+                        await host({...resume,action:"abandon-operation"})
+                        handlers.clear()
+                        throw error
+                    }
+                    row=await host({...resume,action:"resume-operation"})
+                }
+            }
             catch (error) { throw new Error(error.error || error.message || String(error)) }
             if (row.browserId) id = row.browserId
             if (action === "close" || action === "detach") {
@@ -248,7 +267,26 @@ function __browserAPI(host) {
                 consoleMessages:opts=>run("console",opts),pageErrors:opts=>run("page-errors",opts),
                 clearConsoleMessages:()=>run("console",{clear:true}),clearPageErrors:()=>run("page-errors",{clear:true}),
                 routeFromHAR:(har,opts)=>run("route-from-har",typeof har==="string"?{...opts,filename:har}:{...opts,har}),
-                unroute:pattern=>run("unroute",pattern?{pattern}:{}),unrouteAll:()=>run("unroute"),
+                async route(match,fn,opts={}) {
+                    if(typeof fn!=="function")throw new TypeError("Expected a route handler")
+                    const rule=await raw("route",{...opts,pattern:typeof match==="function"?"**/*":pattern(match),handler:true})
+                    handlers.set(rule.id,{match,fn,page,invoke:async item=>{
+                        const req=traffic(item.request).request
+                        const answer=(decision,options)=>raw("route-answer",{ticket:item.ticket,decision,options})
+                        return __chRoute(fn,req,answer,typeof match==="function"?match:null)
+                    }})
+                },
+                async unroute(match,fn){
+                    if(fn===undefined && typeof match!=="function")await raw("unroute",match!==undefined?{pattern:pattern(match)}:{})
+                    for(const [key,item] of handlers){
+                        if(item.page!==page || (fn!==undefined && fn!==item.fn))continue
+                        if(match!==undefined && match!==item.match &&
+                           (!(match instanceof RegExp) || String(match)!==String(item.match)))continue
+                        if(fn!==undefined || typeof match==="function")await raw("unroute",{id:key})
+                        handlers.delete(key)
+                    }
+                },
+                unrouteAll:()=>page.unroute(),
                 waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:ms+1000}),
                 waitForURL:(url,opts)=>run("wait-for-url",{...opts,url:pattern(url)}),
                 waitForFunction:(fn,arg,opts)=>run("wait-for-function",{...opts,code:typeof fn==="string"?"()=>("+fn+")":source(fn),arg:arg??null}),

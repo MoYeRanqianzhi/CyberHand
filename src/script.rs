@@ -19,7 +19,8 @@ pub(crate) const PENDING: usize = 64;
 const WORKFLOW: &str = include_str!("workflow.js");
 const BROWSER: &str = concat!(
     include_str!("browser/api.js"),
-    "\n", include_str!("browser/events.js"),
+    "\n",
+    include_str!("browser/events.js"),
 );
 const PRELUDE: &str =
     "const {browser,page,chromium,firefox,webkit,expect}=__browserAPI(tools.browser);{\n";
@@ -60,6 +61,7 @@ pub(crate) enum Event {
 /// operation into a successful script receipt.
 #[derive(Default)]
 struct Budget {
+    browser_run: uuid::Uuid,
     calls: AtomicUsize,
     pending: AtomicUsize,
     workflows: AtomicUsize,
@@ -87,13 +89,33 @@ impl Budget {
                     return fail("at most 64 outstanding calls. Await earlier work first.");
                 }
             }
-            let args = match args.as_slice() {
+            let mut args = match args.as_slice() {
                 [] => json!({}),
                 [value @ HostValue::Object(_)] => value.to_json().expect("plain object"),
                 _ => return fail("supply one argument object"),
             };
             if args.to_string().len() > SOURCE_BYTES {
                 return fail("arguments exceed 128 KiB");
+            }
+            if name == "browser" {
+                // A callback is scoped to this interpreter, including
+                // across local IPC calls. Never accept its owner from JS.
+                args.as_object_mut().unwrap().remove("_script");
+                if args["_callbacks"] == true
+                    || args["handler"] == true
+                    || matches!(
+                        args["action"].as_str(),
+                        Some(
+                            "keydown"
+                                | "mousedown"
+                                | "route-answer"
+                                | "resume-operation"
+                                | "abandon-operation"
+                        )
+                    )
+                {
+                    args["_script"] = json!(budget.browser_run.to_string());
+                }
             }
             let mut abandoned = false;
             if let Some(scope) = &scope {
@@ -229,7 +251,10 @@ impl Script {
             "args exceed 128 KiB"
         );
         let (tx, rx) = mpsc::channel(PENDING * 2);
-        let budget = Arc::new(Budget::default());
+        let budget = Arc::new(Budget {
+            browser_run: uuid::Uuid::new_v4(),
+            ..Budget::default()
+        });
         let functions = budget.clone();
         let lines = code.lines().count() as u32;
         let browser = tools.contains(&"browser");

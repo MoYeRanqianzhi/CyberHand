@@ -214,7 +214,9 @@ impl State {
                         return effects;
                     }
                     "Fetch.requestPaused" | "Fetch.authRequired" => {
-                        let effect = t.routes.handle(session, method, p);
+                        let Some(effect) = t.routes.handle(session, method, p) else {
+                            return effects;
+                        };
                         if effect.1 == "Fetch.fulfillRequest" {
                             self.traffic
                                 .synthetic(session, &p["networkId"], &effect.2["body"]);

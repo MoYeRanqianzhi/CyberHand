@@ -16,6 +16,18 @@ pub(super) struct Routes {
     credentials: Option<Credentials>,
     attempted: BTreeSet<String>,
     cors: BTreeMap<String, String>,
+    paused: Vec<Paused>,
+}
+
+// The browser request ID stays inside the transport. A script receives
+// only an opaque one-use ticket and the request's public fields.
+struct Paused {
+    run: Uuid,
+    rule: Uuid,
+    ticket: Uuid,
+    request: Value,
+    delivered: bool,
+    bytes: usize,
 }
 
 struct Credentials {
@@ -26,6 +38,7 @@ struct Credentials {
 }
 
 struct Rule {
+    handler: Option<Uuid>,
     archive: Option<Archive>,
     id: Uuid,
     source: Value,
@@ -351,6 +364,11 @@ impl Rule {
         }
         Ok(Self {
             id: Uuid::new_v4(),
+            handler: if p["handler"] == true {
+                Some(super::callbacks::run_id(p)?)
+            } else {
+                None
+            },
             archive,
             source,
             pattern,
@@ -376,9 +394,12 @@ impl Rule {
                 .archive
                 .as_ref()
                 .is_none_or(|a| !a.fallback || a.find(p).is_some())
-            && self
-                .pattern
-                .is_match(p["request"]["url"].as_str().unwrap_or_default())
+            && self.pattern.is_match(
+                p["originalUrl"]
+                    .as_str()
+                    .or_else(|| p["request"]["url"].as_str())
+                    .unwrap_or_default(),
+            )
             && self
                 .resource
                 .as_deref()
@@ -389,7 +410,9 @@ impl Rule {
     }
 
     fn describe(&self) -> Value {
-        let mode = if self.archive.is_some() {
+        let mode = if self.handler.is_some() {
+            "handler"
+        } else if self.archive.is_some() {
             "har"
         } else if self.reason.is_some() {
             "abort"
@@ -449,6 +472,145 @@ impl Rule {
 }
 
 impl Routes {
+    // Fallback changes the next handler's view of the request, but URL
+    // matching still uses the original URL. Carry forward the CDP edits
+    // too, so a final continue with no options keeps earlier changes.
+    fn inherit(p: &Value, args: &mut Value) {
+        for key in ["headers", "url", "method", "postData"] {
+            if args.get(key).is_none()
+                && let Some(value) = p["overrides"].get(key)
+            {
+                args[key] = value.clone();
+            }
+        }
+    }
+
+    pub fn waiting(&self, run: Uuid) -> bool {
+        self.paused.iter().any(|p| p.run == run && !p.delivered)
+    }
+
+    pub fn take(&mut self, run: Uuid, tab: &str) -> Option<Value> {
+        let item = self
+            .paused
+            .iter_mut()
+            .find(|p| p.run == run && !p.delivered)?;
+        item.delivered = true;
+        let req = &item.request["request"];
+        Some(
+            json!({"kind":"route","tab":tab,"handler":item.rule.to_string(),"ticket":item.ticket.to_string(),
+            "request":{"index":item.ticket.to_string(),"method":req["method"],"url":req["url"],
+            "requestHeaders":req["headers"],"requestBody":req["postData"],"resourceType":item.request["resourceType"]}}),
+        )
+    }
+
+    pub fn release(&mut self, session: &str, run: Option<Uuid>) -> Vec<Effect> {
+        let active = self.active();
+        let mut effects = vec![];
+        self.rules.retain(|r| {
+            r.handler
+                .is_none_or(|id| run.is_some_and(|want| want != id))
+        });
+        self.paused.retain(|item| {
+            if run.is_some_and(|want| want != item.run) {
+                return true;
+            }
+            effects.push((
+                session.into(),
+                "Fetch.failRequest",
+                json!({"requestId":item.request["requestId"],"errorReason":"Aborted"}),
+            ));
+            false
+        });
+        if active && !self.active() {
+            effects.push((session.into(), "Fetch.disable", json!({})));
+            effects.push((
+                session.into(),
+                "Network.setCacheDisabled",
+                json!({"cacheDisabled":false}),
+            ));
+        }
+        effects
+    }
+
+    // Validate the entire decision before consuming the ticket. A malformed
+    // fulfillment can still be corrected or aborted by its owning handler.
+    fn answer(&mut self, session: &str, p: &Value) -> Result<(Value, Option<Effect>)> {
+        let run = super::callbacks::run_id(p)?;
+        let ticket = Uuid::parse_str(text(p, "ticket")?)?;
+        let at = self
+            .paused
+            .iter()
+            .position(|it| it.delivered && it.run == run && it.ticket == ticket)
+            .context("request was already handled or belongs to another run")?;
+        let decision = text(p, "decision")?;
+        let mut options = p["options"].clone();
+        ensure!(options.is_object(), "invalid route options");
+        options["pattern"] = json!("**/*");
+        match decision {
+            "abort" => options["abort"] = options.get("errorCode").cloned().unwrap_or(json!(true)),
+            "fulfill" => {
+                if options.get("status").is_none() {
+                    options["status"] = json!(200);
+                }
+            }
+            "continue" | "fallback" => {
+                if let Some(url) = options.get("url") {
+                    let old = origin(text(&self.paused[at].request["request"], "url")?)?;
+                    let new = origin(url.as_str().context("invalid request URL")?)?;
+                    ensure!(
+                        old.scheme() == new.scheme(),
+                        "request URL must keep its protocol"
+                    );
+                    options["upstream"] = json!(new.as_str());
+                }
+                if let Some(method) = options.get("method") {
+                    options["overrideMethod"] = method.clone();
+                }
+            }
+            _ => bail!("unknown route response"),
+        }
+        let rule = Rule::parse(&options)?;
+        let item = self.paused.remove(at);
+        let id = item.request["requestId"].clone();
+        let network = item.request["networkId"].clone();
+        let (method, mut args) = rule.decision(&item.request);
+        if method == "Fetch.continueRequest" {
+            Self::inherit(&item.request, &mut args)
+        }
+        if decision == "fallback" {
+            let before = self
+                .rules
+                .iter()
+                .position(|r| r.id == item.rule)
+                .unwrap_or(0);
+            if self.rules[..before]
+                .iter()
+                .any(|r| r.matches(&item.request))
+            {
+                let mut next = item.request;
+                if next.get("originalUrl").is_none() {
+                    next["originalUrl"] = next["request"]["url"].clone()
+                }
+                for key in ["url", "method", "postData"] {
+                    if let Some(v) = options.get(key) {
+                        next["request"][key] = v.clone()
+                    }
+                }
+                if let Some(pairs) = args["headers"].as_array() {
+                    next["request"]["headers"] = json!({});
+                    for pair in pairs {
+                        next["request"]["headers"][pair["name"].as_str().unwrap()] =
+                            pair["value"].clone()
+                    }
+                }
+                next["overrides"] = args;
+                return Ok((network, self.dispatch(session, &next, before)));
+            }
+        }
+        args["requestId"] = id;
+        Ok((network, Some((session.into(), method, args))))
+    }
+
     pub fn active(&self) -> bool {
         self.credentials.is_some() || !self.rules.is_empty()
     }
@@ -456,7 +618,7 @@ impl Routes {
         json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}],"handleAuthRequests":self.credentials.is_some()})
     }
 
-    pub fn handle(&mut self, session: &str, method: &str, p: &Value) -> Effect {
+    pub fn handle(&mut self, session: &str, method: &str, p: &Value) -> Option<Effect> {
         let id = p["requestId"].as_str().unwrap_or_default();
         let (command, mut args) = if method == "Fetch.authRequired" {
             let challenge = &p["authChallenge"];
@@ -492,26 +654,78 @@ impl Routes {
             } else {
                 ("Fetch.continueRequest", json!({}))
             }
-        } else if let Some(rule) = self.rules.iter_mut().rev().find(|r| r.matches(p)) {
-            rule.hits += 1;
-            if let Some(cors) = &rule.cors
-                && rule.response.is_none()
-                && self.cors.len() < 4096
-            {
-                self.cors.insert(id.to_owned(), cors.clone());
-            }
-            rule.decision(p)
         } else {
-            ("Fetch.continueRequest", json!({}))
+            return self.dispatch(session, p, self.rules.len());
         };
         args["requestId"] = json!(id);
-        (session.to_owned(), command, args)
+        Some((session.to_owned(), command, args))
+    }
+
+    fn dispatch(&mut self, session: &str, p: &Value, before: usize) -> Option<Effect> {
+        let id = p["requestId"].as_str().unwrap_or_default();
+        let (command, mut args) =
+            if let Some(rule) = self.rules[..before].iter_mut().rev().find(|r| r.matches(p)) {
+                rule.hits += 1;
+                if let Some(run) = rule.handler {
+                    let bytes = p.to_string().len();
+                    if self.paused.len() >= 64
+                        || self.paused.iter().map(|q| q.bytes).sum::<usize>() + bytes > 4 << 20
+                    {
+                        return Some((
+                            session.into(),
+                            "Fetch.failRequest",
+                            json!({"requestId":id,"errorReason":"Failed"}),
+                        ));
+                    }
+                    self.paused.push(Paused {
+                        run,
+                        rule: rule.id,
+                        ticket: Uuid::new_v4(),
+                        request: p.clone(),
+                        delivered: false,
+                        bytes,
+                    });
+                    return None;
+                }
+                if let Some(cors) = &rule.cors
+                    && rule.response.is_none()
+                    && self.cors.len() < 4096
+                {
+                    self.cors.insert(id.to_owned(), cors.clone());
+                }
+                rule.decision(p)
+            } else {
+                ("Fetch.continueRequest", json!({}))
+            };
+        if command == "Fetch.continueRequest" {
+            Self::inherit(p, &mut args)
+        }
+        args["requestId"] = json!(id);
+        Some((session.to_owned(), command, args))
     }
 }
 
 impl Page<'_> {
     pub(super) async fn route(&self, action: &str, p: &Value) -> Result<Value> {
         let wire = &self.browser.wire;
+        if action == "route-answer" {
+            let effect = wire.state(|s| -> Result<_> {
+                let t = s
+                    .targets
+                    .iter_mut()
+                    .find(|t| t.session == self.session)
+                    .context("page closed")?;
+                let (network, effect) = t.routes.answer(&self.session, p)?;
+                if let Some((_, "Fetch.fulfillRequest", args)) = &effect {
+                    s.traffic.synthetic(&self.session, &network, &args["body"]);
+                }
+                Ok(effect)
+            })?;
+            if let Some((_, method, args)) = effect {
+                self.call(method, args).await?;
+            }
+            return Ok(Value::Null);
+        }
         if action == "route-list" {
             return self.attached(|t| {
                 json!(

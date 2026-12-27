@@ -76,6 +76,25 @@ def exercise(binary, root, origin, *options):
         received = browser("network_request", index=index, part="response-body")["result"]
         assert received == "local-only", received
         browser("network_request", index=index, part="close-all", fail=True)
+        # Cancel while a page command is suspended inside a JavaScript
+        # handler. The unrelated static route must survive that run.
+        before = Page.visits.count("/entered")
+        send("tools/call", {"name":"browser_run", "_meta":{"threadId":"a"}, "arguments":{
+            "code":"""await page.route("**/suspended",async route=>{
+                 await page.evaluate(()=>fetch("/entered").then(r=>r.text()))
+                 await page.waitForTimeout(20000)
+                 await route.continue()
+               })
+               return await page.evaluate(()=>fetch("/suspended").then(r=>r.text()))"""}}, 7)
+        for _ in range(100):
+            if Page.visits.count("/entered") > before:
+                break
+            time.sleep(.05)
+        assert Page.visits.count("/entered") == before+1
+        send("notifications/cancelled", {"requestId":7})
+        assert [r["pattern"] for r in browser("route_list")["result"]] == ["**/mcp"]
+        assert browser("evaluate", function="()=>fetch('/suspended').then(r=>r.status)")["result"] == 200
+        assert browser("evaluate", function="()=>fetch('/mcp').then(r=>r.text())")["result"] == "local-only"
         browser("verify_element_visible", role="button", accessibleName="Submit")
         browser("verify_value", target=field, type="textbox", value="one")
         assert browser("evaluate", function="el=>el.value", target=field, format="json")["result"] == '"one"'

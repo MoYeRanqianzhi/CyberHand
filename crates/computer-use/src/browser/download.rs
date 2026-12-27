@@ -122,7 +122,7 @@ impl Browser {
             p["browserContextId"] = json!(context)
         }
         self.wire.call("", "Browser.setDownloadBehavior", p).await?;
-        self.download_dirs.insert(context.to_owned(), dir);
+        self.download_dirs.insert(context.to_owned(), dir.into());
         Ok(())
     }
 }

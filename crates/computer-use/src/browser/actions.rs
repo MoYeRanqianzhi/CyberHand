@@ -473,7 +473,12 @@ impl Page<'_> {
             "webmcp-list" | "webmcp-call" => return self.webmcp(action, p).await,
             "request-metadata" => return self.request_metadata(p).await,
             "har-save" | "har-start" | "har-stop" => return self.har(action, p).await,
-            "route" | "route-from-har" | "route-list" | "unroute" | "set-http-credentials" => {
+            "route"
+            | "route-answer"
+            | "route-from-har"
+            | "route-list"
+            | "unroute"
+            | "set-http-credentials" => {
                 return self.route(action, p).await;
             }
             "requests" | "request" | "request-headers" | "request-body" | "response-headers"

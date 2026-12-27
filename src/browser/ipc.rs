@@ -175,14 +175,22 @@ async fn exchange(
     } else {
         Access::Tool
     };
-    let mut held = std::collections::BTreeSet::new();
+    let mut scripts = std::collections::BTreeMap::new();
     let result = async {
         loop {
             let p = envelope["request"].take();
-            if access == Access::Tool
-                && matches!(p["action"].as_str(), Some("keydown" | "mousedown"))
-            {
-                held.insert(super::session_name(&p)?.to_owned());
+            if let Some(run) = p.get("_script") {
+                ensure!(
+                    access == Access::Tool,
+                    "script identity is reserved for run"
+                );
+                let run = uuid::Uuid::parse_str(run.as_str().context("invalid script owner")?)?;
+                let name = super::session_name(&p)?.to_owned();
+                ensure!(
+                    scripts.get(&name).is_none_or(|old| *old == run),
+                    "script owner changed"
+                );
+                scripts.insert(name, run);
             }
             let mut response = tokio::select! {
                 biased;
@@ -212,8 +220,8 @@ async fn exchange(
         }
     }
     .await;
-    for name in held {
-        pool.release(&owner, &name).await;
+    for (name, run) in scripts {
+        pool.release_run(&owner, &name, Some(run)).await;
     }
     result
 }

@@ -13,6 +13,7 @@
 //! # Ok(()) }
 //! ```
 mod actions;
+mod callbacks;
 mod download;
 mod events;
 mod extension;
@@ -28,6 +29,7 @@ mod webmcp;
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};
+pub use callbacks::ScriptCommands;
 pub use download::Download;
 pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};
@@ -73,7 +75,7 @@ pub struct Browser {
     contexts: BTreeMap<String, String>,
     product: String,
     extension: Option<Extension>,
-    download_dirs: BTreeMap<String, tempfile::TempDir>,
+    download_dirs: BTreeMap<String, std::sync::Arc<tempfile::TempDir>>,
 }
 
 impl Browser {

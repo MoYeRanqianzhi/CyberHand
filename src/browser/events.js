@@ -194,3 +194,38 @@ function __chTraffic(page,command) {
     }
     return pair
 }
+
+// The continuation stays with Rust. A callback can close over script
+// variables but can answer a particular intercepted request only once.
+async function __chRoute(fn,request,answer,predicate) {
+    let done
+    function finish(decision,params={}){
+        if(done)throw new Error("Route already handled")
+        const options={...params}
+        if(options.headers){
+            const headers={},removed=[]
+            for(const [name,value] of Object.entries(options.headers)){
+                if(value===undefined || value===null)removed.push(name)
+                else headers[name]=String(value)
+            }
+            options.headers=headers
+            if(removed.length)options.removeHeaders=removed
+        }
+        if(options.body instanceof Uint8Array){
+            let binary=""
+            for(const byte of options.body)binary+=String.fromCharCode(byte)
+            options.bodyBase64=btoa(binary)
+            delete options.body
+        }
+        if(options.path!==undefined)throw new Error("Use a host-authorized bodyFile for file-backed routes")
+        done=answer(decision,options)
+        return done
+    }
+    const route={request:()=>request,continue:opts=>finish("continue",opts),
+        fulfill:opts=>finish("fulfill",opts),fallback:opts=>finish("fallback",opts),
+        abort:(errorCode="failed")=>finish("abort",{errorCode})}
+    if(predicate && !await predicate(new URL(request.url())))return route.fallback()
+    await fn(route,request)
+    if(!done)throw new Error("Route handler returned without a decision")
+    return await done
+}

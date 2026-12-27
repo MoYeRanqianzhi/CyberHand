@@ -5927,8 +5927,13 @@ async fn harness_browser_tools_workflows_and_workspace_are_isolated() -> Result<
             const read=await page.locator("input").evaluate(el=>el.files[0].text())
             let protectedPath=false
             try{await page.locator("input").setInputFiles("../unapproved")}catch(e){protectedPath=true}
+            const title="Separate"
             const h=workflow(async w=>{
-                await w.browser.open({preset:"test",url:"data:text/html,<title>Separate</title>"})
+                await w.browser.open({preset:"test"})
+                await w.page.route("http://127.0.0.1:49194/**", async route=>{
+                    await route.fulfill({contentType:"text/html",body:"<title>"+title+"</title>"})
+                })
+                await w.page.goto("http://127.0.0.1:49194/workflow")
                 return [await w.page.title(), w.browser.id()]
             })
             const inner=await h.wait()

@@ -78,6 +78,7 @@ pub(crate) enum Access {
 
 struct Instance {
     registration: Option<host::Registration>,
+    scripts: cyberhand_computer_use::browser::ScriptCommands,
     browser: Browser,
     profile: profile::Profile,
     label: String,
@@ -146,14 +147,19 @@ impl Pool {
         .await;
     }
     pub async fn release(&self, owner: &Controller, name: &str) {
+        self.release_run(owner, name, None).await
+    }
+
+    pub async fn release_run(&self, owner: &Controller, name: &str, run: Option<uuid::Uuid>) {
         let slot = self
             .0
             .borrow()
             .get(&(owner.key.clone(), name.to_owned()))
             .cloned();
         if let Some(slot) = slot
-            && let Some(instance) = slot.lock().await.as_ref()
+            && let Some(instance) = slot.lock().await.as_mut()
         {
+            instance.scripts.release(&instance.browser, run);
             instance.browser.release_input();
         }
     }
@@ -335,6 +341,7 @@ impl Pool {
                 return Err(error);
             }
             *state = Some(Instance {
+                scripts: Default::default(),
                 registration: self.1.as_ref().map(|directory| {
                     directory.register(owner, &name, &browser, action == "attach", &profile)
                 }),
@@ -465,7 +472,11 @@ impl Instance {
             }
             _ => {}
         }
-        Box::pin(self.browser.execute(p)).await
+        if p.get("_script").is_some() {
+            self.scripts.execute(&mut self.browser, p).await
+        } else {
+            Box::pin(self.browser.execute(p)).await
+        }
     }
 }
 
