@@ -1,7 +1,7 @@
 //! API traffic has no renderer and no page ID. Each logical call owns
 //! one trace action and zero or more HTTP exchanges. A redirect, retry
 //! or authentication challenge has its own headers, body and clock.
-use super::{Chunk, Trace};
+use super::{Chunk, Trace, disk};
 use crate::browser::{
     HarArchive, HarContent, HarMode, HarOptions, actions::text, har, network::har as recording,
     request::connection::Hop, route::url_pattern,
@@ -25,16 +25,25 @@ struct Recording {
 
 /// Scoped HTTP tracing for [super::super::ApiRequestContext::fetch_traced]
 /// and [super::super::Browser::fetch_traced]. Keep one instance per API
-/// context. Dropping an unfinished recording releases its data without
-/// writing a file or changing the browser's tracing settings.
+/// context. An unfinished recording never publishes a ZIP. Live traces
+/// use a private temporary directory unless the host supplies one.
 #[derive(Default)]
 pub struct ApiTracing {
     trace: Option<Trace>,
     har: Option<Recording>,
     reference: Option<String>,
+    directory: Option<std::path::PathBuf>,
 }
 
 impl ApiTracing {
+    /// Retain intermediate files under a host-selected directory. The
+    /// script selects only a single file-name prefix, never this path.
+    pub fn with_directory(directory: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            directory: Some(directory.into()),
+            ..Default::default()
+        }
+    }
     /// True while a trace (including a gap between chunks) or a HAR
     /// recording is open.
     pub fn is_active(&self) -> bool {
@@ -92,25 +101,32 @@ impl ApiTracing {
             }
             "tracing-start" => {
                 ensure!(self.trace.is_none(), "API context is already tracing");
-                self.trace = Some(Trace::start(p, 0, &Value::Null, "")?);
+                let prepared = disk::Prepared::open(p, self.directory.clone(), None).await?;
+                let trace = Trace::start(p, 0, &Value::Null, "", prepared)?;
+                let output = trace.disk.clone();
+                if let Some(record) = &output {
+                    record.writer.sync().await?
+                }
+                self.trace = Some(trace);
                 self.reference
                     .get_or_insert_with(|| format!("request-context@{}", Uuid::new_v4()));
-                Ok(Value::Null)
+                super::finish(p, None, output).await
             }
             action => {
                 let trace = self.trace.as_mut().context("start API tracing first")?;
-                let chunk = trace.change(p, &Value::Null, "")?;
+                let prepared = disk::Prepared::open(p, None, trace.disk.clone()).await?;
+                let chunk = trace.change(p, &Value::Null, "", prepared)?;
+                let output = trace.disk.clone();
                 if action == "tracing-stop" {
                     self.trace = None
                 }
-                let Some(mut chunk) = chunk else {
-                    return Ok(Value::Null);
-                };
-                if p["discard"] == true {
-                    return Ok(Value::Null);
+                if let Some(record) = &output
+                    && let Err(error) = record.writer.sync().await
+                {
+                    self.trace = None;
+                    return Err(error);
                 }
-                chunk.close_groups();
-                tokio::task::spawn_blocking(move || chunk.pack()).await?
+                super::finish(p, chunk, output).await
             }
         }
     }
@@ -328,7 +344,7 @@ impl Exchange<'_> {
         {
             row["_apiRequestRef"] = json!(self.reference);
             if let Some((bytes, _)) = body
-                && let Some(file) = c.store(bytes.to_vec(), "bin")
+                && let Some(file) = c.store(bytes, "resources", "bin")
             {
                 row["response"]["content"]["_file"] = json!(file)
             }
@@ -342,7 +358,7 @@ impl Exchange<'_> {
                 } else {
                     data.into_bytes()
                 };
-                if let Some(name) = c.store(bytes, "bin") {
+                if let Some(name) = c.store(&bytes, "resources", "bin") {
                     post.insert("_file".into(), json!(name));
                 }
             }
@@ -351,6 +367,9 @@ impl Exchange<'_> {
             row["_monotonicTime"] = json!((wall - c.wall as f64).max(0.));
             let data = super::network::line(row);
             if c.network.len() < 2048 && c.reserve(data.len()) {
+                if let Some(writer) = &c.writer {
+                    writer.network(data.clone())
+                }
                 c.network.push(data)
             } else {
                 c.truncated = true

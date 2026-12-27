@@ -74,7 +74,7 @@ pub(crate) fn needs_files(p: &Value) -> bool {
         || (action == "screenshot" && p.get("stylePath").is_some())
         || p.pointer("/options/recordVideo/dir").is_some()
         || (matches!(action, "open" | "attach")
-            && ["artifactsDir", "downloadsPath"]
+            && ["artifactsDir", "downloadsPath", "tracesDir"]
                 .iter()
                 .any(|key| p.get(key).is_some()))
         || (p.get("path").is_some() && file_path(action))
@@ -203,7 +203,7 @@ pub(crate) fn prepare(
         *dir = json!(files::browser_directory(root, access, name)?);
     }
     if matches!(action.as_str(), "open" | "attach") {
-        for key in ["artifactsDir", "downloadsPath"] {
+        for key in ["artifactsDir", "downloadsPath", "tracesDir"] {
             if let Some(dir) = p.get_mut(key) {
                 let name = dir.as_str().context("expected an output directory")?;
                 if Path::new(name).file_name().is_some() {

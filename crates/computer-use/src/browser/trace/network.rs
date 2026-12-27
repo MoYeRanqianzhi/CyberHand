@@ -14,7 +14,8 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Journal {
-    rows: Vec<Arc<[u8]>>,
+    pub rows: Vec<Arc<[u8]>>,
+    pub writer: Option<super::disk::Writer>,
     files: BTreeMap<String, (usize, Arc<[u8]>)>,
     pending: VecDeque<Pending>,
     used: usize,
@@ -128,7 +129,11 @@ impl Journal {
                 return None;
             }
             self.used += cost;
-            self.files.insert(name.clone(), (index, bytes.into()));
+            let data: Arc<[u8]> = bytes.into();
+            if let Some(writer) = &self.writer {
+                writer.resource(&name, data.clone())
+            }
+            self.files.insert(name.clone(), (index, data));
         }
         Some(name)
     }
@@ -160,7 +165,11 @@ impl Journal {
         // Replies can arrive out of order. Keep the original sequence
         // even when the second renderer answered first.
         while self.pending.front().is_some_and(|r| r.ready) {
-            self.rows.push(line(self.pending.pop_front().unwrap().data));
+            let data = line(self.pending.pop_front().unwrap().data);
+            if let Some(writer) = &self.writer {
+                writer.network(data.clone())
+            }
+            self.rows.push(data);
         }
     }
 }

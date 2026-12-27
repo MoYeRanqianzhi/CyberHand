@@ -185,6 +185,17 @@ impl Invitation {
     }
 
     pub async fn accept(self, limit: Duration) -> Result<Browser> {
+        self.accept_with_artifacts(limit, Default::default()).await
+    }
+
+    /// Use the same host-selected trace and video destinations as a
+    /// direct connection. No output path is sent to the extension and
+    /// the attachment never changes the user's default download policy.
+    pub async fn accept_with_artifacts(
+        self,
+        limit: Duration,
+        artifacts: super::ArtifactDirectories,
+    ) -> Result<Browser> {
         timeout(limit,async move {
             let socket = loop {
                 let (stream,addr) = self.listener.accept().await?;
@@ -206,6 +217,7 @@ impl Invitation {
             drop(self.listener);
             let mut browser = Browser::from_wire(Wire::websocket(socket), false).await?;
             browser.extension = Some(self.extension);
+            browser.artifacts = artifacts;
             Ok::<_,anyhow::Error>(browser)
         }).await.context("no approved extension connection. Check installation, browser profile and the consent page")?
     }

@@ -288,6 +288,7 @@ impl Profile {
             artifacts: cyberhand_computer_use::browser::ArtifactDirectories {
                 root: directory("artifactsDir")?,
                 downloads: directory("downloadsPath")?,
+                traces: directory("tracesDir")?,
             },
             webmcp: find("webmcp") == Some(&Value::Bool(true))
                 || launch_options["args"]

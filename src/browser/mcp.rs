@@ -45,13 +45,13 @@ const TOOLS: &[Spec] = &[
         "open",
         "Start a new isolated browser",
         "",
-        "url browser preset headed webmcp device mobile viewport",
+        "url browser preset headed webmcp device mobile viewport artifactsDir downloadsPath tracesDir",
     ),
     (
         "attach",
         "Request tab approval in the installed browser extension or attach to a host-configured CDP preset",
         "",
-        "browser extension preset noDefaults slowMo",
+        "browser extension preset noDefaults slowMo artifactsDir downloadsPath tracesDir",
     ),
     ("sessions", "List this conversation's browsers", "", ""),
     (
@@ -125,25 +125,25 @@ const TOOLS: &[Spec] = &[
         "start_tracing",
         "Start a trace of actions in this browser context",
         "",
-        "title screenshots snapshots ariaSnapshots screenSnapshots",
+        "name title screenshots snapshots ariaSnapshots screenSnapshots live",
     ),
     (
         "stop_tracing",
         "Export the active trace as a ZIP with an offline viewer",
         "",
-        "filename",
+        "filename discard",
     ),
     (
         "start_tracing_chunk",
         "Start a new trace chunk, discarding an unsaved chunk",
         "",
-        "title",
+        "name title",
     ),
     (
         "stop_tracing_chunk",
         "Export this trace chunk without ending tracing",
         "",
-        "filename",
+        "filename discard",
     ),
     (
         "tracing_group",
@@ -569,6 +569,8 @@ fn property(key: &str) -> Value {
         | "omitContent"
         | "screenshots"
         | "snapshots"
+        | "live"
+        | "discard"
         | "ariaSnapshots"
         | "screenSnapshots"
         | "step"
@@ -638,6 +640,10 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
         .find(|s| s.0 == name)
         .context("unknown browser tool")?;
     let obj = p.as_object().context("expected browser arguments")?;
+    ensure!(
+        p["discard"] != true || p.get("filename").is_none(),
+        "discard conflicts with a trace filename"
+    );
     let schema = properties(spec);
     for (k, v) in obj {
         let prop = schema.get(k).context("unexpected browser tool argument")?;

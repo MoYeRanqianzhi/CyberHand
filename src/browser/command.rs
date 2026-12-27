@@ -38,7 +38,7 @@ pub(crate) const HELP: &str = r##"Examples
 Session      open [URL]  attach  list [--all]  info  get-config  close  detach  close-all
 Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  show --kill
              --headed  --persistent  --profile=DIR  --config=FILE  --idle-timeout=MS
-             --is-local  --no-defaults  --artifacts-dir=DIR  --downloads-path=DIR
+             --is-local  --no-defaults  --artifacts-dir=DIR  --downloads-path=DIR  --traces-dir=DIR
              --browser-id=ID rejects a session that has since been replaced
 Pages        goto URL  go-back  go-forward  reload  title  url  content  set-content HTML
              tab-list  tab-new [URL]  tab-select ID|INDEX  tab-close [ID|INDEX]
@@ -62,8 +62,9 @@ Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              download-path ID  download-read ID --offset=N [--length=N]
              event-cursor  events --after=N  wait-for-event EVENT [--after=N]
              recording-start  recording-read  recording-stop [FILE]
-             tracing-start [--title=NAME] [--aria-snapshots]  tracing-stop [FILE]
-             tracing-start-chunk [TITLE]  tracing-stop-chunk [FILE]
+             tracing-start [--name=PREFIX] [--title=NAME] [--live] [--aria-snapshots]
+             tracing-start-chunk [TITLE] [--name=PREFIX]  tracing-stop-chunk [FILE | --discard]
+             tracing-stop [FILE | --discard]
              tracing-group NAME  tracing-group-end
              video-start [FILE.webm|FILE.mp4] [--size=WIDTHxHEIGHT] [--fps=25] [--cursor]
              video-chapter TITLE [--description=TEXT] [--duration=MS]  video-stop [FILE]
@@ -185,6 +186,7 @@ pub(super) fn resolve_files(base: &Path, value: &mut Value) -> Result<()> {
                 "userDataDir",
                 "artifactsDir",
                 "downloadsPath",
+                "tracesDir",
             ] {
                 if let Some(raw) = group.get(key).and_then(Value::as_str) {
                     group.insert(key.to_owned(), json!(base.join(raw)));
@@ -411,6 +413,8 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "outline"
                     | "asFunction"
                     | "snapshots"
+                    | "live"
+                    | "discard"
                     | "ariaSnapshots"
                     | "screenSnapshots"
                     | "screenshots"
@@ -552,6 +556,7 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
         "userDataDir",
         "artifactsDir",
         "downloadsPath",
+        "tracesDir",
     ] {
         if let Some(path) = p[key].as_str() {
             p[key] = json!(std::path::absolute(path)?);
@@ -614,6 +619,13 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
         let obj = p.as_object_mut().unwrap();
         obj.entry("screenshots").or_insert(json!(true));
         obj.entry("snapshots").or_insert(json!(true));
+    }
+    if p["discard"] == true {
+        ensure!(
+            matches!(action.as_str(), "tracing-stop" | "tracing-stop-chunk")
+                && p.get("filename").is_none(),
+            "use --discard without a trace filename"
+        );
     }
     let output = p["filename"].as_str().map(PathBuf::from);
     if let Some(path) = &output {

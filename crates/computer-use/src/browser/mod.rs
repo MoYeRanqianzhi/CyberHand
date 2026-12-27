@@ -425,9 +425,9 @@ impl Browser {
             s.defaults.remove(id);
             s.credentials.remove(id);
             s.forget_scripts(id);
-            s.traces.remove(id);
             s.hars.forget(id);
         });
+        let traces = Box::pin(self.finish_traces(Some(id))).await;
         self.download_dirs.remove(id);
         let videos = Box::pin(self.video_after_close(Some(id), None)).await;
         self.contexts.remove(name);
@@ -436,7 +436,7 @@ impl Browser {
         if selected {
             self.selected.clear()
         }
-        videos
+        videos.and(traces)
     }
 
     async fn attach_blank(&mut self, context: Option<&str>) -> Result<(String, String)> {
@@ -569,6 +569,7 @@ impl Browser {
     pub async fn close(mut self) -> Result<()> {
         Box::pin(self.video_before_close(None, None)).await;
         let videos = Box::pin(self.video_after_close(None, None)).await;
+        let traces = Box::pin(self.finish_traces(None)).await;
         if let Some(process) = &mut self.process {
             let _ = timeout(
                 Duration::from_secs(3),
@@ -594,7 +595,7 @@ impl Browser {
                 .await;
             }
         }
-        videos
+        videos.and(traces)
     }
 }
 

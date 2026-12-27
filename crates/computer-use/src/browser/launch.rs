@@ -162,6 +162,7 @@ impl Engine {
 pub struct ArtifactDirectories {
     pub root: Option<PathBuf>,
     pub downloads: Option<PathBuf>,
+    pub traces: Option<PathBuf>,
 }
 
 /// Settings provided by the embedding application. Never deserialize path

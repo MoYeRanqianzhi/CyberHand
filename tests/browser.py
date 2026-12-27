@@ -3202,6 +3202,109 @@ def check_dialog_isolation(cli, tab):
     print("Simultaneous dialogs stayed bound to their own tabs.")
 
 
+def check_trace_files(cli,root,origin):
+    """Read an active trace as a concurrent viewer and compare it with the export."""
+    folder=root/"trace-output"
+    folder.mkdir()
+    def cmd(*args,**kwargs):
+        return cli("-s","live",*args,**kwargs)
+    def rows(path,accept):
+        end=time.monotonic()+5
+        items=[]
+        while time.monotonic()<end:
+            if path.exists():
+                # The writer may still be in the middle of the last row.
+                items=[json.loads(line) for line in path.read_bytes().split(b"\n")[:-1]]
+                if accept(items):
+                    return items
+            time.sleep(.025)
+        raise AssertionError((path,list(r.get("type") for r in items[-5:])))
+    cmd("open","/first","--config=browser.json","--artifacts-dir=trace-other","--traces-dir=trace-output")
+    try:
+        for name in ("../outside",r"a\b","..","bad:name","NUL","com1.other"," name"):
+            cmd("tracing-start","--name="+name,"--live",fail=True)
+        assert not (root/"outside.trace").exists()
+        (folder/"busy.network").write_bytes(b"unrelated")
+        cmd("tracing-start","--name=busy","--live",fail=True)
+        assert (folder/"busy.network").read_bytes()==b"unrelated" and not (folder/"busy.trace").exists()
+        info=cmd("tracing-start","--name=watch","--live","--title=During","--aria-snapshots","--screen-snapshots")["result"]
+        assert info=={"name":"watch","trace":"watch.trace","network":"watch.network","live":True},info
+        path=folder/info["trace"]
+        network=folder/info["network"]
+        assert json.loads(path.read_bytes())["title"]=="During"
+        cmd("fill","input","sample")
+        cmd("eval",'(async()=>{console.log("captured");await fetch("/bytes").then(r=>r.arrayBuffer())})()')
+        events=rows(path,lambda items:any(r["type"]=="console" and "captured" in r["text"] for r in items))
+        assert {"screencast-frame","screenshot","aria-snapshot","before","after"}<={r["type"] for r in events},[r["type"] for r in events]
+        for event in events:
+            if "file" in event:
+                assert (folder/event["file"]).stat().st_size
+        entries=rows(network,lambda items:any(r["snapshot"]["request"]["url"]==origin+"/bytes" for r in items))
+        body=next(r["snapshot"]["response"]["content"] for r in entries if r["snapshot"]["request"]["url"]==origin+"/bytes")
+        assert (folder/body["_file"]).read_bytes()==bytes(range(256))
+        cmd("tracing-start-chunk","--name=busy",fail=True)
+        cmd("title")
+        cmd("tracing-stop-chunk","first-watch.zip")
+        assert not (root/"trace-other"/"watch.trace").exists()
+        with zipfile.ZipFile(root/"first-watch.zip") as z:
+            assert z.read("trace.trace")==path.read_bytes() and z.read("trace.network")==network.read_bytes()
+            assert b'"title":"title"' in z.read("trace.trace")
+        chunk=cmd("tracing-start-chunk","Next")["result"]
+        assert chunk["trace"]=="watch-chunk1.trace" and chunk["network"]=="watch.network"
+        cmd("title")
+        cmd("tracing-stop-chunk","--discard")
+        assert (folder/"watch-chunk1.trace").exists()
+        cmd("tracing-start-chunk","--name=renamed")
+        cmd("tracing-stop","--discard")
+        assert (folder/"renamed.network").read_bytes()==network.read_bytes()
+        assert (folder/"renamed.trace").is_file()
+        cmd("tracing-start","--name=watch",fail=True)
+        files=set(folder.rglob("*"))
+        cmd("tracing-start","--name=discarded","--aria-snapshots","--screen-snapshots")
+        cmd("title")
+        rows(folder/"discarded.trace",lambda items:any(r["type"]=="after" for r in items))
+        cmd("tracing-stop","--discard")
+        assert set(folder.rglob("*"))-files=={folder/"discarded.network"},set(folder.rglob("*"))-files
+        receipt=cmd("run-code",r"""async page=>{
+            const ctx=page.context()
+            const t=ctx.request.tracing
+            const first=await t.start({snapshots:true,name:"client",live:true,sources:true})
+            await ctx.request.get("/bytes")
+            await t.stopChunk()
+            const next=await t.startChunk()
+            await ctx.request.get("/headers")
+            await t.stop()
+            return [first.files,next.files]
+        }""")["result"]
+        assert receipt[0]["trace"]=="client.trace" and receipt[1]["trace"]=="client-chunk1.trace",receipt
+        assert (folder/"client.trace").is_file() and (folder/"client-chunk1.trace").is_file()
+        assert b"/headers" in (folder/"client.network").read_bytes() and b"/bytes" not in (folder/"client.network").read_bytes()
+        assert any((folder/"src").iterdir())
+        # Script cleanup, explicit close and failed writer startup cannot
+        # leave this context owned by a previous invocation.
+        cmd("run-code",r"""async p=>{
+            await p.context().tracing.start({name:"abort"})
+            await p.title()
+            throw Error("interrupted")
+        }""",fail=True)
+        deadline=time.monotonic()+5
+        while (folder/"abort.trace").exists() and time.monotonic()<deadline:
+            time.sleep(.025)
+        assert not (folder/"abort.trace").exists()
+        cmd("run-code",r"""async p=>{
+            await p.context().tracing.start({name:"interrupted",live:true})
+            await p.title()
+            throw Error("interrupted")
+        }""",fail=True)
+        rows(folder/"interrupted.trace",lambda items:any(r["type"]=="after" for r in items))
+        cmd("tracing-start","--name=closing","--live")
+        cmd("title")
+    finally:
+        cmd("close")
+    assert b'"type":"after"' in (folder/"closing.trace").read_bytes()
+    print("Live traces, continuous network, API chunks, name collisions, export and discard passed.")
+
+
 def check_trace_network(cli, root, tab):
     """A chunk only carries earlier network data from its own browser context."""
     (root/"trace-data").mkdir()
@@ -4322,6 +4425,7 @@ def check(folder, binary, server, engine=None):
             check_har_update(cli, a["tab"], root)
             check_api_tracing(cli, origin, a["tab"], root)
             check_trace_network(cli, root, a["tab"])
+            check_trace_files(cli, root, origin)
             check_popup_commit(cli, origin)
             check_page_lifecycle(cli, a["tab"])
             check_dialog_events(cli)
@@ -4414,6 +4518,7 @@ def check(folder, binary, server, engine=None):
         check_har_update(cli, a["tab"], root)
         check_api_tracing(cli, origin, a["tab"], root)
         check_trace_network(cli, root, a["tab"])
+        check_trace_files(cli, root, origin)
         check_popup_commit(cli, origin)
         check_page_lifecycle(cli, a["tab"])
         check_dialog_events(cli)

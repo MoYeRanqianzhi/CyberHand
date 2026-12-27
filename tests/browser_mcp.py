@@ -95,6 +95,23 @@ def exercise(binary, root, origin, *options):
         browser("close","peer")
         assert browser("evaluate","origin",function="()=>document.title")["result"]=="Local only"
         browser("close","origin")
+        # A browser directory is a workspace permission. The trace name
+        # stays a prefix and cannot move the output to another profile.
+        browser("open","trace-test",tracesDir="../outside",fail=True)
+        if "--browser-root" in options:
+            browser("open","trace-test",url=origin+"/first",artifactsDir="out",tracesDir="traces")
+            browser("start_tracing","trace-test",name="../outside",live=True,fail=True)
+            capture=browser("start_tracing","trace-test",name="test",live=True,screenshots=False,snapshots=False)["result"]
+            where=root/"workspace"/"traces"
+            assert (where/capture["trace"]).exists()
+            browser("tracing_group","trace-test",name="live group")
+            assert b"live group" in (where/capture["trace"]).read_bytes()
+            browser("stop_tracing","trace-test",discard=True,filename="unexpected.zip",fail=True)
+            browser("stop_tracing","trace-test",discard=True)
+            browser("close","trace-test")
+            assert (where/"test.trace").exists() and not (root/"workspace"/"out"/"test.trace").exists()
+        else:
+            browser("open","trace-test",tracesDir="traces",fail=True)
         main = browser("navigate", url=origin+"/main")
         assert main["snapshot"]["nodes"]
         field = next(n["ref"] for n in main["snapshot"]["nodes"] if n.get("name") == "Message")

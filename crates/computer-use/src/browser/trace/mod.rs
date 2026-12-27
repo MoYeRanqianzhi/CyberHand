@@ -2,6 +2,8 @@
 //! suspended callbacks share it through the browser's event pump. A
 //! never-reused chunk ID prevents a late reply from entering a new trace.
 pub(super) mod api;
+mod directory;
+mod disk;
 mod dom;
 mod network;
 pub(in crate::browser) use network::Read;
@@ -41,6 +43,7 @@ struct Chunk {
     start: Instant,
     wall: u64,
     trace: Vec<u8>,
+    writer: Option<disk::Writer>,
     groups: Vec<String>,
     resources: BTreeMap<String, Arc<[u8]>>,
     network: Vec<Arc<[u8]>>,
@@ -58,6 +61,7 @@ pub(super) struct Trace {
     start: Instant,
     wall: u64,
     chunk: Option<Chunk>,
+    disk: Option<disk::Recording>,
 }
 
 impl Trace {
@@ -92,6 +96,7 @@ impl Chunk {
             start,
             wall,
             trace: Vec::new(),
+            writer: None,
             groups: Vec::new(),
             resources: BTreeMap::new(),
             network: Vec::new(),
@@ -120,23 +125,35 @@ impl Chunk {
         true
     }
     fn push(&mut self, event: Value) {
-        let Ok(line) = serde_json::to_vec(&event) else {
+        let Ok(mut line) = serde_json::to_vec(&event) else {
             return;
         };
         if self.reserve(line.len() + 1) {
-            self.trace.extend(line);
-            self.trace.push(b'\n');
+            line.push(b'\n');
+            self.trace.extend_from_slice(&line);
+            if let Some(writer) = &self.writer {
+                writer.action(line.into())
+            }
         }
     }
-    fn store(&mut self, bytes: Vec<u8>, suffix: &str) -> Option<String> {
+    fn store(&mut self, bytes: &[u8], folder: &str, suffix: &str) -> Option<String> {
         // Trace events carry a complete path relative to the archive.
         // The viewer uses the same spelling in a live trace directory.
-        let name = format!("resources/{:x}.{suffix}", Sha256::digest(&bytes));
+        let hash = Sha256::digest(bytes);
+        let name = if self.writer.is_some() && folder != "resources" {
+            format!("{folder}/{}-{hash:x}.{suffix}", self.id)
+        } else {
+            format!("resources/{hash:x}.{suffix}")
+        };
         if !self.resources.contains_key(&name) {
             if !self.reserve(bytes.len() + name.len() + 160) {
                 return None;
             }
-            self.resources.insert(name.clone(), bytes.into());
+            let data: Arc<[u8]> = bytes.into();
+            if let Some(writer) = &self.writer {
+                writer.resource(&name, data.clone())
+            }
+            self.resources.insert(name.clone(), data);
         }
         Some(name)
     }
@@ -284,13 +301,11 @@ impl Action {
                 .await?;
             let bytes = STANDARD.decode(text(&shot, "data")?)?;
             self.apply(|c|{
-                if let Some(file)=c.store(bytes,"jpg"){
-                    if opts.screenshots{
-                        c.push(json!({"type":"screencast-frame","pageId":self.tab,"timestamp":c.time(),"file":file,"width":width,"height":height}));
-                    }
-                    if opts.screen{
-                        c.push(json!({"type":"screenshot","pageId":self.tab,"timestamp":c.time(),"file":file,"callId":self.id,"phase":phase}));
-                    }
+                if opts.screenshots && let Some(file)=c.store(&bytes,"screencast","jpg"){
+                    c.push(json!({"type":"screencast-frame","pageId":self.tab,"timestamp":c.time(),"file":file,"width":width,"height":height}));
+                }
+                if opts.screen && let Some(file)=c.store(&bytes,"screenshots","jpg"){
+                    c.push(json!({"type":"screenshot","pageId":self.tab,"timestamp":c.time(),"file":file,"callId":self.id,"phase":phase}));
                 }
             });
         }
@@ -313,7 +328,7 @@ impl Action {
                 aria.push('\n');
             }
             self.apply(|c|{
-                if let Some(file)=c.store(aria.into_bytes(),"yml"){
+                if let Some(file)=c.store(aria.as_bytes(),"aria","yml"){
                     c.push(json!({"type":"aria-snapshot","callId":self.id,"phase":phase,"pageId":self.tab,"timestamp":c.time(),"file":file}))
                 }
             });
@@ -457,53 +472,156 @@ impl Browser {
     pub(super) async fn trace_command(&self, tab: &str, p: &Value) -> Result<Value> {
         let context = self.setting_context(tab, p)?;
         let action = text(p, "action")?;
-        let chunk = self
-            .wire
-            .state(|s| -> Result<Option<(Chunk, network::Snapshot)>> {
-                let viewport = s
-                    .targets
-                    .iter()
-                    .find(|t| t.info.context == context && t.info.kind == "page")
-                    .map(|t| &t.settings.viewport)
-                    .unwrap_or(&Value::Null);
-                if action == "tracing-start" {
-                    ensure!(
-                        !s.traces.contains_key(&context),
-                        "this context is already tracing"
-                    );
-
-                    let trace = Trace::start(p, s.sequence, viewport, s.engine.family())?;
-                    s.traces.insert(context.clone(), trace);
-                    return Ok(None);
-                }
-                let trace = s
-                    .traces
-                    .get_mut(&context)
-                    .context("start tracing in this context first")?;
-                let result = trace
-                    .change(p, viewport, s.engine.family())?
-                    .map(|c| (c, network::Snapshot::new(&trace.journal)));
-                if action == "tracing-stop" {
+        let starting = matches!(action, "tracing-start" | "tracing-start-chunk");
+        // Do all path validation and exclusive creates outside the pump.
+        // A replaced or stopped recording cannot adopt these files.
+        let previous = if action == "tracing-start-chunk" {
+            Some(
+                self.wire
+                    .state(|s| {
+                        s.traces.get(&context).map(|trace| {
+                            (
+                                Arc::downgrade(&trace.journal),
+                                trace.chunk.as_ref().map(|c| c.id),
+                                trace.disk.clone(),
+                            )
+                        })
+                    })
+                    .context("start tracing in this context first")?,
+            )
+        } else {
+            None
+        };
+        let prepared = if starting {
+            let root = self
+                .artifacts
+                .traces
+                .as_ref()
+                .or(self.artifacts.root.as_ref())
+                .cloned();
+            disk::Prepared::open(p, root, previous.as_ref().and_then(|v| v.2.clone())).await?
+        } else {
+            None
+        };
+        let (chunk, output) = self.wire.state(|s| -> Result<_> {
+            let viewport = s
+                .targets
+                .iter()
+                .find(|t| t.info.context == context && t.info.kind == "page")
+                .map(|t| &t.settings.viewport)
+                .unwrap_or(&Value::Null);
+            if action == "tracing-start" {
+                ensure!(
+                    !s.traces.contains_key(&context),
+                    "this context is already tracing"
+                );
+                let trace = Trace::start(p, s.sequence, viewport, s.engine.family(), prepared)?;
+                let output = trace.disk.clone();
+                s.traces.insert(context.clone(), trace);
+                return Ok((None, output));
+            }
+            let trace = s
+                .traces
+                .get_mut(&context)
+                .context("start tracing in this context first")?;
+            if let Some((previous, id, _)) = previous {
+                ensure!(
+                    previous.ptr_eq(&Arc::downgrade(&trace.journal))
+                        && id == trace.chunk.as_ref().map(|c| c.id),
+                    "trace changed during file creation"
+                );
+            }
+            let result = trace
+                .change(p, viewport, s.engine.family(), prepared)?
+                .map(|c| (c, network::Snapshot::new(&trace.journal)));
+            let output = trace.disk.clone();
+            if action == "tracing-stop" {
+                s.traces.remove(&context);
+            }
+            Ok((result, output))
+        })?;
+        let chunk = if let Some((mut chunk, network)) = chunk {
+            if p["discard"] != true || output.is_some() {
+                network.collect(&self.wire, &mut chunk).await;
+            }
+            Some(chunk)
+        } else {
+            None
+        };
+        if let Some(record) = &output
+            && let Err(error) = record.writer.sync().await
+        {
+            // An asynchronous file error is terminal only for the
+            // writer that reported it. Another suspended operation
+            // may already have opened a fresh recording here.
+            self.wire.state(|s| {
+                if s.traces
+                    .get(&context)
+                    .and_then(|t| t.disk.as_ref())
+                    .is_some_and(|d| d.writer.same(&record.writer))
+                {
                     s.traces.remove(&context);
                 }
-                Ok(result)
-            })?;
-        let Some((mut chunk, network)) = chunk else {
-            return Ok(Value::Null);
-        };
-        if p["discard"] == true {
-            return Ok(Value::Null);
+            });
+            return Err(error);
         }
-        chunk.close_groups();
-        network.collect(&self.wire, &mut chunk).await;
-        tokio::task::spawn_blocking(move || chunk.pack()).await?
+        finish(p, chunk, output).await
     }
+
+    // Close always waits for queued artifact writes, including an
+    // implicit discard. Return the first error after draining every
+    // writer so one broken destination cannot strand another context.
+    pub(super) async fn finish_traces(&self, context: Option<&str>) -> Result<()> {
+        let traces = self.wire.state(|s| {
+            s.traces
+                .extract_if(|key, _| context.is_none_or(|c| c == key))
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>()
+        });
+        let mut result = Ok(());
+        for mut trace in traces {
+            if let Some(disk) = trace.disk {
+                if let Some(c) = trace.chunk.as_mut() {
+                    c.close_groups();
+                    disk.writer.end(false);
+                    network::Snapshot::new(&trace.journal)
+                        .collect(&self.wire, c)
+                        .await;
+                }
+                result = result.and(disk.writer.sync().await)
+            }
+        }
+        result
+    }
+}
+
+async fn finish(p: &Value, chunk: Option<Chunk>, output: Option<disk::Recording>) -> Result<Value> {
+    if let Some(record) = output
+        && matches!(
+            p["action"].as_str(),
+            Some("tracing-start" | "tracing-start-chunk")
+        )
+    {
+        return Ok(record.receipt());
+    }
+    if let Some(chunk) = chunk
+        && p["discard"] != true
+    {
+        return tokio::task::spawn_blocking(move || chunk.pack()).await?;
+    }
+    Ok(Value::Null)
 }
 
 // Browser and API traces share grouping, chunk boundaries, source
 // capture and archive format. Only a browser can supply page snapshots.
 impl Trace {
-    fn start(p: &Value, sequence: u64, viewport: &Value, family: &str) -> Result<Self> {
+    fn start(
+        p: &Value,
+        sequence: u64,
+        viewport: &Value,
+        family: &str,
+        prepared: Option<disk::Prepared>,
+    ) -> Result<Self> {
         let label = || p["title"].as_str().or_else(|| p["name"].as_str());
         let snapshots = &p["snapshots"];
         let options = Options {
@@ -531,7 +649,7 @@ impl Trace {
             c.source(code)
         }
 
-        Ok(Self {
+        let mut trace = Self {
             options,
             since: sequence,
             journal: Default::default(),
@@ -540,10 +658,39 @@ impl Trace {
             owner,
             source,
             title: title.into(),
-            chunk: Some(c),
-        })
+            chunk: None,
+            disk: None,
+        };
+        trace.activate(c, prepared, family.is_empty());
+        Ok(trace)
     }
-    fn change(&mut self, p: &Value, viewport: &Value, family: &str) -> Result<Option<Chunk>> {
+
+    fn activate(&mut self, mut c: Chunk, prepared: Option<disk::Prepared>, api: bool) {
+        if let Some(old) = &mut self.chunk {
+            old.close_groups()
+        }
+        if let Some(prepared) = prepared {
+            let mut journal = self.journal.lock().unwrap();
+            let disk = prepared.install(api, &journal.rows);
+            let writer = &disk.writer;
+            writer.action(c.trace.as_slice().into());
+            for (name, bytes) in &c.resources {
+                writer.resource(name, bytes.clone())
+            }
+            c.writer = Some(writer.clone());
+            journal.writer = Some(writer.clone());
+            self.disk = Some(disk);
+        }
+        self.chunk = Some(c);
+    }
+
+    fn change(
+        &mut self,
+        p: &Value,
+        viewport: &Value,
+        family: &str,
+        prepared: Option<disk::Prepared>,
+    ) -> Result<Option<Chunk>> {
         let action = text(p, "action")?;
         let label = || p["title"].as_str().or_else(|| p["name"].as_str());
         if action == "tracing-start-chunk" {
@@ -553,14 +700,21 @@ impl Trace {
             if let Some(code) = &self.source {
                 c.source(code)
             }
-            self.chunk = Some(c);
+            self.activate(c, prepared, family.is_empty());
             return Ok(None);
         }
-        if action == "tracing-stop" {
+        if matches!(action, "tracing-stop" | "tracing-stop-chunk") {
+            ensure!(
+                action == "tracing-stop" || self.chunk.is_some(),
+                "no active trace chunk"
+            );
+            if let Some(c) = &mut self.chunk {
+                c.close_groups();
+                if let Some(writer) = &c.writer {
+                    writer.end(p["discard"] != true)
+                }
+            }
             return Ok(self.chunk.take());
-        }
-        if action == "tracing-stop-chunk" {
-            return self.chunk.take().context("no active trace chunk").map(Some);
         }
         let c = self.chunk.as_mut().context("start a new chunk first")?;
         match action {

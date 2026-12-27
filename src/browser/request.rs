@@ -206,7 +206,19 @@ impl Pool {
                     run.shared.len() < 128 || run.shared.contains_key(&scope),
                     "too many API contexts"
                 );
-                run.shared.entry(scope.clone()).or_default().clone()
+                run.shared
+                    .entry(scope.clone())
+                    .or_insert_with(|| {
+                        let dirs = &entry.profile.launch.artifacts;
+                        let trace = dirs
+                            .traces
+                            .as_ref()
+                            .or(dirs.root.as_ref())
+                            .map(ApiTracing::with_directory)
+                            .unwrap_or_default();
+                        Rc::new(Mutex::new(trace))
+                    })
+                    .clone()
             } else {
                 run.shared.get(&scope).cloned().unwrap_or_default()
             }

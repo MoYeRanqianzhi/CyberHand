@@ -288,7 +288,7 @@ try {
 
 需要多个控制者接入同一个本机浏览器并各自下载时，使用 `{isLocal: true, noDefaults: true}`，分别调用 `newContext()`。同名上下文的文件也互相隔离。显式启用 `isLocal: true` 且未指定 `noDefaults` 时还会接管共享资料的下载，直到断开。已经有 CyberHand 控制者管理它时会拒绝再次接管。远程连接和浏览器扩展不接管下载。
 
-启动或接入时可用 `artifactsDir` 指定输出目录，`downloadsPath` 单独指定下载目录。CLI 对应 `--artifacts-dir` 和 `--downloads-path`。脚本路径需要工作区授权，预设内的相对路径以配置文件为准。每个上下文会分配一个私有下载子目录，关闭后清理，需要保留的文件先调用 `download.saveAs()`。启用 `recordVideo` 且省略 `dir` 时，录像保留在 `artifactsDir` 中。
+启动或接入时可用 `artifactsDir` 指定输出目录，`downloadsPath` 和 `tracesDir` 分别覆盖下载和追踪目录。CLI 对应 `--artifacts-dir`、`--downloads-path` 和 `--traces-dir`。脚本路径需要工作区授权，预设内的相对路径以配置文件为准。每个上下文会分配一个私有下载子目录，关闭后清理，需要保留的文件先调用 `download.saveAs()`。启用 `recordVideo` 且省略 `dir` 时，录像保留在 `artifactsDir` 中。
 
 通过 HTTP 或 WebSocket 接入时，默认把上传和拖放的文件按块传给浏览器。单次合计上限 64 MiB，只支持普通文件。浏览器和 CyberHand 确实能访问相同路径时，用 `isLocal: true` 或 `--is-local` 直接交给浏览器读取。从本机资料目录接入默认使用本地路径。连接到本机端口也可能经过远程转发，请按实际的文件系统选择。脚本文件仍需工作区授权。
 
@@ -659,7 +659,24 @@ ch browser snapshot
 ch browser tracing-stop checkout.zip
 ```
 
-脚本可在第一个页面创建前调用 `await context.tracing.start({screenshots:true, snapshots:{dom:true, aria:true, screen:true}})`，再调用 `group(name)`、`groupEnd()`、`stopChunk()`、`startChunk()` 或 `stop()`。脚本须明确启用需要的快照。用 `stopChunk({path:"example.zip"})` 或 `stop({path:"example.zip"})` 将归档保存到获准目录。省略路径、调用返回句柄的 `dispose()` 或开始新分段都会丢弃未导出的当前段。脚本发起的追踪在该次运行结束时清理。
+脚本可在第一个页面创建前调用 `await context.tracing.start({screenshots:true, snapshots:{dom:true, aria:true, screen:true}})`，再调用 `group(name)`、`groupEnd()`、`stopChunk()`、`startChunk()` 或 `stop()`。脚本须明确启用需要的快照。用 `stopChunk({path:"example.zip"})` 或 `stop({path:"example.zip"})` 将归档保存到获准目录。省略路径、调用返回句柄的 `dispose()` 或开始新分段时不导出当前段的 ZIP。脚本发起的追踪在该次运行结束时停止。
+
+#### 实时查看
+
+```sh
+ch browser open https://example.com --traces-dir=traces
+ch browser tracing-start --name=order --live
+ch browser snapshot
+ch browser tracing-stop-chunk --discard
+ch browser tracing-start-chunk "确认"
+ch browser tracing-stop receipt.zip
+```
+
+运行期间可逐行读取 `traces/order.trace` 和 `traces/order.network`，最后一行以换行符结束后再解析。资源路径相对于追踪目录。下一段的操作写入 `order-chunk1.trace`，网络继续写入 `order.network`。给新段指定另一个 `--name` 会从新的文件名开始，并带上已记录的网络。名称只能是文件名前缀，不能带目录。多个控制者共用目录时请分别命名或省略名称让系统分配 UUID。已有的同名日志会阻止开始录制。
+
+脚本用 `const capture = await ctx.tracing.start({name:"order",live:true,snapshots:true})`，从 `capture.files` 读取相对文件名。MCP 的 `browser_start_tracing` 也支持 `name`、`title` 和 `live`。Rust 宿主通过 `ArtifactDirectories::traces` 和 `ApiTracing::with_directory` 选择目录。关联的 `ctx.request.tracing` 使用浏览器的追踪目录。
+
+指定目录后，普通追踪也会写入中间文件。`--discard` 或脚本省略导出路径时，普通模式清理本段操作日志和截图，保留网络日志与共享资源。`live:true` 保留这些中间文件，包括脚本中断前已写入的数据。没有配置目录时，实时模式的回执带有私有临时目录 `temporaryDirectory`，该目录只在追踪期间有效。需要保留记录时请配置目录或导出 ZIP。
 
 浏览器按上下文连续记录网络。每个分段包含自开始追踪以来的网络记录和正文，供后续快照还原此前加载的资源，也包括分段之间的请求。操作、控制台和截图只属于所在分段。API 客户端的网络记录也按段隔离。
 

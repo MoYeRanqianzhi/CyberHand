@@ -58,10 +58,10 @@ function __chTracing(command,startHar,stopHar) {
         return result
     }
     async function start(full,opts){
-        await command(full?"tracing-start":"tracing-start-chunk",opts)
+        const files=await command(full?"tracing-start":"tracing-start-chunk",opts)
         groups.length=0
         let pending
-        const handle={dispose:()=>{
+        const handle={files,dispose:()=>{
             if((full?trace:chunk)===handle)pending??=finish(full)
             return pending
         }}

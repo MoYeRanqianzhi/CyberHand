@@ -309,5 +309,7 @@ pub(super) async fn attach(
     }
     let invitation = Invitation::new(extension, options).await?;
     invitation.open(engine, executable.as_deref(), &directory, data.as_deref())?;
-    invitation.accept(timeout).await
+    invitation
+        .accept_with_artifacts(timeout, profile.launch.artifacts.clone())
+        .await
 }
