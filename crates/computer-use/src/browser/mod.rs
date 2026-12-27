@@ -1,0 +1,348 @@
+//! In-process control of a browser through its native debugging protocol.
+//! A [Browser] owns the connection. A [Page] borrows that connection and
+//! identifies one attachment, never whichever window happens to be active.
+//!
+//! ```no_run
+//! use cyberhand_computer_use::browser::{Browser, Launch};
+//! # async fn example() -> anyhow::Result<()> {
+//! let mut browser = Browser::launch(Launch::default()).await?;
+//! let page = browser.page(None)?;
+//! page.goto("data:text/html,<title>Example</title>").await?;
+//! assert_eq!(page.title().await?, "Example");
+//! browser.close().await?;
+//! # Ok(()) }
+//! ```
+mod events;
+mod launch;
+mod wire;
+
+use anyhow::{Context, Result, bail, ensure};
+pub use events::Tab;
+pub use launch::{Engine, Launch};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::time::timeout;
+use url::Url;
+use uuid::Uuid;
+use wire::Wire;
+
+/// A native browser instance. Dropping a launched browser releases only
+/// its own child process. An attached browser always remains open.
+pub struct Browser {
+    wire: Wire,
+    process: Option<launch::Process>,
+    id: String,
+    selected: String,
+    contexts: BTreeMap<String, String>,
+    product: String,
+}
+
+impl Browser {
+    pub async fn launch(options: Launch) -> Result<Self> {
+        let (process, url) = options.start().await?;
+        let mut browser = Self::connect(&url).await?;
+        browser.process = Some(process);
+        Ok(browser)
+    }
+
+    /// Attach to a user-supplied browser WebSocket, without taking process
+    /// ownership. Never pass an endpoint supplied by a document or script.
+    pub async fn connect(url: &str) -> Result<Self> {
+        let parsed = Url::parse(url)?;
+        ensure!(
+            matches!(parsed.scheme(), "ws" | "wss") && parsed.has_host(),
+            "expected a browser WebSocket URL"
+        );
+        let (socket, _) = timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(url),
+        )
+        .await
+        .context("browser connection timed out")??;
+        Self::from_wire(Wire::websocket(socket)).await
+    }
+
+    async fn from_wire(wire: Wire) -> Result<Self> {
+        let version = wire.call("", "Browser.getVersion", json!({})).await?;
+        wire.call(
+            "",
+            "Target.setAutoAttach",
+            json!({
+                "autoAttach":true,"flatten":true,"waitForDebuggerOnStart":false,
+                "filter":[{"type":"page"},{"type":"service_worker"},{"type":"shared_worker"}]
+            }),
+        )
+        .await?;
+        let selected = wire.state(|s| {
+            s.targets
+                .iter()
+                .find(|t| t.info.kind == "page")
+                .map(|t| t.info.id.clone())
+                .unwrap_or_default()
+        });
+        Ok(Self {
+            wire,
+            process: None,
+            id: Uuid::new_v4().to_string(),
+            selected,
+            contexts: BTreeMap::new(),
+            product: version["product"].as_str().unwrap_or_default().to_owned(),
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn product(&self) -> &str {
+        &self.product
+    }
+    pub fn selected(&self) -> &str {
+        &self.selected
+    }
+    pub fn connected(&self) -> bool {
+        self.wire.state(|s| s.disconnected.is_none())
+    }
+
+    pub fn tabs(&self) -> Vec<Tab> {
+        self.wire.state(|s| {
+            s.targets
+                .iter()
+                .filter(|t| t.info.kind == "page")
+                .map(|t| t.info.clone())
+                .collect()
+        })
+    }
+
+    /// Look up a stable handle. Losing the selected tab must never redirect
+    /// the next input to a different page, even after an index is reused.
+    pub fn page(&self, id: Option<&str>) -> Result<Page<'_>> {
+        let id = id.unwrap_or(&self.selected);
+        self.wire.state(|s| s.targets.iter().find(|t|t.info.id==id && t.info.kind=="page")
+            .map(|t| Page { browser:self, session:t.session.clone(), id:t.info.id.clone() }))
+            .context("tab is closed, revoked or belongs to another browser. List tabs and select a live ID")
+    }
+
+    pub async fn select(&mut self, id: &str) -> Result<()> {
+        let page = self.page(Some(id))?;
+        page.call("Page.bringToFront", json!({})).await?;
+        self.selected = id.to_owned();
+        Ok(())
+    }
+
+    /// A context has its own cookie jar, caches and storage. Only contexts
+    /// created by this controller can be disposed through this interface.
+    pub async fn new_context(&mut self, name: &str) -> Result<String> {
+        ensure!(
+            !name.is_empty() && name.len() <= 128 && !self.contexts.contains_key(name),
+            "provide a new context name"
+        );
+        let result = self
+            .wire
+            .call(
+                "",
+                "Target.createBrowserContext",
+                json!({"disposeOnDetach":true}),
+            )
+            .await?;
+        let id = result["browserContextId"]
+            .as_str()
+            .context("no new browser context")?
+            .to_owned();
+        self.contexts.insert(name.into(), id.clone());
+        Ok(id)
+    }
+
+    pub async fn close_context(&mut self, name: &str) -> Result<()> {
+        let id = self.contexts.get(name).context("no such owned context")?;
+        self.wire
+            .call(
+                "",
+                "Target.disposeBrowserContext",
+                json!({"browserContextId":id}),
+            )
+            .await?;
+        self.contexts.remove(name);
+        Ok(())
+    }
+
+    pub async fn new_page(&mut self, context: Option<&str>) -> Result<String> {
+        let mut params = json!({"url":"about:blank"});
+        if let Some(name) = context {
+            if !self.contexts.contains_key(name) {
+                self.new_context(name).await?;
+            }
+            params["browserContextId"] = json!(self.contexts[name]);
+        }
+        let result = self.wire.call("", "Target.createTarget", params).await?;
+        let native = result["targetId"].as_str().context("no new page")?;
+        let id = timeout(
+            Duration::from_secs(10),
+            self.wire.wait(|s| {
+                s.targets
+                    .iter()
+                    .find(|t| t.native == native)
+                    .map(|t| t.info.id.clone())
+            }),
+        )
+        .await
+        .context("new page did not attach")??;
+        self.selected = id.clone();
+        Ok(id)
+    }
+
+    pub async fn close_page(&mut self, id: &str) -> Result<()> {
+        let tab = self.page(Some(id))?;
+        let native = tab.attached(|t| t.native.clone())?;
+        self.wire
+            .call("", "Target.closeTarget", json!({"targetId":native}))
+            .await?;
+        timeout(
+            Duration::from_secs(10),
+            self.wire
+                .wait(|s| s.find(&tab.session).is_none().then_some(())),
+        )
+        .await??;
+        if id == self.selected {
+            self.selected.clear();
+        }
+        Ok(())
+    }
+
+    /// Gracefully drain a launched browser so it can flush persistent
+    /// profile data. Closing an attached instance only disconnects.
+    pub async fn close(mut self) -> Result<()> {
+        if let Some(process) = &mut self.process {
+            let _ = timeout(
+                Duration::from_secs(3),
+                self.wire.call("", "Browser.close", json!({})),
+            )
+            .await;
+            timeout(Duration::from_secs(10), process.child.wait())
+                .await
+                .context("browser did not exit")??;
+        }
+        Ok(())
+    }
+}
+
+/// The native page is selected once. A page never changes the selection
+/// of other scripts and does not keep the browser alive on its own.
+pub struct Page<'a> {
+    browser: &'a Browser,
+    session: String,
+    id: String,
+}
+
+impl Page<'_> {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn attached<T>(&self, read: impl FnOnce(&events::Target) -> T) -> Result<T> {
+        self.browser
+            .wire
+            .state(|s| {
+                s.find(&self.session)
+                    .filter(|t| t.info.id == self.id)
+                    .map(read)
+            })
+            .context("browser tab closed or authorization revoked")
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.attached(|_| ())?;
+        self.browser.wire.call(&self.session, method, params).await
+    }
+
+    pub async fn goto(&self, url: &str) -> Result<Value> {
+        self.navigate(url, "load").await
+    }
+
+    /// Use the loader ID from the navigation receipt. A load event for
+    /// the previous document must never satisfy this wait.
+    pub async fn navigate(&self, url: &str, until: &str) -> Result<Value> {
+        let parsed = Url::parse(url).context("expected an absolute URL")?;
+        ensure!(
+            matches!(parsed.scheme(), "http" | "https" | "data") || url == "about:blank",
+            "unsupported navigation scheme"
+        );
+        ensure!(
+            matches!(
+                until,
+                "load" | "domcontentloaded" | "commit" | "networkidle"
+            ),
+            "invalid navigation wait state"
+        );
+        let result = self.call("Page.navigate", json!({"url":url})).await?;
+        if let Some(error) = result["errorText"].as_str() {
+            bail!("navigation failed: {error}");
+        }
+        if let Some(loader) = result["loaderId"].as_str() {
+            timeout(
+                Duration::from_secs(30),
+                self.browser.wire.wait(|s| {
+                    let Some(t) = s.find(&self.session) else {
+                        return Some(Err(anyhow::anyhow!("page closed during navigation")));
+                    };
+                    let reached = match until {
+                        "commit" => true,
+                        "domcontentloaded" => t.ready,
+                        "networkidle" => s.history.iter().any(|(_, e)| {
+                            e["sessionId"] == self.session
+                                && e["method"] == "Page.lifecycleEvent"
+                                && e["params"]["loaderId"] == loader
+                                && e["params"]["name"] == "networkIdle"
+                        }),
+                        _ => t.loaded,
+                    };
+                    (t.dialog.is_some() || (t.loader.as_deref() == Some(loader) && reached))
+                        .then_some(Ok(()))
+                }),
+            )
+            .await
+            .with_context(|| format!("navigation did not reach {until}"))???;
+        }
+        Ok(result)
+    }
+
+    /// Evaluate inside the page's JavaScript realm. The result crosses
+    /// the connection as JSON, never a function or native host object.
+    pub async fn evaluate(&self, expression: &str) -> Result<Value> {
+        let result = self.call("Runtime.evaluate",json!({
+            "expression":expression,"returnByValue":true,"awaitPromise":true,"userGesture":true
+        })).await?;
+        value(result)
+    }
+
+    pub async fn title(&self) -> Result<String> {
+        Ok(self
+            .evaluate("document.title")
+            .await?
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    }
+
+    pub async fn url(&self) -> Result<String> {
+        Ok(self
+            .evaluate("location.href")
+            .await?
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    }
+}
+
+fn value(mut result: Value) -> Result<Value> {
+    if let Some(exception) = result.get("exceptionDetails") {
+        let message = exception["exception"]["description"]
+            .as_str()
+            .or_else(|| exception["text"].as_str())
+            .unwrap_or("page exception");
+        bail!(
+            "{}",
+            &message[..message.floor_char_boundary(message.len().min(1024))]
+        );
+    }
+    Ok(result["result"]["value"].take())
+}

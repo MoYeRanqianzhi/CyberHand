@@ -15,6 +15,7 @@
 //! ```
 pub mod access;
 pub mod annotation;
+pub mod browser;
 mod command;
 mod connected;
 pub use cyberhand_config::desktop as config;

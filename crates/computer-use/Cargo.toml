@@ -14,12 +14,17 @@ anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
+futures-util = { version = "0.3", features = ["sink"] }
 memmap2 = "0.9"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tiny-skia = "0.11"
+tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "time", "sync", "net"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 # Build the bundled static codec. Only x86 targets need NASM. On other
@@ -57,4 +62,3 @@ x11rb = { version = "0.13", features = ["xtest", "shape", "xfixes", "shm", "rand
 
 [dev-dependencies]
 jpeg-encoder = { version = "0.6", features = ["simd"] }
-tempfile = "3"

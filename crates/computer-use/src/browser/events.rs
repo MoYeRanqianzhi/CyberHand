@@ -1,0 +1,206 @@
+//! Renderer identities have three different lifetimes. A browser target
+//! survives navigation, a debugger session ends on revocation, and a DOM
+//! reference belongs to a document. Never address a new owner by tab index.
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use uuid::Uuid;
+
+/// A stable handle for one attachment. Closing, revoking or transferring a
+/// tab invalidates the handle even if the browser reuses its native tab ID.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tab {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub context: String,
+    pub opener: Option<String>,
+    pub kind: String,
+}
+
+pub(super) type Effect = (String, &'static str, Value);
+
+pub(super) struct Target {
+    pub info: Tab,
+    pub session: String,
+    pub native: String,
+    pub parent: String,
+    pub dialog: Option<Value>,
+    pub chooser: Option<Value>,
+    pub loader: Option<String>,
+    pub loaded: bool,
+    pub ready: bool,
+    pub worlds: HashMap<String, i64>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub disconnected: Option<String>,
+    pub targets: Vec<Target>,
+    pub sequence: u64,
+    // A short rolling journal supports waits registered immediately before
+    // an action, including popups whose event precedes the action receipt.
+    pub history: VecDeque<(u64, Value)>,
+    history_bytes: usize,
+}
+
+impl State {
+    pub fn find(&self, session: &str) -> Option<&Target> {
+        self.targets.iter().find(|t| t.session == session)
+    }
+
+    fn remember(&mut self, data: Value) {
+        let bytes = data.to_string().len();
+        if bytes > 256 << 10 {
+            return;
+        }
+        self.history_bytes += bytes;
+        self.history.push_back((self.sequence, data));
+        while self.history_bytes > 4 << 20 || self.history.len() > 1024 {
+            if let Some((_, removed)) = self.history.pop_front() {
+                self.history_bytes -= removed.to_string().len();
+            }
+        }
+    }
+
+    pub fn event(&mut self, data: Value) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let method = data["method"].as_str().unwrap_or_default();
+        let session = data["sessionId"].as_str().unwrap_or_default();
+        let p = &data["params"];
+        let info = &p["targetInfo"];
+        let field = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_owned();
+        self.sequence += 1;
+        match method {
+            "Target.attachedToTarget" => {
+                let kind = field(info, "type");
+                let sid = field(p, "sessionId");
+                if sid.is_empty() || self.find(&sid).is_some() {
+                    return effects;
+                }
+                let opener = self
+                    .targets
+                    .iter()
+                    .find(|t| info["openerId"] == t.native)
+                    .map(|t| t.info.id.clone());
+                let tab = Tab {
+                    id: Uuid::new_v4().to_string(),
+                    url: field(info, "url"),
+                    title: field(info, "title"),
+                    context: field(info, "browserContextId"),
+                    opener,
+                    kind: kind.clone(),
+                };
+                self.targets.push(Target {
+                    info: tab,
+                    native: field(info, "targetId"),
+                    parent: session.to_owned(),
+                    session: sid.clone(),
+                    dialog: None,
+                    chooser: None,
+                    loader: None,
+                    loaded: false,
+                    ready: false,
+                    worlds: HashMap::new(),
+                });
+                let mut enable = |method, params| effects.push((sid.clone(), method, params));
+                if matches!(kind.as_str(), "page" | "iframe") {
+                    enable("Page.enable", json!({}));
+                    enable("Page.setLifecycleEventsEnabled", json!({"enabled":true}));
+                    enable(
+                        "Page.setInterceptFileChooserDialog",
+                        json!({"enabled":true}),
+                    );
+                    enable(
+                        "Target.setAutoAttach",
+                        json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":false}),
+                    );
+                }
+                enable("Runtime.enable", json!({}));
+                enable("Network.enable", json!({"maxPostDataSize":65536}));
+                if p["waitingForDebugger"] == true {
+                    enable("Runtime.runIfWaitingForDebugger", json!({}));
+                }
+            }
+            "Target.detachedFromTarget" => {
+                let mut retired = vec![field(p, "sessionId")];
+                // A disappearing parent can take down worker and iframe
+                // sessions without producing a separate event for each.
+                for target in &self.targets {
+                    if retired.contains(&target.parent) {
+                        retired.push(target.session.clone());
+                    }
+                }
+                self.targets.retain(|t| !retired.contains(&t.session));
+                self.history
+                    .retain(|(_, e)| !retired.iter().any(|s| e["sessionId"] == *s));
+                self.history_bytes = self.history.iter().map(|(_, v)| v.to_string().len()).sum();
+            }
+            "Target.targetInfoChanged" => {
+                if let Some(t) = self
+                    .targets
+                    .iter_mut()
+                    .find(|t| info["targetId"] == t.native)
+                {
+                    t.info.url = field(info, "url");
+                    t.info.title = field(info, "title");
+                }
+            }
+            _ => {
+                let Some(t) = self.targets.iter_mut().find(|t| t.session == session) else {
+                    if session.is_empty() {
+                        self.remember(data);
+                    }
+                    return effects;
+                };
+                match method {
+                    "Page.javascriptDialogOpening" => t.dialog = Some(p.clone()),
+                    "Page.javascriptDialogClosed" => t.dialog = None,
+                    "Page.fileChooserOpened" => t.chooser = Some(p.clone()),
+                    "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
+                        let frame = &p["frame"];
+                        t.loader = frame["loaderId"].as_str().map(str::to_owned);
+                        t.info.url = field(frame, "url");
+                        t.ready = false;
+                        t.loaded = false;
+                        t.chooser = None;
+                    }
+                    "Page.lifecycleEvent" if t.loader.as_deref() == p["loaderId"].as_str() => {
+                        match p["name"].as_str() {
+                            Some("DOMContentLoaded") => t.ready = true,
+                            Some("load") => {
+                                t.ready = true;
+                                t.loaded = true;
+                            }
+                            _ => return effects,
+                        }
+                    }
+                    "Runtime.executionContextCreated" => {
+                        let c = &p["context"];
+                        if c["auxData"]["isDefault"] == true
+                            && let Some(id) = c["id"].as_i64()
+                        {
+                            t.worlds.insert(field(&c["auxData"], "frameId"), id);
+                        }
+                        return effects;
+                    }
+                    "Runtime.executionContextsCleared" => {
+                        t.worlds.clear();
+                        return effects;
+                    }
+                    "Runtime.executionContextDestroyed" => {
+                        t.worlds.retain(|_, id| p["executionContextId"] != *id);
+                        return effects;
+                    }
+                    "Network.dataReceived"
+                    | "Network.requestWillBeSentExtraInfo"
+                    | "Network.responseReceivedExtraInfo" => return effects,
+                    _ => {}
+                }
+            }
+        }
+        self.remember(data);
+        effects
+    }
+}
