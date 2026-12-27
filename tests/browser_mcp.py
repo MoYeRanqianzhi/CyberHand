@@ -367,6 +367,10 @@ def exercise(binary, root, origin, *options):
         assert len(downloads) == 1, downloads
         handle = downloads[0]["id"]
         assert browser("download", id=handle)["result"]["state"] == "completed"
+        piece=browser("download_read",id=handle,offset=253,length=10)["result"]
+        assert piece["end"] and base64.b64decode(piece["base64"])==bytes([253,254,255])
+        browser("download_read","b",id=handle,offset=0,fail=True)
+        browser("download_read",id=handle,offset=0,length=0,fail=True)
         browser("download", "b", id=handle, fail=True)
         assert not (root / "remote.bin").exists()
         browser("download_save", id=handle, filename="../remote.bin", fail=True)
@@ -375,6 +379,7 @@ def exercise(binary, root, origin, *options):
         if allowed:
             assert (root / "workspace" / "approved.bin").read_bytes() == bytes(range(256))
         browser("download_delete", id=handle)
+        browser("download_read",id=handle,offset=0,fail=True)
         browser("download", id=handle, fail=True)
         assert browser("take_screenshot").startswith(b"\x89PNG")
         browser("take_screenshot", filename="../escape.png", fail=True)

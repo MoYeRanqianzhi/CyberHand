@@ -1,9 +1,7 @@
 // HTTP data crosses the interpreter boundary as values. Response handles
 // address a body held by Rust and expire when the run ends.
 function __chBase64(bytes) {
-    let binary=""
-    for(const byte of bytes)binary+=String.fromCharCode(byte)
-    return btoa(binary)
+    return bytes.toBase64()
 }
 
 function __chApiResponse(row,command) {

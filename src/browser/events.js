@@ -108,10 +108,53 @@ function __chMatchURL(expected) {
 
 function __chBytes(value) {
     if(typeof value==="string")return new TextEncoder().encode(value)
-    const text=atob(value?.base64??"")
-    const bytes=new Uint8Array(text.length)
-    for(let i=0;i<bytes.length;i++)bytes[i]=text.charCodeAt(i)
-    return bytes
+    return Uint8Array.fromBase64(value?.base64??"")
+}
+
+// Read on demand. A stream owns its own offset, so consuming a second
+// stream or saving a copy cannot change the first reader's next chunk.
+function __chDownload(page,data,command){
+    const id=data.id
+    const api={
+        page:()=>page,url:()=>data.url,suggestedFilename:()=>data.suggestedFilename,id:()=>id,
+        async saveAs(path){await command("download-save",{id,path})},
+        path:()=>command("download-path",{id}),
+        async failure(){
+            const row=await command("download",{id})
+            return row.state==="completed"?null:row.state
+        },
+        async delete(){await command("download-delete",{id})},
+        async cancel(){await command("download-cancel",{id})},
+        async createReadStream(){
+            await api.path()
+            let offset=0,closed=false,busy=false
+            const stream={
+                get closed(){return closed},
+                async read(length=131072){
+                    if(closed)return null
+                    if(busy)throw new Error("A download read is already in progress")
+                    busy=true
+                    try{
+                        const chunk=await command("download-read",{id,offset,length})
+                        if(closed)return null
+                        const bytes=__chBytes(chunk)
+                        offset+=bytes.length
+                        closed=chunk.end
+                        return bytes.length?bytes:null
+                    }finally{busy=false}
+                },
+                destroy(){closed=true},
+                [Symbol.asyncIterator](){return stream},
+                async next(){
+                    const value=await stream.read()
+                    return value===null?{done:true}:{done:false,value}
+                },
+                async return(){stream.destroy();return {done:true}}
+            }
+            return stream
+        }
+    }
+    return api
 }
 
 function __chHeaders(get) {

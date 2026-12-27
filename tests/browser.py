@@ -283,6 +283,37 @@ def check_origin_storage(cli, tab):
     print("Visited origins, OPFS copies, pre-page state, replacement and sibling isolation passed.")
 
 
+def check_download_stream(cli, root, tab):
+    """Two readers have independent cursors and no authority after deletion."""
+    body=r"""async page=>{
+        const ctx=await browser.newContext()
+        const p=await ctx.newPage("/first")
+        const pending=p.waitForEvent("download")
+        await p.evaluate(()=>{const a=document.createElement("a");a.href="/bytes";a.download="one.dat";a.click()})
+        const dl=await pending
+        const path=await dl.path()
+        const first=await dl.createReadStream()
+        const part=await first.read(12)
+        const second=await dl.createReadStream()
+        let total=0
+        for await(const bytes of second)total+=bytes.length
+        const last=await first.read()
+        const end=await first.read()
+        const other=await dl.createReadStream()
+        await dl.saveAs("stream-copy.dat")
+        await dl.delete()
+        let denied=false
+        try{await other.read()}catch{denied=true}
+        await ctx.close()
+        return [path.endsWith(dl.id()),dl.page()===p,Array.from(part),total,last.length,last[0],last[243],end,second.closed,denied]
+    }"""
+    result=cli("run-code",body,"--browser-root=.")["result"]
+    assert result==[True,True,list(range(12)),256,244,12,255,None,True,True],result
+    assert (root/"stream-copy.dat").read_bytes()==bytes(range(256))
+    cli("tab-select",tab)
+    print("Independent download streams, end of data, file publishing and deletion passed.")
+
+
 def check_file_events(cli, root, tab):
     """Use browser-side data transfers and preserve the chooser identity."""
     site=root/"drops"
@@ -945,6 +976,7 @@ def check(folder, binary, server):
         check_page_storage(cli, a["tab"])
         check_scoped_locators(cli, a["tab"])
         check_file_events(cli, root, a["tab"])
+        check_download_stream(cli, root, a["tab"])
         check_database_state(cli, a["tab"])
         check_browser_root(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]
@@ -1717,6 +1749,11 @@ def check(folder, binary, server):
                 cli("download-cancel", item)
                 assert cli("download", item, "--timeout=4000")["result"]["state"] == "canceled"
             else:
+                path=Path(cli("download-path",item)["result"])
+                assert path.name==item and path.read_bytes()==bytes(range(256))
+                chunk=cli("download-read",item,"--offset=122","--length=20")["result"]
+                assert not chunk["end"] and base64.b64decode(chunk["base64"])==bytes(range(122,142))
+                cli("download-read",item,"--offset=257",fail=True)
                 cli("download-save", item, "copy.bin")
                 assert (root / "copy.bin").read_bytes() == bytes(range(256))
         cli("context-close", "transfers")

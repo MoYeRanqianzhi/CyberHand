@@ -181,6 +181,12 @@ const TOOLS: &[Spec] = &[
     ("downloads", "List this tab's private downloads", "", ""),
     ("download", "Wait for a download to finish", "id", ""),
     (
+        "download_read",
+        "Read a bounded Base64 chunk of this tab's download",
+        "id offset",
+        "length",
+    ),
+    (
         "download_save",
         "Save a completed download within the browser workspace",
         "id filename",
@@ -500,7 +506,8 @@ fn property(key: &str) -> Value {
         }
         "tab" => json!({"type":"string","description":"Stable tab ID, independent of selection."}),
         "timeout" | "clickCount" | "delay" | "times" | "maxResults" | "status" | "index"
-        | "limit" | "after" | "waitMs" | "depth" | "width" | "height" | "duration" | "fps" => {
+        | "limit" | "after" | "waitMs" | "depth" | "width" | "height" | "duration" | "fps"
+        | "offset" | "length" => {
             json!({"type":"integer","minimum":0})
         }
         "time" | "latency" | "download" | "upload" | "x" | "y" | "startX" | "startY" | "endX"

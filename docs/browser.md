@@ -165,6 +165,17 @@ return {title: await preview.title(), tab: preview.id()}
 
 在 Harness 的动态工作流中，使用 `w.browser`、`w.page` 或 `w.tools.browser`。工作流结束后会清理它创建的浏览器。使用外层 `browser` 会操作外层会话。
 
+脚本拿到下载对象后，可用 `await download.path()` 获取当前上下文的临时文件位置。关闭上下文或删除下载后，路径会失效。需要保留时用 `await download.saveAs("report.csv")` 写入已授权工作区。
+
+```js
+const stream = await download.createReadStream()
+let size = 0
+for await (const bytes of stream) size += bytes.length
+return size
+```
+
+读取器也提供异步的 `read(字节数)`，最大片段 256 KiB，读完返回 `null`。CLI 使用 `download-read ID --offset=0 --length=4096`，MCP 使用 `browser_download_read`。两者都返回 Base64 片段和标明是否到达末尾的 `end`。
+
 ### 上传与拖放
 
 `locator.setInputFiles()` 和文件选择器的 `setFiles()` 可以接收已授权的路径，也可以直接传入含 `name`、`mimeType` 和 `Uint8Array` 的内存文件。空数组会清空输入框，`chooser.cancel()` 会保留已选文件。通过 `chooser.element()` 可以取得打开选择器的输入框。出现新的选择器后，先前的选择器不能再操作它。

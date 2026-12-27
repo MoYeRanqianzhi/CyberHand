@@ -49,6 +49,7 @@ Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              fill TARGET TEXT  clear TARGET  select TARGET VALUE  drag FROM TO
              upload PATH... [--target=SELECTOR]  drop TARGET --path=FILE
              downloads  download ID  download-save ID FILE  download-cancel ID  download-delete ID
+             download-path ID  download-read ID --offset=N [--length=N]
              event-cursor  events --after=N  wait-for-event EVENT [--after=N]
              recording-start  recording-read  recording-stop [FILE]
              tracing-start [--title=NAME] [--aria-snapshots]  tracing-stop [FILE]
@@ -188,7 +189,7 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
         }
         "index" | "depth" | "limit" | "timeout" | "width" | "height" | "idleTimeout" | "delay"
         | "after" | "waitMs" | "quality" | "steps" | "ms" | "clickCount" | "status" | "fps"
-        | "duration" | "times" | "port" => {
+        | "duration" | "times" | "port" | "length" | "offset" => {
             json!(raw.parse::<u64>()?)
         }
         "params" | "stateJson" | "headers" | "modifiers" | "arg" | "fields" | "init"
@@ -258,7 +259,9 @@ fn positionals(action: &str) -> &'static [&'static str] {
         "video-chapter" | "tracing-start-chunk" => &["title"],
         "tracing-group" => &["name"],
         "tracing-stop-chunk" => &["filename"],
-        "download" | "download-cancel" | "download-delete" => &["id"],
+        "download" | "download-cancel" | "download-delete" | "download-path" | "download-read" => {
+            &["id"]
+        }
         "download-save" => &["id", "filename"],
         "extension" => &["directory"],
         "call" => &["json"],

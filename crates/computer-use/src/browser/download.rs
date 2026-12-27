@@ -6,11 +6,15 @@ use super::{
     actions::text,
     events::{Effect, State},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, io::Read};
+use std::{
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::PathBuf,
+};
 use uuid::Uuid;
 
 /// A handle belongs to the originating page and expires with its context.
@@ -187,15 +191,22 @@ impl Page<'_> {
             .await?
     }
 
-    /// Wait for completion and return an open handle. Embedders can
-    /// stream large downloads without copying them into JSON.
-    pub async fn download_file(&self, id: &str) -> Result<fs::File> {
+    /// The private copy lasts until deletion or context shutdown. The
+    /// browser's suggested filename never participates in its path.
+    pub async fn download_path(&self, id: &str) -> Result<PathBuf> {
         let key = self.download_key()?;
         let info = self.transfer(id, true).await?;
         ensure!(info.state == "completed", "download {}", info.state);
         let path = self.browser.download_dirs[&key].path().join(info.id);
         let meta = fs::symlink_metadata(&path)?;
         ensure!(meta.is_file(), "expected a downloaded file");
+        Ok(path)
+    }
+
+    /// Wait for completion and return an open handle. Embedders can
+    /// stream large downloads without copying them into JSON.
+    pub async fn download_file(&self, id: &str) -> Result<fs::File> {
+        let path = self.download_path(id).await?;
         let file = fs::File::open(path)?;
         ensure!(file.metadata()?.is_file(), "expected a downloaded file");
         Ok(file)
@@ -224,6 +235,34 @@ impl Page<'_> {
         }
         let id = text(p, "id")?;
         match action {
+            "download-path" => return Ok(json!(self.download_path(id).await?)),
+            "download-read" => {
+                // Each pull checks the owning tab and current lifetime.
+                // There is no open file or background producer to retire
+                // when a consumer breaks out of a loop or is cancelled.
+                let offset = p["offset"].as_u64().context("expected a byte offset")?;
+                let length = p
+                    .get("length")
+                    .map(|n| n.as_u64().context("expected a byte count"))
+                    .transpose()?
+                    .unwrap_or(128 << 10);
+                ensure!(
+                    (1..=256 << 10).contains(&length),
+                    "read between 1 and 262144 bytes"
+                );
+                let mut file = self.download_file(id).await?;
+                return tokio::task::spawn_blocking(move || {
+                    let total = file.metadata()?.len();
+                    ensure!(offset <= total, "download offset past end");
+                    file.seek(SeekFrom::Start(offset))?;
+                    let mut bytes = Vec::with_capacity(length as usize);
+                    file.take(length).read_to_end(&mut bytes)?;
+                    ensure!(!bytes.is_empty() || offset == total, "incomplete download");
+                    let end = offset + bytes.len() as u64 >= total;
+                    Ok(json!({"base64":STANDARD.encode(&bytes),"end":end}))
+                })
+                .await?;
+            }
             "download-cancel" => self.cancel_download(id).await?,
             "download-delete" => {
                 let info = self.transfer(id, true).await?;

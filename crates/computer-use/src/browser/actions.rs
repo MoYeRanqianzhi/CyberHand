@@ -552,7 +552,8 @@ impl Page<'_> {
                 Box::pin(self.file_input(locator.as_ref(), action == "drop", p)).await?;
             }
             "screenshot" | "pdf" => return self.capture(action, p).await,
-            "downloads" | "download" | "download-save" | "download-cancel" | "download-delete" => {
+            "downloads" | "download" | "download-save" | "download-cancel" | "download-delete"
+            | "download-read" | "download-path" => {
                 return self.download(action, p).await;
             }
             "accept-downloads" => {

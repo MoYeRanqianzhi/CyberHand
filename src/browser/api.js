@@ -556,10 +556,7 @@ function __browserAPI(host) {
                             async cancel(){await frame._run("cancel-file-chooser",{chooserId})}
                         }))
                     }
-                    case "download":return {page:()=>page,url:()=>data.url,suggestedFilename:()=>data.suggestedFilename,id:()=>data.id,
-                        saveAs:path=>raw("download-save",{id:data.id,path}),path:async()=>(await raw("download-save",{id:data.id})).path,
-                        failure:async()=>{const row=await raw("download",{id:data.id});return row.state==="completed"?null:row.state},
-                        delete:()=>raw("download-delete",{id:data.id}),cancel:()=>raw("download-cancel",{id:data.id})}
+                    case "download":return __chDownload(state.page,data,raw)
                     case "console":return {worker:()=>state.tree.byWorker(data.workerId),type:()=>data.type,text:()=>data.text,page:()=>page,timestamp:()=>data.timestamp,
                         args:()=>(data.args||[]).map(value=>({jsonValue:async()=>value,toString:()=>String(value)})),
                         location:()=>({url:data.url||"",lineNumber:data.lineNumber??0,columnNumber:data.columnNumber??0})}
