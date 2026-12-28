@@ -402,10 +402,27 @@ function (steps, operation, options, ...refs) {
     if((key==="checked" || key==="pressed") && value==="mixed")return "mixed"
     return value==="true"
   }
+  // A literal role= selector may compare two fields with independent
+  // operators and case modes. getByRole uses its shared exact option.
+  function roleText(value,opt,key){
+    const mode=opt.match?.[key]
+    if(!mode)return match(value,opt[key],opt.exact)
+    const fold=s=>mode.caseSensitive?tidy(s):tidy(s).toLowerCase()
+    const subject=fold(value),wanted=fold(opt[key])
+    switch(mode.op){
+      case "=": return subject===wanted
+      case "*=": return subject.includes(wanted)
+      case "^=": return subject.startsWith(wanted)
+      case "$=": return subject.endsWith(wanted)
+      case "~=": return subject.split(" ").includes(wanted)
+      case "|=": return subject===wanted || subject.startsWith(wanted+"-")
+      default: throw Error("Invalid role comparison")
+    }
+  }
   function matchesRole(el,v,opt) {
     if (computedRole(el)!==v || (!opt.includeHidden && !exposed(el))) return false
-    if (opt.name!==undefined && !match(label(el,opt.includeHidden),opt.name,opt.exact)) return false
-    if (opt.description!==undefined && !match(description(el,opt.includeHidden),opt.description,opt.exact)) return false
+    if (opt.name!==undefined && !roleText(label(el,opt.includeHidden),opt,"name")) return false
+    if (opt.description!==undefined && !roleText(description(el,opt.includeHidden),opt,"description")) return false
     for(const attr of ["level","checked","selected","expanded","pressed","disabled","busy","current"])
       if(opt[attr]!==undefined && opt[attr]!==ariaState(el,attr))return false
     return true
@@ -658,10 +675,12 @@ function (steps, operation, options, ...refs) {
     }
     const elements=all(root,opt.light)
     switch (by) {
-      case "role":
+      case "role": {
+        const kind=v.toLowerCase()
         for(const key of ["level","checked","pressed","selected","expanded"])
-          if(opt[key]!==undefined && !stateRoles[key].has(v))throw Error("Role "+v+" does not support "+key)
-        return elements.filter(el=>matchesRole(el,v,opt))
+          if(opt[key]!==undefined && !stateRoles[key].has(kind))throw Error("Role "+kind+" does not support "+key)
+        return elements.filter(el=>matchesRole(el,kind,opt))
+      }
       case "text": {
         if(root.nodeType===1)elements.unshift(root)
         return elements.filter(textPredicate(v,opt.exact,opt.immediate))

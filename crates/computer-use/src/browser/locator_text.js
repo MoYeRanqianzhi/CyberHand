@@ -7,7 +7,10 @@ function __chLocatorText(frames,steps) {
         if(value?.regex!==undefined)return "new RegExp("+quote(value.regex)+", "+quote(value.flags||"")+")"
         return JSON.stringify(value)
     }
-    function render({by,value,options={},engine}){
+    function render({by,value,options={},engine,display}){
+        // A raw role operator can have no getByRole equivalent. Keep
+        // the original selector as a quoted string for display only.
+        if(by==="role" && options.match && display)return "locator("+quote(display)+")"
         if(by==="css")return "locator("+quote(options.light?"css:light="+value:value)+")"
         if(by==="xpath")return "locator("+quote("xpath="+value)+")"
         if(by==="nth")return value===0?"first()":value===-1?"last()":"nth("+value+")"

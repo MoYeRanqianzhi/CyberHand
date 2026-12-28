@@ -206,36 +206,141 @@ fn legacy_text(body: &str, light: bool) -> Result<Value> {
     Ok(step)
 }
 
-fn role(s: &str) -> Result<Value> {
+// A role string quotes the next character with a backslash. This is
+// different from JSON (for example, the two characters \n name an n).
+// Read the case suffix independently for the name and description.
+fn role_value(raw: &str) -> Result<(String, bool)> {
+    let raw = raw.trim();
+    if !raw.starts_with(['"', '\'']) {
+        ensure!(
+            !raw.is_empty()
+                && raw
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+')),
+            "invalid unquoted role attribute"
+        );
+        return Ok((raw.to_owned(), true));
+    }
+    let mut chars = raw.chars();
+    let quote = chars.next().unwrap();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        if c == quote {
+            return match chars.as_str().trim() {
+                "" | "s" | "S" => Ok((out, true)),
+                "i" | "I" => Ok((out, false)),
+                _ => bail!("invalid role attribute suffix"),
+            };
+        }
+        out.push(if c == '\\' {
+            chars.next().context("unterminated role escape")?
+        } else {
+            c
+        });
+    }
+    bail!("unterminated role attribute string")
+}
+
+fn role(s: &str, internal: bool) -> Result<Value> {
     let (role, mut rest) = s.split_at(s.find('[').unwrap_or(s.len()));
+    let role = role.trim().to_ascii_lowercase();
+    ensure!(identifier(&role), "invalid role");
     let mut options = json!({});
+    let mut modes = serde_json::Map::new();
     while !rest.is_empty() {
         rest = rest.strip_prefix('[').context("invalid role attribute")?;
         let end = boundary(rest, "]");
-        let (name, val) = rest[..end]
-            .split_once('=')
-            .unwrap_or((&rest[..end], "true"));
-        rest = rest.get(end + 1..).context("unterminated role attribute")?;
+        let field = rest[..end].trim();
+        rest = rest
+            .get(end + 1..)
+            .context("unterminated role attribute")?
+            .trim_start();
+        let (key, raw) = field.split_once('=').unwrap_or((field, "true"));
+        let key = key.trim_end();
+        let raw = raw.trim();
+        let name = key.strip_suffix(['*', '^', '$', '~', '|']).unwrap_or(key);
+        let op = if name == key {
+            "="
+        } else {
+            ensure!(
+                field.as_bytes().get(key.len()) == Some(&b'='),
+                "expected role comparison"
+            );
+            &field[name.len()..name.len() + 2]
+        };
+        let name = name.trim();
+        ensure!(
+            op == "=" || matches!(name, "name" | "description"),
+            "invalid comparison for {name}"
+        );
         match name {
             "name" | "description" => {
-                let (value, exact) = matcher(val)?;
-                options[name] = value;
-                options["exact"] = json!(exact);
+                ensure!(
+                    !matches!(raw, "true" | "false"),
+                    "expected a string or regular expression for {name}"
+                );
+                if raw.starts_with('/') {
+                    ensure!(op == "=", "regular expression requires equality");
+                    let (regex, _) = matcher(raw)?;
+                    ensure!(regex.is_object(), "invalid role regular expression");
+                    options[name] = regex;
+                    modes.remove(name);
+                } else {
+                    let (value, sensitive) = role_value(raw)?;
+                    // Only the internal getByRole grammar interprets
+                    // case-insensitive equality as a substring search.
+                    let op = if internal && op == "=" && !sensitive {
+                        "*="
+                    } else {
+                        op
+                    };
+                    options[name] = json!(value);
+                    modes.insert(name.to_owned(), json!({"op":op,"caseSensitive":sensitive}));
+                }
             }
-            "level" => options["level"] = json!(val.parse::<u32>()?),
-            "checked" | "pressed" if val == "mixed" => options[name] = json!("mixed"),
+            "level" => {
+                let (value, _) = role_value(raw)?;
+                let level = value.parse::<f64>()?;
+                ensure!(level.is_finite(), "invalid role level");
+                options[name] = value
+                    .parse::<u32>()
+                    .map_or_else(|_| json!(level), |n| json!(n));
+            }
+            "checked" | "pressed" if role_value(raw)?.0 == "mixed" => {
+                options[name] = json!("mixed")
+            }
             "checked" | "selected" | "pressed" | "disabled" | "expanded" | "include-hidden"
             | "busy" | "current" => {
                 options[if name == "include-hidden" {
                     "includeHidden"
                 } else {
                     name
-                }] = json!(val.parse::<bool>()?);
+                }] = json!(raw.parse::<bool>()?);
             }
             _ => bail!("unsupported role attribute {name}"),
         }
     }
-    Ok(json!({"by":"role","value":role,"options":options}))
+    // Prefer ordinary getByRole steps when a single exact flag can
+    // represent both fields. Preserve other comparisons as data so a
+    // relay can encode them without trusting source text from the peer.
+    let mut step = json!({"by":"role","value":role});
+    if !modes.is_empty() {
+        if modes
+            .values()
+            .all(|m| m["op"] == "=" && m["caseSensitive"] == true)
+        {
+            options["exact"] = json!(true);
+        } else if !modes
+            .values()
+            .all(|m| m["op"] == "*=" && m["caseSensitive"] == false)
+        {
+            options["match"] = Value::Object(modes);
+            let engine = if internal { "internal:role" } else { "role" };
+            step["display"] = json!(format!("{engine}={s}"));
+        }
+    }
+    step["options"] = options;
+    Ok(step)
 }
 
 pub(super) fn apply(command: &mut Value, selector: &str, first: bool) -> Result<()> {
@@ -341,7 +446,7 @@ fn parse(mut input: &str, depth: usize) -> Result<(Vec<Value>, Vec<Value>)> {
             "internal:describe" => continue,
             "nth" => json!({"by":"nth","value":body.parse::<i32>()?}),
             "visible" => json!({"by":"filter","value":{"visible":body.parse::<bool>()?}}),
-            "internal:role" | "role" => role(body)?,
+            "internal:role" | "role" => role(body, engine == "internal:role")?,
             "text" | "text:light" => legacy_text(body, engine.ends_with(":light"))?,
             "xpath" | "xpath:light" => json!({"by":"xpath","value":body}),
             "internal:text" | "internal:label" => {

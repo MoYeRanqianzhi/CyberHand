@@ -518,6 +518,38 @@ fn matcher(value: &Value, exact: bool) -> Result<String> {
     ensure!(value.is_string(), "expected selector text");
     Ok(format!("{value}{}", if exact { "s" } else { "i" }))
 }
+
+// Role strings have their own unescaping rules. Quote only the quote
+// and backslash so whitespace stays whitespace on the receiving end.
+fn role_filter(key: &str, value: &Value, opts: &Value) -> Result<String> {
+    if value.is_object() {
+        return Ok(format!("[{key}={}]", matcher(value, false)?));
+    }
+    let mode = &opts["match"][key];
+    let (op, sensitive) = if mode.is_null() {
+        ("=", opts["exact"] == true)
+    } else {
+        let op = mode["op"].as_str().context("missing role comparison")?;
+        ensure!(
+            matches!(op, "=" | "*=" | "^=" | "$=" | "~=" | "|="),
+            "invalid role comparison"
+        );
+        (
+            op,
+            mode["caseSensitive"]
+                .as_bool()
+                .context("missing role match mode")?,
+        )
+    };
+    let text = value
+        .as_str()
+        .context("expected role selector text")?
+        .replace('\\', r"\\")
+        .replace('"', r#"\""#);
+    let suffix = if sensitive { "s" } else { "i" };
+    Ok(format!(r#"[{key}{op}"{text}"{suffix}]"#))
+}
+
 pub(super) fn path(
     steps: &Value,
     depth: usize,
@@ -607,7 +639,12 @@ pub(super) fn path(
                     role.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
                     "invalid role"
                 );
-                let mut result = format!("internal:role={role}");
+                let engine = if opts["match"].is_object() {
+                    "role"
+                } else {
+                    "internal:role"
+                };
+                let mut result = format!("{engine}={role}");
                 for key in [
                     "name",
                     "description",
@@ -626,12 +663,31 @@ pub(super) fn path(
                             key
                         };
                         let raw = match key {
-                            "name" | "description" => matcher(v, exact)?,
-                            "level" => v.as_u64().context("invalid heading level")?.to_string(),
+                            "name" | "description" => {
+                                result.push_str(&role_filter(key, v, opts)?);
+                                continue;
+                            }
+                            "level" => v.as_number().context("invalid heading level")?.to_string(),
                             "checked" | "pressed" if v == "mixed" => "mixed".into(),
                             _ => v.as_bool().context("invalid role option")?.to_string(),
                         };
                         result.push_str(&format!("[{field}={raw}]"));
+                    }
+                }
+                // These two CyberHand filters have no native role
+                // attribute on the Playwright channel. Intersect the
+                // same candidates with a CSS predicate instead of
+                // silently broadening the match on remote browsers.
+                for key in ["busy", "current"] {
+                    if let Some(option) = opts.get(key) {
+                        let attr = format!("[aria-{key}=true i]");
+                        let selector =
+                            if option.as_bool().context("expected a boolean role filter")? {
+                                format!("css={attr}")
+                            } else {
+                                format!("css=:not({attr})")
+                            };
+                        result.push_str(&format!(" >> internal:and={}", json!(selector)));
                     }
                 }
                 result

@@ -237,6 +237,9 @@ impl Renderer<'_> {
                 let options = &step["options"];
                 let mut opts = vec![];
                 let (method, arg) = match step["by"].as_str()? {
+                    "role" if options["match"].is_object() => {
+                        ("locator", self.quote(step["display"].as_str()?))
+                    }
                     "role" => {
                         if let Some(name) = options["name"].as_str() {
                             opts.push(("name", self.quote(name)))

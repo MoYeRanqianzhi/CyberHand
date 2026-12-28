@@ -2569,6 +2569,28 @@ def check_web_assertions(cli):
         await check(p.getByRole("button",{name:"Choose File",exact:true})).toHaveCount(1)
         for(const [role,name] of [["group","Contact"],["table","Sales"],["row","East 20"]])
             await check(p.getByRole(role,{name,exact:true})).toHaveCount(1)
+        await p.setContent('<button title=Start>Go</button><button aria-description="Restart now">Go now</button>'+
+            '<button aria-pressed=mixed>Go-home</button><button hidden>Go later</button><h2>Heading</h2>')
+        await check(p.locator('role=button[name="go"i]')).toHaveText("Go")
+        await check(p.getByRole("button",{name:"go"})).toHaveCount(3)
+        await check(p.locator('role=button[name|="Go"]')).toHaveCount(2)
+        await check(p.locator("role=button[name~='now']")).toHaveText("Go now")
+        await check(p.locator('role=button[name*="go"]')).toHaveCount(0)
+        const bySuffix=p.locator('role=BUTTON[name$="NOW"i][description^="Rest"]')
+        await check(bySuffix).toHaveText("Go now")
+        expect(bySuffix.toString()).toContain('locator(')
+        await check(p.locator('role=button[name=/Go.*/][description="start"i]')).toHaveCount(1)
+        await check(p.locator('role=button[pressed="mixed"]')).toHaveText("Go-home")
+        await check(p.locator('role=button[include-hidden][name$="later"]')).toHaveCount(1)
+        await check(p.locator('role=heading[level="2"]')).toHaveCount(1)
+        await p.locator('button').first().evaluate(el=>el.setAttribute("aria-busy","TRUE"))
+        await check(p.locator('role=button[busy]')).toHaveText("Go")
+        await check(p.getByRole("button",{busy:false})).toHaveCount(2)
+        let rejected=0
+        for(const selector of ['role=button[name]','role=button[checked=false]','role=button[name*=/Go/]']){
+            try{await p.locator(selector).count()}catch{rejected++}
+        }
+        expect(rejected).toBe(3)
         await ctx.close()
         await page.bringToFront()
         return [missing,strict]

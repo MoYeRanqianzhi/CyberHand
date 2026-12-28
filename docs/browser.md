@@ -897,6 +897,10 @@ await page.locator("#drop-zone").drop({files: note, data: {"text/plain": "备注
 
 `getByRole("textbox", {name: "姓 名", exact: true})` 按完整的无障碍名称查询。如果同一个输入框有“姓”和“名”两个标签，`getByLabel("姓")` 和 `getByLabel("名")` 都能找到它。`aria-labelledby` 引用的隐藏文字也能参与命名。按 `description` 筛选时优先使用 `aria-describedby` 指向的内容。CyberHand 在计算名称和生成快照时会跳过密码框和识别为敏感输入的值。这无法遮盖网页在其他位置显示的明文。
 
+字符串 `role=button[name="保存"i]` 要求整个名称一致，`i` 仅忽略大小写。`getByRole("button", {name:"保存"})` 默认也能找到“保存草稿”。可以分别限定名称和描述，例如 `page.locator('role=button[name^="Save"i][description$="draft"]')`。两者都支持 `=`、`*=`、`^=`、`$=`、`~=` 和 `|=`，正则表达式只配合 `=` 使用。
+
+CyberHand 还支持 `role=button[busy]` 和 `role=link[current]`，分别检查 `aria-busy` 和 `aria-current` 是否为 `true`。通过 Playwright 通道连接时会将这些条件转换为 CSS 交集。
+
 用 `locator.visible()` 保留每次查询时可见的元素。等待自定义条件时，可传入同步或异步函数。下面的等待在按钮被网页替换后仍会查找新按钮。条件函数在页面内执行，额外数据通过第二个参数传入。
 
 ```js
