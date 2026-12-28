@@ -60,6 +60,7 @@ async fn channel_server() -> Result<()> {
         assert!(connect_async(format!("{endpoint}/bad")).await.is_err());
         peer(engine, &endpoint, "isolated").await?;
         peer(engine, &endpoint, "reuse").await?;
+        peer(engine, &endpoint, "recordings").await?;
         assert!(server.connected());
         server.close().await?;
         assert!(connect_async(endpoint).await.is_err());

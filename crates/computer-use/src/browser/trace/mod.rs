@@ -335,6 +335,38 @@ impl Action {
         }
         if opts.dom {
             let main = page.attached(|t| t.native.clone())?;
+            let publish = |mut frame: Value| {
+                let mut data = json!({"callId":self.id,"phase":phase,"pageId":self.tab,
+                    "isMainFrame":frame["frameId"]==main,
+                    "viewport":{"width":width,"height":height},"collectionTime":started.elapsed().as_secs_f64()*1000.});
+                let obj = frame.as_object_mut().unwrap();
+                obj.append(data.as_object_mut().unwrap());
+                self.apply(|c| {
+                    frame["timestamp"] = json!(c.time());
+                    let mut event = json!({"type":"frame-snapshot"});
+                    event["snapshot"] = frame;
+                    c.push(event)
+                })
+            };
+            if page.browser.inspector() {
+                let mut budget = 8 << 20;
+                for frame in page.frames().into_iter().take(128) {
+                    if budget < 64 {
+                        break;
+                    }
+                    // A disappearing subframe must not discard snapshots
+                    // of its parent or other independent frames.
+                    let Ok(child) = page.frame_by_id(&frame.id).await else {
+                        continue;
+                    };
+                    match dom::inspect(&child, &frame.id, &mut budget).await {
+                        Ok(frames) => frames.into_iter().for_each(&publish),
+                        Err(error) if frame.id == main => return Err(error),
+                        Err(_) => continue,
+                    }
+                }
+                return Ok(());
+            }
             let sessions = self.wire.state(|s| {
                 s.targets
                     .iter()
@@ -354,19 +386,7 @@ impl Action {
                         json!({"computedStyles":[]}),
                     )
                     .await?;
-                for mut frame in dom::documents(&tree) {
-                    let mut data = json!({"callId":self.id,"phase":phase,"pageId":self.tab,
-                        "isMainFrame":frame["frameId"]==main,
-                        "viewport":{"width":width,"height":height},"collectionTime":started.elapsed().as_secs_f64()*1000.});
-                    let obj = frame.as_object_mut().unwrap();
-                    obj.append(data.as_object_mut().unwrap());
-                    self.apply(|c| {
-                        frame["timestamp"] = json!(c.time());
-                        let mut event = json!({"type":"frame-snapshot"});
-                        event["snapshot"] = frame;
-                        c.push(event)
-                    })
-                }
+                dom::documents(&tree).into_iter().for_each(&publish);
             }
         }
         Ok(())
@@ -524,6 +544,15 @@ impl Browser {
                 .traces
                 .get_mut(&context)
                 .context("start tracing in this context first")?;
+            // A published context can have several controllers. Only
+            // the channel that started this trace may change or export
+            // it. Check while holding the same lock as the transition.
+            if self.guest {
+                ensure!(
+                    trace.owner == Some(super::callbacks::run_id(p)?),
+                    "trace belongs to another controller"
+                );
+            }
             if let Some((previous, id, _)) = previous {
                 ensure!(
                     previous.ptr_eq(&Arc::downgrade(&trace.journal))

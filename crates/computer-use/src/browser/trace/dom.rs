@@ -1,7 +1,25 @@
 //! Convert the browser's columnar snapshot to a passive tree. Read native
 //! document data rather than invoking accessors supplied by page scripts.
 //! Frames, including cross-process documents, retain their native IDs.
+use super::Page;
+use anyhow::Result;
 use serde_json::{Value, json};
+
+// The frame ID comes from the protocol, never the document. Keep a
+// shared work budget across all origins of one observation.
+pub(super) async fn inspect(page: &Page<'_>, id: &str, budget: &mut u64) -> Result<Vec<Value>> {
+    let world = page.world(false).await?;
+    let snapshot=crate::browser::value(page.call("Runtime.callFunctionOn",json!({
+        "executionContextId":world,"returnByValue":true,"functionDeclaration":include_str!("document.js"),
+        "arguments":[{"value":*budget}]
+    })).await?)?;
+    *budget = snapshot["remaining"].as_u64().unwrap_or(0).min(*budget);
+    let mut frames = documents(&snapshot);
+    for frame in &mut frames {
+        frame["frameId"] = json!(id);
+    }
+    Ok(frames)
+}
 
 fn string<'a>(table: &'a Value, index: &Value) -> &'a str {
     index
@@ -25,7 +43,7 @@ pub(super) fn documents(snapshot: &Value) -> Vec<Value> {
         let mut trees = Vec::<Option<Value>>::with_capacity(count);
         let mut depths = vec![0; count];
         let mut root = None;
-        let mut limited = false;
+        let mut limited = doc["truncated"] == true;
         let mut values = nodes["inputValue"]["index"]
             .as_array()
             .into_iter()
@@ -95,9 +113,10 @@ pub(super) fn documents(snapshot: &Value) -> Vec<Value> {
                     {
                         let key = string(strings, &pair[0]);
                         let val = string(strings, &pair[1]);
-                        if key.starts_with("on")
+                        let lower = key.to_ascii_lowercase();
+                        if lower.starts_with("on")
                             || matches!(
-                                key,
+                                lower.as_str(),
                                 "srcdoc"
                                     | "nonce"
                                     | "integrity"
@@ -119,7 +138,11 @@ pub(super) fn documents(snapshot: &Value) -> Vec<Value> {
                     }
                     if let Some(val) = value
                         && !matches!(
-                            attrs.get("type").and_then(Value::as_str),
+                            attrs
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .map(str::to_ascii_lowercase)
+                                .as_deref(),
                             Some("password" | "hidden" | "file")
                         )
                         && charge(val)

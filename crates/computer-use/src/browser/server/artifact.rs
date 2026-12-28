@@ -6,9 +6,15 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
-use tokio::{fs::File, io::AsyncReadExt, sync::Mutex};
+use tokio::{
+    fs::File,
+    io::{AsyncRead, AsyncReadExt},
+    sync::Mutex,
+};
 
-pub(super) type Streams = HashMap<String, Arc<Mutex<File>>>;
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
+pub(super) type Streams = HashMap<String, Arc<Mutex<Reader>>>;
+pub(super) type Archives = HashMap<String, Arc<[u8]>>;
 
 impl Channel {
     pub(super) fn publish_download(
@@ -32,7 +38,51 @@ impl Channel {
         Ok(())
     }
 
-    pub(super) fn artifact_command(&self, object: &Object, method: &str) -> Result<Command> {
+    // Trace and HAR archives are already encoded. Share immutable
+    // bytes across independent stream cursors, with an aggregate limit
+    // even when a peer never releases any of its completed artifacts.
+    pub(super) fn publish_archive(
+        &mut self,
+        parent: &str,
+        scope: &Scope,
+        bytes: Vec<u8>,
+    ) -> Result<Value> {
+        ensure!(
+            self.archives.len() < 32
+                && self.archives.values().map(|data| data.len()).sum::<usize>() + bytes.len()
+                    <= 192 << 20,
+            "release prior recording artifacts before exporting another archive"
+        );
+        let key = self.create(
+            parent,
+            "Artifact",
+            scope,
+            json!({"absolutePath":""}),
+            Value::Null,
+        );
+        self.archives.insert(key.clone(), bytes.into());
+        Ok(json!({"artifact":reference(&key)}))
+    }
+
+    pub(super) fn artifact_command(
+        &mut self,
+        guid: &str,
+        object: &Object,
+        method: &str,
+    ) -> Result<Command> {
+        if let Some(bytes) = self.archives.get(guid).cloned() {
+            return Ok(Command::Reply(match method {
+                "stream" | "saveAsStream" => {
+                    self.publish_reader(guid, &object.scope, Box::new(std::io::Cursor::new(bytes)))?
+                }
+                "delete" => {
+                    self.dispose(guid);
+                    json!({})
+                }
+                "failure" | "cancel" => json!({}),
+                _ => bail!("remote artifacts require a stream"),
+            }));
+        }
         let browser = self.browser.view();
         let scope = object.scope.clone();
         let id = text(&object.data, "download")?.to_owned();
@@ -68,10 +118,14 @@ impl Channel {
         scope: &Scope,
         file: std::fs::File,
     ) -> Result<Value> {
+        self.publish_reader(parent, scope, Box::new(File::from_std(file)))
+    }
+
+    fn publish_reader(&mut self, parent: &str, scope: &Scope, reader: Reader) -> Result<Value> {
         ensure!(self.streams.len() < 128, "too many open artifact streams");
         let key = self.create(parent, "Stream", scope, json!({}), Value::Null);
         self.streams
-            .insert(key.clone(), Arc::new(Mutex::new(File::from_std(file))));
+            .insert(key.clone(), Arc::new(Mutex::new(reader)));
         Ok(json!({"stream":reference(&key)}))
     }
 

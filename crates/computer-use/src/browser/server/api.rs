@@ -215,6 +215,7 @@ impl Channel {
                 let mut options = options(p)?;
                 let context = scope.context.clone();
                 let browser = self.browser.view();
+                let tracing = self.recordings.api.get(guid).cloned();
                 if standalone.is_none() {
                     let settings = &self.objects[&object.parent].data;
                     if let Some(base) = settings["baseURL"].as_str() {
@@ -231,10 +232,27 @@ impl Channel {
                         .as_str()
                         .unwrap_or("GET")
                         .to_ascii_uppercase();
-                    let response = if let Some(client) = standalone {
-                        client.lock().await.fetch(&url, &options).await?
+                    // Allocate a shared journal only once a tracing
+                    // command selected this request context. Ordinary
+                    // page requests keep their own independent futures.
+                    let mut local = Default::default();
+                    let mut journal;
+                    let trace = if let Some(t) = &tracing {
+                        journal = t.lock().await;
+                        &mut *journal
                     } else {
-                        browser.fetch(None, Some(&context), &url, &options).await?
+                        &mut local
+                    };
+                    let response = if let Some(client) = standalone {
+                        client
+                            .lock()
+                            .await
+                            .fetch_traced(&url, &options, trace)
+                            .await?
+                    } else {
+                        browser
+                            .fetch_traced(None, Some(&context), &url, &options, trace)
+                            .await?
                     };
                     Ok(Outcome::Fetched(Box::new(Fetched { method, response })))
                 })))

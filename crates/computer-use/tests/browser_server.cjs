@@ -418,6 +418,13 @@ async function sharedRoutes(first){
         const next=await connect()
         const sibling=next.contexts()[0].pages().find(p=>p.url()===page.url())
         assert(sibling)
+        // Publishing a page does not publish another controller's
+        // trace. Only its original owner can export or stop it.
+        await page.context().tracing.start()
+        await assert.rejects(sibling.context().tracing.group('foreign'),/another controller/)
+        await page.context().tracing.group('owned')
+        await page.context().tracing.groupEnd()
+        await page.context().tracing.stop()
         const read=()=>sibling.evaluate(async()=>(await fetch('/scope')).text())
         await page.route('**/scope',route=>route.fulfill({body:'first'}))
         await sibling.route('**/scope',route=>route.fallback())
@@ -730,6 +737,78 @@ async function reuse(first,second){
         server.closeAllConnections()
     }
 }
+// The client writes all files, including sidecar bodies. A server may
+// have a different filesystem. Replay after stopping the test site to
+// verify the archive actually contains the requested bytes.
+async function recordings(first,second){
+    const fs=require('node:fs/promises')
+    const path=require('node:path')
+    const file=name=>path.join(process.env.CH_PEER_DIR,name)
+    const server=http.createServer((req,res)=>{
+        res.setHeader('Content-Type','text/html; charset=utf-8')
+        res.end('<title>'+req.url.slice(1)+'</title><button>Press</button>')
+    })
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    const base='http://127.0.0.1:'+server.address().port
+    const archive=file('channel.har.zip')
+    const recorded=file('route.har')
+    const context=await first.newContext({recordHar:{path:archive,urlFilter:'**/recorded'}})
+    const page=await context.newPage()
+    const extra=await context.newPage()
+    const foreign=await second.newPage()
+    try{
+        await context.tracing.start({screenshots:true,snapshots:true,name:'channel',title:'First'})
+        await context.tracing.startHar(file('filtered.har'),{urlFilter:/\/recORded$/i})
+        await page.routeFromHAR(recorded,{update:true,updateContent:'embed',url:'**/route'})
+        await context.tracing.group('First navigation')
+        await page.goto(base+'/recorded')
+        await page.getByRole('button').click()
+        await context.tracing.groupEnd()
+        await foreign.goto(base+'/recorded')
+        await context.tracing.stopHar()
+        const log=JSON.parse(await fs.readFile(file('filtered.har'),'utf8')).log
+        assert.equal(log.entries.length,1)
+        assert.equal(log.entries[0].request.url,base+'/recorded')
+        assert.match(log.entries[0].response.content.text,/recorded/)
+        await context.tracing.stopChunk({path:file('first.zip')})
+        await context.tracing.startChunk({title:'Second'})
+        await extra.goto(base+'/route')
+        await page.goto(base+'/route')
+        await context.tracing.stop({path:file('second.zip')})
+        const api=context.request
+        await api.tracing.startHar(file('api.har'))
+        await api.tracing.start({title:'API',snapshots:true})
+        const response=await api.get(base+'/api')
+        assert.equal(response.status(),200)
+        await api.tracing.stop({path:file('api.zip')})
+        await api.tracing.stopHar()
+        const apiLog=JSON.parse(await fs.readFile(file('api.har'),'utf8')).log
+        assert.equal(apiLog.entries.length,1)
+        assert.match(apiLog.entries[0].response.content.text,/api/)
+        await context.close()
+        const routes=JSON.parse(await fs.readFile(recorded,'utf8')).log.entries
+        assert.equal(routes.length,1)
+        assert.equal(routes[0].request.url,base+'/route')
+        assert.match(routes[0].response.content.text,/route/)
+        for(const name of ['first.zip','second.zip','api.zip','channel.har.zip']){
+            const bytes=await fs.readFile(file(name))
+            assert.equal(bytes.readUInt32LE(),0x04034b50)
+            assert(bytes.includes(Buffer.from(name==='channel.har.zip'?'har.har':'trace.trace')))
+        }
+        server.close()
+        server.closeAllConnections()
+        const replay=await first.newPage()
+        await replay.routeFromHAR(archive)
+        await replay.goto(base+'/recorded')
+        assert.equal(await replay.title(),'recorded')
+        await replay.close()
+    }finally{
+        await foreign.close()
+        if(server.listening)server.close()
+        server.closeAllConnections()
+    }
+}
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -741,8 +820,9 @@ async function test(){
         return
     }
     const second = await connect()
-    if(mode==='reuse'){
-        await reuse(first,second)
+    if(mode==='reuse'||mode==='recordings'){
+        if(mode==='reuse')await reuse(first,second)
+        else await recordings(first,second)
         await first.close()
         await second.close()
         return

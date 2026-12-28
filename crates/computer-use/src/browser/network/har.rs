@@ -21,6 +21,9 @@ const BUSY: usize = 32;
 
 struct Capture {
     context: String,
+    // A page-scoped recording includes requests made by its frames
+    // and workers. Their target ID can differ from the owning page.
+    tab: Option<String>,
     owner: Option<Uuid>,
     kind: String,
     explicit_content: bool,
@@ -189,7 +192,8 @@ impl Capture {
     }
 
     fn page(&mut self, tab: &str, title: &str, at: &Value) {
-        if self.options.mode == HarMode::Minimal {
+        if self.options.mode == HarMode::Minimal || self.tab.as_deref().is_some_and(|id| id != tab)
+        {
             return;
         }
         let title = &title[..title.floor_char_boundary(title.len().min(4096))];
@@ -217,7 +221,10 @@ impl Capture {
     }
 
     fn entry(&mut self, r: &Request, t: &Target, page: &str) -> Result<bool> {
-        if !self.accepts(t) || r.start <= self.since {
+        if !self.accepts(t)
+            || r.start <= self.since
+            || self.tab.as_deref().is_some_and(|id| id != page)
+        {
             return Ok(false);
         }
         let mut updated = self.with_headers(r);
@@ -437,7 +444,11 @@ impl Recordings {
             "Network.requestWillBeSentExtraInfo" | "Network.responseReceivedExtraInfo"
         ) {
             if let Some(native) = p["requestId"].as_str() {
-                for c in self.captures.values_mut() {
+                for c in self
+                    .captures
+                    .values_mut()
+                    .filter(|c| c.tab.as_deref().is_none_or(|id| Some(id) == owner))
+                {
                     c.supplement(
                         t,
                         native,
@@ -670,7 +681,7 @@ impl Browser {
     /// context. A named context does not need an existing page.
     pub fn start_har(&self, context: Option<&str>, options: HarOptions) -> Result<HarRecording> {
         let id = self.setting_context("", &json!({"context":context.unwrap_or("")}))?;
-        let id = self.register_har(id, options, None, "manual", true)?;
+        let id = self.register_har(id, options, None, "manual", true, None)?;
         Ok(HarRecording {
             wire: self.wire.clone(),
             id: Some(id),
@@ -684,6 +695,7 @@ impl Browser {
         owner: Option<Uuid>,
         kind: &str,
         explicit_content: bool,
+        tab: Option<String>,
     ) -> Result<Uuid> {
         let filter = options
             .url_filter
@@ -691,14 +703,14 @@ impl Browser {
             .map(|f| url_pattern(&json!(f)))
             .transpose()?;
         ensure!(
-            matches!(kind, "manual" | "context" | "update"),
+            matches!(kind, "manual" | "context" | "update" | "channel"),
             "unknown recording kind"
         );
         let id = Uuid::new_v4();
         self.wire.state(|s| {
             ensure!(s.hars.captures.len() < 16, "too many HAR recordings");
             ensure!(
-                kind == "update"
+                matches!(kind, "update" | "channel")
                     || !s
                         .hars
                         .captures
@@ -710,6 +722,7 @@ impl Browser {
                 id,
                 Capture {
                     context,
+                    tab,
                     kind: kind.into(),
                     explicit_content,
                     product: self.product.clone(),
@@ -763,6 +776,7 @@ impl Browser {
                 owner,
                 kind,
                 p.get("content").is_some(),
+                None,
             )?;
             if kind == "update" {
                 // If protocol installation fails or the future is dropped,
@@ -898,7 +912,72 @@ impl Browser {
     }
 }
 
+impl Browser {
+    // A channel owns the handle, not a destination. Several peers may
+    // record a published context without receiving each other's IDs.
+    pub(in crate::browser) fn channel_har(
+        &self,
+        name: &str,
+        tab: Option<String>,
+        options: HarOptions,
+        run: Uuid,
+        routed: bool,
+    ) -> Result<(Uuid, HarRecording)> {
+        let context = self.context_id(Some(name))?;
+        let id = self.register_har(
+            context,
+            options,
+            Some(run),
+            if routed { "update" } else { "channel" },
+            true,
+            tab,
+        )?;
+        Ok((
+            id,
+            HarRecording {
+                wire: self.wire.clone(),
+                id: Some(id),
+            },
+        ))
+    }
+}
+
 impl HarRecording {
+    // The client reports acceptance of a route before continuing it.
+    // An intercepted network ID can still be reserved at this point.
+    pub(in crate::browser) fn record_request(&self, index: u64) -> Result<()> {
+        let id = self.id.context("recording closed")?;
+        self.wire.state(|s| {
+            let capture = s.hars.captures.get(&id).context("recording closed")?;
+            ensure!(capture.kind == "update", "expected a route recording");
+            let (session, native) = s
+                .traffic
+                .requests
+                .iter()
+                .find(|r| r.index == index)
+                .map(|r| (r.session.clone(), r.native.clone()))
+                .or_else(|| {
+                    s.traffic
+                        .reserved
+                        .iter()
+                        .find(|r| r.2 == index)
+                        .map(|r| (r.0.clone(), r.1.clone()))
+                })
+                .context("request expired")?;
+            ensure!(
+                s.find(&session)
+                    .is_some_and(|t| t.info.context == capture.context)
+                    && capture
+                        .tab
+                        .as_ref()
+                        .is_none_or(|tab| s.page_owner(&session).as_ref() == Some(tab)),
+                "request is outside this recording"
+            );
+            s.hars.reached(id, &session, native, Value::Null);
+            Ok(())
+        })
+    }
+
     /// Finish outstanding response reads and return the recorded data.
     /// No request is issued to the original HTTP server during export.
     pub async fn stop(self) -> Result<HarArchive> {

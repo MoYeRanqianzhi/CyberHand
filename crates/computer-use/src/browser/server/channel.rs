@@ -43,6 +43,8 @@ pub(super) struct Channel {
     subscriptions: HashSet<(String, String)>,
     pub(super) requests: api::Store,
     pub(super) streams: super::artifact::Streams,
+    pub(super) archives: super::artifact::Archives,
+    pub(super) recordings: super::recording::Store,
     pub(super) uploads: HashMap<String, super::upload::Upload>,
     pub(super) traffic: network::Traffic,
     pub(super) socket_rules: HashMap<String, socket::Rule>,
@@ -88,6 +90,8 @@ impl Channel {
             subscriptions: HashSet::new(),
             requests: api::Store::default(),
             streams: Default::default(),
+            archives: Default::default(),
+            recordings: Default::default(),
             uploads: HashMap::new(),
             traffic: network::Traffic::default(),
             socket_rules: HashMap::new(),
@@ -352,6 +356,10 @@ impl Channel {
                 "Stream" => {
                     self.streams.remove(guid);
                 }
+                "Artifact" => {
+                    self.archives.remove(guid);
+                }
+                "Tracing" => self.recordings.forget(guid, &object.parent),
                 "APIRequestContext" => self.requests.dispose(guid),
                 "Request" => self.traffic.remove(&object),
                 _ => {}
@@ -455,13 +463,15 @@ impl Channel {
         };
         let trace = self.create(parent, "Tracing", &scope, json!({}), Value::Null);
         let debug = self.create(parent, "Debugger", &scope, json!({}), Value::Null);
+        let api_trace = self.create(parent, "Tracing", &scope, json!({}), Value::Null);
         let api = self.create(
             parent,
             "APIRequestContext",
             &scope,
-            json!({"tracing":reference(&trace)}),
+            json!({"tracing":reference(&api_trace)}),
             Value::Null,
         );
+        self.adopt(&api, &api_trace);
         let init = json!({"debugger":reference(&debug),"requestContext":reference(&api),"tracing":reference(&trace),"options":options});
         let guid = self.create(parent, "BrowserContext", &scope, init, options);
         for child in [trace, debug, api] {
@@ -659,7 +669,8 @@ impl Channel {
             ("Frame", "expect") => return super::expect::prepare(self, &object, params),
             ("Playwright", "newRequest") => self.new_request(guid, params)?,
             ("APIRequestContext", _) => return self.api_command(guid, &object, method, params),
-            ("Artifact", _) => return self.artifact_command(&object, method),
+            ("Artifact", _) => return self.artifact_command(guid, &object, method),
+            ("Tracing", _) => return self.recording(guid, &object, method, params),
             ("Stream", _) => return self.stream_command(guid, method, params),
             ("BrowserContext", "createTempFiles") => self.temp_files(guid, scope, params)?,
             ("WritableStream", _) => return self.writable(guid, method, params),
@@ -794,11 +805,21 @@ impl Channel {
             .context("object closed during command")?
             .clone();
         let scope = &object.scope;
+        if object.kind == "Tracing" {
+            // A completed API capture should not keep serializing
+            // subsequent requests through an idle journal. A pending
+            // request already holding the Arc still owns that journal.
+            self.recordings.retire_api(&object.parent);
+        }
         let mut result = match outcome {
             Outcome::Stream(file) => return self.publish_stream(guid, scope, file),
+            Outcome::Archive(data) => return self.publish_archive(guid, scope, data),
             Outcome::Value(result) => result,
             Outcome::Fetched(response) => return self.requests.publish(guid, *response),
         };
+        if object.kind == "Tracing" {
+            return Ok(result);
+        }
         if object.kind == "Artifact" {
             if method == "delete" {
                 self.dispose(guid);
@@ -902,6 +923,7 @@ impl Channel {
 
 pub(super) enum Outcome {
     Value(Value),
+    Archive(Vec<u8>),
     Stream(std::fs::File),
     Fetched(Box<api::Fetched>),
 }
