@@ -23,6 +23,9 @@ pub(super) struct Destination {
     /// Connect to a Playwright server by URL, local pipe or registered browser title.
     #[arg(long, requires = "browser", value_name = "ENDPOINT")]
     endpoint: Option<String>,
+    /// Send one or more "Name: value" headers to an explicit Playwright server.
+    #[arg(long,requires="browser",num_args=1..,value_name="HEADER")]
+    remote_header: Vec<String>,
     /// Request tab sharing through the Playwright or CyberHand extension.
     #[arg(long,requires="browser",num_args=0..=1,default_missing_value="playwright",value_parser=["playwright","cyberhand"])]
     extension: Option<String>,
@@ -124,7 +127,9 @@ impl Destination {
             "CDP options require a debugger endpoint or extension"
         );
         ensure!(
-            remote.is_some() || file.pointer("/browser/remoteHeaders").is_none(),
+            remote.is_some()
+                || (file.pointer("/browser/remoteHeaders").is_none()
+                    && self.remote_header.is_empty()),
             "remoteHeaders require a Playwright endpoint"
         );
         let isolated = overrides["isolated"] == true
@@ -161,6 +166,10 @@ impl Destination {
                     setting(&remote, "/timeout")?,
                 )
             };
+            for header in &self.remote_header {
+                let (name, value) = header.split_once(':').unwrap_or((header, ""));
+                insert(&mut fields, name.trim(), value.trim())?;
+            }
             let certificates = self.endpoint.is_none()
                 && setting::<bool>(file, "/browser/allowClientCertificates")?.unwrap_or(false);
             // Resolve a title once, before accepting client traffic.

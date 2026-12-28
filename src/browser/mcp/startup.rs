@@ -156,6 +156,7 @@ impl Options {
                 "MCP configuration requires a file, stdin carries MCP messages"
             );
             let mut file = command::configuration(path)?;
+            super::environment::clear_disabled(&mut file);
             // This host-only table must never be merged into a browser
             // preset or sent to an external browser connection.
             inputs = file.as_object_mut().unwrap().remove("secrets");
@@ -220,6 +221,12 @@ impl Options {
                 }
             }
             defaults.file = Some(file);
+        }
+        if self.tools.vision {
+            self.tools
+                .caps
+                .get_or_insert_default()
+                .push(super::Capability::Vision);
         }
         // A request for isolation always wins, including when it came
         // from a configuration file and sharing came from the CLI.

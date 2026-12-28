@@ -16,6 +16,13 @@ from browser import Page
 from browser_review import Review
 
 
+def mcp_environment(root, registry):
+    # A developer's regular MCP settings must not connect the test to
+    # an external browser or reuse an existing profile or output path.
+    clean={k:v for k,v in os.environ.items() if not k.startswith("PLAYWRIGHT_MCP_")}
+    return dict(clean,PATH="",CYBERHAND_HOME=str(root),PWTEST_SERVER_REGISTRY=str(root/registry))
+
+
 def check_shared_http(connection,server,post,first,root,origin):
     """Two HTTP clients share pages, while their selections stay independent."""
     def join():
@@ -79,7 +86,7 @@ def check_http(binary, root, origin):
         "allowedHosts":["localhost","127.0.0.1","preview.test:8443"]},"capabilities":["core"],
         "sharedBrowserContext":True,"browser":{"bind":True,"launchOptions":{
             "executablePath":os.environ["CH_TEST_BROWSER"]}}}))
-    env=dict(os.environ,PATH="",CYBERHAND_HOME=str(root),PWTEST_SERVER_REGISTRY=str(root/"http-discovery"))
+    env=mcp_environment(root,"http-discovery")
     with subprocess.Popen([binary,"mcp","--browser","--config",str(config)],
                           stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,cwd=root) as process:
         server=urlsplit(json.loads(process.stdout.readline())["url"])
@@ -243,9 +250,10 @@ def check_registered_client(root, env, title):
         peer.stdin.close()
 
 
-def exercise(binary, root, origin, *options, testing=False):
-    env = dict(os.environ, PATH="", CYBERHAND_HOME=str(root),
-               PWTEST_SERVER_REGISTRY=str(root/"discovery"))
+def exercise(binary, root, origin, *options, testing=False, environment=None):
+    env=mcp_environment(root,"discovery")
+    if environment:
+        env.update({"PLAYWRIGHT_MCP_"+k:v for k,v in environment.items()})
     command = "run-test-mcp-server" if testing else "mcp"
     with subprocess.Popen([binary, command, *options], env=env, cwd=root,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
@@ -296,6 +304,17 @@ def exercise(binary, root, origin, *options, testing=False):
             assert names == {"screenshot", "list_displays"}
             send("tools/call", dict(name="browser_open", arguments={}), 3)
             assert read(3)["error"]["code"] == -32602
+            return
+        if environment:
+            assert "browser_mouse_click_xy" in names and "browser_route" not in names
+            assert "browser_webmcp_list" not in names
+            visit=browser("navigate",url=origin+"/configuration")
+            assert visit["session"]=="explicit" and visit["codeLanguage"]=="python"
+            assert not any("box" in node for node in visit["snapshot"]["nodes"])
+            data=browser("evaluate",function="()=>[innerWidth,innerHeight,navigator.userAgent,environmentReady]")
+            assert data["result"]==[730,460,"Scoped host",42],data
+            browser("close")
+            print("MCP file, environment and command line precedence passed.")
             return
         if "groups.json" in options or any(arg.startswith("--caps=") for arg in options):
             assert {"browser_navigate","browser_network_request","browser_run","browser_click"} <= names
@@ -1212,7 +1231,23 @@ if __name__ == "__main__":
                         "source": {"executable": os.environ["CH_TEST_BROWSER"],"userDataDir":"cdp"},
                         "shared": {"cdpEndpoint":"remote-debugging://chromium","userDataDir":"cdp"}
                     }}))
-                exercise(executable, root, url)
+                exercise(executable, root, url, environment={"BROWSER":"chromium","CAPS":"core"})
+                (root/"defaults.ini").write_text("""
+                    browser.browserName=firefox
+                    browser.contextOptions.userAgent=file default
+                    browser.contextOptions.viewport=700x500
+                    snapshot.boxes=1
+                    sessionName=file
+                    codegen=java
+                """)
+                (root/"ready.js").write_text("window.environmentReady=42")
+                exercise(executable,root,url,"--browser","--session-name=explicit",
+                         "--viewport-size","730x460","--vision",environment={
+                             "CONFIG":"defaults.ini","SESSION_NAME":"environment","BROWSER":"chromium",
+                             "EXECUTABLE_PATH":os.environ["CH_TEST_BROWSER"],"HEADLESS":"1",
+                             "INIT_SCRIPT":"ready.js","VIEWPORT_SIZE":"600x440","USER_AGENT":"Scoped host",
+                             "CODEGEN":"python","SNAPSHOT_BOXES":"false","WEBMCP":"0","CAPS":"core"
+                         })
                 check_http(executable,root,url)
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)

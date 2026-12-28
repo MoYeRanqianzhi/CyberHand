@@ -1447,6 +1447,10 @@ ch mcp --browser chromium --session-name checks --isolated --headless --idle-tim
 ch mcp --browser --config ./checks/browser.jsonc --init-script ./checks/seed.js
 ```
 
+浏览器 MCP 可读取 `PLAYWRIGHT_MCP_*` 环境变量。命令行优先，其次是环境变量，再使用文件默认值。只运行 `ch mcp` 时不会因环境变量而开启浏览器工具或 HTTP 服务。环境变量里的相对路径以服务工作目录为准。
+
+常用名称有 `PLAYWRIGHT_MCP_BROWSER`、`PLAYWRIGHT_MCP_CONFIG`、`PLAYWRIGHT_MCP_EXECUTABLE_PATH`、`PLAYWRIGHT_MCP_VIEWPORT_SIZE`、`PLAYWRIGHT_MCP_CAPS`、`PLAYWRIGHT_MCP_INIT_SCRIPT`、`PLAYWRIGHT_MCP_TIMEOUT_ACTION`、`PLAYWRIGHT_MCP_OUTPUT_DIR` 和 `PLAYWRIGHT_MCP_CODEGEN`。布尔值用 `true`、`false`、`1`、`0`。用 `PLAYWRIGHT_MCP_WEBMCP=0` 禁用 WebMCP。输入文件、调试连接头和远程连接头分别用 `PLAYWRIGHT_MCP_SECRETS_FILE`、`PLAYWRIGHT_MCP_CDP_HEADERS` 和 `PLAYWRIGHT_MCP_REMOTE_HEADERS`。命令行更换连接目标时不继承原来的握手头。
+
 - `--config` 读取 JSON、JSONC 或 INI，和 `--browser-preset` 二选一。INI 可用点号键（例如 `browser.contextOptions.viewport=1280x720`），也可在 `[browser]` 节下写 `initScript[]=seed.js`。列表每项写一行并用 `[]` 标记。支持 `browser.browserName`、`launchOptions` 和 `contextOptions` 等浏览器设置，以及 `sessionName`、`snapshot`、`timeouts`、`console.level`、`codegen` 和输出选项。文件中的相对路径以配置文件所在目录为准，命令行路径以当前工作目录为准。显式启动参数覆盖文件默认值。工具主动选用命名预设时，使用对应预设的浏览器配置。
 - `--caps vision,testing` 在核心工具外只列出坐标操作和测试工具。可选组为 `config`、`network`、`storage`、`pdf`、`vision`、`devtools` 和 `testing`，`--caps core` 仅保留核心工具。不指定时沿用完整目录。也可在配置中设置 `"capabilities":["vision","testing"]`。直接点名未列出的工具会被拒绝。分组用于减少模型看到的工具，脚本仍可执行浏览器操作。
 - `--no-webmcp` 或配置中的 `"webmcp":false` 禁用 CyberHand 的 WebMCP 工具、脚本调用和事件订阅，并忽略预设中的启用开关。网页自身可访问的 API 仍由浏览器决定。
@@ -1482,7 +1486,7 @@ ch mcp --browser chrome --extension cyberhand --background --profile-dir-name "P
 
 - `--bind [名称]` 把宿主选定的默认浏览器登记到本机 Playwright 浏览器目录，供 Dashboard 或另一个客户端接入。不指定名称时使用 MCP 客户端名，同一服务内同时使用的同名浏览器会追加编号。配置项 `browser.bind` 可填布尔值或名称。显式换用其他预设时不自动登记。浏览器关闭或服务正常退出时撤销登记。
 - 登记会允许可读该目录的本机客户端控制共享页面。只在信任这些客户端时启用。登记包含工作目录、标题、浏览器类型、是否无头和私有管道地址，不写入可执行文件路径、资料目录或环境变量。普通工具结果只返回绑定名，控制地址不会出现在会话列表。`browser_unbind` 不能解除宿主的登记。
-- `--endpoint` 连接 Playwright 浏览器服务。可用本机已登记的唯一名称、管道路径或 WebSocket 地址。名称在启动时解析，重名时请改用明确的地址。经名称查找只接入本机，不支持向它转发握手头和客户端证书。配置中的 `browser.remoteEndpoint` 可为地址或含 `endpoint`、`headers`、`slowMo` 和 `timeout` 的对象。无上下文的服务会为每条连接新建私有默认上下文。已有上下文的服务会暴露共享页面，指定 `--isolated` 时拒绝这类连接。显式工具 `browser_connect` 仍由调用者自行创建上下文。
+- `--endpoint` 连接 Playwright 浏览器服务。可用本机已登记的唯一名称、管道路径或 WebSocket 地址。直接连接服务端时可重复使用 `--remote-header "Name: value"` 设置握手头。名称在启动时解析，重名时请改用明确的地址。经名称查找只接入本机，不支持向它转发握手头和客户端证书。配置中的 `browser.remoteEndpoint` 可为地址或含 `endpoint`、`headers`、`slowMo` 和 `timeout` 的对象。无上下文的服务会为每条连接新建私有默认上下文。已有上下文的服务会暴露共享页面，指定 `--isolated` 时拒绝这类连接。显式工具 `browser_connect` 仍由调用者自行创建上下文。
 - `--cdp-endpoint` 可接 Chromium 调试地址、`remote-debugging://chrome` 或 `extension://chrome/Default`。选择 `--browser webkit` 可指定 Web Inspector 地址。用 `--cdp-header "Name: value"` 设置握手头，可重复。对应字段为 `browser.cdpEndpoint`、`browser.cdpHeaders` 和 `browser.cdpTimeout`。命令行替换地址后不会转发配置文件中的握手头。连接已有浏览器不会重置其默认配置，另一个连接可能看到相同页面和存储。
 - `--extension` 默认使用 Playwright 扩展。用 `--extension cyberhand` 选择 CyberHand 扩展。用户在浏览器中确认授权。可用 `--background`、`--no-tab-group`、`--session-color` 和 `--profile-dir-name` 设置分组和前后台行为。配合 `--session-name` 使用 `--resume-session` 时，CyberHand 扩展会在控制端断开后将完整保留的分组标为灰色。下次只有一个同名空闲灰色分组时，点击 `Select previous group` 可勾选上次的标签，核对后仍需点击 `Allow`。有多个同名候选时请逐个选择标签。官方扩展自行决定恢复条件，CyberHand 不代替用户批准连接。`--close-tabs-on-disconnect` 会请求在断开时关闭已共享的标签，包括手动选择的标签。默认保留这些标签。
 - 调试地址和扩展不支持 `--isolated`。外接浏览器不支持服务级来源过滤。服务端地址、握手头和资料路径只在宿主配置中提供，勿放进模型输入。

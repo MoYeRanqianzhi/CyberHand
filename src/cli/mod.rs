@@ -575,7 +575,12 @@ pub fn run_cli() {
     let mut runtime = None;
     // MCP owns the interrupt while draining its active sessions.
     let protocol = matches!(entry.as_deref(), Some("mcp" | "run-test-mcp-server"));
-    let result = match Cli::try_parse() {
+    let parsed = if entry.as_deref() == Some("mcp") {
+        Cli::try_parse_from(crate::browser::mcp::environment::arguments())
+    } else {
+        Cli::try_parse()
+    };
+    let result = match parsed {
         Ok(cli) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

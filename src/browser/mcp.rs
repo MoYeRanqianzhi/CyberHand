@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf, rc::Rc, time::Duration};
 mod codegen;
+pub(crate) mod environment;
 mod init;
 mod inputs;
 pub(super) use init::Pages;
@@ -742,6 +743,8 @@ pub(crate) struct Tools {
         value_name = "GROUPS"
     )]
     caps: Option<Vec<Capability>>,
+    #[arg(long, requires = "browser", hide = true)]
+    vision: bool,
     /// Disable collection and invocation of page-provided WebMCP tools.
     #[arg(long, requires = "browser")]
     no_webmcp: bool,
@@ -1196,7 +1199,7 @@ impl Gateway {
             run: Default::default(),
             direct_input: std::cell::Cell::new(uuid::Uuid::new_v4()),
             language: if options.browser.is_some() {
-                codegen::Language::configured(options.codegen)?
+                codegen::Language::configured(options.codegen)
             } else {
                 codegen::Language::None
             },

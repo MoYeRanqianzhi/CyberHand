@@ -19,14 +19,8 @@ pub(super) enum Language {
 use Language::{Csharp, Java, Python, Typescript};
 
 impl Language {
-    pub(super) fn configured(explicit: Option<Self>) -> anyhow::Result<Self> {
-        if let Some(lang) = explicit {
-            return Ok(lang);
-        }
-        if let Ok(value) = std::env::var("PLAYWRIGHT_MCP_CODEGEN") {
-            return Self::from_str(&value, false).map_err(anyhow::Error::msg);
-        }
-        Ok(match std::env::var("PW_LANG_NAME").as_deref() {
+    pub(super) fn configured(explicit: Option<Self>) -> Self {
+        explicit.unwrap_or_else(|| match std::env::var("PW_LANG_NAME").as_deref() {
             Ok("python") => Python,
             Ok("java") => Java,
             Ok("csharp") => Csharp,
