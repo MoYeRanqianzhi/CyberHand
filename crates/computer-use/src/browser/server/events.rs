@@ -186,6 +186,17 @@ impl Channel {
                     self.dispose(&dialog);
                 }
             }
+            "console" if d["workerId"].is_string() => {
+                if let Some(worker) = self.find("Worker", |o| {
+                    o.scope.tab == *tab && o.scope.worker.as_deref() == d["workerId"].as_str()
+                }) && (self.subscribed(&scope, "console")
+                    || self.worker_subscription(&scope, d, "console").is_some())
+                {
+                    let mut args = console(&page, d);
+                    args["worker"] = reference(&worker);
+                    self.emit(&context, "console", args)
+                }
+            }
             "console" if self.subscribed(&scope, "console") => {
                 self.emit(&context, "console", console(&page, d))
             }

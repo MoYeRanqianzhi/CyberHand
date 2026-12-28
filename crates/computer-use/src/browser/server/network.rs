@@ -346,13 +346,18 @@ impl Channel {
         let Some(id) = d["id"].as_str() else { return };
         if event == "websocket" {
             let Some(url) = d["url"].as_str() else { return };
+            let worker = self.worker_subscription(scope, d, "webSocket");
+            let owner = worker.as_deref().unwrap_or(page);
             let guid = self.create(
-                page,
+                owner,
                 "WebSocket",
                 scope,
                 json!({"url":url}),
                 json!({"id":id}),
             );
+            if let Some(worker) = worker {
+                self.emit(&worker, "webSocket", json!({"webSocket":reference(&guid)}));
+            }
             self.emit(page, "webSocket", json!({"webSocket":reference(&guid)}));
             return;
         }

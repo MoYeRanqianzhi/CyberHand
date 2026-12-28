@@ -147,6 +147,69 @@ impl State {
             .collect()
     }
 
+    // A worker's socket belongs to its enclosing page for event cursors,
+    // but retains the worker identity for worker-specific subscriptions.
+    pub fn sockets(&self, page: &str) -> Vec<&str> {
+        std::iter::once(page)
+            .chain(self.children(page, "Worker"))
+            .flat_map(|owner| self.children(owner, "WebSocket"))
+            .map(|guid| self.objects[guid].id.as_str())
+            .collect()
+    }
+
+    fn socket_event(&mut self, guid: &str, method: &str, p: &Value) -> Result<()> {
+        let socket = if method == "webSocket" {
+            let socket = self.target(p, "webSocket", "WebSocket")?;
+            // The same object is announced by the worker and then by
+            // its page. A single journal row serves both subscriptions.
+            if self
+                .object(&socket.parent, "Worker")
+                .is_ok_and(|w| w.parent == guid)
+            {
+                return Ok(());
+            }
+            ensure!(socket.parent == guid, "foreign WebSocket");
+            socket
+        } else {
+            self.object(guid, "WebSocket")?
+        };
+        let mut data = json!({"id":socket.id,"url":socket.init["url"]});
+        let page = if let Ok(worker) = self.object(&socket.parent, "Worker") {
+            data["workerId"] = json!(worker.id);
+            &worker.parent
+        } else {
+            &socket.parent
+        };
+        let Ok(tab) = self.tab(page) else {
+            return Ok(());
+        };
+        let event = match method {
+            "webSocket" => "websocket",
+            "frameSent" | "frameReceived" => {
+                data["opcode"] = p["opcode"].clone();
+                data["data"] = p["data"].clone();
+                if method == "frameSent" {
+                    "framesent"
+                } else {
+                    "framereceived"
+                }
+            }
+            "socketError" => {
+                data["error"] = p["error"].clone();
+                "socketerror"
+            }
+            "close" => {
+                // The official server can retain a closed channel until
+                // its parent scope is disposed. isClosed changes now.
+                self.objects.get_mut(guid).unwrap().retired = true;
+                "socketclosed"
+            }
+            _ => return Ok(()),
+        };
+        self.journal.push(&tab, event, data);
+        Ok(())
+    }
+
     fn create(&mut self, parent: &str, mut params: Value) -> Result<()> {
         let guid = text(&params, "guid")?.to_owned();
         let kind = text(&params, "type")?.to_owned();
@@ -271,6 +334,9 @@ impl State {
         };
         match (source.kind.as_str(), method) {
             ("Browser", "close") => return Ok(false),
+            ("Page" | "Worker", "webSocket") | ("WebSocket", _) => {
+                self.socket_event(guid, method, &p)?
+            }
             ("BrowserContext", "dialog" | "dialogClosed") => self.prompt(guid, method, &p)?,
             ("BrowserContext" | "Page", "bindingCall") => self.binding(guid, &p)?,
             ("BrowserContext" | "Page", "route") => self.intercept(guid, &p)?,
@@ -281,7 +347,14 @@ impl State {
                 if let Some(page) = reference(&p, "page")
                     && let Ok(tab) = self.tab(page)
                 {
-                    let data = super::network::notice(method, &p);
+                    let mut data = super::network::notice(method, &p);
+                    // A dedicated worker's message can arrive via the
+                    // context with references to both page and worker.
+                    if let Ok(worker) = self.target(&p, "worker", "Worker")
+                        && worker.parent == page
+                    {
+                        data["workerId"] = json!(worker.id);
+                    }
                     self.journal.push(
                         &tab,
                         if method == "console" {
@@ -332,6 +405,20 @@ impl State {
                     && let Ok(tab) = self.tab(guid)
                 {
                     self.journal.push(&tab, "worker", json!(worker));
+                    for event in ["console", "webSocket"] {
+                        self.effects.push((
+                            key.to_owned(),
+                            "updateSubscription",
+                            json!({"event":event,"enabled":true}),
+                        ));
+                    }
+                }
+            }
+            ("Worker", "console") => {
+                if let Ok(tab) = self.tab(&source.parent) {
+                    let mut data = super::network::notice(method, &p);
+                    data["workerId"] = json!(source.id);
+                    self.journal.push(&tab, "console", data);
                 }
             }
             ("Worker", "close") => {

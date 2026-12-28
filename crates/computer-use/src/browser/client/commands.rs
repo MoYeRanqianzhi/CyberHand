@@ -164,7 +164,7 @@ impl State {
         let page = self.guid(id, "Page")?;
         let viewport = &self.objects[page].init["viewportSize"];
         Ok(
-            json!({"tab":id,"frames":self.frames(page),"workers":self.workers(page),"sockets":[],"viewport":viewport}),
+            json!({"tab":id,"frames":self.frames(page),"workers":self.workers(page),"sockets":self.sockets(page),"viewport":viewport}),
         )
     }
     pub(super) fn destination(&self, tab: &str, p: &Value) -> Result<(String, String)> {

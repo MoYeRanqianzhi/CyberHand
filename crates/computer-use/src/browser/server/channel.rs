@@ -314,11 +314,22 @@ impl Channel {
         })
         .context("frame is detached")
     }
+    pub fn worker_subscription(&self, scope: &Scope, data: &Value, event: &str) -> Option<String> {
+        let worker = data["workerId"].as_str()?;
+        let id = self.find("Worker", |o| {
+            o.scope.tab == scope.tab && o.scope.worker.as_deref() == Some(worker)
+        })?;
+        self.subscriptions
+            .contains(&(id.clone(), event.into()))
+            .then_some(id)
+    }
+
     pub fn subscribed(&self, scope: &Scope, event: &str) -> bool {
         self.subscriptions.iter().any(|(id, e)| {
             e == event
                 && self.objects.get(id).is_some_and(|o| {
-                    o.scope.context == scope.context
+                    o.kind != "Worker"
+                        && o.scope.context == scope.context
                         && (o.scope.tab.is_empty() || o.scope.tab == scope.tab)
                 })
         })
@@ -566,7 +577,7 @@ impl Channel {
                 self.dispose(guid);
                 json!({})
             }
-            ("BrowserContext" | "Page", "updateSubscription") => {
+            ("BrowserContext" | "Page" | "Worker", "updateSubscription") => {
                 let event = text(params, "event")?;
                 ensure!(
                     event.len() <= 64 && self.subscriptions.len() < 8192,

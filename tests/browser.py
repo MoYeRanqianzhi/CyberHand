@@ -1257,6 +1257,13 @@ def check_network(cli, origin, tab):
         return Array.from((await request).postDataBuffer())
     }""")["result"]
     assert binary == [0,255,12,200], binary
+    check_socket_events(cli)
+    check_network_idle(cli)
+    check_http_auth(cli, tab)
+
+
+def check_socket_events(cli):
+    """One socket object follows text, binary and close events."""
     sockets=cli("run-code",r"""async page=>{
         const url=page.url().replace("http:","ws:").replace(/\/[^/]*$/,"/echo")
         const seen=[]
@@ -1296,9 +1303,7 @@ def check_network(cli, origin, tab):
         return seen
     }""")["result"]
     assert sockets==["hi","hi",[0,255,4],[0,255,4],True],sockets
-    print("Binary POST, WebSocket identity, text, binary frames and close passed.")
-    check_network_idle(cli)
-    check_http_auth(cli, tab)
+    print("WebSocket identity, text, binary frames and close passed.")
 
 
 def check_targeted_input(cli):
@@ -2100,7 +2105,7 @@ def check_workers(cli):
     # needed to unblock that evaluation.
     result=cli("run-code",r"""async page=>{
         const ctx=page.context()
-        const other=await ctx.newPage("/second")
+        const other=await ctx.newPage(new URL("/second",page.url()).href)
         const start=async p=>{
             const known=p.waitForEvent("worker",{timeout:4000})
             await p.evaluate(()=>new Promise((done,reject)=>{
@@ -4808,6 +4813,8 @@ def check_clients(cli,root,origin,config):
         check_dialog_events(peer)
         check_channel_routes(peer)
         check_channel_requests(peer)
+        check_socket_events(peer)
+        check_workers(peer)
         peer("close")
         run('await ENGINE.connect({preset:"remote",headers:{foo:"bar"}})',fail=True)
         run('await ENGINE.connect({preset:"remote",wsEndpoint:"ws://127.0.0.1:1/other"})',fail=True)
@@ -4876,6 +4883,8 @@ def check_clients(cli,root,origin,config):
                 check_dialog_events(peer)
                 check_channel_routes(peer)
                 check_channel_requests(peer)
+                check_socket_events(peer)
+                check_workers(peer)
                 peer("close")
             finally:
                 source.stdin.close()
