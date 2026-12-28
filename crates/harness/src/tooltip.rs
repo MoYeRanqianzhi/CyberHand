@@ -108,7 +108,7 @@ impl Preview {
             parent,
             canvas,
             scale,
-            contents,
+            &contents,
             Some(center),
             info.picture.as_ref(),
         )?);
@@ -148,6 +148,7 @@ impl Popup {
         parent: &Window,
         scale: f32,
         contents: &Contents,
+        previous_ink: &[u8],
     ) -> Result<bool> {
         let size = PhysicalSize::new(contents.width, contents.height);
         let previous = self.canvas.panel_size();
@@ -178,7 +179,7 @@ impl Popup {
         self.frame.info = contents.info;
         self.canvas
             .renderer
-            .update_ink([0, 0], size.width, size.height, &contents.mask);
+            .update_changed(previous_ink, &contents.mask);
         Ok(true)
     }
 
@@ -190,7 +191,7 @@ impl Popup {
         parent: &Arc<Window>,
         canvas: &Canvas,
         scale: f32,
-        contents: Contents,
+        contents: &Contents,
         center: Option<f32>,
         photo: Option<&image::RgbaImage>,
     ) -> Result<Self> {

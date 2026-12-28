@@ -30,6 +30,59 @@ fn wallpaper(x: f32, y: f32) -> [u8; 4] {
 
 #[test]
 #[ignore = "requires a GPU adapter"]
+fn partial_editor_writes_match_fresh_rasters_after_backspace_and_batched_edits() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = instance();
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Bgra8Unorm;
+    let gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    let bg = Backdrop {
+        width: 1,
+        height: 1,
+        rgba: vec![128, 128, 128, 255],
+    };
+    let mut frame = Frame {
+        scale: 1.5,
+        blend: DesktopBlend::Live,
+        ..Frame::default()
+    };
+    let mut input = Input::default();
+    let mut line = Line::new(936, frame.scale);
+    input.replace("/");
+    line.layout(&input, &mut frame);
+    let retained = Renderer::new(gpu.clone(), &line, &bg);
+    let fresh = Renderer::new(gpu.clone(), &line, &bg);
+    let mut actual = offscreen::Offscreen::new(&gpu.device, 936, 192 + line.height, format);
+    let mut reference = offscreen::Offscreen::new(&gpu.device, 936, 192 + line.height, format);
+    let mut written = 0;
+    let mut old = line.mask.clone();
+    for token in ["/n", "/ne", "/new", "/ne", "/new"] {
+        // The unpainted intermediate state must never become the
+        // reference for the next delta, including a same-frame undo.
+        input.set_command("/stale");
+        line.layout(&input, &mut frame);
+        input.set_command(token);
+        line.layout(&input, &mut frame);
+        if let Some(change) = damage::Damage::between(retained.ink_size, &old, &line.mask) {
+            written += change.width * change.height;
+        }
+        retained.update_changed(&old, &line.mask);
+        old.clone_from(&line.mask);
+        fresh.update_text(&line);
+        assert!(
+            actual.draw(&retained, &frame)? == reference.draw(&fresh, &frame)?,
+            "{token}"
+        );
+    }
+    let full = 5 * line.width * line.height;
+    eprintln!("editor coverage bytes: {written} of {full}");
+    assert!(written < full);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
 fn filtered_live_menu_matches_new_material_and_ink_at_every_height() -> Result<()> {
     #[cfg(target_os = "linux")]
     let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
@@ -56,9 +109,10 @@ fn filtered_live_menu_matches_new_material_and_ink_at_every_height() -> Result<(
         let full = query("");
         let bounds = PhysicalSize::new(full.width, full.height);
         let mut retained = parent.detail(bounds, &full.mask, None, None);
+        let mut previous = full.mask;
         let mut target =
             offscreen::Offscreen::new(&gpu.device, full.width, 2 * full.height, format);
-        for token in ["n", "ne", "new", "newww", "ne", ""] {
+        for token in ["n", "ne", "new", "newww", "newwww", "ne", ""] {
             let next = query(token);
             let size = PhysicalSize::new(next.width, next.height);
             let state = Frame {
@@ -68,9 +122,10 @@ fn filtered_live_menu_matches_new_material_and_ink_at_every_height() -> Result<(
                 ..Frame::default()
             };
             retained.ink_size = size;
-            retained.update_ink([0, 0], size.width, size.height, &next.mask);
+            retained.update_changed(&previous, &next.mask);
             let actual = target.draw(&retained, &state)?;
             let fresh = parent.detail(size, &next.mask, None, None);
+            previous[..next.mask.len()].copy_from_slice(&next.mask);
             let mut exact =
                 offscreen::Offscreen::new(&gpu.device, size.width, 2 * size.height, format);
             let expected = exact.draw(&fresh, &state)?;

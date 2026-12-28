@@ -138,6 +138,9 @@ pub struct Panel {
     // Enter. The rows are current synchronously, but until the editor
     // paints, the old pixels must not be clickable as the new rows.
     pending: bool,
+    // The currently uploaded viewport, separate from the two-screen
+    // scroll cache. Only filtered lists retain this extra mask.
+    uploaded: Vec<u8>,
     pub expires: Option<Instant>,
     pointed: Option<usize>,
     last_pointer: Option<[i32; 2]>,
@@ -476,6 +479,9 @@ impl Panel {
         debug_assert!(next.source.is_some());
         next.popup = self.popup.take();
         next.pending = next.popup.is_some();
+        if next.pending {
+            next.uploaded = std::mem::take(&mut self.uploaded);
+        }
         *self = next;
     }
 
@@ -1008,6 +1014,10 @@ impl Panel {
                 let ink = self.ink.as_mut().unwrap();
                 ink.pixel = pixel;
                 let (top, height, body) = ink.body();
+                // The body will differ from the last filtered viewport.
+                // Invalidate its comparison instead of copying a second
+                // CPU image on every frame of the glide.
+                self.uploaded.clear();
                 self.popup.as_ref().unwrap().canvas.renderer.update_ink(
                     [0, top],
                     ink.labels.width,
@@ -1069,8 +1079,16 @@ impl Preview {
         }
         let contents = p.contents(&mut self.line, self.frame.scale, width);
         if let Some(mut popup) = p.popup.take()
-            && popup.update_panel(&self.window, self.frame.scale, &contents)?
+            && popup.update_panel(&self.window, self.frame.scale, &contents, &p.uploaded)?
         {
+            // A shrink only writes the visible prefix. Preserve the
+            // untouched tail so backspacing can compare against the
+            // same texels when they come back into view.
+            if contents.mask.len() < p.uploaded.len() {
+                p.uploaded[..contents.mask.len()].copy_from_slice(&contents.mask);
+            } else {
+                p.uploaded = contents.mask;
+            }
             p.present(popup);
             // The reused window may never receive an expose. Commit the
             // new pixels, highlight and thumb together in this paint.
@@ -1081,10 +1099,13 @@ impl Preview {
             &self.window,
             &self.canvas,
             self.frame.scale,
-            contents,
+            &contents,
             None,
             None,
         )?;
+        if p.source.is_some() {
+            p.uploaded = contents.mask;
+        }
         p.present(popup);
         Ok(())
     }

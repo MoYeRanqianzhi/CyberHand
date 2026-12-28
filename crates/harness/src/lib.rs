@@ -80,6 +80,10 @@ struct Preview {
     recorder: audio::Recorder,
     compact: bool,
     line: Line,
+    // Hit testing and IME positioning need the newest layout immediately.
+    // The GPU only needs the last edit in a batch of native events.
+    uploaded: Vec<u8>,
+    ink_dirty: bool,
     frame: Frame,
     opened: Instant,
     changed: Instant,
@@ -227,6 +231,8 @@ impl Preview {
             input,
             recorder,
             compact,
+            uploaded: line.mask.clone(),
+            ink_dirty: false,
             line,
             frame,
             opened: now,
@@ -338,9 +344,8 @@ impl Preview {
         // The next paint resizes the surface and shapes its new line
         // together. Never upload the wide draft to the compact surface.
         if self.input.native() == self.compact {
-            self.line.layout(&self.input, &mut self.frame);
+            self.ink_dirty |= self.line.layout(&self.input, &mut self.frame);
             self.thumbnails.sync(&mut self.frame.cards);
-            self.canvas.renderer.update_text(&self.line);
             self.ime_location();
         }
         self.window.request_redraw();
@@ -355,6 +360,8 @@ impl Preview {
         self.line.layout(&self.input, &mut self.frame);
         self.thumbnails.sync(&mut self.frame.cards);
         self.canvas.resize(size, &self.line, &self.frame)?;
+        self.uploaded.clone_from(&self.line.mask);
+        self.ink_dirty = false;
         self.pressed = None;
         self.hover = false;
         self.ime_location();
@@ -426,7 +433,13 @@ impl Preview {
             // The timer is the only changing glyph. Keep thumbnail slots,
             // focus and hover delays stable across a second boundary.
             self.line.voice_label(&self.input, &mut self.frame);
-            self.canvas.renderer.update_text(&self.line);
+            self.ink_dirty = true;
+        }
+        if std::mem::take(&mut self.ink_dirty) {
+            self.canvas
+                .renderer
+                .update_changed(&self.uploaded, &self.line.mask);
+            self.uploaded.clone_from(&self.line.mask);
         }
         let now = Instant::now();
         // Build a filtered panel before sizing the surface. Presenting
@@ -1068,7 +1081,7 @@ impl Preview {
                 if let Some(id) = card
                     && !self.frame.cards.iter().any(|c| c.id == id)
                 {
-                    self.line.layout(&self.input, &mut self.frame);
+                    self.ink_dirty |= self.line.layout(&self.input, &mut self.frame);
                     self.thumbnails.sync(&mut self.frame.cards);
                 }
                 self.tooltip.aim(card.filter(|_| {

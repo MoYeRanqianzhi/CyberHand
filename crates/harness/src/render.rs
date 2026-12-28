@@ -22,6 +22,7 @@ use winit::{dpi::PhysicalSize, window::Window};
 mod composition;
 #[cfg(windows)]
 mod contrast;
+mod damage;
 #[cfg(any(test, target_os = "linux"))]
 mod offscreen;
 mod region;
@@ -1004,13 +1005,36 @@ impl Renderer {
     }
 
     pub fn update_ink(&self, [x, y]: [u32; 2], width: u32, height: u32, mask: &[u8]) {
+        self.write_ink([x, y], width, height, mask, width);
+    }
+
+    /// Compare against the bytes last sent to this texture. A glyph
+    /// edit can remove coverage or reshape neighbors on either side, so
+    /// derive damage from the final raster, never from character counts.
+    pub fn update_changed(&self, previous: &[u8], next: &[u8]) {
+        let Some(change) = damage::Damage::between(self.ink_size, previous, next) else {
+            return;
+        };
+        let stride = self.ink_size.width;
+        // Keep the full source row pitch. The queue consumes just the
+        // changed rectangle without an intermediate tightly packed copy.
+        self.write_ink(
+            change.at,
+            change.width,
+            change.height,
+            &next[change.offset(stride)..],
+            stride,
+        );
+    }
+
+    fn write_ink(&self, [x, y]: [u32; 2], width: u32, height: u32, mask: &[u8], stride: u32) {
         let mut destination = self.text.as_image_copy();
         destination.origin = Origin3d { x, y, z: 0 };
         self.gpu.queue.write_texture(
             destination,
             mask,
             TexelCopyBufferLayout {
-                bytes_per_row: Some(width),
+                bytes_per_row: Some(stride),
                 ..Default::default()
             },
             Extent3d {
