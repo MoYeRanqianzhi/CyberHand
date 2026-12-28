@@ -257,6 +257,37 @@ enum Import {
 }
 
 impl Import {
+    /// Every possible target belongs to the checked source graph.
+    /// A dynamic import discovers the file now but evaluates it only
+    /// when execution reaches the expression in its own interpreter.
+    fn resolve(
+        resolver: &mut Resolver<'_>,
+        file: &Path,
+        paths: &mut Vec<PathBuf>,
+        name: &str,
+        json: bool,
+    ) -> Result<Self> {
+        match name {
+            "@playwright/test" | "playwright/test" | "cyberhand/test" | "playwright" => {
+                ensure!(!json, "expected JSON module {name}");
+                Ok(Import::Builtin(name == "playwright"))
+            }
+            _ => {
+                let path = resolver.resolve(file, name)?;
+                ensure!(
+                    !json || path.extension().is_some_and(|s| s == "json"),
+                    "expected JSON module {name}"
+                );
+                let index = paths.iter().position(|p| p == &path).unwrap_or_else(|| {
+                    paths.push(path);
+                    paths.len() - 1
+                });
+                ensure!(paths.len() <= 128, "too many test modules");
+                Ok(Import::File(index))
+            }
+        }
+    }
+
     fn namespace(self) -> String {
         match self {
             Self::Builtin(_) => "__chTestAPI".into(),
@@ -315,28 +346,13 @@ impl Unit {
                 "unsupported import attributes for {name}"
             );
         }
-        match name {
-            "@playwright/test" | "playwright/test" | "cyberhand/test" | "playwright" => {
-                ensure!(json.is_none(), "expected JSON module {name}");
-                Ok(Import::Builtin(name == "playwright"))
-            }
-            _ => {
-                let path = resolver.resolve(file, name)?;
-                ensure!(
-                    json.is_none() || path.extension().is_some_and(|s| s == "json"),
-                    "expected JSON module {name}"
-                );
-                let index = paths.iter().position(|p| p == &path).unwrap_or_else(|| {
-                    paths.push(path);
-                    paths.len() - 1
-                });
-                ensure!(paths.len() <= 128, "too many test modules");
-                if !self.imports.contains(&index) {
-                    self.imports.push(index)
-                }
-                Ok(Import::File(index))
-            }
+        let module = Import::resolve(resolver, file, paths, name, json.is_some())?;
+        if let Import::File(index) = module
+            && !self.imports.contains(&index)
+        {
+            self.imports.push(index)
         }
+        Ok(module)
     }
 
     fn export(&mut self, name: &str, expression: String) -> Result<()> {
@@ -385,6 +401,26 @@ fn rewrite(source: &mut Source, mut edits: Vec<(Span, String)>) -> Result<String
     }
     body.push_str(&source.text[pos..]);
     Ok(body)
+}
+
+// Import options can contain expressions. Remove only literal JSON
+// attributes whose entire meaning is handled by the linker.
+fn json_attributes(options: &Expression<'_>) -> bool {
+    let Expression::ObjectExpression(outer) = options.get_inner_expression() else {
+        return false;
+    };
+    let Some(attribute) = outer
+        .find_property("with")
+        .or_else(|| outer.find_property("assert"))
+    else {
+        return false;
+    };
+    let Expression::ObjectExpression(inner) = &attribute.value else {
+        return false;
+    };
+    outer.properties.len()==1 && !attribute.computed && inner.properties.len()==1 &&
+        inner.find_property("type").is_some_and(|prop| !prop.computed &&
+        matches!(&prop.value,Expression::StringLiteral(s) if s.value.as_str()==Some("json")))
 }
 
 fn parse(
@@ -594,6 +630,25 @@ fn parse(
             .unwrap_or_else(|| local.to_string());
         unit.export(exported.as_str(), expression)?;
     }
+    for node in semantic.nodes().iter() {
+        let AstKind::ImportExpression(expr) = node.kind() else {
+            continue;
+        };
+        let Expression::StringLiteral(specifier) = expr.source.get_inner_expression() else {
+            bail!("dynamic import requires a literal project module name")
+        };
+        ensure!(
+            expr.phase.is_none() && expr.options.as_ref().is_none_or(json_attributes),
+            "unsupported dynamic import options"
+        );
+        let name = specifier.value.as_str().context("invalid module name")?;
+        let module = Import::resolve(resolver, path, paths, name, expr.options.is_some())?;
+        let expression = match module {
+            Import::Builtin(_) => "Promise.resolve(__chTestAPI)".to_owned(),
+            Import::File(i) => format!("__chDynamic(__chLoad{i},()=>__chModule{i})"),
+        };
+        edits.push((expr.span, expression));
+    }
     unit.body = rewrite(source, edits)?;
     Ok(unit)
 }
@@ -660,9 +715,20 @@ pub(super) fn module(
     }
     // Install each namespace before evaluating its dependencies. Getters
     // keep the module's own lexical bindings alive even in an import cycle.
-    let mut code = "function __chImport(value){return value}".to_owned();
+    // Cache the completion promise separately from the live namespace.
+    // Static cycles can see partial exports. Concurrent dynamic imports
+    // must wait for initialization (including top-level await) or observe
+    // the very same failure. Keep all helpers on the prefix line.
+    let mut code = concat!(
+        "function __chImport(value){return value}",
+        "async function __chDynamic(load,read){await Promise.resolve();await load();return read()}"
+    )
+    .to_owned();
     for i in 0..units.len() {
-        writeln!(&mut code, "let __chModule{i};")?;
+        writeln!(
+            &mut code,
+            "let __chModule{i},__chReady{i};function __chLoad{i}(stack=[]){{if(!stack.includes({i}))return __chReady{i}??=__chInit{i}([...stack,{i}])}}"
+        )?;
     }
     let mut line = units.len() as u32 + 1;
     let mut required = vec![BTreeSet::new(); units.len()];
@@ -682,7 +748,7 @@ pub(super) fn module(
         }
         write!(
             &mut code,
-            "async function __chLoad{i}(){{if(__chModule{i})return;__chModule{i}={{"
+            "async function __chInit{i}(__chChain){{__chModule{i}={{"
         )?;
         for (key, expr) in fields {
             write!(
@@ -693,7 +759,7 @@ pub(super) fn module(
         }
         code.push_str("};");
         for dep in &unit.imports {
-            write!(&mut code, "await __chLoad{dep}();")?;
+            write!(&mut code, "await __chLoad{dep}(__chChain);")?;
         }
         code.push('\n');
         sources[i].first = line + 1;

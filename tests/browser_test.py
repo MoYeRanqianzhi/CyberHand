@@ -511,6 +511,43 @@ test('json',({},info)=>{
     assert "expected JSON module" in run("data","--list",fail=True)["error"]
     print("JSON data, attributes, shared identity and inert values passed.")
 
+    write("dynamic/counter.ts", """export const state={calls:0,broken:0}""")
+    write("dynamic/lazy.ts", """import {state} from './counter'
+state.calls++
+await new Promise(resolve=>setTimeout(resolve,10))
+export const ready='yes'
+export {state}
+""")
+    write("dynamic/broken.ts", """import {state} from './counter'
+state.broken++
+throw Error('broken module')""")
+    write("dynamic/info.json", '{"name":"json"}')
+    write("dynamic/lazy.spec.ts", """import {state} from './counter'
+test('dynamic',async()=>{
+    expect(state.calls).toBe(0)
+    const [a,b]=await Promise.all([import('./lazy'),import('./lazy.js')])
+    expect(a.ready).toBe('yes')
+    expect(b).toBe(a)
+    expect(a.state).toBe(state)
+    expect(state.calls).toBe(1)
+    const {default:info}=await import('./info.json',{with:{type:'json'}})
+    expect(info.name).toBe('json')
+    const lib=await import('@playwright/test')
+    expect(lib.test).toBe(test)
+    for(let i=0;i<2;i++){
+        try{await import('./broken');throw Error('missing error')}
+        catch(e){expect(e.message).toContain('broken module')}
+    }
+    expect(state.broken).toBe(1)
+})""")
+    assert run("dynamic")["expected"] == 1
+    for source, error in [("name", "literal project module"), ("'../missing'", "outside workspace"),
+                          ("'node:fs'", "unsupported test module")]:
+        write("dynamic/lazy.spec.ts", "test('no loader',()=>import(" + source + "))")
+        failed=run("dynamic", "--list", fail=True)
+        assert error in failed["error"],failed
+    print("Dynamic imports, parallel initialization, cached failures and dependency scope passed.")
+
     write("ignore/.gitignore", "generated/\n!generated/keep.spec.ts\n*.slow.spec.ts\n/top.spec.ts\n")
     write("ignore/generated/a.spec.ts", "test('ignored',()=>{})")
     write("ignore/generated/keep.spec.ts", "test('rescued',()=>{})")

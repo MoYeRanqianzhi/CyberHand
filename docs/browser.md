@@ -747,6 +747,8 @@ export default async function setup(config) {
 
 用 `import cases from './cases.json' with {type: 'json'}` 导入项目内的 JSON 数据。也支持旧式 `assert {type: 'json'}` 和省略属性。文件只提供默认导出，须为有效 JSON。导入同一文件的模块共享该解释器内的对象。
 
+动态导入 `await import('./helpers')` 在首次调用时执行模块，并发导入共享完成结果。模块名必须是字符串字面量。运行器在收集时解析这些依赖，因此能跟踪改动，缺失或越界的文件也会在收集时报告。
+
 路径别名从每个模块最近的 `tsconfig.json` 或 `jsconfig.json` 读取，到项目根目录为止。支持 `compilerOptions.paths`、`baseUrl`、`allowJs`、项目内的 `extends` 和 `references`。比如 `{"compilerOptions":{"paths":{"@pages/*":["./tests/pages/*"]}}}` 可以让 TypeScript 用例导入 `@pages/cart`。JavaScript 文件需要 `allowJs: true`，`jsconfig.json` 默认开启。测试配置的 `tsconfig` 选项统一指定用例和全局钩子的映射。命令行 `--tsconfig 文件` 优先，还用于加载测试配置本身。
 
 在配置中设置 `build: {external: ['**/compiled/*']}` 可以把已构建的模块按普通 JavaScript 解析。匹配的文件仍由内置解释器加载并跟踪依赖，适用于用例、全局钩子和报告器。这些文件内的相对导入需要准确的文件名及扩展名，不做 TypeScript 路径映射或扩展名替换。配置本身先于此设置加载。
