@@ -18,6 +18,8 @@ use winit::{
     keyboard::{Key, ModifiersState, NamedKey},
 };
 
+mod ink;
+
 // A control byte has a grapheme boundary on both sides, even next to
 // a combining mark. Text entry never accepts controls. A one-byte space
 // takes its place during shaping so IME and hit offsets stay byte-exact.
@@ -1219,6 +1221,18 @@ struct Label {
     width: f32,
 }
 
+// The editor already owns the shaped buffer and attachment labels.
+// These are the remaining inputs needed to reuse their rasterization.
+// Keep the displayed string, including IME replacement and attachment
+// markers, because identical spaces in the shaper can have different
+// advances. This cache dies with the visible editor.
+struct PaintedLine {
+    text: String,
+    scale: f32,
+    shift: i32,
+    visible_width: i32,
+}
+
 pub struct Line {
     pub width: u32,
     pub height: u32,
@@ -1228,6 +1242,7 @@ pub struct Line {
     buffer: Buffer,
     scroll: i32,
     labels: Vec<Label>,
+    painted: Option<PaintedLine>,
     first_card: usize,
     pub chinese: bool,
 }
@@ -1384,6 +1399,7 @@ impl Line {
             buffer,
             scroll: 0,
             labels: Vec::new(),
+            painted: None,
             first_card: 0,
             chinese,
         }
@@ -1397,6 +1413,7 @@ impl Line {
         self.mask.resize((self.width * self.height) as usize, 0);
         self.scroll = 0;
         self.labels.clear();
+        self.painted = None;
         // Switching modes changes the width only. Retain the rasterized
         // glyphs for the parked draft at the same display scale.
         if old_height != self.height {
@@ -1417,23 +1434,19 @@ impl Line {
     // The same glyph mask drives the native contrast brush and the
     // captured-backdrop renderer. Names are clipped to their own slots.
     fn paint(&mut self, label: Option<usize>, shift: i32, rise: i32, clip: Range<i32>) {
-        let (w, h) = (self.width as i32, self.height as i32);
-        label.map_or(&self.buffer, |i| &self.labels[i].buffer).draw(
-            &mut self.fonts,
-            &mut self.cache,
-            Color::rgb(255, 255, 255),
-            |x, y, dx, dy, c| {
-                let y = y - rise;
-                for j in y.max(0)..(y + dy as i32).min(h) {
-                    for i in (x + shift).max(clip.start).max(0)
-                        ..(x + shift + dx as i32).min(clip.end).min(w)
-                    {
-                        let v = &mut self.mask[(j * w + i) as usize];
-                        *v = (*v).max(c.a());
-                    }
-                }
-            },
-        );
+        label
+            .map_or(&self.buffer, |i| &self.labels[i].buffer)
+            .render(
+                &mut ink::Ink {
+                    fonts: &mut self.fonts,
+                    cache: &mut self.cache,
+                    mask: &mut self.mask,
+                    width: self.width as usize,
+                    origin: [shift, -rise],
+                    clip,
+                },
+                Color::rgb(255, 255, 255),
+            );
     }
 
     fn label(&mut self, file: &Attachment, scale: f32) -> Label {
@@ -1794,18 +1807,16 @@ impl Line {
         for (b, x, y) in lines {
             let left = (x * scale).round() as i32;
             let top = (y * scale).round() as i32;
-            b.borrow().draw(
-                &mut self.fonts,
-                &mut self.cache,
-                Color::rgb(255, 255, 255),
-                |x, y, dx, dy, c| {
-                    for j in (top + y).max(0)..(top + y + dy as i32).min(height as i32) {
-                        for i in (left + x).max(0)..(left + x + dx as i32).min(width as i32) {
-                            let v = &mut mask[(j * width as i32 + i) as usize];
-                            *v = (*v).max(c.a());
-                        }
-                    }
+            b.borrow().render(
+                &mut ink::Ink {
+                    fonts: &mut self.fonts,
+                    cache: &mut self.cache,
+                    mask: &mut mask,
+                    width: width as usize,
+                    origin: [left, top],
+                    clip: 0..width as i32,
                 },
+                Color::rgb(255, 255, 255),
             );
         }
         crate::tooltip::Contents {
@@ -1819,6 +1830,7 @@ impl Line {
     // The hidden editor lends its text atlas to a temporary picker.
     // Use a separate buffer so the draft's font metrics never change.
     pub fn snip_caption(&mut self, scale: f32) {
+        self.painted = None;
         let caption = if self.chinese {
             "拖选或方向键定位    Enter 选角    Tab 换屏    Esc 取消"
         } else {
@@ -1866,6 +1878,7 @@ impl Line {
     // Its short timer occupies the space opposite the keyboard button so
     // the wave stays on the window center even as the digits change.
     pub fn voice_label(&mut self, input: &Input, frame: &mut Frame) {
+        self.painted = None;
         let scale = frame.scale;
         let width = self.width as f32 / scale;
         frame.voice_seconds = input.voice_seconds();
@@ -1972,7 +1985,9 @@ impl Line {
         }
     }
 
-    pub fn layout(&mut self, input: &Input, frame: &mut Frame) {
+    /// Update caret, hit geometry and selection synchronously. Return
+    /// whether the next paint needs to check for changed coverage.
+    pub fn layout(&mut self, input: &Input, frame: &mut Frame) -> bool {
         let scale = frame.scale;
         frame.voice = input.voice_ui();
         frame.action = input.action();
@@ -1988,10 +2003,9 @@ impl Line {
             self.voice_label(input, frame);
             let files: Vec<_> = input.files.iter().map(Rc::as_ref).collect();
             self.cards(input, frame, &files, &[], 0);
-            return;
+            return true;
         }
         frame.voice_seconds = None;
-        self.mask.fill(0);
         let (mut line, mut index) = input.display_text();
         let mut files: Vec<_> = input.files.iter().map(Rc::as_ref).collect();
         if input.overflow {
@@ -2008,11 +2022,21 @@ impl Line {
         } else if !input.composition().0.is_empty() {
             files.drain(input.file_range(&input.range()));
         }
-        self.buffer.set_metrics(
-            &mut self.fonts,
-            Metrics::new(FONT_SIZE * scale, LINE_HEIGHT * scale),
-        );
-        self.shape(&line, &files, scale);
+        let reuse = self.painted.as_ref().is_some_and(|old| {
+            old.scale == scale
+                && old.text == line
+                && self.labels.len() == files.len()
+                && self.labels.iter().zip(&files).all(|(label, file)| {
+                    label.id == file.id && label.buffer.lines[0].text() == file.label
+                })
+        });
+        if !reuse {
+            self.buffer.set_metrics(
+                &mut self.fonts,
+                Metrics::new(FONT_SIZE * scale, LINE_HEIGHT * scale),
+            );
+            self.shape(&line, &files, scale);
+        }
         let margin = (4. * scale).round() as i32;
         let reserved = frame.voice.reserved(self.width as f32 / scale);
         let visible_width = (self.width as i32 - (reserved * scale).round() as i32).max(1);
@@ -2030,12 +2054,34 @@ impl Line {
         };
         frame.rise = if files.is_empty() { 0. } else { TEXT_RISE };
         let rise = (frame.rise * scale).round() as i32;
-        self.paint(
-            None,
-            origin + if !frame.filled { margin } else { 0 },
-            rise,
-            0..visible_width,
-        );
+        let shift = origin + if !frame.filled { margin } else { 0 };
+        let repaint = !reuse
+            || self
+                .painted
+                .as_ref()
+                .is_none_or(|old| old.shift != shift || old.visible_width != visible_width);
+        let offsets = if files.is_empty() {
+            Vec::new()
+        } else {
+            line.match_indices(OBJECT).map(|(i, _)| i).collect()
+        };
+        if repaint {
+            self.mask.fill(0);
+            self.paint(None, shift, rise, 0..visible_width);
+            self.painted = Some(PaintedLine {
+                text: line,
+                scale,
+                shift,
+                visible_width,
+            });
+        }
+        // Ordinary drafts have no chip geometry. In particular a parked
+        // draft must not walk thousands of glyphs per slash keystroke.
+        if files.is_empty() {
+            frame.cards.clear();
+            self.first_card = 0;
+            return repaint;
+        }
         // Derive the icon, name, and glass rect from the actual glyph,
         // including any fractional spacing chosen by the desktop font.
         let mut names = Vec::new();
@@ -2062,11 +2108,13 @@ impl Line {
                 (left + width - 5. * scale).round() as i32,
             ));
         }
-        for (i, start, end) in names {
-            self.paint(Some(i), start, rise, start..end.min(visible_width));
+        if repaint {
+            for (i, start, end) in names {
+                self.paint(Some(i), start, rise, start..end.min(visible_width));
+            }
         }
-        let offsets: Vec<_> = line.match_indices(OBJECT).map(|(i, _)| i).collect();
         self.cards(input, frame, &files, &offsets, index);
+        repaint
     }
 
     fn cards(
@@ -2132,6 +2180,74 @@ impl Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_bitmap_rows_match_pixel_coverage_including_marks_and_emoji() {
+        for scale in [1., 1.25, 1.5] {
+            let mut line = Line::new(624, scale);
+            line.shape("👋 e\u{301}  مرحبا  你好  À   /new", &[], scale);
+            for (shift, rise) in [(-12, -5), (7, 6), (line.width as i32 - 36, 0)] {
+                let clip = 3..line.width as i32 - 5;
+                let mut reference = vec![0_u8; line.mask.len()];
+                line.buffer.draw(
+                    &mut line.fonts,
+                    &mut line.cache,
+                    Color::rgb(255, 255, 255),
+                    |x, y, w, h, c| {
+                        assert_eq!((w, h), (1, 1));
+                        let (x, y) = (x + shift, y - rise);
+                        if clip.contains(&x) && (0..line.height as i32).contains(&y) {
+                            let pixel = &mut reference[(y as u32 * line.width + x as u32) as usize];
+                            *pixel = (*pixel).max(c.a());
+                        }
+                    },
+                );
+                line.mask.fill(0);
+                line.paint(None, shift, rise, clip);
+                assert!(
+                    line.mask == reference,
+                    "scale={scale}, shift={shift}, rise={rise}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn caret_and_selection_keep_ink_until_text_or_viewport_changes() {
+        let mut input = Input::default();
+        let mut line = Line::new(624, 1.);
+        let mut frame = Frame {
+            scale: 1.,
+            ..Frame::default()
+        };
+        input.replace("/new");
+        assert!(line.layout(&input, &mut frame));
+        let mask = line.mask.clone();
+        let end = frame.caret;
+        input.place(1, true);
+        assert!(!line.layout(&input, &mut frame));
+        assert!(frame.caret < end && frame.anchor == end);
+        assert_eq!(mask, line.mask);
+        assert!(input.ime(Ime::Preedit("ne".into(), Some((1, 1)))));
+        assert!(line.layout(&input, &mut frame));
+        assert_ne!(frame.composition[0], frame.composition[1]);
+        assert!(input.ime(Ime::Preedit("ne".into(), Some((2, 2)))));
+        assert!(!line.layout(&input, &mut frame));
+        assert!(input.ime(Ime::Commit("new".into())));
+        assert!(line.layout(&input, &mut frame));
+        assert_eq!(frame.composition, [0.; 2]);
+        assert_eq!(mask, line.mask);
+        input.replace(&"scroll ".repeat(90));
+        assert!(line.layout(&input, &mut frame));
+        assert!(line.scroll > 0);
+        input.place(0, false);
+        assert!(line.layout(&input, &mut frame));
+        assert!(line.scroll <= 0);
+        assert!(!line.layout(&input, &mut frame));
+        line.resize(780, 1.25);
+        frame.scale = 1.25;
+        assert!(line.layout(&input, &mut frame));
+    }
 
     #[test]
     fn desktop_language_is_independent_of_installed_fonts() {
