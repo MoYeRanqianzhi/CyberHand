@@ -338,6 +338,22 @@ fn markup(out: &Value, html: bool, settings: &Value) -> String {
             .unwrap_or_default();
         text.push_str(&format!("<testsuite name=\"{suite}\"{id} tests=\"{}\" errors=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{}\">\n",out["tests"].as_array().unwrap().len()+out["errors"].as_array().unwrap().len(),out["errors"].as_array().unwrap().len(),out["unexpected"],out["skipped"],out["duration"].as_f64().unwrap_or(0.)/1000.))
     }
+    if html
+        && let Some(rows) = out["slowTestFiles"]
+            .as_array()
+            .filter(|rows| !rows.is_empty())
+    {
+        text.push_str("<h2>Slow test files</h2><ul>");
+        for row in rows {
+            text.push_str(&format!(
+                "<li>[{}] {} ({} ms)</li>",
+                escape(row["project"].as_str().unwrap()),
+                escape(row["file"].as_str().unwrap()),
+                row["duration"]
+            ));
+        }
+        text.push_str("</ul>");
+    }
     for error in out["errors"].as_array().unwrap() {
         let message = escape(&error.to_string());
         if html {
@@ -436,7 +452,7 @@ pub(super) fn timestamp(millis: &Value) -> Result<String> {
 pub(super) fn public_config(options: &Options) -> Value {
     let config = &options.config;
     json!({"rootDir":options.root,"configFile":config["configFile"],"workers":options.workers,"tags":config["tags"],
-        "preserveOutput":config["preserveOutput"],
+        "preserveOutput":config["preserveOutput"],"reportSlowTests":config["reportSlowTests"],
         "version":env!("CARGO_PKG_VERSION"),"metadata":config["metadata"].as_object().cloned().unwrap_or_default(),
         "failOnFlakyTests":options.fail_flaky,"forbidOnly":options.forbid_only,"maxFailures":options.max_failures,
         "globalTimeout":options.global_timeout,"quiet":options.quiet,"shard":options.shard.map(|(n,total)|json!({"current":n,"total":total})),
@@ -544,6 +560,19 @@ fn github(out: &Value) {
 }
 
 pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> Result<()> {
+    if !options.quiet
+        && options
+            .reporters
+            .iter()
+            .any(|r| matches!(r.name.as_str(), "line" | "list" | "dot" | "failures"))
+    {
+        for item in out["slowTestFiles"].as_array().into_iter().flatten() {
+            eprintln!(
+                "Slow test file [{}] {} ({} ms)",
+                item["project"], item["file"], item["duration"]
+            );
+        }
+    }
     for (index, reporter) in options.reporters.iter().enumerate() {
         let name = reporter.name.as_str();
         let settings = &reporter.settings;
@@ -637,6 +666,45 @@ fn save_index(options: &Options, failed: &[&Value], status: &str) -> Result<()> 
     Ok(())
 }
 
+// Sum attempts only when their file ran on one worker. Summing
+// parallel workers would turn simultaneous work into elapsed time.
+fn slow_files(settings: &Value, tests: &[Value]) -> Vec<Value> {
+    let Some(threshold) = settings["threshold"].as_f64() else {
+        return vec![];
+    };
+    let mut totals = std::collections::BTreeMap::new();
+    for test in tests {
+        let key = (
+            test["project"].as_str().unwrap_or_default(),
+            test["titlePath"][0].as_str().unwrap_or_default(),
+        );
+        for row in test["results"].as_array().into_iter().flatten() {
+            let Some(worker) = row["workerIndex"].as_u64() else {
+                continue;
+            };
+            let (owner, ms) = totals.entry(key).or_insert((Some(worker), 0u64));
+            if *owner != Some(worker) {
+                *owner = None
+            }
+            *ms = ms.saturating_add(row["duration"].as_u64().unwrap_or_default());
+        }
+    }
+    let mut files = totals
+        .into_iter()
+        .filter_map(|(key, (owner, ms))| {
+            (owner.is_some() && ms as f64 > threshold).then_some((key, ms))
+        })
+        .collect::<Vec<_>>();
+    files.sort_by_key(|(_, ms)| std::cmp::Reverse(*ms));
+    if let Some(limit) = settings["max"].as_u64().filter(|n| *n != 0) {
+        files.truncate(limit as usize);
+    }
+    files
+        .into_iter()
+        .map(|((project, file), ms)| json!({"project":project,"file":file,"duration":ms}))
+        .collect()
+}
+
 pub(super) fn summary(
     options: &Options,
     tests: Vec<Value>,
@@ -657,7 +725,7 @@ pub(super) fn summary(
 
     json!({"status":if ok{"ok"}else{"error"},"result":if ok{"passed"}else{"failed"},"total":tests.len(),"expected":expected,
         "unexpected":unexpected,"skipped":skipped,"flaky":flaky,"timedOut":timed_out,"errors":errors,"duration":elapsed.as_millis(),
-        "startTime":start,"workers":options.workers,"seed":options.seed,"tests":tests,"reports":{}})
+        "startTime":start,"workers":options.workers,"seed":options.seed,"slowTestFiles":slow_files(&options.config["reportSlowTests"],&tests),"tests":tests,"reports":{}})
 }
 
 pub(super) async fn finish(

@@ -761,6 +761,8 @@ export default async function setup(config) {
 
 标准输出是一条 JSON 回执。每个用例的 `results` 保留历次尝试、步骤、错误、耗时和附件。重试成功标记为 `flaky`，需要严格检查时加 `--fail-on-flaky-tests`。报告及附件默认写入 `test-results` 下独立的运行目录，路径见 `reports` 和 `attachments`。每个项目可指定工作区内的相对 `outputDir`，命令行 `--output` 优先。
 
+`reportSlowTests: {max: 5, threshold: 300000}` 默认列出耗时超过五分钟的前五个测试文件。`threshold` 以毫秒计，`max: 0` 不限数量，`reportSlowTests: null` 关闭统计。回执的 `slowTestFiles` 按项目和文件汇总耗时，跨多个工作进程的文件不参加排名，避免把并行时间相加。
+
 `preserveOutput` 默认是 `"always"`。`"failures-only"` 保留结果与预期不符的每次尝试，重试成功后仍能查看前一次失败的文件。`"never"` 在报告器结束后回收本次新建的临时用例目录。回执中带 `outputDiscarded: true` 的尝试，其临时路径在运行结束后失效。需要归档附件可使用 blob 报告。保留规则不清理过往运行、基线文件或独立报告。
 
 截图、录像、源码和网络追踪可能含敏感信息。文件快照默认在测试文件旁的 `文件名-snapshots` 目录，首次生成基线仍会报告失败，审核后再执行。硬超时会中止解释器并关闭其浏览器，未执行的 JS 清理代码不会继续运行。

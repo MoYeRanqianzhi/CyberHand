@@ -331,6 +331,7 @@ impl Options {
                         | "outputDir"
                         | "failOnFlakyTests"
                         | "quiet"
+                        | "reportSlowTests"
                         | "metadata"
                         | "tsconfig"
                 )
@@ -387,6 +388,21 @@ impl Options {
         } else {
             concurrency("50%")?
         };
+        let slow = config
+            .as_object_mut()
+            .unwrap()
+            .entry("reportSlowTests")
+            .or_insert(json!({}));
+        if !slow.is_null() {
+            ensure!(slow.is_object(), "expected reportSlowTests options or null");
+            let max = number(slow, "max", 5)?;
+            let threshold = slow.get("threshold").map_or(Ok(300_000.0), |v| {
+                v.as_f64()
+                    .filter(|n| *n >= 0.0)
+                    .context("expected a nonnegative reportSlowTests threshold in milliseconds")
+            })?;
+            *slow = json!({"max":max,"threshold":threshold});
+        }
         let preserve_output = serde_json::from_value(
             config
                 .as_object_mut()

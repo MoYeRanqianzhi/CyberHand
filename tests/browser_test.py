@@ -606,6 +606,30 @@ test('retry',({},info)=>{if(!info.retry)throw Error('once')})
     assert "preserveOutput" in run("preserve",fail=True)["error"]
     print("Per-project output, per-attempt retention, archived attachments and old artifacts passed.")
 
+    write("timing/a.spec.ts","""import {test,expect} from '@playwright/test'
+test('one',async({},info)=>{
+    expect(info.config.reportSlowTests.max).toBe(1)
+    await new Promise(resolve=>setTimeout(resolve,40))
+})
+test('two',()=>new Promise(resolve=>setTimeout(resolve,40)))
+""")
+    write("timing/many.spec.js","""test.describe.parallel('concurrent',()=>{
+    for(let n=0;n<2;n++)test('parallel '+n,()=>new Promise(resolve=>setTimeout(resolve,120)))
+})""")
+    write("timing/playwright.config.js","""export default {workers:2,
+        reportSlowTests:{threshold:0.5,max:1},reporter:['html','json','blob']}""")
+    timed=run("timing")
+    total=sum(t["results"][0]["duration"] for t in timed["tests"] if t["titlePath"][0]=="a.spec.ts")
+    slow=[{"project":"","file":"a.spec.ts","duration":total}]
+    assert timed["slowTestFiles"]==slow,timed
+    assert json.loads(Path(timed["reports"]["json"]).read_text(encoding="utf-8"))["slowTestFiles"]==slow
+    assert "Slow test files" in Path(timed["reports"]["html"]).read_text(encoding="utf-8")
+    write("timing/disabled.js","export default {reportSlowTests:null}")
+    result=subprocess.run([exe,"merge-reports","-c","disabled.js","blob-report"],
+                          cwd=root/"timing",capture_output=True,env=env,timeout=30)
+    assert result.returncode==0 and not json.loads(result.stdout)["slowTestFiles"],result
+    print("Slow file totals, parallel exclusion, JSON, HTML and disabled reporting passed.")
+
     write("locks/playwright.config.js","""export default {workers:4,fullyParallel:true,
         projects:[{name:'one'},{name:'two'}]}""")
     write("locks/test.spec.js","""import {test,expect} from '@playwright/test'
