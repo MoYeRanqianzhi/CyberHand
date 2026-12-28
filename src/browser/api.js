@@ -143,6 +143,7 @@ function __browserAPI(host,delay=__chDelay) {
             state.releaseCallbacks()
             state.owner=contexts.get(state.ctx)
             state.closed=true
+            if(selected===state.tab)selected=undefined
             pages.delete(state.tab)
             if(closedPages.size>=128)closedPages.delete(closedPages.keys().next().value)
             closedPages.set(state.tab,state)
@@ -159,6 +160,10 @@ function __browserAPI(host,delay=__chDelay) {
             const page=bind(item.tab).page
             const context=page.context()
             const dialog=page._decode({event:"dialog",data:item.dialog})
+            // A native close can report its dialog either before the
+            // command acknowledgement or in the subsequent event batch.
+            if(dialog._dispatched)return
+            dialog._dispatched=true
             const handled=page._events.wantsDialog() || context._events.wantsDialog()
             await context._events.emit("dialog",dialog)
             await page._events.emit("dialog",dialog)
@@ -580,6 +585,30 @@ function __browserAPI(host,delay=__chDelay) {
         }
         function makePage(state,frames,frame) {
             const dialogs=new Map()
+            let closing
+            // Reserve a cursor before asking for unload. Firefox can
+            // acknowledge first and open a dialog later. Return control
+            // at that prompt so a separate waiter can answer it.
+            async function observeClose(attempt,allowDialog) {
+                let after=attempt.after
+                while(closing===attempt && !state.closed){
+                    const waitMs=Math.min(200,attempt.until-Date.now())
+                    if(waitMs<=0)throw new errors.TimeoutError("Timed out waiting for page close")
+                    const batch=await raw("events",{after,waitMs})
+                    after=batch.cursor
+                    for(const event of batch.events){
+                        if(event.event==="close"){
+                            if(!state.closed)retire(state)
+                            closing=undefined
+                            return
+                        }
+                        if(allowDialog && event.event==="dialog" && event.data.type==="beforeunload"){
+                            await dispatchDialog({tab:state.tab,dialog:event.data})
+                            return
+                        }
+                    }
+                }
+            }
             async function raw(action, params={}) {
                 if (state.closed && action!=="events") throw new Error("Page was closed")
                 if(frame?.detached)throw new Error("Frame detached")
@@ -601,6 +630,21 @@ function __browserAPI(host,delay=__chDelay) {
                 if (limit !== undefined && p.timeout===undefined) p.timeout=limit
                 // The signal is local to this interpreter. Only a pending
                 // native operation can be abandoned, never its siblings.
+                if(action==="run-before-unload"){
+                    if(closing)return
+                    const budget=(p.timeout??timeout??30000)||Infinity
+                    const attempt={budget,until:Date.now()+budget}
+                    closing=attempt
+                    try{
+                        attempt.after=await raw("event-cursor")
+                        await send(action,{...p,_dialogs:true},state.overlays,signal)
+                        await observeClose(attempt,true)
+                    }catch(error){
+                        closing=undefined
+                        throw error
+                    }
+                    return
+                }
                 const row=await send(action,p,state.overlays,signal)
                 if (!state.tab && row.tab && action!=="tab-close") {
                     state.tab=row.tab
@@ -612,7 +656,6 @@ function __browserAPI(host,delay=__chDelay) {
                 if (row.url && action!=="tab-close") state.url=row.url
                 if (action==="tab-select")selected=state.tab
                 if (action==="tab-close") {
-                    if(selected===state.tab)selected=undefined
                     retire(state)
                     if(handlers.size)await retireSockets()
                 }
@@ -775,11 +818,11 @@ function __browserAPI(host,delay=__chDelay) {
                 title:()=>run("title"),url:()=>frame?.url??state.url, currentURL:()=>run("url"),
                 content:()=>run("content"),setContent:(html,opts)=>run("set-content",{...opts,html}),
                 reload:opts=>navigate("reload",opts),goBack:opts=>navigate("go-back",opts),goForward:opts=>navigate("go-forward",opts),
-                async close(){
+                async close(options={}){
                     if(state.closed)return
                     const owner=page.context()
                     if(owner._ownedPage===page)return owner.close()
-                    await run("tab-close")
+                    await run(options.runBeforeUnload?"run-before-unload":"tab-close")
                 },isClosed:()=>state.closed,
                 pause:()=>run("pause"),
                 _wrapApiCall(fn,options={}){
@@ -885,7 +928,21 @@ function __browserAPI(host,delay=__chDelay) {
                         if(dialogs.has(identifier))return dialogs.get(identifier)
                         const answer=(action,text)=>{
                             if(dialog._answer)throw new Error("Dialog already handled")
-                            return dialog._answer=raw(action,{identifier,text})
+                            const attempt=data.type==="beforeunload" && closing
+                            const pending=raw(action,{identifier,text})
+                            if(!attempt)return dialog._answer=pending
+                            return dialog._answer=pending.then(async()=>{
+                                if(action==="dialog-accept"){
+                                    // A waiter can answer after close() returned.
+                                    // Drain the original subscriptions even when
+                                    // no other page operation follows the reply.
+                                    attempt.until=Date.now()+attempt.budget
+                                    await observeClose(attempt,false)
+                                    await events.after()
+                                    if(!page.context().isClosed())await page.context()._events.after()
+                                }
+                                if(closing===attempt)closing=undefined
+                            })
                         }
                         const dialog={_id:identifier,type:()=>data.type,message:()=>data.message,defaultValue:()=>data.defaultPrompt||"",page:()=>page,
                             accept:text=>answer("dialog-accept",text),dismiss:()=>answer("dialog-dismiss")}

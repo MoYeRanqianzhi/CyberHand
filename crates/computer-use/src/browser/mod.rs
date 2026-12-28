@@ -746,6 +746,12 @@ pub struct Page<'a> {
     offset: [f64; 2],
 }
 
+// WebKit's inspector calls tryClose but ignores a synchronous "ready"
+// result. A passive listener makes WebKit finish through its document
+// callback even when the page has no handlers. It never asks for a
+// prompt and never overrides the application's own unload decision.
+const WEBKIT_UNLOAD: &str = "addEventListener('beforeunload',()=>{},{once:true,passive:true})";
+
 impl Page<'_> {
     pub fn id(&self) -> &str {
         &self.id
@@ -759,6 +765,42 @@ impl Page<'_> {
             .wire
             .wait(|s| s.find(&self.session).is_none().then_some(()))
             .await;
+    }
+
+    /// Ask the browser to close this tab with its native unload checks.
+    /// A beforeunload prompt can cancel the request. Use the page's
+    /// dialog and close events to observe the decision. Only the actual
+    /// detach retires the page, its frames and its active recording.
+    pub async fn run_before_unload(&self) -> Result<()> {
+        ensure!(
+            self.session == self.top && self.frame.is_none(),
+            "close requires a page"
+        );
+        ensure!(
+            self.attached(|t| t.dialog.is_none())?,
+            "page already has an open dialog"
+        );
+        if self.attached(|t| t.auto_video)? {
+            Box::pin(self.browser.video_before_close(None, Some(&self.id))).await;
+        }
+        let wire = &self.browser.wire;
+        if self.browser.engine() == Engine::WebKit {
+            let world = self.world(false).await?;
+            value(
+                self.call(
+                    "Runtime.evaluate",
+                    json!({"expression":WEBKIT_UNLOAD,
+                "contextId":world,"returnByValue":true}),
+                )
+                .await?,
+            )?;
+        }
+        // A successful close may retire the renderer before its reply.
+        let reply = self.call("Page.close", json!({})).await;
+        if wire.state(|s| s.disconnected.is_some() || s.find(&self.session).is_some()) {
+            reply?;
+        }
+        Ok(())
     }
 
     /// Opaque identity of the current document, stable across scrolls.

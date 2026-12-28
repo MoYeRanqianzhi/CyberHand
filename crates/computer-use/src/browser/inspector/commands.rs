@@ -334,6 +334,13 @@ impl Client {
         }
         let ff = self.firefox;
         match method {
+            // A page-scoped close runs unload checks. The unconditional
+            // Target.closeTarget path remains available for teardown.
+            "Page.close" if ff => self.render(sid,"Page.close",json!({"runBeforeUnload":true})).await,
+            "Page.close"=> {
+                let id=self.page(sid,|page|Ok(page.native.clone()))?;
+                self.root("Playwright.closePage",json!({"pageProxyId":id,"runBeforeUnload":true})).await
+            }
             "Inspector.initialize" => self.initialize(sid).await,
             "Inspector.worker" => self.initialize_worker(sid).await,
             "Inspector.positionUnavailable" | "Browser.grantPermissions" | "Browser.resetPermissions" if !ff => self.script(sid,method,p).await,

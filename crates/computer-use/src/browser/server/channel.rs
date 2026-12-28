@@ -19,6 +19,11 @@ use std::{
 use tokio::{sync::watch, time::timeout};
 use uuid::Uuid;
 
+// A handle from another connection is indistinguishable from a
+// retired one. The client treats this error as success for repeat
+// close calls while still rejecting ordinary operations on the handle.
+const CLOSED_OBJECT: &str = "object is closed or belongs to another connection";
+
 #[derive(Clone, Default)]
 pub(super) struct Scope {
     pub context: String,
@@ -307,7 +312,9 @@ impl Channel {
             Ok(value) => json!({"id":id,"result":value}),
             Err(error) => {
                 let message = format!("{error:#}");
-                let name = if message.contains("timed out") {
+                let name = if message == CLOSED_OBJECT {
+                    "TargetClosedError"
+                } else if message.contains("timed out") {
                     "TimeoutError"
                 } else if message == "operation aborted" {
                     "AbortError"
@@ -661,11 +668,7 @@ impl Channel {
         if guid.is_empty() && method == "initialize" {
             return Ok(Command::Reply(self.initialize()?));
         }
-        let object = self
-            .objects
-            .get(guid)
-            .context("object is closed or belongs to another connection")?
-            .clone();
+        let object = self.objects.get(guid).context(CLOSED_OBJECT)?.clone();
         let scope = &object.scope;
         let result = match (object.kind, method) {
             ("Browser", "close") => {
@@ -837,16 +840,12 @@ impl Channel {
         )))
     }
     fn complete(&mut self, guid: &str, method: &str, outcome: Outcome) -> Result<Value> {
-        // The native close event normally disposes the dialog before
-        // the acknowledgement to its accept/dismiss returns.
-        if matches!(method, "accept" | "dismiss") {
+        // The native close event can dispose a dialog or its entire
+        // page before the command that triggered it is acknowledged.
+        if matches!(method, "accept" | "dismiss" | "runBeforeUnload") {
             return Ok(json!({}));
         }
-        let object = self
-            .objects
-            .get(guid)
-            .context("object closed during command")?
-            .clone();
+        let object = self.objects.get(guid).context(CLOSED_OBJECT)?.clone();
         let scope = &object.scope;
         if object.kind == "Tracing" {
             // A completed API capture should not keep serializing

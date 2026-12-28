@@ -415,6 +415,7 @@ impl Page<'_> {
                 }
                 return Ok(result);
             }
+            "run-before-unload" => self.run_before_unload().await?,
             "title" => return Ok(json!(self.title().await?)),
             "pick-locator" => {
                 return Ok(json!(

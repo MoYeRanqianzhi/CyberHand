@@ -599,6 +599,18 @@ return size
 
 读取器也提供异步的 `read(字节数)`，最大片段 256 KiB，读完返回 `null`。CLI 使用 `download-read ID --offset=0 --length=4096`，MCP 使用 `browser_download_read`。两者都返回 Base64 片段和标明是否到达末尾的 `end`。
 
+### 关闭前确认
+
+对 `context.newPage()` 打开的标签，`page.close()` 直接关闭，`page.close({runBeforeUnload:true})` 请求浏览器执行离开检查。页面需要先有真实交互才能触发确认框。没有对话框监听器时，脚本自动同意离开。若要保留未保存的内容，可以像下面这样拒绝离开。
+
+```js
+page.once("dialog", dialog => dialog.dismiss())
+await page.close({runBeforeUnload:true})
+if (!page.isClosed()) await page.bringToFront()
+```
+
+也可以先调用 `page.waitForEvent("dialog")`，在收到确认框后决定。拒绝时文档和已有句柄仍可用。接受后可通过 `page.waitForEvent("close")` 确认页面已关闭。`browser.newPage()` 创建的单页上下文在关闭时会直接释放整个上下文。
+
 ### 上传与拖放
 
 `locator.setInputFiles()` 和文件选择器的 `setFiles()` 可以接收已授权的路径，也可以直接传入含 `name`、`mimeType` 和 `Uint8Array` 的内存文件。空数组会清空输入框，`chooser.cancel()` 会保留已选文件。通过 `chooser.element()` 可以取得打开选择器的输入框。出现新的选择器后，先前的选择器不能再操作它。

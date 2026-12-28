@@ -280,6 +280,21 @@ impl PlaywrightBrowser {
                     _ => "reload",
                 }
             }
+            "run-before-unload" => {
+                ensure!(
+                    self.rpc.state(|s| s.main(page).ok() == Some(frame)),
+                    "close requires a page"
+                );
+                if self.engine == crate::browser::Engine::WebKit {
+                    let setup = json!({"expression":crate::browser::WEBKIT_UNLOAD,"isFunction":false,
+                        "arg":{"value":{"v":"undefined"},"handles":[]}});
+                    self.rpc
+                        .call(frame, "evaluateExpression", setup, limit)
+                        .await?;
+                }
+                page_op = true;
+                "runBeforeUnload"
+            }
             "title" => "title",
             "content" => {
                 args = fields(p, "includeShadow");

@@ -3649,6 +3649,60 @@ def check_dialog_events(cli):
     assert r[1]==[["ask",True],["confirm?",True],["auto?",False],["one",True],["two",True],["manual",True]],r
     assert r[2] is True,r
     print("Blocking dialogs, close identity, automatic dismissal and explicit waiters passed.")
+    check_before_unload(cli)
+
+
+def check_before_unload(cli):
+    """A cancelled close preserves the document and all existing handles."""
+    r=cli("run-code",r"""async page=>{
+        const ctx=page.context(),events=[]
+        async function make(){
+            const p=await ctx.newPage()
+            p.setDefaultTimeout(12000)
+            await p.goto("/first")
+            await p.setContent('<button>Save</button>')
+            await p.evaluate(()=>{
+                window.onbeforeunload=e=>{e.preventDefault();e.returnValue="Confirm";return "Confirm"}
+            })
+            await p.locator("button").click()
+            return p
+        }
+        const p=await make(),h=await p.locator("button").elementHandle()
+        p.on("close",c=>events.push(["close",c===p]))
+        ctx.once("pageclose",c=>events.push(["pageclose",c===p]))
+        p.once("dialog",async d=>{events.push(d.type(),d.page()===p);await d.dismiss()})
+        await p.close({runBeforeUnload:true})
+        events.push(p.isClosed(),await h.textContent())
+        await p.locator("button").click()
+        const [dialog]=await Promise.all([p.waitForEvent("dialog"),p.close({runBeforeUnload:true})])
+        events.push(dialog.type(),p.isClosed())
+        await dialog.dismiss()
+        events.push(await p.title())
+        await p.locator("button").click()
+        const [last]=await Promise.all([p.waitForEvent("dialog"),p.close({runBeforeUnload:true})])
+        await last.accept()
+        // Subscribe after the reply to exercise fast native detachment.
+        events.push(await p.waitForEvent("close")===p,p.isClosed(),!ctx.pages().includes(p))
+        await p.close()
+        const a=await make()
+        a.once("dialog",d=>d.accept())
+        a.on("close",()=>events.push("listener"))
+        await a.close({runBeforeUnload:true})
+        events.push(a.isClosed())
+        const q=await make()
+        const done=q.waitForEvent("close")
+        await q.close({runBeforeUnload:true})
+        events.push(await done===q,q.isClosed())
+        const blank=await ctx.newPage()
+        blank.setDefaultTimeout(10000)
+        await blank.close({runBeforeUnload:true})
+        events.push(blank.isClosed())
+        await page.bringToFront()
+        return events
+    }""")["result"]
+    assert r==["beforeunload",True,False,"Save","beforeunload",False,"",
+               ["close",True],["pageclose",True],True,True,True,"listener",True,True,True,True],r
+    print("Unload dismissal, deferred acceptance, close identity and blank-page close passed.")
 
 
 def check_dialog_isolation(cli, tab):

@@ -9,7 +9,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
     // and never require a command on a closed transport.
     const local=name=>!command || name==="error" || (wide && name==="close")
     const active=()=>Array.from(listeners.keys()).some(name=>!local(name))
-    let cursor,dispatching=false,choosers=false,webmcp=false
+    let cursor,dispatching=false,choosers=false,webmcp=false,ended=false
     // On a connected page the peer must intercept the file dialog
     // before the gesture which opens it. Claim it only for this run.
     const start=async name=>{
@@ -76,6 +76,13 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
                 if(waiting)await waiting
             }
         }
+        // Accepting a native unload prompt can already have retired
+        // the tab. A close waiter can observe that terminal transition
+        // without opening a cursor on a dead page or emitting it twice.
+        if(command && !wide && name==="close" && owner.isClosed()){
+            if(!predicate || await predicate(owner))return owner
+            throw new Error("Page was closed")
+        }
         if(name==="dialog")waitingForDialog++
         try{
             let after=await start(name)
@@ -127,16 +134,17 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
             }
         },
         async after() {
-            if(!active() || cursor===undefined || dispatching)return
+            if(!active() || cursor===undefined || dispatching || ended)return
             dispatching=true
             try{
                 for(;;){
                     const batch=await command("events",{after:cursor,contextWide:wide})
                     cursor=batch.cursor
                     for(const row of batch.events){
+                        if(!wide && row.event==="close")ended=true
                         if(listeners.has(row.event))await emit(row.event,await decode(row))
                     }
-                    if(!batch.more || !listeners.size || cursor===undefined)break
+                    if(ended || !batch.more || !listeners.size || cursor===undefined)break
                 }
             }finally{
                 dispatching=false

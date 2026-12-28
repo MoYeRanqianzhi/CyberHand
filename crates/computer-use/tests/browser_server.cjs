@@ -557,6 +557,46 @@ async function uploads(page){
     await child.setFiles({name:'sample.txt',mimeType:'text/plain',buffer:Buffer.from('subframe')})
     assert.equal(await child.element().evaluate(e=>e.files[0].text()),'subframe')
 }
+
+// A successful command only requests unload. The dialog and any
+// eventual close arrive as separate events on the original page.
+async function unload(context){
+    const page=await context.newPage()
+    page.setDefaultTimeout(11000)
+    try{
+        await page.setContent('<button>Stay</button>')
+        const button=await page.locator('button').elementHandle()
+        await page.evaluate(()=>{window.onbeforeunload=e=>{
+            e.preventDefault()
+            e.returnValue='Leave?'
+            return 'Leave?'
+        }})
+        let closed=0
+        page.on('close',()=>closed++)
+        for(const accept of [false,true]){
+            await button.click()
+            const [dialog]=await Promise.all([page.waitForEvent('dialog'),page.close({runBeforeUnload:true})])
+            assert.equal(dialog.type(),'beforeunload')
+            assert.equal(dialog.page(),page)
+            assert.equal(dialog.defaultValue(),'')
+            assert(!page.isClosed())
+            if(accept){
+                await Promise.all([page.waitForEvent('close'),dialog.accept()])
+            }else{
+                await dialog.dismiss()
+                assert.equal(closed,0)
+                assert.equal(await button.textContent(),'Stay')
+            }
+        }
+        assert(page.isClosed())
+        assert.equal(closed,1)
+        const blank=await context.newPage()
+        await Promise.all([blank.waitForEvent('close',{timeout:10000}),blank.close({runBeforeUnload:true})])
+    }finally{
+        await page.close()
+    }
+}
+
 // Use the official wire client so return values, error details and
 // cancellation are all checked through its protocol validators.
 // Use a loopback document because modelContext requires a secure origin.
@@ -852,6 +892,14 @@ async function videos(first,second){
     assert.equal(second.contexts().length,0)
     await page.close()
     await pending
+    // An unload request may detach the target before the protocol
+    // acknowledges it. The artifact still belongs to this context.
+    const brief=await context.newPage()
+    const clip=brief.video()
+    await Promise.all([brief.waitForEvent('close',{timeout:12000}),brief.close({runBeforeUnload:true})])
+    await clip.saveAs(file('brief.webm'))
+    assert.equal((await fs.readFile(file('brief.webm'))).readUInt32BE(),0x1a45dfa3)
+    await clip.delete()
     await context.close()
     await Promise.all([movie.saveAs(file('late.webm')),next.saveAs(file('other.webm'))])
     const a=await fs.readFile(file('early.webm')),b=await fs.readFile(file('other.webm'))
@@ -1156,6 +1204,7 @@ async function test(){
     const left = await first.newContext({viewport:{width:620,height:420},locale:'en-US'})
     const right = await second.newContext()
     await api(left,right)
+    await unload(left)
     await webmcp(left)
     await downloads(left)
     const a = await left.newPage()
