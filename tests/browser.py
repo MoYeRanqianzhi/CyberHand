@@ -4908,6 +4908,43 @@ def check_channel_callbacks(cli):
     print("Connected browser callbacks, nested actions, graphs and initialization passed.")
 
 
+def check_channel_movies(guest, folder, tab):
+    """A save must not occupy the slot needed to close its recording page."""
+    result=guest("run-code",r"""async page=>{
+        const c=await browser.newContext({recordVideo:{dir:"copies",size:{width:256,height:144},fps:15}})
+        const p=await c.newPage("/first")
+        const v=p.video()
+        let remote=false
+        try { await v.path() } catch(error){remote=error.message.includes("saveAs")}
+        const early=v.saveAs("early.webm")
+        await p.evaluate(()=>document.body.style.background="red")
+        await p.waitForTimeout(250)
+        await p.evaluate(()=>document.body.style.background="blue")
+        await p.waitForTimeout(150)
+        const q=await c.newPage("/other")
+        const other=q.video()
+        await q.evaluate(()=>document.body.style.background="green")
+        await q.waitForTimeout(140)
+        await p.close()
+        const a=await early
+        await c.close()
+        const b=await v.saveAs("late.webm")
+        const d=await other.saveAs("other.webm")
+        await v.delete()
+        await other.delete()
+        return [remote,a,b,d]
+    }""","--browser-root=.","--timeout=40000")["result"]
+    first=(folder/"early.webm").read_bytes()
+    second=(folder/"other.webm").read_bytes()
+    assert first==(folder/"late.webm").read_bytes() and first!=second
+    assert result[1]["frames"]>=2,result[1]
+    assert first[:4]==second[:4]==bytes.fromhex("1a45dfa3")
+    assert {v.read_bytes() for v in (folder/"copies").glob("*.webm")}=={first,second}
+    assert result[0] and all(r["width"]==256 and r["height"]==144 and r["frames"]>0 for r in result[1:]),result
+    guest("tab-select",tab)
+    print("Remote video streaming, early saves, independent files and deletion passed.")
+
+
 def check_channel_recordings(peer, folder, tab):
     """Exchange bytes only. Each peer has an independent output directory."""
     folder.mkdir()
@@ -4940,6 +4977,7 @@ def check_channel_recordings(peer, folder, tab):
             assert {"frame-snapshot","screencast-frame"}<=kinds,kinds
             assert (b'"visit"' in z.read("trace.trace"))==(name=="first")
     print("Channel HAR and trace chunks with screenshots and DOM snapshots passed.")
+    check_channel_movies(guest,folder,tab)
 
 
 def check_clients(cli,root,origin,config):

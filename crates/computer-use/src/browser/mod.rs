@@ -585,6 +585,25 @@ impl Browser {
     pub async fn new_page(&mut self, context: Option<&str>) -> Result<String> {
         let (id, mut opening) = self.attach_blank(context).await?;
         self.wait_initialized(&id).await?;
+        #[cfg(windows)]
+        if self.engine() == Engine::WebKit {
+            let page = self.page(Some(&id))?;
+            if page.attached(|t| t.auto_video)? {
+                // A new Windows WebKit view can serve script calls for
+                // several seconds while its backing store is still blank.
+                // Wait for one native paint before handing a recording page
+                // to the caller. No pixel probe is needed for other pages.
+                timeout(
+                    Duration::from_secs(10),
+                    page.call(
+                        "Page.captureScreenshot",
+                        json!({"format":"jpeg","clip":{"x":0,"y":0,"width":1,"height":1}}),
+                    ),
+                )
+                .await
+                .context("first video paint timed out")??;
+            }
+        }
         Box::pin(self.page(Some(&id))?.seed_pending_session()).await?;
         opening.id.clear();
         self.selected = id.clone();

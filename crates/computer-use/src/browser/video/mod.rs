@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 pub(super) use context::Recordings;
 pub use context::{RecordedVideo, VideoOptions, VideoSize};
+pub(super) use webm::inspect as webm_metadata;
 
 #[derive(Clone, Copy)]
 struct Config {
@@ -393,7 +394,12 @@ impl Page<'_> {
                 if !self.attached(|t| t.auto_video)? {
                     self.call("Page.startScreencast",json!({"format":"jpeg","quality":quality,"maxWidth":config.width,"maxHeight":config.height,"everyNthFrame":1})).await?;
                 }
-                if self.attached(|t| t.video.as_ref().is_some_and(|v| v.last.is_none()))? {
+                // A blank compositor frame can precede WebKit's first
+                // document paint on Windows. An explicit capture waits
+                // for that paint even if a placeholder arrived already.
+                if (cfg!(windows) && self.browser.engine() == super::Engine::WebKit)
+                    || self.attached(|t| t.video.as_ref().is_some_and(|v| v.last.is_none()))?
+                {
                     let image = self
                         .call(
                             "Page.captureScreenshot",

@@ -116,3 +116,120 @@ pub(super) fn mux(movie: Movie) -> Vec<u8> {
     element(&mut out, 0x18538067, &segment);
     out
 }
+
+// A remote recorder can use either SimpleBlock (the official server)
+// or BlockGroup (our muxer). Read only structural metadata. Payloads
+// remain opaque and can never choose the next offset or trigger a codec.
+pub(in crate::browser) fn inspect(bytes: &[u8]) -> anyhow::Result<serde_json::Value> {
+    use anyhow::{Context, Result, bail, ensure};
+    use serde_json::json;
+    fn unsigned(data: &[u8]) -> Result<u64> {
+        ensure!((1..=8).contains(&data.len()), "invalid WebM integer");
+        Ok(data.iter().fold(0u64, |value, b| (value << 8) | *b as u64))
+    }
+    fn vint(rest: &mut &[u8], size: bool) -> Result<u64> {
+        let n = rest.first().context("missing WebM field")?.leading_zeros() as usize + 1;
+        ensure!(n <= if size { 8 } else { 4 }, "invalid WebM field");
+        let (raw, next) = rest.split_at_checked(n).context("truncated WebM field")?;
+        *rest = next;
+        let value = unsigned(raw)?;
+        Ok(if size {
+            value & ((1u64 << (7 * n)) - 1)
+        } else {
+            value
+        })
+    }
+    fn next<'a>(rest: &mut &'a [u8]) -> Result<(u64, &'a [u8])> {
+        let id = vint(rest, false)?;
+        let prefix = rest.len();
+        let mut size = vint(rest, true)?;
+        if matches!(id, 0x18538067 | 0x1f43b675)
+            && size == (1u64 << (7 * (prefix - rest.len()))) - 1
+        {
+            size = rest.len() as u64;
+        }
+        let (item, tail) = rest
+            .split_at_checked(size.try_into()?)
+            .context("truncated WebM element")?;
+        *rest = tail;
+        Ok((id, item))
+    }
+    let mut file = bytes;
+    ensure!(next(&mut file)?.0 == 0x1a45dfa3, "missing WebM header");
+    let (id, segment) = next(&mut file)?;
+    ensure!(id == 0x18538067, "missing WebM segment");
+    let (mut width, mut height, mut frames) = (0, 0, 0u64);
+    let (mut scale, mut ticks, mut period) = (1_000_000, 0f64, 0);
+    // Descend only the known container hierarchy. A peer cannot use
+    // nested elements to force recursion or large allocations.
+    let mut stack = vec![(id, segment)];
+    let mut elements = 0;
+    while let Some((parent, rest)) = stack.last_mut() {
+        if rest.is_empty() {
+            stack.pop();
+            continue;
+        }
+        elements += 1;
+        ensure!(elements <= 1_500_000, "too many WebM elements");
+        let (id, data) = next(rest)?;
+        match (*parent, id) {
+            (0x18538067, 0x1549a966 | 0x1654ae6b | 0x1f43b675)
+            | (0x1654ae6b, 0xae)
+            | (0xae, 0xe0)
+            | (0x1f43b675, 0xa0) => stack.push((id, data)),
+            (0x1549a966, 0x2ad7b1) => scale = unsigned(data)?,
+            (0x1549a966, 0x4489) => {
+                ticks = match data.len() {
+                    8 => f64::from_be_bytes(data.try_into()?),
+                    4 => f32::from_be_bytes(data.try_into()?) as f64,
+                    _ => bail!("invalid WebM duration"),
+                }
+            }
+            (0xae, 0x23e383) => period = unsigned(data)?,
+            (0xe0, 0xb0) => width = unsigned(data)?,
+            (0xe0, 0xba) => height = unsigned(data)?,
+            (0x1f43b675, 0xa3) | (0xa0, 0xa1) => {
+                ensure!(data.len() > 4, "invalid video block");
+                frames += 1
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        width > 0 && height > 0 && frames > 0 && ticks.is_finite() && ticks >= 0.,
+        "invalid WebM video"
+    );
+    let mut out = json!({"mime":"video/webm","width":width,"height":height,"frames":frames});
+    if ticks > 0. {
+        out["duration"] = json!((ticks * scale as f64 / 1e6).round() as u64);
+    }
+    if period > 0 {
+        out["fps"] = json!((1e9 / period as f64).round() as u64);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn remote_metadata_counts_blocks_without_reading_codec_payloads() {
+    let sample = Sample {
+        ms: 0,
+        key: true,
+        data: vec![0x1f, 0x43, 0xb6, 0x75, 0xff, 0xa3, 0xff],
+    };
+    let bytes = mux(Movie {
+        width: 320,
+        height: 180,
+        fps: 15,
+        samples: vec![sample],
+        duration: 1234,
+    });
+    assert_eq!(
+        inspect(&bytes).unwrap(),
+        serde_json::json!({"mime":"video/webm","width":320,"height":180,"fps":15,"duration":1234,"frames":1})
+    );
+    for n in 0..bytes.len() {
+        assert!(inspect(&bytes[..n]).is_err());
+    }
+    assert!(inspect(&[0xff; 32]).is_err());
+}

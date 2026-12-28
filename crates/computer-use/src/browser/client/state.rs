@@ -32,6 +32,7 @@ pub(super) struct State {
     pub callbacks: super::callbacks::Callbacks,
     pub routes: HashMap<String, crate::browser::route::Routes>,
     pub recordings: super::recording::Recordings,
+    pub movies: super::video::Movies,
     pub sockets: super::socket::Sockets,
     pub choosers: HashMap<String, super::upload::Chooser>,
     pub engines: HashMap<String, super::selector::Engines>,
@@ -298,6 +299,7 @@ impl State {
             self.views.remove(&id);
             if let Some(o) = self.objects.remove(&id) {
                 self.callbacks.disposed(&id, &o);
+                self.movies.forget(&o.kind, &o.id);
                 if o.kind == "Page" {
                     self.choosers.remove(&id);
                 }
@@ -412,6 +414,7 @@ impl State {
                 if let Some(page) = reference(&p, "page")
                     && let Ok(tab) = self.tab(page)
                 {
+                    self.page_video(page, guid)?;
                     self.journal.push(&tab, "page", json!(tab));
                     if let Some(opener) = reference(&self.objects[page].init, "opener")
                         && let Ok(parent) = self.tab(opener)

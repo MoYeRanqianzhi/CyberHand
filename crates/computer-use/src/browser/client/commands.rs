@@ -214,6 +214,9 @@ impl PlaywrightBrowser {
     fn reply(&self, tab: &str, result: Value, realms: bool) -> Value {
         let mut row = json!({"browserId":self.id,"tab":tab});
         row["result"] = result;
+        if self.rpc.state(|s| s.movies.has(tab)) {
+            row["recordVideo"] = json!(true);
+        }
         if let Ok(page) = self.page(Some(tab))
             && let Ok(info) = page.info()
         {
@@ -313,6 +316,9 @@ impl PlaywrightBrowser {
             }
             "realms" => self.rpc.state(|s| s.realms(&tab))?,
             "har-save" => Box::pin(self.save_har(&tab, &p, limit)).await?,
+            "page-video-save" | "page-video-path" | "page-video-delete" => {
+                Box::pin(self.video_artifact(&tab, action, limit)).await?
+            }
             "har-start"
             | "har-stop"
             | "tracing-start"
@@ -339,10 +345,20 @@ impl PlaywrightBrowser {
                 self.network(&tab, action, &p, limit).await?
             }
             "event-cursor" | "events" | "wait-for-event" => self.events(&tab, action, &p).await?,
-            "context-new" => json!(
-                self.create_context(text(&p, "name")?, context_options(&p["options"])?)
-                    .await?
-            ),
+            "context-new" => {
+                let name = text(&p, "name")?;
+                let id = self
+                    .create_context(name, context_options(&p["options"])?)
+                    .await?;
+                if let Err(error) = self
+                    .video_directory(&id, &p["options"]["recordVideo"]["dir"])
+                    .await
+                {
+                    let _ = self.close_context(name).await;
+                    return Err(error);
+                }
+                json!(id)
+            }
             "context-close" => {
                 self.close_context(text(&p, "name")?).await?;
                 tab.clone_from(&self.selected);

@@ -16,6 +16,7 @@ mod socket;
 mod state;
 mod transport;
 mod upload;
+mod video;
 
 use super::{
     Browser, BrowserEvent, Engine, Frame, Locator, Tab, actions::text, observe::Query,
@@ -182,11 +183,26 @@ impl PlaywrightBrowser {
         self.rpc.disconnected().await
     }
     /// Disconnect without sending a browser-wide shutdown command.
-    pub async fn close(self) -> Result<()> {
+    pub async fn close(mut self) -> Result<()> {
         self.release_input();
+        // Only a private context with a requested local copy needs a
+        // graceful video flush. Shared contexts stay with their owner.
+        let recording = self.rpc.state(|s| {
+            self.contexts
+                .iter()
+                .filter(|(name, id)| self.private.contains(*name) && s.movies.saving(id))
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        });
+        let mut result = Ok(());
+        for name in recording {
+            if let Err(error) = self.close_context(&name).await {
+                result = Err(error);
+            }
+        }
         self.rpc.flush().await;
         self.rpc.close().await;
-        Ok(())
+        result
     }
     pub fn selected(&self) -> &str {
         &self.selected
@@ -276,10 +292,10 @@ impl PlaywrightBrowser {
         );
         let guid = self.context(name)?;
         self.rpc.call(&guid, "close", json!({}), DEFAULT).await?;
-        self.contexts.remove(name);
+        let id = self.contexts.remove(name).unwrap();
         self.private.remove(name);
         self.refresh_selection();
-        Ok(())
+        self.finish_movies(Some(&id), None).await
     }
     pub async fn new_page(&mut self, context: Option<&str>) -> Result<String> {
         let guid = self.context(context.unwrap_or_default())?;
@@ -299,7 +315,7 @@ impl PlaywrightBrowser {
         let guid = self.rpc.state(|s| s.guid(id, "Page").map(String::from))?;
         self.rpc.call(&guid, "close", json!({}), DEFAULT).await?;
         self.refresh_selection();
-        Ok(())
+        self.finish_movies(None, Some(id)).await
     }
     fn refresh_selection(&mut self) {
         if self.page(None).is_err() {
