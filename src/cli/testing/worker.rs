@@ -56,6 +56,8 @@ struct Active {
     timeout: u64,
     steps: Vec<Instant>,
     paths: Paths,
+    review: bool,
+    snapshots: Vec<Value>,
 }
 
 struct Worker<'a> {
@@ -107,12 +109,20 @@ impl Worker<'_> {
             timeout: case.timeout,
             steps: vec![],
             paths,
+            review: false,
+            snapshots: vec![],
         });
         Ok(info)
     }
     fn finish(&mut self, mut row: Value) -> Result<()> {
         let active = self.current.take().context("no active test")?;
         row["duration"] = json!(active.start.elapsed().as_millis());
+        if active.review {
+            row["snapshotReview"] = json!(true)
+        }
+        if !active.snapshots.is_empty() {
+            row["snapshots"] = Value::Array(active.snapshots)
+        }
         row["workerIndex"] = json!(self.index);
         row["parallelIndex"] = json!(self.slot);
         row["retry"] = json!(self.retry);
@@ -175,10 +185,10 @@ impl Worker<'_> {
         }
         Ok(Value::Null)
     }
-    async fn browser(&self, pool: &Pool, owner: &Controller, mut p: Value) -> Result<Value> {
+    async fn browser(&mut self, pool: &Pool, owner: &Controller, mut p: Value) -> Result<Value> {
         let current = self
             .current
-            .as_ref()
+            .as_mut()
             .context("browser operation outside a test")?;
         let options = self.run.options;
         if p["action"] == "compare-snapshot" {
@@ -188,6 +198,18 @@ impl Worker<'_> {
                     .paths
                     .snapshot_path(Path::new(name), p["suffix"].as_str().unwrap_or(""))?
             );
+            let path = p["name"].clone();
+            let result =
+                crate::agent::browser::test_snapshot(&options.root, p, options.update_snapshots)
+                    .await?;
+            let row = &result["result"];
+            current.review |= row["review"] == true;
+            if row["created"] == true || row["updated"] == true {
+                current
+                    .snapshots
+                    .push(json!({"path":path,"created":row["created"]==true}));
+            }
+            return Ok(result);
         }
         browser(options, pool, owner, p).await
     }
@@ -373,7 +395,11 @@ async fn execute(run: &Run<'_>, group: &Group, slot: usize) -> Result<Vec<Value>
             .last()
             .and_then(|row| row["retry"].as_u64())
             .unwrap_or(0) as usize;
-        if retry < limit {
+        if retry < limit
+            && !attempts[failure]
+                .last()
+                .is_some_and(|row| row["snapshotReview"] == true)
+        {
             retry += 1;
             offset = failure;
             while serial.is_some() && offset > 0 && group.cases[offset - 1].serial() == serial {

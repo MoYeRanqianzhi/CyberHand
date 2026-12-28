@@ -11,7 +11,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use cyberhand_model_api::Tool;
 mod snapshots;
 use serde_json::{Value, json};
-pub(crate) use snapshots::snapshot;
+pub(crate) use snapshots::{SnapshotUpdate, snapshot, test_snapshot};
 use std::{
     fs,
     io::Read,

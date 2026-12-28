@@ -1,6 +1,7 @@
 //! Resolve file, project and command-line defaults once. Worker options
 //! are data. Launch authority remains with the host's browser presets.
 use super::{Args, collect, source};
+use crate::agent::browser::SnapshotUpdate;
 use anyhow::{Context, Result, bail, ensure};
 use globset::GlobBuilder;
 use serde_json::{Value, json};
@@ -24,6 +25,7 @@ pub(super) struct Options {
     pub seed: Option<u64>,
     pub max_failures: usize,
     pub global_timeout: u64,
+    pub update_snapshots: SnapshotUpdate,
     pub fail_flaky: bool,
     pub forbid_only: bool,
     pub quiet: bool,
@@ -206,6 +208,15 @@ impl Options {
             None => json!({}),
         };
         ensure!(config.is_object(), "expected a test configuration object");
+        let update_snapshots = match args.update_snapshots {
+            Some(mode) => mode,
+            None => config
+                .get("updateSnapshots")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?
+                .unwrap_or_default(),
+        };
+        config["updateSnapshots"] = json!(update_snapshots);
         let setup = hooks(&mut config, &root, "globalSetup")?;
         let teardown = hooks(&mut config, &root, "globalTeardown")?;
         ensure!(
@@ -433,6 +444,7 @@ impl Options {
             seed,
             max_failures,
             global_timeout,
+            update_snapshots,
             fail_flaky,
             forbid_only,
             quiet,

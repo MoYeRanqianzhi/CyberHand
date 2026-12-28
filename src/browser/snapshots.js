@@ -63,6 +63,13 @@ function __chSnapshots(host,delay){
             return
         }
         function check(matcher,request,row){
+            if(row.updated)return
+            // Default test mode collects all missing baselines in one
+            // attempt. A retry must not silently turn that review green.
+            if(row.review && settings._case){
+                settings._case._record(new Error(detail(request.name,row)))
+                return
+            }
             const success=row.missing || row.stable===false ? negated : row.pass
             verify(success,matcher,()=>detail(request.name,row))
         }
@@ -133,7 +140,7 @@ function __chSnapshots(host,delay){
                 const {request}=options(opts,undefined,{},".aria.yml")
                 file={...request,negated,kind:"aria"}
                 const read=compare({...file,read:true})
-                if(read.missing){
+                if(read.missing || read.regenerate){
                     const text=await actual.ariaSnapshot({timeout:opts.timeout??settings.timeout})
                     const row=compare({...file,text})
                     return check("toMatchAriaSnapshot",request,row)

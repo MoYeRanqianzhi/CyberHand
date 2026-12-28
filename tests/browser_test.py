@@ -226,6 +226,29 @@ test('suffix',({},info)=>{
         assert not (root / ".last-run.json").exists()
     print("Test-specific baselines, compound extensions and output boundaries passed.")
 
+    write("updates/values.spec.js", """test('values',()=>{
+    expect('new').toMatchSnapshot('value.txt')
+    expect('').toMatchSnapshot('empty.txt')
+})""")
+    baseline = root / "updates/values.spec.js-snapshots/value.txt"
+    assert run("updates", "-u=none", fail=True)["unexpected"] == 1 and not baseline.exists()
+    r = run("updates", "--retries=1", fail=True)
+    assert r["unexpected"] == 1 and baseline.read_text() == "new", r
+    assert len(r["tests"][0]["results"]) == 1 and baseline.with_name("empty.txt").read_bytes() == b""
+    baseline.write_text("old")
+    assert run("updates", "--update-snapshots=missing", fail=True)["unexpected"] == 1
+    assert baseline.read_text() == "old"
+    r = run("updates", "-u")
+    assert baseline.read_text() == "new" and not r["tests"][0]["results"][0]["snapshots"][0]["created"], r
+    write("updates/playwright.config.json", '{"updateSnapshots":"all"}')
+    write("updates/values.spec.js", "test('text',()=>expect('third').toMatchSnapshot('value.txt'))")
+    assert run("updates")["expected"] == 1 and baseline.read_text() == "third"
+    write("updates/values.spec.js", "test('not',()=>expect('four').not.toMatchSnapshot('value.txt'))")
+    assert run("updates")["expected"] == 1 and baseline.read_text() == "third"
+    write("updates/values.spec.js", "test('added',()=>expect('five').toMatchSnapshot('fresh.txt'))")
+    assert run("updates", "-u", "missing")["expected"] == 1 and baseline.with_name("fresh.txt").read_text() == "five"
+    print("Snapshot update policies, empty baselines, review failures and negation passed.")
+
     write("api/cyberhand.config.jsonc", """{
         // These projects share no request cookies.
         "use":{"baseURL":""" + json.dumps(origin) + ""","extraHTTPHeaders":{"X-Project":"test"}},

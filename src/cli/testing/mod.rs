@@ -102,6 +102,9 @@ pub(super) struct Args {
     /// Browser tracing mode.
     #[arg(long)]
     trace: Option<String>,
+    /// Accept missing or changed snapshots. Without a mode, use changed.
+    #[arg(short='u',long,num_args=0..=1,default_missing_value="changed",value_enum)]
+    update_snapshots: Option<crate::agent::browser::SnapshotUpdate>,
     /// Skip screenshot and snapshot comparisons.
     #[arg(long)]
     ignore_snapshots: bool,

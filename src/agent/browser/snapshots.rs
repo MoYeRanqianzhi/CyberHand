@@ -11,7 +11,48 @@ use std::{
 
 const MAX_BYTES: usize = 12 << 20;
 
+// Only the Rust test runner can grant replacement. Untrusted arguments
+// may narrow the policy to read-only, never elevate a run script.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Deserialize,
+    serde::Serialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SnapshotUpdate {
+    #[default]
+    Default,
+    None,
+    Missing,
+    Changed,
+    All,
+}
+
 pub(crate) async fn snapshot(root: Option<&Path>, access: FileAccess, p: Value) -> Result<Value> {
+    check(root, access, p, SnapshotUpdate::Default).await
+}
+
+pub(crate) async fn test_snapshot(root: &Path, p: Value, update: SnapshotUpdate) -> Result<Value> {
+    check(Some(root), FileAccess::Workspace, p, update).await
+}
+
+async fn check(
+    root: Option<&Path>,
+    access: FileAccess,
+    p: Value,
+    update: SnapshotUpdate,
+) -> Result<Value> {
+    let update = if p["update"] == "none" {
+        SnapshotUpdate::None
+    } else {
+        update
+    };
     ensure!(p.get("_site").is_some(), "snapshots require a script");
     let dir = root
         .context("snapshot files require --browser-root")?
@@ -20,22 +61,44 @@ pub(crate) async fn snapshot(root: Option<&Path>, access: FileAccess, p: Value) 
     // responsible for stopping the workflow and dispatching input.
     let check = tokio::task::spawn_blocking(move || -> Result<_> {
         let mut staged = vec![];
-        let result = compare(&dir, access, &p, &mut staged)?;
+        let result = compare(&dir, access, &p, &mut staged, update)?;
         Ok((result, staged))
     });
     let (result, staged) = check.await??;
     // A blocking decoder can finish after its client has disconnected.
     // Only the still-live request may publish a prepared file. Dropping
     // the receiver instead drops all private temporary files.
-    for (file, path) in staged {
-        file.persist_noclobber(path)?;
+    for Pending {
+        file,
+        path,
+        expected,
+    } in staged
+    {
+        if let Some(expected) = expected {
+            // Two workers can select the same explicit name. Do not
+            // replace another worker's newer bytes or a newly linked file.
+            let mut bytes = Vec::new();
+            files::regular(&path)?
+                .take(expected.len() as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            ensure!(bytes == expected, "snapshot changed during update");
+            file.persist(path)?;
+        } else {
+            file.persist_noclobber(path)?;
+        }
     }
     let mut row = json!({});
     row["result"] = result;
     Ok(row)
 }
 
-type Staged = Vec<(tempfile::NamedTempFile, PathBuf)>;
+struct Pending {
+    file: tempfile::NamedTempFile,
+    path: PathBuf,
+    expected: Option<Vec<u8>>,
+}
+
+type Staged = Vec<Pending>;
 
 struct Baseline<'a> {
     root: &'a Path,
@@ -82,11 +145,19 @@ impl Baseline<'_> {
             }
         }
         let dest = files::browser_output(self.root, self.access, name)?;
+        self.stage(dest, bytes, None)
+    }
+
+    fn stage(&mut self, dest: PathBuf, bytes: &[u8], expected: Option<Vec<u8>>) -> Result<()> {
         let mut pending =
             tempfile::NamedTempFile::new_in(dest.parent().context("missing snapshot directory")?)?;
         pending.write_all(bytes)?;
         pending.flush()?;
-        self.staged.push((pending, dest));
+        self.staged.push(Pending {
+            file: pending,
+            path: dest,
+            expected,
+        });
         Ok(())
     }
 
@@ -113,7 +184,13 @@ impl Baseline<'_> {
     }
 }
 
-fn compare(root: &Path, access: FileAccess, p: &Value, staged: &mut Staged) -> Result<Value> {
+fn compare(
+    root: &Path,
+    access: FileAccess,
+    p: &Value,
+    staged: &mut Staged,
+    update: SnapshotUpdate,
+) -> Result<Value> {
     let name = files::string(p, "name")?;
     let path = Path::new(name);
     ensure!(
@@ -155,7 +232,9 @@ fn compare(root: &Path, access: FileAccess, p: &Value, staged: &mut Staged) -> R
             return match base.read()? {
                 Some(bytes) => {
                     ensure!(bytes.len() <= 4 << 20, "ARIA template exceeds 4 MiB");
-                    Ok(json!({"template":String::from_utf8(bytes)?}))
+                    Ok(
+                        json!({"template":String::from_utf8(bytes)?,"regenerate":update==SnapshotUpdate::All && p["negated"]!=true}),
+                    )
                 }
                 None => Ok(json!({"missing":true})),
             };
@@ -170,8 +249,14 @@ fn compare(root: &Path, access: FileAccess, p: &Value, staged: &mut Staged) -> R
             .unwrap_or_else(|| json!("pixelmatch")),
     )?;
     let actual = match kind {
-        "bytes" | "screenshot" => STANDARD.decode(files::string(p, "base64")?)?,
-        "text" | "aria" => files::string(p, "text")?.as_bytes().to_vec(),
+        "bytes" | "screenshot" => {
+            STANDARD.decode(p["base64"].as_str().context("expected base64 bytes")?)?
+        }
+        "text" | "aria" => p["text"]
+            .as_str()
+            .context("expected snapshot text")?
+            .as_bytes()
+            .to_vec(),
         _ => bail!("invalid snapshot type"),
     };
     ensure!(actual.len() <= MAX_BYTES, "snapshot exceeds 12 MiB");
@@ -214,15 +299,25 @@ fn compare(root: &Path, access: FileAccess, p: &Value, staged: &mut Staged) -> R
         if image {
             tolerance.compare_with(comparator, &actual, &actual, false)?;
         }
-        let create = p["update"] != "none";
+        let create = update != SnapshotUpdate::None;
         if create {
             base.create(name, &actual)?;
         }
-        return Ok(json!({"missing":true,"created":create}));
+        return Ok(json!({"missing":true,"created":create,
+            "updated":create && update!=SnapshotUpdate::Default,
+            "review":create && update==SnapshotUpdate::Default}));
     };
     let mut result = json!({"stable":true});
     let mut diff = None;
-    let pass = if image {
+    // All uses byte identity even for perceptually equal images.
+    // Changed uses the configured comparator. Neither mode accepts an
+    // unstable frame or replaces a baseline in a negated assertion.
+    let pass = if update == SnapshotUpdate::All && !negate {
+        if image {
+            tolerance.compare_with(comparator, &actual, &actual, false)?;
+        }
+        actual == expected
+    } else if image {
         let summary =
             tolerance.compare_with(comparator, &expected, &actual, final_attempt && !negate)?;
         result["pixels"] = json!(summary.pixels);
@@ -251,7 +346,18 @@ fn compare(root: &Path, access: FileAccess, p: &Value, staged: &mut Staged) -> R
         actual == expected
     };
     result["pass"] = json!(pass);
-    if final_attempt && (aria || pass == negate) {
+    if !negate
+        && !pass
+        && p["probe"] != true
+        && matches!(update, SnapshotUpdate::Changed | SnapshotUpdate::All)
+    {
+        let (dest, _) = files::browser_input(root, access, name)?;
+        base.stage(dest, &actual, Some(expected))?;
+        result["updated"] = json!(true);
+        result["pass"] = json!(true);
+        return Ok(result);
+    }
+    if final_attempt && (!pass && aria || pass == negate) {
         result["actual"] = json!(base.artifact("actual", &actual)?);
         if let Some(diff) = diff {
             result["diff"] = json!(base.artifact("diff", &diff)?);
