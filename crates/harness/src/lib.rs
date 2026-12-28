@@ -707,7 +707,15 @@ impl Preview {
         }
         if !self.panel.mapped().is_some_and(|p| p.window.id() == id) {
             if matches!(event, WindowEvent::RedrawRequested) {
-                self.tooltip.redraw(id);
+                if let Some(popup) = self.panel.popup.as_mut().filter(|p| p.window.id() == id) {
+                    // An expose can fall between the edit and the editor
+                    // paint. Invalidate the old presentation even if the
+                    // next filter ends up with exactly the same labels.
+                    // Never draw the new actions with the previous mask.
+                    popup.submitted = false;
+                } else {
+                    self.tooltip.redraw(id);
+                }
             }
             return Ok(());
         }

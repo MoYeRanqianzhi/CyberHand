@@ -667,6 +667,12 @@ impl Panel {
     // Preserve the checked row or keyboard selection across remapping,
     // but still accept a click without first requiring a physical move.
     pub fn present(&mut self, popup: Popup) {
+        self.popup = Some(popup);
+        self.bind_pointer();
+    }
+
+    fn bind_pointer(&mut self) {
+        let popup = self.popup.as_ref().unwrap();
         self.pending = false;
         if (!self.rows.is_empty() || self.is_timeline()) && !crate::wayland() {
             popup.window.set_cursor(CursorIcon::Pointer);
@@ -677,7 +683,6 @@ impl Panel {
         } else if !crate::wayland() {
             popup.window.set_cursor(CursorIcon::Default);
         }
-        self.popup = Some(popup);
     }
 
     fn point(&mut self, at: [i32; 2], scale: f32) {
@@ -1089,6 +1094,40 @@ impl Panel {
         }
     }
 
+    // The thumb or the timeline switch can move without a single
+    // label changing. Use the same layout for a draw and for deciding
+    // whether the last submitted pixels still describe a new query.
+    fn gesture(&self) -> [f32; 4] {
+        let [thumb, half] = self.thumb();
+        let mode = match self.caption {
+            Caption::Timeline { all: true } => 2.,
+            Caption::Timeline { all: false } => 1.,
+            _ => 0.,
+        };
+        [self.caption.top() + self.body(), thumb, half, mode]
+    }
+
+    // Distinct model prefixes often produce exactly the same list.
+    // The editor still needs to show the new input. A stationary menu
+    // can keep its presentation only if the entire visible raster and
+    // all its decorations match. Scrolling clears the upload record,
+    // and a shrink can leave a valid but invisible suffix in it.
+    fn same_view(
+        &self,
+        frame: &crate::render::Frame,
+        size: winit::dpi::PhysicalSize<u32>,
+        contents: &Contents,
+    ) -> bool {
+        self.editable()
+            && self.motion.is_none()
+            && size.width == contents.width
+            && size.height == contents.height
+            && frame.scale == self.scale
+            && frame.info == contents.info
+            && frame.gesture == self.gesture()
+            && self.uploaded.get(..contents.mask.len()) == Some(contents.mask.as_slice())
+    }
+
     pub fn redraw(&mut self, line: &mut Line) -> Result<()> {
         self.advance(Instant::now());
         let pixel = (self.offset * self.scale).round() as u32;
@@ -1115,16 +1154,14 @@ impl Panel {
             );
         }
         let center = self.highlight();
-        let [thumb, half] = self.thumb();
-        let bottom = self.caption.top() + self.body();
+        let next_gesture = self.gesture();
         let popup = self.popup.as_mut().unwrap();
         let old_center = popup.frame.info[1];
         let gesture = popup.frame.gesture;
         let exhibit = popup.frame.exhibit;
         popup.frame.info[1] = center;
-        popup.frame.gesture = [bottom, thumb, half, 0.];
-        if let Caption::Timeline { all } = self.caption {
-            popup.frame.gesture[3] = if all { 2. } else { 1. };
+        popup.frame.gesture = next_gesture;
+        if matches!(self.caption, Caption::Timeline { .. }) {
             popup.frame.exhibit[2] = self.offset;
             popup.frame.exhibit[3] = self.rows.len() as f32;
         }
@@ -1224,6 +1261,17 @@ impl Preview {
             });
         }
         let contents = p.contents(&mut self.line, self.frame.scale, width);
+        // This shortcut belongs only to an edit of a mapped window.
+        // Expose events, failed presentations and hidden spare targets
+        // still repaint. Rebind hit testing to the new rows even when
+        // the pixels agree. An old press must never survive a filter.
+        if let Some(popup) = &p.popup
+            && popup.submitted
+            && p.same_view(&popup.frame, popup.canvas.panel_size(), &contents)
+        {
+            p.bind_pointer();
+            return Ok(());
+        }
         // No extra wakeup for cache expiry. The visible editor is already
         // animating and drops this entry on blur, occlusion or dismissal.
         let spare = self.spare_panel.take();
@@ -2071,6 +2119,43 @@ mod tests {
                 assert_eq!(input.voice_seconds(), Some(7));
             }
         }
+    }
+
+    #[test]
+    fn unchanged_pixels_never_reuse_the_previous_command_or_a_different_highlight() {
+        let controls = Controls::default();
+        let mut line = Line::new(936, 1.5);
+        let mut lower = Panel::query(&controls, Task::Idle, "new");
+        assert_eq!(lower.accept(), Some(Command::New));
+        let first = lower.contents(&mut line, 1.5, 470.);
+        let size = winit::dpi::PhysicalSize::new(first.width, first.height);
+        let mut frame = crate::render::Frame {
+            scale: 1.5,
+            info: first.info,
+            gesture: lower.gesture(),
+            ..Default::default()
+        };
+        // The list is case insensitive. Enter on a spelling that only
+        // matches after folding must still complete the literal first.
+        let mut next = Panel::query(&controls, Task::Idle, "NEW");
+        let second = next.contents(&mut line, 1.5, 470.);
+        assert!(!next.same_view(&frame, size, &second));
+        next.uploaded = first.mask;
+        next.uploaded.extend([1, 2, 3]);
+        assert!(next.same_view(&frame, size, &second));
+        assert_eq!(next.accept(), None);
+        assert_eq!(next.completion().as_deref(), Some("/new"));
+
+        let shorter = winit::dpi::PhysicalSize::new(size.width, size.height - 1);
+        assert!(!next.same_view(&frame, shorter, &second));
+        frame.gesture[1] += 1.;
+        assert!(!next.same_view(&frame, size, &second));
+        frame.gesture = lower.gesture();
+        frame.info[1] -= ROW;
+        assert!(!next.same_view(&frame, size, &second));
+        frame.info = first.info;
+        next.uploaded[0] ^= 1;
+        assert!(!next.same_view(&frame, size, &second));
     }
 
     #[test]
