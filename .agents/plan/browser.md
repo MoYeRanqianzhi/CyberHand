@@ -57,6 +57,12 @@ Windows 上 `d50adad` 至 `5dbe294` 核对三引擎两种服务端的定位器�
 
 `34f4e3d` 至 `55e073c` 实现独立测试 MCP、回环 HTTP 和 SSE、项目测试代理和技能初始化。Windows 空 PATH 已核对生成代码、保留失败现场、恢复清理、取消和跨会话拒绝。两条 HTTP 连接使用相同控制者和浏览器名各自操作页面，断开一条后另一条仍可用。七种客户端各生成两次，原有定制配置均保留。Debian 13 Xvfb Release 的 `tests/browser_mcp.py` 已通过。测试 MCP 在清理前持有运行中的测试，恢复操作需要使用原始测试身份。Windows 调试构建默认栈较小，新增异步路径要注意请求和调试嵌套。
 
+`32a4070` 至 `423010c` 实现按来源隔离的双向 TLS、HTTP/2、有限额的数据传输和解压、FormData、文件与内存上传。Windows 三引擎用本地私有 CA 核对过页面和独立请求，HTTP/2 验证了复用连接和重复响应头。WebKit 页面 POST 有过一次没有提供 Cookie 的情况，不自行补入。WebSocket 不走客户端证书路径。Debian 13 隔离环境已验证到 `378a687` 的 Release 构建和 Chromium 运行器。
+
+`b111379` 和 `c0876b3` 将脚本取消信号接到 Rust 的在途请求，HAR 按发起顺序记录并发请求，包括取消的失败项。Windows 用本地服务端观察了超时、主动中止、关闭上下文与后续请求。在单次请求等待时不能持有 Cookie 锁。服务端未收到任何响应时也要让独立和共享请求的停止生效。
+
+`9f3878e` 至 `4243838` 在三个引擎检查了 Service Worker 注册策略。Chromium 只让根连接附加上下文 Worker，页面重复附加会导致网络事件重复和提前回收。Windows 用原生协议和两种服务端验证了事件身份、控制台、WebSocket、无页面求值、HTTP 请求和路由归属、关闭等待，官方客户端反向连接也已通过。见 `tests/browser.py` 的 `check_workers` 与 `crates/computer-use/tests/browser_server.cjs`。默认资料可能存在浏览器自带的扩展 Worker，按脚本 URL 查找目标。
+
 ## 后续核验
 
 逐项比对固定版本的脚本、CLI、MCP 和测试契约。继续核对人工接管、输入释放、WebKit 外部接入、HAR、网络与浏览器测试配置。固定版本中 `--run-agents` 只在命令声明和文档出现，尚未找到 `page.perform` 的可执行对照，需要检查完整 API 和代理文档。工具数量和通道方法名不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
