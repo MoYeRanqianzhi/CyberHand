@@ -740,6 +740,71 @@ export function hook(name:string) {
     if not presets:
         return
     write("settings/browser.json", json.dumps({"presets": presets}))
+    if "chromium" in presets:
+        def browser(*args):
+            result=subprocess.run([exe,"browser","-s","fixturehost",*args],cwd=root,env=env,
+                                  capture_output=True,timeout=30)
+            assert not result.returncode,(result.stdout,result.stderr)
+            return json.loads(result.stdout)["result"]
+        endpoint=browser("launch-server","--preset=chromium")["endpoint"]
+        try:
+            # The endpoint is granted by the host, never by a project
+            # file. A mismatching endpoint must not silently run locally.
+            write("settings/browser.json",json.dumps({"presets":{**presets,"peer":{
+                "browserName":"chromium","wsEndpoint":endpoint}}}))
+            settings={"workers":1,"use":{"preset":"peer","connectOptions":{"wsEndpoint":endpoint},
+                "reuseContext":True,"viewport":{"width":640,"height":360},
+                "contextOptions":{"baseURL":origin,"locale":"de-DE","viewport":{"width":400,"height":260},
+                                  "extraHTTPHeaders":{"X-Project":"context"}}}}
+            write("connected/playwright.config.js","export default "+json.dumps(settings))
+            write("connected/peer.spec.js","""import {test,expect} from '@playwright/test'
+let previous,worker
+test("remote",async({browser,context,page,locale,viewport,reuseContext,request})=>{
+    expect((await browser.info()).transport).toBe('playwright')
+    expect(reuseContext).toBe(true)
+    worker=browser
+    previous=page
+    expect(locale).toBe("de-DE")
+    expect(viewport.width).toBe(640)
+    await page.goto("/connected")
+    expect(await page.evaluate(()=>[innerWidth,navigator.language])).toEqual([640,"de-DE"])
+    await page.evaluate(()=>localStorage.setItem("old","yes"))
+    expect((await (await request.get("/headers")).json()).header).toBe("context")
+})
+test("clean checkout",async({browser,context,page})=>{
+    expect(browser).toBe(worker)
+    expect(previous.isClosed()).toBe(true)
+    expect((await browser.info()).reusableContext).toBe(context.name)
+    expect(context.pages()).toHaveLength(1)
+    expect(page.url()).toBe("about:blank")
+    expect(await context.cookies()).toHaveLength(0)
+    await page.goto("/fresh")
+    expect(await page.evaluate(()=>localStorage.getItem("old"))).toBe(null)
+})""")
+            report=run("connected")
+            assert report["expected"]==2,report
+            settings["use"]["connectOptions"]["wsEndpoint"]="ws://127.0.0.1:1/wrong"
+            write("connected/playwright.config.js","export default "+json.dumps(settings))
+            refused=run("connected","--grep=remote",fail=True)
+            assert "must match" in json.dumps(refused),refused
+        finally:
+            browser("server-close")
+        print("Test worker endpoint grant, context settings, reuse and storage isolation passed.")
+        write("options/playwright.config.js","export default "+json.dumps({"use":{
+            "preset":"chromium","contextOptions":{"baseURL":origin,"recordHar":{"path":"capture.har"}},
+            "launchOptions":{"headless":True},"reuseContext":True}}))
+        write("options/record.spec.js","""import {test,expect} from '@playwright/test'
+test('context-only option',async({page,headless,baseURL,serviceWorkers})=>{
+    expect(headless).toBe(true)
+    expect(serviceWorkers).toBe('allow')
+    await page.goto('/recorded')
+    expect(page.url()).toBe(baseURL+'/recorded')
+})""")
+        assert run("options")["expected"]==1
+        entries=json.loads((root/"options/capture.har").read_bytes())["log"]["entries"]
+        assert any(e["request"]["url"]==origin+"/recorded" for e in entries),entries
+        print("Nested context options and per-test HAR output passed.")
+
     write("chunks/playwright.config.js", "export default " + json.dumps({
         "workers": 3, "projects": [{"name": key, "use": {"browserName": key, "preset": key}}
                                    for key in presets]}))

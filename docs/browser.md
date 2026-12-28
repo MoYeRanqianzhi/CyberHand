@@ -683,6 +683,10 @@ export default defineConfig({
 
 首个参数解构声明所需的夹具。只用 `request` 的测试无需安装浏览器。浏览器由 Worker 共享，`context`、`page` 和独立的 `request` 随用例释放。用 `test.extend()` 定义夹具，`await use(value)` 前面准备资源，后面释放资源。依赖按逆序释放。可在 `beforeAll` 和 `afterAll` 中使用 Worker 夹具。项目可以用 `dependencies` 指定前置项目，用 `teardown` 指定清理项目。
 
+设置 `use.connectOptions` 会让 `browser`、`context`、`page` 夹具使用已有的 Playwright 服务端。先在宿主的浏览器预设中配置 `wsEndpoint` 和需要的 `wsHeaders`，在测试配置里用 `use: {preset: "peer", connectOptions: {timeout: 10000}}` 引用它。也可在 `connectOptions` 传入相同的 `wsEndpoint`。测试文件不能自行授予连接权限或覆盖握手头。地址不匹配或连接失败时用例会报错。
+
+`use.contextOptions` 可传入 `recordHar` 等上下文设置。直接设置的 `use.viewport`、`use.locale` 等同名选项优先。使用 `use.reuseContext: true` 可让同一 Worker 的用例通过复用接口申请上下文。兼容的配置可从空白页开始，旧句柄失效。CyberHand 本机为每次申请分配新的存储分区，只有支持按连接隔离的服务端才会复用底层上下文。开启录像时，每个用例使用独立上下文。
+
 在配置中用 `webServer` 管理本地服务。顶层服务在全局准备之前启动，项目服务在准备之后启动、在清理回调之前停止。项目选择包含依赖和清理项目。可以传一个对象或数组。单个对象只指定 `port` 时，默认 `baseURL` 为 `http://localhost:<port>`，显式的 `use.baseURL` 优先。
 
 ```ts

@@ -8,7 +8,8 @@ function __chFixtures(api,signal){
         "deviceScaleFactor","extraHTTPHeaders","forcedColors","geolocation","hasTouch","httpCredentials",
         "ignoreHTTPSErrors","isMobile","javaScriptEnabled","locale","locateOnlyVisible","offline","permissions","proxy",
         "reducedMotion","screen","serviceWorkers","storageState","strictSelectors","timezoneId","userAgent","viewport"]
-    const workerOptions=["browserName","defaultBrowserType","headless","channel","launchOptions","connectOptions","preset"]
+    const workerOptions=["browserName","defaultBrowserType","headless","channel","launchOptions","connectOptions","preset","reuseContext"]
+    const requestOptions=["baseURL","extraHTTPHeaders","httpCredentials","ignoreHTTPSErrors","proxy","storageState","userAgent","clientCertificates"]
     function dependencies(fn){
         if(!params.has(fn))params.set(fn,signal({event:"dependencies",source:String(fn)}))
         return params.get(fn)
@@ -35,7 +36,13 @@ function __chFixtures(api,signal){
         const tests=new Map(),teardown=[]
         const {config,project,parallelIndex,workerIndex}=info
         const workerInfo={config,project,parallelIndex,workerIndex}
-        const options=Object.assign({},project.use,...item.groups.map(g=>g.use))
+        const options={...project.use}
+        for(const group of item.groups)for(const [name,entry] of describe(group.use)){
+            // An undefined option resets a group override. A fixture
+            // function must still be able to ask for its prior value.
+            if(typeof entry.value!=="function")
+                options[name]=entry.value===undefined?project.use[name]:entry.value
+        }
         function capture(value,name){
             const {mode,...settings}=typeof value==="string"?{mode:value}:value
             const {retry}=info
@@ -61,7 +68,7 @@ function __chFixtures(api,signal){
             info.attachments.push({name,path,contentType})
         }
         const watched=new Set(),traced=new Set()
-        let contexts=0
+        let contexts=0,reused
         async function tracing(owner,value,prefix){
             if(traced.has(owner))return
             const trace=capture(value,"trace")
@@ -101,7 +108,11 @@ function __chFixtures(api,signal){
         }
         const defaults={browserName:options.defaultBrowserType??"chromium",defaultBrowserType:"chromium",
             headless:true,launchOptions:{},contextOptions:{},actionTimeout:0,navigationTimeout:0,testIdAttribute:"data-testid",
-            trace:"off",video:"off",screenshot:"off"}
+            trace:"off",video:"off",screenshot:"off",reuseContext:false,
+            acceptDownloads:true,bypassCSP:false,colorScheme:"light",contrast:"no-preference",forcedColors:"none",
+            hasTouch:false,ignoreHTTPSErrors:false,isMobile:false,javaScriptEnabled:true,locale:"en-US",
+            locateOnlyVisible:false,offline:false,reducedMotion:"no-preference",serviceWorkers:"allow",
+            strictSelectors:false,viewport:{width:1280,height:720}}
         function registrations(definitions){
             const map=new Map()
             function add(name,entry,worker){
@@ -183,30 +194,54 @@ function __chFixtures(api,signal){
                     const launch=await resolve(workerOptions)
                     const type=api[launch.browserName]
                     if(!type?.launch)throw new Error("Unknown browser "+launch.browserName)
-                    const browser=await type.launch({...launch.launchOptions,headless:launch.headless,
-                        channel:launch.channel??launch.launchOptions.channel,preset:launch.preset??launch.launchOptions.preset})
+                    // Connecting uses the same Rust endpoint grant as a
+                    // standalone script. Never launch a local substitute
+                    // after a refused or failed connection.
+                    const remote=launch.connectOptions
+                    if(remote!==undefined && (!remote || typeof remote!=="object" || Array.isArray(remote)))
+                        throw new TypeError("Expected connectOptions object")
+                    const browser=remote===undefined
+                        ?await type.launch({...launch.launchOptions,headless:launch.headless,channel:launch.channel,
+                            preset:launch.preset??launch.launchOptions.preset})
+                        :await type.connect({...remote,preset:launch.preset??remote.preset})
                     dispose.push(async()=>{if(browser.isConnected())await browser.close()})
                     return browser
                 }
                 if(name==="context"||name==="request"){
-                    const fields=name==="request"?["baseURL","extraHTTPHeaders","httpCredentials","ignoreHTTPSErrors","proxy","storageState","userAgent","clientCertificates"]:optionNames
-                    const settings={...read(fields,await get("contextOptions")),...read(fields,await resolve(fields))}
+                    const contextOptions=await get("contextOptions")
+                    if(!contextOptions || typeof contextOptions!=="object" || Array.isArray(contextOptions))
+                        throw new TypeError("Expected contextOptions object")
+                    // Pass through context-only settings such as recordHar
+                    // without sending them to the independent HTTP client.
+                    // Implicit fixture defaults must not override a preset.
+                    const fields=name==="request"?requestOptions:optionNames
+                    const explicit=fields.filter(k=>options[k]!==undefined || !map.get(k).entry.builtin)
+                    const settings={...contextOptions,...read(explicit,await resolve(explicit))}
                     if(name==="request"){
-                        const client=await api.request.newContext(settings)
+                        const client=await api.request.newContext(read(requestOptions,settings))
                         dispose.push(()=>client.dispose())
                         await tracing(client,await get("trace"),"api-")
                         return client
                     }
                     const browser=await get("browser")
-                    const video=capture(await get("video"),"video")
+                    const policy=await get("video")
+                    const video=capture(policy,"video")
                     const screenshot=capture(await get("screenshot"),"screenshot")
-                    if(video)settings.recordVideo={size:video.settings.size}
-                    const context=await browser.newContext(settings)
+                    if(video)settings.recordVideo={size:video.settings.size,fps:video.settings.fps,
+                        showActions:video.settings.show?.actions}
+                    // Reuse is per connection. A recording policy needs
+                    // fresh video ownership even on a non-recorded retry.
+                    const reuse=await get("reuseContext")
+                    if(typeof reuse!=="boolean")throw new TypeError("Expected boolean reuseContext")
+                    const checkout=reuse && (policy.mode??policy)==="off" && !settings.recordVideo
+                    const context=checkout?await browser.newContextForReuse(settings):await browser.newContext(settings)
+                    if(checkout)reused=context
                     const movies=new Set()
                     if(video)context.on("page",page=>{if(page.video())movies.add(page.video())})
                     dispose.push(async()=>{
                         if(video)for(const page of context.pages())if(page.video())movies.add(page.video())
-                        await context.close()
+                        if(checkout)await context.release()
+                        else await context.close()
                         if(video?.keep()){
                             let n=0
                             for(const movie of movies)
@@ -229,10 +264,19 @@ function __chFixtures(api,signal){
                     api.selectors.setTestIdAttribute(await get("testIdAttribute"))
                     return context
                 }
-                if(name==="page")return (await get("context")).newPage()
-                if(name==="locateOnlyVisible"||name==="strictSelectors")
-                    return options[name]??(await get("contextOptions"))[name]??false
-                return options[name]===undefined?defaults[name]:options[name]
+                if(name==="page"){
+                    const context=await get("context")
+                    if(context===reused && context.pages().length)return context.pages()[0]
+                    return context.newPage()
+                }
+                if(options[name]!==undefined)return options[name]
+                if(name==="headless" || name==="channel")return (await get("launchOptions"))[name]??defaults[name]
+                if(optionNames.includes(name)){
+                    const value=(await get("contextOptions"))[name]
+                    // A null viewport explicitly requests the system size.
+                    if(value!==undefined)return value
+                }
+                return defaults[name]
             }
             const promise=start()
             cache.set(entry,promise)
