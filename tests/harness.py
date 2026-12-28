@@ -38,12 +38,12 @@ MARGINS = [(12, 60, True), (37, 33, True), (311, 19, True), (585, 87, True),
            (611, 60, True), (114, 104, True), (311, 60, False)]
 
 
-def until(predicate, message, timeout=12):
+def until(predicate, message, timeout=12, *, interval=.002):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if result := predicate():
             return result
-        time.sleep(.002)
+        time.sleep(interval)
     raise TimeoutError(message)
 
 
@@ -749,7 +749,7 @@ def exercise_pipeline(control, pending, pid):
         before_mib=before["rss_mib"], after_mib=after["rss_mib"])
 
 
-def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
+def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, expect_reuse):
     root = Path(env["CYBERHAND_HOME"])
     settings = root / "app.jsonc"
     # No enabled flag means no connections, even across a restart.
@@ -1191,6 +1191,41 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     assert control("messages", message_id)["message"] == original
     until(restored, "submission kept focus")
     wake()
+    if isinstance(desk, Xvfb):
+        # Measure the real CLI, input guards and X server replies together.
+        # Each edit changes the row count in this fixed local catalog. Do
+        # not use an elapsed sleep as evidence that a query was handled.
+        opened, filtered = [], []
+        changed = 0
+        editor = desk.foreground()
+        before = resources(proc.pid)
+        for _ in range(samples):
+            for token, height in [("/", 432), ("n", 330), ("e", 160), ("w", 92),
+                                  ("backspace", 160), ("w", 92)]:
+                start = time.perf_counter_ns()
+                gesture("press", token)
+                hwnd = until(lambda: desk.commands(proc.pid, height),
+                             f"missing picker after {token} at {height} DIPs", interval=.0004)
+                ms = (time.perf_counter_ns() - start) / 1e6
+                if token == "/":
+                    original_picker = hwnd
+                    opened.append(ms)
+                else:
+                    changed += hwnd != original_picker
+                    filtered.append(ms)
+                assert desk.foreground() == editor
+                time.sleep(.06)
+            gesture("press", "esc")
+            until(lambda: not desk.commands(proc.pid, 92), "Esc left /new visible")
+        assert pin() == first and focused()
+        log(command_edits=len(filtered), changed_window=changed,
+            open_p50_ms=round(statistics.median(opened), 3),
+            open_p95_ms=round(sorted(opened)[math.ceil(.95 * len(opened)) - 1], 3),
+            filter_p50_ms=round(statistics.median(filtered), 3),
+            filter_p95_ms=round(sorted(filtered)[math.ceil(.95 * len(filtered)) - 1], 3),
+            start=before, end=resources(proc.pid))
+        if expect_reuse:
+            assert not changed, "filtering recreated the picker"
     second = switch("/new")
     assert second != first, "no fresh pinned session"
     for command, sid in [("/resume", first), ("/pin", second)]:
@@ -2219,12 +2254,16 @@ def main():
     parser.add_argument("app", type=Path)
     parser.add_argument("--samples", type=int, default=12)
     parser.add_argument("--idle", type=float, default=5)
+    parser.add_argument("--expect-reuse", action="store_true",
+                        help="require a stable picker window ID while filtering on Xvfb")
     parser.add_argument("--virtual-mic", action="store_true",
                         help="exercise a private PulseAudio source named cyberhand_test_mic on Xvfb")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--xvfb", action="store_true")
     mode.add_argument("--interactive", action="store_true")
     args = parser.parse_args()
+    if args.expect_reuse and not args.xvfb:
+        parser.error("--expect-reuse requires --xvfb")
     if not __debug__ or args.samples < 1 or not math.isfinite(args.idle) or args.idle < 0:
         parser.error("enable assertions, use positive samples and a non-negative idle interval")
     if args.virtual_mic and (not args.xvfb or os.getenv("PULSE_SOURCE") != "cyberhand_test_mic"
@@ -2255,7 +2294,7 @@ def main():
             driver = environment(home)
             with service(cli, driver), connection(cli, driver) as send, ExitStack() as cleanup:
                 exercise(args.app.resolve(strict=True), env, server, desk, send,
-                         args.samples, args.idle, cleanup, args.virtual_mic)
+                         args.samples, args.idle, cleanup, args.virtual_mic, args.expect_reuse)
         finally:
             server.shutdown()
             worker.join()
