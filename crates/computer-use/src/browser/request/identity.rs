@@ -92,16 +92,25 @@ impl Certificates {
                 password.is_none_or(|v| v.len() <= 4096),
                 "client certificate passphrase too long"
             );
-            let (chain, key) = if item.get("pfx").is_some() {
+            let identity = if item.get("pfx").is_some() {
                 ensure!(
                     item.get("cert").is_none() && item.get("key").is_none(),
                     "choose PFX or cert and key"
                 );
-                archive(&read("pfx")?, password.unwrap_or_default())?
-            } else {
+                Some(archive(&read("pfx")?, password.unwrap_or_default())?)
+            } else if item.get("cert").is_some() || item.get("key").is_some() {
                 let cert = read("cert")?;
                 let key = read("key")?;
-                (certificates(cert)?, private_key(key, password)?)
+                Some((certificates(cert)?, private_key(key, password)?))
+            } else {
+                // A test server may use a private trust root without
+                // requesting a client identity. Never silently fall back
+                // to anonymous TLS for an incomplete identity.
+                ensure!(
+                    item.get("ca").is_some() && password.is_none(),
+                    "expected a private CA, a certificate and key, or a PFX identity"
+                );
+                None
             };
             // Give each origin a distinct session cache as well as its
             // own key. TLS resumption is otherwise scoped by hostname and
@@ -118,9 +127,12 @@ impl Certificates {
             } else {
                 builder.with_webpki_roots()
             };
-            let mut cfg = builder
-                .with_client_auth_cert(chain, key)
-                .context("invalid or mismatched client certificate and private key")?;
+            let mut cfg = match identity {
+                Some((chain, key)) => builder
+                    .with_client_auth_cert(chain, key)
+                    .context("invalid or mismatched client certificate and private key")?,
+                None => builder.with_no_client_auth(),
+            };
             cfg.alpn_protocols = super::connection::destination_protocols();
             configs.insert(name, Arc::new(cfg));
         }

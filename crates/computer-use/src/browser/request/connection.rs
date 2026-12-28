@@ -497,11 +497,12 @@ mod tests {
     /// connector, including certificate verification and socket reuse.
     #[tokio::test]
     async fn tls_peer_and_timings_follow_the_selected_socket() {
-        check_tls(false).await;
-        check_tls(true).await;
+        check_tls(false, false).await;
+        check_tls(false, true).await;
+        check_tls(true, true).await;
     }
 
-    async fn check_tls(tunnel: bool) {
+    async fn check_tls(tunnel: bool, mutual: bool) {
         let keys = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
         params.distinguished_name = rcgen::DistinguishedName::new();
@@ -548,13 +549,12 @@ mod tests {
             "https://localhost:{}",
             if tunnel { 443 } else { address.port() }
         );
-        let identities = super::super::identity::Certificates::parse(&json!([{
-            "origin":origin,
-            "cert":STANDARD.encode(&client_der),
-            "key":STANDARD.encode(identity.key_pair.serialize_der()),
-            "ca":STANDARD.encode(cert.der())
-        }]))
-        .unwrap();
+        let mut entry = json!({"origin":origin,"ca":STANDARD.encode(cert.der())});
+        if mutual {
+            entry["cert"] = json!(STANDARD.encode(&client_der));
+            entry["key"] = json!(STANDARD.encode(identity.key_pair.serialize_der()));
+        }
+        let identities = super::super::identity::Certificates::parse(&json!([entry])).unwrap();
         let other = format!(
             "https://localhost:{}",
             if tunnel { address.port() } else { 443 }
@@ -610,8 +610,8 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    io.get_ref().conn.peer_certificates().unwrap(),
-                    std::slice::from_ref(&client_der)
+                    io.get_ref().conn.peer_certificates(),
+                    mutual.then(|| std::slice::from_ref(&client_der))
                 );
                 io.get_mut()
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")

@@ -517,6 +517,10 @@ impl Browser {
         initialize: bool,
     ) -> Result<()> {
         ensure!(ctx.is_object(), "expected context settings");
+        ensure!(
+            ctx["ignoreHTTPSErrors"] != true,
+            "native browser contexts require HTTPS verification. Set clientCertificates with an exact origin and its trusted CA"
+        );
         // Attached default profiles grant control over selected pages
         // only. A new tab there needs its own registration, even after
         // the profile's initial storage state has been applied.

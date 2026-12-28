@@ -441,9 +441,10 @@ pub(super) fn destination(raw: &str, options: &Value) -> Result<(Url, Method)> {
 
 impl ApiRequestContext {
     /// Create an independent client. Inline clientCertificates entries
-    /// contain an exact HTTPS origin and base64 cert/key or pfx bytes.
-    /// An optional base64 ca bundle limits trust for that origin. No
-    /// option causes the embedded library to open a private file.
+    /// contain an exact HTTPS origin with a base64 cert/key pair, PFX,
+    /// a private CA bundle, or both an identity and its trusted roots.
+    /// Trust is scoped to that origin and hostnames are always checked.
+    /// No option causes the embedded library to open a private file.
     pub fn new(mut options: Value) -> Result<Self> {
         let identities = options
             .as_object_mut()

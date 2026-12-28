@@ -1293,6 +1293,8 @@ try {
 }
 ```
 
+只需验证测试站点的自签名证书或私有 CA 时，可以单独指定 `{origin: "https://localhost:8443", caPath: "certs/test-root.pem"}`。此时客户端不发送身份证书，其他端口、主机与代理不会继承该信任。原生浏览器上下文和 Rust 请求端保留 HTTPS 证书验证，不接受 `ignoreHTTPSErrors: true`。
+
 可使用 PEM、DER 或单身份的 `pfxPath`。加密的 PKCS#8 和 PFX 通过 `passphrase` 解锁。使用现代 PBES2 和 PBKDF2 的密钥，旧式 PFX 需先转换。对应的内联字段 `cert`、`key`、`pfx`、`ca` 可传 `Uint8Array` 或 base64 字符串，PEM 也可传文本。每组最多 16 个来源，编码后的证书和密钥合计最多 1 MiB。可选的 `caPath` 或 `ca` 仅替换该来源信任的服务端根证书，始终校验主机名。Rust 中用 `ApiRequestContext::create` 异步导入或用 `new` 同步导入，均传 base64 数据。
 
 本机页面会在用户路由和 HAR 处理后通过 Rust 发出匹配的 HTTPS 请求，单次响应正文最多 16 MiB。此路径不接管 WebSocket 或浏览器证书选择窗口。WebKit 的请求事件可能缺少由网络进程补充的 Cookie。此时不会自行补入浏览器未提供的凭据。需要共享 Cookie 的 API 调用可使用 `context.request`。
