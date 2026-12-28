@@ -19,7 +19,7 @@
 
 现有入口覆盖启动、设备预设、定位、输入、存储、下载、框架、专用 Worker、页面回调、HTTP 和 WebSocket 路由、API 请求、代理、HAR、录制回放、分段和实时追踪、断点、审阅与批注。三引擎可录制上下文视频和实时帧。Chromium 和 Firefox 支持 WebMCP 工具调用，Chromium 另有工具更新通知、虚拟认证器、CDP 会话和 JS/CSS 覆盖率。跨导航保留样式表时，需要在旧渲染器消失前收集实际使用的规则。跨进程导航可能丢失脚本执行次数。
 
-`27800a3` 接入 JS/TS 测试运行器，见 `tests/browser_test.py`。Linux 隔离 Xvfb 的 Release 三引擎运行器、MCP 已通过。项目配置、模块导入、报告扩展、全局钩子、调试和快照更新仍要按参考契约逐项核对。
+测试入口见 `tests/browser_test.py`。Linux 隔离 Xvfb 的 Release 三引擎运行器、MCP 已通过早期基线。Windows 上 `e02f247` 至 `4fdf89b` 已验证 JS/TS 相对模块、夹具和钩子、重试隔离、源位置映射、五种快照更新模式、路径模板和内联补丁。用空 PATH 运行测试程序，验收补丁时另用 Git。全局准备回调由原解释器挂起保留。内联 ARIA 字符串更新要在异步读页面前固定原始调用位置，读完后调用栈可能已经丢失。
 
 `c624d8a` 至 `a0317e9` 实现 Rust Playwright 通道服务器及 CLI、脚本、Harness、MCP 入口。每个连接拥有独立的对象表、上下文和输入，绑定共享范围以原生上下文 ID 为准。Windows 使用官方 JS 客户端作为对端实测了三引擎独立连接及管道、WebSocket 共享、API 请求。测试入口为 `crates/computer-use/tests/browser_server.rs`。Windows WebKit 偶发首次可信鼠标移动回执超过四秒，后续按下和释放耗时很短，原因待查。互通测试单独使用较长的默认超时，并单测显式短超时和可信点击次数。
 
@@ -35,6 +35,10 @@ Linux 隔离 Xvfb 上的 Release CLI、MCP、审阅、`tests/harness.py` 已通�
 
 Windows 三引擎已经验证了 Playwright 通道服务端的录制、单步调试和连接隔离，双向 Chromium CDP、性能追踪和 JS/CSS 覆盖率也已接入。客户端按上下文订阅输入，按标签和运行管理录制，远程首次创建命名上下文继承预设。官方服务端不提供填充值敏感标志，回放须传入所有未标记的文本。见 `tests/browser.py` 的 `check_channel_inputs` 和 `crates/computer-use/tests/browser_server.rs`。
 
+Windows `4608da8` 至 `34bc58b` 补了控制台辅助、私有录制面板、远端调试、原始响应头、重定向、HAR 导航、请求日志、上下文复用、句柄读取和下载流。HAR 重定向和复用在三引擎的原生、CyberHand 服务端、官方服务端共九种组合验证过。官方服务端的复用槽可能属于整个浏览器，客户端只在明确声明按连接隔离的端点申请复用，否则分配私有上下文。
+
+`4a79adb` 增加按连接选择独立请求的 `browser.request.newContext()`。对照版本的官方浏览器服务端设置了 `denyLaunch`，禁止 `Playwright.newRequest`。保留拒绝结果，不能改成本机请求。全局 `request.newContext()` 始终使用本机。两种服务端在 Windows 的 Chromium 上核对过，见 `tests/browser.py` 的 `check_independent_requests`。远程句柄不得延长宿主连接生命。
+
 ## 后续核验
 
-逐项比对固定版本的脚本、CLI、MCP 和测试契约。反向连接的回调、路由、下载、录制、追踪、断言和 API 请求已有互通测试。继续核对人工接管、输入释放、录制器界面、控制台 API 和调试器远端事件。继续核对 HTTP 客户端、WebKit 接入、Trace Viewer 内容、HAR 分段和测试运行器。工具数量不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
+逐项比对固定版本的脚本、CLI、MCP 和测试契约。继续核对反向原生断言、人工接管、输入释放、WebKit 外部接入、Trace Viewer、HAR 及测试运行器中的配置、报告器、过滤、调试和 UI。工具数量和通道方法名不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
