@@ -4,21 +4,24 @@
 use super::{Locator, Page};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use tokio::time::sleep;
+use uuid::Uuid;
 
 #[derive(Default)]
 pub(super) struct Input {
     // A published tab has one native input state. Its controller keeps
     // the sequence until the final up, including while waiting for an
     // acknowledgement. A second channel cannot complete that sequence.
-    owner: Option<String>,
+    owner: Option<(String, Option<Uuid>)>,
     active: usize,
     x: f64,
     y: f64,
     buttons: u8,
     modifiers: u8,
-    keys: HashMap<String, Value>,
+    // Physical code, then the matching key-up message. Reverse
+    // insertion order releases a chord before its modifiers.
+    keys: Vec<(String, Value)>,
 }
 
 fn modifier(key: &str) -> u8 {
@@ -181,7 +184,7 @@ struct Release<'p, 'b> {
     actions: Vec<(&'static str, Value)>,
 }
 
-struct Sequence<'p, 'b>(&'p Page<'b>);
+pub(super) struct Sequence<'p, 'b>(&'p Page<'b>);
 
 impl Drop for Sequence<'_, '_> {
     fn drop(&mut self) {
@@ -193,6 +196,48 @@ impl Drop for Sequence<'_, '_> {
 }
 
 impl Input {
+    // Run cleanup can only retire its own held keys. A human handoff
+    // can release the entire controller's input on the one chosen tab.
+    pub(super) fn release(
+        &mut self,
+        session: &str,
+        controller: &str,
+        script_only: bool,
+        run: Option<Uuid>,
+        effects: &mut Vec<super::events::Effect>,
+    ) {
+        let Some((id, owner)) = &self.owner else {
+            return;
+        };
+        if id != controller || (script_only && owner.is_none()) || (run.is_some() && *owner != run)
+        {
+            return;
+        }
+        for (bit, button) in [
+            (1, "left"),
+            (2, "right"),
+            (4, "middle"),
+            (8, "back"),
+            (16, "forward"),
+        ] {
+            if self.buttons & bit != 0 {
+                self.buttons &= !bit;
+                effects.push((session.to_owned(),"Input.dispatchMouseEvent",json!({"type":"mouseReleased","button":button,"x":self.x,"y":self.y,"buttons":self.buttons,"modifiers":self.modifiers})));
+            }
+        }
+        while let Some((_, mut event)) = self.keys.pop() {
+            self.modifiers = self.held_modifiers();
+            event["modifiers"] = json!(self.modifiers);
+            effects.push((session.to_owned(), "Input.dispatchKeyEvent", event));
+        }
+        self.retire();
+    }
+    fn held_modifiers(&self) -> u8 {
+        self.keys
+            .iter()
+            .fold(0, |mask, (code, _)| mask | modifier(code))
+    }
+
     fn retire(&mut self) {
         if self.active == 0 && self.keys.is_empty() && self.buttons == 0 {
             self.owner = None;
@@ -414,8 +459,8 @@ impl Page<'_> {
                         ensure!(
                             t.input
                                 .owner
-                                .as_deref()
-                                .is_none_or(|id| id == self.browser.id()),
+                                .as_ref()
+                                .is_none_or(|(id,run)| id == self.browser.id() && *run==self.run),
                             "another controller has an active input sequence on this page"
                         );
                         Ok(edit(&mut t.input))
@@ -426,9 +471,10 @@ impl Page<'_> {
 
     // Nested actions such as drag and move share the same owner. The
     // release guards drop before this guard on error or cancellation.
-    fn sequence(&self) -> Result<Sequence<'_, '_>> {
+    pub(super) fn sequence(&self) -> Result<Sequence<'_, '_>> {
         self.input(|i| {
-            i.owner.get_or_insert_with(|| self.browser.id().to_owned());
+            i.owner
+                .get_or_insert_with(|| (self.browser.id().to_owned(), self.run));
             i.active += 1;
         })?;
         Ok(Sequence(self))
@@ -483,15 +529,32 @@ impl Page<'_> {
 
     pub async fn key(&self, key: &str, down: bool) -> Result<()> {
         let _input = self.sequence()?;
-        let (old, repeating) = self.input(|i| (i.modifiers, i.keys.contains_key(key)))?;
+        let old = self.input(|i| i.modifiers)?;
+        let up = key_data(key, false, old)?;
+        // Aliases such as Shift and ShiftLeft refer to one physical key.
+        // Releasing just the left Shift leaves a held right Shift active.
+        let code = up["code"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key)
+            .to_owned();
+        let (repeating, remaining, total) = self.input(|i| {
+            let held = i.keys.iter().any(|(k, _)| k == &code);
+            let rest = i
+                .keys
+                .iter()
+                .filter(|(k, _)| k != &code)
+                .fold(0, |m, (k, _)| m | modifier(k));
+            (held, rest, i.keys.len())
+        })?;
+        ensure!(!down || repeating || total < 32, "too many held inputs");
         let new = if down {
-            old | modifier(key)
+            old | modifier(&code)
         } else {
-            old & !modifier(key)
+            remaining
         };
         let mut event = key_data(key, down, new)?;
         event["autoRepeat"] = json!(down && repeating);
-        let up = key_data(key, false, old)?;
         let mut guard = Release {
             page: self,
             actions: vec![],
@@ -502,10 +565,10 @@ impl Page<'_> {
         self.inject("Input.dispatchKeyEvent", event).await?;
         self.input(|i| {
             i.modifiers = new;
-            if down {
-                i.keys.insert(key.to_string(), up);
-            } else {
-                i.keys.remove(key);
+            if down && !repeating {
+                i.keys.push((code, up));
+            } else if !down {
+                i.keys.retain(|(k, _)| k != &code);
             }
         })?;
         guard.actions.clear();
@@ -618,7 +681,7 @@ impl Page<'_> {
             page: self,
             actions: vec![],
         };
-        if down {
+        if down && old & mask == 0 {
             guard.actions.push(("Input.dispatchMouseEvent",json!({"type":"mouseReleased","x":x,"y":y,"button":button,"buttons":old,"clickCount":count,"modifiers":modifiers})));
         }
         self.inject("Input.dispatchMouseEvent", event).await?;
@@ -850,18 +913,14 @@ impl Page<'_> {
     /// Clear any individually held buttons and keys left by a sequence of
     /// explicit down calls, e.g. when a program is cancelled between calls.
     pub fn release_input(&self) {
-        let _=self.input(|state|{
-            for (_,event) in state.keys.drain() {
-                self.browser.wire.release(&self.top,"Input.dispatchKeyEvent",event);
+        let mut effects = Vec::new();
+        self.browser.wire.state(|s| {
+            if let Some(target) = s.targets.iter_mut().find(|t| t.session == self.top) {
+                target
+                    .input
+                    .release(&self.top, self.browser.id(), false, None, &mut effects);
             }
-            for (bit,button) in [(1,"left"),(2,"right"),(4,"middle"),(8,"back"),(16,"forward")] {
-                if state.buttons&bit!=0 {
-                    state.buttons&=!bit;
-                    self.browser.wire.release(&self.top,"Input.dispatchMouseEvent",json!({"type":"mouseReleased","button":button,"x":state.x,"y":state.y,"buttons":state.buttons}));
-                }
-            }
-            state.modifiers=0;
-            state.retire();
         });
+        self.browser.wire.release_all(effects);
     }
 }

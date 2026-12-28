@@ -1010,12 +1010,17 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
 struct Fixture {
     session: String,
     instance: String,
-    run: std::cell::Cell<Option<uuid::Uuid>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Gateway {
     fixture: Option<Fixture>,
+    // Each in-flight tool owns its cleanup identity. The shared pool
+    // outlives that tool and can also contain a paused test worker.
+    run: std::cell::Cell<Option<uuid::Uuid>>,
+    // Direct mouse down/up calls span tool invocations. Keep a stable
+    // owner for that input, distinct from any paused fixture script.
+    direct_input: uuid::Uuid,
     review_stdio: bool,
     pool: Pool,
     home: PathBuf,
@@ -1039,6 +1044,8 @@ impl Gateway {
             review_stdio: options.browser_review_stdio,
             pool: Pool::default(),
             fixture: None,
+            run: Default::default(),
+            direct_input: uuid::Uuid::new_v4(),
             home,
             root,
             preset: options.browser_preset,
@@ -1080,11 +1087,7 @@ impl Gateway {
         Ok(Self {
             pool: pool.clone(),
             root: Some(root),
-            fixture: Some(Fixture {
-                session,
-                instance,
-                run: Default::default(),
-            }),
+            fixture: Some(Fixture { session, instance }),
             ..Self::new(home, Options::default())?
         })
     }
@@ -1093,31 +1096,15 @@ impl Gateway {
         self.pool.shutdown().await;
     }
     pub async fn release(&self, owner: &Controller) {
+        let run = Some(self.run.get().unwrap_or(self.direct_input));
         if let Some(test) = &self.fixture {
-            if let Some(run) = test.run.take() {
-                self.pool.release_run(owner, &test.session, Some(run)).await;
-            } else {
-                // A cancelled direct input can leave keys or buttons
-                // down. Preserve all callbacks belonging to the fixture.
-                let slot = self
-                    .pool
-                    .0
-                    .borrow()
-                    .get(&(owner.key.clone(), test.session.clone()))
-                    .cloned();
-                if let Some(slot) = slot
-                    && let Some(instance) = slot.state.lock().await.as_mut()
-                    && instance.browser.id() == test.instance
-                    && !instance.human_control()
-                {
-                    for page in instance.browser.tabs() {
-                        instance.browser.release_input(&page.id);
-                    }
-                }
-            }
+            self.pool.release_run(owner, &test.session, run).await;
         } else {
-            self.pool.release_all(owner).await;
+            self.pool.release_sessions(owner, run).await;
         }
+        // A cancellation during cleanup can re-enter release. Keep the
+        // exact scope until every asynchronous release has completed.
+        self.run.set(None);
     }
     pub async fn reap(&self) {
         self.pool.reap().await;
@@ -1159,6 +1146,9 @@ impl Gateway {
             .as_str()
             .context("expected browser action")?
             .to_owned();
+        if cyberhand_computer_use::browser::uses_input(&action) {
+            p["_script"] = json!(self.run.get().unwrap_or(self.direct_input).to_string());
+        }
         if let Some(test) = &self.fixture {
             super::ipc::test::check_action(&action, Access::Tool)?;
             ensure!(
@@ -1268,6 +1258,7 @@ impl Gateway {
             0,
             p["filename"].as_str(),
         )?;
+        self.run.set(Some(script.browser_run));
         let mut last = json!({});
         let mut calls = 0;
         loop {
@@ -1279,17 +1270,6 @@ impl Gateway {
                 }
                 Event::Call(mut call) => {
                     calls += 1;
-                    if let Some(test) = &self.fixture
-                        && test.run.get().is_none()
-                    {
-                        // Rust stamps the site. Never release the suspended
-                        // worker's callbacks while retiring this short script.
-                        test.run.set(Some(uuid::Uuid::parse_str(
-                            call.args["_site"]["run"]
-                                .as_str()
-                                .context("missing browser script identity")?,
-                        )?));
-                    }
                     if call.args.get("session").is_none() {
                         for key in ["session", "browserId"] {
                             if let Some(value) = p.get(key)
@@ -1338,7 +1318,9 @@ impl Gateway {
         }
         if matches!(name, "run" | "run_code_unsafe") {
             let output = self.script(owner, p).await;
-            self.release(owner).await;
+            if self.run.get().is_some() {
+                self.release(owner).await;
+            }
             return output;
         }
         if name == "wait_for" {

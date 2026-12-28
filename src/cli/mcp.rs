@@ -645,6 +645,9 @@ async fn execute(
             Box::pin(tests.unwrap().call(&owner, &name, args, &call.cancel)).await
         }
         Work::Browser { owner, name, args } => {
+            // The browser pool is shared. Cancellation only consumes
+            // the identity assigned to this invocation's interpreter.
+            let gateway = gateway.clone();
             let result = tokio::select! {
                 biased;
                 _ = call.cancel.cancelled() => None,

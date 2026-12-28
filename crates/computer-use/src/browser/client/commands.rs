@@ -402,6 +402,9 @@ impl PlaywrightBrowser {
             .context("expected a command")?
             .remove("_isolatedSelector");
         let action = text(&p, "action")?;
+        let _input = crate::browser::actions::uses_input(action)
+            .then(|| self.reserve_input(&tab, &p))
+            .transpose()?;
         let result = match action {
             name if p["contextWide"] == true && p["worker"].is_string() => {
                 let id = text(&p, "worker")?;

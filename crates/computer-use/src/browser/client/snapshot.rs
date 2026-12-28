@@ -266,12 +266,25 @@ impl PlaywrightBrowser {
 impl PlaywrightPage<'_> {
     /// Identity of the top document as last committed on this connection.
     pub fn document_id(&self) -> Result<String> {
-        self.browser.rpc.state(|s| {
-            let page = s.guid(&self.id, "Page")?;
-            s.frame(s.main(page)?)?
-                .loader_id
-                .context("no document for this page")
-        })
+        self.browser.rpc.state(|s| Self::document(s, &self.id))
+    }
+
+    fn document(s: &State, id: &str) -> Result<String> {
+        let page = s.guid(id, "Page")?;
+        s.frame(s.main(page)?)?
+            .loader_id
+            .context("no document for this page")
+    }
+
+    /// Observe this page's current document while a command is in flight.
+    /// The observer cannot issue commands or keep the connection alive.
+    pub fn observe_document(&self) -> impl Fn() -> Result<String> + use<> {
+        let rpc = self.browser.rpc.child();
+        let id = self.id.clone();
+        move || {
+            ensure!(rpc.connected(), "Playwright connection closed");
+            rpc.state(|s| Self::document(s, &id))
+        }
     }
 
     /// Capture a CSS-pixel preview or frozen annotation. A diagnostic

@@ -58,6 +58,7 @@ mod webmcp;
 mod wire;
 
 pub use actions::ReviewFrame;
+pub use actions::uses_input;
 use anyhow::{Context, Result, bail, ensure};
 pub use aria::{AriaMode, AriaOptions};
 pub use callbacks::ScriptCommands;
@@ -865,6 +866,23 @@ impl Page<'_> {
     /// A new loader invalidates input prepared from the previous view.
     pub fn document_id(&self) -> Result<String> {
         self.attached(|t| t.loader.clone().unwrap_or_else(|| self.session.clone()))
+    }
+
+    /// Read the current document while an operation borrows the browser.
+    /// The observer cannot issue commands or prolong the connection.
+    /// It stays pinned to this attachment even if selection changes.
+    pub fn observe_document(&self) -> impl Fn() -> Result<String> + use<> {
+        let wire = self.browser.wire.downgrade();
+        let session = self.session.clone();
+        let id = self.id.clone();
+        move || {
+            wire.upgrade().context("browser closed")?.state(|s| {
+                s.find(&session)
+                    .filter(|t| t.info.id == id && s.disconnected.is_none())
+                    .map(|t| t.loader.clone().unwrap_or_else(|| session.clone()))
+                    .context("browser tab closed or authorization revoked")
+            })
+        }
     }
 
     fn attached<T>(&self, read: impl FnOnce(&events::Target) -> T) -> Result<T> {

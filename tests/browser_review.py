@@ -83,6 +83,73 @@ def check(binary, root, origin):
             time.sleep(.07)
         raise AssertionError((expression,ui("eval","document.body.innerText"),ui("page-errors")))
 
+    def input_lease(prefix,view):
+        """Observe DOM events while the command channel is occupied."""
+        def run(*args):
+            return cli(*prefix,*args)["result"]
+
+        run("eval","window.ups=[];onkeyup=e=>ups.push(e.key);window.done=false")
+        first=start(*prefix,"run-code","""async page=>{
+            await page.keyboard.down("Shift")
+            await page.evaluate(()=>window.holding=true)
+            await page.waitForFunction(()=>window.done,undefined,{timeout:15000})
+            return await page.evaluate(()=>window.ups)
+        }""")
+        try:
+            until=time.monotonic()+10
+            while not run("eval","!!window.holding"):
+                assert first.poll() is None and time.monotonic()<until
+                time.sleep(.04)
+            second=run("run-code","""async page=>{
+                let denied=0
+                try{await page.keyboard.up("Shift")}catch{denied++}
+                try{await page.mouse.down()}catch{denied++}
+                return [denied,await page.evaluate(()=>window.ups)]
+            }""")
+            assert second==[2,[]],second
+        finally:
+            run("eval","window.done=true")
+            assert result(first)["result"]==[]
+        assert run("eval","ups")==["Shift"]
+        run("keydown","Control")
+        assert run("run-code","async page=>await page.title()")=="Local only"
+        assert run("eval","ups")==["Shift"]
+        run("keyup","Control")
+        assert run("eval","ups")==["Shift","Control"]
+
+        # Wait for the page itself to observe the first down. A fixed
+        # sleep can take control before a slow test machine starts input.
+        for event,command in [
+            ("keydown",["press","Shift","--delay=8000"]),
+            ("mousedown",["run-code",'''async page=>{
+                await page.locator("button").dblclick({delay:8000})
+            }''']),
+        ]:
+            marker="/pressed-"+uuid.uuid4().hex
+            run("eval",f"""window.ups=[];window.presses=0;
+                window.addEventListener("keydown",e=>{{if(e.key==="F2")window.humanAlt=e.altKey}})
+                window.on{event}=e=>{{if(!e.key || e.key==="Shift"){{presses++;fetch("{marker}")}}}};true""")
+            task=start(*prefix,*command)
+            until=time.monotonic()+6
+            while marker not in Page.visits:
+                assert task.poll() is None and time.monotonic()<until,(command,task.poll())
+                time.sleep(.01)
+            before=time.monotonic()
+            view("take",409,document="stale")
+            assert task.poll() is None
+            assert view("take")["controlled"]
+            view("keydown",key="Alt")
+            result(task,fail=True)
+            assert time.monotonic()-before<4
+            view("press",key="F2")
+            view("release")
+            # Script cleanup must not lift the human's key. Each press
+            # is balanced once, even if a continuation is already queued.
+            expected=["Shift","F2","Alt"] if event=="keydown" else ["F2","Alt"]
+            observed=run("eval",f"window.on{event}=null;[presses,ups,humanAlt]")
+            assert observed==[1,expected,True],(prefix,event,observed)
+        print("Run input ownership and live interruption passed for",prefix or "native.")
+
     def annotation(*options,session=None):
         selection=["-s",session] if session else []
         proc=start(*selection,"show","--annotate","--no-open",*options)
@@ -125,6 +192,7 @@ def check(binary, root, origin):
         live("eval",409,code="1+1")
         live("goto",409,url="javascript:alert(1)")
         cli("eval","1",fail=True)
+        cli("run-code","async page=>await browser.close()",fail=True)
         assert cli("eval","1",owner="other")["result"]==1
         assert cli("-s","parallel","eval","2")["result"]==2
         live("mousedown",x=30,y=16,button="left")
@@ -137,6 +205,8 @@ def check(binary, root, origin):
         live("take",409)
         tab["document"]=live("frame")["document"]
         print("Only the selected controller, browser, document and viewer can send input.")
+
+        input_lease([],live)
 
         # A remote session must enforce the same lease and document
         # identity, while a sibling client can keep using its own page.
@@ -152,6 +222,7 @@ def check(binary, root, origin):
         image=inspect("frame")
         assert base64.b64decode(image["base64"]).startswith(b"\xff\xd8")
         target["document"]=image["document"]
+        input_lease(["-s","relay"],inspect)
         remote("eval","window.keys=[];onkeyup=e=>keys.push(e.key);true")
         inspect("take")
         inspect("mousedown",x=30,y=16,button="left")

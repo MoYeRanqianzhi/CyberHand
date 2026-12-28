@@ -143,6 +143,7 @@ struct Instance {
 struct SessionSlot {
     state: Mutex<Option<Instance>>,
     publication: RefCell<std::rc::Weak<server::Binding>>,
+    input: RefCell<std::rc::Weak<review::ActiveInput>>,
 }
 type Slot = Rc<SessionSlot>;
 type Entries = BTreeMap<(String, String), Slot>;
@@ -188,7 +189,15 @@ impl Instance {
 
 impl Pool {
     pub async fn release_all(&self, owner: &Controller) {
-        self.2.borrow_mut().retain(|(id, _), _| id != &owner.key);
+        self.release_sessions(owner, None).await
+    }
+
+    // No final browser command is required. An interrupted script may
+    // have registrations in several sessions or only an API request.
+    async fn release_sessions(&self, owner: &Controller, run: Option<uuid::Uuid>) {
+        self.2
+            .borrow_mut()
+            .retain(|(id, key), _| id != &owner.key || run.is_some_and(|run| run != *key));
         let names: Vec<_> = self
             .0
             .borrow()
@@ -197,7 +206,7 @@ impl Pool {
             .map(|(_, name)| name.clone())
             .collect();
         for name in names {
-            self.release(owner, &name).await;
+            self.release_run(owner, &name, run).await;
         }
     }
 
@@ -210,9 +219,6 @@ impl Pool {
             }
         }))
         .await;
-    }
-    pub async fn release(&self, owner: &Controller, name: &str) {
-        self.release_run(owner, name, None).await
     }
 
     pub async fn release_run(&self, owner: &Controller, name: &str, run: Option<uuid::Uuid>) {
@@ -240,13 +246,17 @@ impl Pool {
             instance.debugger.release(run);
             let controlled = instance.human_control();
             match &instance.browser {
-                Session::Native(browser) => {
-                    instance.scripts.release(browser, run);
-                    if !controlled {
-                        browser.release_input();
-                    }
-                }
+                Session::Native(browser) => instance.scripts.release(browser, run),
                 Session::Playwright(browser) => browser.release(run).await,
+            }
+            // Only retiring the complete controller can release a
+            // direct input. A script may finish while the dashboard
+            // owns this page or a different run has a key held.
+            if run.is_none() && !controlled {
+                match &instance.browser {
+                    Session::Native(browser) => browser.release_input(),
+                    Session::Playwright(browser) => browser.release_input(),
+                }
             }
         }
     }
@@ -363,6 +373,13 @@ impl Pool {
     }
 
     pub async fn close(&self, controller: &Controller) -> Result<()> {
+        self.close_sessions(controller, false).await
+    }
+
+    // A script can close its other sessions, but must leave any live
+    // handoff intact. Explicit operator and host shutdown still retire
+    // the complete controller, including its review windows.
+    async fn close_sessions(&self, controller: &Controller, protect_handoff: bool) -> Result<()> {
         let owned: Vec<_> = self
             .0
             .borrow()
@@ -373,6 +390,10 @@ impl Pool {
         let mut issue = None;
         for slot in owned {
             let mut guard = slot.state.lock().await;
+            if protect_handoff && guard.as_mut().is_some_and(Instance::human_control) {
+                issue = Some(anyhow::anyhow!("skipped browser under human control"));
+                continue;
+            }
             if let Some(instance) = guard.take()
                 && let Err(e) = instance.browser.close().await
             {
@@ -505,7 +526,7 @@ impl Pool {
             return Box::pin(self.kill_owned(owner, &p)).await;
         }
         if action == "close-all" {
-            self.close(owner).await?;
+            self.close_sessions(owner, access != Access::Direct).await?;
             return Ok(json!({"closed":true}));
         }
         if let Some(binding) = p.get("binding")
@@ -722,14 +743,9 @@ impl Pool {
         ensure!(
             matches!(
                 action.as_str(),
-                "info"
-                    | "tab-list"
-                    | "debug-status"
-                    | "close"
-                    | "detach"
-                    | "server-status"
-                    | "unbind"
-            ) || !entry.human_control(),
+                "info" | "tab-list" | "debug-status" | "server-status" | "unbind"
+            ) || (access == Access::Direct && matches!(action.as_str(), "close" | "detach"))
+                || !entry.human_control(),
             "browser is under human control. Release it in the dashboard before continuing"
         );
         if matches!(
@@ -932,10 +948,16 @@ impl Pool {
                 &entry.browser.context_id(Some(context))?,
             );
         }
+        let input = if cyberhand_computer_use::browser::uses_input(&action) {
+            Some(review::ActiveInput::begin(&slot, &entry.browser, &tab)?)
+        } else {
+            None
+        };
         let mut stop = entry.registration.stopped.clone();
         let response = tokio::select! {
             biased;
             _=stop.wait_for(|v|*v)=>Err(anyhow::anyhow!("browser stopped by user")),
+            _=review::ActiveInput::interrupted(input.as_deref())=>Err(anyhow::anyhow!("input interrupted by human control. Check the page before retrying")),
             value=async{
                 if scoped_api {Box::pin(self.scoped_api(owner,entry,&p)).await}
                 else if action=="api-fetch" || p["apiTracing"]==true {Box::pin(self.browser_api(owner,entry,&mut p)).await}

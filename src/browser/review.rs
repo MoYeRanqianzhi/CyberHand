@@ -38,6 +38,41 @@ use uuid::Uuid;
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const HANDOFF: Duration = Duration::from_secs(10);
 
+// A direct command can hold the session lock throughout a long press.
+// Publish only a weak cancellation handle until its future is dropped.
+// Check the live document without waiting behind that same command.
+// Suspended script actions drop this handle when yielding the lock.
+pub(super) struct ActiveInput {
+    browser: String,
+    tab: String,
+    document: Box<dyn Fn() -> Result<String>>,
+    stop: Notify,
+}
+
+impl ActiveInput {
+    pub(super) fn begin(slot: &Slot, browser: &super::Session, tab: &str) -> Result<Rc<Self>> {
+        let document: Box<dyn Fn() -> Result<String>> = match browser {
+            super::Session::Native(b) => Box::new(b.page(Some(tab))?.observe_document()),
+            super::Session::Playwright(b) => Box::new(b.page(Some(tab))?.observe_document()),
+        };
+        let input = Rc::new(Self {
+            browser: browser.id().to_owned(),
+            tab: tab.to_owned(),
+            document,
+            stop: Notify::new(),
+        });
+        slot.input.replace(Rc::downgrade(&input));
+        Ok(input)
+    }
+
+    pub(super) async fn interrupted(input: Option<&Self>) {
+        match input {
+            Some(input) => input.stop.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 /// An input lease belongs to a specific viewer window and tab. Closing a
 /// window or losing its connection releases every held key and button.
 pub(super) struct Control {
@@ -654,13 +689,24 @@ impl Site {
             .get(&(self.owner.key.clone(), name.to_owned()))
             .cloned()
             .context("unknown session")?;
+        let viewer = Uuid::parse_str(field(p, "viewer")?)?;
+        if action == "take"
+            && let Some(input) = slot.input.borrow().upgrade()
+            && input.browser == id
+            && input.tab == tab
+        {
+            ensure!(
+                field(p, "document")? == (input.document)()?,
+                "document changed. Wait for the new preview"
+            );
+            input.stop.notify_one();
+        }
         let mut guard = slot.state.lock().await;
         let entry = guard.as_mut().context("session closed")?;
         ensure!(
             id == entry.browser.id() && entry.browser.connected(),
             "browser was closed or replaced"
         );
-        let viewer = Uuid::parse_str(field(p, "viewer")?)?;
         let taken = entry.human_control();
         let owned = entry.control.as_ref().is_some_and(|c| {
             c.window.ptr_eq(&Rc::downgrade(&self.window)) && c.viewer == viewer && c.tab == tab
@@ -726,11 +772,18 @@ impl Site {
                 if entry.browser.is_bound() {
                     entry.stop_binding().await?;
                 }
+                // A cooperative operation may already be between
+                // pointer down and up. Retire its future first so a
+                // later resume cannot finish a gesture after takeover.
+                match &entry.browser {
+                    super::Session::Native(browser) => entry.scripts.interrupt_input(browser, tab),
+                    super::Session::Playwright(browser) => browser.interrupt_input(tab).await?,
+                }
+                entry.browser.release_input(tab);
                 ensure!(
                     field(p, "document")? == entry.browser.document_id(tab)?,
                     "document changed during handoff"
                 );
-                entry.browser.release_input(tab);
                 let until = Instant::now() + HANDOFF;
                 entry.debugger.manual(true);
                 entry.control = Some(Control {

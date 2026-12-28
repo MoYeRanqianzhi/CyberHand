@@ -39,6 +39,7 @@ enum Job {
     },
     Release {
         owner: Controller,
+        run: Option<Uuid>,
         close: bool,
         done: Option<oneshot::Sender<()>>,
     },
@@ -327,6 +328,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let _ = self.service.submit(Job::Release {
             owner: self.owner.clone(),
+            run: None,
             close: self.ephemeral,
             done: None,
         });
@@ -349,9 +351,16 @@ impl Client {
         }))
     }
     pub async fn release(&self, close: bool) {
+        self.finish(None, close).await;
+    }
+    pub async fn release_script(&self, run: Uuid) {
+        self.finish(Some(run), false).await;
+    }
+    async fn finish(&self, run: Option<Uuid>, close: bool) {
         let (done, wait) = oneshot::channel();
         let _ = self.0.service.submit(Job::Release {
             owner: self.0.owner.clone(),
+            run,
             close,
             done: Some(done),
         });
@@ -462,21 +471,26 @@ async fn serve(service: std::sync::Weak<Service>, mut rx: mpsc::UnboundedReceive
                             directory.review_finished(&id,result.is_err());
                         }
                         Job::Stop{owner,session,id}=>{
-                            let _=pool.call(Path::new(""),&owner,Access::Tool,json!({"action":"close","session":session,"browserId":id})).await;
+                            // Only the operator can issue this pinned stop,
+                            // including while the dashboard owns the tab.
+                            let _=pool.call(Path::new(""),&owner,Access::Direct,json!({"action":"close","session":session,"browserId":id})).await;
                         }
                         Job::Call{owner,home,request,upload,mut reply,permit}=>{
                             let _slot=permit;
                             let session=super::session_name(&request).map(String::from).ok();
+                            // A dropped reply cancels just this script,
+                            // even when its last command was read-only.
+                            let run=request["_site"]["run"].as_str().or_else(||request["_script"].as_str()).and_then(|key|Uuid::parse_str(key).ok());
                             let result=tokio::select!{
                                 biased;
                                 _=reply.closed()=>None,
                                 result=pool.transfer(&home,&owner,Access::HostTool,request,upload)=>Some(result)
                             };
                             if let Some(result)=result && reply.send(result).is_ok(){return}
-                            if let Some(name)=session{pool.release(&owner,&name).await;}
+                            if let Some(name)=session{pool.release_run(&owner,&name,run).await;}
                         }
-                        Job::Release{owner,close,done}=>{
-                            pool.release_all(&owner).await;
+                        Job::Release{owner,run,close,done}=>{
+                            pool.release_sessions(&owner,run).await;
                             if close{let _=pool.close(&owner).await;}
                             if let Some(done)=done{let _=done.send(());}
                         }

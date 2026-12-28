@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 pub(super) struct Pending {
     run: Uuid,
+    input_tab: Option<String>,
     frame: Option<Uuid>,
     prompt: Option<(String, u64)>,
     cooperative: bool,
@@ -507,6 +508,8 @@ impl PlaywrightBrowser {
             };
             Pending {
                 run,
+                input_tab: crate::browser::actions::uses_input(action)
+                    .then(|| p["tab"].as_str().unwrap_or(&self.selected).to_owned()),
                 frame: None,
                 prompt,
                 cooperative,
@@ -733,6 +736,24 @@ impl PlaywrightBrowser {
         })?;
         result["identifier"] = json!(local);
         Ok(result)
+    }
+
+    /// Cancel each suspended input on one tab before human takeover.
+    /// Dropping the command requests cancellation from the peer. A
+    /// pending video frame must still be acknowledged to resume capture.
+    pub async fn interrupt_input(&self, tab: &str) -> Result<()> {
+        let mut frames = Vec::new();
+        self.pending.lock().unwrap().retain(|_, p| {
+            if p.input_tab.as_deref() != Some(tab) {
+                return true;
+            }
+            frames.extend(p.frame);
+            false
+        });
+        for frame in frames {
+            self.resume_frame(frame).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn release_callbacks(&self, run: Option<Uuid>) {

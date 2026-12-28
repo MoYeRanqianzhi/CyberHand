@@ -373,14 +373,24 @@ impl Budget {
                 if args["action"] == "tracing-start" && args["sources"] == true {
                     args["_source"] = json!(source.text);
                 }
-                if args["action"].as_str().is_some_and(|v| {
-                    v.starts_with("api-")
-                        || v.starts_with("handle-")
-                        || v.starts_with("cdp-")
-                        || v.starts_with("debugger-")
-                        || v.starts_with("tracing-")
-                        || v.starts_with("video-")
-                }) || args["apiTracing"] == true
+                let input = args["action"]
+                    .as_str()
+                    .is_some_and(cyberhand_computer_use::browser::uses_input);
+                if args.as_object_mut().unwrap().remove("_yieldInput") == Some(Value::Bool(true))
+                    && input
+                {
+                    args["_cooperative"] = Value::Bool(true);
+                }
+                if input
+                    || args["action"].as_str().is_some_and(|v| {
+                        v.starts_with("api-")
+                            || v.starts_with("handle-")
+                            || v.starts_with("cdp-")
+                            || v.starts_with("debugger-")
+                            || v.starts_with("tracing-")
+                            || v.starts_with("video-")
+                    })
+                    || args["apiTracing"] == true
                     || args["_handles"] == true
                     || args["_callbacks"] == true
                     || args["_cdp"] == true
@@ -388,11 +398,7 @@ impl Budget {
                     || matches!(
                         args["action"].as_str(),
                         Some(
-                            "keydown"
-                                | "keyup"
-                                | "mousedown"
-                                | "mouseup"
-                                | "route-answer"
+                            "route-answer"
                                 | "binding-answer"
                                 | "expose-binding"
                                 | "route-websocket"
@@ -536,6 +542,9 @@ impl Budget {
 }
 
 pub(crate) struct Script {
+    // The host needs this identity even if cancellation drops the
+    // interpreter before its first browser reply.
+    pub browser_run: uuid::Uuid,
     rx: mpsc::Receiver<Call>,
     running: Pin<Box<dyn Future<Output = Result<Value>>>>,
 }
@@ -599,8 +608,9 @@ impl Script {
             "args exceed 128 KiB"
         );
         let (tx, rx) = mpsc::channel(PENDING * 2);
+        let browser_run = uuid::Uuid::new_v4();
         let budget = Arc::new(Budget {
-            browser_run: uuid::Uuid::new_v4(),
+            browser_run,
             sources,
             ..Budget::default()
         });
@@ -823,7 +833,11 @@ impl Script {
             );
             Ok(value)
         });
-        Ok(Self { rx, running })
+        Ok(Self {
+            browser_run,
+            rx,
+            running,
+        })
     }
 
     /// Dropping this future between polls leaves the interpreter intact.

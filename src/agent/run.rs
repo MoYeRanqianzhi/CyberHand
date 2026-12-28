@@ -177,6 +177,7 @@ impl Host {
             delivery: Default::default(),
             releases: Vec::new(),
         });
+        let browser_run = script.browser_run;
         let (running, handle) = abortable(run.drive(self, script));
         let _registration = registry.script(&id, handle);
         let result = running.await;
@@ -184,7 +185,7 @@ impl Host {
         // an exception and an abandoned promise all release the same jobs.
         let abandoned = !run.children.is_empty();
         run.cancel(None).await;
-        self.browser.release(false).await;
+        self.browser.release_script(browser_run).await;
         self.script_context.as_mut().unwrap().drain().await;
         let recorded = run.flush(self);
         let (executed, partial) = self.script_context.take().unwrap().delivery.get();

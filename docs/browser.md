@@ -950,6 +950,10 @@ Harness 的 `/tasks` 支持继续、单步和停止。命令行用 `chh tasks` �
 
 `ch browser show` 在新的临时浏览器里打开当前 CLI 控制者的会话网格。指定 `-s work` 可锁定这次打开的实例。同名会话重开后，旧面板无法操作新实例。选择卡片和标签，点击画面即可接管键鼠。按 Escape 或切出窗口释放。接管期间该实例会拒绝自动操作，建议先用「Pause next」在下一次脚本调用前暂停。释放后可在面板上单步或继续。
 
+接管会中断当前标签上正在执行或暂停的键鼠操作，松开自动化按住的键和按钮。已送达网页的事件仍然有效，松开鼠标也可能触发点击，重试前先查看页面。页面跳转后要等预览刷新才能接管。
+
+同一标签上，按下和松开应由同一次 `run` 完成。脚本退出会释放自己按住的键和按钮。其他脚本仍可读取页面，但在按键或拖动结束前不能向该标签发送输入。直接 CLI 的 `keydown` 和 `keyup` 可以分两条命令执行。
+
 ```sh
 ch browser --controller review -s work show
 ch browser --controller review -s work show --annotate --filename=feedback.png

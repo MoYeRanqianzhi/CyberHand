@@ -5,10 +5,38 @@ use super::{PlaywrightBrowser, PlaywrightPage, transport::Release};
 use crate::browser::{actions::text, callbacks::run_id};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use uuid::Uuid;
 
-pub(super) struct Held {
+// A cooperative channel call can yield before the down event has a
+// reply. Reserve the tab during that interval as well as while holding
+// an acknowledged key or button. Different tabs remain independent.
+#[derive(Default)]
+pub(super) struct Input {
+    active: HashMap<String, (Option<Uuid>, usize)>,
+    held: Vec<Held>,
+}
+pub(super) struct Sequence {
+    input: Arc<Mutex<Input>>,
+    tab: String,
+}
+impl Drop for Sequence {
+    fn drop(&mut self) {
+        let mut input = self.input.lock().unwrap();
+        if let Some((_, count)) = input.active.get_mut(&self.tab) {
+            *count -= 1;
+            if *count == 0 {
+                input.active.remove(&self.tab);
+            }
+        }
+    }
+}
+
+struct Held {
     tab: String,
     owner: Option<Uuid>,
     key: String,
@@ -17,15 +45,34 @@ pub(super) struct Held {
 }
 
 impl PlaywrightBrowser {
+    pub(super) fn reserve_input(&self, tab: &str, p: &Value) -> Result<Sequence> {
+        let run = p.get("_script").map(|_| run_id(p)).transpose()?;
+        let mut input = self.input.lock().unwrap();
+        ensure!(
+            input
+                .held
+                .iter()
+                .all(|held| held.tab != tab || held.owner == run)
+                && input.active.get(tab).is_none_or(|(owner, _)| *owner == run),
+            "another controller has an active input sequence on this page"
+        );
+        input.active.entry(tab.to_owned()).or_insert((run, 0)).1 += 1;
+        Ok(Sequence {
+            input: Arc::clone(&self.input),
+            tab: tab.to_owned(),
+        })
+    }
+
     /// Release every key and button held by this browser connection.
     pub fn release_input(&self) {
-        self.input.lock().unwrap().clear()
+        self.input.lock().unwrap().held.clear()
     }
 
     pub(super) fn release_owned_input(&self, run: Option<Uuid>) {
         self.input
             .lock()
             .unwrap()
+            .held
             .retain(|held| held.owner.is_none() || run.is_some_and(|id| held.owner != Some(id)))
     }
 
@@ -59,14 +106,10 @@ impl PlaywrightBrowser {
         };
         let same = |item: &Held| item.tab == tab && item.keyboard == keyboard && item.key == key;
         let repeat = {
-            let mut held = self.input.lock().unwrap();
+            let held = &mut self.input.lock().unwrap().held;
             self.rpc
                 .state(|s| held.retain(|item| s.guid(&item.tab, "Page").is_ok()));
             let current = held.iter().find(|item| same(item));
-            ensure!(
-                current.is_none_or(|item| item.owner == owner),
-                "input is held by another controller"
-            );
             ensure!(
                 !down || current.is_some() || held.len() < 32,
                 "too many held inputs"
@@ -82,7 +125,7 @@ impl PlaywrightBrowser {
         };
         self.call(page, if down { press } else { release }, args, limit)
             .await?;
-        let mut held = self.input.lock().unwrap();
+        let held = &mut self.input.lock().unwrap().held;
         if let Some(release) = guard {
             held.push(Held {
                 tab,
@@ -104,6 +147,7 @@ impl PlaywrightPage<'_> {
             .input
             .lock()
             .unwrap()
+            .held
             .retain(|item| item.tab != self.id)
     }
 }

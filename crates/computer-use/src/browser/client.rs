@@ -73,7 +73,7 @@ impl Default for ConnectOptions {
 /// two connections share pages. Dropping it disconnects only this client.
 pub struct PlaywrightBrowser {
     rpc: Rpc,
-    input: std::sync::Arc<std::sync::Mutex<Vec<input::Held>>>,
+    input: std::sync::Arc<std::sync::Mutex<input::Input>>,
     pending: std::sync::Mutex<BTreeMap<Uuid, callbacks::Pending>>,
     id: String,
     root: String,

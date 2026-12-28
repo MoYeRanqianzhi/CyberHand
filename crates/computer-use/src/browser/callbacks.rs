@@ -40,6 +40,7 @@ impl Browser {
 
 struct Pending {
     run: Uuid,
+    input_tab: Option<String>,
     // Aborting one raw protocol call cannot retire sibling sessions,
     // routes or locators owned by the same script.
     cdp: bool,
@@ -68,6 +69,25 @@ pub struct ScriptCommands {
 }
 
 impl ScriptCommands {
+    /// Cancel pending gestures before returning one page to a person.
+    /// Dropping the future releases a half-finished click or chord.
+    /// Evaluations, network requests and sibling pages keep their waits.
+    pub fn interrupt_input(&mut self, browser: &Browser, tab: &str) {
+        self.pending.retain(|_, work| {
+            if work.browser != browser.id() || work.input_tab.as_deref() != Some(tab) {
+                return true;
+            }
+            if let Some(frame) = work.frame {
+                browser.wire.state(|s| {
+                    for t in &mut s.targets {
+                        t.frame_done(frame)
+                    }
+                });
+            }
+            false
+        });
+    }
+
     /// Stop all suspended actions for the specified run, or all scripts
     /// if the entire controller is being retired. Leave static rules alone.
     pub fn release(&mut self, browser: &Browser, run: Option<Uuid>) {
@@ -94,6 +114,8 @@ impl ScriptCommands {
             s.hars.release(run);
             cleanup.extend(s.targets.iter_mut().flat_map(|t| {
                 let mut effects = t.routes.release(&t.session, run);
+                t.input
+                    .release(&t.session, browser.id(), true, run, &mut effects);
                 if t.dialog_owner
                     .is_some_and(|owner| run.is_none_or(|id| id == owner))
                     && let Some(dialog) = &t.dialog
@@ -218,6 +240,8 @@ impl ScriptCommands {
             view.locator_checks = checks.clone();
             Pending {
                 run,
+                input_tab: super::actions::uses_input(action)
+                    .then(|| p["tab"].as_str().unwrap_or(&browser.selected).to_owned()),
                 cdp: action == "cdp-send",
                 yielded: false,
                 dialogs: (p["_dialogs"] == true).then(|| {

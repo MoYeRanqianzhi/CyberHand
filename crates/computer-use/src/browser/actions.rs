@@ -41,6 +41,42 @@ pub(super) fn duration(p: &Value) -> Duration {
     Duration::from_millis(p["timeout"].as_u64().unwrap_or(30_000).min(300_000))
 }
 
+/// Whether a browser command uses the page's input sequence. Hosts
+/// should stamp these actions with the script identity, including DOM
+/// preparation that can focus or scroll a target before the first down.
+pub fn uses_input(action: &str) -> bool {
+    matches!(
+        action,
+        "click"
+            | "dblclick"
+            | "tap"
+            | "hover"
+            | "check"
+            | "uncheck"
+            | "fill"
+            | "clear"
+            | "fill-form"
+            | "focus"
+            | "blur"
+            | "dispatch"
+            | "drag"
+            | "drop"
+            | "select"
+            | "select-text"
+            | "upload"
+            | "scroll"
+            | "press"
+            | "keydown"
+            | "keyup"
+            | "type"
+            | "insert-text"
+            | "mousedown"
+            | "mouseup"
+            | "mousemove"
+            | "mousewheel"
+    )
+}
+
 impl Browser {
     /// Add an observation delay after input and navigation commands
     /// sent through [Self::execute]. Internal waits, dialog replies and
@@ -53,42 +89,9 @@ impl Browser {
     /// instance and tab alongside the result. An explicit ID always wins
     /// over selection and a stale explicit ID never falls back to it.
     pub async fn execute(&mut self, request: Value) -> Result<Value> {
-        let pause = matches!(
-            request["action"].as_str(),
-            Some(
-                "goto"
-                    | "go-back"
-                    | "go-forward"
-                    | "reload"
-                    | "click"
-                    | "dblclick"
-                    | "tap"
-                    | "hover"
-                    | "check"
-                    | "uncheck"
-                    | "fill"
-                    | "clear"
-                    | "fill-form"
-                    | "focus"
-                    | "blur"
-                    | "dispatch"
-                    | "drag"
-                    | "drop"
-                    | "select"
-                    | "select-text"
-                    | "upload"
-                    | "scroll"
-                    | "press"
-                    | "keydown"
-                    | "keyup"
-                    | "type"
-                    | "insert-text"
-                    | "mousedown"
-                    | "mouseup"
-                    | "mousemove"
-                    | "mousewheel"
-            )
-        );
+        let pause = request["action"].as_str().is_some_and(|action| {
+            uses_input(action) || matches!(action, "goto" | "go-back" | "go-forward" | "reload")
+        });
         if !self.inspectors.is_empty() && (request["_inspector"] == true || pause) {
             Box::pin(self.inspector_before(&request)).await?;
         }
@@ -459,6 +462,7 @@ impl Page<'_> {
         p: &mut Value,
         trace: Option<&super::trace::Action>,
     ) -> Result<Value> {
+        let _input = uses_input(action).then(|| self.sequence()).transpose()?;
         let until = p["waitUntil"].as_str().unwrap_or("load");
         let has_target = p
             .get("target")

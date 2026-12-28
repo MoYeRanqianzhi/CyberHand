@@ -170,7 +170,9 @@ function __browserAPI(host,delay=__chDelay) {
             if(dialog._answer)await dialog._answer
         }
         async function send(action, params = {}, overlays, signal, debuggerEvents) {
-            const options = {...params, action, _realms:true}
+            // This bridge resumes suspended gestures. A raw tools.browser
+            // invocation has no continuation loop and needs one final reply.
+            const options = {...params, action, _realms:true, _yieldInput:true}
             withEngines(options)
             if(debuggerEvents){
                 options._cooperative=true
