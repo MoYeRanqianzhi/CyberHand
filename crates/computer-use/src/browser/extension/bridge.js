@@ -80,7 +80,12 @@ async function release(lease, pause = false) {
   if (!pause || lease.client.closed) {
     owners.delete(lease.tab)
     lease.client.tabs.delete(lease.tab)
-    if (lease.grouped) await chrome.tabs.ungroup(lease.tab).catch(() => {})
+    if (lease.grouped!==undefined) {
+      const current = await chrome.tabs.get(lease.tab).catch(()=>null)
+      if (current?.groupId===lease.grouped) await chrome.tabs.ungroup(lease.tab).catch(() => {})
+      if (![...lease.client.tabs.values()].some(row=>row.grouped===lease.grouped))
+        for (const [key,id] of lease.client.groups) if (id===lease.grouped) lease.client.groups.delete(key)
+    }
   }
   lease.releasing = false
   await chrome.action.setBadgeText({tabId:lease.tab,text:pause ? "Ⅱ" : ""}).catch(() => {})
@@ -119,7 +124,7 @@ async function claim(client, tab) {
       const id = await chrome.tabs.group(known === undefined ? {tabIds:[tab.id]} : {tabIds:[tab.id],groupId:known})
       client.groups.set(key,id)
       lease.grouped = id
-      await chrome.tabGroups.update(id,{title:client.label,color:client.color})
+      await chrome.tabGroups.update(id,{title:client.title,color:client.color})
     }
     refresh()
     return lease
@@ -162,6 +167,34 @@ async function dispatch(client, {sessionId,method,params:p = {}}) {
   return result || {}
 }
 
+// A title is only a hint on the approval screen. Never select tabs on
+// the user's behalf, and do not offer a group if even one member is in
+// use or out of scope. Query the browser again when consent arrives.
+async function previous(params) {
+  const title = params.get("tabGroupTitle")
+  if (!title || params.get("resumeSession")!=="true" || params.get("tabGroup")==="false") return
+  const matches = (await chrome.tabGroups.query({color:"grey"})).filter(group => group.title===title)
+  if (matches.length!==1) return
+  const group = matches[0]
+  const tabs = await chrome.tabs.query({groupId:group.id})
+  if (!tabs.length || tabs.some(tab=>owners.has(tab.id) || !web(tab.pendingUrl || tab.url))) return
+  return {id:group.id,window:group.windowId,tabs:tabs.map(tab=>tab.id)}
+}
+
+// Only a group that is still entirely managed by this connection can
+// become a grey candidate. A tab moved by the user remains where it is.
+async function park(client, id) {
+  const group = await chrome.tabGroups.get(id)
+  if (group.title!==client.title || group.color!==client.color) return
+  const tabs = await chrome.tabs.query({groupId:id})
+  if (!tabs.length || tabs.some(tab=>client.tabs.get(tab.id)?.grouped!==id)) return
+  await chrome.tabGroups.update(id,{color:"grey"})
+  for (const tab of tabs) {
+    const lease = client.tabs.get(tab.id)
+    if (lease) lease.grouped = undefined
+  }
+}
+
 async function disconnect(client, remote = false) {
   if (client.closed) return
   client.closed = true
@@ -169,6 +202,8 @@ async function disconnect(client, remote = false) {
   clearInterval(client.heartbeat)
   client.socket?.close()
   const leases = [...client.tabs.values()]
+  if (remote && client.resume && !client.closeTabs)
+    await Promise.all([...client.groups.values()].map(id=>park(client,id).catch(()=>{})))
   await Promise.all(leases.map(async lease => {
     if (remote && client.closeTabs && owners.get(lease.tab)===lease && lease.session)
       await chrome.tabs.remove(lease.tab).catch(()=>{})
@@ -177,7 +212,7 @@ async function disconnect(client, remote = false) {
   refresh()
 }
 
-async function approve(params, {tabs,grants}) {
+async function approve(params, {tabs,grants,group}) {
   const relay = new URL(params.get("mcpRelayUrl"))
   if (relay.protocol!=="ws:" || relay.hostname!=="127.0.0.1" || !relay.port ||
       relay.username || relay.password || relay.search || relay.hash ||
@@ -187,7 +222,12 @@ async function approve(params, {tabs,grants}) {
   const code = relay.port+" · "+relay.pathname.slice(-8)
   const label = String(JSON.parse(params.get("client")).name).slice(0,160)
   const color = params.get("tabGroupColor")
-  const client = {id,label,code,tabs:new Map(),groups:new Map(),grants:new Set(grants),
+  const title = (params.get("tabGroupTitle") || label).slice(0,160)
+  const saved = group===undefined ? undefined : await previous(params)
+  if (group!==undefined && (!saved || saved.id!==group || saved.tabs.length!==tabs.length ||
+      !saved.tabs.every(id=>tabs.includes(id)))) fail("Group changed. Refresh and review the tabs again.")
+  const client = {id,label,title,code,tabs:new Map(),groups:new Map(),grants:new Set(grants),
+    resume:params.get("resumeSession")==="true",
     color:groups.includes(color)?color:groups[clients.size % groups.length],
     group:params.get("tabGroup")!=="false",background:params.get("background")==="true",
     closeTabs:params.get("closeTabsOnDisconnect")==="true",paused:false,closed:false}
@@ -196,7 +236,21 @@ async function approve(params, {tabs,grants}) {
     if (!tabs.length) {
       const tab = await chrome.tabs.create({url:"about:blank",active:!client.background})
       await claim(client,tab)
-    } else for (const id of tabs) await claim(client,await chrome.tabs.get(id))
+    } else for (const id of tabs) {
+      const tab = await chrome.tabs.get(id)
+      if (saved && tab.groupId!==saved.id) fail("Tab moved. Review the group again.")
+      await claim(client,tab)
+    }
+    if (saved) {
+      // Reuse the group only for the exact set shown and approved.
+      // Tabs added since the confirmation never join the connection.
+      const current = await chrome.tabs.query({groupId:saved.id})
+      if (current.length!==tabs.length || current.some(tab=>!client.tabs.has(tab.id)))
+        fail("Group membership changed. Review the tabs again.")
+      await chrome.tabGroups.update(saved.id,{color:client.color})
+      client.groups.set(saved.window,saved.id)
+      for (const lease of client.tabs.values()) lease.grouped = saved.id
+    }
     const socket = client.socket = new WebSocket(relay.href)
     socket.onclose = () => disconnect(client,true)
     socket.onmessage = async event => {
@@ -246,7 +300,7 @@ chrome.tabs.onCreated.addListener(tab => {
 chrome.tabs.onUpdated.addListener((id,changes,tab) => {
   const lease = owners.get(id)
   if (!lease) return
-  if ((changes.url && !web(changes.url)) || (lease.grouped && changes.groupId!==undefined && changes.groupId!==lease.grouped)) {
+  if ((changes.url && !web(changes.url)) || (lease.grouped!==undefined && changes.groupId!==undefined && changes.groupId!==lease.grouped)) {
     release(lease)
     return
   }
@@ -262,7 +316,10 @@ chrome.action.onClicked.addListener(() => chrome.tabs.create({url:ui}))
 async function message(request, sender) {
   const params = new URL(sender.url).searchParams
   if (request.op==="approve") return approve(params,request)
-  if (request.op==="available") return (await chrome.tabs.query({})).filter(t=>web(t.url)&&!owners.has(t.id)).map(describe)
+  if (request.op==="available") {
+    const tabs = (await chrome.tabs.query({})).filter(t=>web(t.pendingUrl||t.url)&&!owners.has(t.id)).map(describe)
+    return {tabs,group:await previous(params)}
+  }
   if (request.op==="list") return Promise.all([...clients.values()].map(async c=>({
     id:c.id,code:c.code,label:c.label,grants:[...c.grants],paused:c.paused,
     tabs:(await Promise.all([...c.tabs.keys()].map(id=>chrome.tabs.get(id).catch(()=>null)))).filter(Boolean).map(describe)

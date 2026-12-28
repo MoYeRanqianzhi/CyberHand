@@ -1465,7 +1465,7 @@ ch mcp --browser chrome --extension cyberhand --background --profile-dir-name "P
 
 - `--endpoint` 连接 Playwright 浏览器服务。配置中的 `browser.remoteEndpoint` 可为地址或含 `endpoint`、`headers`、`slowMo` 和 `timeout` 的对象。无上下文的服务会为每条连接新建私有默认上下文。已有上下文的服务会暴露共享页面，指定 `--isolated` 时拒绝这类连接。显式工具 `browser_connect` 仍由调用者自行创建上下文。
 - `--cdp-endpoint` 可接 Chromium 调试地址、`remote-debugging://chrome` 或 `extension://chrome/Default`。选择 `--browser webkit` 可指定 Web Inspector 地址。用 `--cdp-header "Name: value"` 设置握手头，可重复。对应字段为 `browser.cdpEndpoint`、`browser.cdpHeaders` 和 `browser.cdpTimeout`。命令行替换地址后不会转发配置文件中的握手头。连接已有浏览器不会重置其默认配置，另一个连接可能看到相同页面和存储。
-- `--extension` 默认使用 Playwright 扩展。用 `--extension cyberhand` 选择 CyberHand 扩展。用户在浏览器中确认授权。可用 `--background`、`--no-tab-group`、`--session-color` 和 `--profile-dir-name` 设置分组和前后台行为。`--resume-session` 请求扩展恢复指定名称的分组，是否可用取决于扩展的授权方式。`--close-tabs-on-disconnect` 会请求在断开时关闭已共享的标签，包括手动选择的标签。默认保留这些标签。
+- `--extension` 默认使用 Playwright 扩展。用 `--extension cyberhand` 选择 CyberHand 扩展。用户在浏览器中确认授权。可用 `--background`、`--no-tab-group`、`--session-color` 和 `--profile-dir-name` 设置分组和前后台行为。配合 `--session-name` 使用 `--resume-session` 时，CyberHand 扩展会在控制端断开后将完整保留的分组标为灰色。下次只有一个同名空闲灰色分组时，点击 `Select previous group` 可勾选上次的标签，核对后仍需点击 `Allow`。有多个同名候选时请逐个选择标签。官方扩展自行决定恢复条件，CyberHand 不代替用户批准连接。`--close-tabs-on-disconnect` 会请求在断开时关闭已共享的标签，包括手动选择的标签。默认保留这些标签。
 - 调试地址和扩展不支持 `--isolated`。外接浏览器不支持服务级来源过滤。服务端地址、握手头和资料路径只在宿主配置中提供，勿放进模型输入。
 
 可对本地启动的浏览器和脚本 HTTP 客户端指定来源规则。例如只允许测试站及本机任意端口，排除一个子域名。

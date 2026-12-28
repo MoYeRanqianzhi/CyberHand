@@ -92,6 +92,17 @@ pub struct Invitation {
 
 impl Invitation {
     pub async fn new(extension: Extension, options: Approval) -> Result<Self> {
+        Self::for_group(extension, options, None).await
+    }
+
+    /// Keep the controller identity on the approval screen even when
+    /// the visible tab group has a stable, host-selected title. A title
+    /// can suggest tabs to the user but never grants access to them.
+    pub async fn for_group(
+        extension: Extension,
+        options: Approval,
+        title: Option<&str>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let path = format!("/extension/{}", Uuid::new_v4());
         let origin = format!("chrome-extension://{}", extension.id());
@@ -116,7 +127,14 @@ impl Invitation {
             if options.no_tab_group {
                 query.append_pair("tabGroup", "false");
             } else {
-                query.append_pair("tabGroupTitle", label);
+                let title = title.unwrap_or(label);
+                ensure!(
+                    !title.trim().is_empty()
+                        && title.len() <= 160
+                        && !title.chars().any(char::is_control),
+                    "invalid tab group title"
+                );
+                query.append_pair("tabGroupTitle", title);
             }
             if let Some(color) = options.color {
                 ensure!(
@@ -456,6 +474,81 @@ mod tests {
                 .into(),
         )
         .await
+    }
+
+    #[tokio::test]
+    #[ignore = "set CH_TEST_BROWSER to Chrome for Testing"]
+    async fn named_group_requires_fresh_consent() -> Result<()> {
+        let mut fixture = Browser::launch(Launch {
+            executable: Some(
+                env::var_os("CH_TEST_BROWSER")
+                    .context("missing test browser")?
+                    .into(),
+            ),
+            extensions: vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/extension")],
+            ..Launch::default()
+        })
+        .await?;
+        let id = fixture.new_page(None).await?;
+        let ui = fixture.page(Some(&id))?;
+        for owner in ["First controller", "Second controller"] {
+            let invitation = Invitation::for_group(
+                Extension::CyberHand,
+                Approval {
+                    name: owner.into(),
+                    resume_group: true,
+                    ..Default::default()
+                },
+                Some("Local sample"),
+            )
+            .await?;
+            ui.call("Page.navigate", json!({"url":invitation.url()}))
+                .await?;
+            if owner == "Second controller" {
+                // A matching title can offer selection but cannot check a
+                // box or establish a connection without a new grant.
+                timeout(Duration::from_secs(5),async {
+                    loop {
+                        if matches!(ui.evaluate("!!Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Select previous group')").await, Ok(serde_json::Value::Bool(true))) {break;}
+                        sleep(Duration::from_millis(40)).await;
+                    }
+                }).await.context("no group offered after detach")?;
+                assert_eq!(
+                    ui.evaluate("document.querySelectorAll('input[name=tab]:checked').length")
+                        .await?,
+                    0
+                );
+                manage(&ui, "Select previous group").await?;
+                assert_eq!(
+                    ui.evaluate("document.querySelectorAll('input[name=tab]:checked').length")
+                        .await?,
+                    1
+                );
+            }
+            let (consent, attached) = tokio::join!(
+                manage(&ui, "Allow"),
+                invitation.accept(Duration::from_secs(8))
+            );
+            consent?;
+            let browser = attached?;
+            assert_eq!(browser.tabs().len(), 1);
+            if owner == "First controller" {
+                browser
+                    .page(None)?
+                    .evaluate("document.title='Original tab'")
+                    .await?;
+            } else {
+                assert_eq!(browser.page(None)?.title().await?, "Original tab");
+            }
+            browser.close().await?;
+            timeout(Duration::from_secs(5),async {
+                loop {
+                    if matches!(ui.evaluate("chrome.tabGroups.query({color:'grey'}).then(groups=>groups.some(g=>g.title==='Local sample'))").await,Ok(serde_json::Value::Bool(true))) {break;}
+                    sleep(Duration::from_millis(40)).await;
+                }
+            }).await.context("group not parked after disconnect")?;
+        }
+        fixture.close().await
     }
 
     #[tokio::test]

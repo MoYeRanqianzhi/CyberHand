@@ -535,7 +535,13 @@ pub(super) async fn attach(
         close_tabs_on_disconnect: access == Access::Direct && p["closeTabsOnDisconnect"] == true,
         resume_group: access == Access::Direct && p["resumeSession"] == true,
     };
+    let mut title = None;
     if let Some((_, approval)) = granted {
+        // A stable group title is independent of the per-peer label
+        // shown on the consent page, including after a server restart.
+        if approval.resume_group {
+            title = Some(super::session_name(p)?.to_owned());
+        }
         options = approval.clone();
         options.name = label.into();
     }
@@ -547,6 +553,9 @@ pub(super) async fn attach(
             Some("tab-group") => options.no_tab_group = !value.parse::<bool>()?,
             Some("tab-group-color") => options.color = Some(value),
             Some("background") => options.background = value.parse()?,
+            Some("tab-group-title") if access == Access::Direct || granted.is_some() => {
+                title = Some(value)
+            }
             Some("client-name" | "tab-group-title") => options.name = format!("{label} · {value}"),
             Some("resume-session") if access == Access::Direct || granted.is_some() => {
                 options.resume_group = value.parse()?
@@ -557,7 +566,7 @@ pub(super) async fn attach(
             _ => bail!("unsupported extension option. The browser must approve sharing tabs"),
         }
     }
-    let invitation = Invitation::new(extension, options).await?;
+    let invitation = Invitation::for_group(extension, options, title.as_deref()).await?;
     invitation.open(engine, executable.as_deref(), &directory, data.as_deref())?;
     invitation
         .accept_with_artifacts(timeout, profile.launch.artifacts.clone())

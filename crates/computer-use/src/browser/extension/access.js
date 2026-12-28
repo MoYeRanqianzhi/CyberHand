@@ -27,14 +27,28 @@ async function request() {
   const remote = address.port + " · " + address.pathname.slice(-8)
   get("heading").textContent = "Allow " + controller + " to use this browser?"
   get("message").textContent = "Local request " + remote + ". The name is supplied by the controller. Only approve requests you started. Shared tabs can expose private data and signed-in accounts."
-  const available = await call("available")
+  const {tabs:available,group} = await call("available")
+  let selectedGroup
   get("pages").append(element("p","Choose existing tabs or leave the list empty to start in a new blank tab."))
+  if (group && group.tabs.every(id=>available.some(tab=>tab.id===id))) {
+    // Selection only changes checkboxes. The separate Allow action is
+    // required for every connection, including a previously used title.
+    const select = element("button","Select previous group")
+    select.type = "button"
+    select.onclick = () => {
+      for (const input of form.querySelectorAll('input[name="tab"]'))
+        input.checked = group.tabs.includes(Number(input.value))
+      selectedGroup = group.id
+    }
+    get("pages").append(element("p","Previous group “" + params.get("tabGroupTitle") + "” · " + group.tabs.length + " tabs"),select)
+  }
   for (const tab of available) {
     const label = element("label")
     const input = element("input")
     input.type = "checkbox"
     input.name = "tab"
     input.value = tab.id
+    input.onchange = () => { selectedGroup = undefined }
     label.append(input, info(tab))
     get("pages").append(label)
   }
@@ -50,7 +64,7 @@ async function request() {
     try {
       const grants = ["interact","network","files","popups"].filter(key => data.has(key))
       const tabs = data.getAll("tab").map(Number)
-      await call("approve",{tabs, grants})
+      await call("approve",{tabs, grants,group:selectedGroup})
       // Remove the one-use URL and show whom the user can disconnect.
       location.replace(chrome.runtime.getURL("connect.html"))
     } catch (e) { failed(e); button.disabled = false }
