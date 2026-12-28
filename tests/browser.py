@@ -2984,6 +2984,20 @@ def check_aria_snapshots(cli):
             expect(snapshot).not.toContain("test-password")
             expect(snapshot).not.toContain("private-value")
         }
+        await p.setContent('<button><span>Click</span> <b>here</b></button><button aria-hidden=true>Decorative</button>'+
+            '<div role="button"></div><span onclick="this.textContent=1" style="cursor:pointer">More</span>')
+        const ai=await p.ariaSnapshotJSON({mode:"ai"})
+        const [normal,decorative,empty,more]=ai[0].children
+        expect(normal.name).toBe("Click here")
+        expect(normal.children).toBeUndefined()
+        expect(decorative.ariaHidden).toBe(true)
+        expect(decorative.ref).toMatch(/^e\d+$/)
+        expect(empty.ref).toBeUndefined()
+        expect(more.cursor).toBe("pointer")
+        expect(await p.ariaSnapshot({mode:"ai"})).toContain("button [aria-hidden] [ref=")
+        await check(p).toMatchAriaSnapshot("- button [aria-hidden]: Decorative")
+        await p.getByRef(more.ref).click()
+        await check(p.locator("span").last()).toHaveText("1")
         await p.close()
         await page.bringToFront()
         return invalid

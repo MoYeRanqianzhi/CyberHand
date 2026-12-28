@@ -354,11 +354,22 @@ fn render_tree(tree: &Value, suggest: bool) -> String {
             key.push_str(&suggested(name).unwrap_or_else(|| json!(name).to_string()));
         }
         for flag in [
-            "checked", "disabled", "expanded", "active", "invalid", "level", "pressed", "required",
-            "selected", "ref", "cursor",
+            "checked",
+            "disabled",
+            "expanded",
+            "active",
+            "invalid",
+            "level",
+            "pressed",
+            "required",
+            "selected",
+            "ariaHidden",
+            "ref",
+            "cursor",
         ] {
             match &node[flag] {
                 Value::Null | Value::Bool(false) => {}
+                Value::Bool(true) if flag == "ariaHidden" => key.push_str(" [aria-hidden]"),
                 Value::Bool(true) => key.push_str(&format!(" [{flag}]")),
                 val => key.push_str(&format!(
                     " [{flag}={}]",

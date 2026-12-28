@@ -3,7 +3,7 @@
 // came from a custom selector. Console queries operate locally and
 // never publish node IDs to the controller.
 function collectAria(root,opts,semantics) {
-  const {computedRole,label,exposed,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}=semantics
+  const {computedRole,label,exposed,visible,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}=semantics
   const {ai,boxes,offset}=opts
   const ids=ai?registry():null
   const seen=new Set()
@@ -23,7 +23,9 @@ function collectAria(root,opts,semantics) {
     if(typeof value==="string" && typeof out.at(-1)==="string")out[out.length-1]+=value
     else if(value)out.push(value)
   }
+  const attrHidden=node=>node.getAttribute("aria-hidden")?.toLowerCase()==="true"
   function flags(node,kind,item){
+    if(ai && attrHidden(node))item.ariaHidden=true
     if(disabled(node))item.disabled=true
     for(const key of Object.keys(stateRoles)){
       if(!stateRoles[key].has(kind))continue
@@ -56,13 +58,19 @@ function collectAria(root,opts,semantics) {
     const name=text(label(node))
     const item={role:kind || "generic"}
     if(name)item.name=name
-    const preserve=ai && !kind && tag!=="html" && !!node.getClientRects().length
-    const omit=(!kind || kind==="none" || kind==="presentation") && !preserve
+    // Inline wrappers often split a single actionable label across
+    // several spans. Keep independent targets such as a focusable span
+    // or a pointer cursor, but combine ordinary text in its parent.
+    const interactive=node.hasAttribute("tabindex") || hit && !pointer || node.isContentEditable
+    const preserve=ai && !kind && tag!=="html" && (block || interactive || explicit ||
+      attrHidden(node) || tag==="label" && node.childElementCount>0) && !!node.getClientRects().length
+    const omit=(!kind || kind==="none" || kind==="presentation") && !preserve ||
+      ai && tag==="optgroup" && !visible(node)
     const content=[]
     if(!omit){
       budget-=96
       flags(node,kind,item)
-      if(ai && style.pointerEvents!=="none")item._node=ids.id(node)
+      if(ai && style.pointerEvents!=="none" && visible(node))item._node=ids.id(node)
       if(ai && hit && !pointer)item.cursor="pointer"
     }
     if(["input","textarea"].includes(tag)){
@@ -81,15 +89,21 @@ function collectAria(root,opts,semantics) {
       return
     }
     const parts=content.map(c=>typeof c==="string"?text(c):c).filter(Boolean)
-    if(preserve && !name && !item.cursor && !node.hasAttribute("tabindex") && parts.length===1 && typeof parts[0]!=="string"){
+    // A plain legend already names its fieldset. Retain a legend
+    // with its own actions or semantic children in the interactive tree.
+    if(ai && tag==="fieldset" && name && node.firstElementChild?.localName==="legend" &&
+        parts[0]?.role==="generic" && parts[0].text===name && !parts[0].cursor && !parts[0].active &&
+        !node.firstElementChild.hasAttribute("tabindex"))parts.shift()
+    if(preserve && !name && !interactive && !item.ariaHidden && parts.length===1 && typeof parts[0]!=="string"){
       append(out,parts[0])
       return
     }
-    if(item.role==="generic" && !parts.length && !name && !item.cursor && !node.hasAttribute("tabindex") && !item.active)return
+    if(item.role==="generic" && !parts.length && !name && !interactive && !item.active)return
     if(parts.length===1 && typeof parts[0]==="string"){
       if(parts[0]!==name)item.text=parts[0]
     }else if(parts.length){
-      if(ai && name && !explicit && namedByContent.has(kind))delete item.name
+      if(ai && name && !explicit && namedByContent.has(kind) &&
+          parts.some(part=>typeof part!=="string" && part.role!=="generic"))delete item.name
       item.children=parts
     }
     append(out,item)

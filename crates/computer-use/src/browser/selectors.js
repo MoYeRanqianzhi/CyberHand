@@ -114,7 +114,7 @@ function (steps, operation, options, ...refs) {
         if(direct)return source(direct,depth+1,viaId)
         if(tag==="table" && node.getAttribute("summary"))return node.getAttribute("summary")
       }
-      if(fromLabel || node!==root || namedByContent.has(kind)){
+      if(fromLabel || node!==root || tag==="summary" || namedByContent.has(kind)){
         let result=pseudo(node,"::before")
         for(const child of children(node)){
           if(child.nodeType===3)result+=child.data
@@ -332,7 +332,7 @@ function (steps, operation, options, ...refs) {
   // visibility:hidden, but not display:none or aria-hidden.
   // The recorder retains semantics across events. Never retain
   // a visibility decision across a DOM change in that mode.
-  const hiddenBranches=operation==="semantics"?null:new WeakMap()
+  let hiddenBranches=operation==="semantics"?null:new WeakMap()
   function suppressed(el){
     if(hiddenBranches?.has(el))return hiddenBranches.get(el)
     const p=composedParent(el)
@@ -792,7 +792,12 @@ function (steps, operation, options, ...refs) {
     return field.type==="password" || /pass(word|code)?|token|cc-|one-time|secret|otp|cvc|cvv|密码|验证码/i.test(hint)
   }
   if (operation==="semantics") return {label,role,computedRole,level,visible,exposed,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}
-  if (operation==="normalizer") return normalized
+  // The console and picker may keep this callback for the life
+  // of a document. Release text and visibility caches after each use.
+  if (operation==="normalizer") return node=>{
+    try{return normalized(node)}
+    finally{textNodes.clear();hiddenBranches=new WeakMap()}
+  }
   // A channel peer can resolve a locator and supply the resulting
   // nodes directly. Apply the same atomic reads on both transports.
   const items=steps===null?refs[0]:resolve(steps)

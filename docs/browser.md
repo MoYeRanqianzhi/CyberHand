@@ -514,7 +514,7 @@ CLI 使用 `ch browser screenshot --mask='[".account"]' --animations=disabled --
 
 ## ARIA 快照
 
-`page.ariaSnapshot()` 返回 YAML 文本，`page.ariaSnapshotJSON()` 返回嵌套数组。定位器也有这两个方法。默认保留角色、名称、状态、文本和链接。可用 `depth` 限制层级，`boxes: true` 添加相对顶层视口的 CSS 像素坐标。`mode: "ai"` 还包括子框架、元素引用和可点击光标提示。
+`page.ariaSnapshot()` 返回 YAML 文本，`page.ariaSnapshotJSON()` 返回嵌套数组。定位器也有这两个方法。默认保留角色、名称、状态、文本和链接。可用 `depth` 限制层级，`boxes: true` 添加相对顶层视口的 CSS 像素坐标。`mode: "ai"` 还包括子框架、元素引用和可点击光标提示。屏幕上可见但声明 `aria-hidden="true"` 的元素会标上 `[aria-hidden]`，JSON 对应 `ariaHidden: true`。普通行内文字会合并到所属控件。没有可见区域或禁止指针事件的节点不分配操作引用。
 
 ```js
 const list = page.getByRole("list")

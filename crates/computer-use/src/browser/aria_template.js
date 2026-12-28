@@ -38,7 +38,8 @@ function __chAriaTemplate(source,mode="contain"){
         if(key==="ref" || key==="cursor"){ai=true;return value}
         if(key==="invalid" && ["grammar","spelling"].includes(value))return value
         if(["pressed","checked"].includes(key) && value==="mixed")return value
-        if(!["checked","disabled","expanded","active","invalid","pressed","required","selected"].includes(key))
+        if(key==="ariaHidden")ai=true
+        if(!["checked","disabled","expanded","active","invalid","pressed","required","selected","ariaHidden"].includes(key))
             invalid("unknown attribute or invalid value for "+key)
         if(value!=="true" && value!=="false")invalid("expected a boolean for "+key)
         return value==="true"
@@ -85,9 +86,10 @@ function __chAriaTemplate(source,mode="contain"){
             s=s.slice(n).trim()
         }
         while(s.startsWith("[")){
-            const token=/^\[([a-zA-Z]+)(?:=([^\]]+))?\]/.exec(s)
+            const token=/^\[([a-zA-Z-]+)(?:=([^\]]+))?\]/.exec(s)
             if(!token)invalid("invalid state")
-            item.states[token[1]]=state(token[1],token[2]??"true")
+            const key=token[1]==="aria-hidden"?"ariaHidden":token[1]
+            item.states[key]=state(key,token[2]??"true")
             s=s.slice(token[0].length).trim()
         }
         if(s && !s.startsWith(":"))invalid("unexpected characters after role")
