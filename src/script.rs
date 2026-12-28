@@ -83,6 +83,7 @@ pub(crate) enum Event {
 /// Lines in the generated test program retain their original newlines.
 /// Rewritten bindings also record column boundaries in UTF-16 units,
 /// matching the interpreter. Only the host supplies these mappings.
+#[derive(Default)]
 pub(crate) struct Source {
     pub file: String,
     pub first: u32,
@@ -317,7 +318,8 @@ impl Budget {
             // The synchronous snapshot matcher suspends this interpreter
             // until the host answers. Only one such payload can be in
             // flight, so larger image bytes cannot fill the tool queue.
-            let snapshot = name == "browser" && args["action"] == "compare-snapshot";
+            let snapshot = (name == "browser" && args["action"] == "compare-snapshot")
+                || (name == "pageHook" && args.get("base64").is_some());
             let mut transfer = None;
             if snapshot {
                 let mut bytes = 0;
@@ -584,6 +586,12 @@ impl Script {
         Self::start(code, args, tools, slots, sources)
     }
 
+    // A suspended page initializer exposes only the browser and its own
+    // private reply channel. It cannot manage test workers or other runs.
+    pub fn page_hook(code: String, args: Value, sources: Arc<[Source]>) -> Result<Self> {
+        Self::start(code, args, vec!["browser", "pageHook"], 0, sources)
+    }
+
     pub fn test_program(code: String, args: Value, sources: Arc<[Source]>) -> Result<Self> {
         Self::start(code, args, vec!["browser", "testRunner"], 0, sources)
     }
@@ -618,7 +626,8 @@ impl Script {
         let lines = code.lines().count() as u32;
         let browser = tools.contains(&"browser");
         let testing = tools.contains(&"testRunner") || tools.contains(&"report");
-        let typescript = testing
+        let hook = tools.contains(&"pageHook");
+        let typescript = (testing || hook)
             && budget.sources.iter().any(|source| {
                 let name = &source.file;
                 name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".cts")
@@ -634,6 +643,9 @@ impl Script {
                 code.insert_str(0, SUITE_PRELUDE);
                 code.push_str("\n;return await __chTestAPI.run()\n");
             }
+            if hook {
+                code.insert_str(0, "const __chTestAPI={chromium,firefox,webkit,expect,selectors,devices,request,errors};");
+            }
             code.insert_str(0, PRELUDE);
             code.push_str("\n}finally{expect._finish()}\n");
             code.push_str(BROWSER);
@@ -641,6 +653,10 @@ impl Script {
             code.push_str(LOCATOR_TEXT);
             code.push('\n');
             code.push_str(ARIA_MATCHER);
+            if hook {
+                code.push('\n');
+                code.push_str(include_str!("browser/mcp/init.js"));
+            }
             if testing {
                 code.push('\n');
                 code.push_str(SUITE);
@@ -663,6 +679,11 @@ impl Script {
                         + BROWSER.len()
                         + LOCATOR_TEXT.len()
                         + ARIA_MATCHER.len()
+                        + if hook {
+                            include_str!("browser/mcp/init.js").len() + 128
+                        } else {
+                            0
+                        }
                         + 1
                         + PRELUDE.len()
                         + if testing {
@@ -808,7 +829,7 @@ impl Script {
                 let site = error
                     .location
                     .map(|(line, col)| {
-                        if testing {
+                        if testing || hook {
                             let (source, line, col) = Source::locate(&budget.sources, line, col);
                             format!(" at {}:{line}:{col}", source.file)
                         } else {

@@ -128,6 +128,7 @@ struct Instance {
     // Track context names until disposal. New pages in a live context
     // inherit its current login state, including deliberate logouts.
     initialized: BTreeSet<String>,
+    page_hooks: mcp::Pages,
     contexts: BTreeMap<String, profile::Profile>,
     uploads: Vec<tempfile::TempDir>,
     // Stable download IDs already copied to host-managed output. Their
@@ -750,6 +751,7 @@ impl Pool {
                 label,
                 last: Instant::now(),
                 attached,
+                page_hooks: Default::default(),
                 initialized: if browser_has_page {
                     BTreeSet::from([String::new()])
                 } else {

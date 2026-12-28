@@ -630,6 +630,49 @@ pub(super) fn module(root: &Path, path: &Path, tsconfig: Option<&Path>) -> Resul
     })
 }
 
+// A host can supply several page hooks. Link each entry under its own
+// directory so an unrelated hook cannot widen the import root. Separate
+// lexical blocks keep module namespaces private, while the same page
+// object carries method overrides from one hook to the next.
+pub(crate) fn page_modules(paths: &[PathBuf]) -> Result<(String, Arc<[Source]>)> {
+    ensure!(
+        paths.len() <= 64,
+        "use at most 64 page initialization modules"
+    );
+    let mut linked = String::from("await __chInitialize(async page=>{");
+    let mut sources = Vec::new();
+    for path in paths {
+        let path = std::path::absolute(path)?;
+        // The import resolver checks canonical paths. In particular,
+        // Windows may give canonical files a verbatim path prefix.
+        let root = path
+            .parent()
+            .context("expected a page initialization file")?
+            .canonicalize()?;
+        let entry = root.join(
+            path.file_name()
+                .context("missing initialization filename")?,
+        );
+        let path = existing(&root, &entry)?
+            .with_context(|| format!("missing page initialization file {}", path.display()))?;
+        let mut program = module(&root, &path, None)?;
+        linked.push_str("{\n");
+        let offset = linked.matches('\n').count() as u32;
+        for source in Arc::get_mut(&mut program.sources).unwrap() {
+            source.first += offset;
+            sources.push(std::mem::take(source));
+        }
+        linked.push_str(&program.code);
+        linked.push_str("\nif(typeof __chModule0.default!=='function')throw Error('expected a default page initialization function');await __chModule0.default({page});\n}\n");
+        ensure!(
+            linked.len() <= SOURCE_BYTES,
+            "linked page hooks exceed 128 KiB"
+        );
+    }
+    linked.push_str("});\n");
+    Ok((linked, sources.into()))
+}
+
 /// Resolve the object pattern of a callback, including aliases, nested
 /// bindings, defaults and TypeScript annotations. No other part of the
 /// function is evaluated to decide which fixtures to set up.

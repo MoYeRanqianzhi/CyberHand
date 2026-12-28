@@ -167,7 +167,9 @@ def exercise(binary, root, origin, *options, testing=False):
             process.stdin.flush()
 
         def read(number):
-            response = json.loads(process.stdout.readline())
+            line = process.stdout.readline()
+            assert line, process.stderr.read().decode(errors="replace")[-2000:]
+            response = json.loads(line)
             assert response["id"] == number, response
             return response
 
@@ -232,6 +234,37 @@ def exercise(binary, root, origin, *options, testing=False):
         assert {"browser_navigate", "browser_click", "browser_run_code_unsafe",
                 "browser_route", "browser_network_request", "browser_tabs",
                 "browser_generate_locator", "browser_webmcp_call", "browser_devices"} <= names
+        if "--init-page" in options or "setup/browser.json" in options:
+            def error(action):
+                send("tools/call",{"name":"browser_"+action,"arguments":{},"_meta":{"threadId":"a"}},6)
+                reply=read(6)["result"]
+                assert reply["isError"],reply
+                return reply["content"][0]["text"]
+            if "broken.ts" in options:
+                assert "failed on purpose" in error("snapshot")
+                assert "failed on purpose" in error("take_screenshot")
+            elif "setup/browser.json" in options:
+                assert "From relative import" in str(browser("snapshot"))
+                browser("navigate",url=origin+"/first")
+                assert browser("evaluate",function="()=>[window.early,window.setup]")["result"]==[1,"ready"]
+                browser("tabs",action="new",url=origin+"/second")
+                assert browser("evaluate",function="()=>window.setup")["result"]=="ready"
+            else:
+                assert "first screenshot" in error("take_screenshot")
+                assert "Hook installed" in str(browser("snapshot"))
+                assert browser("take_screenshot").startswith(b"\x89PNG")
+                browser("take_screenshot",filename="wrapped.png")
+                assert (root/"workspace"/"wrapped.png").read_bytes().startswith(b"\x89PNG")
+                browser("navigate",url=origin+"/hook")
+                assert browser("evaluate",function="()=>document.title")["result"]=="Served 1"
+                browser("navigate",url=origin+"/hook")
+                assert browser("evaluate",function="()=>document.title")["result"]=="Served 2"
+                browser("tabs",action="new",url=origin+"/hook")
+                assert "first screenshot" in error("take_screenshot")
+                assert browser("evaluate",function="()=>document.title")["result"]=="Served 1"
+            browser("close")
+            print("Page hook initialization and per-tab lifetime passed.")
+            return
         if "remote-publisher" in options:
             # Only the host fixture knows the endpoint. An empty server
             # must give each MCP conversation a separate default context.
@@ -1028,6 +1061,43 @@ if __name__ == "__main__":
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
+                setup=root/"setup"
+                setup.mkdir()
+                (setup/"content.ts").write_text("export const title:string='From relative import'")
+                (setup/"first.ts").write_text("""
+                    import {title} from './content'
+                    export default async ({page})=>{
+                        await page.setContent('<h1>'+title+'</h1>')
+                        await page.addInitScript(()=>{window.setup='ready'})
+                    }
+                """)
+                (setup/"early.js").write_text("window.seed=(window.seed||0)+1")
+                (setup/"browser.json").write_text(json.dumps({"browser":{
+                    "launchOptions":{"executablePath":os.environ["CH_TEST_BROWSER"]},
+                    "initPage":["first.ts"],"initScript":["early.js"]}}))
+                exercise(executable,root,url,"--browser","--config","setup/browser.json")
+                (root/"broken.ts").write_text("export default async ()=>{throw Error('failed on purpose')}")
+                exercise(executable,root,url,*args,"--init-page","broken.ts")
+                (root/"page.ts").write_text("""
+                    export default async ({page})=>{
+                        await page.setContent('<h1>Hook installed</h1>')
+                        const original=page.screenshot.bind(page)
+                        let count:number=0
+                        page.screenshot=async options=>{
+                            if(++count===1)throw Error('first screenshot')
+                            return original(options)
+                        }
+                    }
+                """)
+                (root/"route.js").write_text("""
+                    export default async ({page})=>{
+                        let visits=0
+                        await page.route('**/hook',route=>route.fulfill({
+                            status:200,contentType:'text/html',body:'<title>Served '+(++visits)+'</title>'}))
+                    }
+                """)
+                exercise(executable,root,url,*args,"--init-page","page.ts","route.js",
+                         "--browser-root",str(root/"workspace"))
                 exercise(executable,root,url,*args,"--session-name","remote-publisher")
                 exercise(executable,root,url,*args,"--caps=core")
                 exercise(executable,root,url,*args,"--caps=vision,testing","--no-webmcp")

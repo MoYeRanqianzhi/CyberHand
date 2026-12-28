@@ -1454,6 +1454,20 @@ ch mcp --browser --config ./checks/browser.jsonc --init-script ./checks/seed.js
 - `--executable-path`、`--headless`、`--headed`、`--proxy-server`、`--proxy-bypass` 控制本地启动。`--idle-timeout` 以毫秒计，0 关闭空闲回收。
 - `--user-agent`、`--grant-permissions geolocation`、`--block-service-workers` 和 `--storage-state FILE` 设置上下文。服务启动时读取状态文件，每个新上下文只导入一次，打开标签不会恢复已经退出的登录。`--init-script FILE` 可指定多个文件，在新文档的网页脚本前执行。配置文件中的等效字段为 `browser.initScript` 数组。
 
+用 `--init-page FILE` 在每个标签首次使用前执行宿主的 JavaScript 或 TypeScript 模块。也可在配置的 `browser.initPage` 数组中按执行顺序指定多个文件。用 `--init-script` 注册的代码在网页的每个文档中运行，`--init-page` 的默认导出函数在内置解释器中接收 `{ page }`，可先设置页面权限、添加路由或调用其他浏览器方法。
+
+```ts
+export default async ({ page }) => {
+  await page.context().grantPermissions(['geolocation'])
+  await page.context().setGeolocation({ latitude: 31.23, longitude: 121.47 })
+  await page.setContent('<h1>Ready</h1>')
+}
+```
+
+模块及其本地导入在服务启动时读取。每个入口只能导入其所在目录及子目录中的模块，不加载 Node.js 包。首次打开时先初始化空白页，再导航到指定地址。已有标签在首次使用时初始化，后续导航不会重复执行。初始化出错会在工具调用中返回错误，部分执行的脚本不会自行重试，可关闭该标签并重开。
+
+普通初始化结束后释放解释器。安装回调或替换截图、PDF、导航、页面内容等方法时，标签可以保留自己的闭包，最多同时保留 16 个这样的解释器。回调由页面操作驱动，仍受单次脚本的资源限制。直接修改任意 JS 属性不会改变 Rust 的全部浏览器接口。
+
 要让首次导航、快照或 `browser_open` 连接指定的浏览器，可在启动服务时选择一种连接方式。连接失败会直接报错。工具如需另开本地浏览器，可用 `browser_open` 显式选择宿主提供的命名预设。
 
 ```sh

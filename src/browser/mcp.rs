@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf, rc::Rc, time::Duration};
 mod codegen;
+mod init;
+pub(super) use init::Pages;
 mod output;
 mod remote;
 mod settings;
@@ -1135,6 +1137,8 @@ struct Fixture {
 
 #[derive(Clone)]
 pub(crate) struct Gateway {
+    init: Option<Rc<init::Program>>,
+    hook_run: std::cell::Cell<Option<uuid::Uuid>>,
     fixture: Option<Fixture>,
     // Each in-flight tool owns its cleanup identity. The shared pool
     // outlives that tool and can also contain a paused test worker.
@@ -1177,6 +1181,8 @@ impl Gateway {
             );
         }
         Ok(Self {
+            init: init::Program::load(&options.startup.init_page)?,
+            hook_run: Default::default(),
             tools: options.tools,
             review_stdio: options.browser_review_stdio,
             pool: Pool::with_defaults(launch),
@@ -1243,6 +1249,10 @@ impl Gateway {
         self.pool.shutdown().await;
     }
     pub async fn release(&self, owner: &Controller) {
+        if let Some(run) = self.hook_run.get() {
+            self.pool.release_sessions(owner, Some(run)).await;
+            self.hook_run.set(None);
+        }
         let run = Some(self.run.get().unwrap_or(self.direct_input));
         if let Some(test) = &self.fixture {
             self.pool.release_run(owner, &test.session, run).await;
@@ -1254,6 +1264,9 @@ impl Gateway {
         self.run.set(None);
     }
     pub async fn reap(&self) {
+        if self.init.is_some() {
+            self.retire_hooks().await
+        }
         self.pool.reap().await;
     }
     pub async fn expire(&self) {
@@ -1365,10 +1378,17 @@ impl Gateway {
                     .await?;
             }
         }
+        if self.init.is_some() {
+            return Box::pin(self.initialized(owner, &action, p)).await;
+        }
+        self.submit(owner, &action, p).await
+    }
+
+    async fn submit(&self, owner: &Controller, action: &str, p: Value) -> Result<Value> {
         let filter = |row: &mut Value| self.settings.filter(row);
         let filter = self
             .settings
-            .filter_file(&action)
+            .filter_file(action)
             .then_some(&filter as &dyn Fn(&mut Value));
         Box::pin(
             self.pool

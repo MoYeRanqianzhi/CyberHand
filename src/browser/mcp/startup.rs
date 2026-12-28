@@ -59,6 +59,9 @@ pub(super) struct Startup {
     /// Run a host JavaScript file in each new document, before page scripts.
     #[arg(long,requires="browser",num_args=1..,value_name="FILE")]
     init_script: Vec<PathBuf>,
+    /// Run each default-exported JS or TypeScript hook once per tab before first use.
+    #[arg(long,requires="browser",num_args=1..,value_name="FILE")]
+    pub(super) init_page: Vec<PathBuf>,
     /// Permissions granted to new local contexts, e.g. geolocation.
     #[arg(long,requires="browser",value_delimiter=',',num_args=1..,value_name="PERMISSION")]
     grant_permissions: Vec<String>,
@@ -184,11 +187,15 @@ impl Options {
             }
             // A restrictive host policy cannot be silently treated as
             // an ordinary browser preference by a different transport.
-            for key in ["/browser/initPage", "/secrets"] {
-                ensure!(
-                    file.pointer(key).is_none(),
-                    "unsupported MCP configuration {key}"
-                );
+            ensure!(
+                file.get("secrets").is_none(),
+                "unsupported MCP configuration /secrets"
+            );
+            if launch.init_page.is_empty() {
+                for path in setting::<Vec<PathBuf>>(&file, "/browser/initPage")?.unwrap_or_default()
+                {
+                    launch.init_page.push(base.join(path));
+                }
             }
             defaults.file = Some(file);
         }

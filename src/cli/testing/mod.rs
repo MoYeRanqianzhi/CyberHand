@@ -14,6 +14,7 @@ mod perfetto;
 mod report;
 mod reporter;
 mod source;
+pub(crate) use source::page_modules;
 mod tsconfig;
 mod ui;
 mod web_server;
