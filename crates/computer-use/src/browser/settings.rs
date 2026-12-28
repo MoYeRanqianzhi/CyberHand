@@ -428,18 +428,7 @@ impl Page<'_> {
                 .as_array_mut()
                 .context("cookie list unavailable")?,
         );
-        // Validate all predicates before any matching cookie is removed.
-        // A plain string names one exact cookie, even if it contains '*'.
-        for key in ["name", "domain", "path"] {
-            if let Some(filter) = p.get(key) {
-                if let Some(exact) = filter.as_str() {
-                    rows.retain(|row| row[key] == exact);
-                } else {
-                    let re = super::route::url_pattern(filter)?;
-                    rows.retain(|row| row[key].as_str().is_some_and(|s| re.is_match(s)));
-                }
-            }
-        }
+        rows.retain(super::cookies::matcher(p)?);
         Ok(rows)
     }
 

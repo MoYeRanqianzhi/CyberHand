@@ -158,7 +158,7 @@ impl Pool {
                     Value::Null
                 }
                 "api-clear-cookies" => {
-                    client.clear_cookies(opts);
+                    client.clear_cookies(opts)?;
                     Value::Null
                 }
                 "api-storage-state" => client.storage_state()?,

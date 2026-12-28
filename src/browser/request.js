@@ -4,6 +4,15 @@ function __chBase64(bytes) {
     return bytes.toBase64()
 }
 
+function __chCookieFilter(filter={}){
+    const options={}
+    for(const key of ["name","domain","path"]){
+        const v=filter[key]
+        if(v!==undefined)options[key]=v instanceof RegExp?{regex:v.source,flags:v.flags}:v
+    }
+    return options
+}
+
 function __chApiResponse(row,command) {
     let disposed=false
     const responseId=row.responseId
@@ -157,7 +166,7 @@ function __chRequestContext(raw,shared) {
         fetch,
         cookies:urls=>shared?shared.cookies(urls):call("api-cookies",{options:urls===undefined?{}:{urls:Array.isArray(urls)?urls:[urls]}}),
         addCookies:cookies=>shared?shared.addCookies(cookies):call("api-add-cookies",{options:{cookies}}),
-        clearCookies:opts=>shared?shared.clearCookies(opts):call("api-clear-cookies",{options:opts??{}}),
+        clearCookies:opts=>shared?shared.clearCookies(opts):call("api-clear-cookies",{options:__chCookieFilter(opts)}),
         storageState:opts=>shared?shared.storageState(opts):call("api-storage-state",{options:opts??{},path:opts?.path}),
         async dispose(){
             if(!disposed)await stopHar()

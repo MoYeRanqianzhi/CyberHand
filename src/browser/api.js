@@ -466,11 +466,7 @@ function __browserAPI(host,delay=__chDelay) {
                     })
                 },
                 addCookies:cookies=>ctx._run("cookie-add",{cookies}),
-                async clearCookies(filter={}) {
-                    const options={}
-                    for(const k of ["name","domain","path"])if(filter[k]!==undefined)options[k]=pattern(filter[k])
-                    await ctx._run("cookie-clear",options)
-                },
+                async clearCookies(filter){await ctx._run("cookie-clear",__chCookieFilter(filter))},
                 storageState:opts=>ctx._run("state-save",opts),
                 setStorageState:state=>ctx._run("state-load",typeof state==="string"?{filename:state}:{state}),
                 grantPermissions:(permissions,opts)=>wide("grant-permissions",{...opts,permissions}),

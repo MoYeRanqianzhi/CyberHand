@@ -1,12 +1,65 @@
 // Run only as a disposable protocol peer of the Rust integration test.
 // No driver starts the browser. Use a matching Playwright client release.
 const assert = require('node:assert/strict')
+const http = require('node:http')
+const {once} = require('node:events')
 const [engine,mode] = process.argv.slice(2)
 const type = require(process.env.CH_TEST_PLAYWRIGHT_CORE)[engine]
 const connect = () => type.connect(process.env.CH_ENDPOINT,{timeout:7000})
 // A malformed response can close the connection inside the validator
 // after it has already removed the waiting operation from its table.
 setTimeout(()=>{throw Error('channel client deadline exceeded')},45000).unref()
+// The fixture only echoes data sent to its random loopback port. A
+// server reply must survive another request until explicitly disposed.
+async function api(left,right){
+    const server=http.createServer(async(req,res)=>{
+        const chunks=[]
+        for await(const part of req)chunks.push(part)
+        const bytes=Buffer.concat(chunks)
+        res.setHeader('Content-Type','application/json')
+        res.setHeader('X-Mixed-Case','echo')
+        if(req.url.startsWith('/start'))res.setHeader('Set-Cookie','test=first; Path=/')
+        res.end(JSON.stringify({path:req.url,method:req.method,body:bytes.toString('base64'),
+            type:req.headers['content-type'],cookie:req.headers.cookie||''}))
+    })
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    try{
+        const base='http://127.0.0.1:'+server.address().port
+        const first=await left.request.post(base+'/start',{
+            params:new URLSearchParams('a=1&a=2'),data:{z:5,a:2}
+        })
+        assert.equal(first.status(),200)
+        assert.equal(first.headers()['x-mixed-case'],'echo')
+        assert.equal((await first.serverAddr()).port,server.address().port)
+        assert(first.timing().responseEnd>=first.timing().responseStart)
+        assert.equal((await left.cookies(base))[0].value,'first')
+        assert.deepEqual(await right.cookies(base),[])
+        const form=await left.request.post(base+'/form',{form:{foo:'a + b'}})
+        const reply=await form.json()
+        assert.equal(reply.cookie,'test=first')
+        assert.equal(Buffer.from(reply.body,'base64').toString(),'foo=a+%2B+b')
+        const json=await first.json()
+        assert.equal(json.path,'/start?a=1&a=2')
+        assert.equal(json.type,'application/json')
+        assert.equal(Buffer.from(json.body,'base64').toString(),'{"z":5,"a":2}')
+        const data=Buffer.from([0,255,38,13])
+        const binary=await right.request.put(base+'/raw',{data})
+        assert.deepEqual(Buffer.from((await binary.json()).body,'base64'),data)
+        const multipart=await left.request.post(base+'/file',{
+            multipart:{test:{name:'a.bin',mimeType:'application/x-test',buffer:data}}
+        })
+        assert(Buffer.from((await multipart.json()).body,'base64').includes(data))
+        assert.equal((await left.request.storageState()).cookies[0].value,'first')
+        await left.request.clearCookies({name:/^TEST$/i})
+        assert.deepEqual(await left.cookies(base),[])
+        for(const item of [first,form,binary,multipart])await item.dispose()
+        await assert.rejects(first.body(),/disposed/)
+    }finally{
+        server.close()
+        server.closeAllConnections()
+    }
+}
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -22,6 +75,7 @@ async function test(){
     assert.equal(second.contexts().length,0)
     const left = await first.newContext({viewport:{width:620,height:420},locale:'en-US'})
     const right = await second.newContext()
+    await api(left,right)
     const a = await left.newPage()
     const b = await right.newPage()
     assert.equal(first.contexts().length,1)

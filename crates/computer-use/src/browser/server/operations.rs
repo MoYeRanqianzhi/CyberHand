@@ -19,7 +19,7 @@ pub(super) fn headers(input: &Value) -> Result<Value> {
     Ok(object)
 }
 
-fn copy(p: &Value, out: &mut Value, keys: &str) {
+pub(super) fn copy(p: &Value, out: &mut Value, keys: &str) {
     for key in keys.split_ascii_whitespace() {
         if let Some(value) = p.get(key) {
             out[key] = value.clone()
@@ -27,7 +27,7 @@ fn copy(p: &Value, out: &mut Value, keys: &str) {
     }
 }
 
-fn context_action(method: &str, p: &Value, out: &mut Value) -> Result<&'static str> {
+pub(super) fn context_action(method: &str, p: &Value, out: &mut Value) -> Result<&'static str> {
     Ok(match method {
         "cookies" => {
             copy(p, out, "urls");
@@ -390,7 +390,7 @@ pub(super) fn prepare(
             out["headers"] = headers(&p["headers"])?;
             "set-headers"
         }
-        ("BrowserContext", _) => context_action(method, p, &mut out)?,
+        ("BrowserContext" | "APIRequestContext", _) => context_action(method, p, &mut out)?,
         ("Page" | "ElementHandle", "screenshot") => {
             copy(
                 p,

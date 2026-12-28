@@ -188,6 +188,26 @@ pub(super) fn normalize(value: &Value) -> Result<Value> {
 #[derive(Default)]
 pub(super) struct Jar(Vec<Value>);
 
+// Compile all patterns before mutating the jar. Plain strings always
+// name one exact field, including cookie names containing '*' or '.'.
+pub(super) fn matcher(filter: &Value) -> Result<impl Fn(&Value) -> bool + '_> {
+    let mut fields = Vec::new();
+    for key in ["name", "domain", "path"] {
+        if let Some(value) = filter.get(key) {
+            let pattern = (!value.is_string())
+                .then(|| super::route::url_pattern(value))
+                .transpose()?;
+            fields.push((key, value, pattern));
+        }
+    }
+    Ok(move |row: &Value| {
+        fields.iter().all(|(key, value, pattern)| match pattern {
+            Some(re) => row[*key].as_str().is_some_and(|s| re.is_match(s)),
+            None => row[*key] == **value,
+        })
+    })
+}
+
 impl Jar {
     pub fn add(&mut self, cookies: &[Value]) -> Result<()> {
         let batch = cookies.iter().map(normalize).collect::<Result<Vec<_>>>()?;
@@ -207,12 +227,10 @@ impl Jar {
         }
         Ok(())
     }
-    pub fn clear(&mut self, filter: &Value) {
-        self.0.retain(|c| {
-            ["name", "domain", "path"]
-                .iter()
-                .any(|key| filter.get(key).is_some_and(|v| *v != c[key]))
-        })
+    pub fn clear(&mut self, filter: &Value) -> Result<()> {
+        let matches = matcher(filter)?;
+        self.0.retain(|c| !matches(c));
+        Ok(())
     }
     pub fn list(&self, p: &Value) -> Result<Vec<Value>> {
         let urls = if let Some(values) = p.get("urls") {
@@ -252,6 +270,11 @@ mod tests {
             from_header(&u, "key=two; Path=/; Domain=example.co.uk; Secure").unwrap(),
         ])?;
         assert_eq!(jar.request_header(&u), "key=one; key=two");
+        assert!(
+            jar.clear(&json!({"name":"key","path":{"regex":"["}}))
+                .is_err()
+        );
+        assert_eq!(jar.request_header(&u), "key=one; key=two");
         assert_eq!(jar.request_header(&u.join("/docstring")?), "key=two");
         assert_eq!(
             jar.request_header(&Url::parse("https://b.example.co.uk/docs")?),
@@ -263,6 +286,8 @@ mod tests {
         );
         jar.add(&[from_header(&u, "key=expired; Max-Age=0").unwrap()])?;
         assert_eq!(jar.request_header(&u), "key=two");
+        jar.clear(&json!({"name":{"regex":"^KEY$","flags":"i"},"path":"/"}))?;
+        assert_eq!(jar.request_header(&u), "");
         Ok(())
     }
 }

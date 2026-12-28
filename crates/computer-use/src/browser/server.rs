@@ -2,6 +2,7 @@
 //! Launch grants new, isolated contexts. Binding an existing browser also
 //! publishes its current contexts. Neither gives a peer the process handle,
 //! host filesystem or another peer's private contexts.
+mod api;
 mod channel;
 mod events;
 mod operations;

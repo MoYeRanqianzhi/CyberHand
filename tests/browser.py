@@ -4654,7 +4654,7 @@ def check(folder, binary, server, engine=None):
             const body=await multi.text()
             const headers=login.headersArray().filter(p=>p.name==="Set-Cookie")
             const state=await api.storageState()
-            await api.clearCookies({name:"secret"})
+            await api.clearCookies({name:/^SECRET$/i})
             const changed=await api.cookies()
             const clone=await request.newContext({storageState:state})
             const copied=await clone.cookies(args.origin)

@@ -188,7 +188,7 @@ fn quote(field: &str) -> Result<String> {
 }
 
 fn payload(options: &Value, headers: &mut HeaderMap) -> Result<Bytes> {
-    let fields = ["data", "dataBase64", "form", "multipart"];
+    let fields = ["data", "dataBase64", "jsonData", "form", "multipart"];
     ensure!(
         fields.iter().filter(|k| options.get(k).is_some()).count() <= 1,
         "choose one request body"
@@ -207,6 +207,11 @@ fn payload(options: &Value, headers: &mut HeaderMap) -> Result<Bytes> {
         } else {
             (serde_json::to_vec(data)?, "application/json".into())
         }
+    } else if let Some(data) = options.get("jsonData") {
+        // Already serialized by the client. Preserve key order, numeric
+        // spelling and quoted strings even for signed request bodies.
+        let raw = data.as_str().context("expected JSON text")?;
+        (raw.as_bytes().to_vec(), "application/json".into())
     } else if let Some(data) = options.get("dataBase64") {
         (
             STANDARD.decode(data.as_str().context("expected base64 data")?)?,
@@ -220,7 +225,27 @@ fn payload(options: &Value, headers: &mut HeaderMap) -> Result<Bytes> {
     } else if let Some(parts) = options.get("multipart") {
         let boundary = format!("----CyberHand{}", Uuid::new_v4().simple());
         let mut bytes = Vec::new();
-        for (key, part) in parts.as_object().context("expected multipart fields")? {
+        // A list preserves the order of interleaved fields with the
+        // same name. Object form remains convenient for a native caller.
+        let entries: Vec<_> = if let Some(parts) = parts.as_array() {
+            parts
+                .iter()
+                .map(|p| {
+                    Ok((
+                        text(p, "name")?,
+                        p.get("value").context("missing multipart field")?,
+                    ))
+                })
+                .collect::<Result<_>>()?
+        } else {
+            parts
+                .as_object()
+                .context("expected multipart fields")?
+                .iter()
+                .map(|(k, v)| (k.as_str(), v))
+                .collect()
+        };
+        for (key, part) in entries {
             for value in part
                 .as_array()
                 .map(|v| v.as_slice())
@@ -315,7 +340,9 @@ impl ApiRequestContext {
     pub fn add_cookies(&mut self, cookies: &[Value]) -> Result<()> {
         self.jar.add(cookies)
     }
-    pub fn clear_cookies(&mut self, filter: &Value) {
+    /// Match all supplied name, domain and path predicates. Invalid
+    /// regular expressions leave the entire cookie jar unchanged.
+    pub fn clear_cookies(&mut self, filter: &Value) -> Result<()> {
         self.jar.clear(filter)
     }
     pub fn cookies(&self, query: &Value) -> Result<Vec<Value>> {

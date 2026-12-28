@@ -2,7 +2,7 @@
 //! and script identities never come from the client's command parameters.
 //! Only control-plane changes mutate the owner's view. Page operations run
 //! concurrently, so a dialog, route or a second promise can unblock them.
-use super::{operations, serialized};
+use super::{api, operations, serialized};
 use crate::browser::{Browser, ScriptCommands, Tab, actions::text, wire::Transport};
 use anyhow::{Context, Result, ensure};
 use futures_util::{
@@ -39,6 +39,7 @@ pub(super) struct Channel {
     pub objects: HashMap<String, Object>,
     pub(super) private: HashSet<String>,
     subscriptions: HashSet<(String, String)>,
+    pub(super) requests: api::Store,
     pub(super) cursor: u64,
     outgoing: Vec<Value>,
     closing: bool,
@@ -52,7 +53,7 @@ struct Done {
     id: Value,
     guid: String,
     method: String,
-    result: Result<Value>,
+    result: Result<Outcome>,
 }
 type Pending = FuturesUnordered<BoxFuture<'static, Done>>;
 
@@ -70,6 +71,7 @@ impl Channel {
             objects: HashMap::new(),
             private: HashSet::new(),
             subscriptions: HashSet::new(),
+            requests: api::Store::default(),
             cursor,
             outgoing: Vec::new(),
             closing: false,
@@ -257,12 +259,18 @@ impl Channel {
         );
         guid
     }
-    fn adopt(&mut self, parent: &str, child: &str) {
+    pub(super) fn adopt(&mut self, parent: &str, child: &str) {
         self.objects.get_mut(child).unwrap().parent = parent.into();
         self.emit(parent, "__adopt__", reference(child));
     }
     fn forget(&mut self, guid: &str) {
-        self.objects.remove(guid);
+        if self
+            .objects
+            .remove(guid)
+            .is_some_and(|o| o.kind == "APIRequestContext")
+        {
+            self.requests.dispose(guid);
+        }
         self.subscriptions.retain(|(id, _)| id != guid);
         let children: Vec<_> = self
             .objects
@@ -502,10 +510,8 @@ impl Channel {
             ("Browser", "newContext" | "newContextForReuse") => {
                 Box::pin(self.new_context(guid, params)).await?
             }
-            ("APIRequestContext", "dispose") => {
-                self.dispose(guid);
-                json!({})
-            }
+            ("Playwright", "newRequest") => self.new_request(guid, params)?,
+            ("APIRequestContext", _) => return self.api_command(guid, &object, method, params),
             ("BrowserContext", "newPage") => {
                 ensure!(
                     self.browser.tabs().len() < 128,
@@ -578,7 +584,7 @@ impl Channel {
             ("ElementHandle", "ownerFrame") => json!({"frame":reference(&self.frame(scope)?)}),
             _ => {
                 let work = operations::prepare(self, &object, method, params)?;
-                return Ok(Command::Work(work));
+                return Ok(Command::operation(work));
             }
         };
         Ok(Command::Reply(result))
@@ -610,7 +616,7 @@ impl Channel {
             json!({"id":id}),
         )))
     }
-    fn complete(&mut self, guid: &str, method: &str, mut result: Value) -> Result<Value> {
+    fn complete(&mut self, guid: &str, method: &str, outcome: Outcome) -> Result<Value> {
         // The native close event normally disposes the dialog before
         // the acknowledgement to its accept/dismiss returns.
         if matches!(method, "accept" | "dismiss") {
@@ -622,6 +628,10 @@ impl Channel {
             .context("object closed during command")?
             .clone();
         let scope = &object.scope;
+        let mut result = match outcome {
+            Outcome::Value(result) => result,
+            Outcome::Fetched(response) => return self.requests.publish(guid, *response),
+        };
         Ok(match method {
             "evaluateExpression" | "evalOnSelector" | "evalOnSelectorAll" | "jsonValue" => {
                 json!({"value":serialized::encode(&result)?})
@@ -702,9 +712,20 @@ impl Channel {
     }
 }
 
-enum Command {
+pub(super) enum Outcome {
+    Value(Value),
+    Fetched(Box<api::Fetched>),
+}
+
+pub(super) enum Command {
     Reply(Value),
-    Work(BoxFuture<'static, Result<Value>>),
+    Work(BoxFuture<'static, Result<Outcome>>),
+}
+
+impl Command {
+    pub(super) fn operation(work: BoxFuture<'static, Result<Value>>) -> Self {
+        Self::Work(Box::pin(async move { work.await.map(Outcome::Value) }))
+    }
 }
 
 // Chromium leaves an unspecified SameSite out and represents partition
