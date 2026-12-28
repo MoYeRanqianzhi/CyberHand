@@ -299,7 +299,7 @@ function __browserAPI(host,delay=__chDelay) {
                         if(!frame)throw new Error("The calling frame detached")
                         const args=attachHandles.decode(item.args)
                         if(!Array.isArray(args))throw new TypeError("Expected a binding argument list")
-                        const info={browserContext:state.page.context(),page:state.page,frame}
+                        const info={context:state.page.context(),page:state.page,frame}
                         const result=source?await fn(info,...args):await fn(...args)
                         const packed=attachHandles.pack(result)
                         if(packed.handles.length)throw new TypeError("Return a value from an exposed function")

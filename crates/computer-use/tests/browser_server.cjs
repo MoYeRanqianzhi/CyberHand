@@ -182,6 +182,54 @@ async function network(a,b){
         server.closeAllConnections()
     }
 }
+// The callback can itself make a browser call. Its arguments retain
+// their types and cycles. A page or context must never receive a call
+// from the isolated peer attached to the same browser process.
+async function bindings(a,b){
+    const seen=[]
+    const context=a.context()
+    const wide=await context.exposeBinding('reportFromPage',async({context:source,page,frame},n,data)=>{
+        assert(source===context && page===a)
+        seen.push(frame)
+        if(n<0)throw Error('negative argument')
+        const title=await page.title()
+        return {title,n:n+1n,data}
+    })
+    const local=await a.exposeFunction('localCallback',s=>s.toUpperCase())
+    assert.equal(await b.evaluate(()=>typeof window.reportFromPage),'undefined')
+    await a.goto('data:text/html,<title>Callbacks</title><iframe name="child" srcdoc="abc"></iframe>')
+    const child=a.frame({name:'child'})
+    assert(child)
+    const value=await child.evaluate(async()=>{
+        const item={bytes:new Uint8Array([0,254]),date:new Date(0)}
+        item.self=item
+        return await reportFromPage(1n,item)
+    })
+    assert.equal(value.title,'Callbacks')
+    assert.equal(value.n,2n)
+    assert(value.data.self===value.data)
+    assert.deepEqual(value.data.bytes,new Uint8Array([0,254]))
+    assert.deepEqual(value.data.date,new Date(0))
+    assert(seen[0]===child)
+    assert.deepEqual(await a.evaluate(()=>Promise.all(['a','b','c'].map(s=>localCallback(s)))),['A','B','C'])
+    await assert.rejects(a.evaluate(()=>reportFromPage(-1n)),/negative argument/)
+    assert(seen[1]===a.mainFrame())
+    const x=await a.evaluate(async({call,n})=>[await call(n),Object.getOwnPropertyNames(window).filter(k=>k.startsWith('__pw_fn_'))],
+        {call:num=>num+2,n:40},{exposeFunctions:true})
+    assert.deepEqual(x,[42,[]])
+    const input={n:4n,bytes:new Uint8Array([3])}
+    input.self=input
+    const script=await a.addInitScript(({run,arg})=>{window.fromInit=run(arg.self.n,arg.bytes[0])},
+        {run:(n,m)=>n+BigInt(m),arg:input},{exposeFunctions:true})
+    await a.goto('data:text/html,<title>Again</title>')
+    assert.equal(await a.evaluate(()=>window.fromInit),7n)
+    await script.dispose()
+    await local.dispose()
+    await wide.dispose()
+    assert.deepEqual(await a.evaluate(()=>[typeof window.reportFromPage,typeof window.localCallback]),['undefined','undefined'])
+    await a.goto('data:text/html,<title>Clean</title>')
+    assert.equal(await a.evaluate(()=>typeof window.fromInit),'undefined')
+}
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -246,6 +294,7 @@ async function test(){
     a.once('dialog',d=>d.accept('accepted'))
     assert.equal(await a.evaluate(()=>prompt('Hi')),'accepted')
     await network(a,b)
+    await bindings(a,b)
     await left.addCookies([{name:'owner',value:'left',url:'https://example.test'}])
     assert.equal((await left.cookies())[0].value,'left')
     assert.deepEqual(await right.cookies(),[])

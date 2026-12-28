@@ -1470,8 +1470,8 @@ def check_init_scripts(cli):
         const seed=30
         const ctx=await browser.newContext()
         const got=[]
-        const wide=await ctx.exposeBinding("who",async({browserContext,page,frame},item)=>{
-            got.push([browserContext===ctx,page===frame.page(),frame.name(),item,await frame.title()])
+        const wide=await ctx.exposeBinding("who",async({context,page,frame},item)=>{
+            got.push([context===ctx,page===frame.page(),frame.name(),item,await frame.title()])
             return seed+item
         })
         const p=await ctx.newPage(page.url())

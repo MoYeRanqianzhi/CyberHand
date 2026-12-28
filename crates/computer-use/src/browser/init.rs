@@ -369,7 +369,7 @@ impl Browser {
         let source = if let Some(rec) = &recording {
             rec.source()
         } else if let Some(b) = &binding {
-            b.source()
+            b.source(self.guest)
         } else if wide && self.engine() == super::Engine::Firefox {
             // Once attached, Firefox runs both context and page lists
             // on subsequent navigations. Each document owns its marker.

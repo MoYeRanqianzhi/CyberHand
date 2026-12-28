@@ -1,6 +1,6 @@
 // This wrapper executes in a document. It only knows its own callback
 // name. The browser supplies the actual execution context to the host.
-(name,key,encode,decode,mount,wide)=>{
+(name,key,encode,decode,mount,wide,channel,hidden)=>{
     const send=globalThis[key]
     if(typeof send!=="function" || send.receive)return
     const pending=new Map(), previous=Object.getOwnPropertyDescriptor(globalThis,name)
@@ -10,7 +10,9 @@
             if(closed)throw new Error("The exposed function is no longer active")
             if(pending.size>=64)throw new Error("Too many pending calls")
             const id=++next
-            const payload=JSON.stringify([id,encode(args)])
+            // Each Playwright argument has its own graph of reference
+            // IDs. Local scripts receive the arguments in one graph.
+            const payload=JSON.stringify([id,channel?args.map(encode):encode(args)])
             if(payload.length>262144)throw new Error("Binding arguments too large")
             pending.set(id,{resolve,reject})
             try{send(payload)}catch(error){pending.delete(id);reject(error)}
@@ -23,7 +25,7 @@
         if(error!==null)call.reject(new Error(error))
         else try{call.resolve(decode(data,[]))}catch(e){call.reject(e)}
     }})
-    const unmount=mount?.(exposed,wide)
+    const unmount=hidden?hidden(name,exposed,decode):mount?.(exposed,wide)
     Object.defineProperty(send,"dispose",{value:()=>{
         closed=true
         unmount?.()
@@ -35,5 +37,5 @@
         }
         if(globalThis[key]===send)delete globalThis[key]
     }})
-    if(!mount)Object.defineProperty(globalThis,name,{configurable:true,writable:true,value:exposed})
+    if(!mount&&!hidden)Object.defineProperty(globalThis,name,{configurable:true,writable:true,value:exposed})
 }

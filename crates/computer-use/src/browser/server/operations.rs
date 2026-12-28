@@ -388,6 +388,10 @@ pub(super) fn prepare(
         )?;
     }
     let action = match (object.kind, method) {
+        ("BrowserContext" | "Page", "exposeBinding") => {
+            copy(p, &mut out, "name noGlobal");
+            "expose-binding"
+        }
         ("BrowserContext" | "Page", "addInitScript") => {
             out["code"] = p["source"].clone();
             "add-init-script"

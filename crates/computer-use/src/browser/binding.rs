@@ -17,6 +17,7 @@ pub(super) struct Binding {
     pub run: Uuid,
     pub name: String,
     key: String,
+    hidden: bool,
     socket: bool,
     wide: bool,
 }
@@ -36,14 +37,15 @@ impl Binding {
         Ok(Self {
             run: run_id(p)?,
             name,
+            hidden: p["noGlobal"] == true,
             socket,
             wide: p["contextWide"] == true,
             key: format!("__ch_{}", Uuid::new_v4().simple()),
         })
     }
-    pub fn source(&self) -> String {
+    pub fn source(&self, channel: bool) -> String {
         format!(
-            "({})({},{},({}),({}),({}),{})",
+            "({})({},{},({}),({}),({}),{},{},({}))",
             include_str!("binding.js"),
             json!(self.name),
             json!(self.key),
@@ -54,7 +56,13 @@ impl Binding {
             } else {
                 "null"
             },
-            self.wide
+            self.wide,
+            channel && !self.socket,
+            if channel && self.hidden {
+                include_str!("server/binding.js")
+            } else {
+                "null"
+            }
         )
     }
     pub fn params(&self) -> Value {
