@@ -815,12 +815,10 @@ impl Page<'_> {
 
     /// Wait until this specific attachment closes, is revoked or loses
     /// its connection. An unrelated tab cannot keep the waiter alive.
-    pub async fn wait_closed(&self) {
-        let _ = self
-            .browser
-            .wire
-            .wait(|s| s.find(&self.session).is_none().then_some(()))
-            .await;
+    /// The returned future can outlive the borrowed page without
+    /// retaining permission to send commands or holding the connection.
+    pub fn wait_closed(&self) -> impl Future<Output = ()> + use<> {
+        self.browser.wire.detached(self.session.clone())
     }
 
     /// Ask the browser to close this tab with its native unload checks.

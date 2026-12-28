@@ -827,8 +827,13 @@ impl Pool {
                 debug::Suspension::External(wait) => wait,
             };
             let id = entry.browser.id().to_owned();
+            let closed = entry.browser.wait_closed(&tab)?;
             drop(state);
-            wait.resume().await?;
+            tokio::select! {
+                biased;
+                _ = closed => bail!("paused browser page was closed"),
+                result = wait.resume() => result?,
+            }
             state = slot.state.lock().await;
             let live = state.as_mut().context("paused browser was closed")?;
             ensure!(live.browser.id() == id, "paused browser was replaced");

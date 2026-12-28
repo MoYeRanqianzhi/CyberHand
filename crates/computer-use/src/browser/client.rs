@@ -430,6 +430,20 @@ impl PlaywrightPage<'_> {
     pub fn id(&self) -> &str {
         &self.id
     }
+    /// Observe this exact page until closure or transport loss. The
+    /// observer has no ownership of the connection or selected page.
+    pub fn wait_closed(&self) -> impl Future<Output = ()> + use<> {
+        let rpc = self.browser.rpc.child();
+        let id = self.id.clone();
+        async move {
+            let _ = rpc
+                .wait(|s| {
+                    let live = s.guid(&id, "Page").and_then(|guid| s.tab(guid)).is_ok();
+                    Ok((!live).then_some(()))
+                })
+                .await;
+        }
+    }
     pub fn info(&self) -> Result<Tab> {
         self.browser.rpc.state(|s| s.tab(s.guid(&self.id, "Page")?))
     }

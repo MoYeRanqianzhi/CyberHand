@@ -183,6 +183,28 @@ impl Wire {
         }))
     }
 
+    // A suspension releases the browser lock so another task can
+    // close the page. Observing it must not retain the transport's
+    // command sender or keep a dropped browser alive.
+    pub fn detached(&self, session: String) -> impl Future<Output = ()> + use<> {
+        let mut changes = self.changed.clone();
+        let state = Arc::downgrade(&self.state);
+        async move {
+            loop {
+                changes.borrow_and_update();
+                if state
+                    .upgrade()
+                    .is_none_or(|s| s.lock().unwrap().find(&session).is_none())
+                {
+                    return;
+                }
+                if changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
     pub async fn wait<T>(&self, mut check: impl FnMut(&State) -> Option<T>) -> Result<T> {
         let mut changes = self.changed.clone();
         loop {

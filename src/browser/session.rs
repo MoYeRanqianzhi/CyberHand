@@ -92,6 +92,17 @@ impl Session {
         }
         Ok(())
     }
+    // Capture the attachment while the original session is locked.
+    // A selected-tab change during inspection cannot redirect this wait.
+    pub fn wait_closed(&self, tab: &str) -> Result<std::pin::Pin<Box<dyn Future<Output = ()>>>> {
+        if tab.is_empty() {
+            return Ok(Box::pin(std::future::pending()));
+        }
+        match self {
+            Self::Native(b) => Ok(Box::pin(b.page(Some(tab))?.wait_closed())),
+            Self::Playwright(b) => Ok(Box::pin(b.page(Some(tab))?.wait_closed())),
+        }
+    }
     pub fn release_input(&self, tab: &str) {
         match self {
             Self::Native(b) => {
