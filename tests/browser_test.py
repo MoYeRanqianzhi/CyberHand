@@ -187,6 +187,69 @@ test('aliases',()=>expect([item,exact,circle]).toEqual([1,2,3]))
     assert "circular tsconfig" in run("aliases", "--list", fail=True)["error"]
     print("Local tsconfig mappings, references, inherited paths, overrides and boundaries passed.")
 
+    write("ignore/.gitignore", "generated/\n!generated/keep.spec.ts\n*.slow.spec.ts\n/top.spec.ts\n")
+    write("ignore/generated/a.spec.ts", "test('ignored',()=>{})")
+    write("ignore/generated/keep.spec.ts", "test('rescued',()=>{})")
+    write("ignore/top.spec.ts", "test('top',()=>{})")
+    write("ignore/nested/top.spec.ts", "test('nested',()=>{})")
+    write("ignore/nested/.gitignore", "!fast.slow.spec.ts\n")
+    write("ignore/nested/fast.slow.spec.ts", "test('fast',()=>{})")
+    write("ignore/nested/b.slow.spec.ts", "test('slow',()=>{})")
+    assert {t["title"] for t in run("ignore", "--list")["tests"]} == {"rescued", "nested", "fast"}
+    write("ignore/playwright.config.ts", "export default {testDir:'.'}")
+    assert run("ignore", "--list")["total"] == 6
+    write("ignore/playwright.config.ts", "export default {testDir:'.',respectGitIgnore:true}")
+    assert run("ignore", "--list")["total"] == 3
+
+    # Git creates the disposable fixture. The tested executable still
+    # runs with PATH empty, including against a packed historical tree.
+    if shutil.which("git"):
+        def git(*args):
+            return subprocess.run(["git", "-c", "user.name=Tester", "-c", "user.email=test@example.invalid",
+                                   "-c", "commit.gpgsign=false", *args], cwd=root / "changed",
+                                  check=True, capture_output=True, text=True).stdout.strip()
+
+        write("changed/app/tsconfig.json", '{"compilerOptions":{"paths":{"@fx":["./support/index"]}}}')
+        write("changed/app/support/index.ts", "export {value} from './value'")
+        write("changed/app/support/value.ts", "export const value=1")
+        write("changed/app/from fixture.spec.ts", "import {value} from '@fx';test('fixture',()=>expect(value).toBe(2))")
+        write("changed/app/other.spec.ts", "test('other',()=>{})")
+        write("changed/app/.gitignore", "ignored.spec.ts\ntest-results/\n")
+        git("init", "--quiet")
+        git("add", "--", "app")
+        git("commit", "--quiet", "-m", "fixture")
+        base = git("rev-parse", "HEAD")
+        assert run("changed/app", "--list", "--only-changed")["total"] == 0
+        write("changed/app/support/value.ts", "export const value=2")
+        git("add", "--", "app/support/value.ts")
+        assert run("changed/app", "--only-changed")["expected"] == 1
+        git("commit", "--quiet", "-m", "fixture update")
+        git("repack", "-ad")
+        write("changed/app/new.spec.js", "test('new',()=>{})")
+        write("changed/app/ignored.spec.ts", "test('ignored',()=>{})")
+        write("changed/app/other.spec.ts", "test('edited',()=>{})")
+        current = run("changed/app", "--list", "--only-changed")
+        assert {test["title"] for test in current["tests"]} == {"new", "edited"}, current
+        past = run("changed/app", "--list", "--only-changed=" + base)
+        assert {test["title"] for test in past["tests"]} == {"new", "edited", "fixture"}, past
+        assert "local Git revision" in run("changed/app", "--only-changed=missing-ref", fail=True)["error"]
+        write("changed/app/playwright.config.ts", """export default {projects:[
+            {name:'setup',testMatch:'**/prepare.ts',teardown:'clean'},
+            {name:'clean',testMatch:'**/clean.ts'},
+            {name:'specs',testMatch:'**/*.spec.*',dependencies:['setup']}
+        ]}""")
+        write("changed/app/prepare.ts", "test('prepare',()=>{})")
+        write("changed/app/clean.ts", "test('clean',()=>{})")
+        git("add", "--", "app")
+        git("commit", "--quiet", "-m", "setup")
+        assert run("changed/app", "--list", "--only-changed")["total"] == 0
+        write("changed/app/support/value.ts", "export const value=2\n")
+        planned=run("changed/app", "--list", "--only-changed")
+        assert {test["title"] for test in planned["tests"]} == {"prepare", "fixture", "clean"}, planned
+        assert run("changed/app", "--list", "--only-changed", "--no-deps")["total"] == 1
+        assert run("changed/app", "--list", "--only-changed", "--shard=2/2")["total"] == 0
+        print("Working tree, staged fixture, ignored file and historical revision selection passed.")
+
     write("rerun/example.test.js", """import {test,expect} from 'cyberhand/test'
 test.describe.serial('serial',()=>{
     let count=0

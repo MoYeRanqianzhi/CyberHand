@@ -89,6 +89,9 @@ pub(super) struct Args {
     /// Run only failures from the last completed invocation.
     #[arg(long)]
     last_failed: bool,
+    /// Select test files and their imports changed since a local Git revision.
+    #[arg(long, num_args=0..=1, default_missing_value="HEAD", value_name="REVISION")]
+    only_changed: Option<String>,
     /// Path to the last-run index inside the project.
     #[arg(long)]
     last_failed_file: Option<PathBuf>,
@@ -188,7 +191,14 @@ impl Args {
         let options = config::Options::load(&self, home).await?;
         let plan = discover::plan(&self, &options).await?;
         let count = plan.iter().map(|group| group.cases.len()).sum::<usize>();
-        if count == 0 && !self.pass_with_no_tests && options.shard.is_none() && !self.last_failed {
+        if count == 0
+            && !self.pass_with_no_tests
+            && options.shard.is_none()
+            && !self.last_failed
+            && self.only_changed.is_none()
+            && self.test_list.is_none()
+            && self.test_list_invert.is_none()
+        {
             bail!("no tests found")
         }
         if self.list {

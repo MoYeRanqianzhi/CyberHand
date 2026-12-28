@@ -362,6 +362,7 @@ impl Options {
                 "snapshotDir",
                 "snapshotPathTemplate",
                 "ignoreSnapshots",
+                "respectGitIgnore",
             ] {
                 if row.get(key).is_none()
                     && let Some(value) = config.get(key)
@@ -369,6 +370,14 @@ impl Options {
                     row[key] = value.clone()
                 }
             }
+            // An explicit testDir may intentionally point into a
+            // generated, ignored directory. Projects can override either default.
+            let respect = if row.get("respectGitIgnore").is_some() {
+                flag(&row, "respectGitIgnore")?
+            } else {
+                row.get("testDir").is_none()
+            };
+            row["respectGitIgnore"] = json!(respect);
             let directory = root
                 .join(row["testDir"].as_str().unwrap_or("."))
                 .canonicalize()

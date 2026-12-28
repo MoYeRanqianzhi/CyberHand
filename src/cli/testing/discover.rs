@@ -44,6 +44,9 @@ struct Declaration {
 
 pub(super) struct Case {
     decl: Rc<Declaration>,
+    // Dependencies run as whole projects, even when a CLI filter
+    // selected only some cases from the same project directly.
+    selected: bool,
     pub key: String,
     pub timeout: u64,
     pub retries: usize,
@@ -85,10 +88,78 @@ fn slash(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn files(root: &Path, output: &Path) -> Result<Vec<PathBuf>> {
-    let mut dirs = vec![root.to_owned()];
+// Ignore files belong to the test directory hierarchy, which may be
+// exported without a Git repository. A child inherits rules in order,
+// and a later negation can re-include a file below an excluded directory.
+struct IgnoreRule {
+    directory: PathBuf,
+    matcher: globset::GlobMatcher,
+    directory_only: bool,
+    basename: bool,
+    include: bool,
+}
+
+impl IgnoreRule {
+    fn append(root: &Path, dir: &Path, rules: &mut Vec<Rc<Self>>) -> Result<()> {
+        let Some(file) = source::existing(root, &dir.join(".gitignore"))? else {
+            return Ok(());
+        };
+        let contents = source::read(&file)?;
+        for line in contents
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(str::trim)
+        {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let include = line.starts_with('!');
+            let pattern = line.strip_prefix('!').unwrap_or(line);
+            let directory_only = pattern.ends_with('/');
+            let pattern = pattern.trim_end_matches('/');
+            let basename = !pattern.contains('/');
+            let pattern = pattern.trim_start_matches('/');
+            if pattern.is_empty() {
+                continue;
+            }
+            let matcher = GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .backslash_escape(true)
+                .build()
+                .with_context(|| format!("invalid ignore pattern in {}", file.display()))?
+                .compile_matcher();
+            rules.push(Rc::new(Self {
+                directory: dir.to_owned(),
+                matcher,
+                directory_only,
+                basename,
+                include,
+            }))
+        }
+        Ok(())
+    }
+
+    fn matches(&self, path: &Path, directory: bool) -> bool {
+        if self.directory_only && !directory {
+            return false;
+        }
+        let relative = if self.basename {
+            Path::new(path.file_name().unwrap())
+        } else {
+            path.strip_prefix(&self.directory).unwrap()
+        };
+        self.matcher.is_match(relative)
+    }
+}
+
+fn files(root: &Path, output: &Path, respect_ignore: bool) -> Result<Vec<PathBuf>> {
+    let mut dirs = vec![(root.to_owned(), vec![], true)];
     let mut files = vec![];
-    while let Some(dir) = dirs.pop() {
+    while let Some((dir, mut rules, included)) = dirs.pop() {
+        if respect_ignore {
+            IgnoreRule::append(root, &dir, &mut rules)?;
+        }
+        let may_restore = rules.iter().any(|rule| rule.include);
         for item in fs::read_dir(dir)? {
             let item = item?;
             let path = item.path();
@@ -106,16 +177,23 @@ fn files(root: &Path, output: &Path) -> Result<Vec<PathBuf>> {
                     continue;
                 }
             }
+            let keep = rules
+                .iter()
+                .rev()
+                .find(|rule| rule.matches(&path, ty.is_dir()))
+                .map_or(included, |rule| rule.include);
             if ty.is_dir() {
-                if path != output
+                if (keep || may_restore)
+                    && path != output
                     && !matches!(
                         item.file_name().to_str(),
                         Some(".git" | ".worktrees" | "node_modules" | "target")
                     )
                 {
-                    dirs.push(path)
+                    dirs.push((path, rules.clone(), keep))
                 }
-            } else if ty.is_file()
+            } else if keep
+                && ty.is_file()
                 && matches!(
                     path.extension().and_then(|s| s.to_str()),
                     Some("js" | "ts" | "cjs" | "mjs" | "cts" | "mts")
@@ -327,6 +405,7 @@ impl Project {
         let retries = decl.retries.unwrap_or(self.retries);
         ensure!(retries <= 100, "at most 100 retries per test");
         Ok(Case {
+            selected: false,
             decl,
             key,
             timeout,
@@ -335,10 +414,66 @@ impl Project {
     }
 }
 
+// Compare a local commit with the combined index and working tree.
+// There is no subprocess, network fetch or shell interpretation of the
+// revision. Limit Git's walk to this configuration directory, including
+// untracked files while keeping ignored build outputs out of the diff.
+fn changed(root: &Path, revision: &str) -> Result<BTreeSet<PathBuf>> {
+    let repository =
+        git2::Repository::discover(root).context("--only-changed requires a Git working tree")?;
+    let workdir = repository
+        .workdir()
+        .context("expected a Git working tree")?
+        .canonicalize()?;
+    let prefix = root
+        .strip_prefix(&workdir)
+        .context("test directory outside Git working tree")?;
+    let commit = repository
+        .revparse_single(revision)
+        .and_then(|object| object.peel_to_commit())
+        .with_context(|| {
+            format!(
+                "cannot resolve local Git revision {revision}. Check the available commit history"
+            )
+        })?;
+    let tree = commit.tree()?;
+    let mut options = git2::DiffOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .ignore_submodules(true)
+        .skip_binary_check(true)
+        .disable_pathspec_match(true);
+    if !prefix.as_os_str().is_empty() {
+        options.pathspec(prefix)?;
+    }
+    let diff = repository.diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))?;
+    let mut files = BTreeSet::new();
+    for delta in diff.deltas() {
+        if let Some(path) = delta.new_file().path()
+            && let Ok(relative) = path.strip_prefix(prefix)
+        {
+            files.insert(root.join(relative));
+        }
+    }
+    Ok(files)
+}
+
 pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
+    let changes = args
+        .only_changed
+        .as_deref()
+        .map(|rev| changed(&options.root, rev))
+        .transpose()?;
     let filters = Filters::new(args, options)?;
     let mut plan = vec![];
     let mut cache = BTreeMap::<PathBuf, (Rc<source::Program>, Vec<Rc<Declaration>>)>::new();
+    let required: BTreeSet<_> = options
+        .projects
+        .iter()
+        .filter(|p| p.included && !p.teardown)
+        .flat_map(|p| p.dependencies.iter().copied())
+        .collect();
     let mut only = false;
     let mut total = 0;
     let default_pattern = Regex::new(r"(?i)\.(test|spec)\.[cm]?[jt]s$")?;
@@ -357,12 +492,17 @@ pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
         let ignore = patterns(&row["testIgnore"], true)?;
         let grep = patterns(&row["grep"], false)?;
         let invert = patterns(&row["grepInvert"], false)?;
+        let full = project.teardown || required.contains(&index);
         let selected = project.selected && !project.teardown;
-        for path in files(&project.directory, &options.root.join(&options.output))? {
+        for path in files(
+            &project.directory,
+            &options.root.join(&options.output),
+            row["respectGitIgnore"] == true,
+        )? {
             let name = slash(&path);
             if !matches_any(&matches, &name)
                 || matches_any(&ignore, &name)
-                || selected
+                || !full
                     && !filters.files.is_empty()
                     && !filters.files.iter().any(|f| f.file.is_match(&name))
             {
@@ -390,11 +530,16 @@ pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
                 );
             }
             let (code, decls) = &cache[&path];
+            // Apply file impact before .only. A focused test in an
+            // unrelated file must not suppress a changed test.
+            let selected = selected && changes.as_ref().is_none_or(|files| code.affected(files));
+            if !selected && !full {
+                continue;
+            }
             let mut enabled = vec![];
             for decl in decls {
                 if decl.only {
                     ensure!(!options.forbid_only, ".only is forbidden in {relative}");
-                    only |= selected;
                 }
                 let title = format!(
                     "{} {} {} {}",
@@ -403,24 +548,26 @@ pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
                     decl.path.join(" "),
                     decl.tags.join(" ")
                 );
-                if (!grep.is_empty() && !matches_any(&grep, &title))
-                    || matches_any(&invert, &title)
-                    || selected && !filters.accepts(&project.name, &name, decl, &title)
+                if (!grep.is_empty() && !matches_any(&grep, &title)) || matches_any(&invert, &title)
                 {
                     continue;
                 }
-                enabled.push(decl)
+                let picked = selected && filters.accepts(&project.name, &name, decl, &title);
+                only |= picked && decl.only;
+                if full || picked {
+                    enabled.push((decl, picked))
+                }
             }
             for repeat in 0..project.repeat {
                 let mut previous = None;
-                for &decl in &enabled {
-                    let case = project.case(decl.clone(), &relative, repeat)?;
-                    if selected
+                for &(decl, picked) in &enabled {
+                    let mut case = project.case(decl.clone(), &relative, repeat)?;
+                    case.selected = picked
                         && filters
                             .failed
                             .as_ref()
-                            .is_some_and(|set| !set.contains(&case.key))
-                    {
+                            .is_none_or(|set| set.contains(&case.key));
+                    if !full && !case.selected {
                         continue;
                     }
                     total += 1;
@@ -446,15 +593,35 @@ pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
             }
         }
     }
-    if only {
-        for group in &mut plan {
-            let project = &options.projects[group.project];
-            if project.selected && !project.teardown {
-                group.cases.retain(|c| c.decl.only)
+    // Determine top-level work first. A project needed by any selected
+    // consumer supplies all its setup cases, independent of file filters.
+    // A sibling whose only consumer was filtered out remains dormant.
+    let selected = |case: &Case| case.selected && (!only || case.decl.only);
+    let dependencies = |roots: Vec<usize>| {
+        let mut result = BTreeSet::new();
+        let mut pending = roots;
+        while let Some(project) = pending.pop() {
+            for &dep in &options.projects[project].dependencies {
+                if result.insert(dep) {
+                    pending.push(dep)
+                }
             }
         }
-        plan.retain(|g| !g.cases.is_empty())
+        result
+    };
+    let setup = dependencies(
+        plan.iter()
+            .filter(|g| g.cases.iter().any(selected))
+            .map(|g| g.project)
+            .collect(),
+    );
+    let primary = |project: usize| !options.projects[project].teardown && !setup.contains(&project);
+    for g in &mut plan {
+        if primary(g.project) {
+            g.cases.retain(selected)
+        }
     }
+    plan.retain(|g| !g.cases.is_empty());
     if let Some(seed) = options.seed {
         plan.sort_by_cached_key(|g| {
             (
@@ -467,15 +634,13 @@ pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
         let mut cursor = 0;
         let total = plan
             .iter()
-            .filter(|g| {
-                options.projects[g.project].selected && !options.projects[g.project].teardown
-            })
+            .filter(|g| primary(g.project))
             .map(|g| g.cases.len())
             .sum::<usize>();
         let boundary = |k: usize| total / n * k + k.min(total % n);
         let range = boundary(i - 1)..boundary(i);
         plan.retain(|g| {
-            if !options.projects[g.project].selected || options.projects[g.project].teardown {
+            if !primary(g.project) {
                 return true;
             }
             let start = cursor;
@@ -483,5 +648,24 @@ pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
             range.contains(&start)
         });
     }
+    // A shard only needs setup and cleanup for its own consumers.
+    let roots: Vec<_> = plan
+        .iter()
+        .filter(|g| primary(g.project))
+        .map(|g| g.project)
+        .collect();
+    let mut active = dependencies(roots.clone());
+    active.extend(roots);
+    plan.retain(|g| {
+        let project = &options.projects[g.project];
+        if project.teardown {
+            project
+                .dependencies
+                .iter()
+                .any(|consumer| active.contains(consumer))
+        } else {
+            active.contains(&g.project)
+        }
+    });
     Ok(plan)
 }

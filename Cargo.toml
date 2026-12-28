@@ -67,10 +67,15 @@ anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+# Test selection reads local Git trees and the worktree in process.
+# Both libraries must be built in, including on hosts with system zlib.
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
 globset = { version = "0.4", default-features = false }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+# Select libgit2's zlib build directly so cc uses the workspace CRT.
+libz-sys = { version = "1.1", default-features = false, features = ["static"] }
 openh264 = "0.9.10"
 oxc_allocator = "0.159"
 oxc_ast = "0.159"

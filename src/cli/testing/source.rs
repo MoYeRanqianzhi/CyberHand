@@ -163,6 +163,14 @@ pub(super) struct Program {
 }
 
 impl Program {
+    // This is the linked graph including the entry point and indirect
+    // imports. Match real paths so aliases cannot hide fixture changes.
+    pub fn affected(&self, files: &BTreeSet<PathBuf>) -> bool {
+        self.sources
+            .iter()
+            .any(|source| files.contains(Path::new(&source.file)))
+    }
+
     pub fn inline_site(&self, p: &Value) -> Result<(&Source, &[Literal])> {
         let file = p["_site"]["file"]
             .as_str()

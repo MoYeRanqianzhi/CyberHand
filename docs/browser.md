@@ -527,7 +527,13 @@ ch test --list
 ch test form.spec.ts --grep @form --workers 2 --retries 1
 ch test --browser all --trace retain-on-failure --reporter html,junit
 ch test --last-failed
+ch test --only-changed --list
+ch test --only-changed=main
 ```
+
+在 Git 工作区内，`--only-changed` 选择相对 `HEAD` 有变化的用例文件，以及直接或间接导入变动模块的用例文件。比较包括已暂存、未暂存和未被忽略的新文件。也可以指定本地提交、分支或标签。命令只读取本地仓库，无需另装 Git。没有受影响的用例时返回成功。通过筛选的项目仍会运行需要的准备和清理项目，除非指定 `--no-deps`。
+
+自动收集用例时，默认读取各级 `.gitignore`。显式设置 `testDir` 后默认不应用忽略规则。可在全局配置或各项目中设置 `respectGitIgnore` 切换。
 
 默认收集 `*.spec.js`、`*.test.ts` 等 JS、TS 文件，也识别 `.mjs`、`.cjs`、`.mts` 和 `.cts`。可用 `文件名:行号`、`--grep-invert`、`--test-list` 和 `--project` 筛选。用 `--fully-parallel` 拆开独立用例，`--repeat-each 2` 重复运行，`--shard 1/3` 选择第一片。显式串行组保持顺序，失败时在新 Worker 中从组首重试。普通用例失败时只重试该用例。每个 Worker 拥有独立解释器和浏览器控制者。
 
