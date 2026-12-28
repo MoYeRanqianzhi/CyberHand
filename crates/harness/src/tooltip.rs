@@ -176,7 +176,16 @@ impl Popup {
                 )?;
             }
         }
-        self.frame.info = contents.info;
+        // A reused picker might follow a different panel type. Only its
+        // surface properties survive. Recompute gestures and highlights
+        // from the current choices before presenting.
+        self.frame = Frame {
+            scale,
+            info: contents.info,
+            blend: self.frame.blend,
+            matte: self.frame.matte,
+            ..Default::default()
+        };
         self.canvas
             .renderer
             .update_changed(previous_ink, &contents.mask);

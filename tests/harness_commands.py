@@ -205,24 +205,27 @@ def exercise(proc, hwnd, settings, samples, seconds, strict):
     def confirm(previous):
         # Wait for the notice before opening app.json. An open CRT file
         # handle could deny an atomic rename on Windows.
-        ms, _, _ = step("enter", 54)
+        ms, notice, _ = step("enter", 54)
         new = uuid.UUID(json.loads(settings.read_text())["pinned_session"])
         assert new != previous
         time.sleep(.06)
         step("esc", 0)
         time.sleep(.06)
-        return ms, new
+        return ms, new, notice[0]
 
     time.sleep(.3)
     assert not panel(), "unexpected startup notice"
     log(scale=scale, visible_idle=idle(proc, seconds))
     starts, filters, pins = [], [], []
     missing = changed = 0
+    reused = notices = 0
+    last = None
     pinned = None
     begin = sample(proc)
     for _ in range(samples):
         ms, first, _ = step("/", 432)
         starts.append(ms)
+        reused += first[0] == last
         # This fixed local catalog has eight, three and one matching
         # rows. Backspace expands the menu into its original allocation.
         for token, height in [("n", 330), ("e", 160), ("w", 92), ("back", 160), ("w", 92)]:
@@ -234,13 +237,24 @@ def exercise(proc, hwnd, settings, samples, seconds, strict):
         # Submit as soon as the final geometry becomes observable. Posting
         # all keydowns together would put the OS-generated WM_CHAR messages
         # behind unrelated keys, a sequence unlike ordinary keyboard input.
-        ms, pinned = confirm(pinned)
+        ms, pinned, last = confirm(pinned)
+        notices += last == first[0]
         pins.append(ms)
     end = sample(proc)
-    log(slash=summary(starts), filter=summary(filters), enter_notice=summary(pins),
-        changed_window=changed, missing_window=missing, start=begin, end=end)
+    log(first_slash_ms=round(starts[0], 3), reopen=summary(starts[1:]) if samples > 1 else None,
+        filter=summary(filters), enter_notice=summary(pins), changed_window=changed,
+        missing_window=missing, reused_for_notice=notices, reused_for_reopen=reused,
+        start=begin, end=end)
     if strict:
         assert not changed and not missing
+    # FindWindow includes invisible targets. Check expiry even while
+    # the editor itself is still alive, before testing a fresh open.
+    wait(proc, lambda: not find(None, "CyberHand commands"), "retired window", 3)
+    time.sleep(.1)
+    ms, _, _ = step("/", 432)
+    log(after_expiry_ms=round(ms, 3), resources=sample(proc))
+    step("esc", 0)
+    time.sleep(.06)
     key("esc")
     wait(proc, lambda: not window(proc.pid, "Harness"), "hide")
     time.sleep(.3)

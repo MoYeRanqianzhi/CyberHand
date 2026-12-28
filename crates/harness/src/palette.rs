@@ -1056,6 +1056,27 @@ impl Panel {
 }
 
 impl Preview {
+    /// A pin confirmation often follows Enter in the same event batch.
+    /// Recreating a swap chain for it costs more than laying out the
+    /// whole list. Hide the old target immediately and keep at most one
+    /// live surface through a short editing pause. Never hide an inline
+    /// Wayland parent or reuse a captured desktop behind another window.
+    pub(super) fn dismiss_panel(&mut self) {
+        if !self.panel.active() && self.panel.popup.is_none() {
+            return;
+        }
+        let panel = std::mem::take(&mut self.panel);
+        if (panel.source.is_some() || panel.expires.is_some())
+            && !self.occluded
+            && let Some(popup) = panel.popup
+            && popup.frame.blend == crate::render::DesktopBlend::Live
+        {
+            popup.window.set_visible(false);
+            let deadline = Instant::now() + Duration::from_millis(750);
+            self.spare_panel = Some((deadline, Box::new(popup)));
+        }
+    }
+
     pub fn show_panel(&mut self, events: &ActiveEventLoop) -> Result<()> {
         let p = &mut self.panel;
         if !p.active() || p.mapped().is_some() {
@@ -1092,13 +1113,30 @@ impl Preview {
             });
         }
         let contents = p.contents(&mut self.line, self.frame.scale, width);
+        // No extra wakeup for cache expiry. The visible editor is already
+        // animating and drops this entry on blur, occlusion or dismissal.
+        let spare = self.spare_panel.take();
+        let mut reveal = false;
+        if p.popup.is_none()
+            && (p.source.is_some() || p.expires.is_some())
+            && let Some((until, popup)) = spare
+            && Instant::now() < until
+        {
+            p.popup = Some(*popup);
+            p.uploaded.clear();
+            // While parked the window has no valid input target. A new
+            // presentation must replace every pixel before it is shown.
+            reveal = true;
+        }
         if let Some(mut popup) = p.popup.take()
             && popup.update_panel(&self.window, self.frame.scale, &contents, &p.uploaded)?
         {
             // A shrink only writes the visible prefix. Preserve the
             // untouched tail so backspacing can compare against the
             // same texels when they come back into view.
-            if contents.mask.len() < p.uploaded.len() {
+            if p.source.is_none() {
+                p.uploaded.clear();
+            } else if contents.mask.len() < p.uploaded.len() {
                 p.uploaded[..contents.mask.len()].copy_from_slice(&contents.mask);
             } else {
                 p.uploaded = contents.mask;
@@ -1106,7 +1144,13 @@ impl Preview {
             p.present(popup);
             // The reused window may never receive an expose. Commit the
             // new pixels, highlight and thumb together in this paint.
-            return p.redraw(&mut self.line);
+            p.redraw(&mut self.line)?;
+            if reveal {
+                let window = &p.popup.as_ref().unwrap().window;
+                window.set_visible(true);
+                window.request_redraw();
+            }
+            return Ok(());
         }
         let popup = Popup::open(
             events,

@@ -203,7 +203,7 @@ impl Preview {
 
     pub fn end_picker(&mut self) {
         self.picker.set("");
-        self.panel = Panel::default();
+        self.dismiss_panel();
         self.window.set_ime_allowed(!self.input.native());
     }
 
@@ -267,7 +267,7 @@ impl Preview {
                     .filter(Panel::query(controls, self.input.task, query));
             }
         } else {
-            self.panel = Panel::default();
+            self.dismiss_panel();
         }
     }
 

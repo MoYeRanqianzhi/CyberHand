@@ -100,6 +100,9 @@ struct Preview {
     tooltip: tooltip::Tooltip,
     occluded: bool,
     panel: Panel,
+    // Only a recently dismissed, non-activating live command window.
+    // Its selection, input, cached labels and query never leave Panel.
+    spare_panel: Option<(Instant, Box<tooltip::Popup>)>,
     picker: picker::Picker,
     recall: picker::Recall,
     showcase: Option<show::Showcase>,
@@ -250,6 +253,7 @@ impl Preview {
             tooltip: tooltip::Tooltip::default(),
             occluded: false,
             panel: Panel::default(),
+            spare_panel: None,
             picker: Default::default(),
             recall: Default::default(),
             showcase: None,
@@ -353,6 +357,7 @@ impl Preview {
 
     fn resize(&mut self, size: PhysicalSize<u32>, scale: f32) -> Result<()> {
         self.panel.popup = None;
+        self.spare_panel = None;
         self.showcase = None;
         self.tooltip.aim(None);
         self.frame.scale = scale;
@@ -445,8 +450,15 @@ impl Preview {
         // Build a filtered panel before sizing the surface. Presenting
         // just the editor for one frame would collapse and expand the
         // inline Wayland window on every keystroke.
+        if self
+            .spare_panel
+            .as_ref()
+            .is_some_and(|(until, _)| now >= *until)
+        {
+            self.spare_panel = None;
+        }
         if self.panel.expires.is_some_and(|until| now >= until) {
-            self.panel = Panel::default();
+            self.dismiss_panel();
             self.refresh = true;
         }
         if self.panel.active() {
@@ -572,7 +584,7 @@ impl Preview {
             } else if self.panel.source.is_some() {
                 self.input.set_command("");
             }
-            self.panel = Panel::default();
+            self.dismiss_panel();
             self.update();
             self.request = Some(cmd);
         } else if let Some(text) = self.panel.completion() {
@@ -745,6 +757,7 @@ impl Preview {
                 self.occluded = value;
                 #[cfg(windows)]
                 if value {
+                    self.spare_panel = None;
                     self.lens.suspend();
                 }
             }
@@ -764,6 +777,7 @@ impl Preview {
                 self.showcase = None;
                 self.tooltip.aim(None);
                 self.panel.popup = None;
+                self.spare_panel = None;
             }
             // Enter and leave affect only visual feedback. A drop can
             // deliver a batch of paths, so shape the final line once
@@ -858,6 +872,7 @@ impl Preview {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(false) => {
                 self.tooltip.aim(None);
+                self.spare_panel = None;
                 self.dragging = false;
                 self.pressed = None;
                 self.modifiers = ModifiersState::empty();
@@ -913,7 +928,7 @@ impl Preview {
                             if self.panel.source.is_some() {
                                 self.input.set_command("");
                             }
-                            self.panel = Panel::default();
+                            self.dismiss_panel();
                             self.update();
                         } else if self.input.cancel_voice() {
                             self.update();
