@@ -295,6 +295,9 @@ class Xvfb:
         hwnd = self.foreground()
         if hwnd <= 1 or hwnd == self.baseline:
             return False
+        return self.owned(hwnd, pid, title)
+
+    def owned(self, hwnd, pid, title):
         # A second launch must recall the original process. A window
         # title alone cannot distinguish two instances of the editor.
         kind, size, count, left = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong()
@@ -315,6 +318,30 @@ class Xvfb:
             return name.value == title.encode()
         finally:
             self.lib.XFree(name)
+
+    def commands(self, pid, height):
+        """Find the editor's non-activating picker at a given logical height."""
+        x, d = self.lib, self.display
+        root, parent = c.c_ulong(), c.c_ulong()
+        children = c.POINTER(c.c_ulong)()
+        count = c.c_uint()
+        scale = self.editor()[3]
+        assert x.XQueryTree(d, x.XDefaultRootWindow(d), c.byref(root), c.byref(parent),
+                            c.byref(children), c.byref(count))
+        try:
+            for i in reversed(range(count.value)):
+                hwnd = children[i]
+                if not self.owned(hwnd, pid, "CyberHand commands"):
+                    continue
+                # The picker can disappear between the title and geometry
+                # replies. Ignore an obsolete ID and observe the next paint.
+                fields = [c.c_int() for _ in range(6)]
+                if x.XGetGeometry(d, c.c_ulong(hwnd), c.byref(root),
+                                  *(c.byref(field) for field in fields)):
+                    if abs(fields[3].value - height * scale) <= 1:
+                        return hwnd
+        finally:
+            x.XFree(children)
 
 
 class Exchange:
@@ -1250,6 +1277,32 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         request.finish("cancel-checked")
         settled()
         log(history="ok", file_picker="ok", self_status="ok", cancel_task="ok")
+
+        # Hold a real request across the entire edit. Enter while the
+        # worker owns the journal must neither steer it nor queue a switch.
+        # Releasing that worker must replace the explanation with the one
+        # actionable row, without requiring another keystroke to refresh.
+        busy = control("new")["pinned_session"]
+        wake()
+        enter("hold-session")
+        held = next_request()
+        until(restored, "editor stayed open after admission")
+        wake()
+        editor = desk.foreground()
+        enter("/new")
+        until(lambda: desk.commands(proc.pid, 54), "busy /new did not show its explanation")
+        assert control("status")["active"] and pin() == busy and server.pending.empty()
+        held.finish("session-released")
+        settled()
+        until(lambda: desk.commands(proc.pid, 92), "idle /new was not refreshed")
+        assert focused() and desk.foreground() == editor and pin() == busy and server.pending.empty()
+        gesture("press", "enter")
+        until(lambda: control("status")["pinned_session"] != busy, "second Enter did not run /new")
+        assert pin() not in (first, busy) and server.pending.empty()
+        assert control("pin", first)["pinned_session"] == first
+        control("hide-all")
+        until(restored, "confirmation retained focus")
+        log(busy_command="requires a fresh confirmation")
 
         wake()
         enter("hold-open")
