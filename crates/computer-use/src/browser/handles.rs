@@ -374,8 +374,15 @@ impl Page<'_> {
                 )
             };
             let asynchronous = if raw { "" } else { "async " };
+            let bindings = if let Some(names) = p.get("evaluationBindings") {
+                self.browser
+                    .wire
+                    .state(|s| s.evaluation_source(&self.session, run, names))?
+            } else {
+                String::new()
+            };
             let source = format!(
-                "{asynchronous}function(input,...rest){{ const refs={refs}; const arg=({})(input,rest); {output}; }}",
+                "{asynchronous}function(input,...rest){{ {bindings}const refs={refs}; const arg=({})(input,rest); {output}; }}",
                 include_str!("argument.js"),
             );
             (

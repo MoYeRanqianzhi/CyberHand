@@ -402,6 +402,7 @@ impl State {
                 if method == "Page.frameDetached" {
                     t.webmcp.forget(&p["frameId"]);
                 }
+                let mut new_page_document = false;
                 match method {
                     name if name.starts_with("WebMCP.") => {
                         t.webmcp.event(name, p);
@@ -460,6 +461,9 @@ impl State {
                     }
                     "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
                         let frame = &p["frame"];
+                        new_page_document = t.info.kind == "page"
+                            && (frame["loaderId"].is_null()
+                                || frame["loaderId"].as_str() != t.loader.as_deref());
                         t.loader = frame["loaderId"].as_str().map(str::to_owned);
                         t.cache = Default::default();
                         t.info.url = field(frame, "url");
@@ -504,6 +508,7 @@ impl State {
                             && t.loader.as_deref() != p["loaderId"].as_str() =>
                     {
                         t.loader = p["loaderId"].as_str().map(str::to_owned);
+                        new_page_document = t.info.kind == "page";
                         t.cache = Default::default();
                         t.ready = false;
                         t.loaded = false;
@@ -594,6 +599,10 @@ impl State {
                     | "Network.requestWillBeSentExtraInfo"
                     | "Network.responseReceivedExtraInfo" => return effects,
                     _ => {}
+                }
+                if new_page_document && !self.scripts.is_empty() {
+                    let tab = t.info.id.clone();
+                    effects.extend(self.release_evaluations(&tab));
                 }
             }
         }

@@ -17,7 +17,7 @@ value=>{
             const type=v.constructor.name
             return ["bytes",Array.from(new Uint8Array(v.buffer,v.byteOffset,v.byteLength)),Object.hasOwn(types,type)?types[type]:"ui8"]
         }
-        if(v instanceof ArrayBuffer)return ["bytes",Array.from(new Uint8Array(v))]
+        if(v instanceof ArrayBuffer)return ["buffer",Array.from(new Uint8Array(v))]
         if(seen.has(v))return ["link",seen.get(v)]
         seen.set(v,seen.size)
         const entries=[]

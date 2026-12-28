@@ -1530,6 +1530,76 @@ def check_init_scripts(cli):
     }""")["result"]
     assert leftover==[0,0],leftover
     print("Bindings, typed values, source frames, rejection and script cleanup passed.")
+    check_evaluation_callbacks(cli)
+
+
+def check_evaluation_callbacks(cli):
+    """Functions are opt-in and local to a document or an init registration."""
+    values=cli("run-code","""async original=>{
+        const page=await original.context().newPage(original.url())
+        await page.bringToFront()
+        const options={exposeFunctions:true}
+        let count=0
+        const sum=n=>n+(++count)
+        const result=[]
+        let rejected=false
+        try{await page.evaluate(fn=>fn(3),sum)}catch{rejected=true}
+        result.push(rejected)
+        const data=new Int16Array([-8,2048,33,4]).subarray(1,3)
+        const types=await page.evaluate(async({fn,data,buf})=>{
+            if(!(data instanceof Int16Array) || data.length!==2 || !(buf instanceof ArrayBuffer))throw Error("lost input type")
+            return [await fn(data[0]),data,new BigInt64Array([-12n]),new Float32Array([3.5]),new Uint8ClampedArray([260]),buf]
+        },{fn:sum,data,buf:new Uint8Array([2,4]).buffer},options)
+        result.push(types[0],types[1] instanceof Int16Array && types[1][1],
+            types[2] instanceof BigInt64Array && String(types[2][0]),types[3] instanceof Float32Array && types[3][0],
+            types[4] instanceof Uint8ClampedArray && types[4][0],types[5] instanceof ArrayBuffer && new Uint8Array(types[5])[1])
+        const handle=await page.evaluateHandle(fn=>({fn}),sum,options)
+        result.push(await handle.evaluate((obj,n)=>obj.fn(n),4))
+        const answer=await handle.evaluateHandle(async(obj,fn)=>fn(await obj.fn(7)),sum,options)
+        result.push(await answer.jsonValue())
+        await handle.dispose()
+        await answer.dispose()
+        const titles=await page.locator("body").evaluate((node,fn)=>fn(node.tagName),async tag=>[tag,await page.title()],options)
+        result.push(titles)
+        const cross=new URL(page.url())
+        cross.hostname="localhost"
+        await page.evaluate(url=>new Promise(resolve=>{
+            const f=document.createElement("iframe")
+            f.name="sub"
+            f.onload=()=>resolve(true)
+            f.src=url
+            document.body.append(f)
+        }),cross.href)
+        result.push(await page.frame("sub").evaluate(fn=>fn(1),sum,options))
+        result.push(await page.evaluate(fn=>fn().catch(e=>e.message),()=>{throw Error("callback failed")},options))
+        await page.reload()
+        result.push(await page.evaluate(()=>typeof window.__playwright__binding__controller__))
+        result.push(await page.evaluate(fn=>fn(1),sum,options))
+        const graph={n:43n,fn:sum}
+        Object.defineProperty(graph,"self",{enumerable:true,get:()=>graph})
+        const init=await page.context().addInitScript(a=>{
+            window.graph=[a.self===a,String(a.n)]
+            window.invoke=a.fn
+        },graph,options)
+        await page.reload()
+        result.push(await page.evaluate(async()=>[window.graph,await window.invoke(1)]))
+        await init.dispose()
+        await page.reload()
+        result.push(await page.evaluate(()=>typeof window.invoke))
+        await page.addInitScript(fn=>{window.transient=fn},sum,options)
+        await page.addInitScript(v=>{window.persistent=String(v)},77n)
+        return result
+    }""")["result"]
+    assert values==[True,2049,33,"-12",3.5,255,4,6,14,["BODY","Local only"],6,"callback failed",
+                    "undefined",7,[[True,"43"],8],"undefined"],values
+    after=cli("run-code","""async page=>{
+        await page.reload()
+        const result=await page.evaluate(()=>[typeof window.transient,window.persistent,typeof window.__playwright__binding__controller__])
+        await page.close()
+        return result
+    }""")["result"]
+    assert after==["undefined","77","undefined"],after
+    print("Evaluation callbacks, typed arrays, graph arguments and document/run cleanup passed.")
 
 
 def check_socket_routes(cli):

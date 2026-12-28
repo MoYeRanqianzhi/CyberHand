@@ -271,7 +271,16 @@ impl Client {
                 }
                 return Ok(json!({}));
             }
-            "Runtime.addBinding" => return self.binding(sid, p).await,
+            "Runtime.addBinding" => {
+                let result = self.binding(sid, p).await?;
+                // Evaluation callbacks have no bootstrap registration.
+                // Supply the transport alone to present and future frames.
+                if p["document"] == true {
+                    self.refresh_scripts(sid).await?;
+                    self.run_current(sid, "", "").await?;
+                }
+                return Ok(result);
+            }
             "Inspector.retireScripts"
             | "Runtime.removeBinding"
             | "Page.removeScriptToEvaluateOnNewDocument" => {

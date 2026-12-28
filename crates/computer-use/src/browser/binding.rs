@@ -18,6 +18,9 @@ pub(super) struct Binding {
     pub name: String,
     key: String,
     hidden: bool,
+    // A function passed to evaluate belongs to the current page
+    // document. An initialization callback spans future navigations.
+    pub document: bool,
     socket: bool,
     wide: bool,
 }
@@ -25,7 +28,8 @@ pub(super) struct Binding {
 impl Binding {
     pub fn new(p: &Value) -> Result<Self> {
         let socket = p["action"] == "route-websocket";
-        let name = if socket {
+        let hidden = !socket && p["noGlobal"] == true;
+        let name = if socket || (hidden && p["name"].is_null()) {
             Uuid::new_v4().to_string()
         } else {
             text(p, "name")?.to_owned()
@@ -37,7 +41,8 @@ impl Binding {
         Ok(Self {
             run: run_id(p)?,
             name,
-            hidden: p["noGlobal"] == true,
+            hidden,
+            document: hidden && p["document"] == true && p["contextWide"] != true,
             socket,
             wide: p["contextWide"] == true,
             key: format!("__ch_{}", Uuid::new_v4().simple()),
@@ -58,7 +63,7 @@ impl Binding {
             },
             self.wide,
             channel && !self.socket,
-            if channel && self.hidden {
+            if self.hidden {
                 include_str!("server/binding.js")
             } else {
                 "null"

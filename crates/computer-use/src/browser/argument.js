@@ -15,6 +15,7 @@
             case "error":return Object.assign(new Error(v[2]),{name:v[1],stack:v[3]})
             case "callback":return (...args)=>globalThis[v[1]](...args)
             case "channelBinding":return globalThis.__playwright__binding__controller__.callback(v[1])
+            case "buffer":return Uint8Array.from(v[1]).buffer
             case "bytes":{
                 const bytes=Uint8Array.from(v[1])
                 // The type is data, never a property path or source.

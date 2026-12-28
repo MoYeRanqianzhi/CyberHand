@@ -828,7 +828,18 @@ try {
 }
 ```
 
-页面级绑定会安装到子框架，上下文级绑定还会安装到新标签。所有网页输入都应视为不可信数据，特别要避免直接转发到文件、命令或代理工具。绑定和对象句柄随脚本结束而释放。`addInitScript()` 的注册可跨脚本保留，调用返回对象的 `dispose()` 可停止向后续文档注入，已经执行的代码仍然生效。
+页面级绑定会安装到子框架，上下文级绑定还会安装到新标签。所有网页输入都应视为不可信数据，特别要避免直接转发到文件、命令或代理工具。绑定和对象句柄随脚本结束而释放。
+
+只想给一段页面代码传入回调时，在 `evaluate()`、`evaluateHandle()` 或 `addInitScript()` 的第三个参数中显式开启 `exposeFunctions`。回调在本次脚本中运行，网页会得到一个 Promise。参数还支持类型数组、ArrayBuffer、BigInt、日期、正则和循环引用。
+
+```js
+const rate = 3
+const value = await page.evaluate(async ({convert}) => {
+    return await convert(14)
+}, {convert: n => rate * n}, {exposeFunctions: true})
+```
+
+求值回调在主框架切换到新文档时释放。`addInitScript()` 可以跨导航，带回调的注册随本次脚本结束释放，纯页面代码可跨脚本保留。调用返回对象的 `dispose()` 可停止向后续文档注入并撤销关联的回调，已经执行的页面代码仍然生效。
 
 三种引擎均支持初始化脚本、页面回调、模拟时钟与 WebSocket 路由。Firefox 在连接新弹窗前就可能运行页面代码。需要在弹窗首段代码之前设置变量时，在打开弹窗前用 `context.addInitScript()` 注册。这个提前注入的路径要求弹窗保留 `window.opener`，不要依赖首次加载时网页已经能调用宿主回调。
 

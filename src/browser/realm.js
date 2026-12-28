@@ -47,6 +47,8 @@ function __chRealms(state,makePage,attachHandles) {
         activeSockets=new Set(data.sockets||[])
         if(sockets.size>512)for(const id of sockets.keys())if(!activeSockets.has(id) && sockets.size>512)sockets.delete(id)
         for(const item of frames)item.detached=true
+        if(main.loaderId && data.frames[0]?.loaderId && main.loaderId!==data.frames[0].loaderId)
+            state.releaseCallbacks()
         frames=data.frames.map((f,i)=>{
             const item=i===0?main:(frameIndex.get(f.id)??{})
             Object.assign(item,f,{detached:false})

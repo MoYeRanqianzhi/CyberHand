@@ -19,9 +19,9 @@ const REMOVE: &str = "Page.removeScriptToEvaluateOnNewDocument";
 
 pub(super) struct Registration {
     pub id: Uuid,
-    // A channel installs scripts on borrowed pages only for the
-    // lifetime of its connection. Host scripts retain their usual scope.
-    channel: Option<Uuid>,
+    // Channel scripts and scripts referencing interpreter closures
+    // cannot outlive their owner. Pure local source may be persistent.
+    owner: Option<Uuid>,
     pub binding: Option<Binding>,
     pub clock: Option<super::clock::Model>,
     recording: Option<Recording>,
@@ -35,7 +35,7 @@ impl Registration {
     pub fn clock(context: String, tab: Option<String>, model: super::clock::Model) -> Self {
         Self {
             id: Uuid::new_v4(),
-            channel: None,
+            owner: None,
             context,
             tab,
             source: model.source(),
@@ -51,11 +51,19 @@ impl Registration {
             .as_mut()
             .filter(|_| self.tab.as_deref() == Some(tab))
     }
-    fn binding_params(&self) -> Option<Value> {
-        self.binding
+    fn document(&self) -> bool {
+        self.binding.as_ref().is_some_and(|b| b.document)
+    }
+    fn binding_params(&self, engine: super::Engine) -> Option<Value> {
+        let mut params = self
+            .binding
             .as_ref()
             .map(Binding::params)
-            .or_else(|| self.recording.as_ref().map(Recording::params))
+            .or_else(|| self.recording.as_ref().map(Recording::params))?;
+        if self.document() && engine.inspector() {
+            params["document"] = json!(true);
+        }
+        Some(params)
     }
     pub fn applies(&self, t: &Target, owner: &str) -> bool {
         !t.storage_document
@@ -114,10 +122,12 @@ impl State {
         };
         let mut commands = Vec::new();
         for r in self.scripts.iter().filter(|r| r.applies(t, &owner)) {
-            if let Some(params) = r.binding_params() {
+            if let Some(params) = r.binding_params(self.engine) {
                 commands.push(((session.to_owned(), "Runtime.addBinding", params), None));
             }
-            commands.push(((session.to_owned(), ADD, r.params()), Some(r.id)));
+            if !r.document() {
+                commands.push(((session.to_owned(), ADD, r.params()), Some(r.id)));
+            }
         }
         commands
     }
@@ -200,12 +210,52 @@ impl State {
         }
         effects
     }
+    // A new document can run its startup scripts before the host sees
+    // the commit event. Mount evaluate callbacks only in an explicit
+    // evaluation of their own frame, never in the page bootstrap list.
+    pub fn evaluation_source(&self, session: &str, run: Uuid, names: &Value) -> Result<String> {
+        let Some(names) = names.as_array() else {
+            return Ok(String::new());
+        };
+        let owner = self.page_owner(session);
+        let mut source = String::new();
+        let mut seen = std::collections::HashSet::new();
+        for name in names {
+            let Some(reg) = self.scripts.iter().find(|s| {
+                s.tab.is_some()
+                    && s.tab == owner
+                    && s.binding
+                        .as_ref()
+                        .is_some_and(|b| b.document && b.run == run && b.name == *name)
+            }) else {
+                anyhow::bail!("Evaluation callback expired");
+            };
+            if seen.insert(reg.id) {
+                source.push_str(&reg.source);
+                source.push_str(";\n");
+            }
+        }
+        Ok(source)
+    }
+    pub fn release_evaluations(&mut self, tab: &str) -> Vec<Effect> {
+        let ids = self
+            .scripts
+            .iter()
+            .filter(|s| {
+                s.tab.as_deref() == Some(tab) && s.binding.as_ref().is_some_and(|b| b.document)
+            })
+            .map(|s| s.id)
+            .collect::<Vec<_>>();
+        ids.into_iter()
+            .flat_map(|id| self.remove_script(id))
+            .collect()
+    }
     pub fn release_bindings(&mut self, run: Option<Uuid>) -> Vec<Effect> {
         let ids = self
             .scripts
             .iter()
             .filter(|r| {
-                r.channel.is_some_and(|id| run == Some(id))
+                r.owner.is_some_and(|id| run == Some(id))
                     || r.binding
                         .as_ref()
                         .is_some_and(|b| run.is_none_or(|id| id == b.run))
@@ -327,6 +377,8 @@ impl Browser {
                         && r.tab == target
                         && r.recording.is_some() == recording
                         && r.clock.is_none()
+                        && r.owner
+                            .is_none_or(|owner| super::callbacks::run_id(p).ok() == Some(owner))
                         && r.binding
                             .as_ref()
                             .is_none_or(|b| super::callbacks::run_id(p).ok() == Some(b.run))),
@@ -366,25 +418,42 @@ impl Browser {
         } else {
             None
         };
-        let source = if let Some(rec) = &recording {
+        let mut result = json!({"identifier":id.to_string()});
+        let mut source = if let Some(rec) = &recording {
             rec.source()
         } else if let Some(b) = &binding {
+            if p["noGlobal"] == true {
+                result["callbackName"] = json!(b.name);
+            }
             b.source(self.guest)
-        } else if wide && self.engine() == super::Engine::Firefox {
-            // Once attached, Firefox runs both context and page lists
-            // on subsequent navigations. Each document owns its marker.
-            let marker = json!(format!("__ch_init_{}", id.simple()));
+        } else if let Some(arg) = p.get("initArgument") {
+            // JSON supplies only array literals and scalar data. Decode
+            // property names and cycles inside each new document, using
+            // exactly the same value graph as a normal evaluation.
             format!(
-                "if (!Object.hasOwn(globalThis,{marker})) {{Object.defineProperty(globalThis,{marker},{{value:true}});\n{}\n}}",
-                text(p, "code")?
+                "({}\n)(({})({},[]))",
+                text(p, "code")?,
+                include_str!("argument.js"),
+                arg
             )
         } else {
             text(p, "code")?.to_owned()
         };
+        if binding.is_none()
+            && recording.is_none()
+            && wide
+            && self.engine() == super::Engine::Firefox
+        {
+            // Once attached, Firefox runs both context and page lists
+            // on subsequent navigations. Each document owns its marker.
+            let marker = json!(format!("__ch_init_{}", id.simple()));
+            source = format!(
+                "if (!Object.hasOwn(globalThis,{marker})) {{Object.defineProperty(globalThis,{marker},{{value:true}});\n{source}\n}}"
+            );
+        }
         let script = Registration {
             id,
-            channel: self
-                .guest
+            owner: (self.guest || p["runScoped"] == true)
                 .then(|| super::callbacks::run_id(p))
                 .transpose()?,
             context,
@@ -396,7 +465,7 @@ impl Browser {
             installed: HashMap::new(),
         };
         self.install_script(script).await?;
-        Ok(json!({"identifier":id.to_string()}))
+        Ok(result)
     }
 
     pub(super) async fn install_script(&self, script: Registration) -> Result<()> {
@@ -404,7 +473,8 @@ impl Browser {
         let wide = script.tab.is_none();
         let clock = script.clock.is_some();
         let params = script.params();
-        let binding_params = script.binding_params();
+        let binding_params = script.binding_params(self.engine());
+        let document = script.document();
         let (sessions, early) = self.wire.state(|s| -> Result<_> {
             if script.recording.is_some() {
                 ensure!(
@@ -466,6 +536,9 @@ impl Browser {
                     .call(&session, "Runtime.addBinding", params.clone())
                     .await?;
             }
+            if document {
+                continue;
+            }
             let result = self.wire.install(&session, id, params.clone()).await;
             if !self.wire.state(|s| s.find(&session).is_some()) {
                 continue;
@@ -504,7 +577,7 @@ fn storage_documents_are_not_live_script_destinations() {
     let id = Uuid::new_v4();
     state.scripts.push(Registration {
         id,
-        channel: None,
+        owner: None,
         context: String::new(),
         tab: None,
         source: String::new(),

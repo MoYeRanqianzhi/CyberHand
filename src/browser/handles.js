@@ -2,6 +2,9 @@
 // looks like a handle is still data unless this interpreter registered it.
 function __chHandles() {
     const handles=new Map()
+    // Keep an explicit whitelist in both realms. A page-provided type
+    // tag must never resolve an arbitrary interpreter global.
+    const types={i8:Int8Array,ui8:Uint8Array,ui8c:Uint8ClampedArray,i16:Int16Array,ui16:Uint16Array,i32:Int32Array,ui32:Uint32Array,f16:Float16Array,f32:Float32Array,f64:Float64Array,bi64:BigInt64Array,bui64:BigUint64Array}
     function decode(row,seen=[]){
         switch(row[0]){
             case "undefined":return undefined
@@ -12,7 +15,12 @@ function __chHandles() {
             case "number":return Number(row[1])
             case "big":return BigInt(row[1])
             case "error":return Object.assign(new Error(row[2]),{name:row[1],stack:row[3]})
-            case "bytes":return new Uint8Array(row[1])
+            case "buffer":return new Uint8Array(row[1]).buffer
+            case "bytes":{
+                const type=row[2]
+                const Type=Object.hasOwn(types,type)?types[type]:Uint8Array
+                return new Type(new Uint8Array(row[1]).buffer)
+            }
             case "object":case "list":{
                 const value=row[0]==="list"?[]:{}
                 seen.push(value)
@@ -28,12 +36,18 @@ function __chHandles() {
             default:return row[1]
         }
     }
-    function pack(value){
+    function pack(value,callbacks){
         const seen=new Map(),refs=[]
         function encode(v){
             if(v===undefined)return ["undefined"]
             if(typeof v==="number" && (!Number.isFinite(v)||Object.is(v,-0)))return ["number",Object.is(v,-0)?"-0":String(v)]
             if(typeof v==="bigint")return ["big",String(v)]
+            if(typeof v==="function" && callbacks){
+                // Complete validation before registering anything in
+                // the browser. Repeated references share a single name.
+                if(!callbacks.has(v))callbacks.set(v,["channelBinding"])
+                return callbacks.get(v)
+            }
             if(typeof v==="function" || typeof v==="symbol")throw new TypeError("Unsupported evaluation argument")
             if(v===null || typeof v!=="object")return ["value",v]
             if(handles.has(v)){
@@ -45,14 +59,18 @@ function __chHandles() {
             if(v instanceof URL)return ["url",v.href]
             if(v instanceof RegExp)return ["regexp",v.source,v.flags]
             if(v instanceof Error)return ["error",v.name,v.message,v.stack]
-            if(v instanceof Uint8Array)return ["bytes",Array.from(v)]
+            if(v instanceof ArrayBuffer)return ["buffer",Array.from(new Uint8Array(v))]
+            if(ArrayBuffer.isView(v)){
+                const type=Object.keys(types).find(k=>v instanceof types[k])??"ui8"
+                return ["bytes",Array.from(new Uint8Array(v.buffer,v.byteOffset,v.byteLength)),type]
+            }
             if(seen.has(v))return ["link",seen.get(v)]
             seen.set(v,seen.size)
             return [Array.isArray(v)?"list":"object",Object.entries(v).map(([k,item])=>[k,encode(item)])]
         }
         return {arg:encode(value),handles:refs}
     }
-    function attach(page,run,loc) {
+    function attach(page,run,loc,register) {
         function handle(row){
             if(!row)return null
             const target=[{by:"handle",value:row.id}]
@@ -67,8 +85,8 @@ function __chHandles() {
                     ref.disposed=true
                     if(!page.isClosed())await run("handle-dispose",{handle:row.id})
                 },
-                evaluate(fn,arg){alive();return evaluate(fn,arg,{handle:row.id})},
-                evaluateHandle(fn,arg){alive();return evaluate(fn,arg,{handle:row.id,remote:true})},
+                evaluate(fn,arg,options){alive();return evaluate(fn,arg,{handle:row.id},options)},
+                evaluateHandle(fn,arg,options){alive();return evaluate(fn,arg,{handle:row.id,remote:true},options)},
                 getProperty:name=>obj.evaluateHandle((value,key)=>value[key],name),
                 async getProperties(){
                     alive()
@@ -107,8 +125,19 @@ function __chHandles() {
             }
             return obj
         }
-        async function evaluate(fn,arg,opts={}){
-            const data={...opts,...pack(arg),code:typeof fn==="function"?fn.toString():String(fn),expression:typeof fn!=="function"}
+        async function evaluate(fn,arg,opts={},options={}){
+            if(!options || typeof options!=="object" || Array.isArray(options))throw new TypeError("Expected evaluation options")
+            const callbacks=options.exposeFunctions?new Map():undefined
+            const data={...opts,...pack(arg,callbacks),code:typeof fn==="function"?fn.toString():String(fn),expression:typeof fn!=="function"}
+            if(callbacks?.size){
+                if(!register || data.expression)throw new TypeError("Passing callbacks requires a page function")
+                data.evaluationBindings=[]
+                for(const [callback,row] of callbacks){
+                    const name=await register(callback)
+                    data.evaluationBindings.push(name)
+                    row.push(name)
+                }
+            }
             const result=await run(opts.wait?"handle-wait":"handle-eval",data)
             return opts.remote||opts.wait?handle(result):decode(result)
         }
@@ -130,15 +159,15 @@ function __chHandles() {
         selectors(page,s=>page.locator(s))
         page._frameOwner=async child=>handle(await run("handle-frame-owner",{child}))
         page._chooserElement=async chooserId=>handle(await run("handle-chooser",{chooserId}))
-        page.evaluateHandle=(fn,arg)=>evaluate(fn,arg,{remote:true})
-        page.evaluate=(fn,arg)=>evaluate(fn,arg)
+        page.evaluateHandle=(fn,arg,options)=>evaluate(fn,arg,{remote:true},options)
+        page.evaluate=(fn,arg,options)=>evaluate(fn,arg,{},options)
         page.waitForFunction=(fn,arg,opts)=>evaluate(fn,arg,{...opts,wait:true})
         return (locator,target)=>{
             locator.elementHandle=async opts=>handle(await locator._run("handle-node",opts))
             locator.elementHandles=async()=> (await locator._run("handle-nodes")).map(handle)
-            locator.evaluate=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target})
-            locator.evaluateHandle=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,remote:true})
-            locator.evaluateAll=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,all:true})
+            locator.evaluate=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target},opts)
+            locator.evaluateHandle=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,remote:true},opts)
+            locator.evaluateAll=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,all:true},opts)
         }
     }
     // The inverse direction of evaluate uses the same value graph.

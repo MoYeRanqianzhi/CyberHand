@@ -124,7 +124,9 @@ fn write(row: &Value, next: &mut u64) -> Result<Value> {
         "url" => json!({"u":v}),
         "regexp" => json!({"r":{"p":v,"f":row[2]}}),
         "error" => json!({"e":{"n":v,"m":row[2],"s":row[3].as_str().unwrap_or_default()}}),
-        "bytes" => {
+        // The channel has only a typed-array tag. Use its byte view
+        // for ArrayBuffer while local scripts keep the buffer type.
+        "bytes" | "buffer" => {
             let data: Vec<u8> = serde_json::from_value(v.clone())?;
             json!({"ta":{"b":STANDARD.encode(data),"k":row[2].as_str().unwrap_or("ui8")}})
         }

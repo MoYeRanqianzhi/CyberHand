@@ -119,13 +119,6 @@ function __browserAPI(host,delay=__chDelay) {
             async reset(){await run("clock-reset",{})}
         }
     }
-    const init = (fn,arg) => typeof fn === "function" ? "(" + source(fn) + ")(" + JSON.stringify(arg ?? null) + ")" : fn.content ?? String(fn)
-    async function addInit(raw,fn,arg) {
-        const input=fn?.path===undefined?{code:init(fn,arg)}:{filename:fn.path}
-        const {identifier}=await raw("add-init-script",input)
-        let removal
-        return {dispose:()=>removal??=raw("remove-init-script",{identifier})}
-    }
     const sessions = new Map()
     // A previous invocation may still own an unnamed context or browser,
     // even after a script error. Leave its state available by explicit name.
@@ -140,6 +133,7 @@ function __browserAPI(host,delay=__chDelay) {
         // already returned. Reuse its handle without resurrecting it.
         const closedPages=new Map()
         function retire(state){
+            state.releaseCallbacks()
             state.owner=contexts.get(state.ctx)
             state.closed=true
             pages.delete(state.tab)
@@ -279,6 +273,14 @@ function __browserAPI(host,delay=__chDelay) {
                 return initial
             }
             const state = {tab,ctx,closed:false}
+            // Rust revokes evaluation bindings on a new document even
+            // while the interpreter is idle. Drop our closures with the
+            // corresponding frame update and keep init callbacks intact.
+            state.callbacks=new Map()
+            state.releaseCallbacks=()=>{
+                for(const item of state.callbacks.values())if(item.id)handlers.delete(item.id)
+                state.callbacks.clear()
+            }
             state.overlays=__chLocatorHandlers(state,delay)
             if(!tab)initial=state
             if (tab) pages.set(tab,state)
@@ -286,10 +288,10 @@ function __browserAPI(host,delay=__chDelay) {
             state.page = makePage(state,[])
             return state
         }
-        function routing(owner,raw) {
-            async function expose(name,fn,source,operation="expose-binding"){
+        function routing(owner,raw,init=raw) {
+            async function expose(name,fn,source,operation="expose-binding",options={}){
                 if(typeof fn!=="function")throw new TypeError("Expected a callback")
-                const {identifier}=await raw(operation,{name})
+                const {identifier,callbackName}=await raw(operation,{name,...options})
                 handlers.set(identifier,{retire:operation==="route-websocket"?fn.retire:null,invoke:async item=>{
                     const state=bind(item.tab,nativeContexts.get(item.context))
                     state.tree.update(item.realms)
@@ -308,7 +310,38 @@ function __browserAPI(host,delay=__chDelay) {
                     await raw("binding-answer",answer)
                 }})
                 let disposal
-                return {dispose:()=>disposal??=raw("remove-init-script",{identifier}).then(()=>{handlers.delete(identifier)})}
+                const result={dispose:()=>disposal??=raw("remove-init-script",{identifier}).then(()=>{handlers.delete(identifier)})}
+                if(callbackName)return {...result,callbackName,identifier}
+                return result
+            }
+            owner.addInitScript=async(fn,arg,options={})=>{
+                const callbacks=options.exposeFunctions?new Map():undefined
+                let input
+                if(typeof fn==="function"){
+                    const value=attachHandles.pack(arg,callbacks)
+                    if(value.handles.length)throw new TypeError("Initialization scripts cannot reference document handles")
+                    input={code:source(fn),initArgument:value.arg,runScoped:!!callbacks?.size}
+                }else{
+                    if(callbacks)throw new TypeError("Passing callbacks requires an initialization function")
+                    input=fn?.path===undefined?{code:fn.content??String(fn)}:{filename:fn.path}
+                }
+                const registered=[]
+                async function cleanup(){
+                    for(const item of registered)await item.dispose()
+                }
+                try{
+                    if(callbacks)for(const [callback,row] of callbacks){
+                        const item=await expose(undefined,callback,false,"expose-binding",{noGlobal:true})
+                        registered.push(item)
+                        row.push(item.callbackName)
+                    }
+                    const {identifier}=await init("add-init-script",input)
+                    let removal
+                    return {dispose:()=>removal??=init("remove-init-script",{identifier}).then(cleanup)}
+                }catch(error){
+                    await cleanup()
+                    throw error
+                }
             }
             owner.exposeBinding=(name,fn)=>expose(name,fn,true)
             owner.exposeFunction=(name,fn)=>expose(name,fn,false)
@@ -357,6 +390,24 @@ function __browserAPI(host,delay=__chDelay) {
                 }
             }
             owner.unrouteAll=()=>owner.unroute()
+            return async(state,callback)=>{
+                const existing=state.callbacks.get(callback)
+                if(existing)return existing.ready
+                const item={}
+                state.callbacks.set(callback,item)
+                item.ready=expose(undefined,callback,false,"expose-binding",{noGlobal:true,document:true}).then(binding=>{
+                    if(state.callbacks.get(callback)!==item){
+                        handlers.delete(binding.identifier)
+                        throw new Error("Document changed while exposing callback")
+                    }
+                    item.id=binding.identifier
+                    return binding.callbackName
+                },error=>{
+                    if(state.callbacks.get(callback)===item)state.callbacks.delete(callback)
+                    throw error
+                })
+                return item.ready
+            }
         }
         function context(key, options={}) {
             if (contexts.has(key)) return contexts.get(key)
@@ -475,7 +526,6 @@ function __browserAPI(host,delay=__chDelay) {
                 async setUserAgent(userAgent){await wide("set-user-agent",{userAgent})},
                 setOffline:offline=>wide("network-state-set",{state:offline?"offline":"online"}),
                 setGeolocation:geo=>wide(geo?"set-geolocation":"clear-geolocation",geo||{}),
-                addInitScript:(fn,arg)=>addInit(wide,fn,arg),
                 _options:options
             }
             ctx.clock=clock(wide)
@@ -716,7 +766,6 @@ function __browserAPI(host,delay=__chDelay) {
                 _resolveFrame:state.tree.get,_worker:state.tree.byWorker,
                 _contentFrame:async target=>state.tree.get(await run("content-frame",{target})),
                 addScriptTag:opts=>run("add-script",opts),addStyleTag:opts=>run("add-style",opts),
-                addInitScript:(fn,arg)=>addInit(run,fn,arg),
                 setDefaultTimeout(ms){state.timeout=ms},setDefaultNavigationTimeout(ms){state.navigationTimeout=ms},
                 async setViewportSize(size){await run("resize",size)},
                 viewportSize:()=>state.viewport ? {...state.viewport} : null,emulateMedia:opts=>run("emulate-media",opts),
@@ -751,7 +800,9 @@ function __browserAPI(host,delay=__chDelay) {
                 },
                 touchscreen:{tap:(x,y)=>run("tap",{x,y})}
             }
-            const attachLocator=attachHandles(page,run,loc)
+            const register=routing(page,raw,run)
+            if(!frames.length && !frame)state.register=register
+            const attachLocator=attachHandles(page,run,loc,fn=>state.register(state,fn))
             if(!frames.length)cdp.bind(page,state,frame)
             if(frame){
                 page.frameElement=async()=>{
@@ -768,7 +819,6 @@ function __browserAPI(host,delay=__chDelay) {
                 page.first=()=>page.nth(0)
                 page.last=()=>page.nth(-1)
             }
-            routing(page,raw)
             const traffic=__chTraffic(page,raw)
             async function navigate(action,opts){
                 const data=await run(action,{...opts,response:true})
