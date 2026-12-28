@@ -503,6 +503,7 @@ impl PlaywrightBrowser {
                 reuse: Default::default(),
                 selected: self.selected.clone(),
                 slow_mo: self.slow_mo,
+                allow_client_certificates: self.allow_client_certificates,
             };
             Pending {
                 run,

@@ -149,7 +149,7 @@ fn options(p: &Value) -> Result<Value> {
 }
 
 impl Channel {
-    pub(super) fn new_request(&mut self, parent: &str, p: &Value) -> Result<Value> {
+    pub(super) async fn new_request(&mut self, parent: &str, p: &Value) -> Result<Value> {
         ensure!(
             self.requests.clients.len() < 32,
             "too many API request contexts"
@@ -160,11 +160,12 @@ impl Channel {
             &mut config,
             "baseURL userAgent ignoreHTTPSErrors extraHTTPHeaders failOnStatusCode maxRedirects httpCredentials proxy storageState",
         );
-        ensure!(
-            p["clientCertificates"].as_array().is_none_or(Vec::is_empty),
-            "client certificates are unavailable for this connection"
-        );
-        let client = ApiRequestContext::new(config)?;
+        // The peer can provide its own inline identity for an isolated
+        // client. A path never grants access to files on this host.
+        if let Some(entries) = p.get("clientCertificates") {
+            config["clientCertificates"] = entries.clone();
+        }
+        let client = ApiRequestContext::create(config).await?;
         let scope = Scope::default();
         let trace = self.create(parent, "Tracing", &scope, json!({}), Value::Null);
         let guid = self.create(

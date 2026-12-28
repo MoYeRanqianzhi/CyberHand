@@ -16,6 +16,7 @@ use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 pub(super) struct Connection {
     endpoint: Option<String>,
     headers: BTreeMap<String, String>,
+    allow_client_certificates: bool,
 }
 
 impl Connection {
@@ -29,6 +30,14 @@ impl Connection {
             ("cdpEndpoint", "cdpHeaders")
         };
         let settings = Self {
+            allow_client_certificates: playwright
+                && field("allowClientCertificates")
+                    .map(|v| {
+                        v.as_bool()
+                            .context("allowClientCertificates must be boolean")
+                    })
+                    .transpose()?
+                    .unwrap_or_default(),
             endpoint: field(address)
                 .map(|v| {
                     v.as_str()
@@ -43,8 +52,9 @@ impl Connection {
                 .unwrap_or_default(),
         };
         ensure!(
-            settings.headers.is_empty() || settings.endpoint.is_some(),
-            "{headers} require a {address} in the same preset"
+            (settings.headers.is_empty() && !settings.allow_client_certificates)
+                || settings.endpoint.is_some(),
+            "{headers} and server grants require a {address} in the same preset"
         );
         Ok(settings)
     }
@@ -176,6 +186,7 @@ impl super::Pool {
                 headers,
                 timeout,
                 slow_mo: profile.slow_mo,
+                allow_client_certificates: config.allow_client_certificates,
             },
         )
         .await

@@ -75,12 +75,6 @@ impl PlaywrightBrowser {
             options.get("tracesDir").is_none(),
             "remote trace paths are not allowed"
         );
-        ensure!(
-            options
-                .get("clientCertificates")
-                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
-            "client certificates are unavailable for this connection"
-        );
         let base = options
             .get("baseURL")
             .map(|_| route::origin(text(options, "baseURL")?))
@@ -93,6 +87,7 @@ impl PlaywrightBrowser {
             options,
             "baseURL userAgent ignoreHTTPSErrors failOnStatusCode maxRedirects proxy storageState",
         );
+        self.client_certificates(options, &mut params)?;
         if let Some(state) = params.get("storageState") {
             ensure!(state.is_object(), "expected inline storage state");
         }

@@ -184,8 +184,26 @@ function __chRequestContext(raw,shared) {
     return api
 }
 
+// Keep binary material as bytes until it crosses the JSON boundary.
+// File paths are resolved by Rust under the caller's own file policy.
+function __chClientOptions(options){
+    if(options.clientCertificates===undefined)return options
+    if(!Array.isArray(options.clientCertificates))throw new TypeError("Expected clientCertificates array")
+    return {...options,clientCertificates:options.clientCertificates.map(entry=>{
+        const row={...entry}
+        for(const name of ["cert","key","ca","pfx"]){
+            const bytes=row[name]
+            if(bytes instanceof Uint8Array)row[name]=__chBase64(bytes)
+            else if(typeof bytes==="string" && bytes.trimStart().startsWith("-----BEGIN"))
+                row[name]=__chBase64(new TextEncoder().encode(bytes))
+        }
+        return row
+    })}
+}
+
 function __chRequestFactory(host,open){
     return {async newContext(options={}){
+        options=__chClientOptions(options)
         const requestContext=(await (open?open(options):host({action:"api-new",options}))).result
         const command=async(action,data)=>(await host({action,...data,requestContext})).result
         return __chRequestContext(command)

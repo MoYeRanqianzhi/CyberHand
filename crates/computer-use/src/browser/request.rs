@@ -3,6 +3,8 @@
 //! or recursively intercept a request made by its own route callback.
 pub(super) mod connection;
 pub(super) mod headers;
+pub(super) mod identity;
+pub(super) mod page;
 
 use super::{
     ApiTracing, Browser,
@@ -359,7 +361,34 @@ pub(super) fn destination(raw: &str, options: &Value) -> Result<(Url, Method)> {
 }
 
 impl ApiRequestContext {
-    pub fn new(options: Value) -> Result<Self> {
+    /// Create an independent client. Inline clientCertificates entries
+    /// contain an exact HTTPS origin and base64 cert/key or pfx bytes.
+    /// An optional base64 ca bundle limits trust for that origin. No
+    /// option causes the embedded library to open a private file.
+    pub fn new(mut options: Value) -> Result<Self> {
+        let identities = options
+            .as_object_mut()
+            .and_then(|obj| obj.remove("clientCertificates"))
+            .map(|entries| identity::Certificates::parse(&entries))
+            .transpose()?
+            .unwrap_or_default();
+        Self::with_identities(options, identities)
+    }
+
+    /// Equivalent to [Self::new] for asynchronous hosts. Password-protected
+    /// identity imports use bounded workers instead of the event loop.
+    pub async fn create(mut options: Value) -> Result<Self> {
+        let identities = match options
+            .as_object_mut()
+            .and_then(|obj| obj.remove("clientCertificates"))
+        {
+            Some(entries) => identity::Certificates::load(entries).await?,
+            None => Default::default(),
+        };
+        Self::with_identities(options, identities)
+    }
+
+    fn with_identities(options: Value, identities: identity::Certificates) -> Result<Self> {
         let base = options
             .get("baseURL")
             .map(|v| origin(v.as_str().context("invalid baseURL")?))
@@ -383,8 +412,10 @@ impl ApiRequestContext {
                 origins = rows.clone()
             }
         }
+        let mut connector = Connector::new().with_proxy(proxy);
+        connector.identities = identities;
         Ok(Self {
-            client: Transport::new(Connector::new().with_proxy(proxy)),
+            client: Transport::new(connector),
             options,
             base,
             jar,

@@ -65,6 +65,68 @@ fn file_path(action: &str) -> bool {
     )
 }
 
+// Replace file inputs before the operation crosses a service or
+// interpreter boundary. Inline and file bytes share one encoding budget.
+// Never pass an unresolved file name to a browser or a remote endpoint.
+const CERTIFICATE_FILES: [(&str, &str); 4] = [
+    ("certPath", "cert"),
+    ("keyPath", "key"),
+    ("pfxPath", "pfx"),
+    ("caPath", "ca"),
+];
+
+fn has_certificate_files(options: &Value) -> bool {
+    options["clientCertificates"]
+        .as_array()
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                CERTIFICATE_FILES
+                    .iter()
+                    .any(|(path, _)| row.get(path).is_some())
+            })
+        })
+}
+
+pub(crate) fn certificate_files(root: &Path, access: FileAccess, rows: &mut Value) -> Result<()> {
+    let rows = rows
+        .as_array_mut()
+        .context("expected clientCertificates array")?;
+    ensure!(rows.len() <= 16, "too many client certificates");
+    let mut remaining = 1usize << 20;
+    for row in rows {
+        let fields = row
+            .as_object_mut()
+            .context("expected a client certificate")?;
+        for (path, field) in CERTIFICATE_FILES {
+            if let Some(name) = fields.remove(path) {
+                ensure!(
+                    !fields.contains_key(field),
+                    "choose either {field} or {path}"
+                );
+                let (_, input) = files::browser_input(
+                    root,
+                    access,
+                    name.as_str().context("expected a certificate path")?,
+                )?;
+                let mut bytes = Vec::new();
+                let limit = remaining / 4 * 3;
+                input.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+                ensure!(
+                    bytes.len() <= limit,
+                    "client certificates exceed 1 MiB encoded"
+                );
+                fields.insert(field.to_owned(), Value::String(STANDARD.encode(bytes)));
+            }
+            if let Some(data) = fields.get(field).and_then(Value::as_str) {
+                remaining = remaining
+                    .checked_sub(data.len())
+                    .context("client certificates exceed 1 MiB encoded")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn needs_files(p: &Value) -> bool {
     let action = p["action"].as_str().unwrap_or_default();
     p.get("filename").is_some()
@@ -78,8 +140,9 @@ pub(crate) fn needs_files(p: &Value) -> bool {
                 .iter()
                 .any(|key| p.get(key).is_some()))
         || (p.get("path").is_some() && file_path(action))
-        || (matches!(action, "context-new" | "api-new") && p["options"]["storageState"].is_string())
-        || (action == "open" && p["storageState"].is_string())
+        || (matches!(action, "context-new" | "api-new")
+            && (p["options"]["storageState"].is_string() || has_certificate_files(&p["options"])))
+        || (action == "open" && (p["storageState"].is_string() || has_certificate_files(p)))
 }
 
 // A fulfillment is a one-shot reply to an existing network ticket.
@@ -192,6 +255,9 @@ pub(crate) fn prepare(
         } else {
             &mut p["options"]
         };
+        if let Some(rows) = parent.get_mut("clientCertificates") {
+            certificate_files(root, access, rows)?;
+        }
         if let Some(path) = parent["storageState"].as_str() {
             parent["storageState"] = read_state(root, access, path)?;
         }

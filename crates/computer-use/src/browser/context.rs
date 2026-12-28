@@ -65,6 +65,13 @@ impl Reuse {
 pub(super) fn reuse_key(params: &Value) -> Value {
     let mut value = params.clone();
     let map = value.as_object_mut().unwrap();
+    // This comparison can survive a release. Never park a private key
+    // or resume an authenticated network partition from a previous run.
+    if let Some(entries) = map.remove("clientCertificates")
+        && !entries.as_array().is_some_and(Vec::is_empty)
+    {
+        map.insert("clientCertificates".into(), Value::Bool(true));
+    }
     for field in [
         "timeout",
         "colorScheme",
@@ -227,6 +234,7 @@ impl Defaults {
                 );
             }
         }
+        target.routes.certificates.offline = self.routes.certificates.offline;
         target.settings.media.clone_from(&self.settings.media);
         target.settings.locale.clone_from(&self.settings.locale);
         target.settings.agent.clone_from(&self.settings.agent);
@@ -507,6 +515,9 @@ impl Browser {
         initialize: bool,
     ) -> Result<()> {
         ensure!(ctx.is_object(), "expected context settings");
+        if initialize && let Some(rows) = ctx.get("clientCertificates") {
+            Box::pin(self.install_certificates(name, rows)).await?;
+        }
         if initialize
             && let Some(policy) = ctx
                 .get("acceptDownloads")
@@ -664,6 +675,13 @@ impl Browser {
                     }
                 }
                 defaults.settings = next;
+                if action == "network-state-set" {
+                    let offline = p["state"] == "offline";
+                    defaults.routes.certificates.offline = offline;
+                    for t in s.targets.iter_mut().filter(|t| t.info.context == context) {
+                        t.routes.certificates.offline = offline;
+                    }
+                }
                 for (method, params) in commands {
                     match method {
                         "Emulation.clearGeolocationOverride" => {
@@ -779,6 +797,9 @@ impl Browser {
                         next.viewport_override = true;
                     }
                     calls.push((t.session.clone(), method, params));
+                }
+                if action == "network-state-set" {
+                    t.routes.certificates.offline = p["state"] == "offline";
                 }
                 t.settings = next;
             }

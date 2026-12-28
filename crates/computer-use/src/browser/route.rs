@@ -17,6 +17,7 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct Routes {
     rules: Vec<Arc<Rule>>,
+    pub certificates: super::request::page::Requests,
     inherited_credentials: Option<Credentials>,
     credentials: Option<Credentials>,
     // Proxy and origin can challenge the same request independently.
@@ -1078,11 +1079,32 @@ impl Routes {
             args["isFallback"] = json!(true);
         }
         args["requestId"] = id;
-        Ok((network, Some((session.into(), method, args))))
+        Ok((network, self.finish(session, &item.request, method, args)))
+    }
+
+    // Apply the same terminal transport after static rules and after
+    // any number of asynchronous route fallbacks and header edits.
+    fn finish(
+        &mut self,
+        session: &str,
+        p: &Value,
+        method: &'static str,
+        args: Value,
+    ) -> Option<Effect> {
+        if method == "Fetch.continueRequest" && self.certificates.endpoint.is_some() {
+            let creds = self.api_credentials();
+            return self
+                .certificates
+                .dispatch(session, p, args, creds, &mut self.cors);
+        }
+        Some((session.into(), method, args))
     }
 
     pub fn active(&self) -> bool {
-        self.handles_challenges() || !self.rules.is_empty() || !self.paused.is_empty()
+        self.certificates.endpoint.is_some()
+            || self.handles_challenges()
+            || !self.rules.is_empty()
+            || !self.paused.is_empty()
     }
     pub fn enable(&self) -> Value {
         json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}],"handleAuthRequests":self.handles_challenges()})
@@ -1235,7 +1257,7 @@ impl Routes {
             Self::inherit_edits(p, &mut args)
         }
         args["requestId"] = json!(id);
-        Some((session.to_owned(), command, args))
+        self.finish(session, p, command, args)
     }
 }
 
@@ -1246,6 +1268,9 @@ impl Routes {
     pub fn inherit(&mut self, from: &Self) {
         self.rules.retain(|r| !r.wide);
         self.rules.splice(0..0, from.rules.iter().cloned());
+        self.certificates
+            .endpoint
+            .clone_from(&from.certificates.endpoint);
         self.inherited_credentials.clone_from(&from.credentials);
         self.proxy.clone_from(&from.proxy);
     }

@@ -411,6 +411,9 @@ impl State {
                     }
                     return effects;
                 };
+                if method == "Network.loadingFailed" {
+                    t.routes.certificates.cancel(&p["requestId"]);
+                }
                 if !t.storage_document {
                     self.traffic.record(t, method, p, self.sequence);
                     if capture {

@@ -55,11 +55,9 @@ impl Channel {
             .collect::<Vec<_>>();
         let has_page = !tabs.is_empty();
         self.reusable.as_mut().unwrap().parked = Some(has_page);
-        if self
-            .reusable
-            .as_ref()
-            .is_some_and(|r| r.key.get("recordVideo").is_some())
-        {
+        if self.reusable.as_ref().is_some_and(|r| {
+            r.key.get("recordVideo").is_some() || r.key["clientCertificates"] == true
+        }) {
             return self.discard_reusable(&name).await;
         }
         let clean = timeout(

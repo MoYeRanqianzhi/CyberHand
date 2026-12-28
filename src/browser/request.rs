@@ -99,9 +99,6 @@ impl Requests {
 
     fn operate(&mut self, action: &str, p: &Value) -> Result<Value> {
         match action {
-            "api-new" => self.insert(Client::Local(Box::new(ApiRequestContext::new(
-                p["options"].clone(),
-            )?))),
             "api-response-dispose" => {
                 self.responses.remove(&id(&p["responseId"])?);
                 Ok(Value::Null)
@@ -130,7 +127,10 @@ impl Pool {
     pub(super) async fn api(&self, owner: &Controller, p: &Value, action: &str) -> Result<Value> {
         let key = key(owner, p)?;
         let context = p.get("requestContext").map(id).transpose()?;
-        let result = if action == "api-dispose" {
+        let result = if action == "api-new" {
+            let client = ApiRequestContext::create(p["options"].clone()).await?;
+            self.insert_client(key, Client::Local(Box::new(client)))?
+        } else if action == "api-dispose" {
             let handle = context.context("expected API context")?;
             let entry = self.2.borrow_mut().get_mut(&key).and_then(|run| {
                 run.responses
@@ -219,18 +219,24 @@ impl Pool {
         let key = key(owner, p)?;
         let options = &p["options"];
         let client = match &entry.browser {
-            Session::Native(_) => Client::Local(Box::new(ApiRequestContext::new(options.clone())?)),
+            Session::Native(_) => {
+                Client::Local(Box::new(ApiRequestContext::create(options.clone()).await?))
+            }
             Session::Playwright(peer) => {
                 Client::Remote(Box::new(peer.new_request_context(options).await?))
             }
         };
+        let result = self.insert_client(key, client)?;
+        Ok(json!({"result":result,"browserId":entry.browser.id()}))
+    }
+
+    fn insert_client(&self, key: (String, Uuid), client: Client) -> Result<Value> {
         let mut store = self.2.borrow_mut();
         ensure!(
             store.len() < 128 || store.contains_key(&key),
             "too many request clients"
         );
-        let result = store.entry(key).or_default().insert(client)?;
-        Ok(json!({"result":result,"browserId":entry.browser.id()}))
+        store.entry(key).or_default().insert(client)
     }
 
     pub(super) async fn browser_api(

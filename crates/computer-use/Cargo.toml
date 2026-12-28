@@ -25,6 +25,10 @@ image-webp = "0.2.4"
 libaom-sys = { version = "0.18.1", default-features = false, features = ["av1_encoder"] }
 memmap2 = "0.9"
 p256 = { version = "0.14", default-features = false, features = ["alloc", "arithmetic", "getrandom", "pkcs8"] }
+# Decode test identities in process. The archive parser and TLS stack
+# use Rust implementations and do not link to a host OpenSSL install.
+p12-keystore = { version = "0.4.4", default-features = false }
+pkcs8 = { version = "0.11", features = ["encryption", "pem"] }
 psl = "2"
 regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }

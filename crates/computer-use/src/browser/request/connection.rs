@@ -131,25 +131,28 @@ impl Service<Uri> for Route {
 
 #[derive(Clone)]
 pub(in crate::browser) struct Connector {
+    pub(super) identities: super::identity::Certificates,
     tls: Arc<rustls::ClientConfig>,
     proxy: Option<Arc<Proxy>>,
     pub(super) names: Arc<super::headers::Spellings>,
 }
 
+pub(super) fn tls_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    // Select the same bundled provider as the browser WebSocket
+    // without mutating the host application's process-wide default.
+    #[allow(deprecated, reason = "ring is bundled for both transports")]
+    let provider = rustls::crypto::ring::default_provider();
+    rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("supported TLS versions")
+}
 impl Connector {
     pub(super) fn new() -> Self {
-        // Select the same bundled provider as the browser WebSocket
-        // without mutating the host application's process-wide default.
-        #[allow(deprecated, reason = "ring is bundled for both transports")]
-        let provider = rustls::crypto::ring::default_provider();
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .expect("supported TLS versions")
-            .with_webpki_roots()
-            .with_no_client_auth();
+        let mut config = tls_builder().with_webpki_roots().with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Self {
             tls: Arc::new(config),
+            identities: Default::default(),
             proxy: None,
             names: Default::default(),
         }
@@ -266,7 +269,11 @@ impl Service<Uri> for Connector {
             proxy: self.proxy.clone(),
             tls: self.tls.clone(),
         };
-        let mut connector = HttpsConnector::from((route, self.tls.clone()));
+        let tls = self
+            .identities
+            .select(&uri)
+            .unwrap_or_else(|| self.tls.clone());
+        let mut connector = HttpsConnector::from((route, tls));
         let names = self.names.clone();
         let connect = connector.call(uri);
         Box::pin(async move {
@@ -478,10 +485,23 @@ mod tests {
         let cert = params.self_signed(&keys).unwrap();
         #[allow(deprecated, reason = "test the bundled provider")]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // Both the proxy and the target request a certificate. A
+        // connection to another port must still be anonymous.
+        let identity = rcgen::generate_simple_self_signed(vec!["client.test".into()]).unwrap();
+        let client_der = identity.cert.der().clone();
+        let mut trusted = rustls::RootCertStore::empty();
+        trusted.add(client_der.clone()).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(trusted),
+            provider.clone(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
         let mut config = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap()
-            .with_no_client_auth()
+            .with_client_cert_verifier(verifier)
             .with_single_cert(
                 vec![cert.der().clone()],
                 PrivatePkcs8KeyDer::from(keys.serialize_der()).into(),
@@ -500,6 +520,27 @@ mod tests {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let origin = format!(
+            "https://localhost:{}",
+            if tunnel { 443 } else { address.port() }
+        );
+        let identities = super::super::identity::Certificates::parse(&json!([{
+            "origin":origin,
+            "cert":STANDARD.encode(&client_der),
+            "key":STANDARD.encode(identity.key_pair.serialize_der()),
+            "ca":STANDARD.encode(cert.der())
+        }]))
+        .unwrap();
+        let other = format!(
+            "https://localhost:{}",
+            if tunnel { address.port() } else { 443 }
+        );
+        assert!(identities.select(&other.parse().unwrap()).is_none());
+        assert!(
+            identities
+                .select(&origin.replace("https:", "http:").parse().unwrap())
+                .is_none()
+        );
         let server = std::thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
             socket
@@ -517,6 +558,7 @@ mod tests {
                 let mut line = String::new();
                 stream.read_line(&mut line).unwrap();
                 assert_eq!(line, "CONNECT localhost:443 HTTP/1.1\r\n");
+                assert!(stream.get_ref().conn.peer_certificates().is_none());
                 assert_eq!(
                     stream.get_ref().conn.alpn_protocol(),
                     Some(&b"http/1.1"[..])
@@ -543,6 +585,10 @@ mod tests {
                         break;
                     }
                 }
+                assert_eq!(
+                    io.get_ref().conn.peer_certificates().unwrap(),
+                    std::slice::from_ref(&client_der)
+                );
                 io.get_mut()
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                     .unwrap();
@@ -552,6 +598,7 @@ mod tests {
         let mut api = super::super::ApiRequestContext::new(json!({})).unwrap();
         api.client = super::super::Transport::new(Connector {
             tls: Arc::new(client),
+            identities,
             proxy: tunnel.then(|| {
                 Arc::new(
                     Proxy::new(
@@ -565,10 +612,7 @@ mod tests {
             }),
             names: Default::default(),
         });
-        let url = format!(
-            "https://localhost:{}/",
-            if tunnel { 443 } else { address.port() }
-        );
+        let url = format!("{origin}/");
         for i in 0..2 {
             let r = api.fetch(&url, &json!({"timeout":5000})).await.unwrap();
             assert_eq!(r.server_addr, Some(address));

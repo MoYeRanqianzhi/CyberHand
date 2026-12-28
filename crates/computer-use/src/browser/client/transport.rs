@@ -208,6 +208,18 @@ impl Rpc {
         if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
             let url = url::Url::parse(endpoint)?;
             cdp::validate(&url)?;
+            if o.allow_client_certificates && url.scheme() != "wss" {
+                // Resolve no name here. Only numeric loopback addresses
+                // can be granted private key transport over cleartext WS.
+                ensure!(
+                    match url.host() {
+                        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+                        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+                        _ => false,
+                    },
+                    "client certificates require WSS, a loopback IP or a local pipe"
+                );
+            }
             let mut request = url.as_str().into_client_request()?;
             let headers = cdp::headers(&o.headers)?;
             ensure!(

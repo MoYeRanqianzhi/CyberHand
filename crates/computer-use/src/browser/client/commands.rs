@@ -205,6 +205,44 @@ impl PlaywrightBrowser {
         Ok(id)
     }
 
+    // One host grant covers both forms of request creation. Never
+    // accept file references or infer permission from a peer greeting.
+    pub(super) fn client_certificates(&self, options: &Value, out: &mut Value) -> Result<()> {
+        let Some(entries) = options.get("clientCertificates") else {
+            return Ok(());
+        };
+        let rows = entries
+            .as_array()
+            .context("expected clientCertificates array")?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            self.allow_client_certificates,
+            "the host must grant allowClientCertificates for this Playwright endpoint"
+        );
+        ensure!(rows.len() <= 16, "too many client certificates");
+        let mut size = 0usize;
+        for row in rows {
+            for (field, v) in row.as_object().context("expected a client certificate")? {
+                ensure!(
+                    matches!(
+                        field.as_str(),
+                        "cert" | "key" | "pfx" | "ca" | "origin" | "passphrase"
+                    ),
+                    "only inline client certificates can be sent to the endpoint"
+                );
+                size += v
+                    .as_str()
+                    .context("expected client certificate text or encoded bytes")?
+                    .len();
+            }
+        }
+        ensure!(size <= 1 << 20, "client certificates exceed 1 MiB encoded");
+        out["clientCertificates"] = entries.clone();
+        Ok(())
+    }
+
     // Context creation is also implicit on the first tab opened
     // under a new name. Keep viewport, storage and local video output
     // identical regardless of which command opens the context.
@@ -214,9 +252,9 @@ impl PlaywrightBrowser {
         options: &Value,
         reuse: bool,
     ) -> Result<String> {
-        let id = self
-            .create_context(name, context_options(options)?, reuse)
-            .await?;
+        let mut params = context_options(options)?;
+        self.client_certificates(options, &mut params)?;
+        let id = self.create_context(name, params, reuse).await?;
         if let Err(error) = self
             .video_directory(&id, &options["recordVideo"]["dir"])
             .await

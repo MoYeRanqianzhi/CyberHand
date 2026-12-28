@@ -220,6 +220,13 @@ pub(super) fn resolve_files(base: &Path, value: &mut Value) -> Result<()> {
             if let Some(dir) = group.get_mut("recordVideo").and_then(|v| v.get_mut("dir")) {
                 *dir = json!(base.join(dir.as_str().context("expected a video directory")?));
             }
+            if let Some(rows) = group.get_mut("clientCertificates") {
+                crate::agent::browser::certificate_files(
+                    base,
+                    crate::config::FileAccess::Full,
+                    rows,
+                )?;
+            }
             if let Some(raw) = group.get("storageState").and_then(Value::as_str) {
                 let state = serde_json::from_slice(&read(
                     base.join(raw)
@@ -648,6 +655,20 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
 
 pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
     let action = p["action"].as_str().context("missing action")?.to_owned();
+    // Direct CLI calls use the invoking directory. Embedded scripts
+    // resolve the same inputs under the host's workspace policy.
+    let identities = match action.as_str() {
+        "open" => p.get_mut("clientCertificates"),
+        "context-new" | "api-new" => p.pointer_mut("/options/clientCertificates"),
+        _ => None,
+    };
+    if let Some(rows) = identities {
+        crate::agent::browser::certificate_files(
+            &std::env::current_dir()?,
+            crate::config::FileAccess::Full,
+            rows,
+        )?;
+    }
     if let Some(path) = p["argFile"].as_str() {
         ensure!(
             action == "run-code" && p.get("arg").is_none(),

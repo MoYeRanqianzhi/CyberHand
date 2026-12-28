@@ -52,6 +52,10 @@ pub struct ConnectOptions {
     pub headers: BTreeMap<String, String>,
     pub timeout: Duration,
     pub slow_mo: Duration,
+    /// Permit this specific server to receive inline TLS identities,
+    /// including private keys and passphrases. Requires a local pipe,
+    /// a loopback endpoint or a verified WSS connection.
+    pub allow_client_certificates: bool,
 }
 impl Default for ConnectOptions {
     fn default() -> Self {
@@ -60,6 +64,7 @@ impl Default for ConnectOptions {
             headers: BTreeMap::new(),
             timeout: DEFAULT,
             slow_mo: Duration::ZERO,
+            allow_client_certificates: false,
         }
     }
 }
@@ -81,6 +86,7 @@ pub struct PlaywrightBrowser {
     reuse: super::context::Reuse,
     selected: String,
     slow_mo: Duration,
+    allow_client_certificates: bool,
 }
 
 /// A page borrowed from one connected browser. Selection changes never
@@ -163,6 +169,7 @@ impl Browser {
                 engine: options.browser,
                 selected,
                 slow_mo: options.slow_mo,
+                allow_client_certificates: options.allow_client_certificates,
             };
             for name in connection.contexts.keys() {
                 connection.subscribe(&connection.context(name)?).await?;

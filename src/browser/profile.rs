@@ -207,6 +207,7 @@ impl Profile {
                 "cdp",
                 "endpoint",
                 "proxy",
+                "allowClientCertificates",
                 "closeTabsOnDisconnect",
                 "resumeSession",
             ] {
@@ -514,6 +515,7 @@ impl Profile {
             "permissions",
             "extraHTTPHeaders",
             "httpCredentials",
+            "clientCertificates",
             "userAgent",
             "colorScheme",
             "contrast",

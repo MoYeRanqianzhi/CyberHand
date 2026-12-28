@@ -586,7 +586,7 @@ function __browserAPI(host,delay=__chDelay) {
                 async setUserAgent(userAgent){await wide("set-user-agent",{userAgent})},
                 setOffline:offline=>wide("network-state-set",{state:offline?"offline":"online"}),
                 setGeolocation:geo=>wide(geo?"set-geolocation":"clear-geolocation",geo||{}),
-                _options:options
+                _options:options.clientCertificates===undefined?options:{...options,clientCertificates:undefined}
             }
             ctx.clock=clock(wide)
             ctx._debug=__chDebugger(send,delay,()=>options.timeout??timeout)
@@ -1174,7 +1174,7 @@ function __browserAPI(host,delay=__chDelay) {
         async function createContext(opts,reuse) {
             const {recordHar,name,...settings}=opts
             const key=name || autoName("context")
-            const row=await send("context-new",{name:key,options:settings,reuse})
+            const row=await send("context-new",{name:key,options:__chClientOptions(settings),reuse})
             nativeContexts.set(row.result,key)
             const ctx=context(key,opts)
             try{
@@ -1199,7 +1199,7 @@ function __browserAPI(host,delay=__chDelay) {
             async unbind(){await send("unbind")},
             newBrowserCDPSession:()=>cdp.open(),
             startTracing:cdp.startTracing,stopTracing:cdp.stopTracing,
-            async open(opts={}) {await send("open",typeof opts==="string"?{url:opts}:opts);return api},
+            async open(opts={}) {await send("open",typeof opts==="string"?{url:opts}:__chClientOptions(opts));return api},
             async attach(opts={}) {
                 await send("attach",opts)
                 context()

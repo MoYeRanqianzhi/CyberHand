@@ -80,6 +80,25 @@ pub(super) struct Wire {
     changed: watch::Receiver<u64>,
 }
 
+// Native HTTPS requests can outlive a renderer. The context holds
+// only a weak return path, so dropping the browser always stops the pump.
+#[derive(Clone)]
+pub(super) struct WeakWire {
+    tx: mpsc::WeakSender<Work>,
+    state: std::sync::Weak<Mutex<State>>,
+    changed: watch::Receiver<u64>,
+}
+
+impl WeakWire {
+    pub fn upgrade(&self) -> Option<Wire> {
+        Some(Wire {
+            tx: self.tx.upgrade()?,
+            state: self.state.upgrade()?,
+            changed: self.changed.clone(),
+        })
+    }
+}
+
 fn message(session: &str, method: &str, mut params: Value) -> Value {
     // These declarations are our transport wrappers and locator helpers.
     // Give them a distinct name in developer tools. A page's own eval()
@@ -171,6 +190,14 @@ impl Wire {
 
     // Keep the critical section synchronous. Never hold the state while
     // asking a renderer for information needed to complete another event.
+    pub fn downgrade(&self) -> WeakWire {
+        WeakWire {
+            tx: self.tx.downgrade(),
+            state: Arc::downgrade(&self.state),
+            changed: self.changed.clone(),
+        }
+    }
+
     pub fn state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         f(&mut self.state.lock().unwrap())
     }

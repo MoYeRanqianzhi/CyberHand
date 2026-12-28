@@ -1207,6 +1207,33 @@ const value = await page.evaluate(async ({convert}) => {
 
 CLI 和 MCP 可用 `webmcp-list` 和 `browser_webmcp_list` 查看当前标签的各框架。多个框架有同名工具时，调用时需指定返回的框架或工具 ID。导航后重新列举。Firefox 和 Playwright 通道按名称调用，无法区分两次查询之间在同一文档静默替换的同名注册。工具描述、输入模式和结果均来自网页，不能作为宿主指令。
 
+### 双向 TLS
+
+本机 `request.newContext()`、`browser.request.newContext()`、`browser.newContext()` 和测试的 `use.clientCertificates` 都接受按 HTTPS 来源配置的客户端身份。每个来源包含协议、主机和端口，省略端口表示 443。每次重定向重新选择身份，HTTPS 代理握手独立。用 `ch run --browser-root .` 运行下面的脚本，路径相对于授权目录。
+
+```js
+const client = await request.newContext({
+    clientCertificates: [{
+        origin: "https://test.example:8443",
+        certPath: "certs/client.pem",
+        keyPath: "certs/key.pem",
+        caPath: "certs/test-root.pem"
+    }]
+})
+try {
+    const response = await client.get("https://test.example:8443/status")
+    return response.status()
+} finally {
+    await client.dispose()
+}
+```
+
+可使用 PEM、DER 或单身份的 `pfxPath`。加密的 PKCS#8 和 PFX 通过 `passphrase` 解锁。使用现代 PBES2 和 PBKDF2 的密钥，旧式 PFX 需先转换。对应的内联字段 `cert`、`key`、`pfx`、`ca` 可传 `Uint8Array` 或 base64 字符串，PEM 也可传文本。每组最多 16 个来源，编码后的证书和密钥合计最多 1 MiB。可选的 `caPath` 或 `ca` 仅替换该来源信任的服务端根证书，始终校验主机名。Rust 中用 `ApiRequestContext::create` 异步导入或用 `new` 同步导入，均传 base64 数据。
+
+本机页面会在用户路由和 HAR 处理后通过 Rust 发出匹配的 HTTPS 请求，单次响应正文最多 16 MiB。此路径不接管 WebSocket 或浏览器证书选择窗口。WebKit 的请求事件可能缺少由网络进程补充的 Cookie。此时不会自行补入浏览器未提供的凭据。需要共享 Cookie 的 API 调用可使用 `context.request`。
+
+通过 Playwright 通道传递身份会把私钥和口令交给服务端。仅为可信的 `wsEndpoint` 在同一宿主预设中显式设置 `allowClientCertificates: true`，Rust 宿主设置 `ConnectOptions::allow_client_certificates`。仅允许本机管道、回环 IP 或 WSS。脚本临时指定地址不能获得此授权。私有根证书字段为 CyberHand 扩展。请勿将证书、私钥、口令写入可共享的脚本或跟踪源码。
+
 ### HTTP 请求与路由
 
 检查页面流量时，用 `ch browser requests` 找到请求编号，再用 `request-headers 编号` 或 `response-headers 编号` 查看浏览器提供的完整字段。编号只在当前页面的记录保留期间有效。脚本中的 `request.headers()` 和 `response.headers()` 同步返回事件快照，可能不含浏览器补充的字段。用 `await response.headersArray()` 逐项读取，`await response.headerValues("set-cookie")` 保留同名值，`await response.allHeaders()` 按小写字段名合并。完整字段、HAR 和追踪可能包含 Cookie。

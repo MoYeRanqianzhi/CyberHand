@@ -234,9 +234,21 @@ impl super::Browser {
     // has no pages yet. Install both policies before exposing either to
     // scripts so an early request cannot use the wrong connection pool.
     pub(super) async fn install_proxy(&self, context: &str, proxy: Arc<Proxy>) -> Result<()> {
+        self.install_network(context, move |defaults, engine| {
+            defaults.routes.proxy = Some((engine, proxy));
+        })
+        .await
+    }
+
+    pub(super) async fn install_network(
+        &self,
+        context: &str,
+        update: impl FnOnce(&mut super::context::Defaults, super::Engine),
+    ) -> Result<()> {
         let effects = self.wire.state(|s| {
-            let routes = &mut s.defaults.entry(context.to_owned()).or_default().routes;
-            routes.proxy = Some((s.engine, proxy));
+            let defaults = s.defaults.entry(context.to_owned()).or_default();
+            update(defaults, s.engine);
+            let routes = &mut defaults.routes;
             let mut commands = Vec::new();
             if routes.active() || routes.needs_webkit_auth() {
                 for target in s.targets.iter_mut().filter(|t| {

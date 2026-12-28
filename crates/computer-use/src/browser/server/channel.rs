@@ -663,6 +663,12 @@ impl Channel {
             options["viewport"] = json!({"width":1280,"height":720});
         }
         let mut settings = options.clone();
+        // The protocol publishes context options to observers. Only
+        // private setup consumes the TLS identity, never the initializer.
+        options
+            .as_object_mut()
+            .unwrap()
+            .remove("clientCertificates");
         if let Some(state) = params.get("storageState") {
             ensure!(state.is_object(), "expected storage state data");
             settings["storageState"] = state.clone();
@@ -791,7 +797,7 @@ impl Channel {
                 self.acknowledge(guid, params)?;
                 json!({})
             }
-            ("Playwright", "newRequest") => self.new_request(guid, params)?,
+            ("Playwright", "newRequest") => Box::pin(self.new_request(guid, params)).await?,
             ("APIRequestContext", _) => return self.api_command(guid, &object, method, params),
             ("Artifact", _) => return self.artifact_command(guid, &object, method),
             ("Tracing", _) => return self.recording(guid, &object, method, params),
