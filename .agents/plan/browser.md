@@ -63,6 +63,12 @@ Windows 上 `d50adad` 至 `5dbe294` 核对三引擎两种服务端的定位器�
 
 `9f3878e` 至 `4243838` 在三个引擎检查了 Service Worker 注册策略。Chromium 只让根连接附加上下文 Worker，页面重复附加会导致网络事件重复和提前回收。Windows 用原生协议和两种服务端验证了事件身份、控制台、WebSocket、无页面求值、HTTP 请求和路由归属、关闭等待，官方客户端反向连接也已通过。见 `tests/browser.py` 的 `check_workers` 与 `crates/computer-use/tests/browser_server.cjs`。默认资料可能存在浏览器自带的扩展 Worker，按脚本 URL 查找目标。
 
+`bfa0bfc` 和 `55a6530` 增加外接 WebKit 检查器和宿主授权的启动设置。Windows 真实 WebKit 渲染器加页面消息中继已验证同源发现、直连范围、子框架、输入、回调、路由和截图，尚未连接 iOS 真机。外接页面只能使用主世界和合成输入，`data:` 经不透明来源的 Blob 加载，详见浏览器指南。空 PATH 验证了 Firefox UA 与 WebKit 的 Tab 导航设置。
+
+`c063d3f` 和 `8f26ddf` 给本地与远端输入加上脚本身份，接管先中断手势再交付人工输入。Windows 下 `tests/browser_review.py` 用真实页面事件验证长按和延迟双击中止、脚本间隔离、旧预览拒绝、直接 CLI 键盘与手动接管。对三款浏览器逐一比较了 73 组按键的 DOM 事件与文本。除原有扩展 `Esc` 和 `F24` 外均与固定 JS 对端一致，代表性用例见 `tests/browser.py` 的 `check_keyboard`。WebKit 修饰键的位序和左右位置与 CDP 不同。Juggler 收到与键名不同的非空文本会发出输入法事件，Enter 不传回车文本。
+
+`8dd5b23` 增加浏览器 MCP 的快照、图片、超时、测试属性、URL 参数遮盖和控制台选项。Windows 下 `tests/browser_mcp.py` 验证直接与远程连接。固定 MCP README 的 72 个浏览器工具和 158 个参数名在 114 个工具的声明里都能找到，尚需继续核对具体行为和启动配置。
+
 ## 后续核验
 
-逐项比对固定版本的脚本、CLI、MCP 和测试契约。继续核对人工接管、输入释放、WebKit 外部接入、HAR、网络与浏览器测试配置。固定版本中 `--run-agents` 只在命令声明和文档出现，尚未找到 `page.perform` 的可执行对照，需要检查完整 API 和代理文档。工具数量和通道方法名不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
+逐项比对固定版本的脚本、CLI、MCP 和测试契约。继续核对 MCP 输出与启动配置、HAR、网络、输入和浏览器测试配置。固定版本中 `--run-agents` 只在命令声明和文档出现，尚未找到 `page.perform` 的可执行对照，需要检查完整 API 和代理文档。工具数量和通道方法名不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
