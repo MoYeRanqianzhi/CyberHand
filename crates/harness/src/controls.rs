@@ -911,9 +911,17 @@ impl Controls {
         !task.active() && !self.finishing_session
     }
 
-    pub fn commands(&self, task: Task) -> Vec<Item> {
+    // The catalog is rebuilt from current capabilities on every query.
+    // Hand out static names and hints so the tray and slash picker only
+    // allocate strings for the rows they actually include.
+    pub fn commands(
+        &self,
+        task: Task,
+    ) -> impl Iterator<Item = (&'static str, &'static str, Command)> {
         use Command::*;
-        let mut items = vec![
+        // Leave room for the task-, profile- and desktop-specific tail.
+        let mut items = Vec::with_capacity(48);
+        items.extend([
             ("model", self.tr("切换主模型", "Main model"), Models),
             ("effort", self.tr("思考强度", "Reasoning effort"), Efforts),
             (
@@ -1059,7 +1067,7 @@ impl Controls {
                 self.tr("重新读取配置", "Reload configuration"),
                 Reload,
             ),
-        ];
+        ]);
         if self.voice() != crate::input::Voice::Unavailable {
             items.extend([
                 ("voice", self.tr("语音输入", "Voice input"), Voice(true)),
@@ -1174,11 +1182,6 @@ impl Controls {
             // The compositor owns global bindings on Wayland. Keep the
             // direct command in sync with the settings menu there.
             .filter(|(_, _, command)| *command != Shortcuts || !crate::wayland())
-            .map(|(name, hint, command)| Item {
-                hint: hint.into(),
-                ..Item::new(format!("/{name}"), command)
-            })
-            .collect()
     }
 
     pub fn menu(&self, task: Task, visible: bool) -> Menu {
@@ -1239,19 +1242,25 @@ impl Controls {
         if visible {
             items.push(Item::new(self.tr("收起输入框", "Hide input"), Hide));
         }
-        for item in self.commands(task) {
-            if item.label == "/retry" {
+        for (name, hint, command) in self.commands(task) {
+            if name == "retry" {
                 continue;
             }
-            if let Some(
-                command @ (Settings | Microphones | Reload | Help | Stop | CancelCompaction(_)
-                | Continue | Quit),
-            ) = item.command
-            {
+            if matches!(
+                command,
+                Settings
+                    | Microphones
+                    | Reload
+                    | Help
+                    | Stop
+                    | CancelCompaction(_)
+                    | Continue
+                    | Quit
+            ) {
                 let label = if command == Settings {
-                    self.tr("设置", "Settings").to_owned()
+                    self.tr("设置", "Settings")
                 } else {
-                    item.hint
+                    hint
                 };
                 items.push(Item::new(label, command));
             }

@@ -254,12 +254,51 @@ impl Panel {
     }
 
     pub fn help(c: &Controls, task: Task) -> Self {
+        Self::commands(c, task, "")
+    }
+
+    fn commands(c: &Controls, task: Task, needle: &str) -> Self {
+        let row = |(name, hint, command): (&str, &str, Command)| Item {
+            hint: hint.into(),
+            ..Item::new(format!("/{name}"), command)
+        };
+        let catalog = c.commands(task);
+        let rows: Vec<_> = if needle.is_empty() {
+            catalog.map(row).collect()
+        } else {
+            // Command names are lowercase ASCII. Rank each static name
+            // once, before formatting labels or copying translated hints.
+            // Stable ties preserve catalog order. A short prefix outranks
+            // a longer one, and an exact name always stays first.
+            let lower = needle.to_lowercase();
+            let mut matches: Vec<_> = catalog
+                .filter_map(|entry| {
+                    let name = entry.0;
+                    let rank = match_rank(name, &lower)?;
+                    let length = if rank == 1 { name.len() } else { 0 };
+                    Some(((rank, length), entry))
+                })
+                .collect();
+            matches.sort_by_key(|(key, _)| *key);
+            matches.into_iter().map(|(_, entry)| row(entry)).collect()
+        };
         Self::choices(
-            c.tr(
-                "指令      ↑ ↓ 选择     Tab 补全     Enter 确认",
-                "Commands     ↑ ↓ Select     Tab Complete     Enter Accept",
-            ),
-            c.commands(task),
+            if rows.is_empty() {
+                Self::no_matches(c)
+            } else {
+                c.tr(
+                    "指令      ↑ ↓ 选择     Tab 补全     Enter 确认",
+                    "Commands     ↑ ↓ Select     Tab Complete     Enter Accept",
+                )
+            },
+            rows,
+        )
+    }
+
+    fn no_matches(c: &Controls) -> &'static str {
+        c.tr(
+            "没有匹配项，输入 / 查看指令",
+            "No matches. Type / to list commands",
         )
     }
 
@@ -404,40 +443,29 @@ impl Panel {
         let mut panel = match name {
             "model" => Self::models(c),
             "effort" => Self::efforts(c),
-            _ => Self::help(c, task),
+            _ => {
+                let mut panel = Self::commands(c, task, query.trim_end());
+                panel.source = Some(query.into());
+                return panel;
+            }
         };
-        let argument = matches!(name, "model" | "effort");
-        let needle = if argument { arg } else { query.trim_end() };
-        if !needle.is_empty() && !panel.rows.is_empty() {
-            let lower = needle.to_lowercase();
+        if !arg.is_empty() && !panel.rows.is_empty() {
+            let lower = arg.to_lowercase();
             panel.rows.retain(|item| {
-                if argument {
-                    match_rank(&item.label.to_lowercase(), &lower).is_some()
-                        || (name == "model" && item.hint.to_lowercase().contains(&lower))
-                        || (name == "effort"
-                            && item.checked.is_some()
-                            && matches!(
-                                item.command,
-                                Some(Command::Apply(Setting::Effort(_, None), _))
-                            )
-                            && "default".starts_with(&lower))
-                } else {
-                    match_rank(&item.label[1..], &lower).is_some()
-                }
+                match_rank(&item.label.to_lowercase(), &lower).is_some()
+                    || (name == "model" && item.hint.to_lowercase().contains(&lower))
+                    || (name == "effort"
+                        && item.checked.is_some()
+                        && matches!(
+                            item.command,
+                            Some(Command::Apply(Setting::Effort(_, None), _))
+                        )
+                        && "default".starts_with(&lower))
             });
-            panel.rows.sort_by_key(|item| {
-                let rank = match_rank(&item.label.trim_start_matches('/').to_lowercase(), &lower)
-                    .unwrap_or(4);
-                // A longer command sharing a prefix should not displace
-                // the shorter completion. Keep catalog order for arguments.
-                (
-                    rank,
-                    if !argument && rank == 1 {
-                        item.label.len()
-                    } else {
-                        0
-                    },
-                )
+            // Model IDs and localized labels can contain mixed case.
+            // Fold at most once per sort key and keep equal ranks stable.
+            panel.rows.sort_by_cached_key(|item| {
+                match_rank(&item.label.trim_start_matches('/').to_lowercase(), &lower).unwrap_or(4)
             });
             panel.selected = panel
                 .rows
@@ -446,23 +474,18 @@ impl Panel {
                     matches!(
                         i.command,
                         Some(Command::Apply(Setting::Effort(_, Some(_)), _))
-                    ) && i.label == needle
+                    ) && i.label == arg
                 })
                 .or_else(|| {
                     panel
                         .rows
                         .iter()
-                        .position(|i| i.label.trim_start_matches('/') == needle)
+                        .position(|i| i.label.trim_start_matches('/') == arg)
                 })
                 .unwrap_or(0);
             panel.center_selection();
             if panel.rows.is_empty() {
-                panel.title = c
-                    .tr(
-                        "没有匹配项，输入 / 查看指令",
-                        "No matches. Type / to list commands",
-                    )
-                    .into();
+                panel.title = Self::no_matches(c).into();
             }
         }
         panel.source = Some(query.into());
@@ -1331,6 +1354,42 @@ mod tests {
         c.select(&Setting::Model("local/still".into()), None)?;
         assert_eq!(Panel::query(&c, Task::Idle, "live go").accept(), None);
         Ok(())
+    }
+
+    #[test]
+    fn ranked_commands_preserve_catalog_order_and_action_identity() {
+        let c = Controls::default();
+        for task in [Task::Idle, Task::Running, Task::Stopping, Task::Stopped] {
+            let all = Panel::help(&c, task);
+            // Compare the displayed choices, including the translated
+            // hints and actions, with a filter over the complete menu.
+            // Exercise every prefix, as well as mixed case, infixes,
+            // subsequences, equal ranks and an empty result.
+            let prefixes = all.rows.iter().flat_map(|row| {
+                let token = &row.label[1..];
+                assert!(token.is_ascii());
+                (1..=token.len()).map(move |end| &token[..end])
+            });
+            for text in prefixes.chain(["NE", "age", "tme", "unknown"]) {
+                let lower = text.to_lowercase();
+                let mut expected: Vec<_> = all
+                    .rows
+                    .iter()
+                    .filter(|item| match_rank(&item.label[1..], &lower).is_some())
+                    .collect();
+                expected.sort_by_key(|item| {
+                    let rank = match_rank(&item.label[1..], &lower).unwrap();
+                    (rank, if rank == 1 { item.label.len() } else { 0 })
+                });
+                let filtered = Panel::commands(&c, task, text);
+                assert_eq!(filtered.rows.len(), expected.len(), "/{text}");
+                for (actual, old) in filtered.rows.iter().zip(expected) {
+                    assert_eq!(actual.label, old.label);
+                    assert_eq!(actual.hint, old.hint);
+                    assert_eq!(actual.command, old.command);
+                }
+            }
+        }
     }
 
     #[test]
