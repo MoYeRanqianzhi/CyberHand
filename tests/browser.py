@@ -65,6 +65,12 @@ class Page(BaseHTTPRequestHandler):
 
     def do_GET(self):
         Page.visits.append(self.path)
+        if self.path=="/scope.js":
+            self.send_response(200)
+            self.send_header("Content-Type","application/javascript")
+            self.end_headers()
+            self.wfile.write(b"self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()))")
+            return
         if self.path=="/movie" and hasattr(self.server,"movie"):
             body=self.server.movie.read_bytes()
             self.send_response(200)
@@ -2150,6 +2156,24 @@ def check_media(cli, tab, engine):
 
 def check_workers(cli):
     """Keep remote handles, console messages and WebSockets on the originating worker."""
+    # Grant the same origin two independent partitions. Registration
+    # must be decided before the first page script can take a reference.
+    start=len(Page.visits)
+    result=cli("run-code",r"""async page=>{
+        const url=new URL("/first",page.url()).href
+        const answers=[]
+        for(const serviceWorkers of ["block","allow"]){
+            const ctx=await browser.newContext({serviceWorkers})
+            const p=await ctx.newPage(url)
+            answers.push(await p.evaluate(async()=>{
+                const worker=await navigator.serviceWorker.register("/scope.js")
+                return !!worker
+            }))
+            await ctx.close()
+        }
+        return answers
+    }""")["result"]
+    assert result==[False,True] and Page.visits[start:].count("/scope.js")==1,result
     # Windows WebKit can spend over five seconds starting a blob worker
     # before even the page receives its first message. Allow for that
     # startup independently of event delivery and termination deadlines.

@@ -524,6 +524,7 @@ impl Profile {
             "offline",
             "javaScriptEnabled",
             "bypassCSP",
+            "serviceWorkers",
             "storageState",
             "acceptDownloads",
         ];
@@ -628,6 +629,11 @@ impl Profile {
                 "baseURL must be an HTTP URL"
             );
         }
+        ensure!(
+            c.get("serviceWorkers")
+                .is_none_or(|policy| policy == "allow" || policy == "block"),
+            "serviceWorkers must be allow or block"
+        );
         if let Some(state) = c.get("storageState") {
             ensure!(
                 state["cookies"].is_array() && state["origins"].is_array(),
@@ -707,6 +713,7 @@ impl Profile {
             "timezoneId",
             "colorScheme",
             "offline",
+            "serviceWorkers",
             "acceptDownloads",
         ] {
             if let Some(value) = self.context.get(key) {

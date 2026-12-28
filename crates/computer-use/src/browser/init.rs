@@ -404,6 +404,49 @@ impl Drop for Installing<'_> {
     }
 }
 impl Browser {
+    // A registration attempt resolves without creating a worker, even
+    // in a nested frame. Leave existing profile data intact. A context
+    // policy lives with its partition, not with an individual script run.
+    pub(super) async fn block_service_workers(&self, name: Option<&str>) -> Result<()> {
+        let wide = self.owned() || name.is_some();
+        let tab = (!wide).then(|| self.selected().to_owned());
+        let context = match tab.as_deref() {
+            Some(id) => self.page(Some(id))?.context_id()?,
+            None => self.context_id(name)?,
+        };
+        if !self.engine().inspector() {
+            // A persistent profile can already have a controller. Bypass
+            // its fetch handler only on the selected pages. The inspector
+            // adapters reserve this protocol method for storage targets.
+            let opts = json!({"contextWide":wide,"context":name.unwrap_or_default()});
+            self.configure(self.selected(), "bypass-worker", &opts)
+                .await?;
+        }
+        self.install_script(Registration {
+            id: Uuid::new_v4(),
+            owner: None,
+            context,
+            tab,
+            source: r#"(() => {
+                const proto = globalThis.ServiceWorkerContainer?.prototype
+                if (!proto || typeof proto.register !== "function") return
+                const report = console.warn.bind(console)
+                Object.defineProperty(proto, "register", {
+                    configurable: true, enumerable: true, writable: true,
+                    async value(url) { report("Service Worker registration blocked by CyberHand") }
+                })
+            })()"#
+                .into(),
+            console: false,
+            coverage: None,
+            binding: None,
+            clock: None,
+            recording: None,
+            installed: HashMap::new(),
+        })
+        .await
+    }
+
     pub(super) async fn init_script(&self, tab: &str, p: &Value) -> Result<Value> {
         let wide = p["contextWide"] == true;
         ensure!(

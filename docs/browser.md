@@ -1197,6 +1197,8 @@ const value = await page.evaluate(async ({convert}) => {
 
 求值回调在主框架切换到新文档时释放。`addInitScript()` 可以跨导航，带回调的注册随本次脚本结束释放，纯页面代码可跨脚本保留。调用返回对象的 `dispose()` 可停止向后续文档注入并撤销关联的回调，已经执行的页面代码仍然生效。
 
+用 `browser.newContext({serviceWorkers: "block"})` 或 `browser open --service-workers=block` 阻止新文档注册 Service Worker，默认值为 `allow`。这对需要完整拦截页面请求的路由或 HAR 测试很有用。注册尝试会在控制台发出警告，返回的 Promise 完成后值为 `undefined`。Chromium 还会让受控页面的请求绕过已有 Worker。已有注册和缓存保留在原资料中。要避免已有 Worker 影响测试，请使用独立上下文。
+
 三种引擎均支持初始化脚本、页面回调、模拟时钟与 WebSocket 路由。Firefox 在连接新弹窗前就可能运行页面代码。需要在弹窗首段代码之前设置变量时，在打开弹窗前用 `context.addInitScript()` 注册。这个提前注入的路径要求弹窗保留 `window.opener`，不要依赖首次加载时网页已经能调用宿主回调。
 
 ### WebMCP

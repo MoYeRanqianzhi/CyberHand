@@ -189,6 +189,7 @@ fn applicable(engine: Engine, kind: &str, method: &str) -> bool {
         ),
         "service_worker" | "shared_worker" | "worker" => {
             !engine.inspector()
+                && method != "Network.setBypassServiceWorker"
                 && (method.starts_with("Network.") || method == "Emulation.setUserAgentOverride")
         }
         _ => false,
@@ -492,6 +493,7 @@ impl Settings {
                     "downloadThroughput":p["download"].as_f64().unwrap_or(-1.),"uploadThroughput":p["upload"].as_f64().unwrap_or(-1.)}),
                 )
             }
+            "bypass-worker" => ("Network.setBypassServiceWorker", json!({"bypass":true})),
             "bypass-csp" => ("Page.setBypassCSP", json!({"enabled":p["enabled"]==true})),
             "javascript" => (
                 "Emulation.setScriptExecutionDisabled",
@@ -515,6 +517,18 @@ impl Browser {
         initialize: bool,
     ) -> Result<()> {
         ensure!(ctx.is_object(), "expected context settings");
+        // Attached default profiles grant control over selected pages
+        // only. A new tab there needs its own registration, even after
+        // the profile's initial storage state has been applied.
+        match ctx.get("serviceWorkers").map(Value::as_str) {
+            None | Some(Some("allow")) => {}
+            Some(Some("block")) => {
+                if initialize || (!self.owned() && name.is_none()) {
+                    Box::pin(self.block_service_workers(name)).await?;
+                }
+            }
+            _ => bail!("serviceWorkers must be allow or block"),
+        }
         if initialize && let Some(rows) = ctx.get("clientCertificates") {
             Box::pin(self.install_certificates(name, rows)).await?;
         }
