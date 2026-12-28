@@ -237,6 +237,9 @@ function __chFixtures(api,signal){
             return observe?watch(promise):promise
         }
         return {
+            // Reading a suspended case must never start an unused page
+            // fixture or replace a failed setup with a fresh browser.
+            page:()=>tests.get(primary.get("page").entry),
             async auto(workerOnly=false){
                 for(const record of primary.values())if(record.entry.options.auto && (!workerOnly||record.worker))
                     await build(record,primary,workerOnly,[])

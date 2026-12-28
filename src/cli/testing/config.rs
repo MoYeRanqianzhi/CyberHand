@@ -17,6 +17,7 @@ pub(super) struct Options {
     pub home: PathBuf,
     pub debug: Option<(crate::browser::ipc::test::Mode, crate::browser::Controller)>,
     pub ui: Option<std::rc::Rc<super::ui::Session>>,
+    pub mcp: Option<super::mcp::Run>,
     pub root: PathBuf,
     pub tsconfig: Option<PathBuf>,
     pub config: Value,
@@ -56,7 +57,7 @@ pub(super) struct Project {
     pub included: bool,
 }
 
-fn file(args: &Args) -> Result<(PathBuf, Option<PathBuf>)> {
+pub(super) fn file(args: &Args) -> Result<(PathBuf, Option<PathBuf>)> {
     let location = args
         .config
         .as_deref()
@@ -595,6 +596,7 @@ impl Options {
         Ok(Self {
             home,
             ui: None,
+            mcp: None,
             debug: args
                 .debug
                 .map(|mode| {

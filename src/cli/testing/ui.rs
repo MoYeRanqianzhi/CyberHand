@@ -435,6 +435,8 @@ pub(super) async fn interrupted(options: &Options) {
         if !session.stopped() {
             session.cancel.notified().await
         }
+    } else if let Some(server) = &options.mcp {
+        server.cancel.cancelled().await
     } else {
         std::future::pending().await
     }

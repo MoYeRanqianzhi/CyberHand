@@ -250,6 +250,19 @@ function __chSuite(api) {
             }catch(e){info._record(e)}
             if(aborted && !info.errors.length)info._record(aborted)
             info._elapsed()
+            // Keep the test, all its fixtures and their lexical state
+            // alive until the host finishes inspecting this exact page.
+            if(info._checkpoint && (info._checkpoint==="seed"?info.status==="passed":info.status==="failed")){
+                try{
+                    const page=await scope.page()
+                    if(page && !page.isClosed()){
+                        const browser=page.context().browser()
+                        signal({event:"checkpoint",errors:info.errors,page:{
+                            session:browser.name,browserId:browser.id(),tab:page.id()
+                        }})
+                    }else if(info._checkpoint==="seed")throw new Error("The seed test must leave its page fixture open")
+                }catch(e){if(info._checkpoint==="seed")info._record(e)}
+            }
             for(const suite of entered.reverse())await hooks(suite,"afterEach",true)
             try{api.expect._finish(true)}catch(e){info._record(e)}
             await scope.close()

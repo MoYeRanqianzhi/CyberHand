@@ -30,6 +30,42 @@ pub(super) fn channel(name: &str) -> String {
     format!("test-browser-v1-{name}")
 }
 
+pub(in crate::browser) fn check_action(action: &str, access: Access) -> Result<()> {
+    // Administrative commands must never reach the private worker
+    // pool. In particular an inspecting client cannot re-publish a test
+    // through the normal resident server or manage sibling sessions.
+    ensure!(
+        !matches!(
+            action,
+            "open"
+                | "launch-server"
+                | "connect"
+                | "attach"
+                | "close"
+                | "detach"
+                | "list"
+                | "bind"
+                | "unbind"
+                | "show"
+                | "close-all"
+                | "kill-all"
+                | "debug-hold"
+                | "pause"
+        ) && !action.starts_with("server-")
+            && !action.starts_with("api-"),
+        "test debug sessions support page inspection and debugger commands only"
+    );
+    ensure!(
+        access == Access::Direct
+            || !matches!(
+                action,
+                "resume" | "step-over" | "pause-next" | "pause-at" | "clear-breakpoint"
+            ),
+        "test breakpoints require a direct CLI command"
+    );
+    Ok(())
+}
+
 pub(super) struct Target {
     pub controller: Controller,
     pub owner: Controller,
@@ -58,38 +94,7 @@ impl Target {
             "wrong or expired test browser"
         );
         let action = p["action"].as_str().context("missing browser action")?;
-        // Administrative commands must never reach the private worker
-        // pool. In particular a direct client cannot re-publish a test
-        // through the normal resident server or manage sibling sessions.
-        ensure!(
-            !matches!(
-                action,
-                "open"
-                    | "launch-server"
-                    | "connect"
-                    | "attach"
-                    | "close"
-                    | "detach"
-                    | "list"
-                    | "bind"
-                    | "unbind"
-                    | "show"
-                    | "close-all"
-                    | "kill-all"
-                    | "debug-hold"
-                    | "pause"
-            ) && !action.starts_with("server-")
-                && !action.starts_with("api-"),
-            "test debug sessions support page inspection and debugger commands only"
-        );
-        ensure!(
-            access == Access::Direct
-                || !matches!(
-                    action,
-                    "resume" | "step-over" | "pause-next" | "pause-at" | "clear-breakpoint"
-                ),
-            "test breakpoints require a direct CLI command"
-        );
+        check_action(action, access)?;
         p["session"] = json!(self.session);
         p["browserId"] = json!(self.instance);
         Ok(())

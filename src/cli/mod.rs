@@ -39,6 +39,8 @@ enum Cli {
     Run(run::Args),
     /// Run JavaScript or TypeScript tests with isolated browser fixtures.
     Test(Box<testing::Args>),
+    /// Serve test planning, generation and live failure inspection over MCP.
+    RunTestMcpServer(testing::mcp::Flags),
     /// Combine test report archives without launching browsers or tests.
     MergeReports(testing::merge::Args),
     /// Inspect a local or Playwright trace without starting a test.
@@ -326,6 +328,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             Ok(())
         }
         Cli::Mcp { no_cursor, web } => mcp::serve(home, no_cursor, web).await,
+        Cli::RunTestMcpServer(flags) => mcp::serve_tests(home, flags).await,
         Cli::Run(args) => args.execute(home, out).await,
         Cli::Test(args) => args.execute(home, out).await,
         Cli::MergeReports(args) => args.execute(home, out).await,
@@ -554,7 +557,7 @@ pub fn run_cli() {
                     tokio::select! {
                         biased;
                         _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("interrupted")),
-                        r=execute(cli, &mut out)=>r,
+                        r=Box::pin(execute(cli, &mut out))=>r,
                     }
                 })
             }),
@@ -566,7 +569,7 @@ pub fn run_cli() {
     };
     // Stdio is a protocol stream throughout the MCP process lifetime.
     // In particular, do not emit a CLI receipt at EOF or on interruption.
-    if entry.as_deref() == Some("mcp") {
+    if matches!(entry.as_deref(), Some("mcp" | "run-test-mcp-server")) {
         if let Err(error) = result {
             eprintln!("{error:#}");
             std::process::exit(1);

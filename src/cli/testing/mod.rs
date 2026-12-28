@@ -7,6 +7,7 @@ mod coverage;
 mod discover;
 mod global;
 mod inline;
+pub(in crate::cli) mod mcp;
 pub(super) mod merge;
 mod perfetto;
 mod report;
@@ -221,6 +222,17 @@ impl Args {
         let start = Instant::now();
         let mut options = config::Options::load(self, home).await?;
         options.ui = session;
+        Box::pin(self.run_with(options, out, start)).await
+    }
+
+    // A test server binds the selected project and its seed to the
+    // same evaluated configuration used for collection and execution.
+    async fn run_with(
+        &self,
+        mut options: config::Options,
+        out: &mut Value,
+        start: Instant,
+    ) -> Result<()> {
         let mut reporters = reporter::Reporters::new(&options).await?;
         let plan = Box::pin(ui::startup(
             &options,
@@ -232,6 +244,8 @@ impl Args {
             if ui.listing() {
                 return Ok(());
             }
+        }
+        if options.ui.is_some() || options.mcp.is_some() {
             let included = plan
                 .iter()
                 .map(|g| g.project)

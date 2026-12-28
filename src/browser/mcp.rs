@@ -1004,8 +1004,18 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
     Ok(p)
 }
 
+// A test owns its pool until teardown. Its browser cannot be replaced,
+// published or accessed through another name, including by nested JS.
+#[derive(Clone)]
+struct Fixture {
+    session: String,
+    instance: String,
+    run: std::cell::Cell<Option<uuid::Uuid>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Gateway {
+    fixture: Option<Fixture>,
     review_stdio: bool,
     pool: Pool,
     home: PathBuf,
@@ -1028,6 +1038,7 @@ impl Gateway {
         Ok(Self {
             review_stdio: options.browser_review_stdio,
             pool: Pool::default(),
+            fixture: None,
             home,
             root,
             preset: options.browser_preset,
@@ -1036,11 +1047,68 @@ impl Gateway {
             viewport: options.viewport_size,
         })
     }
+    pub async fn for_test(
+        home: PathBuf,
+        root: PathBuf,
+        pool: &Pool,
+        owner: &Controller,
+        page: &Value,
+    ) -> Result<Self> {
+        let session = page["session"]
+            .as_str()
+            .context("missing fixture session")?
+            .to_owned();
+        let instance = page["browserId"]
+            .as_str()
+            .context("missing fixture browser")?
+            .to_owned();
+        let tab = page["tab"].as_str().context("missing fixture tab")?;
+        // Validate all three identifiers against the worker's own pool.
+        // Selecting once lets subsequent tab switches take effect normally.
+        let params =
+            json!({"action":"tab-select","session":session,"browserId":instance,"tab":tab});
+        Box::pin(pool.call(&home, owner, Access::Tool, params)).await?;
+        Ok(Self {
+            pool: pool.clone(),
+            root: Some(root),
+            fixture: Some(Fixture {
+                session,
+                instance,
+                run: Default::default(),
+            }),
+            ..Self::new(home, Options::default())?
+        })
+    }
+
     pub async fn shutdown(&self) {
         self.pool.shutdown().await;
     }
     pub async fn release(&self, owner: &Controller) {
-        self.pool.release_all(owner).await;
+        if let Some(test) = &self.fixture {
+            if let Some(run) = test.run.take() {
+                self.pool.release_run(owner, &test.session, Some(run)).await;
+            } else {
+                // A cancelled direct input can leave keys or buttons
+                // down. Preserve all callbacks belonging to the fixture.
+                let slot = self
+                    .pool
+                    .0
+                    .borrow()
+                    .get(&(owner.key.clone(), test.session.clone()))
+                    .cloned();
+                if let Some(slot) = slot
+                    && let Some(instance) = slot.state.lock().await.as_mut()
+                    && instance.browser.id() == test.instance
+                    && !instance.human_control()
+                {
+                    for page in instance.browser.tabs() {
+                        instance.browser.release_input(&page.id);
+                    }
+                }
+            }
+        } else {
+            self.pool.release_all(owner).await;
+        }
     }
     pub async fn reap(&self) {
         self.pool.reap().await;
@@ -1082,6 +1150,16 @@ impl Gateway {
             .as_str()
             .context("expected browser action")?
             .to_owned();
+        if let Some(test) = &self.fixture {
+            super::ipc::test::check_action(&action, Access::Tool)?;
+            ensure!(
+                p.get("session").is_none_or(|name| name == &test.session)
+                    && p.get("browserId").is_none_or(|id| id == &test.instance),
+                "wrong or expired test browser"
+            );
+            p["session"] = json!(test.session);
+            p["browserId"] = json!(test.instance);
+        }
         let name = super::session_name(&p)?.to_owned();
         ensure!(
             self.root.is_some() || !agent::browser::needs_files(&p),
@@ -1136,6 +1214,18 @@ impl Gateway {
         .await
     }
 
+    // Normalize before a click or navigation invalidates a snapshot
+    // reference. A failed observation must not suppress the actual action.
+    pub async fn locator(&self, owner: &Controller, args: &Value) -> Result<Value> {
+        let mut p = json!({"action":"normalize-locator","target":args["target"],"timeout":750});
+        for key in ["session", "browserId", "tab"] {
+            if let Some(value) = args.get(key) {
+                p[key] = value.clone()
+            }
+        }
+        Ok(self.command(owner, p).await?["result"].take())
+    }
+
     async fn script(&self, owner: &Controller, mut p: Value) -> Result<Value> {
         let wrapped = p["action"] == "run-code-unsafe";
         ensure!(
@@ -1180,6 +1270,17 @@ impl Gateway {
                 }
                 Event::Call(mut call) => {
                     calls += 1;
+                    if let Some(test) = &self.fixture
+                        && test.run.get().is_none()
+                    {
+                        // Rust stamps the site. Never release the suspended
+                        // worker's callbacks while retiring this short script.
+                        test.run.set(Some(uuid::Uuid::parse_str(
+                            call.args["_site"]["run"]
+                                .as_str()
+                                .context("missing browser script identity")?,
+                        )?));
+                    }
                     if call.args.get("session").is_none() {
                         for key in ["session", "browserId"] {
                             if let Some(value) = p.get(key)
@@ -1211,6 +1312,10 @@ impl Gateway {
     async fn execute(&self, owner: &Controller, name: &str, p: Value) -> Result<Value> {
         let mut p = parse(name, p)?;
         if name == "annotate" {
+            ensure!(
+                self.fixture.is_none(),
+                "test workers do not publish review panels"
+            );
             // Only a trusted host may choose how to deliver the private
             // URL. Model arguments cannot redirect it into tool output.
             p["annotate"] = json!(true);

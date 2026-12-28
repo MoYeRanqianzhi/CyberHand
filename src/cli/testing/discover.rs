@@ -322,9 +322,17 @@ fn location(text: &str) -> (&str, Option<usize>, Option<usize>) {
 }
 
 impl Filter {
-    fn parse(text: &str) -> Result<Self> {
+    fn parse(text: &str, remote: bool) -> Result<Self> {
         let (name, line, column) = location(text);
-        let file = if Path::new(name).exists() {
+        // An MCP location is a pattern against already collected files.
+        // Absolute names from test_list are literal. Never probe a path
+        // on the host (including a UNC share) supplied by a peer.
+        let file = if remote && Path::new(name).is_absolute() {
+            regex(
+                &format!("^{}$", regex::escape(&slash(Path::new(name)))),
+                "i",
+            )?
+        } else if !remote && Path::new(name).exists() {
             regex(
                 &regex::escape(&slash(&Path::new(name).canonicalize()?)),
                 "i",
@@ -407,7 +415,7 @@ impl Filters {
             files: args
                 .filters
                 .iter()
-                .map(|s| Filter::parse(s))
+                .map(|s| Filter::parse(s, options.mcp.is_some()))
                 .collect::<Result<_>>()?,
             include: Selection::read(args.test_list.as_deref())?,
             exclude: Selection::read(args.test_list_invert.as_deref())?,
@@ -492,6 +500,45 @@ fn changed(root: &Path, revision: &str) -> Result<BTreeSet<PathBuf>> {
     Ok(files)
 }
 
+// Seed discovery and collection must agree on ignore rules and custom
+// testMatch patterns, including files outside the usual *.spec.ts form.
+pub(super) struct TestFiles {
+    include: Vec<Pattern>,
+    exclude: Vec<Pattern>,
+}
+impl TestFiles {
+    pub fn new(project: &Project) -> Result<Self> {
+        let row = &project.settings;
+        let include = if row["testMatch"].is_null() {
+            vec![Pattern::Text(Regex::new(
+                r"(?i)\.(test|spec)\.[cm]?[jt]s$",
+            )?)]
+        } else {
+            patterns(&row["testMatch"], true)?
+        };
+        Ok(Self {
+            include,
+            exclude: patterns(&row["testIgnore"], true)?,
+        })
+    }
+    pub fn accepts(&self, path: &Path) -> bool {
+        let name = slash(path);
+        matches_any(&self.include, &name) && !matches_any(&self.exclude, &name)
+    }
+}
+
+pub(super) fn project_files(options: &Options, project: &Project) -> Result<Vec<PathBuf>> {
+    let rules = TestFiles::new(project)?;
+    let row = &project.settings;
+    let mut paths = files(
+        &project.directory,
+        &options.root.join(&options.output),
+        row["respectGitIgnore"] == true,
+    )?;
+    paths.retain(|path| rules.accepts(path));
+    Ok(paths)
+}
+
 pub(super) async fn plan(
     args: &Args,
     options: &Options,
@@ -513,7 +560,6 @@ pub(super) async fn plan(
         .collect();
     let mut only = false;
     let mut total = 0;
-    let default_pattern = Regex::new(r"(?i)\.(test|spec)\.[cm]?[jt]s$")?;
     for (index, project) in options
         .projects
         .iter()
@@ -521,27 +567,15 @@ pub(super) async fn plan(
         .filter(|(_, p)| p.included)
     {
         let row = &project.settings;
-        let matches = if row["testMatch"].is_null() {
-            vec![Pattern::Text(default_pattern.clone())]
-        } else {
-            patterns(&row["testMatch"], true)?
-        };
-        let ignore = patterns(&row["testIgnore"], true)?;
         let grep = patterns(&row["grep"], false)?;
         let invert = patterns(&row["grepInvert"], false)?;
         let full = project.teardown || required.contains(&index);
         let selected = project.selected && !project.teardown;
-        for path in files(
-            &project.directory,
-            &options.root.join(&options.output),
-            row["respectGitIgnore"] == true,
-        )? {
+        for path in project_files(options, project)? {
             let name = slash(&path);
-            if !matches_any(&matches, &name)
-                || matches_any(&ignore, &name)
-                || !full
-                    && !filters.files.is_empty()
-                    && !filters.files.iter().any(|f| f.file.is_match(&name))
+            if !full
+                && !filters.files.is_empty()
+                && !filters.files.iter().any(|f| f.file.is_match(&name))
             {
                 continue;
             }
@@ -689,9 +723,13 @@ pub(super) async fn plan(
     // Interactive selection is a subset of this precise shard. Include
     // every dependency of a selected case, even if it was not visible
     // under the viewer's text filter. Reject stale selections.
-    if let Some(ui) = &options.ui
-        && let Some(ids) = ui.selected()
-    {
+    let ui = options.ui.as_ref().and_then(|ui| ui.selected());
+    let selected = if let Some(server) = &options.mcp {
+        server.select(&mut plan)?
+    } else {
+        None
+    };
+    if let Some(ids) = selected.as_ref().or(ui.as_deref()) {
         let mut found = BTreeSet::new();
         let mut roots = BTreeSet::new();
         for group in &plan {

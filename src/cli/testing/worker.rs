@@ -45,6 +45,11 @@ impl Run<'_> {
         }
         self.timed_out.get()
             || self.options.ui.as_ref().is_some_and(|ui| ui.stopped())
+            || self
+                .options
+                .mcp
+                .as_ref()
+                .is_some_and(|server| server.cancel.is_cancelled())
             || self.options.max_failures != 0 && self.failures.get() >= self.options.max_failures
     }
     fn failure(&self) {
@@ -114,6 +119,13 @@ impl Worker<'_> {
         info["outputDir"] = json!(options.root.join(&paths.output));
         info["snapshotDir"] = json!(options.root.join(&paths.snapshot));
         info["_snapshotName"] = json!(paths.automatic);
+        if let Some(mode) = options
+            .mcp
+            .as_ref()
+            .and_then(|server| server.mode(&case.key))
+        {
+            info["_checkpoint"] = json!(mode);
+        }
         self.current = Some(Active {
             start: Instant::now(),
             timeout: case.timeout,
@@ -435,6 +447,29 @@ impl Worker<'_> {
                                     json!({"result":null,"tab":call.args["tab"],"browserId":call.args["browserId"]}),
                                 )
                             }
+                        } else if call.name == "testRunner" && call.args["event"] == "checkpoint" {
+                            let current = self.current.as_mut().context("no active case")?;
+                            let case = &self.cases[self.rows.len()];
+                            let start = Instant::now();
+                            pausing.set(true);
+                            let server = run
+                                .options
+                                .mcp
+                                .as_ref()
+                                .context("test inspection is disabled")?;
+                            let result = Box::pin(server.pause(
+                                run.options,
+                                pool,
+                                owner,
+                                self.group,
+                                case,
+                                call.args,
+                            ))
+                            .await;
+                            // This pause is between the test body and its
+                            // cleanup. Charge neither phase for inspection.
+                            current.start += start.elapsed();
+                            result
                         } else {
                             if call.args["event"] == "end" {
                                 debug.close().await;

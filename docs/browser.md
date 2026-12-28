@@ -1289,6 +1289,16 @@ await page.reload()
 
 路由在当前脚本中有效，只接管页面和子框架中注册以后的新连接。Worker 连接支持观察。回调参数和结果受脚本的数据量限制。
 
+## 测试代理 MCP
+
+在可信项目里运行 `ch run-test-mcp-server -c playwright.config.ts --headless`。默认使用标准输入输出。用 `--preset NAME` 选择浏览器，`--test-env NAME` 显式传入环境变量。配置里的 `webServer` 启动命令需要服务器启动者授权 `--allow-web-server`。代理不能打开自定义报告器或更新已有快照基线。
+
+- `test_list` 返回测试的 `testId`、标题和位置。`test_run` 接受 `locations` 和 `projects` 数组。单次调试用 `test_debug({test:{id,title}})`，传入列表里的 ID 和原始标题。正文失败且页面仍打开时，可直接读快照和操作现场。
+- `planner_setup_page` 和 `generator_setup_page` 可选 `project`、`seedFile`。默认查找名称含 seed 的测试文件，找不到时尝试创建 `seed.spec.ts`。文件中应有一个使用 `page` 夹具并保留页面的测试。它执行完正文就暂停。此时 `browser_*` 工具共用该页面，无法另开浏览器或接管别的会话。
+- 用 `planner_submit_plan` 返回结构化计划，或用 `planner_save_plan` 写新 Markdown 文件。生成用例时给 `generator_setup_page` 传入字符串 `plan`，在页面操作中用 `intent` 描述目的。用 `generator_read_log` 获取结果和操作前的定位器。计划和意图会原样保留，请勿包含私密输入。
+- `generator_write_test` 的 `fileName` 从配置目录算起，须位于当前项目的 `testDir` 下，符合项目文件匹配规则。生成用例和计划都只写新文件。
+- `browser_resume` 或 `browser_close` 继续原用例并返回清理后的报告。启动下一次运行或关闭服务也会释放夹具。每个会话至多保留一个现场，服务同时保留至多八个。普通 `ch mcp` 和 `ch mcp --browser` 都不提供测试代理工具。
+
 ## MCP
 
 默认 `ch mcp` 只提供桌面截图和显示器列表。在可信客户端里显式启用浏览器。

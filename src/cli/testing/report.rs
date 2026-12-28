@@ -666,7 +666,11 @@ pub(super) async fn finish(
         })
         .map(|row| &row["testId"])
         .collect::<Vec<_>>();
-    save_index(options, &failed, out["result"].as_str().unwrap())?;
+    // Exploratory seeds and independent conversations must not alter
+    // the project owner's next --last-failed selection.
+    if options.mcp.is_none() {
+        save_index(options, &failed, out["result"].as_str().unwrap())?;
+    }
     if !revisions.is_null() {
         out["sourceUpdates"] = revisions
     }

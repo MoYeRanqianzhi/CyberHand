@@ -14,9 +14,66 @@ from browser import Page
 from browser_review import Review
 
 
-def exercise(binary, root, origin, *options):
+def test_tools(root, call, browser, send):
+    """The seed stays live while a peer explores. Only resume may run afterEach."""
+    cases = root / "cases"
+    cases.mkdir()
+    (cases / "playwright.config.ts").write_text("export default {testDir:'.'}")
+    (cases / "seed.spec.ts").write_text("""
+import {test} from '@playwright/test'
+test.afterEach(async ({page})=>console.log("final title",await page.title()))
+test('seed',async ({page})=>{
+  await page.setContent('<input><button onclick="document.title=99">Add</button>')
+})
+""")
+    (cases / "failure.spec.ts").write_text("""
+import {test,expect} from '@playwright/test'
+test('fails',async ({page})=>{
+  await page.setContent('<button>Inspect</button>')
+  expect(1).toBe(2)
+})
+""")
+    bad = next(t for t in call("test_list")["tests"] if t["title"] == "fails")
+    call("test_debug", test={"id": bad["testId"], "title": "other"}, fail=True)
+    plan = dict(overview="Basic", suites=[dict(name="Add", seedFile="seed.spec.ts",
+                tests=[dict(name="click", file="check.spec.ts",
+                            steps=[dict(perform="add", expect=["99"])])])])
+    assert call("planner_submit_plan", **plan) == plan
+    call("planner_save_plan", name="Plan", fileName="../outside.md", fail=True, **plan)
+    call("planner_save_plan", name="Plan", fileName="plans/basic.md", **plan)
+    assert "99" in (cases / "plans/basic.md").read_text()
+
+    call("generator_setup_page", plan="Add once")
+    browser("snapshot", thread="b", fail=True)
+    browser("snapshot", session="other", fail=True)
+    browser("run_code_unsafe", code="async page=>await page.context().browser().close()", fail=True)
+    browser("type", target="input", text="private-value", intent="type")
+    browser("click", target="button", intent="increment")
+    log = call("generator_read_log")
+    assert "private-value" not in str(log) and "Add" in str(log["steps"][-1]["locator"])
+    script = "import {test} from '@playwright/test'; test('generated', async ()=>{})"
+    for name in ["../bad.spec.ts", "wrong.ts", "seed.spec.ts"]:
+        call("generator_write_test", fileName=name, code=script, fail=True)
+    call("generator_write_test", fileName="check.spec.ts", code=script)
+    # Cancel an outstanding wait before queuing more work in its conversation.
+    send("tools/call", {"name": "browser_wait_for", "arguments": {"time": 30},
+                        "_meta": {"threadId": "a"}}, 12)
+    send("notifications/cancelled", {"requestId": 12})
+    report = browser("resume")["report"]
+    assert report["expected"] == 1 and "final title" in str(report) and "99" in str(report)
+    assert call("test_run", locations=["check.spec.ts"])["expected"] == 1
+    stopped = call("test_debug", test={"id": bad["testId"], "title": "fails"})
+    assert stopped["status"] == "paused" and stopped["errors"]
+    assert "Inspect" in str(browser("snapshot"))
+    assert browser("close")["report"]["unexpected"] == 1
+    browser("snapshot", fail=True)
+    print("Test MCP seed, project boundaries, generation, cancellation and failure inspection passed.")
+
+
+def exercise(binary, root, origin, *options, testing=False):
     env = dict(os.environ, PATH="", CYBERHAND_HOME=str(root))
-    with subprocess.Popen([binary, "mcp", *options], env=env, cwd=root,
+    command = "run-test-mcp-server" if testing else "mcp"
+    with subprocess.Popen([binary, command, *options], env=env, cwd=root,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         def send(method, params, number=None):
             row = dict(jsonrpc="2.0", method=method, params=params)
@@ -31,7 +88,10 @@ def exercise(binary, root, origin, *options):
             return response
 
         def browser(action, /, thread="a", fail=False, **args):
-            send("tools/call", {"name": "browser_"+action, "arguments": args,
+            return call("browser_"+action, thread, fail, **args)
+
+        def call(action, /, thread="a", fail=False, **args):
+            send("tools/call", {"name": action, "arguments": args,
                                 "_meta": {"threadId": thread}}, 4)
             response = read(4)
             result = response["result"]
@@ -50,6 +110,12 @@ def exercise(binary, root, origin, *options):
         tools = read(2)["result"]["tools"]
         names = {item["name"] for item in tools}
         assert len(names) == len(tools)
+        if testing:
+            assert {"browser_snapshot", "test_debug", "planner_setup_page"} <= names
+            assert not {"screenshot", "browser_open", "browser_bind"} & names
+            test_tools(root, call, browser, send)
+            return
+        assert "test_run" not in names and "generator_write_test" not in names
         if not options:
             assert names == {"screenshot", "list_displays"}
             send("tools/call", dict(name="browser_open", arguments={}), 3)
@@ -604,6 +670,8 @@ if __name__ == "__main__":
                         "shared": {"cdpEndpoint":"remote-debugging://chromium","userDataDir":"cdp"}
                     }}))
                 exercise(executable, root, url)
+                exercise(executable, root, url, "--preset", "testing", "--headless",
+                         "--config", "cases", testing=True)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
                 exercise(executable, root, url, *args, "--mobile")
                 exercise(executable, root, url, *args, "--device", "iPhone 15", "--viewport-size", "390x655")

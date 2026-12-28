@@ -1,6 +1,6 @@
 //! The default stdio server is read-only. A host can additionally enable
 //! isolated browser tools. No model is needed by either transport.
-use super::resident;
+use super::{resident, testing::mcp as tests_mcp};
 use crate::browser::{Controller, mcp as web};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -201,7 +201,7 @@ impl Work {
     }
     fn owner(&self) -> Option<&Controller> {
         match self {
-            Self::Browser { owner, .. } => Some(owner),
+            Self::Browser { owner, .. } | Self::Test { owner, .. } => Some(owner),
             Self::Desktop(_) => None,
         }
     }
@@ -209,6 +209,11 @@ impl Work {
 
 enum Work {
     Desktop(Box<Request>),
+    Test {
+        owner: Controller,
+        name: String,
+        args: Value,
+    },
     Browser {
         owner: Controller,
         name: String,
@@ -216,11 +221,21 @@ enum Work {
     },
 }
 
-fn work(client: &str, mut params: Value, no_cursor: bool, server_id: Option<&str>) -> Result<Work> {
+fn work(
+    client: &str,
+    mut params: Value,
+    no_cursor: bool,
+    server_id: Option<&str>,
+    testing: bool,
+) -> Result<Work> {
     if let Some(server_id) = server_id
-        && let Some(name) = params["name"]
-            .as_str()
-            .and_then(|n| n.strip_prefix("browser_"))
+        && let Some(name) = params["name"].as_str().and_then(|n| {
+            if testing {
+                Some(n)
+            } else {
+                n.strip_prefix("browser_")
+            }
+        })
     {
         let name = name.to_owned();
         let meta = &params["_meta"];
@@ -254,8 +269,13 @@ fn work(client: &str, mut params: Value, no_cursor: bool, server_id: Option<&str
             .remove("arguments")
             .unwrap_or(json!({}));
         ensure!(args.is_object(), "arguments must be an object");
-        return Ok(Work::Browser { owner, name, args });
+        return Ok(if testing {
+            Work::Test { owner, name, args }
+        } else {
+            Work::Browser { owner, name, args }
+        });
     }
+    ensure!(!testing, "expected a test tool name");
     Ok(Work::Desktop(Box::new(request(client, params, no_cursor)?)))
 }
 
@@ -263,6 +283,7 @@ fn work(client: &str, mut params: Value, no_cursor: bool, server_id: Option<&str
 struct Server {
     no_cursor: bool,
     browser: Option<String>,
+    testing: bool,
     client: Option<String>,
     initialized: bool,
     queue: VecDeque<Call>,
@@ -371,8 +392,12 @@ impl Server {
                 error(id, -32602, "No further tools")
             }
             "tools/list" => {
-                let mut tools = catalog();
-                if self.browser.is_some() {
+                let mut tools = if self.testing {
+                    tests_mcp::catalog()
+                } else {
+                    catalog()
+                };
+                if self.browser.is_some() && !self.testing {
                     tools["tools"]
                         .as_array_mut()
                         .unwrap()
@@ -389,7 +414,13 @@ impl Server {
                 if self.queue.len() + running.len() >= MAX_PENDING {
                     return error(id, -32000, "Too many pending tool calls");
                 }
-                match work(&client, params, self.no_cursor, self.browser.as_deref()) {
+                match work(
+                    &client,
+                    params,
+                    self.no_cursor,
+                    self.browser.as_deref(),
+                    self.testing,
+                ) {
                     Ok(request) => {
                         self.queue.push_back(Call {
                             id,
@@ -416,21 +447,33 @@ pub(super) async fn serve(home: PathBuf, no_cursor: bool, options: web::Options)
     let computer = Computer::new(home.clone())?;
     let enabled = options.browser;
     let gateway = web::Gateway::new(home, options)?;
-    let result = drive(computer, no_cursor, enabled, &gateway).await;
+    let result = drive(Some(computer), no_cursor, enabled, &gateway, None).await;
     gateway.shutdown().await;
     result
 }
 
+// A test server has no desktop computer. Its only browsers belong to
+// test workers, whose fixtures are released before the transport exits.
+pub(super) async fn serve_tests(home: PathBuf, flags: tests_mcp::Flags) -> Result<()> {
+    let gateway = web::Gateway::new(home.clone(), web::Options::default())?;
+    let tests = tests_mcp::Service::new(home, flags);
+    let result = Box::pin(drive(None, false, false, &gateway, Some(&tests))).await;
+    tests.shutdown().await;
+    result
+}
+
 async fn drive(
-    computer: Computer,
+    computer: Option<Computer>,
     no_cursor: bool,
     browser: bool,
     gateway: &web::Gateway,
+    tests: Option<&tests_mcp::Service>,
 ) -> Result<()> {
     let mut lines = resident::input()?;
     let mut server = Server {
         no_cursor,
-        browser: browser.then(|| uuid::Uuid::new_v4().to_string()),
+        browser: (browser || tests.is_some()).then(|| uuid::Uuid::new_v4().to_string()),
+        testing: tests.is_some(),
         ..Server::default()
     };
     let mut active = Vec::<Active>::new();
@@ -448,12 +491,19 @@ async fn drive(
                 cancel: call.cancel.clone(),
                 owner: call.request.owner().cloned(),
             });
-            futures.push(execute(call, &computer, gateway));
+            futures.push(Box::pin(execute(call, computer.as_ref(), gateway, tests)));
         }
         tokio::select! {
             line = lines.recv() => {
                 let Some(line) = line else {
                     for call in active { call.cancel.cancel(); }
+                    if tests.is_some() {
+                        // Let interrupted workers and pending browser calls
+                        // return their fixtures before final shutdown.
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                            while futures.next().await.is_some() {}
+                        }).await;
+                    }
                     return Ok(())
                 };
                 server.receive(&line?, &active)?;
@@ -464,17 +514,28 @@ async fn drive(
                 if !current.cancel.is_cancelled() {
                     reply(id, result)?;
                 }
-                if current.owner.is_some() { gateway.reap().await; }
+                if browser && current.owner.is_some() { gateway.reap().await; }
             }
             _ = gateway.expire(), if browser => gateway.reap().await,
         }
     }
 }
 
-async fn execute(call: Call, computer: &Computer, gateway: &web::Gateway) -> (Value, Value) {
+async fn execute(
+    call: Call,
+    computer: Option<&Computer>,
+    gateway: &web::Gateway,
+    tests: Option<&tests_mcp::Service>,
+) -> (Value, Value) {
     let mut answer = match call.request {
-        Work::Desktop(request) => {
-            content(computer.execute_cancellable(*request, &call.cancel).await)
+        Work::Desktop(request) => content(
+            computer
+                .unwrap()
+                .execute_cancellable(*request, &call.cancel)
+                .await,
+        ),
+        Work::Test { owner, name, args } => {
+            Box::pin(tests.unwrap().call(&owner, &name, args, &call.cancel)).await
         }
         Work::Browser { owner, name, args } => {
             let result = tokio::select! {
