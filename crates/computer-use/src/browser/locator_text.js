@@ -8,7 +8,7 @@ function __chLocatorText(frames,steps) {
         return JSON.stringify(value)
     }
     function render({by,value,options={},engine}){
-        if(by==="css")return "locator("+quote(value)+")"
+        if(by==="css")return "locator("+quote(options.light?"css:light="+value:value)+")"
         if(by==="xpath")return "locator("+quote("xpath="+value)+")"
         if(by==="nth")return value===0?"first()":value===-1?"last()":"nth("+value+")"
         if(by==="custom")return "locator("+quote(engine+"="+value)+")"

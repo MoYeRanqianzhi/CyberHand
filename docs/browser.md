@@ -861,6 +861,8 @@ await page.locator("#drop-zone").drop({files: note, data: {"text/plain": "备注
 
 ### 组合定位器
 
+脚本、CLI 和 Rust 的 `Locator::parse` 都支持用 `>>` 串联选择器。例如 `main >> role=button[name="保存"] >> nth=0` 会在主区域的匹配按钮中选第一个。引号、正则和属性值里的 `>>` 按原文处理。`css:light=button` 只搜索当前 DOM 树，普通 CSS 还会搜索开放的 Shadow DOM。跨框架使用 `frameLocator()` 或 `contentFrame()`。
+
 在可见的浏览器中运行 `const item = await page.pickLocator()`，悬停时会显示边框和定位代码。点击后用 `item.toString()` 查看包含框架路径的定位器，再用 `await item.click()` 执行操作。选取期间网页自己发出的合成点击不能替人选择。按 Esc 或调用 `await page.cancelPickLocator()` 可以取消。
 
 同一次运行在同一浏览器上下文中发起新选取时，前一个选取会收到取消错误。不同上下文可以同时选取。命令行用 `ch browser pick-locator --timeout=60000` 等待一分钟，或用 `ch browser normalize-locator TARGET` 直接转换已有目标。两种命令都返回框架路径 `frames` 和元素查询 `target`。单个浏览器同时最多监听 96 个文档。

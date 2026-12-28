@@ -753,10 +753,9 @@ function __browserAPI(host,delay=__chDelay) {
                 if (typeof selector!=="string") throw new TypeError("Expected a selector or locator")
                 const attr=/^([a-zA-Z0-9_-]+)=/.exec(selector)
                 if(attr && registered.has(attr[1]))return [{by:"custom",engine:attr[1],value:selector.slice(attr[0].length)}]
-                if (/^(?:e[0-9a-f]{8}_[0-9]+|(?:f[0-9]+)?e[0-9]+)$/.test(selector)) return [{by:"ref",value:selector}]
-                for (const [prefix,by] of [["xpath=","xpath"],["text=","text"],["css=","css"],["data-testid=","testId"],["aria-ref=","ref"]])
-                    if (selector.startsWith(prefix)) return [{by,value:selector.slice(prefix.length)}]
-                return [{by:/^(\/\/|\.\.)/.test(selector)?"xpath":"css",value:selector}]
+                // A registered engine owns its opaque body. Built-in
+                // chains use the CLI and protocol's quoted Rust parser.
+                return __chBrowserSelector(selector)
             }
             function filter(opts) {
                 const v={...opts}

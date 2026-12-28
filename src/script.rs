@@ -748,6 +748,25 @@ impl Script {
                         })
                         .into(),
                     ));
+                    // Synchronous parsing builds a descriptor without
+                    // touching a page. A later action resolves it against
+                    // the then-current document in the chosen browser.
+                    globals.push((
+                        "__chBrowserSelector",
+                        HostFunction::new(|args, _| {
+                            use cyberhand_computer_use::browser::Locator;
+                            let [HostValue::String(input)] = args.as_slice() else {
+                                return Err(HostValue::from("expected a selector"));
+                            };
+                            let input = input
+                                .as_str()
+                                .ok_or_else(|| HostValue::from("invalid selector text"))?;
+                            Locator::parse(input)
+                                .map(|query| HostValue::from_json(&json!(query)))
+                                .map_err(|error| HostValue::from(error.to_string()))
+                        })
+                        .into(),
+                    ));
                     // Only installed channels are discoverable. Repeated
                     // synchronous executablePath calls in a script must
                     // not cause repeated directory scans on the host.

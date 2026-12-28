@@ -2720,6 +2720,19 @@ def check_selector_engines(cli, root):
         },txt)
         selectors.setTestIdAttribute("data-a, data-b")
         await expect(p.getByTestId(/[ab]/)).toHaveCount(2)
+        // Strings crossing a tool boundary retain quoted separators,
+        // engine prefixes and positional steps without evaluating source.
+        await p.evaluate(()=>{
+            document.querySelector("p").dataset.note="a >> b"
+            const host=document.body.appendChild(document.createElement("aside"))
+            host.attachShadow({mode:"open"}).innerHTML="<em>nested</em>"
+        })
+        await expect(p.locator('css=main >> role=button[name="Cancel"]')).toHaveCount(1)
+        await expect(p.locator('main >> button >> nth=0')).toHaveText("Pay")
+        await expect(p.locator('main >> text=/canCel/i')).toHaveCount(1)
+        await expect(p.locator('[data-note="a >> b"]')).toHaveText("original")
+        await expect(p.locator("aside >> em")).toHaveCount(1)
+        await expect(p.locator("aside >> css:light=em")).toHaveCount(0)
         const button=p.locator("key="+txt)
         await button.click()
         await expect(p.locator("main").filter({has:button})).toHaveAttribute("data-chosen","ok")

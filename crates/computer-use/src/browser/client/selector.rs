@@ -538,6 +538,7 @@ pub(super) fn path(
         let opts = &step["options"];
         let exact = opts["exact"] == true;
         let part = match by {
+            "css" if opts["light"] == true => format!("css:light={}", text(step, "value")?),
             "css" | "xpath" => format!("{by}={}", text(step, "value")?),
             "ref" => format!("aria-ref={}", resolve(text(step, "value")?)?),
             "custom" => {

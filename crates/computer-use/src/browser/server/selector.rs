@@ -234,6 +234,18 @@ pub(super) fn apply(command: &mut Value, selector: &str, first: bool) -> Result<
     Ok(())
 }
 
+// A Locator has one document scope. Frame hops use explicit owners
+// so that filters and nested selectors cannot change that scope.
+pub(in crate::browser) fn read_steps(input: &str) -> Result<Vec<Value>> {
+    ensure!(input.len() <= 64 << 10, "selector too large");
+    let (frames, steps) = parse(input, 0)?;
+    ensure!(
+        frames.is_empty(),
+        "enter frames with frameLocator or contentFrame"
+    );
+    Ok(steps)
+}
+
 // Only return selector steps to the interpreter. In particular, a
 // peer cannot use its optional locatorCode to inject script source.
 pub(in crate::browser) fn read_portable(selector: &str) -> Result<Value> {
@@ -329,7 +341,7 @@ fn parse(mut input: &str, depth: usize) -> Result<(Vec<Value>, Vec<Value>)> {
                     !part.starts_with("internal:"),
                     "unknown internal selector engine"
                 );
-                let data = json!(Locator::parse(part)?);
+                let data = json!(Locator::short(part)?);
                 steps.extend(data.as_array().unwrap().iter().cloned());
                 continue;
             }

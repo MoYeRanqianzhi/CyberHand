@@ -61,9 +61,16 @@ impl Locator {
         self
     }
 
-    /// Parse short CLI selectors without evaluating locator-shaped input
-    /// as JavaScript. More complex combinations travel as structured steps.
+    /// Parse a selector chain with the same quote, regex and nesting
+    /// rules used on the Playwright channel. The result is pure data.
+    /// Use a frame locator to cross into another document.
     pub fn parse(input: &str) -> Result<Self> {
+        super::server::read_steps(input.trim()).map(Self)
+    }
+
+    // Parse one unqualified selector or a short CLI locator expression.
+    // Explicit engines and chain separators are handled by the grammar.
+    pub(super) fn short(input: &str) -> Result<Self> {
         static GET: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r#"^(?:page\.)?getBy(Role|Text|Label|Placeholder|TestId|Title|AltText|Ref)\(\s*['"]([^'"]*)['"]\s*(?:,\s*\{\s*(?:name:\s*['"]([^'"]*)['"]\s*,?\s*)?(?:exact:\s*(true|false))?\s*\})?\s*\)$"#).unwrap()
         });
@@ -89,26 +96,13 @@ impl Locator {
         if REF.is_match(selector) {
             return Ok(Self(vec![json!({"by":"ref","value":selector})]));
         }
-        if let Some(text) = selector.strip_prefix("text=") {
-            return Ok(Self::text(text, false));
-        }
-        if let Some(test) = selector.strip_prefix("data-testid=") {
-            return Ok(Self::test_id(test));
-        }
-        if let Some(role) = selector.strip_prefix("role=") {
-            let (role, name) = role
-                .split_once("[name=")
-                .map(|(r, n)| (r, Some(n.trim_end_matches(']').trim_matches(['\'', '"']))))
-                .unwrap_or((role, None));
-            return Ok(Self::role(role, name));
-        }
         let xpath = selector.strip_prefix("xpath=").or_else(|| {
             (selector.starts_with("//") || selector.starts_with("..")).then_some(selector)
         });
         if let Some(xpath) = xpath {
             return Ok(Self(vec![json!({"by":"xpath","value":xpath})]));
         }
-        Ok(Self::css(selector.strip_prefix("css=").unwrap_or(selector)))
+        Ok(Self::css(selector))
     }
 
     // A leading AI reference can point inside a child renderer. Only

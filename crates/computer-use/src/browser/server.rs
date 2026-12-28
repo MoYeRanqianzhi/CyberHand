@@ -21,7 +21,7 @@ mod reuse;
 mod route;
 mod screencast;
 mod selector;
-pub(super) use selector::read_portable;
+pub(super) use selector::{read_portable, read_steps};
 pub(super) mod serialized;
 mod socket;
 #[cfg(test)]
