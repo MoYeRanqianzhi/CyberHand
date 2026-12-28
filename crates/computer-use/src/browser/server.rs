@@ -10,11 +10,12 @@ mod network;
 mod operations;
 mod route;
 mod selector;
-mod serialized;
+pub(super) mod serialized;
 mod socket;
 #[cfg(test)]
 mod tests;
 mod transport;
+pub(super) use transport::Pipe;
 
 use super::{Browser, Launch};
 use anyhow::{Context, Result, ensure};

@@ -19,6 +19,7 @@ mod binding;
 mod callbacks;
 mod capture;
 mod cdp;
+mod client;
 mod clock;
 mod comparison;
 mod context;
@@ -65,6 +66,7 @@ pub use capture::{
     ScreenshotOptions, ScreenshotScale,
 };
 pub use cdp::CdpOptions;
+pub use client::{ConnectOptions, PlaywrightBrowser, PlaywrightPage};
 pub use clock::{ClockAction, ClockReading};
 pub use comparison::{PixelTolerance, ScreenshotDifference};
 pub use coverage::{

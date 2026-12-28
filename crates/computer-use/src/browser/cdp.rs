@@ -41,10 +41,10 @@ impl Default for CdpOptions {
     }
 }
 
-fn headers(fields: &BTreeMap<String, String>) -> Result<HeaderMap> {
+pub(super) fn headers(fields: &BTreeMap<String, String>) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     for (key, text) in fields {
-        let name = HeaderName::from_bytes(key.as_bytes()).context("invalid CDP header name")?;
+        let name = HeaderName::from_bytes(key.as_bytes()).context("invalid browser header name")?;
         ensure!(
             !matches!(
                 name.as_str(),
@@ -56,19 +56,19 @@ fn headers(fields: &BTreeMap<String, String>) -> Result<HeaderMap> {
                     | "expect"
                     | "origin"
             ) && !name.as_str().starts_with("sec-websocket-"),
-            "reserved CDP header {name}"
+            "reserved browser header {name}"
         );
-        let mut value = HeaderValue::from_str(text).context("invalid CDP header value")?;
+        let mut value = HeaderValue::from_str(text).context("invalid browser header value")?;
         value.set_sensitive(true);
         ensure!(
             headers.insert(name, value).is_none(),
-            "duplicate CDP header"
+            "duplicate browser header"
         )
     }
     Ok(headers)
 }
 
-fn validate(url: &Url) -> Result<()> {
+pub(super) fn validate(url: &Url) -> Result<()> {
     ensure!(
         url.has_host()
             && url.username().is_empty()

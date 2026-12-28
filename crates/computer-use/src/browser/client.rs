@@ -1,0 +1,430 @@
+//! In-process Playwright protocol client for an explicitly supplied
+//! endpoint. The remote browser owns contexts, pages and evaluation
+//! worlds. A connection never opens a second native debugger transport.
+mod selector;
+mod state;
+mod transport;
+
+use super::{
+    Browser, BrowserEvent, Engine, Frame, Locator, Tab, actions::text, observe::Query,
+    server::serialized,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
+use tokio::time::timeout;
+use transport::Rpc;
+use uuid::Uuid;
+
+const DEFAULT: Duration = Duration::from_secs(30);
+
+/// Settings for BrowserType.connect. Timeout covers both transport and
+/// protocol initialization. Header values and the endpoint stay private.
+#[derive(Clone)]
+pub struct ConnectOptions {
+    pub browser: Engine,
+    pub headers: BTreeMap<String, String>,
+    pub timeout: Duration,
+    pub slow_mo: Duration,
+}
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        Self {
+            browser: Engine::Chromium,
+            headers: BTreeMap::new(),
+            timeout: DEFAULT,
+            slow_mo: Duration::ZERO,
+        }
+    }
+}
+
+/// A connected browser. Each instance has its own local IDs even when
+/// two connections share pages. Dropping it disconnects only this client.
+pub struct PlaywrightBrowser {
+    rpc: Rpc,
+    id: String,
+    root: String,
+    engine: Engine,
+    version: String,
+    user_agent: String,
+    contexts: BTreeMap<String, String>,
+    private: HashSet<String>,
+    selected: String,
+    slow_mo: Duration,
+}
+
+/// A page borrowed from one connected browser. Selection changes never
+/// redirect a page handle, and closed or reissued GUIDs do not revive it.
+pub struct PlaywrightPage<'a> {
+    browser: &'a PlaywrightBrowser,
+    id: String,
+}
+
+impl Browser {
+    /// Connect to a Playwright browser server via WS(S) or a local pipe.
+    /// Use [Self::connect_over_cdp] for a Chromium debugger endpoint.
+    pub async fn connect_playwright(
+        endpoint: &str,
+        options: ConnectOptions,
+    ) -> Result<PlaywrightBrowser> {
+        let opening = async {
+            let rpc = Rpc::open(endpoint, &options).await?;
+            let result = rpc
+                .call(
+                    "",
+                    "initialize",
+                    json!({"sdkLanguage":"javascript","supportsLoneSurrogates":false}),
+                    Duration::ZERO,
+                )
+                .await?;
+            let (root, version, user_agent, contexts) = rpc.state(|s| -> Result<_> {
+                let pw = s.target(&result, "playwright", "Playwright")?;
+                let browser = s
+                    .target(&pw.init, "preLaunchedBrowser", "Browser")
+                    .context("expected a Playwright browser server endpoint")?;
+                let name = browser.init["browserName"]
+                    .as_str()
+                    .or_else(|| browser.init["name"].as_str());
+                ensure!(
+                    name == Some(options.browser.family()),
+                    "unexpected Playwright browser engine"
+                );
+                let root = s.guid(&browser.id, "Browser")?;
+                let mut contexts = BTreeMap::new();
+                for (i, ctx) in s.children(root, "BrowserContext").into_iter().enumerate() {
+                    let key = if i == 0 {
+                        String::new()
+                    } else {
+                        format!("shared-{}", i + 1)
+                    };
+                    contexts.insert(key, s.objects[ctx].id.clone());
+                }
+                Ok((
+                    root.to_owned(),
+                    text(&browser.init, "version")?.to_owned(),
+                    browser.init["userAgent"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    contexts,
+                ))
+            })?;
+            let selected = rpc.state(|s| {
+                s.tabs(&root)
+                    .into_iter()
+                    .next()
+                    .map(|tab| tab.id)
+                    .unwrap_or_default()
+            });
+            Ok(PlaywrightBrowser {
+                rpc,
+                id: Uuid::new_v4().to_string(),
+                root,
+                version,
+                user_agent,
+                contexts,
+                private: HashSet::new(),
+                engine: options.browser,
+                selected,
+                slow_mo: options.slow_mo,
+            })
+        };
+        if options.timeout.is_zero() {
+            opening.await
+        } else {
+            timeout(options.timeout, opening)
+                .await
+                .context("Playwright connection timed out")?
+        }
+    }
+}
+
+impl PlaywrightBrowser {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn engine(&self) -> Engine {
+        self.engine
+    }
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+    pub fn connected(&self) -> bool {
+        self.rpc.connected()
+    }
+    pub async fn wait_closed(&self) {
+        self.rpc.disconnected().await
+    }
+    /// Disconnect without sending a browser-wide shutdown command.
+    pub async fn close(self) -> Result<()> {
+        self.rpc.close().await;
+        Ok(())
+    }
+    pub fn selected(&self) -> &str {
+        &self.selected
+    }
+    pub fn tabs(&self) -> Vec<Tab> {
+        if !self.connected() {
+            return vec![];
+        }
+        self.rpc.state(|s| s.tabs(&self.root))
+    }
+    pub fn contexts(&self) -> BTreeMap<String, String> {
+        if !self.connected() {
+            return BTreeMap::new();
+        }
+        self.rpc.state(|s| {
+            self.contexts
+                .iter()
+                .filter(|(_, id)| s.guid(id, "BrowserContext").is_ok())
+                .map(|(name, id)| (name.clone(), id.clone()))
+                .collect()
+        })
+    }
+    pub fn page(&self, tab: Option<&str>) -> Result<PlaywrightPage<'_>> {
+        let id = tab.unwrap_or(&self.selected);
+        ensure!(self.connected(), "Playwright connection closed");
+        self.rpc.state(|s| s.tab(s.guid(id, "Page")?))?;
+        Ok(PlaywrightPage {
+            browser: self,
+            id: id.into(),
+        })
+    }
+    fn context(&self, name: &str) -> Result<String> {
+        let id = self
+            .contexts
+            .get(name)
+            .context("unknown Playwright context")?;
+        self.rpc
+            .state(|s| s.guid(id, "BrowserContext").map(String::from))
+    }
+    /// Open an isolated browser context. A name belongs to this
+    /// connection. It never grants access to a similarly named profile.
+    pub async fn new_context(&mut self, name: &str) -> Result<String> {
+        self.create_context(name, json!({})).await
+    }
+    async fn create_context(&mut self, name: &str, params: Value) -> Result<String> {
+        ensure!(
+            !name.is_empty() && name.len() <= 128 && !self.contexts().contains_key(name),
+            "invalid or duplicate browser context name"
+        );
+        let result = self
+            .rpc
+            .call(&self.root, "newContext", params, DEFAULT)
+            .await?;
+        let id = self.rpc.state(|s| -> Result<_> {
+            let context = s.target(&result, "context", "BrowserContext")?;
+            ensure!(
+                context.parent == self.root && !self.contexts.values().any(|id| id == &context.id),
+                "server returned an existing or foreign context"
+            );
+            Ok(context.id.clone())
+        })?;
+        self.contexts.insert(name.into(), id.clone());
+        self.private.insert(name.into());
+        Ok(id)
+    }
+    pub async fn close_context(&mut self, name: &str) -> Result<()> {
+        ensure!(
+            self.private.contains(name),
+            "cannot close a shared Playwright context"
+        );
+        let guid = self.context(name)?;
+        self.rpc.call(&guid, "close", json!({}), DEFAULT).await?;
+        self.contexts.remove(name);
+        self.private.remove(name);
+        self.refresh_selection();
+        Ok(())
+    }
+    pub async fn new_page(&mut self, context: Option<&str>) -> Result<String> {
+        let guid = self.context(context.unwrap_or_default())?;
+        let result = self.rpc.call(&guid, "newPage", json!({}), DEFAULT).await?;
+        let id = self.rpc.state(|s| -> Result<_> {
+            let page = s.target(&result, "page", "Page")?;
+            ensure!(
+                page.parent == guid,
+                "server returned a page from another context"
+            );
+            Ok(page.id.clone())
+        })?;
+        self.selected.clone_from(&id);
+        Ok(id)
+    }
+    pub async fn close_page(&mut self, id: &str) -> Result<()> {
+        let guid = self.rpc.state(|s| s.guid(id, "Page").map(String::from))?;
+        self.rpc.call(&guid, "close", json!({}), DEFAULT).await?;
+        self.refresh_selection();
+        Ok(())
+    }
+    fn refresh_selection(&mut self) {
+        if self.page(None).is_err() {
+            self.selected = self
+                .tabs()
+                .into_iter()
+                .next()
+                .map(|tab| tab.id)
+                .unwrap_or_default()
+        }
+    }
+    pub fn event_cursor(&self) -> u64 {
+        self.rpc.state(|s| s.journal.cursor())
+    }
+    async fn call(
+        &self,
+        guid: &str,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value> {
+        if !self.slow_mo.is_zero() {
+            tokio::time::sleep(self.slow_mo).await
+        }
+        self.rpc.call(guid, method, params, limit).await
+    }
+}
+
+impl PlaywrightPage<'_> {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn info(&self) -> Result<Tab> {
+        self.browser.rpc.state(|s| s.tab(s.guid(&self.id, "Page")?))
+    }
+    pub fn frames(&self) -> Result<Vec<Frame>> {
+        self.browser
+            .rpc
+            .state(|s| Ok(s.frames(s.guid(&self.id, "Page")?)))
+    }
+    /// List only workers belonging to this page. A worker ID from
+    /// another page is never a valid execution target here.
+    pub fn workers(&self) -> Result<Vec<Tab>> {
+        self.browser
+            .rpc
+            .state(|s| Ok(s.workers(s.guid(&self.id, "Page")?)))
+    }
+    pub async fn evaluate_worker(&self, id: &str, expression: &str) -> Result<Value> {
+        let worker = self.browser.rpc.state(|s| -> Result<_> {
+            let guid = s.guid(id, "Worker")?;
+            ensure!(
+                s.objects[guid].parent == s.guid(&self.id, "Page")?,
+                "worker belongs to another page"
+            );
+            Ok(guid.to_owned())
+        })?;
+        self.evaluate_in(&worker, expression).await
+    }
+    fn frame(&self) -> Result<String> {
+        self.browser
+            .rpc
+            .state(|s| s.main(s.guid(&self.id, "Page")?).map(String::from))
+    }
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.browser
+            .call(&self.frame()?, method, params, DEFAULT)
+            .await
+    }
+    pub async fn goto(&self, url: &str) -> Result<()> {
+        self.request("goto", json!({"url":url,"waitUntil":"load"}))
+            .await?;
+        Ok(())
+    }
+    pub async fn title(&self) -> Result<String> {
+        Ok(text(&self.request("title", json!({})).await?, "value")?.to_owned())
+    }
+    /// Evaluate a JSON-valued expression in the frame. Handle and graph
+    /// values are kept in their tagged form by the script interface.
+    pub async fn evaluate(&self, expression: &str) -> Result<Value> {
+        self.evaluate_in(&self.frame()?, expression).await
+    }
+    async fn evaluate_in(&self, guid: &str, expression: &str) -> Result<Value> {
+        let reply = self
+            .browser
+            .call(
+                guid,
+                "evaluateExpression",
+                json!({"expression":expression,"isFunction":false,
+            "arg":{"value":{"v":"undefined"},"handles":[]}}),
+                DEFAULT,
+            )
+            .await?;
+        plain(&serialized::decode(&reply["value"], 0)?)
+    }
+    pub async fn click(&self, target: &Locator) -> Result<()> {
+        self.request(
+            "click",
+            json!({"selector":selector::format(target)?,"strict":true}),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn fill(&self, target: &Locator, value: &str) -> Result<()> {
+        self.request(
+            "fill",
+            json!({"selector":selector::format(target)?,"value":value,"strict":true}),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn count(&self, target: &Locator) -> Result<usize> {
+        let reply = self
+            .request("queryCount", json!({"selector":selector::format(target)?}))
+            .await?;
+        Ok(reply["value"]
+            .as_u64()
+            .context("expected a locator count")? as usize)
+    }
+    pub async fn wait_for_event(
+        &self,
+        after: u64,
+        event: &str,
+        limit: Duration,
+    ) -> Result<BrowserEvent> {
+        let query = Query {
+            after,
+            event: Some(event),
+            limit: 1,
+            context: None,
+        };
+        timeout(
+            limit,
+            self.browser.rpc.wait(|s| {
+                let current = s.guid(&self.id, "Page").is_ok();
+                Ok(s.journal
+                    .batch(&self.id, &query, current, |_| true)?
+                    .events
+                    .into_iter()
+                    .next())
+            }),
+        )
+        .await
+        .context("browser event timed out")?
+    }
+}
+
+fn plain(row: &Value) -> Result<Value> {
+    let items = || row[1].as_array().context("expected serialized properties");
+    Ok(match row[0].as_str().unwrap_or_default() {
+        "value" | "date" | "url" | "bytes" => row[1].clone(),
+        "undefined" => Value::Null,
+        "object" => {
+            let mut v = json!({});
+            for entry in items()? {
+                v[entry[0].as_str().context("invalid property")?] = plain(&entry[1])?
+            }
+            v
+        }
+        "list" => Value::Array(
+            items()?
+                .iter()
+                .map(|pair| plain(&pair[1]))
+                .collect::<Result<_>>()?,
+        ),
+        _ => bail!("expected a JSON-valued Playwright result"),
+    })
+}

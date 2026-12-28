@@ -1,0 +1,395 @@
+//! A remote GUID is a wire address, not a public handle. Remap each
+//! creation to a new local UUID. Even if a server reuses a GUID after a
+//! disposal, an earlier page or frame cannot start addressing it again.
+use crate::browser::{Frame, Tab, actions::text, observe::Journal};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+pub(super) struct Object {
+    pub id: String,
+    pub kind: String,
+    pub parent: String,
+    pub init: Value,
+    children: HashSet<String>,
+    order: u64,
+    bytes: usize,
+    retired: bool,
+    loader: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub error: Option<String>,
+    pub journal: Journal,
+    pub objects: HashMap<String, Object>,
+    remote: HashMap<String, String>,
+    sequence: u64,
+    bytes: usize,
+}
+
+fn reference<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v[key]["guid"].as_str()
+}
+
+impl State {
+    pub fn object(&self, guid: &str, kind: &str) -> Result<&Object> {
+        self.objects
+            .get(guid)
+            .filter(|o| !o.retired && o.kind == kind)
+            .with_context(|| format!("unknown or closed Playwright {kind}"))
+    }
+    pub fn guid(&self, id: &str, kind: &str) -> Result<&str> {
+        let guid = self
+            .remote
+            .get(id)
+            .context("object closed or belongs to another Playwright connection")?;
+        self.object(guid, kind)?;
+        Ok(guid)
+    }
+    pub fn target(&self, object: &Value, key: &str, kind: &str) -> Result<&Object> {
+        self.object(
+            reference(object, key).context("missing Playwright object reference")?,
+            kind,
+        )
+    }
+    pub fn main(&self, page: &str) -> Result<&str> {
+        let frame = reference(&self.object(page, "Page")?.init, "mainFrame")
+            .context("missing main frame")?;
+        ensure!(
+            self.object(frame, "Frame")?.parent == page,
+            "foreign main frame"
+        );
+        Ok(frame)
+    }
+    pub fn frame(&self, guid: &str) -> Result<Frame> {
+        let o = self.object(guid, "Frame")?;
+        Ok(Frame {
+            id: o.id.clone(),
+            parent_id: self
+                .target(&o.init, "parentFrame", "Frame")
+                .ok()
+                .map(|p| p.id.clone()),
+            url: text(&o.init, "url")?.into(),
+            name: text(&o.init, "name")?.into(),
+            loader_id: o.loader.clone(),
+        })
+    }
+    pub fn tab(&self, page: &str) -> Result<Tab> {
+        let o = self.object(page, "Page")?;
+        let context = &self.object(&o.parent, "BrowserContext")?.id;
+        let main = self.object(self.main(page)?, "Frame")?;
+        Ok(Tab {
+            id: o.id.clone(),
+            context: context.clone(),
+            url: text(&main.init, "url")?.into(),
+            title: String::new(),
+            kind: "page".into(),
+            opener: self
+                .target(&o.init, "opener", "Page")
+                .ok()
+                .map(|opener| opener.id.clone()),
+        })
+    }
+    pub fn children(&self, parent: &str, kind: &str) -> Vec<&str> {
+        let Some(object) = self.objects.get(parent) else {
+            return Vec::new();
+        };
+        let mut children = object
+            .children
+            .iter()
+            .filter(|key| self.object(key, kind).is_ok())
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        children.sort_unstable_by_key(|key| self.objects[*key].order);
+        children
+    }
+    pub fn tabs(&self, browser: &str) -> Vec<Tab> {
+        self.children(browser, "BrowserContext")
+            .into_iter()
+            .flat_map(|context| self.children(context, "Page"))
+            .filter_map(|page| self.tab(page).ok())
+            .collect()
+    }
+    pub fn frames(&self, page: &str) -> Vec<Frame> {
+        self.children(page, "Frame")
+            .into_iter()
+            .filter_map(|key| self.frame(key).ok())
+            .collect()
+    }
+    pub fn worker(&self, key: &str) -> Result<Tab> {
+        let o = self.object(key, "Worker")?;
+        let tab = self.tab(&o.parent)?;
+        Ok(Tab {
+            id: o.id.clone(),
+            kind: "worker".into(),
+            url: text(&o.init, "url")?.into(),
+            title: String::new(),
+            opener: Some(tab.id),
+            context: tab.context,
+        })
+    }
+    pub fn workers(&self, page: &str) -> Vec<Tab> {
+        self.children(page, "Worker")
+            .into_iter()
+            .filter_map(|key| self.worker(key).ok())
+            .collect()
+    }
+
+    fn create(&mut self, parent: &str, mut params: Value) -> Result<()> {
+        let guid = text(&params, "guid")?.to_owned();
+        let kind = text(&params, "type")?.to_owned();
+        ensure!(
+            !guid.is_empty()
+                && guid.len() <= 512
+                && kind.len() <= 80
+                && !self.objects.contains_key(&guid),
+            "invalid or duplicate Playwright object"
+        );
+        let init = params["initializer"].take();
+        ensure!(init.is_object(), "invalid Playwright initializer");
+        let bytes = init.to_string().len();
+        ensure!(
+            self.objects.len() < 32768 && self.bytes + bytes <= 64 << 20,
+            "too many remote browser objects"
+        );
+        if !parent.is_empty() {
+            self.objects
+                .get_mut(parent)
+                .context("missing browser object parent")?
+                .children
+                .insert(guid.clone());
+        }
+        let id = Uuid::new_v4().to_string();
+        self.remote.insert(id.clone(), guid.clone());
+        self.sequence += 1;
+        self.bytes += bytes;
+        let loader = (kind == "Frame").then(|| Uuid::new_v4().to_string());
+        self.objects.insert(
+            guid,
+            Object {
+                id,
+                kind,
+                parent: parent.into(),
+                init,
+                children: HashSet::new(),
+                order: self.sequence,
+                bytes,
+                retired: false,
+                loader,
+            },
+        );
+        Ok(())
+    }
+    fn adopt(&mut self, parent: &str, child: &str) -> Result<()> {
+        let mut next = parent;
+        // Do not accept cyclic ownership from a peer. Teardown is
+        // iterative and proportional to the number of owned children.
+        while !next.is_empty() {
+            ensure!(next != child, "cyclic Playwright object adoption");
+            next = &self.objects.get(next).context("unknown parent")?.parent;
+        }
+        let previous = std::mem::replace(
+            &mut self.objects.get_mut(child).context("unknown child")?.parent,
+            parent.into(),
+        );
+        if let Some(old) = self.objects.get_mut(&previous) {
+            old.children.remove(child);
+        }
+        self.objects
+            .get_mut(parent)
+            .context("unknown parent")?
+            .children
+            .insert(child.into());
+        Ok(())
+    }
+    fn dispose(&mut self, guid: &str) {
+        let mut pending = vec![guid.to_owned()];
+        while let Some(id) = pending.pop() {
+            if let Some(o) = self.objects.remove(&id) {
+                self.remote.remove(&o.id);
+                self.bytes -= o.bytes;
+                if let Some(parent) = self.objects.get_mut(&o.parent) {
+                    parent.children.remove(&id);
+                }
+                pending.extend(o.children);
+            }
+        }
+    }
+
+    // Process lifecycle events before delivering the corresponding
+    // command result. Reading pages() immediately after newPage() must
+    // already see the adopted main frame and any synchronous navigation.
+    pub fn event(&mut self, mut message: Value) -> Result<bool> {
+        let p = message["params"].take();
+        let guid = text(&message, "guid")?;
+        let method = text(&message, "method")?;
+        match method {
+            "__create__" => {
+                self.create(guid, p)?;
+                return Ok(true);
+            }
+            "__adopt__" => {
+                self.adopt(guid, text(&p, "guid")?)?;
+                return Ok(true);
+            }
+            "__dispose__" => {
+                let terminal = self
+                    .objects
+                    .get(guid)
+                    .is_some_and(|o| o.kind == "Browser" || o.kind == "Playwright");
+                self.dispose(guid);
+                return Ok(!terminal);
+            }
+            _ => {}
+        }
+        let Some(source) = self.objects.get(guid) else {
+            return Ok(true);
+        };
+        match (source.kind.as_str(), method) {
+            ("Browser", "close") => return Ok(false),
+            ("BrowserContext", "page") => {
+                if let Some(page) = reference(&p, "page")
+                    && let Ok(tab) = self.tab(page)
+                {
+                    self.journal.push(&tab, "page", json!(tab));
+                    if let Some(opener) = reference(&self.objects[page].init, "opener")
+                        && let Ok(parent) = self.tab(opener)
+                    {
+                        self.journal.push(&parent, "popup", json!(tab))
+                    }
+                }
+            }
+            ("BrowserContext", "close") => self.objects.get_mut(guid).unwrap().retired = true,
+            ("Page", "close" | "crash") => {
+                if let Ok(tab) = self.tab(guid) {
+                    self.journal.push(&tab, method, Value::Null)
+                }
+                if method == "close" {
+                    self.objects.get_mut(guid).unwrap().retired = true
+                }
+            }
+            ("Page", "viewportSizeChanged") => {
+                let size = &p["viewportSize"];
+                let viewport = if size.is_null() {
+                    Value::Null
+                } else {
+                    json!(serde_json::from_value::<crate::browser::Viewport>(
+                        size.clone()
+                    )?)
+                };
+                self.objects.get_mut(guid).unwrap().init["viewportSize"] = viewport;
+            }
+            ("Page", "worker") => {
+                if let Some(key) = reference(&p, "worker")
+                    && let Ok(worker) = self.worker(key)
+                    && let Ok(tab) = self.tab(guid)
+                {
+                    self.journal.push(&tab, "worker", json!(worker));
+                }
+            }
+            ("Worker", "close") => {
+                if let Ok(worker) = self.worker(guid)
+                    && let Ok(tab) = self.tab(&source.parent)
+                {
+                    self.journal.push(&tab, "workerclosed", json!(worker));
+                }
+                self.objects.get_mut(guid).unwrap().retired = true;
+            }
+            ("Page", "frameAttached" | "frameDetached") => {
+                if let Some(key) = reference(&p, "frame")
+                    && let Ok(frame) = self.frame(key)
+                {
+                    let event = if method == "frameAttached" {
+                        "frameattached"
+                    } else {
+                        "framedetached"
+                    };
+                    if let Ok(tab) = self.tab(guid) {
+                        self.journal.push(
+                            &tab,
+                            event,
+                            json!({"frameId":frame.id,"parentFrameId":frame.parent_id}),
+                        )
+                    }
+                    if method == "frameDetached" {
+                        self.objects.get_mut(key).unwrap().retired = true
+                    }
+                }
+            }
+            ("Frame", "navigated") if p["error"].is_null() => {
+                let page = source.parent.clone();
+                let frame = self.objects.get_mut(guid).unwrap();
+                if p["newDocument"].is_object() {
+                    frame.loader = Some(Uuid::new_v4().to_string())
+                }
+                let url = text(&p, "url")?;
+                let name = text(&p, "name")?;
+                ensure!(
+                    url.len() + name.len() <= 4 << 20,
+                    "frame metadata too large"
+                );
+                frame.init["name"] = json!(name);
+                frame.init["url"] = json!(url);
+                self.bytes -= frame.bytes;
+                frame.bytes = frame.init.to_string().len();
+                self.bytes += frame.bytes;
+                ensure!(self.bytes <= 64 << 20, "too much remote browser state");
+                if let Ok(tab) = self.tab(&page) {
+                    self.journal
+                        .push(&tab, "framenavigated", json!(self.frame(guid)?))
+                }
+            }
+            ("Frame", "loadstate") => {
+                let page = source.parent.clone();
+                let frame = self.objects.get_mut(guid).unwrap();
+                let states = frame.init["loadStates"]
+                    .as_array_mut()
+                    .context("missing frame lifecycle")?;
+                if let Some(removed) = p.get("remove") {
+                    states.retain(|v| v != removed)
+                }
+                if let Some(added) = p["add"].as_str() {
+                    ensure!(
+                        added.len() <= 64 && states.len() < 32,
+                        "invalid frame lifecycle"
+                    );
+                    if !states.contains(&p["add"]) {
+                        states.push(json!(added))
+                    }
+                    if matches!(added, "load" | "domcontentloaded")
+                        && self.main(&page).ok() == Some(guid)
+                        && let Ok(tab) = self.tab(&page)
+                    {
+                        self.journal.push(&tab, added, Value::Null)
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disposing_a_parent_retires_local_handles_even_after_guid_reuse() -> Result<()> {
+        let mut data = State::default();
+        let params = |key: &str| json!({"type":"Page","guid":key,"initializer":{}});
+        data.create("", params("root"))?;
+        data.create("", params("child"))?;
+        data.adopt("root", "child")?;
+        assert!(data.adopt("child", "root").is_err());
+        let id = data.objects["child"].id.clone();
+        data.dispose("root");
+        assert!(data.objects.is_empty());
+        assert_eq!(data.bytes, 0);
+        data.create("", params("child"))?;
+        assert!(data.guid(&id, "Page").is_err());
+        Ok(())
+    }
+}

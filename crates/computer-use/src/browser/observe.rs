@@ -275,7 +275,29 @@ impl State {
                 && !t.storage_document
                 && browser.visible_context(self, &t.info.context)
         });
-        let log = &self.journal;
+        self.journal
+            .batch(tab, query, current.is_some(), |context| {
+                browser.visible_context(self, context)
+            })
+    }
+}
+
+impl Journal {
+    pub(super) fn cursor(&self) -> u64 {
+        self.next
+    }
+
+    // Native targets may be visible to several controllers. A connected
+    // Playwright peer already receives events from a single grant. Both
+    // use identical cursor, byte and context filtering semantics.
+    pub(super) fn batch(
+        &self,
+        tab: &str,
+        query: &Query<'_>,
+        current: bool,
+        visible: impl Fn(&str) -> bool,
+    ) -> Result<EventBatch> {
+        let log = self;
         ensure!(
             query.after >= log.floor && query.after <= log.next,
             "expired event cursor. Read a new cursor before repeating the action"
@@ -288,7 +310,7 @@ impl State {
         let offset = log.rows.partition_point(|r| r.entry.cursor <= query.after);
         for row in log.rows.range(offset..) {
             let e = &row.entry;
-            if !browser.visible_context(self, &row.context) {
+            if !visible(&row.context) {
                 cursor = e.cursor;
                 continue;
             }
@@ -323,7 +345,7 @@ impl State {
             cursor = e.cursor;
         }
         ensure!(
-            query.context.is_some() || current.is_some() || closed && !events.is_empty(),
+            query.context.is_some() || current || closed && !events.is_empty(),
             "browser tab closed or authorization revoked"
         );
         Ok(EventBatch {
@@ -334,11 +356,11 @@ impl State {
     }
 }
 
-struct Query<'a> {
-    after: u64,
-    event: Option<&'a str>,
-    limit: usize,
-    context: Option<String>,
+pub(super) struct Query<'a> {
+    pub after: u64,
+    pub event: Option<&'a str>,
+    pub limit: usize,
+    pub context: Option<String>,
 }
 
 impl Browser {

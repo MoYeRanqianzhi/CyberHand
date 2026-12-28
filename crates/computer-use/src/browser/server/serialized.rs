@@ -6,7 +6,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-pub(super) fn decode(v: &Value, handles: usize) -> Result<Value> {
+pub(in crate::browser) fn decode(v: &Value, handles: usize) -> Result<Value> {
     read(v, handles, &mut HashMap::new(), &mut 0)
 }
 
@@ -100,7 +100,7 @@ fn read(
     Ok(json!([if array { "list" } else { "object" }, rows]))
 }
 
-pub(super) fn encode(row: &Value) -> Result<Value> {
+pub(in crate::browser) fn encode(row: &Value) -> Result<Value> {
     write(row, &mut 0)
 }
 fn write(row: &Value, next: &mut u64) -> Result<Value> {

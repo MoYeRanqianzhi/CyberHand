@@ -29,7 +29,7 @@ const MAX_CLIENTS: usize = 16;
 const MAX_FRAME: usize = 16 << 20;
 const HANDSHAKE: Duration = Duration::from_secs(5);
 
-pub(super) struct Pipe<S> {
+pub(in crate::browser) struct Pipe<S> {
     stream: BufReader<S>,
     frame: Vec<u8>,
 }

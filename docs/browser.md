@@ -294,6 +294,29 @@ try {
 
 通过 HTTP 或 WebSocket 接入时，默认把上传和拖放的文件按块传给浏览器。单次合计上限 64 MiB，只支持普通文件。浏览器和 CyberHand 确实能访问相同路径时，用 `isLocal: true` 或 `--is-local` 直接交给浏览器读取。从本机资料目录接入默认使用本地路径。连接到本机端口也可能经过远程转发，请按实际的文件系统选择。脚本文件仍需工作区授权。
 
+### 从 Rust 连接 Playwright 服务器
+
+用 `Browser::connect_playwright` 连接受信任的 Playwright 1.67 通道端点。支持 WS(S)、Windows 本地命名管道和 Linux Unix 套接字。引擎必须与服务器一致。与本地启动相同，凭浏览器和标签 ID 选择目标。两个客户端连接同一服务时各自持有独立的 ID。关闭连接会保留宿主浏览器。
+
+```rust
+use cyberhand_computer_use::browser::{Browser, ConnectOptions, Engine, Locator};
+
+async fn inspect(endpoint: &str) -> anyhow::Result<String> {
+    let mut browser = Browser::connect_playwright(endpoint, ConnectOptions {
+        browser: Engine::Chromium,
+        ..Default::default()
+    }).await?;
+    browser.new_context("review").await?;
+    let tab = browser.new_page(Some("review")).await?;
+    let page = browser.page(Some(&tab))?;
+    page.goto("data:text/html,<title>Review</title><input>").await?;
+    page.fill(&Locator::css("input"), "ready").await?;
+    let title = page.title().await?;
+    browser.close().await?;
+    Ok(title)
+}
+```
+
 ### 供 Playwright 客户端连接
 
 需要让外部客户端创建独立页面时，启动一个本机服务器。将首次返回的 `result.endpoint` 交给受信任的 Playwright 客户端，使用同一浏览器类型的 `connect` 连接。地址本身授予控制权，请勿放入公开日志或网页。普通会话列表和 `server-status` 不返回地址。
