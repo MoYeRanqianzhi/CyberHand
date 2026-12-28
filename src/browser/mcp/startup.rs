@@ -53,6 +53,9 @@ pub(super) struct Startup {
     /// Show newly launched browser windows.
     #[arg(long, requires = "browser")]
     headed: bool,
+    /// Explicitly share the default browser context among MCP connections.
+    #[arg(long, requires = "browser")]
+    pub(super) shared_browser_context: bool,
     /// Require a disposable profile for each new browser.
     #[arg(long, requires = "browser", conflicts_with = "user_data_dir")]
     isolated: bool,
@@ -159,6 +162,13 @@ impl Options {
             let base = std::path::absolute(path)?;
             let base = base.parent().context("expected a configuration file")?;
             self.settings.configure(&file)?;
+            launch.shared_browser_context |=
+                setting::<bool>(&file, "/sharedBrowserContext")?.unwrap_or(false);
+            if setting::<bool>(&file, "/browser/isolated")?.unwrap_or(false)
+                || setting::<bool>(&file, "/isolated")?.unwrap_or(false)
+            {
+                launch.shared_browser_context = false;
+            }
             if launch.bind.is_none() {
                 launch.bind = match file.pointer("/browser/bind") {
                     None | Some(Value::Bool(false)) => None,
@@ -211,6 +221,9 @@ impl Options {
             }
             defaults.file = Some(file);
         }
+        // A request for isolation always wins, including when it came
+        // from a configuration file and sharing came from the CLI.
+        launch.shared_browser_context &= !launch.isolated;
         self.settings.inputs = super::inputs::Inputs::load(launch.secrets.as_deref(), inputs)?;
         if let Some(session) = &launch.session_name {
             session_name(&json!({"session":session}))?;

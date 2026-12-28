@@ -1450,7 +1450,8 @@ ch mcp --browser --config ./checks/browser.jsonc --init-script ./checks/seed.js
 - `--config` 读取 JSON 或 JSONC，和 `--browser-preset` 二选一。支持 `browser.browserName`、`launchOptions` 和 `contextOptions` 等浏览器设置，以及 `sessionName`、`snapshot`、`timeouts`、`console.level`、`codegen` 和输出选项。文件中的相对路径以配置文件所在目录为准，命令行路径以当前工作目录为准。显式启动参数覆盖文件默认值。工具主动选用命名预设时，使用对应预设的浏览器配置。
 - `--caps vision,testing` 在核心工具外只列出坐标操作和测试工具。可选组为 `config`、`network`、`storage`、`pdf`、`vision`、`devtools` 和 `testing`，`--caps core` 仅保留核心工具。不指定时沿用完整目录。也可在配置中设置 `"capabilities":["vision","testing"]`。直接点名未列出的工具会被拒绝。分组用于减少模型看到的工具，脚本仍可执行浏览器操作。
 - `--no-webmcp` 或配置中的 `"webmcp":false` 禁用 CyberHand 的 WebMCP 工具、脚本调用和事件订阅，并忽略预设中的启用开关。网页自身可访问的 API 仍由浏览器决定。
-- `--session-name` 只设置每个对话中的默认会话名，同名会话仍归各自的对话所有。新启动的浏览器默认使用临时资料。`--isolated` 要求临时资料，`--user-data-dir` 明确指定可复用目录。持久目录只供一个实例占用，多个使用者如果先后打开同一路径会读到之前保存的状态。
+- `--session-name` 设置每个对话中的默认会话名。默认情况下，同名会话仍归各自的对话所有。新启动的浏览器默认使用临时资料。`--isolated` 要求临时资料，`--user-data-dir` 明确指定可复用目录。持久目录只供一个实例占用，多个使用者如果先后打开同一路径会读到之前保存的状态。
+- 仅在相互信任的客户端之间使用 `--shared-browser-context` 或配置 `sharedBrowserContext: true`。同一 MCP 服务的默认会话会共享浏览器、标签和网站存储，其他命名会话仍按对话隔离。每个客户端单独选择标签，原标签被别人关闭后需要重新选定。共享客户端可修改页面或关闭标签，不能关闭整个共享浏览器。最后一个使用者断开或空闲超时后释放。显式 `--isolated` 或 `browser.isolated: true` 优先，关闭共享。
 - `--executable-path`、`--headless`、`--headed`、`--proxy-server`、`--proxy-bypass` 控制本地启动。`--idle-timeout` 以毫秒计，0 关闭空闲回收。
 - `--user-agent`、`--grant-permissions geolocation`、`--block-service-workers` 和 `--storage-state FILE` 设置上下文。服务启动时读取状态文件，每个新上下文只导入一次，打开标签不会恢复已经退出的登录。`--init-script FILE` 可指定多个文件，在新文档的网页脚本前执行。配置文件中的等效字段为 `browser.initScript` 数组。
 

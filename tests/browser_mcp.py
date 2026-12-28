@@ -16,12 +16,70 @@ from browser import Page
 from browser_review import Review
 
 
-def check_http(binary, root):
+def check_shared_http(connection,server,post,first,root,origin):
+    """Two HTTP clients share pages, while their selections stay independent."""
+    def join():
+        status,token,_=post("127.0.0.1")
+        assert status==200
+        assert post("127.0.0.1",session=token,ready=True)[0]==202
+        return token
+    def tool(token,name,fail=False,**args):
+        connection.request("POST",server.path,json.dumps({
+            "id":8,"jsonrpc":"2.0","method":"tools/call","params":{
+                "name":"browser_"+name,"arguments":args,"_meta":{"threadId":"same"}}}),
+            {"Content-Type":"application/json","Mcp-Session-Id":token})
+        reply=connection.getresponse()
+        result=json.loads(reply.read())["result"]
+        assert result["isError"]==fail,(name,str(result)[:400])
+        if not fail:
+            return json.loads(result["content"][0]["text"])
+    def leave(token):
+        connection.request("DELETE",server.path,headers={"Mcp-Session-Id":token})
+        reply=connection.getresponse()
+        assert reply.status==204
+        reply.read()
+    second=join()
+    primary=tool(first,"navigate",url=origin+"/shared")
+    tool(first,"evaluate",function="()=>localStorage.setItem('demo','both')")
+    other=tool(second,"evaluate",function="()=>[location.pathname,localStorage.demo]")
+    assert other["shared"] and other["result"]==["/shared","both"]
+    assert other["browserId"]==primary["browserId"] and other["controller"]!=primary["controller"]
+    added=tool(second,"tabs",action="new",url=origin+"/second")
+    assert tool(first,"evaluate",function="()=>location.pathname")["result"]=="/shared"
+    assert tool(first,"run",code="return await page.evaluate(()=>location.pathname)")["result"]=="/shared"
+    for peer,selected in [(first,primary["tab"]),(second,added["tab"])]:
+        listing=tool(peer,"tabs",action="list")["result"]
+        assert len(listing["tabs"])==2 and listing["selected"]==selected,listing
+    private=tool(first,"navigate",session="private",url=origin+"/private")
+    assert private["browserId"]!=primary["browserId"]
+    assert all(s["session"]!="private" for s in tool(second,"sessions")["sessions"])
+    tool(first,"close",session="private")
+    tool(first,"close",fail=True)
+    tool(first,"run",code="await browser.close()",fail=True)
+    tool(second,"tabs",action="close",tab=primary["tab"])
+    assert tool(first,"tabs",action="list")["result"]["selected"]==""
+    tool(first,"evaluate",function="()=>document.title='unexpected'",fail=True)
+    tool(first,"tabs",action="select",tab=added["tab"])
+    assert tool(first,"evaluate",function="()=>location.pathname")["result"]=="/second"
+    leave(first)
+    assert tool(second,"evaluate",function="()=>location.pathname")["result"]=="/second"
+    leave(second)
+    registry=root/"http-discovery"
+    end=time.monotonic()+8
+    while any(registry.iterdir()) and time.monotonic()<end:
+        time.sleep(.02)
+    assert not list(registry.iterdir())
+    print("Shared context, per-client selections, private named sessions and last disconnect passed.")
+
+
+def check_http(binary, root, origin):
     """Host aliases must not relax origin or per-connection checks."""
     config=root/"http.json"
     config.write_text(json.dumps({"server":{"port":0,"host":"127.0.0.1",
-        "allowedHosts":["localhost","127.0.0.1","preview.test:8443"]},"capabilities":["core"]}))
-    env=dict(os.environ,PATH="",CYBERHAND_HOME=str(root))
+        "allowedHosts":["localhost","127.0.0.1","preview.test:8443"]},"capabilities":["core"],
+        "sharedBrowserContext":True,"browser":{"bind":True,"launchOptions":{
+            "executablePath":os.environ["CH_TEST_BROWSER"]}}}))
+    env=dict(os.environ,PATH="",CYBERHAND_HOME=str(root),PWTEST_SERVER_REGISTRY=str(root/"http-discovery"))
     with subprocess.Popen([binary,"mcp","--browser","--config",str(config)],
                           stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,cwd=root) as process:
         server=urlsplit(json.loads(process.stdout.readline())["url"])
@@ -53,6 +111,7 @@ def check_http(binary, root):
             names={t["name"] for t in json.loads(body)["result"]["tools"]}
             assert "browser_snapshot" in names and not {"browser_route","screenshot"} & names
             assert post("localhost:"+str(server.port))[0]==200
+            check_shared_http(connection,server,post,session,root,origin)
         finally:
             connection.close()
             local=http.client.HTTPConnection(server.hostname,server.port,timeout=8)
@@ -1154,7 +1213,7 @@ if __name__ == "__main__":
                         "shared": {"cdpEndpoint":"remote-debugging://chromium","userDataDir":"cdp"}
                     }}))
                 exercise(executable, root, url)
-                check_http(executable,root)
+                check_http(executable,root,url)
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]

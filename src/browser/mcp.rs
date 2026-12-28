@@ -17,6 +17,7 @@ pub(super) use init::Pages;
 mod output;
 mod remote;
 mod settings;
+mod shared;
 mod startup;
 use settings::{Images, Settings};
 pub(crate) use startup::Transport;
@@ -1138,6 +1139,7 @@ struct Fixture {
 
 #[derive(Clone)]
 pub(crate) struct Gateway {
+    shared: Option<Rc<shared::Member>>,
     init: Option<Rc<init::Program>>,
     hook_run: std::cell::Cell<Option<uuid::Uuid>>,
     fixture: Option<Fixture>,
@@ -1146,7 +1148,7 @@ pub(crate) struct Gateway {
     run: std::cell::Cell<Option<uuid::Uuid>>,
     // Direct mouse down/up calls span tool invocations. Keep a stable
     // owner for that input, distinct from any paused fixture script.
-    direct_input: uuid::Uuid,
+    direct_input: std::cell::Cell<uuid::Uuid>,
     pub(crate) tools: Tools,
     language: codegen::Language,
     settings: Rc<Settings>,
@@ -1182,6 +1184,7 @@ impl Gateway {
             );
         }
         Ok(Self {
+            shared: options.startup.shared_browser_context.then(Rc::default),
             init: init::Program::load(&options.startup.init_page)?,
             hook_run: Default::default(),
             tools: options.tools,
@@ -1191,7 +1194,7 @@ impl Gateway {
             session: options.startup.session_name,
             fixture: None,
             run: Default::default(),
-            direct_input: uuid::Uuid::new_v4(),
+            direct_input: std::cell::Cell::new(uuid::Uuid::new_v4()),
             language: if options.browser.is_some() {
                 codegen::Language::configured(options.codegen)?
             } else {
@@ -1207,10 +1210,12 @@ impl Gateway {
             viewport: options.viewport_size,
         })
     }
-    // New transports inherit only host settings. Even identical client
-    // names and conversation IDs cannot refer to another peer's pool.
+    // Only a host-selected shared default slot can span connections.
+    // All other names, input IDs and file ledgers are transport-local.
     pub fn peer(&self) -> Self {
         Self {
+            shared: self.shared.as_ref().map(|member| member.peer()),
+            direct_input: std::cell::Cell::new(uuid::Uuid::new_v4()),
             pool: Pool::with_defaults(self.pool.3.clone()),
             output: Rc::new(self.output.peer()),
             ..self.clone()
@@ -1246,7 +1251,14 @@ impl Gateway {
         })
     }
 
+    fn default_session(&self) -> &str {
+        self.session.as_deref().unwrap_or("default")
+    }
+
     pub async fn shutdown(&self) {
+        if let Some(member) = &self.shared {
+            member.leave(&self.pool, self.default_session()).await;
+        }
         self.pool.shutdown().await;
     }
     pub async fn release(&self, owner: &Controller) {
@@ -1254,7 +1266,7 @@ impl Gateway {
             self.pool.release_sessions(owner, Some(run)).await;
             self.hook_run.set(None);
         }
-        let run = Some(self.run.get().unwrap_or(self.direct_input));
+        let run = Some(self.run.get().unwrap_or(self.direct_input.get()));
         if let Some(test) = &self.fixture {
             self.pool.release_run(owner, &test.session, run).await;
         } else {
@@ -1269,9 +1281,13 @@ impl Gateway {
             self.retire_hooks().await
         }
         self.pool.reap().await;
+        if let Some(member) = &self.shared {
+            member.reap().await;
+        }
     }
     pub async fn expire(&self) {
-        if let Some(at) = self.pool.deadline() {
+        let shared = self.shared.as_ref().and_then(|member| member.deadline());
+        if let Some(at) = self.pool.deadline().into_iter().chain(shared).min() {
             tokio::time::sleep_until(at).await;
         } else {
             std::future::pending::<()>().await;
@@ -1319,9 +1335,6 @@ impl Gateway {
             );
         }
         self.settings.command(&action, &mut p);
-        if cyberhand_computer_use::browser::uses_input(&action) {
-            p["_script"] = json!(self.run.get().unwrap_or(self.direct_input).to_string());
-        }
         if let Some(test) = &self.fixture {
             super::ipc::test::check_action(&action, Access::Tool)?;
             ensure!(
@@ -1339,6 +1352,51 @@ impl Gateway {
         );
         if action == "open" || action == "launch-server" {
             self.defaults(&mut p);
+        }
+        if self.shared.is_some() {
+            ensure!(
+                action != "close-all",
+                "a shared browser cannot be closed by a client"
+            );
+        }
+        let member = self
+            .shared
+            .as_ref()
+            .filter(|_| name == self.default_session());
+        if let Some(member) = member {
+            // This check also covers nested run calls. A peer cannot
+            // replace the shared browser or publish it to a third party.
+            ensure!(
+                !matches!(
+                    action.as_str(),
+                    "close"
+                        | "attach"
+                        | "connect"
+                        | "detach"
+                        | "launch-server"
+                        | "server-close"
+                        | "server-kill"
+                        | "bind"
+                        | "unbind"
+                ),
+                "the shared browser is managed by the MCP host"
+            );
+            ensure!(
+                action != "open" || p["preset"].as_str() == self.preset.as_deref(),
+                "choose a private session name for another preset"
+            );
+            // Each in-flight call has a separate Gateway clone. Keep
+            // its exact input identity for cancellation and cleanup.
+            self.direct_input
+                .set(member.mount(&self.pool, owner, &name)?);
+        }
+        if cyberhand_computer_use::browser::uses_input(&action) {
+            p["_script"] = json!(
+                self.run
+                    .get()
+                    .unwrap_or(self.direct_input.get())
+                    .to_string()
+            );
         }
         if !matches!(
             action.as_str(),
@@ -1379,10 +1437,18 @@ impl Gateway {
                     .await?;
             }
         }
-        if self.init.is_some() {
-            return Box::pin(self.initialized(owner, &action, p)).await;
+        if let Some(member) = member {
+            member.pin(owner, &action, &mut p).await;
         }
-        self.submit(owner, &action, p).await
+        let mut row = if self.init.is_some() {
+            Box::pin(self.initialized(owner, &action, p)).await?
+        } else {
+            self.submit(owner, &action, p).await?
+        };
+        if let Some(member) = member {
+            member.observed(owner, &name, &action, &mut row);
+        }
+        Ok(row)
     }
 
     async fn submit(&self, owner: &Controller, action: &str, p: Value) -> Result<Value> {
