@@ -249,6 +249,49 @@ async fn commands(browser: &mut cyberhand_computer_use::browser::PlaywrightBrows
         .execute(json!({"action":"aria-snapshot-json","mode":"ai"}))
         .await?;
     assert!(result["result"].to_string().contains("Send"));
+    let tree = browser
+        .execute(json!({"action":"aria-snapshot-json","mode":"ai","target":"button"}))
+        .await?;
+    let name = tree["result"][0]["ref"]
+        .as_str()
+        .context("missing button reference")?;
+    let locator = Locator::parse(name)?;
+    assert_eq!(browser.page(None)?.count(&locator).await?, 1);
+    let query = json!({"action":"find","query":"/^send$/i","regex":true,"context":0,"interactive":true,"boxes":true});
+    let tree = browser.execute(query.clone()).await?;
+    let found = &tree["result"]["nodes"];
+    assert_eq!(found.as_array().unwrap().len(), 1, "{tree}");
+    assert_eq!(found[0]["role"], "button");
+    assert!(
+        found[0]["box"][2].as_f64().is_some_and(|n| n > 0.),
+        "{tree}"
+    );
+    let key = &found[0]["ref"];
+    let read = json!({"action":"inner-text","target":key,"timeout":1500});
+    assert_eq!(browser.execute(read.clone()).await?["result"], "Send");
+    let mut next = query;
+    next["since"] = tree["result"]["id"].clone();
+    let diff = browser.execute(next).await?;
+    assert_eq!(diff["result"]["base"], tree["result"]["id"], "{diff}");
+    assert_eq!(diff["result"]["nodes"], json!([]));
+    let first = browser.selected().to_owned();
+    let next = browser.new_page(Some("test")).await?;
+    browser
+        .execute(json!({"action":"set-content","html":html}))
+        .await?;
+    browser.execute(json!({"action":"snapshot"})).await?;
+    assert!(browser.execute(read.clone()).await.is_err());
+    assert!(browser.page(None)?.count(&locator).await.is_err());
+    browser.close_page(&next).await?;
+    assert_eq!(browser.selected(), first);
+    assert_eq!(browser.execute(read.clone()).await?["result"], "Send");
+    browser
+        .page(None)?
+        .goto("data:text/html,<button>replacement</button>")
+        .await?;
+    browser.execute(json!({"action":"snapshot"})).await?;
+    assert!(browser.execute(read).await.is_err());
+    assert!(browser.page(None)?.count(&locator).await.is_err());
     Ok(())
 }
 

@@ -27,6 +27,7 @@ pub(super) struct State {
     pub error: Option<String>,
     pub journal: Journal,
     pub objects: HashMap<String, Object>,
+    pub views: HashMap<String, super::snapshot::View>,
     pub transfers: std::collections::BTreeMap<u64, super::network::Transfer>,
     remote: HashMap<String, String>,
     sequence: u64,
@@ -212,6 +213,7 @@ impl State {
     fn dispose(&mut self, guid: &str) {
         let mut pending = vec![guid.to_owned()];
         while let Some(id) = pending.pop() {
+            self.views.remove(&id);
             if let Some(o) = self.objects.remove(&id) {
                 if o.kind == "Request" {
                     self.transfers.remove(&o.order);
@@ -294,6 +296,7 @@ impl State {
                     self.journal.push(&tab, method, Value::Null)
                 }
                 if method == "close" {
+                    self.invalidate_views(guid);
                     self.objects.get_mut(guid).unwrap().retired = true
                 }
             }
@@ -341,12 +344,16 @@ impl State {
                         )
                     }
                     if method == "frameDetached" {
+                        self.invalidate_views(guid);
                         self.objects.get_mut(key).unwrap().retired = true
                     }
                 }
             }
             ("Frame", "navigated") if p["error"].is_null() => {
                 let page = source.parent.clone();
+                if p["newDocument"].is_object() {
+                    self.invalidate_views(&page);
+                }
                 let frame = self.objects.get_mut(guid).unwrap();
                 if p["newDocument"].is_object() {
                     frame.loader = Some(Uuid::new_v4().to_string())

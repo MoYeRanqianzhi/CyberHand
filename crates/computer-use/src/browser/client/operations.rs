@@ -1,12 +1,7 @@
 //! Per-page protocol operations. Locator paths are resolved by the
 //! browser at action time. Methods that exist only on an ElementHandle
 //! borrow one for the shortest possible time and dispose it on return.
-use super::{
-    PlaywrightBrowser,
-    commands::{fields, target},
-    plain, selector, serialized,
-    state::State,
-};
+use super::{PlaywrightBrowser, commands::fields, plain, selector, serialized, state::State};
 use crate::browser::{actions::text, callbacks::run_id, route};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -137,7 +132,7 @@ impl PlaywrightBrowser {
         limit: Duration,
     ) -> Result<Value> {
         let mut receiver = frame.to_owned();
-        let mut path = target(p)?;
+        let mut path = self.target(frame, p)?;
         let handle = p["handle"].as_str().or_else(|| {
             (p["target"][0]["by"] == "handle")
                 .then(|| p["target"][0]["value"].as_str())
@@ -147,7 +142,9 @@ impl PlaywrightBrowser {
             let owner = run_id(p)?;
             receiver = self.rpc.state(|s| s.handle(id, owner, page))?;
             if let Some(steps) = p["target"].as_array().filter(|steps| steps.len() > 1) {
-                path = Some(selector::path(&json!(&steps[1..]), 0)?)
+                path = Some(selector::path(&json!(&steps[1..]), 0, &|key| {
+                    self.resolve(frame, p, key)
+                })?)
             }
         }
         let mut args = fields(
@@ -264,7 +261,10 @@ impl PlaywrightBrowser {
                 let mut dest = p.clone();
                 dest["target"] = p["to"].clone();
                 args["source"] = args["selector"].take();
-                args["target"] = json!(target(&dest)?.context("missing drag destination")?);
+                args["target"] = json!(
+                    self.target(frame, &dest)?
+                        .context("missing drag destination")?
+                );
                 for k in ["sourcePosition", "targetPosition"] {
                     if let Some(v) = p.get(k) {
                         args[k] = v.clone()
@@ -419,19 +419,7 @@ impl PlaywrightBrowser {
                 }
             }
             "aria-snapshot" | "aria-snapshot-json" | "snapshot" | "find" => {
-                for k in ["mode", "depth", "boxes"] {
-                    if let Some(v) = p.get(k) {
-                        args[k] = v.clone()
-                    }
-                }
-                if matches!(action, "snapshot" | "find") {
-                    args["mode"] = json!("ai")
-                }
-                if action == "aria-snapshot" {
-                    "ariaSnapshot"
-                } else {
-                    "ariaSnapshotJSON"
-                }
+                return self.read_tree(frame, p, action, args, limit).await;
             }
             "screenshot" => {
                 page_op = !has_target;
@@ -449,7 +437,7 @@ impl PlaywrightBrowser {
                         .rpc
                         .state(|s| s.destination(&s.object(page, "Page")?.id, mask))?
                         .1;
-                    masks.push(json!({"frame":{"guid":id},"selector":target(mask)?.context("missing mask locator")?}))
+                    masks.push(json!({"frame":{"guid":id},"selector":self.target(&id, mask)?.context("missing mask locator")?}))
                 }
                 args["mask"] = Value::Array(masks);
                 "screenshot"
@@ -579,8 +567,9 @@ impl PlaywrightBrowser {
                     .unwrap_or_default()
             }),
             "select" => result["values"].take(),
-            "aria-snapshot" | "aria-snapshot-json" | "snapshot" | "find" => {
-                result["snapshot"].take()
+            "set-content" => {
+                self.rpc.state(|s| s.invalidate_views(page));
+                Value::Null
             }
             "screenshot" | "pdf" => {
                 let key = if action == "pdf" { "pdf" } else { "binary" };

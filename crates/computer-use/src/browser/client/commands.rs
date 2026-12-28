@@ -414,30 +414,34 @@ impl PlaywrightBrowser {
     }
 }
 
-pub(super) fn target(p: &Value) -> Result<Option<String>> {
-    let mut path = String::new();
-    for frame in p["frames"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(p.get("frame"))
-    {
-        path.push_str(&selector::path(frame, 0)?);
-        path.push_str(" >> internal:control=enter-frame >> ");
-    }
-    let Some(value) = p
-        .get("target")
-        .or_else(|| p.get("selector"))
-        .or_else(|| p.get("ref"))
-    else {
-        if !path.is_empty() {
-            bail!("expected a locator after entering a frame")
+impl PlaywrightBrowser {
+    pub(super) fn target(&self, frame: &str, p: &Value) -> Result<Option<String>> {
+        let resolve = |key: &str| self.resolve(frame, p, key);
+        let mut path = String::new();
+        for frame in p["frames"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(p.get("frame"))
+        {
+            path.push_str(&selector::path(frame, 0, &resolve)?);
+            path.push_str(" >> internal:control=enter-frame >> ");
         }
-        return Ok(None);
-    };
-    if value[0]["by"] == "handle" {
-        return Ok(None);
+        let Some(value) = p
+            .get("target")
+            .or_else(|| p.get("selector"))
+            .or_else(|| p.get("ref"))
+            .or_else(|| p.get("root"))
+        else {
+            if !path.is_empty() {
+                bail!("expected a locator after entering a frame")
+            }
+            return Ok(None);
+        };
+        if value[0]["by"] == "handle" {
+            return Ok(None);
+        }
+        path.push_str(&selector::path(value, 0, &resolve)?);
+        Ok(Some(path))
     }
-    path.push_str(&selector::path(value, 0)?);
-    Ok(Some(path))
 }

@@ -76,7 +76,12 @@ impl Cache {
             .filter(|key| self.seen.contains(key))
             .context("stale reference or wrong tab. Take a new snapshot")
     }
-    fn save(&mut self, mut next: Snapshot, scope: String, requested: Option<&str>) -> Snapshot {
+    pub(super) fn save(
+        &mut self,
+        mut next: Snapshot,
+        scope: String,
+        requested: Option<&str>,
+    ) -> Snapshot {
         let mut ids = HashSet::new();
         let mut usable = !next.truncated;
         for node in &next.nodes {
@@ -136,7 +141,7 @@ impl Cache {
     }
 }
 
-fn short(value: &Value) -> String {
+pub(super) fn short(value: &Value) -> String {
     let s = value.as_str().unwrap_or_default();
     s[..s.floor_char_boundary(s.len().min(4096))].to_owned()
 }
@@ -168,29 +173,31 @@ fn layout(data: &Value) -> HashMap<u64, [f64; 4]> {
     boxes
 }
 
-impl Page<'_> {
-    pub async fn snapshot(&self, options: SnapshotOptions) -> Result<Snapshot> {
-        self.read_snapshot(options, true).await
-    }
+// Native accessibility and remote ARIA trees differ in structure. Once
+// flattened, both use the same search radius, result limits and diff rules.
+pub(super) fn interactive(role: &str, states: &Value) -> bool {
+    states["focusable"] == true
+        || matches!(
+            role,
+            "button"
+                | "link"
+                | "checkbox"
+                | "textbox"
+                | "radio"
+                | "option"
+                | "switch"
+                | "slider"
+                | "menuitem"
+                | "combobox"
+                | "tab"
+                | "treeitem"
+        )
+}
 
-    // Diagnostic snapshots must not replace a caller's previous diff
-    // baseline or grant new references to actions outside that snapshot.
-    pub(super) async fn read_snapshot(
-        &self,
-        options: SnapshotOptions,
-        publish: bool,
-    ) -> Result<Snapshot> {
-        let root = if let Some(root) = &options.root {
-            Some(
-                self.node(root).await?["backendNodeId"]
-                    .as_u64()
-                    .context("element has no DOM identity")?,
-            )
-        } else {
-            None
-        };
-        let re = if let Some(query) = &options.query {
-            let (expression, case) = if !options.regex {
+impl SnapshotOptions {
+    pub(super) fn pattern(&self) -> Result<Option<regex::Regex>> {
+        let re = if let Some(query) = &self.query {
+            let (expression, case) = if !self.regex {
                 (regex::escape(query), true)
             } else if let Some((body, flags)) =
                 query.strip_prefix('/').and_then(|v| v.rsplit_once('/'))
@@ -212,6 +219,69 @@ impl Page<'_> {
         } else {
             None
         };
+        Ok(re)
+    }
+    pub(super) fn finish(
+        &self,
+        mut rows: Vec<Node>,
+        mut truncated: bool,
+        re: Option<regex::Regex>,
+    ) -> Snapshot {
+        if let Some(re) = re {
+            let radius = self.context.unwrap_or(3).min(128);
+            let mut keep = vec![false; rows.len()];
+            for (i, row) in rows.iter().enumerate() {
+                if re.is_match(&row.name)
+                    || re.is_match(&row.role)
+                    || row.value.as_str().is_some_and(|v| re.is_match(v))
+                {
+                    keep[i.saturating_sub(radius)..(i + radius + 1).min(rows.len())].fill(true);
+                }
+            }
+            rows = rows
+                .into_iter()
+                .zip(keep)
+                .filter_map(|(r, keep)| keep.then_some(r))
+                .collect();
+        }
+        let limit = self.limit.unwrap_or(2048).min(16384);
+        if rows.len() > limit {
+            rows.truncate(limit);
+            truncated = true;
+        }
+        Snapshot {
+            id: Uuid::new_v4().to_string(),
+            nodes: rows,
+            truncated,
+            base: None,
+            removed: vec![],
+            order: vec![],
+        }
+    }
+}
+
+impl Page<'_> {
+    pub async fn snapshot(&self, options: SnapshotOptions) -> Result<Snapshot> {
+        self.read_snapshot(options, true).await
+    }
+
+    // Diagnostic snapshots must not replace a caller's previous diff
+    // baseline or grant new references to actions outside that snapshot.
+    pub(super) async fn read_snapshot(
+        &self,
+        options: SnapshotOptions,
+        publish: bool,
+    ) -> Result<Snapshot> {
+        let root = if let Some(root) = &options.root {
+            Some(
+                self.node(root).await?["backendNodeId"]
+                    .as_u64()
+                    .context("element has no DOM identity")?,
+            )
+        } else {
+            None
+        };
+        let re = options.pattern()?;
         let epoch = self.attached(|t| t.cache.epoch.clone())?;
         let frame = self.frame_id().await?;
         let inspector = self.browser.inspector();
@@ -288,22 +358,7 @@ impl Page<'_> {
                     states[k] = property["value"]["value"].clone();
                 }
             }
-            let interactive = states["focusable"] == true
-                || matches!(
-                    role.as_str(),
-                    "button"
-                        | "link"
-                        | "checkbox"
-                        | "textbox"
-                        | "radio"
-                        | "option"
-                        | "switch"
-                        | "slider"
-                        | "menuitem"
-                        | "combobox"
-                        | "tab"
-                        | "treeitem"
-                );
+            let interactive = interactive(&role, &states);
             let include = node["ignored"] != true
                 && !matches!(role.as_str(), "InlineTextBox" | "none" | "presentation")
                 && !(role == "generic" && name.is_empty() && !interactive)
@@ -339,36 +394,7 @@ impl Page<'_> {
                 }
             }
         }
-        if let Some(re) = re {
-            let radius = options.context.unwrap_or(3).min(128);
-            let mut keep = vec![false; rows.len()];
-            for (i, row) in rows.iter().enumerate() {
-                if re.is_match(&row.name)
-                    || re.is_match(&row.role)
-                    || row.value.as_str().is_some_and(|v| re.is_match(v))
-                {
-                    keep[i.saturating_sub(radius)..(i + radius + 1).min(rows.len())].fill(true);
-                }
-            }
-            rows = rows
-                .into_iter()
-                .zip(keep)
-                .filter_map(|(r, keep)| keep.then_some(r))
-                .collect();
-        }
-        let limit = options.limit.unwrap_or(2048).min(16384);
-        if rows.len() > limit {
-            rows.truncate(limit);
-            truncated = true;
-        }
-        let next = Snapshot {
-            id: Uuid::new_v4().to_string(),
-            nodes: rows,
-            truncated,
-            base: None,
-            removed: vec![],
-            order: vec![],
-        };
+        let next = options.finish(rows, truncated, re);
         if !publish {
             return Ok(next);
         }

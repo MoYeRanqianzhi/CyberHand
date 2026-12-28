@@ -17,10 +17,11 @@ fn matcher(value: &Value, exact: bool) -> Result<String> {
     ensure!(value.is_string(), "expected selector text");
     Ok(format!("{value}{}", if exact { "s" } else { "i" }))
 }
-pub(super) fn format(target: &Locator) -> Result<String> {
-    path(&json!(target), 0)
-}
-pub(super) fn path(steps: &Value, depth: usize) -> Result<String> {
+pub(super) fn path(
+    steps: &Value,
+    depth: usize,
+    resolve: &impl Fn(&str) -> Result<String>,
+) -> Result<String> {
     ensure!(depth <= 16, "nested locator too deep");
     let steps = if steps.is_array() {
         std::borrow::Cow::Borrowed(steps)
@@ -37,7 +38,7 @@ pub(super) fn path(steps: &Value, depth: usize) -> Result<String> {
         let exact = opts["exact"] == true;
         let part = match by {
             "css" | "xpath" => format!("{by}={}", text(step, "value")?),
-            "ref" => format!("aria-ref={}", text(step, "value")?),
+            "ref" => format!("aria-ref={}", resolve(text(step, "value")?)?),
             "custom" => format!("{}={}", text(step, "engine")?, text(step, "value")?),
             "nth" => format!("nth={}", value.as_i64().context("expected locator index")?),
             "label" | "text" => format!("internal:{by}={}", matcher(value, exact)?),
@@ -100,7 +101,7 @@ pub(super) fn path(steps: &Value, depth: usize) -> Result<String> {
             }
             "and" | "or" | "within" => {
                 let op = if by == "within" { "chain" } else { by };
-                format!("internal:{op}={}", json!(path(value, depth + 1)?))
+                format!("internal:{op}={}", json!(path(value, depth + 1, resolve)?))
             }
             "filter" => {
                 for (key, op) in [
@@ -113,7 +114,7 @@ pub(super) fn path(steps: &Value, depth: usize) -> Result<String> {
                         let arg = if key.ends_with("Text") {
                             matcher(v, false)?
                         } else {
-                            json!(path(v, depth + 1)?).to_string()
+                            json!(path(v, depth + 1, resolve)?).to_string()
                         };
                         parts.push(format!("internal:{op}={arg}"));
                     }

@@ -5,6 +5,7 @@ mod commands;
 mod network;
 mod operations;
 mod selector;
+mod snapshot;
 mod state;
 mod transport;
 
@@ -366,10 +367,16 @@ impl PlaywrightPage<'_> {
             .await?;
         plain(&serialized::decode(&reply["value"], 0)?)
     }
+    fn selector(&self, target: &Locator) -> Result<String> {
+        let frame = self.frame()?;
+        selector::path(&json!(target), 0, &|key| {
+            self.browser.resolve(&frame, &Value::Null, key)
+        })
+    }
     pub async fn click(&self, target: &Locator) -> Result<()> {
         self.request(
             "click",
-            json!({"selector":selector::format(target)?,"strict":true}),
+            json!({"selector":self.selector(target)?,"strict":true}),
         )
         .await?;
         Ok(())
@@ -377,14 +384,14 @@ impl PlaywrightPage<'_> {
     pub async fn fill(&self, target: &Locator, value: &str) -> Result<()> {
         self.request(
             "fill",
-            json!({"selector":selector::format(target)?,"value":value,"strict":true}),
+            json!({"selector":self.selector(target)?,"value":value,"strict":true}),
         )
         .await?;
         Ok(())
     }
     pub async fn count(&self, target: &Locator) -> Result<usize> {
         let reply = self
-            .request("queryCount", json!({"selector":selector::format(target)?}))
+            .request("queryCount", json!({"selector":self.selector(target)?}))
             .await?;
         Ok(reply["value"]
             .as_u64()
