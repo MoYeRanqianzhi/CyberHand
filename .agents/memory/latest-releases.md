@@ -8,7 +8,7 @@ metadata:
   last_verified: 2026-12-26
 ---
 
-Every release, alpha builds included, is published as the GitHub latest release and under the npm `latest` dist-tag. Install instructions therefore download from `releases/latest`, leave out the scripts' version option, name npm packages without a tag, and fetch the install skill and guide links from `main`. Cargo is the exception: `cargo install` skips pre-release versions unless `--version` names one, so the Cargo examples carry the current version. The release steps live in [docs/install.md](../../docs/install.md#发布流程).
+Every software release, alpha builds included, is published as the GitHub latest release and under the npm `latest` dist-tag. Install instructions therefore download from `releases/latest`, leave out the scripts' version option, name npm packages without a tag, and fetch the install skill and guide links from `main`. Since `cargo install` skips pre-release versions unless `--version` names one, the Cargo examples carry the current version. The release steps live in [docs/install.md](../../docs/install.md#发布流程).
 
 **Why:** GitHub never treats a pre-release as latest, and npm `latest` held the documentation-only `0.0.0-alpha.0`. While every build was an alpha, install commands had to pin a version and each release rewrote them across the docs. On 2026-12-26 the user chose to publish alpha builds as latest instead.
 
