@@ -285,8 +285,7 @@ impl PlaywrightBrowser {
         }
     }
 
-    pub(super) async fn dispatch(&mut self, p: Value) -> Result<Value> {
-        let action = text(&p, "action")?;
+    pub(super) async fn dispatch(&mut self, mut p: Value) -> Result<Value> {
         ensure!(self.connected(), "Playwright connection closed");
         ensure!(
             p.get("browserId").is_none_or(|id| id == &self.id),
@@ -299,6 +298,10 @@ impl PlaywrightBrowser {
             .unwrap_or(&self.selected)
             .to_owned();
         let limit = duration(&p);
+        p.as_object_mut()
+            .context("expected a command")?
+            .remove("_isolatedSelector");
+        let action = text(&p, "action")?;
         let result = match action {
             "info" | "tab-list" => {
                 self.refresh_selection();
@@ -383,7 +386,12 @@ impl PlaywrightBrowser {
                         _ => Value::Null,
                     }
                 } else {
-                    let (page, frame) = self.rpc.state(|s| s.destination(&tab, &p))?;
+                    let (page, mut frame) = self.rpc.state(|s| s.destination(&tab, &p))?;
+                    if p.get("_selectorEngines").is_some() {
+                        frame =
+                            Box::pin(self.prepare_selectors(&page, &frame, &mut p, limit)).await?;
+                    }
+                    let action = text(&p, "action")?;
                     if action == "url" {
                         json!(self.rpc.state(|s| s.frame(&frame))?.url)
                     } else if matches!(action, "wait-for-load-state" | "wait-for-url") {

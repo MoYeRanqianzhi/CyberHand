@@ -478,6 +478,12 @@ impl Channel {
         // Never use an output directory or a state file chosen by a
         // remote peer. Artifacts are streamed back over the same channel.
         let mut options = params.clone();
+        if let Some(entries) = options.get("selectorEngines") {
+            super::selector::validate(
+                entries.as_array().context("expected selector engines")?,
+                None,
+            )?;
+        }
         let map = options.as_object_mut().unwrap();
         for field in ["proxy", "storageState", "timeout"] {
             map.remove(field);
@@ -625,7 +631,7 @@ impl Channel {
                     .or_insert_with(|| json!([]))
                     .as_array_mut()
                     .context("selector engines")?;
-                ensure!(list.len() < 128, "too many selector engines");
+                super::selector::validate(list, Some(&params["selectorEngine"]))?;
                 list.push(params["selectorEngine"].clone());
                 json!({})
             }

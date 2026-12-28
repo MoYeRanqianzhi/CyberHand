@@ -5,6 +5,100 @@ use crate::browser::Locator;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
+// The context supplies factories, while the page supplies only the
+// nodes being queried. Do not evaluate a selector body as a factory.
+fn identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub(super) fn validate(engines: &[Value], extra: Option<&Value>) -> Result<()> {
+    let mut names = std::collections::HashSet::new();
+    let mut bytes = 0;
+    for item in engines.iter().chain(extra) {
+        let name = item["name"].as_str().context("expected selector name")?;
+        ensure!(
+            identifier(name)
+                && !matches!(
+                    name,
+                    "css"
+                        | "text"
+                        | "xpath"
+                        | "role"
+                        | "id"
+                        | "data-testid"
+                        | "data-test-id"
+                        | "data-test"
+                        | "nth"
+                        | "visible"
+                        | "_react"
+                        | "_vue"
+                        | "aria-ref"
+                        | "aria-template"
+                        | "zs"
+                ),
+            "invalid or reserved selector engine"
+        );
+        ensure!(names.insert(name), "selector engine already registered");
+        let source = item["source"]
+            .as_str()
+            .context("expected selector source")?;
+        ensure!(
+            !source.trim().is_empty() && item.get("contentScript").is_none_or(Value::is_boolean),
+            "invalid selector source"
+        );
+        bytes += source.len();
+        ensure!(
+            names.len() <= 128 && bytes <= 4 << 20,
+            "too many selector engines or too much code"
+        );
+    }
+    Ok(())
+}
+
+// Only retain factories referenced by this operation. Nested has,
+// frame selectors, drag destinations and masks run in the same scope.
+pub(super) fn attach(options: &Value, out: &mut Value) -> Result<()> {
+    let Some(engines) = options["selectorEngines"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(());
+    };
+    let mut used = serde_json::Map::new();
+    let mut todo = vec![&out["target"], &out["to"], &out["frames"], &out["mask"]];
+    while let Some(v) = todo.pop() {
+        if let Some(path) = v.as_array() {
+            todo.extend(path);
+        } else if v["by"] == "custom" {
+            let name = v["engine"].as_str().context("expected selector engine")?;
+            if !used.contains_key(name) {
+                let item = engines
+                    .iter()
+                    .find(|e| e["name"] == name)
+                    .context("unregistered selector engine")?;
+                used.insert(
+                    name.into(),
+                    json!({"code":item["source"],"contentScript":item["contentScript"]==true}),
+                );
+            }
+        } else if let Some(map) = v.as_object() {
+            for key in ["target", "frames", "value", "has", "hasNot"] {
+                if let Some(child) = map.get(key) {
+                    todo.push(child)
+                }
+            }
+        }
+    }
+    if !used.is_empty() {
+        out["_selectorEngines"] = Value::Object(used)
+    }
+    Ok(())
+}
+
 fn boundary(input: &str, delimiter: &str) -> usize {
     let mut quoted = None;
     let mut escape = false;
@@ -88,6 +182,7 @@ fn role(s: &str) -> Result<Value> {
                 options["exact"] = json!(exact);
             }
             "level" => options["level"] = json!(val.parse::<u32>()?),
+            "checked" | "pressed" if val == "mixed" => options[name] = json!("mixed"),
             "checked" | "selected" | "pressed" | "disabled" | "expanded" | "include-hidden"
             | "busy" | "current" => {
                 options[if name == "include-hidden" {
@@ -103,8 +198,25 @@ fn role(s: &str) -> Result<Value> {
 }
 
 pub(super) fn apply(command: &mut Value, selector: &str, first: bool) -> Result<()> {
-    ensure!(selector.len() <= 64 << 10, "selector too large");
-    let (frames, mut steps) = parse(selector, 0)?;
+    // Large opaque inputs are useful for custom engines. Only admit
+    // a single JSON argument there. The ordinary selector grammar
+    // keeps its smaller limit, including all nested expressions.
+    let (frames, mut steps) = if selector.len() <= 64 << 10 {
+        parse(selector, 0)?
+    } else {
+        let (engine, body) = selector.split_once('=').context("selector too large")?;
+        ensure!(
+            body.len() <= (4 << 20) + 128
+                && identifier(engine)
+                && body.starts_with('[')
+                && serde_json::from_str::<serde::de::IgnoredAny>(body).is_ok(),
+            "selector too large"
+        );
+        (
+            vec![],
+            vec![json!({"by":"custom","engine":engine,"value":body})],
+        )
+    };
     if let Some(existing) = command.get("target").and_then(Value::as_array) {
         ensure!(
             frames.is_empty(),
@@ -159,10 +271,15 @@ fn parse(mut input: &str, depth: usize) -> Result<(Vec<Value>, Vec<Value>)> {
                     .and_then(|s| s.split_once('='))
                     .context("expected attribute selector")?;
                 let (value, exact) = matcher(raw)?;
+                let key = if key.starts_with('"') {
+                    serde_json::from_str::<String>(key)?
+                } else {
+                    key.to_owned()
+                };
                 let by = if engine == "internal:testid" {
                     "testId"
                 } else {
-                    match key {
+                    match key.as_str() {
                         "alt" => "altText",
                         "title" => "title",
                         "placeholder" => "placeholder",
@@ -192,6 +309,13 @@ fn parse(mut input: &str, depth: usize) -> Result<(Vec<Value>, Vec<Value>)> {
                 }
             }
             "css" => json!({"by":"css","value":body}),
+            "id" | "data-test" | "data-test-id" | "data-testid" => {
+                json!({"by":"testId","value":body,"options":{"attribute":engine,"exact":true}})
+            }
+            "css:light" => json!({"by":"css","value":body,"options":{"light":true}}),
+            name if identifier(name) && !matches!(name, "xpath" | "aria-ref") => {
+                json!({"by":"custom","engine":name,"value":body})
+            }
             _ => {
                 ensure!(
                     !part.starts_with("internal:"),

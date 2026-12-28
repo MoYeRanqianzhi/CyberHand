@@ -110,7 +110,9 @@ function (steps, operation, options, ...refs) {
     if (opt.level!==undefined && Number(el.getAttribute("aria-level")||el.localName[1])!==opt.level) return false
     for (const attr of ["checked","selected","expanded","pressed","disabled","busy","current"]) {
       if (opt[attr]===undefined) continue
-      const state=attr==="checked"?checked(el):attr==="disabled"?disabled(el):
+      const mixed=(attr==="checked" && el.indeterminate) ||
+        (["checked","pressed"].includes(attr) && el.getAttribute("aria-"+attr)==="mixed")
+      const state=mixed?"mixed":attr==="checked"?checked(el):attr==="disabled"?disabled(el):
         attr==="selected"&&"selected" in el?el.selected:el.getAttribute("aria-"+attr)==="true"
       if (opt[attr]!==state) return false
     }
@@ -252,7 +254,9 @@ function (steps, operation, options, ...refs) {
   // Inspector snapshots and locator checks use the same computed names.
   if (operation==="semantics") return {label,role,visible,disabled,tidy}
   if (operation==="normalizer") return normalized
-  const items=resolve(steps)
+  // A channel peer can resolve a locator and supply the resulting
+  // nodes directly. Apply the same atomic reads on both transports.
+  const items=steps===null?refs[0]:resolve(steps)
   const list = () => items.map(el=>({role:role(el),name:label(el),text:el.textContent,value:el.value,visible:visible(el),box:rect(el)}))
   if (operation==="all") return list()
   if (operation==="count") return items.length
@@ -339,7 +343,37 @@ function (steps, operation, options, ...refs) {
     // IntersectionObserver includes clipping ancestors and the frame
     // boundary. The bounding box alone overstates the visible fraction.
     if(key==="intersection" && items.length===1)return new Promise((resolve,reject)=>{
+      // A background WebKit document can have layout for several
+      // seconds before its first paint. For ordinary, untransformed
+      // top-level layout we can intersect the clipping rectangles
+      // directly. Complex geometry still requires a real observation.
+      const layout=el=>{
+        if(window!==window.top || !el.isConnected)return
+        const box=el.getBoundingClientRect()
+        if(box.width<=0 || box.height<=0)return 0
+        let left=Math.max(0,box.left),topEdge=Math.max(0,box.top)
+        let right=Math.min(innerWidth,box.right),bottom=Math.min(innerHeight,box.bottom)
+        for(let node=el;node;node=parent(node)){
+          const s=getComputedStyle(node)
+          if(s.transform!=="none" || s.clipPath!=="none" || s.clip!=="auto" ||
+             ["fixed","absolute"].includes(s.position) || s.contain!=="none" ||
+             (s.zoom && !["normal","1"].includes(s.zoom)))return
+          if(node===el || node===document.documentElement || node===document.body)continue
+          if(s.overflowX==="visible" && s.overflowY==="visible")continue
+          const r=node.getBoundingClientRect()
+          if(s.overflowX!=="visible"){
+            left=Math.max(left,r.left+node.clientLeft)
+            right=Math.min(right,r.left+node.clientLeft+node.clientWidth)
+          }
+          if(s.overflowY!=="visible"){
+            topEdge=Math.max(topEdge,r.top+node.clientTop)
+            bottom=Math.min(bottom,r.top+node.clientTop+node.clientHeight)
+          }
+        }
+        return Math.max(0,right-left)*Math.max(0,bottom-topEdge)/(box.width*box.height)
+      }
       const observer=new IntersectionObserver(([entry])=>{
+        clearTimeout(check)
         clearTimeout(timer)
         observer.disconnect()
         resolve({value:entry.isIntersecting?entry.intersectionRatio:0})
@@ -347,9 +381,17 @@ function (steps, operation, options, ...refs) {
       // A background document can stop painting. Bound the registration
       // even if the controller drops its protocol request before a frame.
       const timer=setTimeout(()=>{
+        clearTimeout(check)
         observer.disconnect()
         reject(Error("Viewport intersection was not delivered"))
       },Math.max(50,Math.min(1000,options.timeout??1000)))
+      const check=setTimeout(()=>{
+        const ratio=layout(items[0])
+        if(ratio===undefined)return
+        clearTimeout(timer)
+        observer.disconnect()
+        resolve({value:ratio})
+      },Math.min(100,Math.max(20,(options.timeout??1000)/2)))
       observer.observe(items[0])
     })
     if(key!=="intersection" && !Object.prototype.hasOwnProperty.call(reads,key))throw Error("Unknown assertion property")

@@ -1,9 +1,314 @@
 //! Serialize structured locators into the channel's selector grammar.
 //! Text, attribute values and nested paths each have different quoting
 //! boundaries. A quoted ">>" must never introduce a new selector step.
-use crate::browser::{Locator, actions::text};
+use super::state::State;
+use crate::browser::{Locator, actions::text, callbacks::run_id};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::OnceCell;
+use uuid::Uuid;
+
+// A context can be used by many short-lived runs. Register two names
+// for its entire lifetime, one in each world. Keep the install capability
+// separate from both the public spelling and the wire name of the engine.
+struct World {
+    name: String,
+    install: String,
+    registered: OnceCell<()>,
+    isolated: bool,
+}
+
+impl World {
+    fn new(isolated: bool) -> Self {
+        Self {
+            name: format!("ch{}", Uuid::new_v4().simple()),
+            install: Uuid::new_v4().simple().to_string(),
+            registered: OnceCell::new(),
+            isolated,
+        }
+    }
+    fn registration(&self) -> Value {
+        let script = include_str!("selector.js");
+        let factory = format!("({script}\n)({})", json!(self.install));
+        json!({"name":self.name,"source":factory,"contentScript":self.isolated})
+    }
+    fn control(&self, run: Uuid, entries: &Value) -> Value {
+        let body = json!([self.install, run.to_string(), entries]);
+        json!({"selector":format!("{}={body}",self.name)})
+    }
+}
+
+pub(super) struct Engines {
+    worlds: [Arc<World>; 2],
+    installed: HashMap<(Uuid, String, bool), HashSet<String>>,
+}
+impl Default for Engines {
+    fn default() -> Self {
+        Self {
+            worlds: [Arc::new(World::new(false)), Arc::new(World::new(true))],
+            installed: Default::default(),
+        }
+    }
+}
+
+impl Engines {
+    pub fn initial(&self) -> Value {
+        Value::Array(
+            self.worlds
+                .iter()
+                .map(|world| {
+                    let _ = world.registered.set(());
+                    world.registration()
+                })
+                .collect(),
+        )
+    }
+
+    pub fn release(&mut self, run: Option<Uuid>, out: &mut Vec<(String, &'static str, Value)>) {
+        self.installed.retain(|(owner, frame, isolated), _| {
+            if run.is_some_and(|r| r != *owner) {
+                return true;
+            }
+            out.push((
+                frame.clone(),
+                "queryCount",
+                self.worlds[*isolated as usize].control(*owner, &Value::Null),
+            ));
+            false
+        })
+    }
+    pub fn navigation(&mut self, frame: &str) {
+        self.installed.retain(|(_, parent, _), _| parent != frame);
+    }
+}
+
+impl State {
+    fn selector_context(&self, page: &str, frame: &str) -> Result<String> {
+        ensure!(
+            self.object(frame, "Frame")?.parent == page,
+            "foreign selector frame"
+        );
+        Ok(self.object(page, "Page")?.parent.clone())
+    }
+}
+
+// Only traverse fields that can actually contain locators. Values of
+// arbitrary evaluation arguments must never be interpreted as a factory.
+fn custom_steps(path: &mut Value) -> Result<Vec<&mut Value>> {
+    let mut result = vec![];
+    let mut todo = vec![path];
+    let mut count = 0;
+    while let Some(node) = todo.pop() {
+        count += 1;
+        ensure!(count <= 512, "too many nested selector steps");
+        if let Value::Array(path) = node {
+            todo.extend(path);
+            continue;
+        }
+        match node["by"].as_str() {
+            Some("custom") => result.push(node),
+            Some("within" | "and" | "or") => todo.push(&mut node["value"]),
+            Some("filter") => {
+                for (key, value) in node["value"]
+                    .as_object_mut()
+                    .context("expected filter options")?
+                {
+                    if matches!(key.as_str(), "has" | "hasNot") {
+                        todo.push(value)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+impl super::PlaywrightBrowser {
+    async fn install_path(
+        &self,
+        page: &str,
+        frame: &str,
+        path: &mut Value,
+        sources: &Value,
+        run: Uuid,
+        limit: Duration,
+    ) -> Result<bool> {
+        let steps = custom_steps(path)?;
+        if steps.is_empty() {
+            return Ok(false);
+        }
+        let mut isolated = true;
+        let mut definitions = HashMap::new();
+        for step in &steps {
+            let name = text(step, "engine")?;
+            let item = sources.get(name).context("unregistered selector engine")?;
+            ensure!(
+                !name.is_empty()
+                    && name.len() <= 256
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+                "invalid selector engine name"
+            );
+            let code = text(item, "code")?.trim().trim_end_matches(';');
+            ensure!(
+                !code.is_empty() && code.len() <= (1 << 20),
+                "invalid selector factory"
+            );
+            isolated &= item["contentScript"] == true;
+            definitions.insert(name.to_string(), code);
+        }
+        let key = (run, frame.to_owned(), isolated);
+        let (ctx, world) = self.rpc.state(|s| -> Result<_> {
+            let ctx = s.selector_context(page, frame)?;
+            let group = s.engines.entry(ctx.clone()).or_default();
+            let entries = group.installed.entry(key.clone()).or_default();
+            definitions.retain(|name, _| !entries.contains(name));
+            Ok((ctx, group.worlds[isolated as usize].clone()))
+        })?;
+        // A pre-existing shared context was not created by this client.
+        world
+            .registered
+            .get_or_try_init(|| async {
+                self.rpc
+                    .call(
+                        &ctx,
+                        "registerSelectorEngine",
+                        json!({"selectorEngine":world.registration()}),
+                        limit,
+                    )
+                    .await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+        if !definitions.is_empty() {
+            let entries = json!(definitions.iter().collect::<Vec<_>>());
+            ensure!(
+                entries.to_string().len() <= (4 << 20),
+                "selector factories too large"
+            );
+            // Never propagate a peer's echo of the private setup message
+            // (which can contain script source) as a selector diagnostic.
+            let params = world.control(run, &entries);
+            let result = self
+                .rpc
+                .call(frame, "queryCount", params, limit)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("could not initialize selector factory in the target world")
+                })?;
+            ensure!(result["value"] == 1, "selector document unavailable");
+            self.rpc.state(|s| -> Result<()> {
+                let active = s
+                    .engines
+                    .get_mut(&ctx)
+                    .and_then(|g| g.installed.get_mut(&key))
+                    .context("selector document changed")?;
+                active.extend(definitions.into_keys());
+                Ok(())
+            })?;
+        }
+        for step in steps {
+            let name = text(step, "engine")?;
+            let body = json!(["query", format!("{run}/{name}"), text(step, "value")?]);
+            step["engine"] = json!(world.name);
+            step["value"] = body;
+        }
+        Ok(isolated)
+    }
+
+    // Resolve each owner in its own document. The frame being entered
+    // need not be same-origin, or use the same world as its owner.
+    async fn install_target(
+        &self,
+        page: &str,
+        frame: &str,
+        p: &mut Value,
+        sources: &Value,
+        run: Uuid,
+        limit: Duration,
+    ) -> Result<String> {
+        let mut current = frame.to_owned();
+        let obj = p.as_object_mut().context("expected locator")?;
+        let mut frames = obj
+            .remove("frames")
+            .and_then(|v| {
+                if let Value::Array(a) = v {
+                    Some(a)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        if let Some(frame) = obj.remove("frame") {
+            frames.push(frame)
+        }
+        ensure!(frames.len() <= 64, "too many nested frames");
+        for mut target in frames {
+            self.install_path(page, &current, &mut target, sources, run, limit)
+                .await?;
+            let params = json!({"target":target,"_script":run.to_string()});
+            let child =
+                Box::pin(self.operation(page, &current, "content-frame", &params, limit)).await?;
+            let id = child
+                .as_str()
+                .context("selector did not resolve to a frame")?;
+            current = self.rpc.state(|s| -> Result<String> {
+                let child = s.guid(id, "Frame")?;
+                s.selector_context(page, child)?;
+                Ok(child.to_owned())
+            })?;
+            p["frameId"] = child;
+        }
+        for name in ["target", "to"] {
+            if let Some(path) = p.get_mut(name) {
+                let isolated = self
+                    .install_path(page, &current, path, sources, run, limit)
+                    .await?;
+                if name == "target" && isolated {
+                    p["_isolatedSelector"] = json!(true)
+                }
+            }
+        }
+        Ok(current)
+    }
+    pub(super) async fn prepare_selectors(
+        &self,
+        page: &str,
+        frame: &str,
+        p: &mut Value,
+        limit: Duration,
+    ) -> Result<String> {
+        let run = run_id(p)?;
+        let sources = p
+            .as_object_mut()
+            .context("expected command")?
+            .remove("_selectorEngines")
+            .context("missing selector engines")?;
+        ensure!(sources.is_object(), "expected selector engines");
+        for mask in p
+            .get_mut("mask")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let id = self
+                .rpc
+                .state(|s| s.destination(&s.object(page, "Page")?.id, mask))?
+                .1;
+            self.install_target(page, &id, mask, &sources, run, limit)
+                .await?;
+        }
+        self.install_target(page, frame, p, &sources, run, limit)
+            .await
+    }
+}
 
 fn matcher(value: &Value, exact: bool) -> Result<String> {
     if let Some(regex) = value["regex"].as_str() {
@@ -39,7 +344,16 @@ pub(super) fn path(
         let part = match by {
             "css" | "xpath" => format!("{by}={}", text(step, "value")?),
             "ref" => format!("aria-ref={}", resolve(text(step, "value")?)?),
-            "custom" => format!("{}={}", text(step, "engine")?, text(step, "value")?),
+            "custom" => {
+                ensure!(
+                    value[0] == "query"
+                        && value[1].is_string()
+                        && value[2].is_string()
+                        && value.as_array().is_some_and(|a| a.len() == 3),
+                    "unregistered selector engine"
+                );
+                format!("{}={value}", text(step, "engine")?)
+            }
             "nth" => format!("nth={}", value.as_i64().context("expected locator index")?),
             "label" | "text" => format!("internal:{by}={}", matcher(value, exact)?),
             "title" | "altText" | "placeholder" | "testId" => {

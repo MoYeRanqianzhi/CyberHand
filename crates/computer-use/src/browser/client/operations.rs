@@ -90,6 +90,66 @@ impl PlaywrightBrowser {
         let _ = tokio::time::timeout(Duration::from_secs(3), cleanup).await;
     }
 
+    // evalOnSelectorAll on a Playwright peer forces even content-script
+    // selectors into the main world. Resolve those collections in their
+    // declared world and adopt the elements for the page callback. Keep
+    // the original serialized argument and its handle indices intact.
+    async fn isolated_collection(
+        &self,
+        receiver: &str,
+        frame: &str,
+        mut args: Value,
+        limit: Duration,
+    ) -> Result<Value> {
+        let mut lease = self.rpc.temporary().await?;
+        let result = self
+            .rpc
+            .call(
+                receiver,
+                "querySelectorAll",
+                json!({"selector":args["selector"]}),
+                limit,
+            )
+            .await?;
+        let nodes = result["elements"]
+            .as_array()
+            .context("expected element handles")?;
+        let mut values = vec![];
+        let mut arg = args["arg"].take();
+        let handles = arg["handles"]
+            .as_array_mut()
+            .context("expected argument handles")?;
+        self.rpc.state(|s| -> Result<()> {
+            for node in nodes {
+                let guid = text(node, "guid")?;
+                let item = s.object(guid, "ElementHandle")?;
+                ensure!(
+                    item.owner.is_none() && item.parent == frame,
+                    "foreign selector result"
+                );
+                lease.track(item.id.clone(), guid.to_owned());
+                values.push(json!({"h":handles.len()}));
+                handles.push(node.clone());
+            }
+            Ok(())
+        })?;
+        ensure!(
+            nodes.len() <= 2048,
+            "narrow the locator to at most 2048 elements"
+        );
+        let value = arg["value"].take();
+        arg["value"] = json!({"a":[{"a":values},value]});
+        let expression = text(&args, "expression")?;
+        let wrapper = format!("([nodes,arg])=>(\n{expression}\n)(nodes,arg)");
+        self.call(
+            frame,
+            "evaluateExpression",
+            json!({"expression":wrapper,"isFunction":true,"arg":arg}),
+            limit,
+        )
+        .await
+    }
+
     pub(super) async fn operation(
         &self,
         page: &str,
@@ -103,6 +163,15 @@ impl PlaywrightBrowser {
         {
             return Box::pin(self.choose_files(page, action, p, limit)).await;
         }
+        // The assertion deadline controls retries. A one-millisecond
+        // assertion still needs one actual observation, including the
+        // round trip to the renderer. Keep a bound on an unresponsive
+        // peer independently of the remaining polling budget.
+        let limit = if action == "assertion-value" || p["_expect"] == true {
+            limit.max(Duration::from_secs(1))
+        } else {
+            limit
+        };
         let mut receiver = frame.to_owned();
         let mut path = self.target(frame, p)?;
         let handle = p["handle"].as_str().or_else(|| {
@@ -340,6 +409,29 @@ impl PlaywrightBrowser {
             }
             "handle-dispose" => "dispose",
             "handle-properties" => "getPropertyList",
+            "assertion-value" | "all" | "outer-html" | "hovered" | "focused" | "attached"
+            | "detached" => {
+                // Use a single lookup, including the empty match set.
+                // A separate presence check could observe a different
+                // document from the one used to read the property.
+                ensure!(
+                    path.is_some() || handle.is_some(),
+                    "expected an assertion target"
+                );
+                let options = fields(p, "property list name inner pseudo timeout");
+                let values = if path.is_some() { "items" } else { "[items]" };
+                args["expression"] = json!(format!(
+                    "(items,args)=>({})(null,args[0],args[1],{values})",
+                    include_str!("../selectors.js")
+                ));
+                args["isFunction"] = json!(true);
+                args["arg"] = json!({"value":argument(&json!([action,options])),"handles":[]});
+                if path.is_some() {
+                    "evalOnSelectorAll"
+                } else {
+                    "evaluateExpression"
+                }
+            }
             "handle-eval" | "handle-wait" | "eval" | "texts" => {
                 let (expression, is_function, arg) = if action == "texts" {
                     (
@@ -492,7 +584,11 @@ impl PlaywrightBrowser {
         } else {
             format!("image/{}", args["type"].as_str().unwrap_or("png"))
         };
-        let result = self.call(&receiver, method, args, limit).await;
+        let result = if p["_isolatedSelector"] == true && method == "evalOnSelectorAll" {
+            Box::pin(self.isolated_collection(&receiver, frame, args, limit)).await
+        } else {
+            self.call(&receiver, method, args, limit).await
+        };
         drop(temporary);
         let mut result = result?;
         Ok(match action {
@@ -500,7 +596,8 @@ impl PlaywrightBrowser {
                 self.rpc.state(|s| s.navigation(page, &result))?
             }
             "handle-eval" if p["remote"] != true => serialized::decode(&result["value"], 0)?,
-            "eval" | "texts" => plain(&serialized::decode(&result["value"], 0)?)?,
+            "eval" | "texts" | "assertion-value" | "all" | "outer-html" | "hovered" | "focused"
+            | "attached" | "detached" => plain(&serialized::decode(&result["value"], 0)?)?,
             "handle-eval" | "handle-wait" | "handle-node" | "handle-frame-owner" => {
                 self.rpc.state(|s| {
                     s.publish(

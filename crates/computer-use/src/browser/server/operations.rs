@@ -484,6 +484,10 @@ pub(super) fn prepare(
         ("Frame" | "ElementHandle", _) => locator_action(method, p, &mut out)?,
         _ => bail!("unsupported {} method {method}", object.kind),
     };
+    if out.get("target").is_some() || out.get("mask").is_some() {
+        let context = peer.context(&scope.context)?;
+        selector::attach(&peer.objects[&context].data, &mut out)?;
+    }
     if !action.is_empty() {
         out["action"] = json!(action)
     }

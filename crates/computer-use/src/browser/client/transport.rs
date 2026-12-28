@@ -31,10 +31,7 @@ enum Work {
         id: String,
         guid: String,
     },
-    Dispose {
-        id: String,
-        guid: String,
-    },
+    Dispose(Vec<(String, String)>),
     Release {
         id: String,
         kind: &'static str,
@@ -88,19 +85,21 @@ impl Drop for Release {
 // A replacement object with the same wire GUID must never be disposed.
 pub(super) struct Temporary<'a> {
     permit: Option<mpsc::Permit<'a, Work>>,
-    handle: Option<(String, String)>,
+    handles: Vec<(String, String)>,
 }
 
 impl Temporary<'_> {
     pub fn track(&mut self, id: String, guid: String) {
-        self.handle = Some((id, guid));
+        self.handles.push((id, guid));
     }
 }
 
 impl Drop for Temporary<'_> {
     fn drop(&mut self) {
-        if let (Some(permit), Some((id, guid))) = (self.permit.take(), self.handle.take()) {
-            permit.send(Work::Dispose { id, guid });
+        if !self.handles.is_empty()
+            && let Some(permit) = self.permit.take()
+        {
+            permit.send(Work::Dispose(std::mem::take(&mut self.handles)));
         }
     }
 }
@@ -242,7 +241,7 @@ impl Rpc {
     pub async fn temporary(&self) -> Result<Temporary<'_>> {
         Ok(Temporary {
             permit: Some(self.commands.reserve().await.map_err(|_| self.error())?),
-            handle: None,
+            handles: vec![],
         })
     }
     pub async fn reserve_release(&self) -> Result<Release> {
@@ -370,12 +369,19 @@ async fn drive(
                         if pending.remove(&id).is_none(){continue}
                         json!({"method":"__abort__","guid":guid,"params":{"id":id,"reason":"operation cancelled"}})
                     }
-                    Some(Work::Dispose{id,guid})=>{
-                        if !state.lock().unwrap().object(&guid,"ElementHandle")
-                            .is_ok_and(|o| o.id == id && o.owner.is_none()) { continue }
-                        // Fire and forget. Like late abort replies, this response
-                        // has no waiter and can never satisfy another command.
-                        json!({"id":Uuid::new_v4().simple().to_string(),"guid":guid,"method":"dispose","params":{},"metadata":{}})
+                    Some(Work::Dispose(handles))=>{
+                        // One reservation covers a query returning many
+                        // elements. Reserving one slot per element could
+                        // fill the queue before the first one is released.
+                        timeout(Duration::from_secs(5),async{
+                            for (id,guid) in handles {
+                                if !state.lock().unwrap().object(&guid,"ElementHandle")
+                                    .is_ok_and(|o| o.id == id && o.owner.is_none()) { continue }
+                                stream.send(json!({"id":Uuid::new_v4().simple().to_string(),"guid":guid,"method":"dispose","params":{},"metadata":{}})).await?;
+                            }
+                            stream.flush().await
+                        }).await??;
+                        continue
                     }
                     Some(Work::Call{id,message,reply})=>{
                         if reply.is_closed(){continue}

@@ -30,6 +30,7 @@ pub(super) struct State {
     pub routes: HashMap<String, crate::browser::route::Routes>,
     pub sockets: super::socket::Sockets,
     pub choosers: HashMap<String, super::upload::Chooser>,
+    pub engines: HashMap<String, super::selector::Engines>,
     pub downloads: HashMap<String, std::sync::Arc<super::artifact::Item>>,
     // Replies to events without a waiting host task. The reader sends
     // them before consuming the next message or any reused wire GUID.
@@ -281,6 +282,11 @@ impl State {
             .insert(child.into());
         Ok(())
     }
+    fn expire_engines(&mut self, frame: &str) {
+        for group in self.engines.values_mut() {
+            group.navigation(frame);
+        }
+    }
     fn dispose(&mut self, guid: &str) {
         let mut pending = vec![guid.to_owned()];
         while let Some(id) = pending.pop() {
@@ -289,6 +295,12 @@ impl State {
                 self.callbacks.disposed(&id, &o);
                 if o.kind == "Page" {
                     self.choosers.remove(&id);
+                }
+                if o.kind == "BrowserContext" {
+                    self.engines.remove(&id);
+                }
+                if o.kind == "Frame" {
+                    self.expire_engines(&id);
                 }
                 if o.kind == "Artifact" {
                     self.downloads.remove(&o.id);
@@ -468,6 +480,7 @@ impl State {
                         )
                     }
                     if method == "frameDetached" {
+                        self.expire_engines(key);
                         self.invalidate_views(guid);
                         self.expire_chooser(guid, Some(key));
                         self.objects.get_mut(key).unwrap().retired = true
@@ -477,6 +490,7 @@ impl State {
             ("Frame", "navigated") if p["error"].is_null() => {
                 let page = source.parent.clone();
                 if p["newDocument"].is_object() {
+                    self.expire_engines(guid);
                     self.invalidate_views(&page);
                     if self.main(&page).ok() == Some(guid) {
                         self.expire_chooser(&page, None);

@@ -2309,14 +2309,15 @@ def check_devices(cli, tab, engine):
 def check_web_assertions(cli):
     """Exercise strict, list, accessibility and asynchronous page assertions."""
     result=cli("run-code",r"""async page=>{
-        const p=await page.context().newPage("/assertions")
+        const ctx=await browser.newContext({baseURL:page.url()})
+        const p=await ctx.newPage("/assertions")
         await p.setContent('<title>  Test   Title </title><style>#customer::before {content:"ok";color:rgb(7,12,55)}</style>'+
             '<div id=customer role=alert aria-label="Buyer" aria-description="Temporary alert" class="first active">ALPHA   abc</div>'+
             '<div role=alert aria-label="Buyer" class="two active" aria-describedby="message">BETA</div>'+
             '<input id=name required aria-describedby="message" aria-errormessage="a b" data-check="A b">'+
             '<span hidden id=message>Contact   name</span><span id=a>Missing.</span><span id=b>Try again.</span>'+
             '<input type=checkbox><select multiple><option value=red selected>Red</option><option value=blue selected>Blue</option></select>'+
-            '<article></article><section style="height:10px;overflow:hidden"><div id=tall style="height:100px"></div></section>')
+            '<button aria-pressed="mixed">Toggle</button><article></article><section style="height:10px;overflow:hidden"><div id=tall style="height:100px"></div></section>')
         const check=expect.configure({timeout:2000})
         await check(p).toHaveURL("/assertions")
         await check(p).toHaveURL(url=>url.pathname==="/assertions")
@@ -2346,6 +2347,9 @@ def check_web_assertions(cli):
         const box=p.getByRole("checkbox")
         await box.evaluate(el=>{el.indeterminate=true;el.extra={key:42}})
         await check(box).toBeChecked({indeterminate:true})
+        await check(p.getByRole("checkbox",{checked:"mixed"})).toHaveCount(1)
+        await check(p.getByRole("button",{pressed:"mixed"})).toHaveCount(1)
+        await check(p.getByRole("button",{pressed:false})).toHaveCount(0)
         await check(box).toHaveJSProperty("extra",{key:42})
         await check(box).toHaveJSProperty("extra.key",42)
         await check(box).toHaveJSProperty("absent",undefined)
@@ -2367,7 +2371,7 @@ def check_web_assertions(cli):
         try{await check(alerts).toHaveText("BETA")}catch(e){strict=true}
         await p.evaluate(()=>setTimeout(()=>document.querySelector("article").innerHTML="<button>Continue</button>",120))
         await check(later).toHaveText("Continue")
-        await p.close()
+        await ctx.close()
         await page.bringToFront()
         return [missing,strict]
     }""")["result"]
@@ -2499,7 +2503,7 @@ def check_locator_handlers(cli):
 def check_selector_engines(cli, root):
     """Keep selector source, lookup arguments and mutable document state separate."""
     code=r"""async page=>{
-        const txt="a 'b\"() / \\\\ ;"
+        const txt="a 'b\"() / \\\\ ; >> nth=1\n"
         const make=()=>({
             queryAll(root,text) {
                 return Array.from(root.querySelectorAll("[data-key]")).filter(el=>el.dataset.key===text)
@@ -2518,7 +2522,8 @@ def check_selector_engines(cli, root):
         for(const name of ["css","x y","key","_react"]){
             try{await selectors.register(name,make)}catch(e){errors++}
         }
-        const p=await page.context().newPage("/select")
+        const ctx=await browser.newContext({baseURL:page.url()})
+        const p=await ctx.newPage("/select")
         await p.setContent('<main><button data-a="a">Pay</button><button data-b="b">Cancel</button></main><p>original</p><iframe srcdoc="<button>More</button>"></iframe>')
         await p.evaluate(key=>{
             window.marker=37
@@ -2533,6 +2538,8 @@ def check_selector_engines(cli, root):
         await expect(p.locator("main").filter({has:button})).toHaveAttribute("data-chosen","ok")
         await expect(p.locator("pageOnly=button").and(button)).toHaveText("Pay")
         await expect(p.locator("isolated=main").getByText("Cancel")).toHaveCount(1)
+        await expect(p.locator("isolated=button")).toHaveText(["Pay","Cancel"])
+        expect(await p.locator("isolated=button").evaluateAll((buttons,n)=>buttons[n].textContent,1)).toBe("Cancel")
         await expect(p.frameLocator("file=iframe").locator("file=button")).toHaveText("More")
         await expect(p.locator("file=main").locator("file=button")).toHaveCount(2)
         expect(await p.locator("changing=p").textContent()).toBe("original")
@@ -2543,18 +2550,51 @@ def check_selector_engines(cli, root):
         })
         const labels=await p.locator("counter=button").textContent()
         const next=await p.locator("counter=button").textContent()
+        await selectors.register("late-name",()=>({queryAll(root,q){return root.querySelectorAll(q)}}))
+        await selectors.register("late-isolated",()=>({
+            queryAll(root,q){return window.marker===undefined?root.querySelectorAll(q):[]}
+        }),{contentScript:true})
+        await expect(p.locator("late-isolated=button").first()).toHaveText("Pay")
+        const many=await p.locator("late-name=button").elementHandles()
+        expect(many.length).toBe(2)
+        expect(await many[1].textContent()).toBe("Cancel")
+        await expect(p.frameLocator("late-name=iframe").locator("late-name=button")).toHaveText("More")
+        const captured=await p.locator("late-name=button").first().screenshot({mask:[p.locator("late-name=button")]})
+        const rgb=await p.evaluate(async data=>{
+            const img=new Image()
+            img.src="data:image/png;base64,"+data
+            await img.decode()
+            const ctx=document.createElement("canvas").getContext("2d")
+            ctx.drawImage(img,0,0)
+            return Array.from(ctx.getImageData(5,5,1,1).data)
+        },captured.toBase64())
+        expect(rgb).toEqual([255,0,255,255])
         await p.goto("/next")
         await p.setContent("<button>Again</button>")
         const final=await p.locator("counter=button").textContent({timeout:500})
-        await p.close()
+        await ctx.close()
         await page.bringToFront()
         return [errors,labels,next,final]
     }"""
-    (root/"probe-selector.js").write_text("() => ({queryAll(root,s){return root.querySelectorAll(s)}});",encoding="utf-8")
+    # A registered script can exceed the length limit of a locator.
+    source="/*"+("x"*70_000)+"*/() => ({queryAll(root,s){return root.querySelectorAll(s)}});"
+    (root/"probe-selector.js").write_text(source,encoding="utf-8")
     row=cli("run-code",code,"--browser-root=.")
     assert row["result"]==[4,"Pay","Cancel","Again"],row
     cli("run-code",code,fail=True)
     cli("run-code","async page=>page.locator('file=button').count()",fail=True)
+    # The existing page has already been queried. Each new run must
+    # still be able to register a fresh factory with the same spelling.
+    fresh=r"""async page=>{
+        await selectors.register("again",()=>{
+            let used=false
+            return {queryAll(root,q){if(used)return [];used=true;return root.querySelectorAll(q)}}
+        },{contentScript:true})
+        const items=page.locator("again=body")
+        return [await items.count(),await items.count()]
+    }"""
+    for _ in range(2):
+        assert cli("run-code",fresh)["result"]==[1,0]
     print("Registered selector worlds, state, frame scope, atomic reads, IDs and file authorization passed.")
 
 
@@ -4916,6 +4956,8 @@ def check_clients(cli,root,origin,config):
         check_download_stream(peer,root,second["tab"])
         check_upload_stream(peer,root,second["tab"])
         check_file_events(peer,root,second["tab"])
+        check_web_assertions(peer)
+        check_selector_engines(peer,root)
         peer("close")
         run('await ENGINE.connect({preset:"remote",headers:{foo:"bar"}})',fail=True)
         run('await ENGINE.connect({preset:"remote",wsEndpoint:"ws://127.0.0.1:1/other"})',fail=True)
@@ -4990,6 +5032,8 @@ def check_clients(cli,root,origin,config):
                 check_download_stream(peer,root,remote_page["tab"])
                 check_upload_stream(peer,root,remote_page["tab"])
                 check_file_events(peer,root,remote_page["tab"],official=True)
+                check_web_assertions(peer)
+                check_selector_engines(peer,root)
                 peer("close")
             finally:
                 source.stdin.close()

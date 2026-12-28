@@ -533,6 +533,10 @@ async function test(){
         return
     }
     const second = await connect()
+    const {selectors}=require(process.env.CH_TEST_PLAYWRIGHT_CORE)
+    await selectors.register('by-key',()=>({
+        queryAll(root,key){return Array.from(root.querySelectorAll('[data-key]')).filter(e=>e.dataset.key===key)}
+    }))
     assert.equal(first.contexts().length,0)
     assert.equal(second.contexts().length,0)
     const left = await first.newContext({viewport:{width:620,height:420},locale:'en-US'})
@@ -589,6 +593,17 @@ async function test(){
     await network(a,b)
     await bindings(a,b)
     await uploads(a)
+    await a.setContent('<main><button data-key="a" data-qa="save">Apply</button></main>')
+    await a.evaluate(()=>window.selectorMarker='main')
+    await selectors.register('isolated',()=>({
+        queryAll(root,s){return window.selectorMarker===undefined?root.querySelectorAll(s):[]}
+    }),{contentScript:true})
+    assert.equal(await a.locator('by-key=a').textContent(),'Apply')
+    assert.equal(await a.locator('isolated=button').textContent(),'Apply')
+    assert.equal(await a.locator('main').filter({has:a.locator('by-key=a')}).count(),1)
+    selectors.setTestIdAttribute('data-qa')
+    assert.equal(await a.getByTestId('save').textContent(),'Apply')
+    await assert.rejects(selectors.register('by-key',()=>({})),/already registered/)
     await left.addCookies([{name:'owner',value:'left',url:'https://example.test'}])
     assert.equal((await left.cookies())[0].value,'left')
     assert.deepEqual(await right.cookies(),[])

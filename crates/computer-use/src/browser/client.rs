@@ -238,11 +238,13 @@ impl PlaywrightBrowser {
     pub async fn new_context(&mut self, name: &str) -> Result<String> {
         self.create_context(name, json!({})).await
     }
-    async fn create_context(&mut self, name: &str, params: Value) -> Result<String> {
+    async fn create_context(&mut self, name: &str, mut params: Value) -> Result<String> {
         ensure!(
             !name.is_empty() && name.len() <= 128 && !self.contexts().contains_key(name),
             "invalid or duplicate browser context name"
         );
+        let engines = selector::Engines::default();
+        params["selectorEngines"] = engines.initial();
         let result = self
             .rpc
             .call(&self.root, "newContext", params, DEFAULT)
@@ -253,7 +255,10 @@ impl PlaywrightBrowser {
                 context.parent == self.root && !self.contexts.values().any(|id| id == &context.id),
                 "server returned an existing or foreign context"
             );
-            Ok(context.id.clone())
+            let id = context.id.clone();
+            let guid = s.guid(&id, "BrowserContext")?.to_owned();
+            s.engines.insert(guid, engines);
+            Ok(id)
         })?;
         self.contexts.insert(name.into(), id.clone());
         self.private.insert(name.into());

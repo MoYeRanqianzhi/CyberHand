@@ -521,6 +521,9 @@ impl PlaywrightBrowser {
         let ending = |id: Uuid| run.is_none_or(|only| only == id);
         let actions = self.rpc.state(|s| {
             let mut out = s.release_routes(run);
+            for group in s.engines.values_mut() {
+                group.release(run, &mut out);
+            }
             out.extend(s.release_sockets(run, None));
             s.choosers.retain(|page, listener| {
                 if ending(listener.run) {
