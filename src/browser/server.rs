@@ -11,6 +11,8 @@ pub(super) struct Binding {
     run: Option<Uuid>,
     direct: bool,
     pub dedicated: bool,
+    pub(super) title: Option<String>,
+    engine: super::Engine,
     shared: bool,
     // Kept only in the owning slot. Summaries, traces and dashboard
     // enumeration must never include this bearer capability.
@@ -29,6 +31,11 @@ fn run(p: &Value) -> Result<Option<Uuid>> {
 }
 
 impl Binding {
+    pub(super) fn named(&self, name: &str) -> Option<(String, super::Engine)> {
+        (self.direct && self.title.as_deref() == Some(name))
+            .then(|| (self.endpoint.clone(), self.engine))
+    }
+
     pub fn permits(&self, endpoint: &str, p: &Value) -> bool {
         !self.direct
             && self.endpoint == endpoint
@@ -88,6 +95,10 @@ impl Binding {
         Ok(Self {
             run: owner,
             direct: access == Access::Direct,
+            engine: browser.engine(),
+            title: (!dedicated && access == Access::Direct)
+                .then(|| p["title"].as_str().map(str::to_owned))
+                .flatten(),
             dedicated,
             shared,
             endpoint,

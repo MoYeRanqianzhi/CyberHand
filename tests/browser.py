@@ -5907,6 +5907,41 @@ def check_clients(cli,root,origin,config):
         print("Official Playwright server and isolated CyberHand scripts passed.")
 
 
+def check_direct_options(cli,start,root):
+    """Search budgets count matches, and CLI files use the returned value's type."""
+    cli("open","--config=browser.json")
+    try:
+        assert cli("get-config")["result"]["idleTimeout"] == 3_600_000
+        buttons = "".join(f'<button id="b{i}">{name}</button>' for i, name in enumerate(
+            ["first hit", "two", "three", "four", "five", "six", "second hit"]))
+        cli("set-content", "<title>Names</title><main>"+buttons+"</main>")
+        process = start("--raw","eval","document.title")
+        stdout,stderr = process.communicate(timeout=15)
+        assert process.returncode == 0 and not stderr and stdout.strip() == b"Names", (stdout, stderr)
+        cli("eval","document.querySelector('#b0').onclick=e=>window.keys=[e.altKey,e.shiftKey];true")
+        cli("click","#b0","--modifiers=Alt","--modifiers=Shift")
+        assert cli("--json","eval","window.keys")["result"] == [True, True]
+        result = cli("find","--regex=/hit/i","--interactive","--max-results=1")["result"]
+        names = [node.get("name") for node in result["nodes"]]
+        assert result["truncated"] and "first hit" in names and "second hit" not in names, result
+        cli("find","hit","--max-results=0",fail=True)
+        for args, suffix, mime in [(("eval","document.title"),".txt","text/plain"),
+                                   (("snapshot",),".json","application/json"),
+                                   (("aria-snapshot",),".yml","application/yaml")]:
+            receipt = cli(*args,"--filename=<auto>")["result"]
+            path = Path(receipt["path"])
+            assert path.suffix == suffix and receipt["mime"] == mime, receipt
+            data = path.read_text(encoding="utf-8")
+            if suffix == ".txt":
+                assert data == "Names"
+            elif suffix == ".json":
+                assert json.loads(data)["nodes"]
+            else:
+                assert "first hit" in data
+    finally:
+        cli("close")
+
+
 def check_servers(cli,root,origin,config):
     import socket
     from urllib.parse import urlsplit
@@ -5936,7 +5971,27 @@ def check_servers(cli,root,origin,config):
     host("server-close","--browser-id="+first["browserId"])
     retired(address)
     host("open",origin+"/first","--preset=test")
-    host("bind","Private","--port=0","--metadata={\"type\":\"test\"}")
+    address=host("bind","Private","--port=0","--metadata={\"type\":\"test\"}")["result"]["endpoint"]
+    assert any(s.get("binding")=="Private" for s in cli("list")["sessions"])
+    assert "Private" not in json.dumps(cli("list","--all",owner="beta"))
+    cli("attach","Private",owner="beta",fail=True)
+    cli("attach","Private","--endpoint="+address,fail=True)
+    cli("-s","second","open","--preset=test")
+    cli("-s","second","bind","Private","--isolated")
+    duplicate=cli("-s","reader","attach","Private",fail=True)
+    assert "ambiguous" in duplicate["error"],duplicate
+    cli("-s","second","close")
+    reader=cli("-s","reader","attach","Private")
+    assert cli("-s","reader","get-config")["result"]["idleTimeout"] == 0
+    cli("-s","reader","detach","--close-tabs",fail=True)
+    assert cli("-s","reader","info")["browserId"] == reader["browserId"]
+    cli("-s","reader","detach")
+    guest=cli("attach","Private")
+    assert guest["session"]=="Private" and guest["browserId"] != host("info")["browserId"]
+    cli("-s","Private","detach")
+    peer=cli("-s","reader","attach","--endpoint="+address)
+    assert peer["transport"]=="playwright" and address not in json.dumps(peer)
+    cli("-s","reader","detach")
     host("bind","Again",fail=True)
     script('await browser.session("host").unbind()',fail=True)
     host("unbind")
@@ -5992,7 +6047,7 @@ def check(folder, binary, server, engine=None):
 
     def start(*args, owner="alpha", entry="browser", cwd=root):
         env = dict(os.environ, CYBERHAND_HOME=str(root / "home"),
-                   CYBERHAND_BROWSER_CONTROLLER=owner, PATH="")
+                   CYBERHAND_BROWSER_CONTROLLER=owner, PATH="", TEMP=str(root), TMP=str(root), TMPDIR=str(root))
         return subprocess.Popen([executable, entry, *args], env=env, cwd=cwd,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
@@ -6069,6 +6124,7 @@ def check(folder, binary, server, engine=None):
             if engine=="firefox":
                 check_origin_storage(cli, a["tab"], engine)
             return
+        check_direct_options(cli,start,root)
         check_servers(cli,root,origin,config)
         check_request_timing(cli, origin)
         check_api_proxy(cli, root, origin)

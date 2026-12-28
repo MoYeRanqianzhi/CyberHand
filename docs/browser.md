@@ -16,6 +16,8 @@ ch browser close
 
 `snapshot` 给出可操作的引用。下一步可以直接 `click 引用`，也可以传 CSS、XPath 或角色定位器。页面变化后，传 `snapshot --since=快照ID` 查看差异。发生超时或引用失效时先重新观察，避免重复提交表单。
 
+默认输出包含会话和实例信息的 JSON。用 `ch browser --raw eval "document.title"` 只输出命令结果。`find Save --max-results=3` 最多选三个命中项，并保留附近的节点和上级结构。需要限制包括上下文在内的总行数时另加 `--limit=N`。快照、查找和求值可以用 `--filename="<auto>"` 将结果写入临时文件，回执包含路径、字节数和内容类型。组合键既能传 JSON 数组，也能重复指定，如 `click button --modifiers=Shift --modifiers=Alt`。
+
 ## Firefox 与 WebKit
 
 `--browser=firefox` 和 `--browser=webkit` 使用目标浏览器的原生检查器。可指定 `--executable` 绝对路径，也可复用本机已有的 Playwright 浏览器缓存。自动查找按 `PLAYWRIGHT_BROWSERS_PATH` 或系统默认缓存位置选择已安装的最高修订号。普通 Firefox 和 Safari 不提供这里使用的协议。CyberHand 不会下载浏览器。
@@ -94,7 +96,7 @@ ch browser -s docs tab-new --isolated-context=another
 ch browser -s docs close
 ```
 
-- 默认每次启动都使用临时数据目录。同一份预设可以同时启动多个独立浏览器。`idleTimeout` 为毫秒，默认 30 分钟，`0` 关闭空闲回收。
+- 默认每次启动都使用临时数据目录。同一份预设可以同时启动多个独立浏览器。`idleTimeout` 为毫秒，`0` 关闭空闲回收。直接 CLI 启动的无头浏览器默认空闲 60 分钟后回收，有界面和外部连接默认不回收。通过脚本、Harness 或 MCP 打开的会话默认 30 分钟。
 - 想让多个任务从同一个登录状态出发，可用 `state-save login.json --indexed-db` 导出，再给 `contextOptions` 增加 `"storageState": "login.json"`。新上下文在首次导航前加载一份副本。同一上下文再开标签会沿用当前状态，退出登录后不会自动恢复。`--session-storage` 可额外保存当前会话存储。
 - 想原样沿用浏览器数据，可使用 `--persistent` 或设置 `isolated` 为 `false`。自动目录按控制者、会话和预设区分。Harness 重启、独立 MCP 服务都会产生新控制者。若要跨控制者重用同一目录，请给可信预设指定专用 `userDataDir`，或在直接 CLI 上使用 `--profile=目录`。同一目录同时只能有一个实例。不要指定日常浏览器正在使用的目录。
 - `--config=文件` 直接接收预设的内容，外层无需 `presets`。配置中的相对路径按所在文件的目录解析。命令行参数中的路径按当前工作目录解析。可在 `launchOptions.executablePath` 指定浏览器路径。
@@ -270,6 +272,8 @@ ch browser -s live detach
 
 如果已经安装官方 Playwright 扩展，可用 `ch browser -s live attach --extension=playwright --browser=chrome`，也可用 `attach --cdp=extension://chrome`。两种扩展都要求用户在浏览器里确认。连接标识保留控制者和会话名，另可通过 `x-playwright-extension-tab-group-color`、`x-playwright-extension-tab-group` 和 `x-playwright-extension-background` 指定分组颜色、是否分组和后台打开。
 
+`attach --extension` 选择官方扩展，`--extension=chrome`、`--extension=msedge` 同时指定浏览器。默认 `detach` 保留标签。只有直接 CLI 可以用 `detach --close-tabs` 关闭该扩展连接当前获准操作的标签。人工接管期间、直接 CDP 和 Playwright 服务器连接均拒绝这项操作。
+
 ### 通过 CDP 连接 Chromium
 
 调试端点对整个浏览器拥有广泛权限。需要只共享部分标签时用上面的扩展。主机上的直接 CLI 可以用 `attach --cdp=http://127.0.0.1:9222` 或传入浏览器 WebSocket 地址。HTTP(S) 发现请求不跟随跳转，要求返回的 WebSocket 使用同一主机和端口并保留传输安全级别。代理公布了另一个地址时，直接配置可信的 WebSocket。
@@ -328,7 +332,7 @@ ch browser -s guest snapshot --interactive
 ch browser -s guest detach
 ```
 
-本地命令行也可直接传入 `connect ENDPOINT --browser=firefox`。脚本可用 `firefox.connect({preset:"lab"})`。如同时指定地址，它必须与预设完全一致。脚本不能覆写握手请求头。Harness 使用 `connect` 操作，MCP 使用 `browser_connect`。没有共享页面的服务器初始返回零个上下文。用 `browser_context_new` 创建命名上下文，再用 `browser_tabs` 的 `new` 操作和 `isolatedContext` 打开页面。
+本地命令行也可直接传入 `connect ENDPOINT --browser=firefox` 或 `attach --endpoint=ENDPOINT --browser=firefox`。脚本可用 `firefox.connect({preset:"lab"})`。如同时指定地址，它必须与预设完全一致。脚本不能覆写握手请求头。Harness 使用 `connect` 操作，MCP 使用 `browser_connect`。没有共享页面的服务器初始返回零个上下文。用 `browser_context_new` 创建命名上下文，再用 `browser_tabs` 的 `new` 操作和 `isolatedContext` 打开页面。
 
 同一控制者在同一次 `run` 中发布的端点可直接使用。下面两个连接可以重复使用同一个上下文名，登录状态互相独立。
 
@@ -390,6 +394,8 @@ ch browser -s lab server-close
 每条连接只能看到自己新建的上下文。断线会关闭这些上下文，其他连接可以继续工作。连接期间不计入会话空闲时间。`server-kill` 只适用于独立启动的服务器。
 
 已有会话可以用 `ch browser bind "审阅页面"` 共享当前资料和已经打开的上下文。默认使用本地管道，指定 `--port=0` 时使用随机回环端口。绑定后创建的上下文保持私有，关闭已共享的上下文后复用同名也不会自动共享。用 `--isolated` 仅允许客户端创建独立上下文。`ch browser unbind` 断开访客并保留原浏览器。审阅窗口接管输入时也会断开访客。
+
+同一 CLI 控制者可以用 `ch browser -s guest attach "审阅页面"` 按绑定名接入。未指定会话时，绑定名也用作新会话名。`list` 只显示自己的绑定名，不显示接入地址。同名绑定需要显式传入端点。脚本和其他控制者不能通过绑定名接入。
 
 脚本可调用 `chromium.launchServer()`、`firefox.launchServer()`、`webkit.launchServer()`、`browser.bind(title, options)` 和 `browser.unbind()`。服务器句柄提供 `wsEndpoint()`、`close()`、`kill()` 和关闭事件，`process()` 只返回只读进程号。脚本退出或取消时释放它创建的端点。需要跨脚本访问时，由 CLI 或宿主启动。
 

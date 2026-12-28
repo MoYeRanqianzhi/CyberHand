@@ -331,7 +331,19 @@ impl Profile {
         let idle_timeout = option("idleTimeout")
             .map(|n| n.as_u64().context("expected idleTimeout in milliseconds"))
             .transpose()?
-            .unwrap_or(30 * 60_000);
+            .unwrap_or_else(|| {
+                // Direct CLI sessions follow the standalone browser lifecycle.
+                // Tool sessions retain their host's inactivity budget.
+                if !direct {
+                    30 * 60_000
+                } else if launch.headed
+                    || matches!(p["action"].as_str(), Some("attach" | "connect"))
+                {
+                    0
+                } else {
+                    60 * 60_000
+                }
+            });
         ensure!(
             idle_timeout <= 604_800_000,
             "use at most seven days for idleTimeout, or 0 for unlimited"

@@ -883,9 +883,6 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
             } else {
                 p["query"] = take(&mut p, "text");
             }
-            if let Some(count) = p.get("maxResults") {
-                p["limit"] = count.clone();
-            }
         }
         "wait_for" => {
             ensure!(

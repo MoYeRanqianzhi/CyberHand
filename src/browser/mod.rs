@@ -110,7 +110,7 @@ pub(crate) enum Access {
 }
 
 struct Instance {
-    binding: Option<server::Binding>,
+    binding: Option<Rc<server::Binding>>,
     control: Option<review::Control>,
     debugger: debug::Debugger,
     registration: Option<host::Registration>,
@@ -130,7 +130,16 @@ struct Instance {
     video_names: BTreeMap<String, (Access, String)>,
 }
 
-type Slot = Rc<Mutex<Option<Instance>>>;
+// Command execution can hold the state lock across a slow navigation.
+// Name lookup must still see every publication, including busy ones, or
+// an ambiguous title could silently select the wrong browser. A weak
+// reference expires with the binding and cannot keep a server alive.
+#[derive(Default)]
+struct SessionSlot {
+    state: Mutex<Option<Instance>>,
+    publication: RefCell<std::rc::Weak<server::Binding>>,
+}
+type Slot = Rc<SessionSlot>;
 type Entries = BTreeMap<(String, String), Slot>;
 
 #[derive(Default, Clone)]
@@ -190,7 +199,7 @@ impl Pool {
     pub async fn shutdown(&self) {
         let entries = std::mem::take(&mut *self.0.borrow_mut());
         futures_util::future::join_all(entries.into_values().map(|slot| async move {
-            if let Some(entry) = slot.lock().await.take() {
+            if let Some(entry) = slot.state.lock().await.take() {
                 let _ = entry.browser.close().await;
             }
         }))
@@ -210,7 +219,7 @@ impl Pool {
             .get(&(owner.key.clone(), name.to_owned()))
             .cloned();
         if let Some(slot) = slot {
-            let mut state = slot.lock().await;
+            let mut state = slot.state.lock().await;
             let Some(instance) = state.as_mut() else {
                 return;
             };
@@ -241,10 +250,16 @@ impl Pool {
             if owner != &controller.key && !all {
                 continue;
             }
-            if let Ok(locked) = slot.try_lock() {
+            if let Ok(locked) = slot.state.try_lock() {
                 if let Some(instance) = locked.as_ref().filter(|i| i.browser.connected()) {
                     let mut row = instance.describe(name);
                     row["owned"] = json!(owner == &controller.key);
+                    if owner == &controller.key
+                        && let Some(title) =
+                            instance.binding.as_ref().and_then(|b| b.title.as_deref())
+                    {
+                        row["binding"] = json!(title);
+                    }
                     // Cross-controller discovery is for identification.
                     // Source locations and resume handles stay private.
                     if owner != &controller.key {
@@ -266,7 +281,7 @@ impl Pool {
             .borrow()
             .values()
             .filter(|slot| Rc::strong_count(slot) == 1)
-            .filter_map(|slot| slot.try_lock().ok()?.as_ref()?.expires())
+            .filter_map(|slot| slot.state.try_lock().ok()?.as_ref()?.expires())
             .min()
     }
     pub fn empty(&self) -> bool {
@@ -279,7 +294,7 @@ impl Pool {
             if Rc::strong_count(slot) > 1 {
                 return true;
             }
-            let Ok(mut state) = slot.try_lock() else {
+            let Ok(mut state) = slot.state.try_lock() else {
                 return true;
             };
             if state.as_ref().is_some_and(|i| {
@@ -307,7 +322,7 @@ impl Pool {
             .collect();
         let mut issue = None;
         for slot in owned {
-            let mut guard = slot.lock().await;
+            let mut guard = slot.state.lock().await;
             if let Some(instance) = guard.take()
                 && let Err(e) = instance.browser.close().await
             {
@@ -436,6 +451,38 @@ impl Pool {
             self.close(owner).await?;
             return Ok(json!({"closed":true}));
         }
+        if let Some(binding) = p.get("binding")
+            && action == "connect"
+        {
+            ensure!(
+                access == Access::Direct && p.get("wsEndpoint").is_none(),
+                "named Playwright bindings require direct CLI access"
+            );
+            let binding = binding
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .context("expected binding name")?;
+            // Resolve only a direct publication of the same controller.
+            // A title never grants access to a different run or Harness.
+            let entries = self.0.borrow();
+            let mut matches = entries.iter().filter_map(|((key, _), slot)| {
+                if key != &owner.key {
+                    return None;
+                }
+                slot.publication.borrow().upgrade()?.named(binding)
+            });
+            let (address, engine) = matches
+                .next()
+                .context("no available browser binding with this title for this controller")?;
+            ensure!(
+                matches.next().is_none(),
+                "ambiguous binding title. Use --endpoint"
+            );
+            if p.get("browser").is_none() {
+                p["browser"] = json!(engine)
+            }
+            p["wsEndpoint"] = json!(address);
+        }
         let dedicated = action == "launch-server";
         let opening = dedicated || matches!(action.as_str(), "open" | "attach" | "connect");
         ensure!(
@@ -446,7 +493,7 @@ impl Pool {
         let slot = {
             let mut entries = self.0.borrow_mut();
             entries.retain(|_, v| {
-                Rc::strong_count(v) > 1 || v.try_lock().map_or(true, |s| s.is_some())
+                Rc::strong_count(v) > 1 || v.state.try_lock().map_or(true, |s| s.is_some())
             });
             if !entries.contains_key(&key) {
                 ensure!(
@@ -457,7 +504,7 @@ impl Pool {
             }
             entries.entry(key).or_default().clone()
         };
-        let mut state = slot.lock().await;
+        let mut state = slot.state.lock().await;
         if state.as_ref().is_some_and(|i| !i.browser.connected()) {
             *state = None;
         }
@@ -473,7 +520,7 @@ impl Pool {
                 && let Some(path) = profile.launch.profile.as_ref()
             {
                 for ((_, other), entry) in self.0.borrow().iter() {
-                    if let Ok(other_state) = entry.try_lock()
+                    if let Ok(other_state) = entry.state.try_lock()
                         && let Some(active) = other_state.as_ref()
                         && active.profile.launch.profile.as_ref() == Some(path)
                     {
@@ -541,7 +588,7 @@ impl Pool {
             let debugger = debug::Debugger::default();
             let browser_has_page = !browser.selected().is_empty();
             *state = Some(Instance {
-                binding,
+                binding: binding.map(Rc::new),
                 control: None,
                 scripts: Default::default(),
                 registration: self.1.as_ref().map(|directory| {
@@ -637,6 +684,8 @@ impl Pool {
                     ))
                     .await?;
                     let receipt = binding.receipt(entry.browser.native()?);
+                    let binding = Rc::new(binding);
+                    slot.publication.replace(Rc::downgrade(&binding));
                     entry.binding = Some(binding);
                     receipt
                 }
@@ -715,7 +764,7 @@ impl Pool {
             let id = entry.browser.id().to_owned();
             drop(state);
             wait.resume().await?;
-            state = slot.lock().await;
+            state = slot.state.lock().await;
             let live = state.as_mut().context("paused browser was closed")?;
             ensure!(live.browser.id() == id, "paused browser was replaced");
             ensure!(!live.human_control(), "browser is under human control");
@@ -734,8 +783,16 @@ impl Pool {
                 action == "close" || entry.attached,
                 "detach is only available on attached browsers"
             );
+            let mut row = entry.describe(&name);
+            if p["closeTabs"] == true {
+                ensure!(
+                    access == Access::Direct && action == "detach" && !entry.human_control(),
+                    "closing extension tabs requires direct CLI control"
+                );
+                let browser = entry.browser.native_mut()?;
+                row["closedTabs"] = json!(Box::pin(browser.close_extension_tabs()).await?);
+            }
             let instance = state.take().unwrap();
-            let mut row = instance.describe(&name);
             instance.browser.close().await?;
             row["closed"] = json!(true);
             return Ok(row);

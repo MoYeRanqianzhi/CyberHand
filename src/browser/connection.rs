@@ -150,7 +150,7 @@ impl super::Pool {
             if config.endpoint.is_none() {
                 let granted = self.0.borrow().iter().any(|((key, _), slot)| {
                     key == &owner.key
-                        && slot.try_lock().is_ok_and(|s| {
+                        && slot.state.try_lock().is_ok_and(|s| {
                             s.as_ref().is_some_and(|i| {
                                 i.browser.is_bound()
                                     && i.binding.as_ref().is_some_and(|b| b.permits(endpoint, p))

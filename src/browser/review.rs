@@ -170,8 +170,8 @@ impl Panels {
         );
         for slot in slots {
             let state = if pinned {
-                slot.lock().await
-            } else if let Ok(s) = slot.try_lock() {
+                slot.state.lock().await
+            } else if let Ok(s) = slot.state.try_lock() {
                 s
             } else {
                 continue;
@@ -320,7 +320,7 @@ impl Mark {
 
 impl Frozen {
     async fn check(&self) -> Result<()> {
-        let guard = self.slot.lock().await;
+        let guard = self.slot.state.lock().await;
         let live = guard.as_ref().context("reviewed session was closed")?;
         ensure!(
             self.label["browserId"] == live.browser.id() && live.browser.connected(),
@@ -587,7 +587,7 @@ impl Site {
                 if key != &self.owner.key {
                     continue;
                 }
-                if let Ok(mut guard) = slot.try_lock()
+                if let Ok(mut guard) = slot.state.try_lock()
                     && let Some(entry) = guard.as_mut()
                     && entry.browser.connected()
                     && self.includes(entry.browser.id())
@@ -615,7 +615,7 @@ impl Site {
             if key != &self.owner.key {
                 continue;
             }
-            let Ok(mut guard) = slot.try_lock() else {
+            let Ok(mut guard) = slot.state.try_lock() else {
                 next = Some(Instant::now() + Duration::from_millis(250));
                 continue;
             };
@@ -647,7 +647,7 @@ impl Site {
             .get(&(self.owner.key.clone(), name.to_owned()))
             .cloned()
             .context("unknown session")?;
-        let mut guard = slot.lock().await;
+        let mut guard = slot.state.lock().await;
         let entry = guard.as_mut().context("session closed")?;
         ensure!(
             id == entry.browser.id() && entry.browser.connected(),

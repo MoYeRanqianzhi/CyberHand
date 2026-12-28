@@ -50,6 +50,23 @@ impl Extension {
     }
 }
 
+impl Browser {
+    /// Close only the tabs currently granted to this extension session.
+    /// Resolve each original tab ID again before closing. Never enumerate
+    /// the user's other tabs or substitute a replacement attachment.
+    pub async fn close_extension_tabs(&mut self) -> Result<usize> {
+        anyhow::ensure!(
+            self.extension().is_some(),
+            "only an extension connection can close its granted tabs"
+        );
+        let tabs = self.tabs();
+        for tab in &tabs {
+            Box::pin(self.close_page(&tab.id)).await?;
+        }
+        Ok(tabs.len())
+    }
+}
+
 /// Parameters shown on the browser's own consent page. The name is a
 /// display hint only. The transport and attachment IDs determine ownership.
 #[derive(Clone, Debug, Default)]
@@ -419,6 +436,9 @@ mod tests {
             .await??;
             assert!(browser.page(Some(&replacement)).is_err());
             manage(&ui, "Disconnect").await?;
+        } else {
+            assert_eq!(browser.close_extension_tabs().await?, 1);
+            assert!(browser.tabs().is_empty());
         }
         browser.close().await?;
         assert!(fixture.connected());

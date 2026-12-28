@@ -35,9 +35,13 @@ pub(crate) const HELP: &str = r##"Examples
   ch browser attach --cdp=extension://chrome
   ch browser connect --preset=lab
   ch browser connect ENDPOINT --browser=firefox
+  ch browser attach --endpoint=ENDPOINT
+  ch browser -s guest attach TITLE
+  ch browser --raw eval "document.title"
   ch browser call '{"action":"snapshot","interactive":true}'
 
-Session      open [URL]  attach  connect [ENDPOINT]  list [--all]  info  get-config  close  detach  close-all
+Session      open [URL]  attach [TITLE]  connect [ENDPOINT]  list [--all]  info  get-config  close
+             detach [--close-tabs]  close-all
 Server       launch-server [--port=0]  server-status  server-close  server-kill
              bind TITLE [--isolated] [--port=0]  unbind  (keep endpoints private)
 Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  show --kill
@@ -48,7 +52,7 @@ Pages        goto URL  go-back  go-forward  reload  title  url  content  set-con
              tab-list  tab-new [URL]  tab-select ID|INDEX  tab-close [ID|INDEX]
              context-new NAME [--reuse] [--options=JSON]  context-close NAME [--release]
              frames  --frame=SELECTOR
-Observation  snapshot [TARGET] [--since=ID]  find TEXT [--regex]  read TARGET
+Observation  snapshot [TARGET] [--since=ID]  find TEXT [--regex] [--max-results=N]  read TARGET
              aria-snapshot [TARGET]  aria-snapshot-json [TARGET]  [--mode=ai] [--boxes] [--depth=N]
              count  all  texts  visible  checked  bounding-box  generate-locator
              normalize-locator TARGET  pick-locator [--timeout=MS]
@@ -110,6 +114,12 @@ pub(crate) struct Args {
     /// Logical browser session, separate for each controller.
     #[arg(short = 's', long)]
     session: Option<String>,
+    /// Print the command result without the session envelope.
+    #[arg(long, conflicts_with = "json")]
+    raw: bool,
+    /// Print the full JSON receipt (the default).
+    #[arg(long)]
+    json: bool,
     /// Verb and positional parameters. Use call - to read a JSON request on stdin.
     #[arg(required = true, trailing_var_arg = true)]
     command: Vec<String>,
@@ -255,9 +265,9 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
         {
             json!(raw.parse::<f64>()?)
         }
-        "index" | "depth" | "limit" | "timeout" | "width" | "height" | "idleTimeout" | "delay"
-        | "after" | "waitMs" | "quality" | "steps" | "ms" | "clickCount" | "status" | "fps"
-        | "duration" | "times" | "port" | "length" | "offset" => {
+        "index" | "depth" | "limit" | "maxResults" | "timeout" | "width" | "height"
+        | "idleTimeout" | "delay" | "after" | "waitMs" | "quality" | "steps" | "ms"
+        | "clickCount" | "status" | "fps" | "duration" | "times" | "port" | "length" | "offset" => {
             json!(raw.parse::<u64>()?)
         }
         "params" | "stateJson" | "headers" | "modifiers" | "arg" | "fields" | "init"
@@ -273,6 +283,7 @@ fn positionals(action: &str) -> &'static [&'static str] {
     match action {
         "open" | "goto" | "tab-new" | "wait-for-url" => &["url"],
         "connect" => &["wsEndpoint"],
+        "attach" => &["binding"],
         "bind" => &["title"],
         "devices" => &["name"],
         "coverage-start" => &["kind"],
@@ -347,7 +358,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
     let keys = positionals(action);
     let mut pos = 0;
     let mut parsing = true;
-    let mut args = words[1..].iter();
+    let mut args = words[1..].iter().peekable();
     let mut files = Vec::new();
     while let Some(word) = args.next() {
         if parsing && word == "--" {
@@ -402,6 +413,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "isLocal"
                     | "background"
                     | "closeTabsOnDisconnect"
+                    | "closeTabs"
                     | "resumeSession"
                     | "mobile"
                     | "all"
@@ -443,6 +455,20 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
             if key == "json" && action != "call" && v.is_none() {
                 continue;
             }
+            // Both --regex PATTERN and --regex=PATTERN use the query slot.
+            // The flag by itself also works after a positional expression.
+            if action == "find"
+                && key == "regex"
+                && let Some(pattern) = v.filter(|s| !matches!(*s, "true" | "false"))
+            {
+                ensure!(
+                    p.get("query").is_none() && p.get("regex").is_none(),
+                    "provide a single search expression"
+                );
+                p["query"] = json!(pattern);
+                p["regex"] = json!(true);
+                continue;
+            }
             let value = if action == "video-show-actions"
                 && matches!(
                     key,
@@ -460,13 +486,21 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 serde_json::from_str(v.context("expected JSON")?)?
             } else if boolean {
                 json!(v.map(str::parse::<bool>).transpose()?.unwrap_or(true))
+            } else if action == "attach"
+                && key == "extension"
+                && v.is_none()
+                && args.peek().is_none_or(|arg| arg.starts_with('-'))
+            {
+                json!("playwright")
             } else if key == "abort" && v.is_none() {
                 json!(true)
             } else {
                 let raw = v
                     .or_else(|| args.next().map(String::as_str))
                     .with_context(|| format!("--{raw} expects a value"))?;
-                if action == "pdf" && matches!(key, "width" | "height") {
+                if key == "modifiers" && !raw.trim_start().starts_with('[') {
+                    json!([raw])
+                } else if action == "pdf" && matches!(key, "width" | "height") {
                     json!(raw)
                 } else if key == "viewport"
                     && !raw.trim_start().starts_with('{')
@@ -481,7 +515,15 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 files.push(value);
                 continue;
             }
-            if matches!(key, "header" | "removeHeader") {
+            if key == "modifiers" {
+                let items = value
+                    .as_array()
+                    .context("expected a modifier name or array")?;
+                if p.get(key).is_none() {
+                    p[key] = json!([])
+                }
+                p[key].as_array_mut().unwrap().extend(items.iter().cloned());
+            } else if matches!(key, "header" | "removeHeader") {
                 if p[key].is_null() {
                     p[key] = json!([]);
                 }
@@ -534,6 +576,28 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
     }
     if p["asFunction"] == true {
         p["function"] = json!(true);
+    }
+    if action == "attach" {
+        ensure!(
+            p.get("cdp").is_none() || p.get("extension").is_none(),
+            "choose --cdp or --extension"
+        );
+    }
+    if action == "attach" && (p.get("endpoint").is_some() || p.get("binding").is_some()) {
+        ensure!(
+            p.get("cdp").is_none()
+                && p.get("extension").is_none()
+                && p.get("wsEndpoint").is_none()
+                && p.get("endpointURL").is_none()
+                && !(p.get("endpoint").is_some() && p.get("binding").is_some()),
+            "choose a single Playwright binding, --endpoint, --cdp or --extension"
+        );
+        // A Playwright endpoint and a CDP address have different
+        // handshakes. Never pass a debugger preset's headers to a server.
+        p["action"] = json!("connect");
+        if let Some(url) = p.as_object_mut().unwrap().remove("endpoint") {
+            p["wsEndpoint"] = url
+        }
     }
     if p["extension"] == "chrome" || p["extension"] == "msedge" {
         p["browser"] = p["extension"].take();
@@ -784,6 +848,16 @@ pub(crate) fn deliver(
     action: &str,
     base64: bool,
 ) -> Result<()> {
+    publish_result(out, path, action, base64, false)
+}
+
+fn publish_result(
+    out: &mut Value,
+    path: Option<&Path>,
+    action: &str,
+    base64: bool,
+    auto: bool,
+) -> Result<()> {
     let original = if action == "har-stop" {
         out["result"]
             .as_object_mut()
@@ -813,7 +887,8 @@ pub(crate) fn deliver(
     } else {
         None
     };
-    if path.is_none()
+    if !auto
+        && path.is_none()
         && (data.is_none() || base64)
         && !matches!(action, "state-save" | "har-stop" | "har-save")
     {
@@ -823,6 +898,10 @@ pub(crate) fn deliver(
         "text/javascript".to_owned()
     } else if action == "aria-snapshot" {
         "application/yaml".to_owned()
+    } else if !artifact && out["result"].is_string() {
+        "text/plain".to_owned()
+    } else if !artifact {
+        "application/json".to_owned()
     } else {
         out["result"]["mime"]
             .as_str()
@@ -840,6 +919,7 @@ pub(crate) fn deliver(
         "application/json" => ".json",
         "application/yaml" => ".yml",
         "text/javascript" => ".js",
+        "text/plain" => ".txt",
         _ => ".bin",
     };
     let bytes = if let Some(data) = data {
@@ -930,7 +1010,22 @@ impl Args {
         {
             p["session"] = json!(name);
         }
+        if p.get("session").is_none()
+            && let Some(name) = p.get("binding")
+        {
+            p["session"] = name.clone();
+        }
         let action = p["action"].as_str().unwrap().to_owned();
+        // The result type of an evaluation is unknown until it finishes.
+        // Keep the automatic name local, away from browser-supplied values.
+        let auto = p["filename"] == "<auto>"
+            && matches!(
+                action.as_str(),
+                "snapshot" | "find" | "eval" | "aria-snapshot" | "aria-snapshot-json"
+            );
+        if auto {
+            p.as_object_mut().unwrap().remove("filename");
+        }
         if action == "extension" {
             let path = std::path::absolute(
                 p["directory"]
@@ -982,7 +1077,8 @@ impl Args {
         };
         let owner = Controller::cli(self.controller.as_deref())?;
         let base64 = p["base64"] == true;
-        let raw = p["raw"] == true;
+        let raw = self.raw || p["raw"] == true;
+        ensure!(!raw || !self.json, "choose --raw or --json");
         let mut out = if action == "devices" {
             super::profile::device_info(&p)?
         } else if action == "run-code" {
@@ -1040,7 +1136,7 @@ impl Args {
         {
             attachments(&mut out, path, resources.as_deref())?;
         }
-        deliver(&mut out, path.as_deref(), &action, base64)?;
+        publish_result(&mut out, path.as_deref(), &action, base64, auto)?;
         if action.starts_with("credentials-") {
             super::redact_fixtures(&mut out["result"]);
         }

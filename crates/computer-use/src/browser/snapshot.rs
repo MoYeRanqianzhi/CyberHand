@@ -19,6 +19,9 @@ pub struct SnapshotOptions {
     pub query: Option<String>,
     pub regex: bool,
     pub context: Option<usize>,
+    /// Maximum number of search hits, before adding nearby rows and their ancestors.
+    pub max_results: Option<usize>,
+    /// Independent cap on the size of the final result.
     pub limit: Option<usize>,
     pub since: Option<String>,
 }
@@ -197,6 +200,11 @@ pub(super) fn interactive(role: &str, states: &Value) -> bool {
 impl SnapshotOptions {
     pub(super) fn pattern(&self) -> Result<Option<regex::Regex>> {
         let re = if let Some(query) = &self.query {
+            ensure!(!query.is_empty(), "provide non-empty search text or regex");
+            ensure!(
+                self.max_results != Some(0),
+                "maxResults must be a positive integer"
+            );
             let (expression, case) = if !self.regex {
                 (regex::escape(query), true)
             } else if let Some((body, flags)) =
@@ -230,12 +238,28 @@ impl SnapshotOptions {
         if let Some(re) = re {
             let radius = self.context.unwrap_or(3).min(128);
             let mut keep = vec![false; rows.len()];
+            let mut remaining = self.max_results.unwrap_or(usize::MAX);
             for (i, row) in rows.iter().enumerate() {
                 if re.is_match(&row.name)
                     || re.is_match(&row.role)
                     || row.value.as_str().is_some_and(|v| re.is_match(v))
                 {
+                    if remaining == 0 {
+                        truncated = true;
+                        break;
+                    }
+                    remaining -= 1;
                     keep[i.saturating_sub(radius)..(i + radius + 1).min(rows.len())].fill(true);
+                }
+            }
+            // A flattened tree is in preorder. Walk backwards to include
+            // the ancestors of every snippet without rescanning the tree
+            // from its root for each match.
+            let mut depth = 0;
+            for (row, visible) in rows.iter().zip(&mut keep).rev() {
+                if *visible || row.depth < depth {
+                    *visible = true;
+                    depth = row.depth;
                 }
             }
             rows = rows
