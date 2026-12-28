@@ -35,7 +35,7 @@ struct Hook {
 
 impl Hook {
     fn new(options: &Options, path: &Path, setup: bool) -> Result<Self> {
-        let program = source::module(&options.root, path)?;
+        let program = source::module(&options.root, path, options.tsconfig.as_deref())?;
         let script = program.script(json!({"config":options.config,"setup":setup}), INVOKE)?;
         Ok(Self {
             path: path.to_owned(),

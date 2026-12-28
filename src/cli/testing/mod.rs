@@ -7,6 +7,7 @@ mod global;
 mod inline;
 mod report;
 mod source;
+mod tsconfig;
 mod worker;
 
 use crate::script::Event;
@@ -22,6 +23,9 @@ pub(super) struct Args {
     /// Test directory or JS, TS, JSON or JSONC configuration file.
     #[arg(short, long)]
     config: Option<PathBuf>,
+    /// Use one tsconfig for configuration, hooks and all test imports.
+    #[arg(long)]
+    tsconfig: Option<PathBuf>,
     /// Restrict execution to projects. Wildcards are accepted.
     #[arg(long,num_args=1..)]
     project: Vec<String>,

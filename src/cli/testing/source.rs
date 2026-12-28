@@ -1,7 +1,7 @@
 //! Link test modules before entering the interpreter. Only the embedded
-//! APIs and explicit relative files under the configuration root exist.
+//! APIs and project files under the configuration root exist.
 //! Neither a package manager nor a host module loader runs user code.
-use super::inline::Literal;
+use super::{inline::Literal, tsconfig::Resolver};
 use crate::{
     agent::files,
     script::{SOURCE_BYTES, Script, Source},
@@ -55,7 +55,7 @@ const API: [&str; 12] = [
 /// Resolve '..' lexically from the importing file. Check the entire
 /// resulting path, including parent links and Windows junctions, before
 /// probing a candidate. A .js specifier can name a TypeScript source.
-pub(super) fn resolve(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
+pub(super) fn local(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
     ensure!(
         !name.contains([':', '\\', '\0']) && !name.starts_with('/'),
         "invalid test module {name}"
@@ -77,6 +77,17 @@ pub(super) fn resolve(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
             }
         }
     }
+    Ok(path)
+}
+
+pub(super) fn resolve(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
+    find(root, dir, name)?.with_context(|| format!("cannot resolve test module {name}"))
+}
+
+// A missing candidate lets the next alias or file extension match.
+// Invalid paths and access errors must never be treated as a miss.
+pub(super) fn find(root: &Path, dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let path = local(root, dir, name)?;
     let mut candidates = vec![];
     if let Some(ext) = path
         .extension()
@@ -99,41 +110,48 @@ pub(super) fn resolve(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
         }
         candidates.extend(EXTENSIONS.map(|ext| path.join("index").with_extension(ext)));
     }
-    'candidate: for candidate in candidates {
-        let mut full = root.to_owned();
-        for part in candidate.strip_prefix(root)? {
-            full.push(part);
-            let meta = match full.symlink_metadata() {
-                Ok(meta) => meta,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    continue 'candidate;
-                }
-                Err(e) => return Err(e.into()),
-            };
-            ensure!(!meta.is_symlink(), "links are not allowed in test modules");
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                ensure!(
-                    meta.file_attributes()
-                        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-                        == 0,
-                    "reparse points are not allowed in test modules"
-                );
-            }
-        }
-        if full.is_file() {
-            let target = full.canonicalize()?;
-            ensure!(target.starts_with(root), "test module outside workspace");
-            return Ok(target);
+    for candidate in candidates {
+        if let Some(file) = existing(root, &candidate)? {
+            return Ok(Some(file));
         }
     }
-    bail!("cannot resolve test module {name}")
+    Ok(None)
+}
+
+pub(super) fn existing(root: &Path, candidate: &Path) -> Result<Option<PathBuf>> {
+    let mut full = root.to_owned();
+    for part in candidate.strip_prefix(root)? {
+        full.push(part);
+        let meta = match full.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(!meta.is_symlink(), "links are not allowed in test modules");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                meta.file_attributes()
+                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                    == 0,
+                "reparse points are not allowed in test modules"
+            );
+        }
+    }
+    if full.is_file() {
+        let target = full.canonicalize()?;
+        ensure!(target.starts_with(root), "test module outside workspace");
+        return Ok(Some(target));
+    }
+    Ok(None)
 }
 
 /// Keep the exact source graph collected for each worker. Test selection
@@ -248,8 +266,8 @@ struct Unit {
 impl Unit {
     fn import(
         &mut self,
-        root: &Path,
-        dir: &Path,
+        resolver: &mut Resolver<'_>,
+        file: &Path,
         paths: &mut Vec<PathBuf>,
         name: Option<&str>,
     ) -> Result<Import> {
@@ -258,8 +276,8 @@ impl Unit {
             "@playwright/test" | "playwright/test" | "cyberhand/test" | "playwright" => {
                 Ok(Import::Builtin(name == "playwright"))
             }
-            _ if name.starts_with("./") || name.starts_with("../") => {
-                let path = resolve(root, dir, name)?;
+            _ => {
+                let path = resolver.resolve(file, name)?;
                 let index = paths.iter().position(|p| p == &path).unwrap_or_else(|| {
                     paths.push(path);
                     paths.len() - 1
@@ -270,9 +288,6 @@ impl Unit {
                 }
                 Ok(Import::File(index))
             }
-            _ => bail!(
-                "unsupported test module {name}. Use a relative file or the built-in browser API"
-            ),
         }
     }
 
@@ -324,7 +339,12 @@ fn rewrite(source: &mut Source, mut edits: Vec<(Span, String)>) -> Result<String
     Ok(body)
 }
 
-fn parse(root: &Path, path: &Path, paths: &mut Vec<PathBuf>, source: &mut Source) -> Result<Unit> {
+fn parse(
+    resolver: &mut Resolver<'_>,
+    path: &Path,
+    paths: &mut Vec<PathBuf>,
+    source: &mut Source,
+) -> Result<Unit> {
     let arena = Allocator::default();
     let kind = SourceType::from_path(path)?.with_module(true);
     let parsed = Parser::new(&arena, &source.text, kind).parse();
@@ -339,7 +359,7 @@ fn parse(root: &Path, path: &Path, paths: &mut Vec<PathBuf>, source: &mut Source
         bail!("{error}")
     }
     let semantic = result.semantic;
-    let dir = path.parent().context("missing module directory")?;
+
     let mut unit = Unit {
         literals: semantic
             .nodes()
@@ -357,7 +377,7 @@ fn parse(root: &Path, path: &Path, paths: &mut Vec<PathBuf>, source: &mut Source
         let mut replacement = String::new();
         match stmt {
             Statement::ImportDeclaration(item) if !item.import_kind.is_type() => {
-                let module = unit.import(root, dir, paths, item.source.value.as_str())?;
+                let module = unit.import(resolver, path, paths, item.source.value.as_str())?;
                 for spec in item.specifiers.iter().flatten() {
                     let expr = match spec {
                         Specifier::ImportSpecifier(s) if s.import_kind.is_type() => continue,
@@ -447,7 +467,7 @@ fn parse(root: &Path, path: &Path, paths: &mut Vec<PathBuf>, source: &mut Source
                 }
             }
             Statement::ExportFromDeclaration(item) if !item.export_kind.is_type() => {
-                let module = unit.import(root, dir, paths, item.source.value.as_str())?;
+                let module = unit.import(resolver, path, paths, item.source.value.as_str())?;
                 for spec in &item.specifiers {
                     if !spec.export_kind.is_type() {
                         let expr = module.get(spec.local.name().as_str(), &mut unit)?;
@@ -456,7 +476,7 @@ fn parse(root: &Path, path: &Path, paths: &mut Vec<PathBuf>, source: &mut Source
                 }
             }
             Statement::ExportAllDeclaration(item) if !item.export_kind.is_type() => {
-                let module = unit.import(root, dir, paths, item.source.value.as_str())?;
+                let module = unit.import(resolver, path, paths, item.source.value.as_str())?;
                 if let Some(name) = &item.exported {
                     unit.export(name.name().as_str(), module.namespace())?;
                 } else if let Import::File(i) = module {
@@ -519,7 +539,8 @@ fn exports(units: &[Unit], index: usize) -> Result<BTreeMap<String, String>> {
     Ok(fields)
 }
 
-pub(super) fn module(root: &Path, path: &Path) -> Result<Program> {
+pub(super) fn module(root: &Path, path: &Path, tsconfig: Option<&Path>) -> Result<Program> {
+    let mut resolver = Resolver::new(root, tsconfig)?;
     let mut paths = vec![path.to_owned()];
     let mut units = vec![];
     let mut sources = vec![];
@@ -536,7 +557,7 @@ pub(super) fn module(root: &Path, path: &Path) -> Result<Program> {
             columns: vec![],
         };
         units.push(
-            parse(root, &path, &mut paths, &mut source)
+            parse(&mut resolver, &path, &mut paths, &mut source)
                 .with_context(|| format!("linking {}", path.display()))?,
         );
         sources.push(source);

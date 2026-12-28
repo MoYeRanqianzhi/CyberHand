@@ -1,6 +1,6 @@
 //! Resolve file, project and command-line defaults once. Worker options
 //! are data. Launch authority remains with the host's browser presets.
-use super::{Args, collect, source};
+use super::{Args, collect, source, tsconfig};
 use crate::agent::browser::SnapshotUpdate;
 use anyhow::{Context, Result, bail, ensure};
 use globset::GlobBuilder;
@@ -13,6 +13,7 @@ use std::{
 pub(super) struct Options {
     pub home: PathBuf,
     pub root: PathBuf,
+    pub tsconfig: Option<PathBuf>,
     pub config: Value,
     pub projects: Vec<Project>,
     pub setup: Vec<PathBuf>,
@@ -71,7 +72,7 @@ fn file(args: &Args) -> Result<(PathBuf, Option<PathBuf>)> {
     Ok((location, None))
 }
 
-async fn read(path: &Path) -> Result<Value> {
+async fn read(path: &Path, tsconfig: Option<&Path>) -> Result<Value> {
     if matches!(
         path.extension().and_then(|s| s.to_str()),
         Some("json" | "jsonc")
@@ -81,7 +82,11 @@ async fn read(path: &Path) -> Result<Value> {
         crate::config::strip_jsonc(&mut bytes)?;
         Ok(serde_json::from_slice(&bytes)?)
     } else {
-        collect(&source::module(path.parent().unwrap(), path)?, true).await
+        collect(
+            &source::module(path.parent().unwrap(), path, tsconfig)?,
+            true,
+        )
+        .await
     }
 }
 
@@ -202,13 +207,31 @@ fn hooks(config: &mut Value, root: &Path, name: &str) -> Result<Vec<PathBuf>> {
 impl Options {
     pub async fn load(args: &Args, home: PathBuf) -> Result<Self> {
         let (root, path) = file(args)?;
+        // Only a command-line override is known while evaluating the
+        // configuration itself. Its own tsconfig setting applies later.
+        let mut tsconfig = args
+            .tsconfig
+            .as_ref()
+            .map(|path| tsconfig::explicit(&root, &std::path::absolute(path)?))
+            .transpose()?;
         let mut config = match &path {
-            Some(path) => read(path)
+            Some(path) => read(path, tsconfig.as_deref())
                 .await
                 .with_context(|| format!("reading {}", path.display()))?,
             None => json!({}),
         };
         ensure!(config.is_object(), "expected a test configuration object");
+        if tsconfig.is_none()
+            && let Some(file) = config.get("tsconfig")
+        {
+            tsconfig = Some(tsconfig::explicit(
+                &root,
+                Path::new(file.as_str().context("expected a tsconfig path")?),
+            )?);
+        }
+        if let Some(file) = &tsconfig {
+            config["tsconfig"] = json!(file);
+        }
         let update_snapshots = match args.update_snapshots {
             Some(mode) => mode,
             None => config
@@ -442,6 +465,7 @@ impl Options {
         Ok(Self {
             home,
             root,
+            tsconfig,
             config,
             projects,
             setup,

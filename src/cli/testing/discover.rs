@@ -370,7 +370,7 @@ pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
             }
             let relative = slash(path.strip_prefix(&project.directory)?);
             if !cache.contains_key(&path) {
-                let code = source::module(&options.root, &path)?;
+                let code = source::module(&options.root, &path, options.tsconfig.as_deref())?;
                 let value = collect(&code, false)
                     .await
                     .with_context(|| format!("collecting {relative}"))?;

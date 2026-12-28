@@ -154,6 +154,39 @@ test('module',async({fruit})=>{
     assert "unsupported test module" in run("modules", "--list", fail=True)["error"]
     print("Project-local modules, live bindings, re-exports and source locations passed.")
 
+    write("aliases/config/base.json", """{
+        // Relative to this file, even when inherited in the project root.
+        "compilerOptions":{"paths":{"@lib/*":["../bad/*"],"@lib/pages/*":["../absent/*","../shared/*"],
+            "@lib/pages/exact":["../exact.ts"],},}
+    }""")
+    write("aliases/tsconfig.json", """{"extends":"./config/base","references":[{"path":"./extra"}]}""")
+    write("aliases/extra/tsconfig.json", '{"compilerOptions":{"baseUrl":"./src"}}')
+    write("aliases/extra/src/shapes/index.ts", "export const circle=3")
+    write("aliases/shared/item.ts", "export default 1")
+    write("aliases/exact.ts", "export default 2")
+    write("aliases/ts/paths.spec.ts", """import item from '@lib/pages/item.js'
+import exact from '@lib/pages/exact'
+import {circle} from 'shapes'
+test('aliases',()=>expect([item,exact,circle]).toEqual([1,2,3]))
+""")
+    write("aliases/js/jsconfig.json", '{"compilerOptions":{"paths":{"@item":["../shared/item"]}}}')
+    write("aliases/js/paths.spec.js", "import x from '@item';test('jsconfig',()=>expect(x).toBe(1))")
+    assert run("aliases")["expected"] == 2
+    write("aliases/custom.json", """{"compilerOptions":{"allowJs":true,"baseUrl":".",
+        "paths":{"@item":["exact"],"@config":["settings"]}}}""")
+    write("aliases/settings.ts", "export const folder='./js'")
+    write("aliases/playwright.config.ts", "import {folder} from '@config';export default {testDir:folder}")
+    write("aliases/js/paths.spec.js", "import x from '@item';test('override',()=>expect(x).toBe(2))")
+    assert run("aliases", "--tsconfig", "custom.json")["expected"] == 1
+    write("aliases/playwright.config.ts", "export default {testDir:'./js',tsconfig:'custom.json',globalSetup:'./setup'}")
+    write("aliases/setup.ts", "import x from '@item';export default ()=>{if(x!==2)throw Error('setup alias')}")
+    assert run("aliases")["expected"] == 1
+    write("aliases/custom.json", '{"compilerOptions":{"allowJs":true,"paths":{"@item":["../outside"]}}}')
+    assert "outside workspace" in run("aliases", "--list", fail=True)["error"]
+    write("aliases/custom.json", '{"extends":"./custom"}')
+    assert "circular tsconfig" in run("aliases", "--list", fail=True)["error"]
+    print("Local tsconfig mappings, references, inherited paths, overrides and boundaries passed.")
+
     write("rerun/example.test.js", """import {test,expect} from 'cyberhand/test'
 test.describe.serial('serial',()=>{
     let count=0
