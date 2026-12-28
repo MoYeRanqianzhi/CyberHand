@@ -717,6 +717,9 @@ impl Options {
                 .map(|v| json!([v.name, v.settings]))
                 .collect(),
         );
+        if !merging {
+            super::git_info::capture(&root, &mut config, &environment, args.allow_git_info)?;
+        }
         Ok(Self {
             home,
             ui: None,

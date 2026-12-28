@@ -622,6 +622,10 @@ ch browser --controller review -s "$session" resume
 
 在 Git 工作区内，`--only-changed` 选择相对 `HEAD` 有变化的用例文件，以及直接或间接导入变动模块的用例文件。比较包括已暂存、未暂存和未被忽略的新文件。也可以指定本地提交、分支或标签。命令只读取本地仓库，无需另装 Git。没有受影响的用例时返回成功。通过筛选的项目仍会运行需要的准备和清理项目，除非指定 `--no-deps`。
 
+在可信项目中，配置 `captureGitInfo: {commit: true, diff: true}` 并运行 `ch test --allow-git-info`。同一开关也适用于 `run-test-mcp-server`。没有该授权时不会自动采集。开启后，钩子、用例、JSON 和 blob 报告可读取 `config.metadata.gitCommit` 和 `gitDiff`。其中可能包含姓名、邮箱、提交正文和未提交的源码，分享前请检查。合并分片沿用原报告的元数据。
+
+本机优先记录配置目录内已跟踪文件的未暂存改动。没有此类改动时，与 HEAD 的第一个父提交比较。补丁最多 100000 字节，必要时按解释器参数的剩余空间缩短。在 GitHub Actions、GitLab CI 或 Jenkins 中，用 `--test-env NAME` 逐项提供所需变量。启用采集并识别到 CI 后，默认记录提交和 `metadata.ci`，可用 `commit: false` 或 `diff: false` 分别关闭提交或差异。CI 只比较本地可用的合并请求基准和 HEAD，不联网补取提交。GitHub 事件文件须位于配置目录内。
+
 用 `--reporter=perfetto` 生成 Perfetto 可读取的 `perfetto.json`，查看 Worker 并行时间线、重试、嵌套步骤和全局错误。支持合并分片，同一时间段复用相同并行编号的用例会分配到不同轨道。
 
 对[使用 Istanbul 插桩的应用](#应用插桩覆盖率)，在配置中指定 `use: {trace: {mode: "on", coverage: true}}` 和 `reporter: [["coverage", {outputDir: "coverage"}]]`。运行器会跟踪测试中通过 `browser` 夹具创建的额外上下文，包括用例主动关闭的上下文。使用 `retain-on-failure` 时，只统计保留的追踪。也可以执行 `ch merge-reports --reporter=coverage blob-report` 汇总多个分片。

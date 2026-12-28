@@ -521,6 +521,73 @@ test('aliases',()=>expect([item,exact,circle]).toEqual([1,2,3]))
         assert run("changed/app", "--list", "--only-changed", "--shard=2/2")["total"] == 0
         print("Working tree, staged fixture, ignored file and historical revision selection passed.")
 
+        # Reports can be shared outside the checkout. Both the Git
+        # grant and the configuration root constrain what is recorded.
+        folder = "changed/meta"
+        write("changed/outside.txt", "initial\n")
+        write(folder + "/tracked.txt", "first\n")
+        git("add", "--", "outside.txt", "meta")
+        git("commit", "--quiet", "-m", "metadata base")
+        parent = git("rev-parse", "HEAD")
+        write("changed/outside.txt", "excluded outside commit\n")
+        write(folder + "/tracked.txt", "second\n")
+        git("add", "--", "outside.txt", "meta")
+        git("commit", "--quiet", "-m", "metadata head", "-m", "additional detail")
+        head = git("rev-parse", "HEAD")
+        write(folder + "/playwright.config.ts", """export default {
+            captureGitInfo:{commit:true,diff:true},metadata:{marker:42},
+            globalSetup:'./hook.js',reporter:['json']}""")
+        write(folder + "/hook.js", """export default config=>{
+            process.env.CAPTURED=String(config.metadata.gitDiff?.length)
+        }""")
+        write(folder + "/git.spec.js", """test('config',({},info)=>{
+            expect(String(info.config.metadata.gitDiff?.length)).toBe(process.env.CAPTURED)
+            expect(info.config.metadata.marker).toBe(42)
+        })""")
+
+        def metadata(*args):
+            result = run(folder, *args)
+            return json.loads(Path(result["reports"]["json"]).read_bytes())["config"]["metadata"]
+
+        assert metadata() == {"marker": 42}
+        grant = "--allow-git-info"
+        published = metadata(grant, "--add-reporter=blob")
+        commit = published["gitCommit"]
+        assert commit["hash"] == head and head.startswith(commit["shortHash"])
+        assert commit["subject"] == "metadata head" and "additional detail" in commit["body"]
+        assert commit["author"]["email"] == "test@example.invalid"
+        assert commit["committer"]["time"] == int(git("log", "-1", "--format=%ct")) * 1000
+        assert "+second" in published["gitDiff"] and "outside" not in published["gitDiff"]
+        merge_result = subprocess.run([exe, "merge-reports", "--reporter=json", "blob-report"],
+                                      cwd=root / folder, env=env, capture_output=True, check=True, timeout=30)
+        merged = json.loads(merge_result.stdout)["reports"]["json"]
+        assert json.loads(Path(merged).read_bytes())["config"]["metadata"] == published
+        write("changed/outside.txt", "excluded outside dirty\n")
+        write(folder + "/tracked.txt", "third\n" + '"\\' * 60000)
+        patch = metadata(grant)["gitDiff"]
+        assert "+third" in patch and "outside" not in patch and 10000 < len(patch) < 100000
+
+        write(folder + "/playwright.config.ts",
+              "export default {metadata:{marker:42},globalSetup:'./hook.js',reporter:['json']}")
+        github = {"GITHUB_ACTIONS": "true", "GITHUB_SHA": head, "GITHUB_SERVER_URL": "https://example.invalid",
+                  "GITHUB_REPOSITORY": "team/app", "GITHUB_RUN_ID": "5", "GITHUB_EVENT_PATH": "event.json"}
+        env.update(github)
+        flags = ["--test-env=" + name for name in github]
+        write(folder + "/event.json", json.dumps({"pull_request": {"number": 7, "title": "Review",
+                                                                    "base": {"sha": parent}}}))
+        pr = metadata(grant, *flags)
+        assert pr["ci"]["prHref"].endswith("/pull/7") and pr["ci"]["prBaseHash"] == parent
+        assert pr["gitCommit"] == commit and pr["gitDiff"] == published["gitDiff"]
+        write(folder + "/event.json", "[]")
+        no_base = metadata(grant, *flags)
+        assert "gitDiff" not in no_base and "prTitle" not in no_base["ci"]
+        write(folder + "/event.json", json.dumps({"pull_request": {"number": 8, "base": {"sha": "0"*40}}}))
+        assert "gitDiff" not in metadata(grant, *flags)
+        write(folder + "/playwright.config.ts", """export default {captureGitInfo:{commit:false,diff:false},
+            metadata:{marker:42,ci:{custom:true}},globalSetup:'./hook.js',reporter:['json']}""")
+        assert metadata(grant, *flags) == {"marker": 42, "ci": {"custom": True}}
+        print("Scoped Git history, bounded patches, CI metadata and offline merge passed.")
+
     # The same resource can be requested by several projects. A group
     # waiting for a resource must leave capacity for an unrelated one.
     write("tagged/playwright.config.ts","""import {defineConfig} from '@playwright/test'

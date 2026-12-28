@@ -549,15 +549,8 @@ impl Project {
 // revision. Limit Git's walk to this configuration directory, including
 // untracked files while keeping ignored build outputs out of the diff.
 fn changed(root: &Path, revision: &str) -> Result<BTreeSet<PathBuf>> {
-    let repository =
-        git2::Repository::discover(root).context("--only-changed requires a Git working tree")?;
-    let workdir = repository
-        .workdir()
-        .context("expected a Git working tree")?
-        .canonicalize()?;
-    let prefix = root
-        .strip_prefix(&workdir)
-        .context("test directory outside Git working tree")?;
+    let (repository, prefix) =
+        super::git_info::worktree(root).context("--only-changed requires a Git working tree")?;
     let commit = repository
         .revparse_single(revision)
         .and_then(|object| object.peel_to_commit())
@@ -575,13 +568,13 @@ fn changed(root: &Path, revision: &str) -> Result<BTreeSet<PathBuf>> {
         .skip_binary_check(true)
         .disable_pathspec_match(true);
     if !prefix.as_os_str().is_empty() {
-        options.pathspec(prefix)?;
+        options.pathspec(&prefix)?;
     }
     let diff = repository.diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))?;
     let mut files = BTreeSet::new();
     for delta in diff.deltas() {
         if let Some(path) = delta.new_file().path()
-            && let Ok(relative) = path.strip_prefix(prefix)
+            && let Ok(relative) = path.strip_prefix(&prefix)
         {
             files.insert(root.join(relative));
         }

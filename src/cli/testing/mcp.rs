@@ -40,6 +40,9 @@ pub(in crate::cli) struct Flags {
     /// Allow this trusted configuration to start webServer shell commands.
     #[arg(long)]
     allow_web_server: bool,
+    /// Allow test reports and hooks to receive local Git author and patch data.
+    #[arg(long)]
+    allow_git_info: bool,
     /// Explicitly expose one named variable to the project's tests.
     #[arg(long, value_name = "NAME")]
     test_env: Vec<String>,
@@ -226,6 +229,7 @@ impl Service {
             config: self.flags.config.clone(),
             preset: self.flags.preset.clone(),
             allow_web_server: self.flags.allow_web_server,
+            allow_git_info: self.flags.allow_git_info,
             test_env: self.flags.test_env.clone(),
             // A peer may invoke tests, never enable a reporter or request
             // an update to the project's tracked snapshot baselines.

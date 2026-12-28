@@ -5,6 +5,7 @@ mod blob;
 mod config;
 mod coverage;
 mod discover;
+mod git_info;
 mod global;
 pub(in crate::cli) mod init;
 mod inline;
@@ -143,6 +144,9 @@ pub(super) struct Args {
     /// Allow this trusted test configuration to start webServer shell commands.
     #[arg(long)]
     allow_web_server: bool,
+    /// Allow test reports and hooks to receive local Git author and patch data.
+    #[arg(long)]
+    allow_git_info: bool,
     /// Expose this named host variable to the test interpreters. Repeat for more.
     #[arg(long, value_name = "NAME")]
     test_env: Vec<String>,

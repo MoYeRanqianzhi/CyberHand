@@ -52,6 +52,7 @@ fn time(value: &Value) -> Result<u64> {
 struct Merged {
     tests: Vec<Value>,
     projects: BTreeMap<String, Value>,
+    metadata: serde_json::Map<String, Value>,
     errors: Vec<Value>,
     ids: BTreeSet<String>,
     first: Option<u64>,
@@ -237,6 +238,25 @@ impl Shard {
                     .workers
                     .saturating_add(config["workers"].as_u64().unwrap_or(1) as usize);
                 merged.flaky |= config["failOnFlakyTests"] == true;
+                // Metadata travels with the run that produced the archive.
+                // Never resolve a repository or follow paths from a shard.
+                if let Some(metadata) = config["metadata"].as_object() {
+                    for (name, value) in metadata {
+                        let merged_value = if name == "actualWorkers" {
+                            json!(
+                                merged
+                                    .metadata
+                                    .get(name)
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                                    .saturating_add(value.as_u64().unwrap_or(0))
+                            )
+                        } else {
+                            value.clone()
+                        };
+                        merged.metadata.insert(name.clone(), merged_value);
+                    }
+                }
             }
             "onProject" => {
                 let project = &p["project"];
@@ -544,6 +564,12 @@ impl Args {
         let start = results.first.context("missing report start time")?;
         options.fail_flaky |= results.flaky;
         options.workers = results.workers;
+        let metadata = options.config["metadata"]
+            .as_object_mut()
+            .context("expected a metadata object")?;
+        for (name, value) in results.metadata {
+            metadata.entry(name).or_insert(value);
+        }
         let mut data = report::summary(
             &options,
             results.tests,
