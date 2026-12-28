@@ -114,7 +114,13 @@ impl PlaywrightBrowser {
         let guid = self
             .rpc
             .state(|s| s.guid(id, "Artifact").map(String::from))?;
-        let response = self.rpc.call(&guid, "stream", json!({}), limit).await?;
+        // A save holds the remote artifact until the whole stream is
+        // consumed. A plain stream can lose its backing file as soon
+        // as the browser context closes. Never send a local path.
+        let response = self
+            .rpc
+            .call(&guid, "saveAsStream", json!({}), limit)
+            .await?;
         let stream = self.rpc.state(|s| -> Result<_> {
             let item = s.target(&response, "stream", "Stream")?;
             ensure!(

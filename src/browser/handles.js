@@ -97,7 +97,10 @@ function __chHandles() {
                 },
                 evaluate(fn,arg,options){alive();return evaluate(fn,arg,{handle:row.id},options)},
                 evaluateHandle(fn,arg,options){alive();return evaluate(fn,arg,{handle:row.id,remote:true},options)},
-                getProperty:name=>obj.evaluateHandle((value,key)=>value[key],name),
+                async getProperty(name){
+                    alive()
+                    return handle(await run("handle-property",{handle:row.id,name}))
+                },
                 async getProperties(){
                     alive()
                     const entries=await run("handle-properties",{handle:row.id})
@@ -108,7 +111,7 @@ function __chHandles() {
                     if(row.type==="undefined")return undefined
                     if(row.type==="number" && typeof row.preview==="string")return Number(row.preview)
                     if(row.type==="bigint")return BigInt(row.preview.slice(0,-1))
-                    return obj.evaluate(v=>v)
+                    return decode(await run("handle-json",{handle:row.id}))
                 },
                 toString:()=>row.element?"JSHandle@node":row.preview==null?"JSHandle@"+row.type:"JSHandle:"+row.preview
             })

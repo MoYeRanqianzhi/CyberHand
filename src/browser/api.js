@@ -183,7 +183,7 @@ function __browserAPI(host,delay=__chDelay) {
                 options._callbacks=true
                 options._debugger=true
             }
-            if(action==="handle-eval" || action==="handle-wait" || action==="pick-locator" || signal)options._cooperative=true
+            if(["handle-eval","handle-wait","handle-property","handle-json","pick-locator"].includes(action) || signal)options._cooperative=true
             if(action.startsWith("handle-"))usedHandles=true
             if(usedHandles)options._handles=true
             if(handlers.size || options._dialogs || action==="cdp-send" || action==="pick-locator" || signal)options._callbacks=true
@@ -653,7 +653,7 @@ function __browserAPI(host,delay=__chDelay) {
                 checkSignal(signal)
                 // Suspending an operation preserves the browser's
                 // original call stack while JavaScript answers a prompt.
-                if(["handle-eval","handle-wait","eval","goto","reload","go-back","go-forward","click","dblclick",
+                if(["handle-eval","handle-wait","handle-property","handle-json","eval","goto","reload","go-back","go-forward","click","dblclick",
                     "tap","press","keydown","keyup","type","fill","select","set-content","dispatch-event","wait-for-timeout",
                     "mousemove","mousedown","mouseup","mousewheel","insert-text","check","uncheck","hover","focus","drag",
                     "wait-for-load-state","wait-for-url","webmcp-call"].includes(action))p._dialogs=true

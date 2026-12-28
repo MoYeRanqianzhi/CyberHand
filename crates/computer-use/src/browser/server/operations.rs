@@ -517,16 +517,11 @@ pub(super) fn prepare(
         }
         ("ElementHandle" | "JSHandle", "dispose") => "handle-dispose",
         ("ElementHandle" | "JSHandle", "getPropertyList") => "handle-properties",
-        ("ElementHandle" | "JSHandle", "getProperty" | "jsonValue") => {
-            out["remote"] = json!(method == "getProperty");
-            out["code"] = json!("(obj,key)=>key===undefined?obj:obj[key]");
-            out["arg"] = if method == "getProperty" {
-                json!(["value", text(p, "name")?])
-            } else {
-                json!(["undefined"])
-            };
-            "handle-eval"
+        ("ElementHandle" | "JSHandle", "getProperty") => {
+            out["name"] = json!(text(p, "name")?);
+            "handle-property"
         }
+        ("ElementHandle" | "JSHandle", "jsonValue") => "handle-json",
         (
             "Frame" | "ElementHandle" | "JSHandle" | "Worker",
             "evaluateExpression"

@@ -216,6 +216,23 @@ impl Page<'_> {
 
     pub(super) async fn handle(&self, action: &str, p: &Value) -> Result<Value> {
         let run = self.run.context("handles require a running script")?;
+        // Keep property names in the encoded argument graph. Both
+        // protocol clients and embedded scripts use the same object
+        // ownership checks, world selection and result serializer.
+        let operation;
+        let (action, p) = if matches!(action, "handle-property" | "handle-json") {
+            let property = action == "handle-property";
+            let arg = if property {
+                json!(["value", text(p, "name")?])
+            } else {
+                json!(["undefined"])
+            };
+            operation = json!({"code":"(obj,key)=>key===undefined?obj:obj[key]",
+                "handle":text(p,"handle")?,"arg":arg,"remote":property});
+            ("handle-eval", &operation)
+        } else {
+            (action, p)
+        };
         // A locator predicate returns no handle. Release the node and
         // any result object immediately, even after a rejected promise or
         // cancellation. Page waits still transfer their successful handle.
