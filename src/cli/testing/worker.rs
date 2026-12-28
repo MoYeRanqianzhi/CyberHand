@@ -714,14 +714,22 @@ pub(super) async fn run(
         remaining[group.project] += 1
     }
     let mut running = FuturesUnordered::new();
+    // A group starts only after every requested resource is free.
+    // Waiting here consumes neither a worker slot nor a test timeout.
+    // Names span projects, but only within this runner invocation.
+    const EXCLUSIVE: &str = "-exclusive-";
+    let locks = groups.iter().map(Group::locks).collect::<Vec<_>>();
+    let mut held = BTreeSet::<&str>::new();
     // Allocate actual free slots rather than deriving indices from queue
     // positions. Two overlapping groups can never share a parallelIndex.
     while !pending.is_empty() || !running.is_empty() {
-        while !available.is_empty() {
+        while !available.is_empty() && !held.contains(EXCLUSIVE) {
             let Some(&index) = pending.iter().find(|&&idx| {
                 let id = groups[idx].project;
                 let project = &options.projects[id];
                 active[id] < project.workers
+                    && (running.is_empty() || !locks[idx].contains(EXCLUSIVE))
+                    && held.is_disjoint(&locks[idx])
                     && project.dependencies.iter().all(|&dep| remaining[dep] == 0)
             }) else {
                 break;
@@ -739,6 +747,7 @@ pub(super) async fn run(
                 results.insert(index, describe(group, vec![vec![]; group.cases.len()]));
                 continue;
             }
+            held.extend(locks[index].iter().copied());
             let slot = available.pop_first().unwrap();
             active[id] += 1;
             let shared = &run;
@@ -753,6 +762,9 @@ pub(super) async fn run(
         progress(options, &output);
         let id = groups[index].project;
         available.insert(slot);
+        for name in &locks[index] {
+            held.remove(name);
+        }
         active[id] -= 1;
         remaining[id] -= 1;
         failed[id] |= output.iter().any(|row| {

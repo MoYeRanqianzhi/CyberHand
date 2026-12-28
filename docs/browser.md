@@ -683,6 +683,10 @@ export default defineConfig({
 
 首个参数解构声明所需的夹具。只用 `request` 的测试无需安装浏览器。浏览器由 Worker 共享，`context`、`page` 和独立的 `request` 随用例释放。用 `test.extend()` 定义夹具，`await use(value)` 前面准备资源，后面释放资源。依赖按逆序释放。可在 `beforeAll` 和 `afterAll` 中使用 Worker 夹具。项目可以用 `dependencies` 指定前置项目，用 `teardown` 指定清理项目。
 
+并行用例之间可以用 `test('保存设置', {lock: 'settings'}, fn)` 声明互斥资源。`lock` 也可以是字符串数组。`test.describe` 的 `lock` 和多次 `test.describe.configure({lock: ...})` 会累加，`testInfo.locks` 给出当前用例声明和继承的锁名。`-exclusive-` 要求独占本次运行。锁在同一次测试运行的项目间共享，不能协调独立进程或不同分片。
+
+默认和串行模式下，同一组用例从开始到结束一起持有需要的全部锁。等待锁不占用 Worker 和单个用例的超时预算，仍计入全局超时。
+
 设置 `use.connectOptions` 会让 `browser`、`context`、`page` 夹具使用已有的 Playwright 服务端。先在宿主的浏览器预设中配置 `wsEndpoint` 和需要的 `wsHeaders`，在测试配置里用 `use: {preset: "peer", connectOptions: {timeout: 10000}}` 引用它。也可在 `connectOptions` 传入相同的 `wsEndpoint`。测试文件不能自行授予连接权限或覆盖握手头。地址不匹配或连接失败时用例会报错。
 
 `use.contextOptions` 可传入 `recordHar` 等上下文设置。直接设置的 `use.viewport`、`use.locale` 等同名选项优先。测试中手动调用 `browser.newContext()`、`browser.newPage()` 和 `playwright.request.newContext()` 也会继承当前用例中适用的设置。单次调用的显式参数优先。

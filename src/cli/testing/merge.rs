@@ -197,6 +197,7 @@ impl Shard {
             path.push(title.into());
             self.tests.push(json!({"testId":key,"title":title,"titlePath":path,"project":project,
                 "file":file,"line":loc["line"].as_u64().unwrap_or(1),"column":loc["column"].as_u64().unwrap_or(1),
+                "locks":item["locks"].as_array().cloned().unwrap_or_default(),
                 "tags":item["tags"].as_array().cloned().unwrap_or_default(),"annotations":item["annotations"].as_array().cloned().unwrap_or_default(),
                 "repeatEachIndex":item["repeatEachIndex"].as_u64().unwrap_or(0),
                 "timeout":0,"retries":item["retries"].as_u64().unwrap_or(0),"results":[]}));

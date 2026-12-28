@@ -41,7 +41,7 @@ fn add_test(root: &Path, suites: &mut Vec<Value>, test: &Value) {
             });
         entries = entries[index]["entries"].as_array_mut().unwrap();
     }
-    entries.push(json!({"testId":test["testId"],"title":test["title"],"location":loc,"tags":test["tags"],
+    entries.push(json!({"testId":test["testId"],"title":test["title"],"location":loc,"tags":test["tags"],"locks":test["locks"],
         "repeatEachIndex":test["repeatEachIndex"],"retries":test["retries"],"annotations":test["annotations"]}));
 }
 

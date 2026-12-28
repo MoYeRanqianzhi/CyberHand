@@ -34,6 +34,7 @@ struct Declaration {
     location: Value,
     only: bool,
     tags: Vec<String>,
+    locks: Vec<String>,
     annotations: Vec<Value>,
     mode: Option<String>,
     modes: Vec<Option<String>>,
@@ -93,13 +94,22 @@ impl Case {
 }
 
 impl Group {
+    /// A serial file may share a resource between tests and hooks.
+    /// Reserve the union after all filters and reporter exclusions.
+    pub fn locks(&self) -> BTreeSet<&str> {
+        self.cases
+            .iter()
+            .flat_map(|case| case.decl.locks.iter().map(String::as_str))
+            .collect()
+    }
+
     pub fn describe(&self, case: &Case) -> Value {
         let row = &case.decl;
         let mut path = vec![self.relative.as_str()];
         path.extend(row.path.iter().map(String::as_str));
         let mut info = json!({"testId":case.key,"title":case.title(),"titlePath":path,
             "project":self.name,"file":row.location["file"],"line":row.location["line"],"column":row.location["column"],
-            "tags":row.tags,"annotations":row.annotations,"repeatEachIndex":self.repeat,
+            "tags":row.tags,"locks":row.locks,"annotations":row.annotations,"repeatEachIndex":self.repeat,
             "timeout":case.timeout,"retries":case.retries,"skip":case.skip(),"only":row.only});
         if let Some(mark) = &case.mark {
             info["expectedStatus"] = json!(if case.skip().is_some() {

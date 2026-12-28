@@ -521,6 +521,39 @@ test('aliases',()=>expect([item,exact,circle]).toEqual([1,2,3]))
         assert run("changed/app", "--list", "--only-changed", "--shard=2/2")["total"] == 0
         print("Working tree, staged fixture, ignored file and historical revision selection passed.")
 
+    # The same resource can be requested by several projects. A group
+    # waiting for a resource must leave capacity for an unrelated one.
+    write("locks/playwright.config.js","""export default {workers:4,fullyParallel:true,
+        projects:[{name:'one'},{name:'two'}]}""")
+    write("locks/test.spec.js","""import {test,expect} from '@playwright/test'
+const hold=()=>new Promise(resolve=>setTimeout(resolve,180))
+test.describe('inherited',{lock:'outer'},()=>{
+    test.describe.configure({lock:['outer','shared']})
+    test.describe.configure({lock:'more'})
+    test('first',{lock:['mine','shared']},async({},info)=>{
+        expect(info.locks).toEqual(['mine','shared','outer','more'])
+        await hold()
+    })
+})
+test('second',{lock:'shared'},hold)
+test('free',async({},info)=>{expect(info.locks).toEqual([]);await hold()})
+test('alone',{lock:'-exclusive-'},hold)
+""")
+    locked=run("locks")
+    assert locked["expected"]==8,locked
+    intervals=[]
+    for case in locked["tests"]:
+        row=case["results"][0]
+        start=row["startTime"]
+        intervals.append((start,start+row["duration"],set(case["locks"])))
+    assert all(other>=end or start>=stop or not (names&extras or "-exclusive-" in names|extras)
+               for i,(start,end,names) in enumerate(intervals)
+               for other,stop,extras in intervals[i+1:]),intervals
+    assert len({case["results"][0]["parallelIndex"] for case in locked["tests"]})>=2
+    write("locks/invalid.spec.js","test('bad',{lock:1},()=>{})")
+    assert "details.lock" in json.dumps(run("locks","--list",fail=True))
+    print("Named test locks, inheritance, cross-project exclusion and exclusive execution passed.")
+
     write("rerun/example.test.js", """import {test,expect} from 'cyberhand/test'
 test.describe.serial('serial',()=>{
     let count=0

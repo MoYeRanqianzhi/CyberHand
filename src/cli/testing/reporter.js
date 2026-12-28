@@ -48,7 +48,7 @@ async function __chReport(Reporter){
         }
         const results=[]
         const test={type:"test",title:row.title,get parent(){return parent},location,id:row.testId,results,
-            tags:row.tags,annotations:row.annotations,timeout:row.timeout,
+            tags:row.tags,locks:row.locks??[],annotations:row.annotations,timeout:row.timeout,
             retries:row.retries,repeatEachIndex:row.repeatEachIndex,
             expectedStatus:row.expectedStatus??(row.skip?"skipped":"passed"),
             titlePath:()=>[...parent.titlePath(),row.title],

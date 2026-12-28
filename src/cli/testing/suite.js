@@ -8,8 +8,13 @@ function __chSuite(api,browserDefaults) {
     }
     const list=value=>value===undefined?[]:Array.isArray(value)?value:[value]
     const annotation=(type,description)=>({type,description})
+    function locks(value){
+        const names=list(value)
+        if(names.some(name=>typeof name!=="string"))throw new TypeError("Expected details.lock to be a string or an array of strings")
+        return [...names]
+    }
     function group(title,details,mode){
-        return {title,details,mode,use:{},modifiers:[],beforeAll:[],beforeEach:[],afterEach:[],afterAll:[]}
+        return {title,details,mode,locks:locks(details.lock),use:{},modifiers:[],beforeAll:[],beforeEach:[],afterEach:[],afterAll:[]}
     }
     const root=group("",{})
     const stack=[root],cases=[],titles=new Set()
@@ -43,7 +48,8 @@ function __chSuite(api,browserDefaults) {
         const key=JSON.stringify(path)
         if(titles.has(key))throw new Error("Duplicate test title "+path.join(" › "))
         titles.add(key)
-        cases.push({id:cases.length,title,path,kind,fn,details,definitions,groups:[...stack],location:__chCallLocation()})
+        cases.push({id:cases.length,title,path,kind,fn,details,locks:locks(details.lock),
+            definitions,groups:[...stack],location:__chCallLocation()})
     }
     function describe(mode,kind,title,...values){
         collecting()
@@ -62,6 +68,7 @@ function __chSuite(api,browserDefaults) {
         const suite=collecting()
         if(options.mode!==undefined && !["default","serial","parallel"].includes(options.mode))
             throw new Error("Unknown describe mode")
+        if(options.lock!==undefined)suite.locks.push(...locks(options.lock))
         for(const key of ["mode","retries","timeout"])if(options[key]!==undefined)suite[key]=options[key]
     }
     const describeApi=mode=>{
@@ -138,6 +145,10 @@ function __chSuite(api,browserDefaults) {
     }
     function metadata(item){
         const row={id:item.id,path:item.path,location:item.location,only:!!item.only,tags:[],annotations:[]}
+        // A test lists its own locks first, then those of the nearest
+        // enclosing groups. The scheduler separately locks the entire
+        // unit of execution, including any other tests in the same file.
+        row.locks=Array.from(new Set([...item.locks,...item.groups.slice().reverse().flatMap(g=>g.locks)]))
         // Record explicit suite modes separately. An inner "default"
         // deliberately overrides an outer parallel suite.
         row.modes=item.groups.filter((g,i)=>i===0||g.title).map(g=>g.mode??null)
