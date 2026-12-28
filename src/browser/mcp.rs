@@ -23,6 +23,8 @@ pub(crate) struct Options {
     pub browser: Option<Option<String>>,
     #[command(flatten)]
     startup: startup::Startup,
+    #[command(flatten)]
+    tools: Tools,
     /// Permit browser files only within this existing directory.
     #[arg(long, requires = "browser", value_name = "DIRECTORY")]
     browser_root: Option<PathBuf>,
@@ -708,14 +710,117 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
         .collect()
 }
 
+// A capability list limits the MCP surface shown to a model. It is
+// independent of browser scripts and the host's network/file policies.
+#[derive(PartialEq, Clone, Copy, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Capability {
+    Core,
+    Config,
+    Network,
+    Storage,
+    Pdf,
+    Vision,
+    Devtools,
+    Testing,
+}
+
+#[derive(Default, Clone, clap::Args)]
+pub(crate) struct Tools {
+    /// List core browser tools plus these comma-separated groups. Omit for the full catalog.
+    #[arg(
+        long,
+        requires = "browser",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "GROUPS"
+    )]
+    caps: Option<Vec<Capability>>,
+    /// Disable collection and invocation of page-provided WebMCP tools.
+    #[arg(long, requires = "browser")]
+    no_webmcp: bool,
+}
+
+impl Tools {
+    pub(crate) fn enabled(&self, name: &str) -> bool {
+        use Capability::*;
+        if name.starts_with("webmcp_") {
+            return !self.no_webmcp;
+        }
+        let Some(caps) = &self.caps else { return true };
+        let capability = match name {
+            "get_config" | "devices" => Config,
+            "network_state_set" | "route" | "route_list" | "unroute" | "route_from_har"
+            | "har_start" | "har_stop" | "har_save" => Network,
+            "storage_state" | "set_storage_state" | "credentials" => Storage,
+            key if key.starts_with("cookie_")
+                || key.starts_with("localstorage_")
+                || key.starts_with("sessionstorage_") =>
+            {
+                Storage
+            }
+            "pdf_save" => Pdf,
+            key if key.starts_with("mouse_") => Vision,
+            "generate_locator" | "clock" => Testing,
+            key if key.starts_with("verify_") => Testing,
+            "bind"
+            | "unbind"
+            | "server_status"
+            | "server_close"
+            | "launch_server"
+            | "debug_status"
+            | "resume"
+            | "annotate"
+            | "highlight"
+            | "hide_highlight"
+            | "start_tracing"
+            | "stop_tracing"
+            | "start_tracing_chunk"
+            | "stop_tracing_chunk"
+            | "tracing_group"
+            | "tracing_group_end"
+            | "start_video"
+            | "stop_video"
+            | "video_chapter"
+            | "video_show_actions"
+            | "video_hide_actions"
+            | "show_recorder"
+            | "close_recorder"
+            | "start_recording"
+            | "stop_recording"
+            | "read_recording"
+            | "coverage_start"
+            | "coverage_stop" => Devtools,
+            _ => Core,
+        };
+        capability == Core || caps.contains(&capability)
+    }
+
+    pub(crate) fn catalog(&self) -> Vec<Value> {
+        TOOLS.iter()
+            .filter(|spec| self.enabled(spec.0))
+            .map(|spec| {
+                let name = spec.0;
+                let mut props = properties(spec);
+                if self.no_webmcp {
+                    props.remove("webmcp");
+                }
+                let read = matches!(name, "snapshot" | "find" | "get_config" | "route_list" |
+                    "sessions" | "devices" | "debug_status" | "server_status" | "webmcp_list" |
+                    "generate_locator" | "annotate") || name.starts_with("verify_");
+                json!({
+                    "name": format!("browser_{name}"), "description": spec.1,
+                    "inputSchema": {"type":"object","additionalProperties":false,
+                        "properties":props,"required":spec.2.split_whitespace().collect::<Vec<_>>()},
+                    "annotations":{"readOnlyHint":read && !spec.3.contains("filename"),"openWorldHint":true}
+                })
+            })
+            .collect()
+    }
+}
+
 pub(crate) fn catalog() -> Vec<Value> {
-    TOOLS.iter().map(|spec|{
-        let name=spec.0;
-        let read=matches!(name,"snapshot"|"find"|"get_config"|"route_list"|"sessions"|"devices"|"debug_status"|"server_status"|"webmcp_list"|"generate_locator"|"annotate")||name.starts_with("verify_");
-        json!({"name":format!("browser_{name}"),"description":spec.1,
-            "inputSchema":{"type":"object","additionalProperties":false,"properties":properties(spec),"required":spec.2.split_whitespace().collect::<Vec<_>>()},
-            "annotations":{"readOnlyHint":read&&!spec.3.contains("filename"),"openWorldHint":true}})
-    }).collect()
+    Tools::default().catalog()
 }
 
 fn parse(name: &str, mut p: Value) -> Result<Value> {
@@ -1035,6 +1140,7 @@ pub(crate) struct Gateway {
     // Direct mouse down/up calls span tool invocations. Keep a stable
     // owner for that input, distinct from any paused fixture script.
     direct_input: uuid::Uuid,
+    pub(crate) tools: Tools,
     language: codegen::Language,
     settings: Rc<Settings>,
     output: Rc<output::Output>,
@@ -1061,6 +1167,7 @@ impl Gateway {
             );
         }
         Ok(Self {
+            tools: options.tools,
             review_stdio: options.browser_review_stdio,
             pool: Pool::with_defaults(launch),
             engine: options.browser.clone().flatten(),
@@ -1181,6 +1288,12 @@ impl Gateway {
             .as_str()
             .context("expected browser action")?
             .to_owned();
+        if self.tools.no_webmcp {
+            ensure!(
+                !action.starts_with("webmcp-") && p["_webmcp"] != true && p["webmcp"] != true,
+                "WebMCP disabled by the host"
+            );
+        }
         self.settings.command(&action, &mut p);
         if cyberhand_computer_use::browser::uses_input(&action) {
             p["_script"] = json!(self.run.get().unwrap_or(self.direct_input).to_string());

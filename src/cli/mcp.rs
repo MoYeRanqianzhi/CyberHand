@@ -344,6 +344,7 @@ struct Server {
     browser: Option<String>,
     testing: bool,
     browser_only: bool,
+    tools: web::Tools,
     client: Option<String>,
     initialized: bool,
     queue: VecDeque<Call>,
@@ -463,7 +464,7 @@ impl Server {
                     tools["tools"]
                         .as_array_mut()
                         .unwrap()
-                        .extend(web::catalog());
+                        .extend(self.tools.catalog());
                 }
                 if stateless {
                     tools["resultType"] = json!("complete");
@@ -482,6 +483,17 @@ impl Server {
                         .is_some_and(|n| n.starts_with("browser_"))
                 {
                     return output.error(id, -32602, "expected a browser tool name");
+                }
+                // A direct call by name must not re-enable a tool
+                // omitted from the negotiated catalog.
+                if !self.testing
+                    && self.browser.is_some()
+                    && let Some(name) = params["name"]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("browser_"))
+                    && !self.tools.enabled(name)
+                {
+                    return output.error(id, -32602, "Browser tool disabled by the host");
                 }
                 match work(
                     &client,
@@ -581,6 +593,7 @@ async fn drive(
         browser: (browser || tests.is_some()).then(|| uuid::Uuid::new_v4().to_string()),
         testing: tests.is_some(),
         browser_only: browser && computer.is_none(),
+        tools: gateway.tools.clone(),
         ..Server::default()
     };
     let mut active = Vec::<Active>::new();

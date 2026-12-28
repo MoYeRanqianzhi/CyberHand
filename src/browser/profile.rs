@@ -19,6 +19,7 @@ pub(super) struct Defaults {
     pub file: Option<Value>,
     pub overrides: Value,
     pub scripts: std::rc::Rc<[String]>,
+    pub disable_webmcp: bool,
     pub origin_policy: Option<cyberhand_computer_use::browser::OriginPolicy>,
 }
 
@@ -484,7 +485,7 @@ impl Profile {
             }
             Ok(values)
         };
-        let launch = Launch {
+        let mut launch = Launch {
             browser,
             origin_policy: host.and_then(|h| h.origin_policy.clone()),
             firefox_user_prefs: preferences("firefoxUserPrefs")?,
@@ -523,6 +524,15 @@ impl Profile {
                 .transpose()?
                 .unwrap_or_default(),
         };
+        // Apply the host decision after merging all launch sources.
+        // Implicit opens can inherit engine-specific feature switches.
+        if host.is_some_and(|settings| settings.disable_webmcp) {
+            launch.webmcp = false;
+            launch.firefox_user_prefs.remove("dom.modelcontext.enabled");
+            launch
+                .firefox_user_prefs
+                .remove("dom.modelcontext.testing.enabled");
+        }
         ensure!(
             launch.proxy.is_none() || p["action"] != "attach",
             "set a proxy on a new context when attaching to a browser"

@@ -128,6 +128,12 @@ impl Options {
             let base = std::path::absolute(path)?;
             let base = base.parent().context("expected a configuration file")?;
             self.settings.configure(&file)?;
+            if self.tools.caps.is_none() {
+                self.tools.caps = setting(&file, "/capabilities")?;
+            }
+            if setting::<bool>(&file, "/webmcp")? == Some(false) {
+                self.tools.no_webmcp = true;
+            }
             self.output.configure(&file, base)?;
             if self.codegen.is_none() {
                 self.codegen = setting::<Language>(&file, "/codegen")?;
@@ -161,7 +167,6 @@ impl Options {
                 "/browser/initPage",
                 "/secrets",
                 "/server",
-                "/capabilities",
             ] {
                 ensure!(
                     file.pointer(key).is_none(),
@@ -175,6 +180,7 @@ impl Options {
         }
         paths.append(&mut launch.init_script);
         defaults.scripts = scripts(paths)?;
+        defaults.disable_webmcp = self.tools.no_webmcp;
         let p = &mut defaults.overrides;
         if let Some(path) = &launch.executable_path {
             p["executable"] = json!(path)
@@ -220,6 +226,7 @@ impl Options {
         if defaults.file.is_none()
             && p.is_null()
             && defaults.scripts.is_empty()
+            && !defaults.disable_webmcp
             && defaults.origin_policy.is_none()
         {
             return Ok(None);

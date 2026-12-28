@@ -156,6 +156,30 @@ def exercise(binary, root, origin, *options, testing=False):
             send("tools/call", dict(name="browser_open", arguments={}), 3)
             assert read(3)["error"]["code"] == -32602
             return
+        if "groups.json" in options or any(arg.startswith("--caps=") for arg in options):
+            assert {"browser_navigate","browser_network_request","browser_run","browser_click"} <= names
+            assert not {"browser_cookie_clear","browser_start_tracing","browser_devices"} & names
+            for group,member in [("testing","generate_locator"),("vision","mouse_click_xy"),
+                                 ("network","route"),("pdf","pdf_save")]:
+                expected="groups.json" in options if group in ("network","pdf") else "--caps=vision,testing" in options
+                assert ("browser_"+member in names)==expected, (group,names)
+            disabled="--no-webmcp" in options or "groups.json" in options
+            schema=next(item["inputSchema"] for item in tools if item["name"]=="browser_open")
+            assert ("webmcp" in schema["properties"])==("browser_webmcp_call" in names)==(not disabled)
+            # Calling by name must honor the same groups as discovery.
+            for name in ["cookie_clear","devices"]+(["webmcp_list"] if disabled else []):
+                send("tools/call",dict(name="browser_"+name,arguments={}),3)
+                assert read(3)["error"]["code"]==-32602
+            if disabled:
+                browser("navigate",url=origin+"/disabled")
+                blocked=browser("run",code="""
+                    try{await page.webmcp.tools()}catch(error){return String(error)}
+                """)["result"]
+                assert "WebMCP disabled" in blocked,blocked
+                browser("open",session="another",webmcp=True,fail=True)
+                browser("close")
+            print("MCP capability groups and host WebMCP controls passed.")
+            return
         assert {"browser_navigate", "browser_click", "browser_run_code_unsafe",
                 "browser_route", "browser_network_request", "browser_tabs",
                 "browser_generate_locator", "browser_webmcp_call", "browser_devices"} <= names
@@ -906,6 +930,12 @@ if __name__ == "__main__":
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
+                exercise(executable,root,url,*args,"--caps=core")
+                exercise(executable,root,url,*args,"--caps=vision,testing","--no-webmcp")
+                (root/"groups.json").write_text(json.dumps({"capabilities":["pdf","network"],
+                    "webmcp":False,"browser":{"launchOptions":{"executablePath":os.environ["CH_TEST_BROWSER"],
+                    "args":["--enable-features=WebMCP"]}}}))
+                exercise(executable,root,url,"--browser","--config","groups.json")
                 exercise(executable,root,url,*args,"--allowed-origins",url+";http://localhost:*",
                          "--blocked-origins","localhost:"+str(server.server_port),"--snapshot-mode","none")
                 directory=root/"launch"
