@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Test explorer · CyberHand</title>
+<style>
+:root{font:13px/1.5 system-ui,sans-serif;color:#18283b;background:white;--line:#dbe3ea;--secondary:#576a80;--active:#00695f;--fill:#e7f6f2;--danger:#a2293b;--code:ui-monospace,"Cascadia Mono",Consolas,monospace}
+*{box-sizing:border-box}
+body,h1,h2,p,pre{margin:0}
+body{height:100dvh;display:flex;flex-direction:column}
+[hidden]{display:none!important}
+header,nav,.row,label,summary{display:flex;align-items:center;gap:9px}
+header{padding:10px 16px;background:#122234;color:#fff;min-height:54px}
+header strong{font-size:16px;letter-spacing:-.4px}
+header svg{color:#6ce3c2}
+h1{font-size:13px;font-weight:500;color:#dce9f4;border-left:1px solid #475464;margin-left:7px;padding-left:14px}
+button,select,input{border:1px solid var(--line);padding:6px 10px;border-radius:5px;font:inherit;color:inherit;background:white;min-width:0}
+button,select,summary,input[type=checkbox],label{cursor:pointer}
+input[type=checkbox]{accent-color:var(--active);margin:0;flex:none;width:14px;height:14px}
+button{white-space:nowrap}
+button:hover:not(:disabled){background:#e6eef3}
+button:disabled{opacity:.45;cursor:default}
+button[aria-pressed=true]{color:var(--active);background:var(--fill);border-color:#a7d9cd}
+:focus-visible{outline:2px solid #008b80;outline-offset:-2px}
+header button{color:white;border-color:#415368;background:#25374b}
+header button:hover:not(:disabled){background:#3c5068}
+#status{margin-left:auto;font-size:12px;color:#c3d0df}
+#toolbar{padding:10px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+#run,#single{background:var(--active);color:white;border-color:transparent;font-weight:600}
+#stop{color:var(--danger)}
+#run:hover:not(:disabled),#single:hover:not(:disabled){background:#00524b}
+#summary{margin-left:auto}
+#counts{display:flex;gap:14px;font-weight:500;font-variant-numeric:tabular-nums}
+#progress{height:3px;background:#eef2f7}
+#bar{width:0;height:100%;background:#229a88;transition:width .15s}
+#alert{padding:9px 16px;max-height:20vh;overflow:auto;background:#fff3f1;color:var(--danger);white-space:pre-wrap}
+main{display:grid;grid-template-columns:clamp(330px,34%,580px) minmax(0,1fr);flex:1;min-height:0}
+aside,section{min-height:0;display:flex;flex-direction:column;min-width:0}
+aside{border-right:1px solid var(--line)}
+nav{padding:10px 14px;border-bottom:1px solid var(--line);flex:none}
+#search{flex:1}
+#project{max-width:38%}
+#select{font-size:12px;color:var(--secondary);background:#f5f8fa}
+#select button{margin-left:auto;padding:3px 8px}
+#tree,#panel{min-height:0;overflow:auto;flex:1}
+#tree{padding-bottom:20px}
+summary{cursor:pointer;font-weight:600;list-style:none;background:#f8fafc;padding:8px 14px;border-bottom:1px solid var(--line)}
+summary::before{content:"›";font-size:17px;color:var(--secondary);line-height:1}
+details[open]>summary::before{transform:rotate(90deg)}
+.case{gap:8px;border-bottom:1px solid #edf1f5;padding:0 12px 0 30px}
+.case button{background:none;border:0;display:flex;align-items:center;gap:8px;text-align:left;flex:1;padding:9px 3px}
+.case:hover,.case button:hover:not(:disabled){background:#f0f5f8}
+.case.current,.case.current button{background:var(--fill)}
+.case.current{box-shadow:inset 3px 0 var(--active)}
+.cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.badge{border:1px solid currentColor;border-radius:4px;padding:0 5px;font-size:11px;font-weight:600}
+small,.idle,.queued,.skipped,.interrupted{color:var(--secondary)}
+.passed{color:#007064}
+.failed{color:var(--danger)}
+.running{color:#155dc1}
+.flaky{color:#925400}
+small,code,pre{font:12px/1.6 var(--code)}
+small{white-space:nowrap}
+#selection{padding:16px 20px;display:grid;gap:8px}
+h2{font-weight:600;font-size:19px;letter-spacing:-.3px;overflow-wrap:anywhere}
+#path,#step{color:var(--secondary);overflow-wrap:anywhere}
+#step{font-family:var(--code);font-size:12px}
+#tabs{padding:0 14px;gap:6px;overflow:auto;border-top:1px solid var(--line)}
+#tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:10px 8px}
+#tabs button[aria-pressed=true]{font-weight:600;border-color:var(--active)}
+#panel{padding:16px 20px}
+#panel .row{border-bottom:1px solid #edf1f5;padding:8px 0}
+#panel a{margin-left:auto;color:var(--active);text-decoration:underline}
+#panel a+a{margin-left:6px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:10px 0}
+.source{white-space:pre;padding:0}
+.source span{display:block}
+.source .hit{background:#fff3cf;color:#553800}
+.empty{padding:36px 12px;color:var(--secondary);text-align:center}
+img{max-width:100%}
+@media(max-width:740px){
+header h1,#counts{display:none}
+header,#toolbar{padding:8px}
+main{grid-template-columns:1fr;grid-template-rows:42% 1fr}
+aside{border-bottom:1px solid var(--line)}
+nav,#selection,#panel{padding:7px 10px}
+#toolbar{gap:6px}
+#summary{font-size:11px}
+h2{font-size:16px}
+}
+</style>
+<header>
+<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 3H4v18h5M15 3h5v18h-5M8 12l3 3 5-6"/></svg>
+<strong>CyberHand</strong><h1>Test explorer</h1><span id="status" role="status">Collecting…</span>
+<button id="close">Close</button>
+</header>
+<nav id="toolbar">
+<button id="run" disabled>Run selected</button><button id="stop" disabled>Stop</button>
+<button id="refresh">Refresh</button><button id="watch" aria-pressed="false">Watch</button>
+<span id="summary"></span><span id="counts"></span>
+</nav>
+<div id="progress"><div id="bar"></div></div>
+<div id="alert" role="alert" hidden></div>
+<main>
+<aside>
+<nav><input type="search" id="search" aria-label="Filter tests" placeholder="Filter tests, files or tags">
+<select id="project" aria-label="Filter projects"><option value="">All projects</option></select></nav>
+<nav id="select"><label><input id="all" type="checkbox"><span id="count">Select visible</span></label>
+<button id="failed" aria-pressed="false">Failed</button></nav>
+<div id="tree"></div>
+</aside>
+<section>
+<div id="selection"><div class="row"><h2 id="title" class="cut">Select a test</h2><button id="single" disabled>Run test</button></div>
+<code id="path"></code><div id="step" hidden></div></div>
+<nav id="tabs"></nav>
+<div id="panel"></div>
+</section>
+</main>
+<script src="ui.js"></script>
+</html>

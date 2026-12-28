@@ -101,10 +101,12 @@ async function openArchive(file){
     }catch(e){notice(e.message)}
     $('file').value=''
 }
+const bundled=location.pathname.includes('/trace/')
+$('open').hidden=bundled
 $('choose').onclick=$('open').onclick=()=>$('file').click()
 $('file').onchange=e=>openArchive(e.target.files[0])
 document.ondragover=e=>e.preventDefault()
-document.ondrop=e=>{e.preventDefault();openArchive(e.dataTransfer.files[0])}
+document.ondrop=e=>{e.preventDefault();if(!bundled)openArchive(e.dataTransfer.files[0])}
 $('close').onclick=async()=>{
     closed=true
     try{await load('close','')}catch{}

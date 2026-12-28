@@ -154,12 +154,22 @@ pub(super) async fn run(
     let mut errors = vec![];
     let mut shared = Servers::default();
     let mut projects = Servers::default();
-    if let Err(error) = Box::pin(shared.start(&options.servers, options, limit, &stream)).await {
+    if let Err(error) = Box::pin(super::ui::startup(
+        options,
+        shared.start(&options.servers, options, limit, &stream),
+    ))
+    .await
+    {
         errors.push(failure("webServer", &options.root, error));
     }
     let setup_ready = errors.is_empty();
     for path in options.setup.iter().filter(|_| setup_ready) {
-        match Box::pin(invoke(options, path, true, limit)).await {
+        match Box::pin(super::ui::startup(
+            options,
+            invoke(options, path, true, limit),
+        ))
+        .await
+        {
             Ok(Some(hook)) => cleanups.push(hook),
             Ok(None) => {}
             Err(error) => {
@@ -172,8 +182,11 @@ pub(super) async fn run(
     // dependencies and cleanup projects regardless of case sharding.
     if errors.is_empty() {
         for project in options.projects.iter().filter(|p| p.included) {
-            if let Err(error) =
-                Box::pin(projects.start(&project.servers, options, limit, &stream)).await
+            if let Err(error) = Box::pin(super::ui::startup(
+                options,
+                projects.start(&project.servers, options, limit, &stream),
+            ))
+            .await
             {
                 let mut issue = failure("webServer", &options.root, error);
                 issue["project"] = json!(project.name);

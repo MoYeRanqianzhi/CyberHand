@@ -221,13 +221,22 @@ impl Recording {
     }
 }
 
-struct Viewer {
+pub(in crate::cli) struct Viewer {
     current: RefCell<Option<Recording>>,
     version: watch::Sender<u64>,
     error: RefCell<Option<String>>,
     stdin: bool,
 }
 impl Viewer {
+    pub(in crate::cli) fn from_archive(bytes: Bytes) -> Result<Self> {
+        let recording = Recording::open("Test trace".into(), Source::bytes(bytes)?, None)?;
+        Ok(Self {
+            current: RefCell::new(Some(recording)),
+            version: watch::channel(1).0,
+            error: RefCell::new(None),
+            stdin: false,
+        })
+    }
     fn replace(&self, result: Result<Recording>) {
         match result {
             Ok(data) => {

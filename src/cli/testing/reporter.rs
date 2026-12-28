@@ -198,7 +198,7 @@ impl Reporters {
         plan: Vec<Group>,
         start: Instant,
     ) -> Result<report::Results> {
-        if self.0.is_empty() {
+        if self.0.is_empty() && options.ui.is_none() {
             return global::run(options, plan, start, None).await;
         }
         // A bounded queue decouples callbacks from individual worker
@@ -207,6 +207,9 @@ impl Reporters {
         let (tx, mut rx) = mpsc::channel::<Value>(32);
         let consume = async move {
             while let Some(event) = rx.recv().await {
+                if let Some(ui) = &options.ui {
+                    ui.event(&event)
+                }
                 for session in &mut self.0 {
                     session.send(event.clone()).await?;
                 }

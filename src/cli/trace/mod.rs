@@ -5,7 +5,7 @@ mod model;
 mod show;
 mod snapshot;
 mod source;
-pub(super) use show::Show;
+pub(super) use show::{Show, Viewer};
 
 use super::viewer::Selection;
 use crate::browser::Controller;

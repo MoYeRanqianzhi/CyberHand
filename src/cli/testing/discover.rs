@@ -686,6 +686,41 @@ pub(super) async fn plan(
             range.contains(&start)
         });
     }
+    // Interactive selection is a subset of this precise shard. Include
+    // every dependency of a selected case, even if it was not visible
+    // under the viewer's text filter. Reject stale selections.
+    if let Some(ui) = &options.ui
+        && let Some(ids) = ui.selected()
+    {
+        let mut found = BTreeSet::new();
+        let mut roots = BTreeSet::new();
+        for group in &plan {
+            for case in &group.cases {
+                if ids.contains(&case.key) {
+                    found.insert(&case.key);
+                    roots.insert(group.project);
+                }
+            }
+        }
+        ensure!(
+            found.len() == ids.len(),
+            "some selected tests changed, refresh the test list"
+        );
+        let required = dependencies(roots.iter().copied().collect());
+        for group in &mut plan {
+            let project = &options.projects[group.project];
+            let cleanup = project.teardown
+                && project
+                    .dependencies
+                    .iter()
+                    .any(|p| required.contains(p) || roots.contains(p));
+            if !cleanup && !required.contains(&group.project) {
+                group.cases.retain(|case| ids.contains(&case.key))
+            }
+        }
+        plan.retain(|g| !g.cases.is_empty());
+        return Ok(plan);
+    }
     // A shard only needs setup and cleanup for its own consumers.
     let roots: Vec<_> = plan
         .iter()

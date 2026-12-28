@@ -558,6 +558,12 @@ ch test --only-changed --list
 ch test --only-changed=main
 ```
 
+运行 `ch test --ui` 打开交互界面。先收集用例，不执行测试。可按项目、文件、标题和标签筛选，勾选后用 **Run selected** 运行当前可见的选项，也可以选中一行用 **Run test** 单独执行。选择范围受命令行筛选和分片限制，所需的准备和清理项目会自动加入。**Stop** 中断本轮执行并保留全局清理，不更新上次失败列表。
+
+**Watch** 监视勾选项的用例文件和已导入的本地模块。文件变化后自动重跑受影响的选择。再次点击停止监视。新增、移除或重命名用例后用 **Refresh** 重新收集。界面可检查源码、步骤、重试、输出和附件。默认记录浏览器追踪，点击 **Open trace** 打开对应时间线。配置中的 `use.trace` 或命令行 `--trace off` 可以覆盖默认值。
+
+界面使用独立的临时 Chromium 窗口，`--ui-executable PATH` 只选择这个窗口的程序。使用 `--ui-no-open` 可打印含私有地址的 JSON，在本机浏览器中手动打开。用 `--ui-host localhost` 和 `--ui-port 0` 选择回环地址和可用端口，用 `--ui-timeout 600000` 限制服务时长为十分钟。地址持有者可以读取用例源码、下载附件并触发执行，请勿分享。网页只能选择已收集的用例，环境变量和启动服务的权限仍由命令行授予。
+
 报告器可在配置中使用 `reporter: [["html", {outputFolder: "site", title: "Checkout"}], ["json", {outputFile: "data/run.json"}], ["junit", {outputFile: "data/run.xml", includeProjectInTestName: true}]]`。输出路径相对于配置根目录，目标文件须为新文件。JSON 同时提供 `tests`、按项目和用例组织的 `suites` 以及 `stats`。JUnit 输出包含附件路径。选择 `github` 时向标准错误写入带文件和行号的工作流批注。
 
 运行 `ch show-report` 打开当前工作区和控制者最近生成的 HTML 报告。也可以提供 HTML 文件、目录或根目录包含 `index.html` 的 ZIP。默认使用独立的临时浏览器和回环端口 9323。可用 `--browser firefox`、`--executable PATH`、`--host localhost` 和 `--port 0` 选择浏览器及本地端口。指定 `--no-open` 时仅打印含私有地址的 JSON，关闭服务用 Ctrl+C。HTML 报告可包含脚本，只打开可信来源的报告。

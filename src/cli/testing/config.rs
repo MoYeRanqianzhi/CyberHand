@@ -15,6 +15,7 @@ use std::{
 
 pub(super) struct Options {
     pub home: PathBuf,
+    pub ui: Option<std::rc::Rc<super::ui::Session>>,
     pub root: PathBuf,
     pub tsconfig: Option<PathBuf>,
     pub config: Value,
@@ -528,6 +529,8 @@ impl Options {
             }
             if let Some(value) = &args.trace {
                 options["trace"] = json!(value)
+            } else if args.ui.enabled() && options.get("trace").is_none() {
+                options["trace"] = json!({"mode":"on","snapshots":{"dom":true,"aria":true,"screen":true},"screenshots":true,"sources":true});
             }
             if args.headed || args.debug {
                 options["headless"] = json!(false)
@@ -590,6 +593,7 @@ impl Options {
         );
         Ok(Self {
             home,
+            ui: None,
             root,
             tsconfig,
             config,

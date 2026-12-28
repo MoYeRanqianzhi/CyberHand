@@ -158,7 +158,7 @@ pub(super) fn existing(root: &Path, candidate: &Path) -> Result<Option<PathBuf>>
 /// and execution must not observe two different copies of a fixture.
 pub(super) struct Program {
     code: String,
-    sources: Arc<[Source]>,
+    pub(super) sources: Arc<[Source]>,
     literals: Vec<Vec<Literal>>,
 }
 

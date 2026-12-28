@@ -13,6 +13,7 @@ mod report;
 mod reporter;
 mod source;
 mod tsconfig;
+mod ui;
 mod web_server;
 mod worker;
 
@@ -24,6 +25,8 @@ use tokio::time::Instant;
 
 #[derive(clap::Args, Default)]
 pub(super) struct Args {
+    #[command(flatten)]
+    ui: ui::Flags,
     /// File patterns, optionally followed by :line or :line:column.
     filters: Vec<String>,
     /// Test directory or JS, TS, JSON or JSONC configuration file.
@@ -199,10 +202,41 @@ async fn collect(code: &source::Program, config: bool, env: Value) -> Result<Val
 impl Args {
     pub async fn execute(self, home: PathBuf, out: &mut Value) -> Result<()> {
         *out = json!({});
+        if self.ui.enabled() {
+            *out = Box::pin(ui::serve(&self, home)).await?;
+            return Ok(());
+        }
+        self.invoke(home, out, None).await
+    }
+
+    async fn invoke(
+        &self,
+        home: PathBuf,
+        out: &mut Value,
+        session: Option<std::rc::Rc<ui::Session>>,
+    ) -> Result<()> {
         let start = Instant::now();
-        let options = config::Options::load(&self, home).await?;
+        let mut options = config::Options::load(self, home).await?;
+        options.ui = session;
         let mut reporters = reporter::Reporters::new(&options).await?;
-        let plan = discover::plan(&self, &options, &mut reporters).await?;
+        let plan = Box::pin(ui::startup(
+            &options,
+            discover::plan(self, &options, &mut reporters),
+        ))
+        .await?;
+        if let Some(ui) = &options.ui {
+            ui.collected(&options, &plan)?;
+            if ui.listing() {
+                return Ok(());
+            }
+            let included = plan
+                .iter()
+                .map(|g| g.project)
+                .collect::<std::collections::BTreeSet<_>>();
+            for (i, project) in options.projects.iter_mut().enumerate() {
+                project.included = included.contains(&i)
+            }
+        }
         let count = plan.iter().map(|group| group.cases.len()).sum::<usize>();
         if count == 0
             && !self.pass_with_no_tests
@@ -231,6 +265,9 @@ impl Args {
             result=Box::pin(reporters.run(&options,plan,start))=>result?,
             _=tokio::signal::ctrl_c()=>bail!("test run interrupted")
         };
+        if options.ui.as_ref().is_some_and(|ui| ui.stopped()) {
+            bail!("test run interrupted")
+        }
         *out = report::finish(&options, results, start.elapsed(), &mut reporters).await?;
         Ok(())
     }

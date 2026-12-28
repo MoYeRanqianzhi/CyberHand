@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
@@ -147,6 +148,42 @@ def check(exe, root, server):
         view("close", b"")
         assert viewer.wait(timeout=5) == 0
     print("Trace viewer, passive DOM, origin checks and recording isolation passed.")
+
+    # UI requests select from the current catalog. An interrupted run
+    # must release the active worker and return the viewer to idle.
+    write("ui/example.spec.ts", """
+        import { test, expect } from '@playwright/test'
+        test("quick", async ({}, info) => await info.attach("check", {body:"ok"}))
+        test("slow", async () => await expect.poll(() => false, {timeout:30000}).toBe(true))
+    """)
+    viewer = subprocess.Popen([exe, "test", "--ui", "--ui-no-open", "--ui-timeout=25000"],
+                              cwd=root / "ui", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    url = urlsplit(json.loads(viewer.stdout.readline())["url"])
+    def wait_for(predicate):
+        until = time.monotonic() + 7
+        while True:
+            state = json.loads(view("status"))
+            if predicate(state):
+                return state
+            assert time.monotonic() < until, state
+            time.sleep(.05)
+    def idle():
+        return wait_for(lambda state: not state["busy"])
+    try:
+        cases = {t["title"]: t["id"] for t in idle()["tests"]}
+        view("run", b'["absent"]', 400)
+        view("run", json.dumps([cases["quick"]]).encode())
+        assert idle()["summary"]["expected"] == 1
+        item = json.loads(view("case/" + cases["quick"]))
+        assert view("file/" + item["files"][0]["id"]) == b"ok"
+        view("run", json.dumps([cases["slow"]]).encode())
+        wait_for(lambda state: any(t["status"] == "running" for t in state["tests"]))
+        view("stop", b"")
+        assert idle()["summary"]["result"] == "interrupted"
+    finally:
+        view("close", b"")
+        assert viewer.wait(timeout=5) == 0
+    print("Test UI selection, artifacts and stop passed.")
 
     write("reports/playwright.config.ts", """
         export default {projects:[{name:"team"}],reporter:[

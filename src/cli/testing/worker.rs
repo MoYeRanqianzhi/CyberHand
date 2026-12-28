@@ -44,6 +44,7 @@ impl Run<'_> {
             self.timed_out.set(true)
         }
         self.timed_out.get()
+            || self.options.ui.as_ref().is_some_and(|ui| ui.stopped())
             || self.options.max_failures != 0 && self.failures.get() >= self.options.max_failures
     }
     fn failure(&self) {
@@ -179,6 +180,9 @@ impl Worker<'_> {
             if let Some(error) = step.get_mut("error") {
                 self.group.code.map_error(error);
             }
+        }
+        if let Some(ui) = &self.run.options.ui {
+            ui.artifacts(&self.cases[self.rows.len()].key, &active.paths.output, &row);
         }
         self.rows.push(row);
         Ok(())
@@ -397,6 +401,7 @@ impl Worker<'_> {
             tokio::select! {
                 biased;
                 _=run.stop.notified()=>bail!("test run stopped"),
+                _=super::ui::interrupted(run.options)=>bail!("test run interrupted"),
                 _=stop=>bail!("test or step timed out"),
                 result=next=>if result?{return Ok(())}
             }
