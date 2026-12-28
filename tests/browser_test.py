@@ -548,6 +548,52 @@ test('dynamic',async()=>{
         assert error in failed["error"],failed
     print("Dynamic imports, parallel initialization, cached failures and dependency scope passed.")
 
+    write("common/playwright.config.cjs", """const {defineConfig}=require('@playwright/test')
+module.exports=defineConfig({globalSetup:'./setup.cjs',reporter:['./report.cjs']})""")
+    write("common/report.cjs", """module.exports=class {onBegin(config,suite){
+        if(!suite.allTests().length)throw Error('missing CJS cases')
+    }}""")
+    write("common/setup.cjs", """module.exports=()=>{process.env.CJS=require('./params.json').mode}""")
+    write("common/params.json", '{"mode":"ready"}')
+    write("common/counter.cjs", """exports.count=0
+exports.label='before'
+exports.seen=require('./cycle').label
+exports.label='after'
+exports.add=()=>++exports.count""")
+    write("common/cycle.js", "module.exports={label:require('./counter.cjs').label}")
+    write("common/esm.ts", """import {label} from './counter.cjs'
+export const getLabel=()=>label
+export const asyncFunction=async()=>await Promise.resolve(4)""")
+    write("common/cjs.spec.cjs", """const test=require('@playwright/test')
+const {expect}=test
+const data=require('./params')
+test('common',async()=>{
+    expect(test.test).toBe(test)
+    expect(data.mode).toBe(process.env.CJS)
+    expect(__filename).toContain('cjs.spec.cjs')
+    expect(__dirname.endsWith('common')).toBe(true)
+    const c=require('./counter')
+    expect(c.seen).toBe('before')
+    expect(require('./cycle').label).toBe('before')
+    expect(c.add()).toBe(1)
+    expect(require('./counter')).toBe(c)
+    const m=await import('./counter')
+    expect(m.default).toBe(c)
+    expect(m.count).toBe(1)
+    expect(require('./esm').getLabel()).toBe('after')
+    expect(await require('./esm').asyncFunction()).toBe(4)
+    expect((require=>require('node:fs'))(x=>x)).toBe('node:fs')
+})""")
+    assert run("common")["expected"] == 1
+    write("common/esm.ts", "export const n = await Promise.resolve(1)")
+    assert "top-level await" in run("common", "--list", fail=True)["error"]
+    for source,error in [("target","literal project module"),("'node:fs'","unsupported test module"),
+                         ("'../params'","outside workspace")]:
+        write("common/cjs.spec.cjs","test('denied',()=>require("+source+"))")
+        failed=run("common","--list",fail=True)
+        assert error in failed["error"], failed
+    print("CommonJS hooks, reporter, cycles, synchronous ES imports, shadowing and scope passed.")
+
     write("ignore/.gitignore", "generated/\n!generated/keep.spec.ts\n*.slow.spec.ts\n/top.spec.ts\n")
     write("ignore/generated/a.spec.ts", "test('ignored',()=>{})")
     write("ignore/generated/keep.spec.ts", "test('rescued',()=>{})")

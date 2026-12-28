@@ -11,8 +11,9 @@ use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
     ast::{
-        BindingPattern, Declaration, ExportDefaultDeclarationKind as DefaultExport, Expression,
-        ImportDeclarationSpecifier as Specifier, Statement, WithClause,
+        Argument, BindingPattern, Declaration, ExportDefaultDeclarationKind as DefaultExport,
+        Expression, ImportDeclarationSpecifier as Specifier, Statement, VariableDeclarationKind,
+        WithClause,
     },
 };
 use oxc_parser::Parser;
@@ -317,8 +318,74 @@ impl Import {
     }
 }
 
+// A CommonJS wrapper contains values, never a host require function.
+// Its export object is installed before execution so cycles can observe
+// writes made by the first module before requiring the next one.
+#[derive(Default)]
+struct CommonJs {
+    module: bool,
+    exports: bool,
+    test: bool,
+    dirname: bool,
+    filename: bool,
+    requires: BTreeSet<usize>,
+}
+
+impl CommonJs {
+    fn active(&self) -> bool {
+        self.module || self.exports
+    }
+
+    fn bindings(&self, index: usize, path: &Path, code: &mut String) -> Result<()> {
+        if self.active() {
+            write!(code, "__chCommon{index}={{exports:{{}}}};")?;
+            if self.module {
+                write!(code, "let module=__chCommon{index};")?;
+            }
+            if self.exports {
+                write!(code, "let exports=__chCommon{index}.exports;")?;
+            }
+        }
+        if self.filename {
+            write!(code, "const __filename={};", serde_json::to_string(path)?)?;
+        }
+        if self.dirname {
+            write!(
+                code,
+                "const __dirname={};",
+                serde_json::to_string(path.parent().context("missing module directory")?)?
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// A synchronous require can load ordinary ES modules too. Only the
+/// target and its static imports must be synchronous. Modules pulled
+/// in later with import() keep their own asynchronous initialization.
+fn synchronous(units: &[Unit], paths: &[PathBuf]) -> Result<BTreeSet<usize>> {
+    let mut sync = BTreeSet::new();
+    let mut pending = units
+        .iter()
+        .flat_map(|unit| unit.common.requires.iter().copied())
+        .collect::<Vec<_>>();
+    while let Some(i) = pending.pop() {
+        if sync.insert(i) {
+            ensure!(
+                !units[i].top_level_await,
+                "cannot require a module with top-level await: {}",
+                paths[i].display()
+            );
+            pending.extend_from_slice(&units[i].imports);
+        }
+    }
+    Ok(sync)
+}
+
 #[derive(Default)]
 struct Unit {
+    common: CommonJs,
+    top_level_await: bool,
     literals: Vec<Literal>,
     imports: Vec<usize>,
     required: Vec<(usize, String)>,
@@ -372,6 +439,10 @@ fn rewrite(source: &mut Source, mut edits: Vec<(Span, String)>) -> Result<String
     let mut pos = 0;
     let (mut line, mut from, mut to) = (1, 1, 1);
     for (span, replacement) in edits {
+        ensure!(
+            pos <= span.start as usize,
+            "overlapping test module bindings"
+        );
         let before = &source.text[pos..span.start as usize];
         body.push_str(before);
         if let Some((_, last)) = before.rsplit_once('\n') {
@@ -630,7 +701,66 @@ fn parse(
             .unwrap_or_else(|| local.to_string());
         unit.export(exported.as_str(), expression)?;
     }
+    // Only unbound Node globals belong to the module wrapper. A parameter
+    // or local named require, exports, or module keeps its JS meaning.
     for node in semantic.nodes().iter() {
+        match node.kind() {
+            AstKind::IdentifierReference(id) if semantic.is_reference_to_global_variable(id) => {
+                match id.name.as_str() {
+                    "module" => unit.common.module = true,
+                    "exports" => unit.common.exports = true,
+                    "__filename" => unit.common.filename = true,
+                    "__dirname" => unit.common.dirname = true,
+                    _ => {}
+                }
+            }
+            AstKind::CallExpression(call) => {
+                let Expression::Identifier(id) = call.callee.get_inner_expression() else {
+                    continue;
+                };
+                if id.name != "require" || !semantic.is_reference_to_global_variable(id) {
+                    continue;
+                }
+                let [Argument::StringLiteral(specifier)] = call.arguments.as_slice() else {
+                    bail!("require needs a literal project module name")
+                };
+                let name = specifier.value.as_str().context("invalid module name")?;
+                let replacement = match Import::resolve(resolver, path, paths, name, false)? {
+                    Import::Builtin(true) => "__chTestAPI".to_string(),
+                    Import::Builtin(false) => {
+                        unit.common.test = true;
+                        "__chRequireTest()".to_string()
+                    }
+                    Import::File(i) => {
+                        unit.common.requires.insert(i);
+                        format!("__chRequire{i}()")
+                    }
+                };
+                edits.push((call.span, replacement));
+            }
+            AstKind::AwaitExpression(_)
+            | AstKind::ForOfStatement(_)
+            | AstKind::VariableDeclaration(_) => {
+                let is_await = match node.kind() {
+                    AstKind::ForOfStatement(f) => f.r#await,
+                    AstKind::VariableDeclaration(v) => {
+                        v.kind == VariableDeclarationKind::AwaitUsing
+                    }
+                    _ => true,
+                };
+                if is_await
+                    && !semantic.nodes().ancestor_kinds(node.id()).any(|kind| {
+                        matches!(
+                            kind,
+                            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
+                        )
+                    })
+                {
+                    unit.top_level_await = true;
+                }
+            }
+            _ => {}
+        }
         let AstKind::ImportExpression(expr) = node.kind() else {
             continue;
         };
@@ -724,11 +854,48 @@ pub(super) fn module(
         "async function __chDynamic(load,read){await Promise.resolve();await load();return read()}"
     )
     .to_owned();
-    for i in 0..units.len() {
-        writeln!(
-            &mut code,
-            "let __chModule{i},__chReady{i};function __chLoad{i}(stack=[]){{if(!stack.includes({i}))return __chReady{i}??=__chInit{i}([...stack,{i}])}}"
-        )?;
+    let sync = synchronous(&units, &paths)?;
+    if units.iter().any(|u| u.common.test) {
+        // Playwright's test export is both callable and destructurable.
+        // Expose just the public API, keeping runner methods private.
+        // The two self references must stay out of Object.assign's
+        // value traversal. Resolve them only on property access.
+        code.push_str("function __chRequireTest(){const t=__chTestAPI.test;if(t.test===t)return t;Object.assign(t,{");
+        for key in API {
+            if key != "test" {
+                write!(code, "{key}:__chTestAPI.{key},")?;
+            }
+        }
+        code.push_str("});for(const name of ['default','test'])Object.defineProperty(t,name,{get:()=>t});return t}");
+    }
+    for (i, unit) in units.iter().enumerate() {
+        if unit.common.active() {
+            write!(&mut code, "let __chCommon{i};")?;
+        }
+        if sync.contains(&i) {
+            // Remove a failed synchronous module from the interpreter's
+            // cache. A later require may retry it, as in CommonJS.
+            write!(
+                &mut code,
+                "let __chModule{i};function __chLoad{i}(stack=[]){{if(__chModule{i})return;try{{__chInit{i}([...stack,{i}])}}catch(e){{__chModule{i}=undefined;throw e}}}}"
+            )?;
+            write!(
+                &mut code,
+                "function __chRequire{i}(){{__chLoad{i}();return "
+            )?;
+            if unit.common.active() {
+                writeln!(&mut code, "__chCommon{i}.exports}}")?;
+            } else if paths[i].extension().is_some_and(|s| s == "json") {
+                writeln!(&mut code, "__chModule{i}.default}}")?;
+            } else {
+                writeln!(&mut code, "__chModule{i}}}")?;
+            }
+        } else {
+            writeln!(
+                &mut code,
+                "let __chModule{i},__chReady{i};function __chLoad{i}(stack=[]){{if(!stack.includes({i}))return __chReady{i}??=__chInit{i}([...stack,{i}])}}"
+            )?;
+        }
     }
     let mut line = units.len() as u32 + 1;
     let mut required = vec![BTreeSet::new(); units.len()];
@@ -738,18 +905,24 @@ pub(super) fn module(
         }
     }
     for (i, unit) in units.iter().enumerate() {
-        let fields = exports(&units, i)?;
+        let mut fields = exports(&units, i)?;
+        if unit.common.active() {
+            fields.entry("default".into()).or_insert_with(|| format!("__chCommon{i}.exports?.__esModule?__chCommon{i}.exports.default:__chCommon{i}.exports"));
+        }
         for key in &required[i] {
             ensure!(
-                fields.contains_key(*key),
+                fields.contains_key(*key) || unit.common.active(),
                 "unknown test import {key} from {}",
                 paths[i].display()
             );
         }
-        write!(
-            &mut code,
-            "async function __chInit{i}(__chChain){{__chModule{i}={{"
-        )?;
+        let asynchronous = !sync.contains(&i);
+        if asynchronous {
+            code.push_str("async ");
+        }
+        write!(&mut code, "function __chInit{i}(__chChain){{")?;
+        unit.common.bindings(i, &paths[i], &mut code)?;
+        write!(&mut code, "__chModule{i}={{")?;
         for (key, expr) in fields {
             write!(
                 &mut code,
@@ -759,12 +932,25 @@ pub(super) fn module(
         }
         code.push_str("};");
         for dep in &unit.imports {
-            write!(&mut code, "await __chLoad{dep}(__chChain);")?;
+            if asynchronous {
+                code.push_str("await ");
+            }
+            write!(&mut code, "__chLoad{dep}(__chChain);")?;
         }
         code.push('\n');
         sources[i].first = line + 1;
         code.push_str(&unit.body);
-        code.push_str("\n}\n");
+        code.push('\n');
+        if unit.common.active() {
+            // Named imports are views of enumerable exports. Don't copy
+            // untrusted keys onto Object.prototype or call user getters
+            // while constructing the namespace.
+            write!(
+                &mut code,
+                ";for(const key of Object.keys(__chCommon{i}.exports??{{}}))if(!Object.prototype.hasOwnProperty.call(__chModule{i},key))Object.defineProperty(__chModule{i},key,{{enumerable:true,get:()=>__chCommon{i}.exports[key]}});"
+            )?;
+        }
+        code.push_str("}\n");
         line += unit.body.matches('\n').count() as u32 + 3;
         ensure!(code.len() <= SOURCE_BYTES, "linked test exceeds 128 KiB");
     }
