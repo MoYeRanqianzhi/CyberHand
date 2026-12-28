@@ -1,185 +1,142 @@
-//! Convert the browser's columnar snapshot to a passive tree. Read native
-//! document data rather than invoking accessors supplied by page scripts.
-//! Frames, including cross-process documents, retain their native IDs.
+//! A passive document snapshot for each frame. Keep the native owner
+//! mapping on the host so identical URLs, srcdoc and cross-origin frames
+//! cannot redirect a recorded child to a different element.
 use super::Page;
-use anyhow::Result;
+use crate::browser::{Frame, locator::Group};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-// The frame ID comes from the protocol, never the document. Keep a
-// shared work budget across all origins of one observation.
-pub(super) async fn inspect(page: &Page<'_>, id: &str, budget: &mut u64) -> Result<Vec<Value>> {
+pub(super) async fn inspect(
+    page: &Page<'_>,
+    id: &str,
+    frames: &[Frame],
+    budget: &mut u64,
+    remaining: &mut usize,
+) -> Result<Value> {
     let world = page.world(false).await?;
-    let snapshot=crate::browser::value(page.call("Runtime.callFunctionOn",json!({
+    let group = Group {
+        page,
+        name: uuid::Uuid::new_v4().to_string(),
+    };
+    let mut args = vec![json!({"value":*budget})];
+    let mut owners = Vec::new();
+    for child in frames.iter().filter(|f| f.parent_id.as_deref() == Some(id)) {
+        // An owner can vanish during navigation. Omit that reference
+        // instead of inferring a correspondence from URL or DOM order.
+        let Ok(node) = page.owner_backend(&child.id).await else {
+            continue;
+        };
+        let Ok(object) = page.resolve_backend(&node, world, &group.name).await else {
+            continue;
+        };
+        if let Some(key) = object["objectId"].as_str() {
+            owners.push(child.id.as_str());
+            args.push(json!({"objectId":key}));
+        }
+    }
+    let snapshot = crate::browser::value(page.call("Runtime.callFunctionOn",json!({
         "executionContextId":world,"returnByValue":true,"functionDeclaration":include_str!("document.js"),
-        "arguments":[{"value":*budget}]
+        "arguments":args
     })).await?)?;
     *budget = snapshot["remaining"].as_u64().unwrap_or(0).min(*budget);
-    let mut frames = documents(&snapshot);
-    for frame in &mut frames {
-        frame["frameId"] = json!(id);
-    }
-    Ok(frames)
+    document(&snapshot, id, &owners, remaining)
 }
 
-fn string<'a>(table: &'a Value, index: &Value) -> &'a str {
-    index
-        .as_u64()
-        .and_then(|i| table[i as usize].as_str())
-        .unwrap_or("")
-}
-
-pub(super) fn documents(snapshot: &Value) -> Vec<Value> {
-    let strings = &snapshot["strings"];
-    let mut result = vec![];
-    let mut remaining = 2usize << 20;
-    for doc in snapshot["documents"]
+fn document(snapshot: &Value, id: &str, owners: &[&str], remaining: &mut usize) -> Result<Value> {
+    let table = snapshot["strings"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .take(128)
-    {
-        let nodes = &doc["nodes"];
-        let count = nodes["nodeType"].as_array().map_or(0, Vec::len).min(32_768);
-        let mut trees = Vec::<Option<Value>>::with_capacity(count);
-        let mut depths = vec![0; count];
-        let mut root = None;
-        let mut limited = doc["truncated"] == true;
-        let mut values = nodes["inputValue"]["index"]
+        .context("missing DOM strings")?;
+    let rows = snapshot["rows"].as_array().context("missing DOM rows")?;
+    ensure!(rows.len() <= 32768, "too many DOM nodes");
+    let string = |index: &Value| {
+        index
+            .as_u64()
+            .and_then(|n| table.get(n as usize))
+            .and_then(Value::as_str)
+            .context("invalid DOM string")
+    };
+    let mut nodes = Vec::with_capacity(rows.len());
+    let mut limited = snapshot["truncated"] == true;
+    // An interned string may be referenced thousands of times. Bound
+    // the expanded text separately across the entire frame collection.
+    for row in rows {
+        let row = row
             .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .peekable();
-        for i in 0..count {
-            let parent = nodes["parentIndex"][i]
-                .as_u64()
-                .map(|n| n as usize)
-                .filter(|n| *n < i);
-            let value = if values
-                .peek()
-                .is_some_and(|(_, v)| v.as_u64() == Some(i as u64))
-            {
-                let (index, _) = values.next().unwrap();
-                Some(string(strings, &nodes["inputValue"]["value"][index]))
-            } else {
-                None
-            };
-            let kind = nodes["nodeType"][i].as_u64();
-            let tag = string(strings, &nodes["nodeName"][i]);
-            let is_root = kind == Some(1) && tag == "HTML" && root.is_none();
-            if is_root {
-                root = Some(i)
-            }
-            if let Some(p) = parent {
-                depths[i] = depths[p] + 1
-            }
-            if depths[i] > 64 || remaining == 0 {
+            .filter(|r| r.len() >= 3)
+            .context("invalid DOM node")?;
+        let mut charge = |text: &str| {
+            if text.len() > *remaining {
                 limited = true;
-                trees.push(None);
-                continue;
+                *remaining = 0;
+                false
+            } else {
+                *remaining -= text.len();
+                true
             }
-            if !is_root && parent.is_none_or(|p| trees[p].is_none()) {
-                trees.push(None);
-                continue;
+        };
+        let value = if row[1] == -1 {
+            let text = string(&row[2])?;
+            if !charge(text) {
+                break;
             }
-            let mut charge = |text: &str| {
-                if text.len() > remaining {
-                    limited = true;
-                    remaining = 0;
-                    false
-                } else {
-                    remaining -= text.len();
-                    true
-                }
-            };
-            let item = match kind {
-                Some(3) => {
-                    let text = string(strings, &nodes["nodeValue"][i]);
-                    charge(text).then(|| json!(text))
-                }
-                Some(1)
-                    if !matches!(
-                        tag,
-                        "SCRIPT" | "NOSCRIPT" | "OBJECT" | "EMBED" | "BASE" | "META"
-                    ) && charge(tag) =>
+            json!(text)
+        } else {
+            let tag = string(&row[1])?;
+            if !charge(tag) {
+                break;
+            }
+            let mut attrs = serde_json::Map::new();
+            for [key, val] in row[3..].as_chunks::<2>().0 {
+                let (key, val) = (string(key)?, string(val)?);
+                if val
+                    .trim_start()
+                    .get(..11)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("javascript:"))
                 {
-                    let mut attrs = serde_json::Map::new();
-                    for pair in nodes["attributes"][i]
-                        .as_array()
-                        .map(Vec::as_slice)
-                        .unwrap_or_default()
-                        .as_chunks::<2>()
-                        .0
-                    {
-                        let key = string(strings, &pair[0]);
-                        let val = string(strings, &pair[1]);
-                        let lower = key.to_ascii_lowercase();
-                        if lower.starts_with("on")
-                            || matches!(
-                                lower.as_str(),
-                                "srcdoc"
-                                    | "nonce"
-                                    | "integrity"
-                                    | "value"
-                                    | "formaction"
-                                    | "action"
-                            )
-                            || val
-                                .trim_start()
-                                .to_ascii_lowercase()
-                                .starts_with("javascript:")
-                        {
-                            continue;
-                        }
-                        if !charge(key) || !charge(val) {
-                            break;
-                        }
-                        attrs.insert(key.to_owned(), json!(val));
-                    }
-                    if let Some(val) = value
-                        && !matches!(
-                            attrs
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .map(str::to_ascii_lowercase)
-                                .as_deref(),
-                            Some("password" | "hidden" | "file")
-                        )
-                        && charge(val)
-                    {
-                        attrs.insert("value".into(), json!(val));
-                    }
-                    Some(json!([tag, attrs]))
+                    continue;
                 }
-                _ => None,
-            };
-            trees.push(item);
-        }
-        let Some(root) = root else { continue };
-        // Move each child just once. Reverse traversal puts siblings in
-        // reverse order, corrected locally when their parent is complete.
-        for i in (root..count).rev() {
-            if let Some(Value::Array(node)) = &mut trees[i] {
-                node[2..].reverse()
+                if !charge(key) || !charge(val) {
+                    break;
+                }
+                attrs.insert(key.to_owned(), json!(val));
             }
-            if i != root
-                && let Some(child) = trees[i].take()
-                && let Some(p) = nodes["parentIndex"][i].as_u64()
-                && let Some(Value::Array(parent)) = &mut trees[p as usize]
+            if matches!(tag, "IFRAME" | "FRAME")
+                && let Some(frame) = row[2].as_u64().and_then(|i| owners.get(i as usize))
             {
-                parent.push(child)
+                attrs.insert("src".into(), json!(format!("/snapshot/{frame}")));
             }
-        }
-        if let Some(tree) = trees[root].take() {
-            let mut data = json!({"frameId":string(strings,&doc["frameId"]),
-                "frameUrl":string(strings,&doc["documentURL"]),"doctype":"html",
-                "resourceOverrides":[],"truncated":limited || nodes["nodeType"].as_array().is_some_and(|nodes|nodes.len()>count)});
-            data["html"] = tree;
-            result.push(data)
-        }
-        if remaining == 0 {
+            Value::Array(vec![json!(tag), Value::Object(attrs)])
+        };
+        nodes.push(value);
+        if *remaining == 0 {
+            limited |= nodes.len() < rows.len();
             break;
         }
     }
-    result
+    ensure!(
+        nodes.first().is_some_and(|n| n[0] == "HTML"),
+        "missing document root"
+    );
+    // Move each child exactly once. Reverse traversal puts siblings in
+    // reverse order, corrected locally when their parent is complete.
+    for i in (0..nodes.len()).rev() {
+        if let Some(node) = nodes[i].as_array_mut() {
+            node[2..].reverse()
+        }
+        if i != 0 {
+            let parent = rows[i][0]
+                .as_u64()
+                .filter(|&n| n < i as u64)
+                .context("invalid DOM parent")?;
+            let child = nodes[i].take();
+            nodes[parent as usize]
+                .as_array_mut()
+                .context("invalid DOM parent")?
+                .push(child);
+        }
+    }
+    let mut frame = json!({"frameId":id,"frameUrl":string(&snapshot["documentURL"])?,
+        "doctype":"html","resourceOverrides":[],"truncated":limited});
+    frame["html"] = nodes.swap_remove(0);
+    Ok(frame)
 }

@@ -153,6 +153,17 @@ impl Args {
                 Box::pin(browser.execute(json!({"action":"resize","width":width,"height":height})))
                     .await?;
             }
+            if html.contains("<iframe ") {
+                // Chromium can drop the connection when a sandboxed
+                // srcdoc is written directly into startup about:blank.
+                // Give the replica its own opaque document first. Keep
+                // both CSP and the per-frame sandbox intact and avoid
+                // exposing the full snapshot in the browser URL.
+                browser
+                    .page(None)?
+                    .goto("data:text/html;charset=utf-8,")
+                    .await?;
+            }
             let mut request = json!({"action":"set-content"});
             request["html"] = Value::String(html);
             Box::pin(browser.execute(request)).await?;

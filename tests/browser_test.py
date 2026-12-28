@@ -847,6 +847,12 @@ test('fresh',async({browser,context,page})=>{
     expect(browser.id()).toBe(last)
     expect(await context.cookies()).toHaveLength(0)
     expect(page.url()).toBe('about:blank')
+    await page.setContent('<input checked type=checkbox><input type=password value=omitted><textarea>old</textarea><div></div><iframe srcdoc="Left"></iframe><iframe srcdoc="Right"></iframe>')
+    await page.evaluate(()=>{
+        document.querySelector('input').checked=false
+        document.querySelector('textarea').value='Edited'
+        document.querySelector('div').attachShadow({mode:'open'}).innerHTML='<b>Nested</b>'
+    })
 })
 """)
     r = run("pages", "--timeout=60000")
@@ -856,6 +862,18 @@ test('fresh',async({browser,context,page})=>{
         assert files["screenshot"].read_bytes().startswith(b"\x89PNG")
         with ZipFile(files["trace"]) as archive:
             assert "trace.trace" in archive.namelist()
+            if test["title"] == "fresh":
+                # Both children use about:srcdoc. Their owner references
+                # must survive independently, even when URLs coincide.
+                frames = [event["snapshot"] for event in map(json.loads, archive.read("trace.trace").splitlines())
+                          if event["type"] == "frame-snapshot"]
+                main = next(s for s in frames if s["isMainFrame"] and "Nested" in str(s["html"]))
+                tree = str(main["html"])
+                assert "Edited" in tree and "omitted" not in tree, tree
+                assert "__playwright_shadow_root_" in tree and "__playwright_checked_': 'false'" in tree
+                children = {s["frameId"] for s in frames if not s["isMainFrame"] and
+                            (s["callId"], s["phase"]) == (main["callId"], main["phase"])}
+                assert len(children) == 2 and all("/snapshot/" + child in tree for child in children)
         assert files["video"].read_bytes().startswith(b"\x1aE\xdf\xa3")
     print("Shared browser, isolated context, automatic trace, screenshot and video passed for", list(presets))
     if "chromium" in presets:

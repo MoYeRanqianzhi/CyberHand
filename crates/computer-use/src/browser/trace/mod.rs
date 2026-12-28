@@ -403,45 +403,24 @@ impl Action {
                     c.push(event)
                 })
             };
-            if page.browser.inspector() {
-                let mut budget = 8 << 20;
-                for frame in page.frames().into_iter().take(128) {
-                    if budget < 64 {
-                        break;
-                    }
-                    // A disappearing subframe must not discard snapshots
-                    // of its parent or other independent frames.
-                    let Ok(child) = page.frame_by_id(&frame.id).await else {
-                        continue;
-                    };
-                    match dom::inspect(&child, &frame.id, &mut budget).await {
-                        Ok(frames) => frames.into_iter().for_each(&publish),
-                        Err(error) if frame.id == main => return Err(error),
-                        Err(_) => continue,
-                    }
+            let mut frames = page.frames();
+            frames.truncate(128);
+            let mut budget = 8 << 20;
+            let mut remaining = 2 << 20;
+            for frame in &frames {
+                if budget < 64 || remaining == 0 {
+                    break;
                 }
-                return Ok(());
-            }
-            let sessions = self.wire.state(|s| {
-                s.targets
-                    .iter()
-                    .filter(|t| {
-                        matches!(t.info.kind.as_str(), "page" | "iframe")
-                            && s.under(t, &page.session)
-                    })
-                    .map(|t| t.session.clone())
-                    .collect::<Vec<_>>()
-            });
-            for session in sessions {
-                let tree = self
-                    .wire
-                    .call(
-                        &session,
-                        "DOMSnapshot.captureSnapshot",
-                        json!({"computedStyles":[]}),
-                    )
-                    .await?;
-                dom::documents(&tree).into_iter().for_each(&publish);
+                // A disappearing subframe must not discard observations
+                // of the parent or any independent sibling.
+                let Ok(child) = page.frame_by_id(&frame.id).await else {
+                    continue;
+                };
+                match dom::inspect(&child, &frame.id, &frames, &mut budget, &mut remaining).await {
+                    Ok(data) => publish(data),
+                    Err(error) if frame.id == main => return Err(error),
+                    Err(_) => continue,
+                }
             }
         }
         Ok(())
