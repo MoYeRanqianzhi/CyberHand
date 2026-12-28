@@ -1305,6 +1305,19 @@ mod tests {
         );
         assert!(!after_release("").rows.iter().any(|i| i.label == "/new"));
         assert_eq!(after_release("continue").accept(), Some(Command::Continue));
+        // The tray has an independent conversation submenu. Its actions
+        // must follow the same lease even while the editor is hidden.
+        for finishing in [true, false] {
+            c.finishing_session = finishing;
+            let menu = c.menu(Task::Stopped, false);
+            let actions = menu.items.iter().flat_map(|i| &i.children);
+            assert_eq!(
+                actions
+                    .filter(|i| matches!(i.command, Some(Command::New | Command::Sessions)))
+                    .count(),
+                if finishing { 0 } else { 2 }
+            );
+        }
     }
 
     #[test]

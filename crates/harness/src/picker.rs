@@ -215,7 +215,24 @@ impl Preview {
         }
     }
 
+    // A restored draft or an asynchronous edit can arrive between
+    // window events. Resolve its actions before Enter, Tab or a click
+    // can consume the old selection, even if no paint has run yet.
+    pub fn sync_picker(&mut self, controls: &Controls, task_changed: bool) {
+        if !self.refresh {
+            return;
+        }
+        if !self.input.empty() || self.input.native() || task_changed {
+            self.showcase = None;
+        }
+        self.refresh_picker(controls);
+    }
+
     pub fn refresh_picker(&mut self, controls: &Controls) {
+        // Explicit refreshes (paste, worker completion and file picker
+        // activation) satisfy the pending edit too. Do not reissue an
+        // identical directory search on the next native event.
+        self.refresh = false;
         if let Some(line) = &self.picker.line {
             let value = line.value();
             if let Some(query) = value.strip_prefix('@') {

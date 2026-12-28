@@ -2705,19 +2705,14 @@ impl App {
         }
         let task = v.input.task;
         let picking = v.panel.settings;
+        v.sync_picker(&self.controls, false);
         if v.window.id() == id {
             v.handle(event, events, &self.clipboard)?;
         } else {
             v.popup_event(id, event)?;
         }
         let command = v.request.take();
-        if std::mem::take(&mut v.refresh) {
-            let query = v.input.command();
-            if query.is_some() || !v.input.empty() || v.input.native() || task != v.input.task {
-                v.showcase = None;
-            }
-            v.refresh_picker(&self.controls);
-        }
+        v.sync_picker(&self.controls, task != v.input.task);
         if task != v.input.task {
             self.sync_tray();
         }
@@ -2869,10 +2864,9 @@ impl ApplicationHandler<Event> for App {
                             Err(_) => false,
                         };
                         v.update();
-                        if v.picker.line.is_some() {
-                            v.refresh_picker(&self.controls);
-                        }
-                        if !pasted {
+                        if pasted {
+                            v.sync_picker(&self.controls, false);
+                        } else {
                             v.notice("无法粘贴此内容", "Cannot paste this content");
                         }
                     }

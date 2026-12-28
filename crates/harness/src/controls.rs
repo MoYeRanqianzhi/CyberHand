@@ -1224,7 +1224,7 @@ impl Controls {
                 Messages(crate::messages::View::TIMELINE),
             ),
         ];
-        if !task.active() {
+        if self.can_switch_session(task) {
             conversations.extend([
                 Item::new(self.tr("新建并固定", "New conversation"), New),
                 Item::new(self.tr("恢复并固定", "Resume and pin"), Sessions),
