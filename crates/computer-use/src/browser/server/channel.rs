@@ -219,6 +219,7 @@ impl Channel {
             self.bindings().await?;
             self.routes().await?;
             self.frame_events()?;
+            self.inspector_debug();
             self.flush(stream).await?;
             if self.closing {
                 return Ok(());
@@ -234,6 +235,7 @@ impl Channel {
                     s.targets.iter().any(|t|t.routes.waiting(self.run)||t.frame_waiting(self.run))).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
                 _=self.handlers.ready.notified()=>self.locator_events(),
                 _=self.recorder.ready.notified()=>self.record_actions(),
+                Some(control)=self.recorder.controls.receiver.recv(), if !resumed=>Box::pin(self.inspector_control(control)).await,
                 Some(check)=self.debug.points.recv()=>self.debug_point(check),
                 Some(done)=pending.next(),if !pending.is_empty()=>{
                     self.finish_command(done,&mut active).await?;
@@ -737,9 +739,9 @@ impl Channel {
         let object = self.objects.get(guid).context(CLOSED_OBJECT)?.clone();
         let scope = &object.scope;
         let result = match (object.kind, method) {
-            ("Debugger", _) => self.debug_control(&object, method, params)?,
+            ("Debugger", _) => self.debug_control(&object.scope.context, method, params)?,
             ("BrowserContext", "pause") => Value::Null,
-            ("BrowserContext", "startRecording" | "stopRecording") => {
+            ("BrowserContext", "startRecording" | "stopRecording" | "showRecorder") => {
                 Box::pin(self.record_command(&object, method, params)).await?
             }
             ("Browser", "close") => {

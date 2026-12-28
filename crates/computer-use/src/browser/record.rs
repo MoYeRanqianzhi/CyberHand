@@ -45,6 +45,7 @@ pub(super) struct Feed {
     pub ready: Arc<Notify>,
     pub batch: Mutex<Batch>,
     pub attribute: String,
+    pub inspect: bool,
 }
 
 impl Feed {
@@ -112,9 +113,10 @@ impl Recording {
             .as_ref()
             .map(|f| {
                 format!(
-                    ",({})([], 'semantics', {{}}),{}",
+                    ",({})([], 'semantics', {{}}),{},{}",
                     include_str!("selectors.js"),
-                    json!(f.attribute)
+                    json!(f.attribute),
+                    f.inspect
                 )
             })
             .unwrap_or_default();

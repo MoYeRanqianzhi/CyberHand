@@ -1,11 +1,13 @@
 // This runs in an isolated world. Do not expose recorder state to the
 // document or consume synthetic events dispatched by application scripts.
-(key,semantics,attribute="data-testid")=>{
+(key,semantics,attribute="data-testid",inspect=false)=>{
     const report=globalThis[key]
     if(!report || report.dispose)return
     const stop=new AbortController()
+    let outline
     Object.defineProperty(report,"dispose",{value:()=>{
         observer.disconnect()
+        outline?.remove()
         stop.abort()
         report.close?.()
         delete globalThis[key]
@@ -85,6 +87,27 @@
         const source=e.composedPath().find(n=>n instanceof Element)
         if(!source)return
         const el=source.closest("button,a[href],input,select,textarea,[role=button],[contenteditable=true]")||source
+        if(inspect){
+            // Inspecting must not activate a link, edit the selection
+            // or emit input values. Keep picking across page changes.
+            if(e.type==="mousemove"){
+                const r=el.getBoundingClientRect()
+                if(!outline){
+                    outline=document.createElement("div")
+                    outline.setAttribute("aria-hidden","true")
+                    outline.style.cssText="all:initial!important;position:fixed!important;pointer-events:none!important;z-index:2147483647!important;outline:2px solid #067d71!important;background:rgba(6,125,113,.14)!important"
+                }
+                if(!outline.isConnected)document.documentElement?.appendChild(outline)
+                for(const k of ["left","top","width","height"])outline.style.setProperty(k,r[k]+"px","important")
+            }else if(e.type==="mouseout"){
+                if(!e.relatedTarget)outline?.remove()
+            }else{
+                e.preventDefault()
+                e.stopImmediatePropagation()
+                if(e.type==="click" && e.button===0)emit(el,"pick")
+            }
+            return
+        }
         if(e.type==="keydown"){
             // Native select controls report the final option through
             // change. Replaying the arrows as well can skip an option.
@@ -126,8 +149,9 @@
     // document and its isolated world. Reattach on root replacement,
     // without polling or installing duplicate listeners on normal edits.
     function listen(){
-        for(const type of ["click","auxclick","keydown","input","change"])
-            addEventListener(type,handle,{capture:true,signal:stop.signal})
+        const types=inspect?["mousemove","mouseout","pointerdown","pointerup","mousedown","mouseup","click","auxclick","contextmenu"]:
+            ["click","auxclick","keydown","input","change"]
+        for(const type of types)addEventListener(type,handle,{capture:true,signal:stop.signal})
     }
     const observer=new MutationObserver(listen)
     observer.observe(document,{childList:true})

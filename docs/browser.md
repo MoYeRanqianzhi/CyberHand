@@ -744,6 +744,10 @@ Harness 的浏览器在浮窗里管理。用 `/tasks` 选择「审阅」，或�
 
 连接远程 Playwright 服务端后，同一上下文中的多个标签可以分别开始和结束录制。最后一个标签停止时才会解除上下文订阅。回放函数由 Rust 根据结构化动作和定位器生成，忽略服务端附带的代码。对端没有明确标记为非敏感的填充值都需要在回放时传入，包括官方服务端录制的普通文本。遇到无法转换的操作时，只保留此前的步骤，并返回 `truncated: true`。
 
+连接有界面的 CyberHand 服务端时，Playwright 客户端可以用 `await context._showRecorder({mode: 'recording'})` 打开交互式录制器。面板在浏览器所在的机器上打开，使用独立的临时上下文，不会出现在客户端的页面列表中。选 **Pick locator** 后点击目标可复制定位器，这次点击会被拦截。选 **Record** 继续记录，选 **Stop** 解除页面监听。可用 **Pause next**、**Step** 和 **Resume** 调试同一连接的操作。
+
+传入 `mode: 'inspecting'` 可从拾取模式开始。`testIdAttributeName` 指定测试属性，`language` 选择生成代码的语言，`pauseOnNextStatement` 在下一步暂停。面板只保留最近 1024 条、合计 512 KiB 以内的操作。用 **Copy** 复制代码，远程调用不能通过 `outputFile` 或 `saveStorage` 写入宿主文件。面板与同一连接、同一上下文的程序化录制互斥，关闭面板或断开连接会清理监听。
+
 连接 CyberHand 服务端的 Playwright 客户端可通过 `BrowserContext` 的 `startRecording` 和 `stopRecording` 通道订阅整个上下文。`recorderEvent` 区分新增动作、更新动作和弹窗、下载、对话框信号。每次订阅单独合并连续输入和双击，包含随后新开的页面，停止或断开一个订阅不影响其他订阅。敏感输入和本地文件用 `inputs` 占位，录制事件不会附带这些值。
 
 Chromium、Firefox 和 WebKit 都在各个框架的隔离环境中记录操作。只有当前标签的输入会进入脚本。录制开始前已编辑的文字即使在录制期间失去焦点，也不会被当成新编辑。跨源框架按同级框架的顺序定位，回放前请检查页面结构是否变化。

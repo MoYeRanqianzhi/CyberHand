@@ -13,6 +13,7 @@ struct Control {
     guid: String,
     details: bool,
     listening: bool,
+    inspector: bool,
     next: bool,
     location: Option<Value>,
     paused: Option<Value>,
@@ -269,6 +270,23 @@ impl Store {
         );
     }
 
+    pub(super) fn inspector_state(&self, name: &str) -> (Option<&str>, bool, &str) {
+        let Some(control) = self.contexts.get(name) else {
+            return (None, false, "");
+        };
+        let paused = control
+            .paused
+            .as_ref()
+            .and_then(|id| self.calls.get(id))
+            .map(|call| call.title.as_str());
+        let call = self
+            .calls
+            .values()
+            .find(|c| c.context == name)
+            .map_or("", |c| &c.title);
+        (paused, control.next || control.location.is_some(), call)
+    }
+
     pub(super) fn stopped_request(&self, id: &Value) -> bool {
         self.calls
             .get(id)
@@ -292,16 +310,46 @@ impl Store {
 }
 
 impl Channel {
-    pub(super) fn debug_control(
-        &mut self,
-        object: &Object,
-        method: &str,
-        p: &Value,
-    ) -> Result<Value> {
+    // Closing a window releases only the stop that it requested.
+    // A separate protocol debugger remains in charge of its own steps.
+    pub(super) fn inspector_arm(&mut self, name: &str) {
+        if let Some(control) = self.debug.contexts.get_mut(name)
+            && control.paused.is_none()
+            && !control.next
+            && control.location.is_none()
+        {
+            control.inspector = true;
+            control.next = true;
+        }
+    }
+
+    pub(super) fn inspector_step(&mut self, name: &str, method: &str) -> Result<()> {
+        if method == "requestPause" {
+            self.inspector_arm(name);
+        } else {
+            self.debug_control(name, method, &Value::Null)?;
+            self.debug.contexts.get_mut(name).unwrap().inspector = method == "next";
+        }
+        Ok(())
+    }
+
+    pub(super) fn inspector_closed(&mut self, name: &str) {
+        if let Some(control) = self.debug.contexts.get_mut(name)
+            && control.inspector
+        {
+            control.inspector = false;
+            control.next = false;
+            if control.paused.is_some() {
+                let _ = self.debug_control(name, "resume", &Value::Null);
+            }
+        }
+    }
+
+    pub(super) fn debug_control(&mut self, name: &str, method: &str, p: &Value) -> Result<Value> {
         let control = self
             .debug
             .contexts
-            .get_mut(&object.scope.context)
+            .get_mut(name)
             .context("debugger closed")?;
         let guid = control.guid.clone();
         match method {
@@ -312,7 +360,7 @@ impl Channel {
                         .debug
                         .calls
                         .iter()
-                        .filter(|(_, call)| call.context == object.scope.context)
+                        .filter(|(_, call)| call.context == name)
                         .map(|(id, call)| call.update(id, None, "Call in progress"))
                         .collect();
                     if !rows.is_empty() {
@@ -322,6 +370,7 @@ impl Channel {
             }
             "requestPause" => {
                 ensure!(control.paused.is_none(), "Debugger is already paused");
+                control.inspector = false;
                 control.listening = true;
                 control.next = true;
                 control.location = None;
@@ -331,6 +380,7 @@ impl Channel {
                     .then(|| location(&p["location"]))
                     .transpose()?;
                 let id = control.paused.take().context("Debugger is not paused")?;
+                control.inspector = false;
                 control.next = method == "next";
                 control.location = target;
                 let call = self.debug.calls.get_mut(&id).unwrap();
@@ -412,8 +462,16 @@ impl Channel {
                         | "drop"
                 ),
         };
+        let pause = method == "pause" && object.kind == "BrowserContext";
+        if pause
+            && !control.listening
+            && self.recorder.has_panel(&object.scope.context)
+            && control.paused.is_none()
+        {
+            control.inspector = true;
+        }
         let stop = control.paused.is_none()
-            && ((control.listening && method == "pause" && object.kind == "BrowserContext")
+            && (((control.listening || control.inspector) && pause)
                 || (control.next && step(object.kind, method) && !(control.details && call.auto))
                 || control
                     .location
@@ -469,6 +527,8 @@ impl Channel {
         let guid = control.guid.clone();
         let details = control.details;
         if control.paused.as_ref() == Some(id) {
+            // An abort consumes the pause without passing through resume.
+            control.inspector = false;
             control.paused = None;
             self.emit(&guid, "pausedStateChanged", json!({}));
         }

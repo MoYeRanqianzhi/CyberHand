@@ -1556,7 +1556,12 @@ async function recordActions(first){
     assert.match(signal.code,/const page1 = await page1Promise;/)
     await context._startRecording({},captureLog())
     await assert.rejects(context._startRecording({},captureLog()),/already in progress/)
+    await assert.rejects(context._showRecorder({mode:'recording'}),/stop it before showing the recorder/)
     await context._stopRecording()
+    const pages=context.pages()
+    await context._showRecorder({mode:'recording'})
+    assert.deepEqual(context.pages(),pages)
+    await assert.rejects(context._startRecording({},captureLog()),/close it before starting a recording/)
     await context.close()
 }
 

@@ -64,6 +64,102 @@ async fn new_page(url: &str) -> Result<(Peer, String, String, String)> {
     Ok((peer, browser, context, frame))
 }
 
+// The panel is intentionally invisible on both ends of the published
+// connection. Only this in-process fixture can recover its private ID
+// and operate its actual controls with trusted browser input.
+#[tokio::test]
+#[ignore = "needs an installed Chromium browser"]
+async fn private_inspector_records_picks_and_releases_its_pause() -> Result<()> {
+    use crate::browser::Locator;
+    let server = BrowserServer::launch(
+        Launch {
+            executable: std::env::var_os("CH_TEST_BROWSER").map(Into::into),
+            ..Default::default()
+        },
+        ServerOptions::default(),
+    )
+    .await?;
+    let host = &server.browser;
+    let (mut peer, _, context, frame) = new_page(server.ws_endpoint()).await?;
+    let target = host.wire.state(|s| s.targets[0].info.clone());
+    send(
+        &mut peer,
+        &context,
+        "showRecorder",
+        json!({"outputFile":"remote.js"}),
+    )
+    .await?;
+    assert!(reply(&mut peer).await.is_err());
+    send(
+        &mut peer,
+        &context,
+        "showRecorder",
+        json!({"mode":"recording","testIdAttributeName":"data-key","pauseOnNextStatement":true}),
+    )
+    .await?;
+    reply(&mut peer).await?;
+    let panel = host.wire.state(|s| {
+        s.targets
+            .iter()
+            .find(|t| t.info.context != target.context)
+            .unwrap()
+            .info
+            .clone()
+    });
+    assert!(host.tabs().is_empty());
+    assert!(host.page(Some(&panel.id)).is_err());
+    let mut view = host.view();
+    view.guest = true;
+    view.contexts.insert("target".into(), target.context);
+    view.contexts.insert("inspector".into(), panel.context);
+    let page = view.page(Some(&target.id))?;
+    let ui = view.page(Some(&panel.id))?;
+    assert_eq!(ui.title().await?, "CyberHand Inspector");
+    page.evaluate("document.body.innerHTML='<button data-key=ok>Go</button>'; window.n=0; document.querySelector('button').onclick=()=>++n; void 0").await?;
+    // Use DOM observations for synchronization so neither command
+    // acknowledgement nor a synthetic button click can pass this test.
+    let wait = async |expression: &str| -> Result<()> {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if ui.evaluate(expression).await? == true {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("waiting for inspector: {expression}"))?
+    };
+    send(&mut peer, &frame, "click", json!({"selector":"button"})).await?;
+    wait("!document.getElementById('resume').disabled").await?;
+    assert_eq!(page.evaluate("n").await?, 0);
+    ui.click(&Locator::css("#resume")).await?;
+    reply(&mut peer).await?;
+    wait("document.querySelector('#code').textContent.includes('getByTestId')").await?;
+    ui.click(&Locator::css("#inspecting")).await?;
+    wait("document.querySelector('#inspecting').getAttribute('aria-pressed')==='true'").await?;
+    page.click(&Locator::css("button")).await?;
+    wait("document.querySelector('#locator').textContent.includes('getByTestId')").await?;
+    assert_eq!(page.evaluate("n").await?, 1);
+    ui.click(&Locator::css("#idle")).await?;
+    wait("document.querySelector('#idle').getAttribute('aria-pressed')==='true'").await?;
+    ui.click(&Locator::css("#requestPause")).await?;
+    wait("document.getElementById('requestPause').disabled").await?;
+    send(&mut peer, &frame, "click", json!({"selector":"button"})).await?;
+    wait("!document.getElementById('resume').disabled").await?;
+    ui.click(&Locator::css("#close")).await?;
+    reply(&mut peer).await?;
+    assert_eq!(page.evaluate("n").await?, 2);
+    timeout(
+        Duration::from_secs(5),
+        host.wire
+            .wait(|s| (s.guest_contexts.len() == 1).then_some(())),
+    )
+    .await??;
+    peer.close(None).await?;
+    server.close().await
+}
+
 // A dedicated Chromium server must have no owner page to include in
 // its first guest's performance trace. Keep the browser process usable
 // after the last private context has been closed.
