@@ -12,7 +12,7 @@ use oxc_ast::{
     AstKind,
     ast::{
         BindingPattern, Declaration, ExportDefaultDeclarationKind as DefaultExport, Expression,
-        ImportDeclarationSpecifier as Specifier, Statement,
+        ImportDeclarationSpecifier as Specifier, Statement, WithClause,
     },
 };
 use oxc_parser::Parser;
@@ -36,7 +36,7 @@ pub(super) fn read(path: &Path) -> Result<String> {
     Ok(content)
 }
 
-const EXTENSIONS: [&str; 6] = ["ts", "js", "mts", "mjs", "cts", "cjs"];
+const EXTENSIONS: [&str; 7] = ["ts", "js", "mts", "mjs", "cts", "cjs", "json"];
 const API: [&str; 12] = [
     "test",
     "mergeTests",
@@ -303,14 +303,29 @@ impl Unit {
         file: &Path,
         paths: &mut Vec<PathBuf>,
         name: Option<&str>,
+        attributes: Option<&WithClause<'_>>,
     ) -> Result<Import> {
         let name = name.context("invalid module name")?;
+        let json = attributes.filter(|clause| !clause.with_entries.is_empty());
+        if let Some(clause) = json {
+            ensure!(
+                clause.with_entries.len() == 1
+                    && clause.with_entries[0].key.as_js_str().as_str() == Some("type")
+                    && clause.with_entries[0].value.value.as_str() == Some("json"),
+                "unsupported import attributes for {name}"
+            );
+        }
         match name {
             "@playwright/test" | "playwright/test" | "cyberhand/test" | "playwright" => {
+                ensure!(json.is_none(), "expected JSON module {name}");
                 Ok(Import::Builtin(name == "playwright"))
             }
             _ => {
                 let path = resolver.resolve(file, name)?;
+                ensure!(
+                    json.is_none() || path.extension().is_some_and(|s| s == "json"),
+                    "expected JSON module {name}"
+                );
                 let index = paths.iter().position(|p| p == &path).unwrap_or_else(|| {
                     paths.push(path);
                     paths.len() - 1
@@ -378,6 +393,21 @@ fn parse(
     paths: &mut Vec<PathBuf>,
     source: &mut Source,
 ) -> Result<Unit> {
+    if path.extension().is_some_and(|s| s == "json") {
+        // Never splice JSON as an expression. Besides source injection,
+        // a JS literal would treat "__proto__" differently from JSON.
+        // Keep the original file in the graph for watches and Git selection.
+        let text = source.text.strip_prefix('\u{feff}').unwrap_or(&source.text);
+        serde_json::from_str::<Value>(text).context("invalid JSON module")?;
+        let quoted = serde_json::to_string(text)?
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+        return Ok(Unit {
+            exports: BTreeMap::from([("default".into(), "__chData".into())]),
+            body: format!("const __chData=JSON.parse({quoted});"),
+            ..Unit::default()
+        });
+    }
     let arena = Allocator::default();
     // External modules still need lexical import binding and dependency
     // tracking. Parse them as plain ECMAScript even in a TypeScript graph.
@@ -420,7 +450,13 @@ fn parse(
         let mut replacement = String::new();
         match stmt {
             Statement::ImportDeclaration(item) if !item.import_kind.is_type() => {
-                let module = unit.import(resolver, path, paths, item.source.value.as_str())?;
+                let module = unit.import(
+                    resolver,
+                    path,
+                    paths,
+                    item.source.value.as_str(),
+                    item.with_clause.as_deref(),
+                )?;
                 for spec in item.specifiers.iter().flatten() {
                     let expr = match spec {
                         Specifier::ImportSpecifier(s) if s.import_kind.is_type() => continue,
@@ -510,7 +546,13 @@ fn parse(
                 }
             }
             Statement::ExportFromDeclaration(item) if !item.export_kind.is_type() => {
-                let module = unit.import(resolver, path, paths, item.source.value.as_str())?;
+                let module = unit.import(
+                    resolver,
+                    path,
+                    paths,
+                    item.source.value.as_str(),
+                    item.with_clause.as_deref(),
+                )?;
                 for spec in &item.specifiers {
                     if !spec.export_kind.is_type() {
                         let expr = module.get(spec.local.name().as_str(), &mut unit)?;
@@ -519,7 +561,13 @@ fn parse(
                 }
             }
             Statement::ExportAllDeclaration(item) if !item.export_kind.is_type() => {
-                let module = unit.import(resolver, path, paths, item.source.value.as_str())?;
+                let module = unit.import(
+                    resolver,
+                    path,
+                    paths,
+                    item.source.value.as_str(),
+                    item.with_clause.as_deref(),
+                )?;
                 if let Some(name) = &item.exported {
                     unit.export(name.name().as_str(), module.namespace())?;
                 } else if let Import::File(i) = module {

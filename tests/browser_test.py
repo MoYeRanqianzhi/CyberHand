@@ -488,6 +488,29 @@ test('prebuilt',()=>{
     assert "build.external" in run("built", "--list", fail=True)["error"]
     print("External bundles, live imports, setup, reporter and import boundaries passed.")
 
+    write("data/playwright.config.ts", """import settings from './settings.json'
+export default {metadata:settings}""")
+    write("data/settings.json", '\ufeff{"mode":"fixture"}')
+    write("data/items.json", json.dumps({"__proto__":{"marker":7},"raw":"'); throw Error(1);//\u2028\\\"",
+                                         "values":[1,2]},ensure_ascii=False))
+    write("data/index.ts", """export {default as items} from './items.json' with {type:'json'}""")
+    write("data/value.spec.ts", """import data from './items.json' assert {type:'json'}
+import {items} from './index'
+test('json',({},info)=>{
+    expect(info.config.metadata.mode).toBe('fixture')
+    expect(data).toBe(items)
+    expect(items.values).toEqual([1,2])
+    expect(Object.keys(items)).toContain('__proto__')
+    expect(items.marker).toBeUndefined()
+    expect(items.raw).toContain('throw Error(1)')
+})""")
+    assert run("data")["expected"] == 1
+    write("data/items.json", "{};test('injected',()=>{})")
+    assert "invalid JSON module" in run("data","--list",fail=True)["error"]
+    write("data/value.spec.ts", "import value from './index' with {type:'json'}")
+    assert "expected JSON module" in run("data","--list",fail=True)["error"]
+    print("JSON data, attributes, shared identity and inert values passed.")
+
     write("ignore/.gitignore", "generated/\n!generated/keep.spec.ts\n*.slow.spec.ts\n/top.spec.ts\n")
     write("ignore/generated/a.spec.ts", "test('ignored',()=>{})")
     write("ignore/generated/keep.spec.ts", "test('rescued',()=>{})")
