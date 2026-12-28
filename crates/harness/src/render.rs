@@ -1,7 +1,7 @@
 //! The material, logo, caret and controls share a pass. The text mask is
 //! updated only when the line changes, independently of the animated glass.
 use crate::{
-    glass::Backdrop,
+    glass::{Backdrop, PanelSample},
     input::{Action, Line, MAX_FILES, VoiceUi},
     placement::{
         BUTTON_RADIUS, CARD_SIDE, CONTROL_INSET, CORNER, Card, Chip, GLASS_HEIGHT, HistoryBar,
@@ -302,7 +302,9 @@ impl Canvas {
         let bg = if frame.live() || frame.matte {
             None
         } else {
-            Some(Backdrop::behind(&window, frame.scale))
+            let (bg, sample) = Backdrop::panel(&window, frame.scale);
+            frame.panel_sample = sample;
+            Some(bg)
         };
         let renderer = self.renderer.detail(size, mask, photo, bg.as_ref());
         let instance = &renderer.gpu.instance;
@@ -417,9 +419,9 @@ impl Canvas {
     }
 
     // The visible rows and the GPU allocation have different lifetimes.
-    // Keep the largest surface seen in this one bounded menu until it
-    // closes. Shrinking, then backspacing to the full menu does not
-    // drain the render queue or allocate another swap chain.
+    // A composition visual or a software X11 target can clip the largest
+    // menu seen so far. An ordinary swap chain has to match the client
+    // area, but can still keep its glyph texture and background bindings.
     pub fn resize_panel(&mut self, size: PhysicalSize<u32>, scale: f32) -> Result<()> {
         let r = &mut self.renderer;
         if size.height > r.text.height() {
@@ -433,21 +435,32 @@ impl Canvas {
             );
         }
         r.ink_size = size;
-        #[cfg(windows)]
-        if let Presentation::Native {
-            surface,
-            config,
-            composition: Some(layers),
-        } = &mut self.presentation
-        {
-            if config.height < 2 * size.height {
-                config.height = 2 * size.height;
+        match &mut self.presentation {
+            #[cfg(windows)]
+            Presentation::Native {
+                surface,
+                config,
+                composition: Some(layers),
+            } => {
+                if config.height < 2 * size.height {
+                    config.height = 2 * size.height;
+                    surface.configure(&r.gpu.device, config);
+                }
+                layers.resize_panel(size, scale)?;
+            }
+            Presentation::Native {
+                surface, config, ..
+            } => {
+                config.height = size.height;
                 surface.configure(&r.gpu.device, config);
             }
-            layers.resize_panel(size, scale)?;
+            #[cfg(target_os = "linux")]
+            Presentation::Inline | Presentation::X11(_) => {
+                // An inline menu resizes the parent at presentation.
+                // A sampled menu only reuses a subset of its first frame.
+                let _ = scale;
+            }
         }
-        #[cfg(target_os = "linux")]
-        let _ = scale;
         if let Some(input) = &mut self.input {
             input.resize(size);
         }
@@ -582,6 +595,7 @@ pub struct Frame {
     // Offscreen rendering can supply a texture on every desktop.
     pub matte: bool,
     pub backdrop_fraction: f32,
+    pub panel_sample: Option<PanelSample>,
     pub info: [f32; 2],
     // Only live results carry page state. The history browser has its
     // own navigation and never participates in the unread count.
@@ -625,6 +639,21 @@ impl Frame {
     fn live(&self) -> bool {
         self.blend == DesktopBlend::Live
     }
+
+    // Map local normalized coordinates to the pre-map desktop texture.
+    // Editor mode changes crop horizontally about the center. Filtering
+    // a popup crops vertically relative to its actual desktop position.
+    fn backdrop_uv(&self, height: u32) -> [f32; 4] {
+        if let Some(sample) = self.panel_sample {
+            let [scale, y] = sample.vertical(height);
+            [1., scale, 0., y]
+        } else if !self.popup() && self.backdrop_fraction > 0. {
+            let scale = self.backdrop_fraction;
+            [scale, 1., 0.5 * (1. - scale), 0.]
+        } else {
+            [1., 1., 0., 0.]
+        }
+    }
 }
 
 pub struct Renderer {
@@ -642,7 +671,7 @@ pub struct Renderer {
 // Keep the floating controls in fixed, aligned rows even when absent.
 // WGSL locates the eight microphone vectors and all attachment records
 // by byte offset, so omitting an empty row would shift every later field.
-const PARAMS: usize = 56;
+const PARAMS: usize = 60;
 const FRAME_FLOATS: usize = PARAMS + crate::audio::BARS;
 const FRAME_BYTES: u64 = size_of::<[f32; FRAME_FLOATS + 8 * (MAX_FILES + MAX_CARDS)]>() as u64;
 
@@ -1135,8 +1164,8 @@ impl Renderer {
     }
 
     fn encode(&self, target: &Texture, f: &Frame) -> CommandEncoder {
-        let total = if f.popup() && f.live() {
-            2 * self.ink_size.height
+        let total = if f.popup() {
+            self.ink_size.height * if f.live() { 2 } else { 1 }
         } else {
             target.height()
         };
@@ -1156,7 +1185,7 @@ impl Renderer {
         // logical dimensions separately so hit testing and the clip share
         // exactly the same layout as the shader.
         let mut data = [0.; FRAME_FLOATS];
-        data[..PARAMS - 8].copy_from_slice(&[
+        data[..PARAMS - 12].copy_from_slice(&[
             width as f32,
             height as f32,
             f.scale,
@@ -1188,11 +1217,7 @@ impl Renderer {
             f.ripple,
             CARD_SIDE,
             f.info[0],
-            if popup {
-                f.info[1]
-            } else {
-                f.backdrop_fraction
-            },
+            f.info[1],
             f.text_width,
             SPEECH_OFFSET,
             f.wave[0],
@@ -1214,6 +1239,7 @@ impl Renderer {
             u8::from(f.matte) as f32,
             f.card_top(),
         ]);
+        data[PARAMS - 12..PARAMS - 8].copy_from_slice(&f.backdrop_uv(height));
         data[PARAMS - 8..PARAMS - 4].copy_from_slice(&f.pages.uniforms());
         data[PARAMS - 4..PARAMS].copy_from_slice(&toolbar_uniforms(f.history));
         data[PARAMS..].copy_from_slice(&f.bars);

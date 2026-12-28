@@ -137,6 +137,67 @@ fn filtered_live_menu_matches_new_material_and_ink_at_every_height() -> Result<(
 }
 
 #[test]
+#[ignore = "requires a GPU adapter"]
+fn cropped_picker_reads_the_correct_end_of_its_sample_and_only_visible_rows() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    use winit::dpi::PhysicalPosition;
+    let instance = instance();
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Bgra8Unorm;
+    let gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    let scale = 1.25;
+    let mut line = Line::new(780, scale);
+    let controls = crate::controls::Controls::default();
+    let mut query = |token| {
+        crate::palette::Panel::query(&controls, crate::Task::Idle, token)
+            .contents(&mut line, scale, 470.)
+    };
+    let full = query("");
+    let single = query("new");
+    let bounds = PhysicalSize::new(full.width, full.height);
+    let size = PhysicalSize::new(single.width, single.height);
+    let origin = PhysicalPosition::new(-1000, -540);
+    let sample = PanelSample::new(origin, bounds);
+    // Equal-sized dark and light bands force opposite foreground inks.
+    // An incorrectly stretched sample would show both on the same row
+    // of the comparison, even if the glyph texture itself was correct.
+    let dark = [18, 24, 36, 255];
+    let light = [232, 238, 246, 255];
+    let bg = Backdrop {
+        width: 1,
+        height: 4,
+        rgba: [dark, dark, light, light].concat(),
+    };
+    let parent = Renderer::new(gpu.clone(), &line, &bg);
+    let mut retained = parent.detail(bounds, &full.mask, None, None);
+    let mut target = offscreen::Offscreen::new(&gpu.device, bounds.width, bounds.height, format);
+    let mut exact = offscreen::Offscreen::new(&gpu.device, size.width, size.height, format);
+    retained.ink_size = size;
+    retained.update_changed(&full.mask, &single.mask);
+    for (dy, rgba) in [(0, dark), (bounds.height - size.height, light)] {
+        let at = PhysicalPosition::new(origin.x, origin.y + dy as i32);
+        let mut frame = Frame {
+            scale,
+            info: single.info,
+            panel_sample: sample.crop(at, size),
+            ..Default::default()
+        };
+        let actual = target.draw(&retained, &frame)?;
+        assert_eq!(actual.len(), (size.width * size.height * 4) as usize);
+        let field = Backdrop {
+            width: 1,
+            height: 1,
+            rgba: rgba.into(),
+        };
+        let fresh = parent.detail(size, &single.mask, None, Some(&field));
+        frame.panel_sample = None;
+        assert!(actual == exact.draw(&fresh, &frame)?, "sample offset {dy}");
+    }
+    Ok(())
+}
+
+#[test]
 #[cfg(glass_dxbc)]
 #[ignore = "requires a D3D12 adapter"]
 fn embedded_stages_match_an_optimized_wgsl_draw() -> Result<()> {

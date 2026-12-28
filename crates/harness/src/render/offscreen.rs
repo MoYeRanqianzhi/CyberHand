@@ -44,6 +44,14 @@ impl Offscreen {
         // Submit the render and its copy together. Only one frame is in
         // flight, so slow software devices cannot accumulate pending work.
         let mut encoder = renderer.encode(&self.target, frame);
+        // A shrinking X11 picker keeps its original allocation. Copy,
+        // map and send only the rows that the window can actually show.
+        // Offscreen tests of live composition also inspect the unused
+        // tail of the swap chain, including the second coverage strip.
+        let mut extent = self.target.size();
+        if frame.popup() && !frame.live() {
+            extent.height = renderer.ink_size.height;
+        }
         encoder.copy_texture_to_buffer(
             self.target.as_image_copy(),
             TexelCopyBufferInfo {
@@ -53,21 +61,22 @@ impl Offscreen {
                     ..Default::default()
                 },
             },
-            self.target.size(),
+            extent,
         );
         renderer.gpu.queue.submit([encoder.finish()]);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.staging
-            .slice(..)
-            .map_async(MapMode::Read, move |result| {
-                let _ = tx.send(result);
-            });
+        let rows = self
+            .staging
+            .slice(..u64::from(self.stride) * u64::from(extent.height));
+        rows.map_async(MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
         renderer.gpu.device.poll(PollType::wait_indefinitely())?;
         rx.recv()??;
         {
             // GPU row pitch includes alignment padding. X11 and PNG both
             // expect consecutive scanlines with exactly four bytes per pixel.
-            let src = self.staging.slice(..).get_mapped_range();
+            let src = rows.get_mapped_range();
             let row = self.target.width() as usize * 4;
             for (dst, bytes) in self
                 .pixels
@@ -78,6 +87,6 @@ impl Offscreen {
             }
         }
         self.staging.unmap();
-        Ok(&mut self.pixels)
+        Ok(&mut self.pixels[..(extent.width * extent.height * 4) as usize])
     }
 }

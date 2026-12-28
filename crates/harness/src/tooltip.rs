@@ -157,19 +157,24 @@ impl Popup {
         let size = PhysicalSize::new(contents.width, contents.height);
         let previous = self.canvas.panel_size();
         if self.frame.scale != scale || previous.width != size.width {
+            if !crate::wayland() {
+                self.window.set_visible(false);
+            }
             return Ok(false);
         }
+        let mut sample = self.frame.panel_sample;
         if size != previous {
-            // A sampled backdrop belongs to its original desktop pixels.
-            // Only the compositor and inline surfaces can change bounds
-            // without taking a new, unobstructed background sample.
-            if !self.frame.matte && self.frame.blend != crate::render::DesktopBlend::Live {
-                self.window.set_visible(false);
-                return Ok(false);
-            }
-            self.canvas.resize_panel(size, scale)?;
             if !crate::wayland() {
                 let position = Self::position(parent, size, scale, None)?;
+                if self.frame.blend != crate::render::DesktopBlend::Live {
+                    // Never capture a mapped menu or stretch a sample
+                    // when changing sides near the edge of a monitor.
+                    sample = sample.and_then(|s| s.crop(position, size));
+                    if sample.is_none() {
+                        self.window.set_visible(false);
+                        return Ok(false);
+                    }
+                }
                 self.canvas.place_window(
                     &self.window,
                     &crate::placement::Placement {
@@ -179,6 +184,7 @@ impl Popup {
                     },
                 )?;
             }
+            self.canvas.resize_panel(size, scale)?;
         }
         // A reused picker might follow a different panel type. Only its
         // surface properties survive. Recompute gestures and highlights
@@ -188,6 +194,7 @@ impl Popup {
             info: contents.info,
             blend: self.frame.blend,
             matte: self.frame.matte,
+            panel_sample: sample,
             ..Default::default()
         };
         self.canvas
