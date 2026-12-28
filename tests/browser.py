@@ -1636,6 +1636,8 @@ def check_socket_routes(cli):
         }),{url:prefix+path,binary})
         const local=await p.routeWebSocket(/echo-mock$/,ws=>ws.onMessage(data=>ws.send("local:"+data)))
         const r=[await exchange(p,"/echo-mock"),await exchange(sibling,"/echo-mock",true)]
+        const concurrent=await Promise.all(Array.from({length:4},()=>exchange(p,"/echo-mock")))
+        if(concurrent.some(value=>value!=="local:hello"))throw Error("socket identity changed")
         await local.dispose()
         r.push(await exchange(p,"/echo-mock"))
         const connected=await p.routeWebSocket(u=>u.pathname==="/echo-server",ws=>{
@@ -1676,7 +1678,7 @@ def check_socket_routes(cli):
     assert [path for path in Page.visits[start:] if path.startswith("/echo-")]==["/echo-server","/echo-unmatched","/echo-server"]
     print("Page and context WebSocket mocks, forwarding, rewrites and lifecycle passed.")
     rules=cli("run-code", """async page=>{
-        const ctx=await browser.newContext()
+        const ctx=await browser.newContext({baseURL:page.url()})
         let count=0
         const rule=r=>r.fulfill({contentType:"text/html",body:"<title>context-"+(++count)+"</title>"})
         await ctx.route("**/scope",rule,{times:2})
@@ -4815,6 +4817,7 @@ def check_clients(cli,root,origin,config):
         check_channel_requests(peer)
         check_socket_events(peer)
         check_workers(peer)
+        check_socket_routes(peer)
         peer("close")
         run('await ENGINE.connect({preset:"remote",headers:{foo:"bar"}})',fail=True)
         run('await ENGINE.connect({preset:"remote",wsEndpoint:"ws://127.0.0.1:1/other"})',fail=True)
@@ -4885,6 +4888,7 @@ def check_clients(cli,root,origin,config):
                 check_channel_requests(peer)
                 check_socket_events(peer)
                 check_workers(peer)
+                check_socket_routes(peer)
                 peer("close")
             finally:
                 source.stdin.close()

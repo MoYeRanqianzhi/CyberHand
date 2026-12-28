@@ -297,8 +297,14 @@ function __browserAPI(host,delay=__chDelay) {
         function routing(owner,raw,init=raw) {
             async function expose(name,fn,source,operation="expose-binding",options={}){
                 if(typeof fn!=="function")throw new TypeError("Expected a callback")
-                const {identifier,callbackName}=await raw(operation,{name,...options})
+                const {identifier,callbackName,channelSocket}=await raw(operation,{name,...options})
                 handlers.set(identifier,{retire:operation==="route-websocket"?fn.retire:null,invoke:async item=>{
+                    if(channelSocket){
+                        const channelPost=command=>raw("socket-action",{identifier,socket:item.socket.id,command})
+                        const decision=await fn({channelPost},item.socket)
+                        await raw("socket-answer",{identifier,ticket:item.ticket,decision})
+                        return
+                    }
                     const state=bind(item.tab,nativeContexts.get(item.context))
                     state.tree.update(item.realms)
                     const frame=state.tree.get(item.frame)
@@ -317,7 +323,7 @@ function __browserAPI(host,delay=__chDelay) {
                     await raw("binding-answer",answer)
                 }})
                 let disposal
-                const result={dispose:()=>disposal??=raw("remove-init-script",{identifier}).then(()=>{handlers.delete(identifier)})}
+                const result={dispose:()=>disposal??=raw(channelSocket?"unroute-websocket":"remove-init-script",{identifier}).then(()=>{handlers.delete(identifier)})}
                 if(callbackName)return {...result,callbackName,identifier}
                 return result
             }

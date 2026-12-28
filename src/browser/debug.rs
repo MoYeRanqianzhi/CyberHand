@@ -186,6 +186,7 @@ impl Debugger {
                     | "abandon-operation"
                     | "binding-answer"
                     | "route-answer"
+                    | "socket-answer"
                     | "info"
                     | "video-drain"
             )

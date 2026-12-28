@@ -16,11 +16,12 @@ function __chSocketRule(match,fn,base){
         for(const byte of message)binary+=String.fromCharCode(byte)
         return {base64:btoa(binary)}
     }
-    function connection(frame,open,owner){
+    function connection(frame,open,owner,channelPost){
         let connected=false,actions,started=false
         const handlers=new Map()
         function post(action){
             if(actions){actions.push(action);return}
+            if(channelPost)return channelPost(action)
             // An endpoint may also be retained by the script and used
             // between callbacks. Its random document ID must still exist.
             if(frame.isDetached())return
@@ -64,24 +65,27 @@ function __chSocketRule(match,fn,base){
             }finally{actions=undefined}
         }
     }
-    const route=async ({frame,registration},event)=>{
+    const route=async ({frame,registration,channelPost},event)=>{
         if(typeof event?.id!=="string" || event.id.length>80)throw new Error("Invalid socket identity")
-        const key=frame.id()+"/"+frame._frameId()+"/"+event.id
+        // A context channel may not identify any frame. Its connection
+        // already gives each socket a unique local ID across navigations.
+        const key=channelPost?event.id:frame.id()+"/"+frame._frameId()+"/"+event.id
         if(event.kind==="ended"){connections.delete(key);return}
         if(event.kind==="open"){
             if(!await matches(event.url))return null
             if(connections.size>=512||connections.has(key))throw new Error("Too many WebSocket routes")
-            connections.set(key,{frame,loader:frame._loader(),dispatch:connection(frame,event,registration)})
+            connections.set(key,{frame,loader:frame?._loader(),dispatch:connection(frame,event,registration,channelPost)})
         }
         const active=connections.get(key)
         if(!active || active.frame!==frame)throw new Error("WebSocket route no longer active")
-        return active.dispatch(event)
+        try{return await active.dispatch(event)}
+        finally{if(event.last)connections.delete(key)}
     }
     // A discarded document cannot run its WebSocket close listeners.
     // The host still knows which frame owned each route before the swap.
     route.retire=async()=>{
         for(const [key,item] of connections){
-            if(item.frame.isDetached()||item.frame._loader()!==item.loader){
+            if(item.frame && (item.frame.isDetached()||item.frame._loader()!==item.loader)){
                 connections.delete(key)
                 await item.dispatch({kind:"close",side:"page"})
             }

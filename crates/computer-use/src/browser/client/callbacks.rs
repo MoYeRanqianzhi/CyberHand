@@ -192,6 +192,9 @@ impl State {
         if let Some(task) = self.next_route(run) {
             return Ok(Some(task));
         }
+        if let Some(task) = self.sockets.next(run) {
+            return Ok(Some(task));
+        }
         let Some(index) = self
             .callbacks
             .calls
@@ -244,6 +247,9 @@ impl PlaywrightBrowser {
                         | "unroute"
                         | "route-answer"
                         | "route-websocket"
+                        | "unroute-websocket"
+                        | "socket-action"
+                        | "socket-answer"
                         | "info"
                         | "tab-list"
                 ))
@@ -515,6 +521,7 @@ impl PlaywrightBrowser {
         let ending = |id: Uuid| run.is_none_or(|only| only == id);
         let actions = self.rpc.state(|s| {
             let mut out = s.release_routes(run);
+            out.extend(s.release_sockets(run, None));
             s.callbacks.listeners.retain(|page, owners| {
                 owners.retain(|id| !ending(*id));
                 if owners.is_empty() {

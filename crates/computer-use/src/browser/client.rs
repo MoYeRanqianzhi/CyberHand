@@ -10,6 +10,7 @@ mod operations;
 mod routing;
 mod selector;
 mod snapshot;
+mod socket;
 mod state;
 mod transport;
 
