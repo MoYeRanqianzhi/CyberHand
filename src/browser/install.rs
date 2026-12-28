@@ -16,7 +16,7 @@ use std::{
 /// Prepare a project without loading executable configuration from it.
 /// Keep private browser output ignored even when the workspace is moved
 /// into a Git checkout later. Leave existing project ignore rules alone.
-pub(super) fn workspace(p: &Value) -> Result<Value> {
+pub(crate) fn workspace(p: &Value) -> Result<Value> {
     use crate::install::{Command, Component as SkillKind, Skill};
     let global = p["global"] == true;
     ensure!(

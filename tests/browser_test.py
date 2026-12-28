@@ -54,6 +54,42 @@ def check(exe, root, server):
         assert (result.returncode != 0) == fail == (data.get("status") == "error"), (args, data)
         return data
 
+    # Log ordinals survive filters, and attachment names from another host
+    # never select an output path. This path also works without a browser.
+    trace_file = root / "example.zip"
+    with ZipFile(trace_file, "w") as z:
+        events = [
+            {"type": "context-options", "version": 10, "monotonicTime": 10, "browserName": "firefox"},
+            {"type": "before", "callId": "call@1", "title": "Begin", "startTime": 11},
+            {"type": "after", "callId": "call@1", "endTime": 12},
+            {"type": "action", "callId": "call@2", "title": "Check value", "startTime": 13, "endTime": 20,
+             "error": {"message": "mismatch"}, "attachments": [
+                 {"name": "../test.txt", "file": "resources/value.txt", "contentType": "text/plain"},
+                 {"name": "unavailable", "path": str(trace_file), "contentType": "text/plain"}]},
+            {"type": "stderr", "text": "details", "timestamp": 13},
+        ]
+        z.writestr("trace.trace", "\n".join(map(json.dumps, events)))
+        z.writestr("trace.stacks", json.dumps({"files": ["test.ts"], "stacks": [[2, [[0, 7, 2]]]]}))
+        z.writestr("resources/value.txt", "test data")
+    def trace(*args, fail=False, owner="left"):
+        r = subprocess.run([exe,"trace","--controller",owner,*args], cwd=root, env=env,
+                           capture_output=True, timeout=10)
+        assert (r.returncode != 0) == fail, r
+        return json.loads(r.stdout)
+    assert trace("open",trace_file)["summary"]["actions"]["failed"] == 1
+    trace("summary",owner="right",fail=True)
+    assert trace("actions","--grep=check","--errors-only","--json")[0]["ordinal"] == 2
+    assert trace("action","call@2")["stack"][0]["line"] == 7
+    assert trace("console","--stdio")["console"][0]["text"] == "details"
+    output = Path(trace("attachment","1")["path"])
+    assert output.parent.name == ".playwright-cli" and output.read_bytes() == b"test data"
+    trace("attachment","1","--output",output,fail=True)
+    trace("attachment","2",fail=True)
+    trace("close")
+    trace("summary",fail=True)
+    assert trace("--trace",trace_file,"summary")["errors"]["total"] == 2
+    print("Offline trace queries, selection isolation and attachment exports passed.")
+
     write("reports/playwright.config.ts", """
         export default {projects:[{name:"team"}],reporter:[
             ["html",{outputFolder:"site",title:"A < B"}],

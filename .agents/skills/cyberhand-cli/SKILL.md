@@ -12,6 +12,7 @@ Read the guide for the requested operation.
 | --- | --- | --- |
 | Choose each action yourself | `cyberhand use screenshot` | [Screens, input and accessibility](references/desktop.md) |
 | Control a website or a shared tab | `cyberhand browser -s work open` | [Browsers and session isolation](references/desktop.md#browser-automation) |
+| Inspect a saved browser trace | `cyberhand trace open trace.zip` | [Trace diagnostics](references/desktop.md#trace-diagnostics) |
 | Branch on desktop observations in one process | `cyberhand run --file inspect.js` | [JavaScript automation](references/desktop.md#javascript-automation) |
 | Point something out or pin an image | `cyberhand use annotate --help` | [Screen annotations](references/desktop.md#screen-annotations) |
 | Receive an image in your current agent turn | Start `cyberhand mcp` from a trusted MCP client | [Image delivery](references/desktop.md#receive-an-image-in-the-current-turn) |

@@ -1021,6 +1021,25 @@ MCP 对应 `browser_har_start`、`browser_har_stop`、`browser_har_save` 和 `br
 
 在同一个浏览器上下文中开始和停止追踪。CLI 和 MCP 默认在操作前后截屏、采集 DOM 结构并记录网络活动。用 `--aria-snapshots` 增加无障碍树，`--screen-snapshots` 将截图明确标记到相应操作的前后阶段。解压 ZIP 后直接打开其中的 `index.html`，可按操作筛选，查看截图、结构、失败原因、请求和控制台消息。
 
+用 `ch trace` 离线查阅 CyberHand 和 Playwright 的 ZIP，或直接检查实时追踪目录中的 `.trace` 文件。选中的文件仅对当前工作目录和控制者生效。通过 `--controller NAME` 区分不同的调用者，用 `--trace FILE` 临时读取另一个文件。筛选后保留原编号。列表命令加 `--json` 可直接得到数组。
+
+```sh
+ch trace open checkout.zip
+ch trace summary
+ch trace actions --errors-only
+ch trace action 3
+ch trace console --warnings
+ch trace requests --failed --method GET
+ch trace request 2
+ch trace errors
+ch trace screenshot 3 --phase after
+ch trace attachments
+ch trace attachment 1 -o example.bin
+ch trace close
+```
+
+动作、控制台和请求支持 `--grep` 正则筛选。截图和附件只写入新文件，默认放在 `.playwright-cli/`。关闭选择不会改动原文件。归档中声明的宿主绝对路径不作为附件来源。请求详情、控制台和截图可能含有私人数据。可用 `ch trace install-skill` 把随程序发布的 CLI 使用指南安装到当前项目。
+
 也可以用 Playwright Trace Viewer 打开原始 ZIP。追踪里的文件引用相对于归档根目录，脚本调用带有源码行号。需要离线验证兼容性时，将 `CH_TEST_TRACE_VIEWER` 指向本机查看器的静态文件目录，其中应包含 `index.html` 和 `sw.bundle.js`。`tests/browser.py` 会在回环地址打开查看器，核对操作、源代码、截图、ARIA 和网络响应。
 
 ```sh

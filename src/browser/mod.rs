@@ -21,7 +21,7 @@ pub(crate) mod command;
 mod connection;
 mod debug;
 pub(crate) mod host;
-mod install;
+pub(crate) mod install;
 pub(crate) mod ipc;
 pub(crate) mod mcp;
 mod profile;
@@ -62,6 +62,10 @@ pub(crate) struct Controller {
 }
 
 impl Controller {
+    /// Stable, non-path-bearing identity for controller-private artifacts.
+    pub(crate) fn storage_key(&self) -> &str {
+        &self.key
+    }
     pub fn new(kind: &str, id: &str) -> Self {
         let key = format!("{:x}", Sha256::digest(format!("{kind}\0{id}")));
         Self {
