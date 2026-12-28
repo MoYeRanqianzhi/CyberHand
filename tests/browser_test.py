@@ -124,6 +124,72 @@ def check(exe, root, server):
     assert "invalid resource member" in merge("bad")["error"]
     print("Blob shards, nested steps, restored attachments and input boundaries passed.")
 
+    write("custom/playwright.config.ts","""
+        export default {workers:1,reporter:[["./summary.ts",{outputFile:"result.txt"}],["blob"]]}
+    """)
+    write("custom/summary.ts","""
+        import type { Reporter } from "@playwright/test/reporter"
+        export default class Summary implements Reporter {
+            constructor(opts){this.file=opts.outputFile}
+            async preprocess({suite,testRun}){
+                const cases=suite.allTests()
+                console.log("select",cases.length,testRun.mode(cases[0].parent))
+                testRun.exclude(cases[0])
+                testRun.fail(cases[1],"known problem")
+                testRun.fixme(cases[3],"pending")
+                testRun.skipSharding()
+            }
+            onBegin(config,suite){console.log(this.file,suite.allTests().length)}
+            onTestBegin(test,result){console.log("start",test.title,result.startTime instanceof Date)}
+            onStepBegin(test,result,step){console.log(step.titlePath().join("/"))}
+            onStdOut(text,test,result){console.log("stdout",text.trim())}
+            onStdErr(text,test,result){console.log("stderr",text.trim())}
+            onStepEnd(test,result,step){console.log("finish",step.title,step.attachments.length)}
+            onTestEnd(test,result){console.log("end",test.title,test.outcome(),test.ok())}
+            async onEnd(result){
+                console.log(result.status)
+                if(this.file==="merged.txt")return {status:"failed"}
+            }
+            async onExit(){console.log("exit")}
+        }
+    """)
+    write("custom/a.spec.ts","""
+        import {test} from "@playwright/test"
+        test.describe.serial("suite",()=>{
+            test("excluded",()=>{throw Error("excluded")})
+            test("known",()=>{throw Error("known")})
+            test("steps",async()=>{
+                await test.step("outer",async()=>{
+                    console.log("hello")
+                    console.warn("warning")
+                    await test.step("inner",async s=>await s.attach("proof",{body:"ok"}))
+                })
+            })
+            test("later",()=>{throw Error("should skip")})
+        })
+    """)
+    data=run("custom","--shard=2/2")
+    assert data["expected"]==2 and data["skipped"]==1 and data["total"]==3,data
+    events=Path(data["reports"]["custom-1"]).read_text().splitlines()
+    assert events[:3]==["select 4 serial","result.txt 3","start known true"]
+    assert "end known expected true" in events and "end later skipped true" in events
+    assert events[events.index("outer"):][:5]==["outer","stdout hello","stderr warning",
+                                              "outer/inner","finish inner 1"]
+    assert events[-2:]==["passed","exit"]
+    write("custom/merge.ts","""
+        export default {reporter:[["./summary.ts",{outputFile:"merged.txt"}]]}
+    """)
+    result=subprocess.run([exe,"merge-reports","-c","merge.ts","blob-report"],
+                          cwd=root/"custom",capture_output=True,env=env,timeout=30)
+    assert result.returncode!=0 and json.loads(result.stdout)["result"]=="failed"
+    replay=(root/"custom/merged.txt").read_text().splitlines()
+    assert replay[0]=="merged.txt 3" and "finish inner 1" in replay and replay[-1]=="exit"
+    write("custom/isolation.ts","""
+        export default class {onBegin(){tools.browser({action:"open"})}}
+    """)
+    assert "reporter" in run("custom","--list","--reporter=./isolation.ts",fail=True)["error"]
+    print("Reporter selection, live callbacks, isolated output and offline replay passed.")
+
     write("fixtures/playwright.config.ts", """
         import {defineConfig} from '@playwright/test'
         export default defineConfig({testDir: './tests', workers:2, use:{fruit:'fig'},

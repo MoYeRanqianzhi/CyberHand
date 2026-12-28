@@ -555,7 +555,11 @@ impl Args {
             data["result"] = json!("failed");
         }
         worker::progress(&options, data["tests"].as_array().unwrap());
+        let mut reporters = super::reporter::Reporters::new(&options).await?;
+        reporters.replay(&options, &data).await?;
+        reporters.end(&mut data).await?;
         report::write_reports(&options, &base, &mut data)?;
+        reporters.exit(&options.root, &mut data).await?;
         *out = data;
         Ok(())
     }

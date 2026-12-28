@@ -36,6 +36,7 @@ struct Declaration {
     tags: Vec<String>,
     annotations: Vec<Value>,
     mode: Option<String>,
+    modes: Vec<Option<String>>,
     suite: Option<usize>,
     skip: Option<String>,
     timeout: Option<u32>,
@@ -47,6 +48,9 @@ pub(super) struct Case {
     // Dependencies run as whole projects, even when a CLI filter
     // selected only some cases from the same project directly.
     selected: bool,
+    // One declaration can be shared by several projects and repeats.
+    // Preprocessing belongs to this scheduled case alone.
+    mark: Option<Value>,
     pub key: String,
     pub timeout: u64,
     pub retries: usize,
@@ -65,7 +69,23 @@ impl Case {
         &self.decl.path
     }
     pub fn skip(&self) -> Option<&str> {
-        self.decl.skip.as_deref()
+        self.decl.skip.as_deref().or_else(|| {
+            self.mark
+                .as_ref()?
+                .get("type")?
+                .as_str()
+                .filter(|s| *s != "fail")
+        })
+    }
+    pub fn modes(&self) -> &[Option<String>] {
+        &self.decl.modes
+    }
+    pub fn mark(&mut self, value: Value) -> bool {
+        if value["type"] == "exclude" {
+            return false;
+        }
+        self.mark = Some(value);
+        true
     }
     pub fn title(&self) -> &str {
         self.path().last().unwrap()
@@ -77,10 +97,22 @@ impl Group {
         let row = &case.decl;
         let mut path = vec![self.relative.as_str()];
         path.extend(row.path.iter().map(String::as_str));
-        json!({"testId":case.key,"title":case.title(),"titlePath":path,
+        let mut info = json!({"testId":case.key,"title":case.title(),"titlePath":path,
             "project":self.name,"file":row.location["file"],"line":row.location["line"],"column":row.location["column"],
             "tags":row.tags,"annotations":row.annotations,"repeatEachIndex":self.repeat,
-            "timeout":case.timeout,"retries":case.retries,"skip":row.skip,"only":row.only})
+            "timeout":case.timeout,"retries":case.retries,"skip":case.skip(),"only":row.only});
+        if let Some(mark) = &case.mark {
+            info["expectedStatus"] = json!(if case.skip().is_some() {
+                "skipped"
+            } else {
+                "failed"
+            });
+            info["annotations"]
+                .as_array_mut()
+                .unwrap()
+                .push(mark.clone());
+        }
+        info
     }
 }
 
@@ -406,6 +438,7 @@ impl Project {
         ensure!(retries <= 100, "at most 100 retries per test");
         Ok(Case {
             selected: false,
+            mark: None,
             decl,
             key,
             timeout,
@@ -459,7 +492,11 @@ fn changed(root: &Path, revision: &str) -> Result<BTreeSet<PathBuf>> {
     Ok(files)
 }
 
-pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
+pub(super) async fn plan(
+    args: &Args,
+    options: &Options,
+    reporters: &mut super::reporter::Reporters,
+) -> Result<Vec<Group>> {
     let changes = args
         .only_changed
         .as_deref()
@@ -622,6 +659,7 @@ pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
         }
     }
     plan.retain(|g| !g.cases.is_empty());
+    let unsharded = reporters.preprocess(options, &mut plan, primary).await?;
     if let Some(seed) = options.seed {
         plan.sort_by_cached_key(|g| {
             (
@@ -630,7 +668,7 @@ pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
             )
         })
     }
-    if let Some((i, n)) = options.shard {
+    if !unsharded && let Some((i, n)) = options.shard {
         let mut cursor = 0;
         let total = plan
             .iter()

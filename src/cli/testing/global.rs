@@ -122,7 +122,12 @@ async fn invoke(
     hook.run(options, setup, limit).await
 }
 
-pub(super) async fn run(options: &Options, groups: Vec<Group>, start: Instant) -> Result<Results> {
+pub(super) async fn run(
+    options: &Options,
+    groups: Vec<Group>,
+    start: Instant,
+    stream: super::reporter::Stream,
+) -> Result<Results> {
     let limit = worker::deadline(start, options.global_timeout);
     let mut cleanups = vec![];
     let mut errors = vec![];
@@ -136,7 +141,14 @@ pub(super) async fn run(options: &Options, groups: Vec<Group>, start: Instant) -
             }
         }
     }
-    let results = Box::pin(worker::run(options, groups, start, !errors.is_empty())).await;
+    let results = Box::pin(worker::run(
+        options,
+        groups,
+        start,
+        !errors.is_empty(),
+        stream,
+    ))
+    .await;
     // An expired test budget still permits bounded cleanup. Each phase
     // runs even if a previous cleanup failed. Returned callbacks unwind
     // like a stack, then explicit teardown files run in declared order.

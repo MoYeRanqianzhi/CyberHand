@@ -27,6 +27,7 @@ pub(super) fn deadline(start: Instant, millis: u64) -> Option<Instant> {
 
 struct Run<'a> {
     options: &'a Options,
+    stream: super::reporter::Stream,
     base: PathBuf,
     next: Cell<usize>,
     failures: Cell<usize>,
@@ -60,6 +61,9 @@ struct Active {
     review: bool,
     snapshots: Vec<Value>,
     inline_sites: Vec<Value>,
+    stdout: Vec<Value>,
+    stderr: Vec<Value>,
+    log_bytes: usize,
 }
 
 struct Worker<'a> {
@@ -114,6 +118,9 @@ impl Worker<'_> {
             review: false,
             snapshots: vec![],
             inline_sites: vec![],
+            stdout: vec![],
+            stderr: vec![],
+            log_bytes: 0,
         });
         Ok(info)
     }
@@ -122,6 +129,12 @@ impl Worker<'_> {
         let elapsed = active.start.elapsed();
         row["duration"] = json!(elapsed.as_millis());
         row["startTime"] = json!(super::report::start_time(elapsed));
+        if !active.stdout.is_empty() {
+            row["stdout"] = Value::Array(active.stdout)
+        }
+        if !active.stderr.is_empty() {
+            row["stderr"] = Value::Array(active.stderr)
+        }
         if active.review {
             row["snapshotReview"] = json!(true)
         }
@@ -152,10 +165,20 @@ impl Worker<'_> {
         self.rows.push(row);
         Ok(())
     }
-    fn control(&mut self, mut p: Value) -> Result<Value> {
+    // Send events only for transitions accepted by the host. Identity
+    // comes from the scheduled case, never from a JS-supplied key.
+    async fn control(&mut self, mut p: Value) -> Result<Value> {
         let event = p["event"].as_str().context("missing test event")?;
         if event == "begin" {
-            return self.begin(&p);
+            let info = self.begin(&p)?;
+            if let Some(tx) = &self.run.stream {
+                let _ = tx
+                    .send(json!({"event":"test","id":info["testId"],"row":{
+                    "workerIndex":self.index,"parallelIndex":self.slot,"retry":self.retry,
+                    "startTime":super::report::start_time(Duration::ZERO)}}))
+                    .await;
+            }
+            return Ok(info);
         }
         let current = self.current.as_mut().context("no running test")?;
         match event {
@@ -165,11 +188,38 @@ impl Worker<'_> {
                 )?));
             }
             "timeout" => current.timeout = number(&p, "timeout", 0)?,
-            "step" => current
-                .steps
-                .push(Instant::now() + Duration::from_millis(number(&p, "timeout", 0)?)),
-            "stepEnd" => {
-                current.steps.pop().context("no timed step")?;
+            "step" | "stepEnd" => {
+                let ms = number(&p, "timeout", 0)?;
+                if ms != 0 {
+                    if event == "step" {
+                        current
+                            .steps
+                            .push(Instant::now() + Duration::from_millis(ms))
+                    } else {
+                        current.steps.pop().context("no timed step")?;
+                    }
+                }
+                if let Some(tx) = &self.run.stream {
+                    let _=tx.send(json!({"event":event,"id":self.cases[self.rows.len()].key,"row":p["row"]})).await;
+                }
+            }
+            "stdio" => {
+                let text = p["text"].as_str().context("invalid test output")?;
+                current.log_bytes += text.len();
+                ensure!(current.log_bytes <= 1 << 20, "test output exceeds 1 MiB");
+                let stream = p["stream"].as_str().context("missing test stream")?;
+                let output = match stream {
+                    "stdout" => &mut current.stdout,
+                    "stderr" => &mut current.stderr,
+                    _ => bail!("unknown output stream"),
+                };
+                output.push(json!({"text":text}));
+                if !self.run.options.quiet {
+                    super::reporter::print_log(stream, text)
+                }
+                if let Some(tx) = &self.run.stream {
+                    let _=tx.send(json!({"event":"stdio","id":self.cases[self.rows.len()].key,"stream":stream,"text":text})).await;
+                }
             }
             "attach" | "outputPath" | "snapshotPath" => {
                 return current.paths.handle(&self.run.options.root, &p);
@@ -185,11 +235,21 @@ impl Worker<'_> {
                 );
                 p.as_object_mut().unwrap().remove("event");
                 self.finish(p)?;
+                self.publish_last().await;
             }
             _ => bail!("unknown test event"),
         }
         Ok(Value::Null)
     }
+    async fn publish_last(&self) {
+        if let Some(tx) = &self.run.stream {
+            let index = self.rows.len() - 1;
+            let _ = tx
+                .send(json!({"event":"finish","id":self.cases[index].key,"row":self.rows[index]}))
+                .await;
+        }
+    }
+
     async fn browser(&mut self, pool: &Pool, owner: &Controller, mut p: Value) -> Result<Value> {
         let current = self
             .current
@@ -275,7 +335,7 @@ impl Worker<'_> {
                         let answer = if call.name == "browser" {
                             Box::pin(self.browser(pool, owner, call.args)).await
                         } else {
-                            self.control(call.args)
+                            self.control(call.args).await
                         };
                         let _ = call
                             .reply
@@ -299,7 +359,10 @@ impl Worker<'_> {
         let pool = Pool::default();
         let owner = Controller::new("test", &uuid::Uuid::new_v4().to_string());
         let ids = self.cases.iter().map(Case::id).collect::<Vec<_>>();
-        let program = self.group.code.script(json!({"ids":ids}), "")?;
+        let program = self.group.code.script(
+            json!({"ids":ids,"reportSteps":self.run.stream.is_some()}),
+            "",
+        )?;
         let result = Box::pin(self.drive(&pool, &owner, program)).await;
         pool.release_all(&owner).await;
         let closed = Box::pin(pool.close(&owner)).await;
@@ -317,6 +380,7 @@ impl Worker<'_> {
             let issue = json!({"message":message});
             if self.current.is_some() {
                 self.finish(json!({"status":status,"expectedStatus":"passed","errors":[issue]}))?;
+                self.publish_last().await;
             } else if let Some(last) = self.rows.last_mut() {
                 last["status"] = json!(status);
                 last["expectedStatus"] = json!("passed");
@@ -324,6 +388,7 @@ impl Worker<'_> {
             } else {
                 self.rows.push(json!({"status":status,"expectedStatus":"passed","errors":[issue],"workerIndex":self.index,
                     "parallelIndex":self.slot,"retry":self.retry,"duration":0}));
+                self.publish_last().await;
             }
         }
         ensure!(!self.rows.is_empty(), "worker returned no results");
@@ -387,9 +452,14 @@ async fn execute(run: &Run<'_>, group: &Group, slot: usize) -> Result<Vec<Value>
     let mut retry = 0;
     while offset < group.cases.len() && !run.stopped() {
         if group.cases[offset].skip().is_some() {
-            attempts[offset].push(
-                json!({"status":"skipped","expectedStatus":"skipped","retry":retry,"duration":0}),
-            );
+            let row =
+                json!({"status":"skipped","expectedStatus":"skipped","retry":retry,"duration":0});
+            if let Some(tx) = &run.stream {
+                let _ = tx
+                    .send(json!({"event":"finish","id":group.cases[offset].key,"row":row}))
+                    .await;
+            }
+            attempts[offset].push(row);
             offset += 1;
             continue;
         }
@@ -479,9 +549,11 @@ pub(super) async fn run(
     groups: Vec<Group>,
     start: Instant,
     blocked: bool,
+    stream: super::reporter::Stream,
 ) -> Result<Results> {
     let run = Run {
         options,
+        stream,
         base: options
             .output
             .join(uuid::Uuid::new_v4().simple().to_string()),

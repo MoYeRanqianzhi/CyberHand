@@ -150,9 +150,10 @@ fn settings(args: &Args, config: &Value) -> Result<Vec<Value>> {
 pub(super) struct Reporter {
     pub name: String,
     pub settings: Value,
+    pub module: Option<PathBuf>,
 }
 
-fn reporters(args: &Args, config: &Value) -> Result<Vec<Reporter>> {
+fn reporters(args: &Args, config: &Value, root: &Path) -> Result<Vec<Reporter>> {
     let mut specs = Vec::new();
     if !args.reporter.is_empty() {
         specs.extend(args.reporter.iter().cloned().map(Value::String));
@@ -179,22 +180,26 @@ fn reporters(args: &Args, config: &Value) -> Result<Vec<Reporter>> {
             };
             let name = name.as_str().context("invalid reporter name")?.to_owned();
             ensure!(settings.is_object(), "expected options for reporter {name}");
-            ensure!(
-                matches!(
-                    name.as_str(),
-                    "json"
-                        | "html"
-                        | "junit"
-                        | "dot"
-                        | "list"
-                        | "line"
-                        | "failures"
-                        | "github"
-                        | "blob"
-                        | "null"
-                ),
-                "unsupported reporter {name}"
-            );
+            let module = if matches!(
+                name.as_str(),
+                "json"
+                    | "html"
+                    | "junit"
+                    | "dot"
+                    | "list"
+                    | "line"
+                    | "failures"
+                    | "github"
+                    | "blob"
+                    | "null"
+            ) {
+                None
+            } else {
+                Some(
+                    source::resolve(root, root, &name)
+                        .with_context(|| format!("unsupported reporter {name}"))?,
+                )
+            };
             for key in ["outputFile", "outputDir", "outputFolder", "fileName"] {
                 if let Some(value) = settings.get(key) {
                     relative(Path::new(
@@ -202,7 +207,11 @@ fn reporters(args: &Args, config: &Value) -> Result<Vec<Reporter>> {
                     ))?;
                 }
             }
-            Ok(Reporter { name, settings })
+            Ok(Reporter {
+                name,
+                settings,
+                module,
+            })
         })
         .collect()
 }
@@ -356,7 +365,7 @@ impl Options {
         let fail_flaky = args.fail_on_flaky_tests || flag(&config, "failOnFlakyTests")?;
         let forbid_only = args.forbid_only || flag(&config, "forbidOnly")?;
         let quiet = args.quiet || flag(&config, "quiet")?;
-        let reporters = reporters(args, &config)?;
+        let reporters = reporters(args, &config, &root)?;
         let shard = if let Some(value) = &args.shard {
             let (index, count) = value
                 .split_once('/')

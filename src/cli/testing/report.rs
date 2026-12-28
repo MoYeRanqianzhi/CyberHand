@@ -627,7 +627,12 @@ pub(super) fn summary(
         "startTime":start,"workers":options.workers,"seed":options.seed,"tests":tests,"reports":{}})
 }
 
-pub(super) fn finish(options: &Options, results: Results, elapsed: Duration) -> Result<Value> {
+pub(super) async fn finish(
+    options: &Options,
+    results: Results,
+    elapsed: Duration,
+    reporters: &mut super::reporter::Reporters,
+) -> Result<Value> {
     let revisions = results.revisions.publish(options, &results.base)?;
     let mut out = summary(
         options,
@@ -637,6 +642,7 @@ pub(super) fn finish(options: &Options, results: Results, elapsed: Duration) -> 
         elapsed,
         start_time(elapsed),
     );
+    reporters.end(&mut out).await?;
     let failed = out["tests"]
         .as_array()
         .unwrap()
@@ -651,5 +657,6 @@ pub(super) fn finish(options: &Options, results: Results, elapsed: Duration) -> 
         out["sourceUpdates"] = revisions
     }
     write_reports(options, &results.base, &mut out)?;
+    reporters.exit(&options.root, &mut out).await?;
     Ok(out)
 }

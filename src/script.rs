@@ -22,7 +22,7 @@ const SUITE: &str = concat!(
     "\n",
     include_str!("cli/testing/fixtures.js"),
 );
-const SUITE_PRELUDE: &str = "const __chTestAPI=__chSuite({browser,request,chromium,firefox,webkit,expect,selectors,devices,errors});const {test,mergeTests,mergeExpects,defineConfig}=__chTestAPI;";
+const SUITE_PRELUDE: &str = "const __chTestAPI=__chSuite({browser,request,chromium,firefox,webkit,expect,selectors,devices,errors});const {test,mergeTests,mergeExpects,defineConfig,console}=__chTestAPI;";
 const LOCATOR_TEXT: &str = cyberhand_computer_use::browser::Locator::JAVASCRIPT_FORMATTER;
 const ARIA_MATCHER: &str = cyberhand_computer_use::browser::AriaOptions::JAVASCRIPT_MATCHER;
 const BROWSER: &str = concat!(
@@ -217,7 +217,10 @@ impl Budget {
             // occupied. Each open handle reserves one control message.
             let control = name == "close";
             if !control {
-                if budget.calls.fetch_add(1, Ordering::Relaxed) >= CALLS {
+                // A reporter's synchronous pull can only receive the next
+                // host-generated event. Large suites may emit far more
+                // events than an ordinary script can issue tool calls.
+                if name != "report" && budget.calls.fetch_add(1, Ordering::Relaxed) >= CALLS {
                     return fail("4096 calls per script");
                 }
                 if budget.pending.load(Ordering::Relaxed) >= PENDING {
@@ -363,7 +366,7 @@ impl Budget {
                     .map(HostValue::from_json)
                     .map_err(HostValue::from_json)
             };
-            if snapshot || name == "testRunner" {
+            if snapshot || matches!(name, "testRunner" | "report") {
                 Returned::Block(Box::pin(reply))
             } else {
                 Returned::Pending(Box::pin(reply))
@@ -471,6 +474,12 @@ impl Script {
         Self::start(code, args, vec!["browser", "testRunner"], 0, sources)
     }
 
+    // No browser prelude or worker controls in reporter interpreters.
+    // Only the host can advance the event stream or publish its output.
+    pub fn reporter(code: String, args: Value, sources: Arc<[Source]>) -> Result<Self> {
+        Self::start(code, args, vec!["report"], 0, sources)
+    }
+
     fn start(
         mut code: String,
         args: Value,
@@ -493,7 +502,7 @@ impl Script {
         let functions = budget.clone();
         let lines = code.lines().count() as u32;
         let browser = tools.contains(&"browser");
-        let testing = tools.contains(&"testRunner");
+        let testing = tools.contains(&"testRunner") || tools.contains(&"report");
         let typescript = testing
             && budget.sources.iter().any(|source| {
                 let name = &source.file;

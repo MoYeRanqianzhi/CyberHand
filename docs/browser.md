@@ -562,6 +562,28 @@ ch test --only-changed=main
 
 在 Git 工作区内，`--only-changed` 选择相对 `HEAD` 有变化的用例文件，以及直接或间接导入变动模块的用例文件。比较包括已暂存、未暂存和未被忽略的新文件。也可以指定本地提交、分支或标签。命令只读取本地仓库，无需另装 Git。没有受影响的用例时返回成功。通过筛选的项目仍会运行需要的准备和清理项目，除非指定 `--no-deps`。
 
+自定义报告器可写成项目内的 JS 或 TS 模块，默认导出一个类。在配置里使用 `reporter: [["./summary.ts", {outputFile: "run.txt"}]]`，也可在命令行指定 `--add-reporter=./summary.ts`。
+
+```ts
+export default class Summary {
+  onBegin(config, suite) {
+    console.log("收集用例", suite.allTests().length)
+  }
+
+  onTestEnd(test, result) {
+    console.log(test.titlePath().join(" / "), test.outcome(), result.duration)
+  }
+
+  async onEnd(result) {
+    console.log("总耗时", result.duration)
+  }
+}
+```
+
+每个报告器有独立的解释器。构造函数收到配置参数。用例开始和结束、步骤、标准输出、标准错误及全局错误分别送到对应的 `onTestBegin`、`onTestEnd`、`onStepBegin`、`onStepEnd`、`onStdOut`、`onStdErr` 和 `onError`。可以在 `onEnd` 返回 `{status: "failed"}` 改变退出状态，在 `onExit` 做最后的汇总。报告器的 `console` 文本由宿主写入配置的 `outputFile`，未指定时发往标准错误。每个报告器最多输出 8 MiB，无权启动浏览器、访问 Node 模块或自行读写文件。
+
+`preprocess({config, suite, testRun})` 在用例筛选后、分片前执行。可通过 `testRun.mode(suite)` 查询执行模式，用 `exclude`、`skip`、`fixme`、`fail` 调整用例或套件。自定义分片时调用 `testRun.skipSharding()`。准备和清理项目仅供查看。离线合并会回放用例和步骤，跳过预处理。
+
 在不同机器或进程运行分片时，使用 `blob` 报告器。每个 ZIP 包含用例、重试、步骤和附件。把各片的 ZIP 放在同一目录，合并时无需浏览器或原始测试源码。
 
 ```sh

@@ -92,7 +92,7 @@ function __chSuite(api) {
         info.steps.push(row)
         stepPath=path
         const deadline=options.timeout>0
-        if(deadline)signal({event:"step",timeout:options.timeout})
+        if(deadline||args.reportSteps)signal({event:"step",timeout:deadline?options.timeout:0,row:args.reportSteps?row:undefined})
         try{
             const value=await fn(handle)
             row.status="passed"
@@ -104,7 +104,7 @@ function __chSuite(api) {
         }finally{
             stepPath=prefix
             row.duration=Date.now()-start
-            if(deadline)signal({event:"stepEnd"})
+            if(deadline||args.reportSteps)signal({event:"stepEnd",timeout:deadline?options.timeout:0,row:args.reportSteps?row:undefined})
         }
     }
     step.skip=(title,fn,options)=>step(title,s=>s.skip(),options)
@@ -138,6 +138,9 @@ function __chSuite(api) {
     }
     function metadata(item){
         const row={id:item.id,path:item.path,location:item.location,only:!!item.only,tags:[],annotations:[]}
+        // Record explicit suite modes separately. An inner "default"
+        // deliberately overrides an outer parallel suite.
+        row.modes=item.groups.filter((g,i)=>i===0||g.title).map(g=>g.mode??null)
         for(const entry of [...item.groups,item]){
             if(entry.kind==="only")row.only=true
             if(["skip","fixme"].includes(entry.kind))row.skip=entry.kind
@@ -153,7 +156,7 @@ function __chSuite(api) {
         return row
     }
     function makeInfo(item,options){
-        const info={...options,fn:item.fn,status:"passed",expectedStatus:"passed",errors:[],steps:[],attachments:[],
+        const info={...options,fn:item.fn,status:"passed",expectedStatus:options.expectedStatus??"passed",errors:[],steps:[],attachments:[],
             snapshotSuffix:"",duration:0}
         const start=Date.now()
         info.setTimeout=ms=>{
@@ -220,6 +223,10 @@ function __chSuite(api) {
                 }
             }
             try{
+                // The worker may have started on an earlier runnable
+                // case in this same file. Honor reporter decisions before
+                // any auto fixtures or hooks run for this case.
+                if(info.expectedStatus==="skipped")throw skip
                 for(const suite of item.groups)if(["skip","fixme"].includes(suite.kind))modify(suite.kind)
                 if(item.kind && item.kind!=="only")modify(item.kind)
                 for(const suite of item.groups){
@@ -270,7 +277,21 @@ function __chSuite(api) {
         }
         return JSON.parse(JSON.stringify(result,(_,v)=>v instanceof RegExp?{$regex:v.source,flags:v.flags}:v))
     }
+    // Preserve stdout as structured test data. CLI stdout itself
+    // contains the single machine-readable result of the invocation.
+    function output(stream){
+        return (...values)=>{
+            if(!current)return
+            const text=values.map(v=>{
+                if(v===null||typeof v!=="object")return String(v)
+                try{return JSON.stringify(v)}catch{return String(v)}
+            }).join(" ")+"\n"
+            signal({event:"stdio",stream,text})
+        }
+    }
+    const log=output("stdout"),error=output("stderr")
+    const console={log,info:log,debug:log,warn:error,error}
     const test=create([])
-    return {...api,test,defineConfig,run,mergeTests:(...tests)=>create(tests.flatMap(t=>t._definitions)),
+    return {...api,test,console,defineConfig,run,mergeTests:(...tests)=>create(tests.flatMap(t=>t._definitions)),
         mergeExpects:(...checks)=>checks.reduce((base,item)=>base.extend(item._matchers??{}),api.expect)}
 }

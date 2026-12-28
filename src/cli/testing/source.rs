@@ -218,6 +218,14 @@ impl Program {
         }
     }
 
+    pub fn reporter(mut self, args: Value) -> Result<Script> {
+        // Keep the prefix on the same line to preserve module locations.
+        self.code
+            .insert_str(0, "const console=__chReportConsole();");
+        self.code.push_str(include_str!("reporter.js"));
+        Script::reporter(self.code, args, self.sources)
+    }
+
     pub fn script(&self, args: Value, tail: &str) -> Result<Script> {
         let mut code = self.code.clone();
         code.push_str(tail);

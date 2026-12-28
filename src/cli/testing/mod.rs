@@ -8,6 +8,7 @@ mod global;
 mod inline;
 pub(super) mod merge;
 mod report;
+mod reporter;
 mod source;
 mod tsconfig;
 mod worker;
@@ -191,7 +192,8 @@ impl Args {
         *out = json!({});
         let start = Instant::now();
         let options = config::Options::load(&self, home).await?;
-        let plan = discover::plan(&self, &options).await?;
+        let mut reporters = reporter::Reporters::new(&options).await?;
+        let plan = discover::plan(&self, &options, &mut reporters).await?;
         let count = plan.iter().map(|group| group.cases.len()).sum::<usize>();
         if count == 0
             && !self.pass_with_no_tests
@@ -203,16 +205,19 @@ impl Args {
         {
             bail!("no tests found")
         }
+        reporters.begin(&options, &plan).await?;
         if self.list {
             let cases = plan
                 .iter()
                 .flat_map(|group| group.cases.iter().map(|case| group.describe(case)))
                 .collect::<Vec<_>>();
-            *out = json!({"status":"ok","total":count,"tests":cases,"seed":options.seed});
-            return Ok(());
+            *out = json!({"status":"ok","total":count,"tests":cases,"seed":options.seed,"result":"passed",
+                "startTime":report::start_time(start.elapsed()),"duration":start.elapsed().as_millis()});
+            reporters.end(out).await?;
+            return reporters.exit(&options.root, out).await;
         }
-        let results = global::run(&options, plan, start).await?;
-        *out = report::finish(&options, results, start.elapsed())?;
+        let results = Box::pin(reporters.run(&options, plan, start)).await?;
+        *out = report::finish(&options, results, start.elapsed(), &mut reporters).await?;
         Ok(())
     }
 }
