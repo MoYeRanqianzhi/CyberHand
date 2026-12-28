@@ -279,6 +279,54 @@ impl PlaywrightBrowser {
         self.rpc
             .state(|s| s.guid(id, "BrowserContext").map(String::from))
     }
+    /// Service worker handles belong to the selected remote context
+    /// and remain usable with no open pages.
+    pub fn service_workers(&self, name: Option<&str>) -> Result<Vec<Tab>> {
+        let ctx = self.context(name.unwrap_or_default())?;
+        self.rpc.state(|s| {
+            s.children(&ctx, "Worker")
+                .into_iter()
+                .map(|key| s.worker(key))
+                .collect()
+        })
+    }
+
+    /// Evaluate on a live worker owned by this remote partition.
+    pub async fn evaluate_service_worker(
+        &self,
+        name: Option<&str>,
+        id: &str,
+        expression: &str,
+    ) -> Result<Value> {
+        let guid = self.service_worker(name, id)?;
+        self.evaluate_in(&guid, expression).await
+    }
+
+    fn service_worker(&self, name: Option<&str>, id: &str) -> Result<String> {
+        let ctx = self.context(name.unwrap_or_default())?;
+        self.rpc.state(|s| {
+            let guid = s.guid(id, "Worker")?;
+            ensure!(
+                s.objects[guid].parent == ctx,
+                "worker belongs to another context"
+            );
+            Ok(guid.to_owned())
+        })
+    }
+
+    async fn evaluate_in(&self, guid: &str, expression: &str) -> Result<Value> {
+        let reply = self
+            .call(
+                guid,
+                "evaluateExpression",
+                json!({"expression":expression,"isFunction":false,
+            "arg":{"value":{"v":"undefined"},"handles":[]}}),
+                DEFAULT,
+            )
+            .await?;
+        plain(&serialized::decode(&reply["value"], 0)?)
+    }
+
     /// Open an isolated browser context. A name belongs to this
     /// connection. It never grants access to a similarly named profile.
     pub async fn new_context(&mut self, name: &str) -> Result<String> {
@@ -468,14 +516,16 @@ impl PlaywrightPage<'_> {
     }
     pub async fn evaluate_worker(&self, id: &str, expression: &str) -> Result<Value> {
         let worker = self.browser.rpc.state(|s| -> Result<_> {
+            let page = s.guid(&self.id, "Page")?;
             let guid = s.guid(id, "Worker")?;
+            let parent = &s.objects[guid].parent;
             ensure!(
-                s.objects[guid].parent == s.guid(&self.id, "Page")?,
+                parent == page || parent == &s.objects[page].parent,
                 "worker belongs to another page"
             );
             Ok(guid.to_owned())
         })?;
-        self.evaluate_in(&worker, expression).await
+        self.browser.evaluate_in(&worker, expression).await
     }
     fn frame(&self) -> Result<String> {
         self.browser
@@ -498,21 +548,9 @@ impl PlaywrightPage<'_> {
     /// Evaluate a JSON-valued expression in the frame. Handle and graph
     /// values are kept in their tagged form by the script interface.
     pub async fn evaluate(&self, expression: &str) -> Result<Value> {
-        self.evaluate_in(&self.frame()?, expression).await
+        self.browser.evaluate_in(&self.frame()?, expression).await
     }
-    async fn evaluate_in(&self, guid: &str, expression: &str) -> Result<Value> {
-        let reply = self
-            .browser
-            .call(
-                guid,
-                "evaluateExpression",
-                json!({"expression":expression,"isFunction":false,
-            "arg":{"value":{"v":"undefined"},"handles":[]}}),
-                DEFAULT,
-            )
-            .await?;
-        plain(&serialized::decode(&reply["value"], 0)?)
-    }
+
     fn selector(&self, target: &Locator) -> Result<String> {
         let frame = self.frame()?;
         selector::path(&json!(target), 0, &|key| {
@@ -558,9 +596,9 @@ impl PlaywrightPage<'_> {
         timeout(
             limit,
             self.browser.rpc.wait(|s| {
-                let current = s.guid(&self.id, "Page").is_ok();
+                let current = s.guid(&self.id, "Page").and_then(|guid| s.tab(guid)).ok();
                 Ok(s.journal
-                    .batch(&self.id, &query, current, |_| true)?
+                    .batch(&self.id, &query, current.as_ref(), |_| true)?
                     .events
                     .into_iter()
                     .next())

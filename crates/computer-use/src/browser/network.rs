@@ -887,6 +887,7 @@ pub(super) fn scope(s: &State, id: &str, extension: bool) -> Vec<String> {
         }
         if ids.contains(&t.parent)
             || (!extension
+                && page.info.kind == "page"
                 && t.info.kind == "service_worker"
                 && page.info.context == t.info.context
                 && own.is_some()

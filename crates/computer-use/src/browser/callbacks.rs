@@ -277,8 +277,17 @@ impl ScriptCommands {
             }
             ready=browser.wire.wait(|s|(s.calls.waiting(run) || s.targets.iter().any(|t|t.routes.waiting(run))).then_some(()))=>{
                 ready?;
-                let mut task=browser.wire.state(|s|s.calls.take(run).or_else(||s.targets.iter_mut().find_map(|t|t.routes.take(run,&t.info.id)))).context("paused browser callback disappeared")?;
-                if let Some(tab)=task["tab"].as_str(){
+                let mut task=browser.wire.state(|s|s.calls.take(run).or_else(||s.targets.iter_mut().find_map(|t|{
+                    let mut task=t.routes.take(run,&t.info.id)?;
+                    // The first fetch can race the registration event.
+                    // Its worker identity travels with the route so that
+                    // observing a request never invents a page.
+                    if t.info.kind=="service_worker"{
+                        task["serviceWorker"]=json!(t.info);
+                    }
+                    Some(task)
+                }))).context("paused browser callback disappeared")?;
+                if task.get("serviceWorker").is_none() && let Some(tab)=task["tab"].as_str(){
                     task["realms"]=browser.realm_data(tab);
                 }
                 let key=Uuid::new_v4();

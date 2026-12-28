@@ -60,6 +60,30 @@ impl Session {
             Self::Playwright(b) => b.tabs(),
         }
     }
+    // Contexts can be published without a single tab. Synchronize
+    // workers on connection and explicit refresh, independently of
+    // whichever page happens to be selected at that moment.
+    pub fn service_workers(&self, contexts: &Value) -> Value {
+        let mut groups = serde_json::Map::new();
+        if self.extension().is_none() && self.engine() == Engine::Chromium {
+            let names = contexts
+                .as_object()
+                .into_iter()
+                .flat_map(|c| c.keys())
+                .map(String::as_str);
+            let default = matches!(self, Self::Native(_)).then_some("");
+            for name in names.chain(default) {
+                let workers = match self {
+                    Self::Native(b) => b.service_workers(Some(name)),
+                    Self::Playwright(b) => b.service_workers(Some(name)),
+                };
+                if let Ok(workers) = workers {
+                    groups.insert(name.to_owned(), serde_json::json!(workers));
+                }
+            }
+        }
+        Value::Object(groups)
+    }
     pub fn selected(&self) -> &str {
         match self {
             Self::Native(b) => b.selected(),

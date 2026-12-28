@@ -297,7 +297,24 @@ impl Browser {
                 json!({"id":id})
             }
             _ => 'command: {
-                let mut page = self.page(Some(&tab))?;
+                // A service worker belongs to its context. It need not
+                // have a live tab, and changing the selected page must
+                // never redirect an evaluation or a network read.
+                let context_worker =
+                    request["contextWide"] == true && request["worker"].is_string();
+                let mut page = if context_worker {
+                    ensure!(
+                        matches!(
+                            action.as_str(),
+                            "eval" | "request-metadata" | "response-body"
+                        ) || action.starts_with("handle-"),
+                        "expected worker evaluation or request details"
+                    );
+                    let name = text(&request, "context")?;
+                    Box::pin(self.service_worker(Some(name), text(&request, "worker")?)).await?
+                } else {
+                    self.page(Some(&tab))?
+                };
                 if request.get("_script").is_some() {
                     page.run = Some(super::callbacks::run_id(&request)?);
                     // Keep executable factories separate from the plain
@@ -308,7 +325,15 @@ impl Browser {
                         page.engines = Some(std::sync::Arc::new(serde_json::from_value(sources)?));
                     }
                 }
-                if let Some(id) = request["worker"].as_str() {
+                if context_worker {
+                    ensure!(
+                        request.get("frameId").is_none()
+                            && request.get("frame").is_none()
+                            && request.get("target").is_none()
+                            && request["frames"].as_array().is_none_or(Vec::is_empty),
+                        "service workers do not have a DOM"
+                    );
+                } else if let Some(id) = request["worker"].as_str() {
                     ensure!(
                         action.starts_with("handle-") || action == "eval",
                         "expected worker evaluation"

@@ -82,8 +82,13 @@ impl Channel {
                 let index = s.targets.iter().position(|t| t.routes.waiting(self.run))?;
                 let tab = s.page_owner(&s.targets[index].session).unwrap_or_default();
                 let t = &mut s.targets[index];
-                t.routes
-                    .take_channel(self.run, &tab, &t.session, &mut s.traffic)
+                let mut task = t
+                    .routes
+                    .take_channel(self.run, &tab, &t.session, &mut s.traffic)?;
+                if t.info.kind == "service_worker" {
+                    task["serviceWorker"] = json!(t.info);
+                }
+                Some(task)
             });
             let Some(task) = task else { break };
             ensure!(
@@ -101,14 +106,32 @@ impl Channel {
     }
 
     fn publish_route(&mut self, task: &Value) -> Result<()> {
-        let (page, scope) = self.callback_source(task)?;
+        let (parent, scope) = if let Some(worker) = task.get("serviceWorker") {
+            ensure!(
+                task["wide"] == true,
+                "worker requests require a context route"
+            );
+            // An initial fetch can pause between the journal pass and
+            // the route pass. Publish only within this peer's context.
+            let guid = self
+                .publish_service_worker(
+                    text(worker, "id")?,
+                    text(worker, "context")?,
+                    text(worker, "url")?,
+                )
+                .context("worker context closed")?;
+            let scope = self.objects[&guid].scope.clone();
+            (guid, scope)
+        } else {
+            self.callback_source(task)?
+        };
         let owner = if task["wide"] == true {
             self.context(&scope.context)?
         } else {
-            page.clone()
+            parent.clone()
         };
         let request = self.publish_request(&scope, &task["request"])?;
-        let route=self.create(&page,"Route",&scope,json!({"request":reference(&request)}),
+        let route=self.create(&parent,"Route",&scope,json!({"request":reference(&request)}),
             json!({"ticket":task["ticket"],"request":request,"headers":task["request"]["requestHeaders"],
                 "navigation":task["request"]["resourceType"]=="Document"}));
         self.emit(&owner, "route", json!({"route":reference(&route)}));

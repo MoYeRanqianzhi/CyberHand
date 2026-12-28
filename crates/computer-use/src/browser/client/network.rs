@@ -52,7 +52,9 @@ pub(super) fn headers(v: &Value) -> Value {
 impl State {
     fn record(&mut self, page: &str, request: &str, response: Option<&str>) -> Result<u64> {
         let req = self.object(request, "Request")?;
-        let tab = self.object(page, "Page")?;
+        let tab = self
+            .object(page, "Page")
+            .or_else(|_| self.object(page, "Worker"))?;
         let index = req.order;
         let previous = self
             .target(&req.init, "redirectedFrom", "Request")
@@ -98,6 +100,9 @@ impl State {
         if let Ok(prev) = self.target(req, "redirectedFrom", "Request") {
             row["redirectedFrom"] = json!(prev.order)
         }
+        if let Ok(worker) = self.target(req, "serviceWorker", "Worker") {
+            row["workerId"] = json!(worker.id)
+        }
         if let Ok(frame) = self.target(req, "frame", "Frame") {
             row["frameId"] = json!(frame.id)
         }
@@ -129,14 +134,21 @@ impl State {
         let Some(request) = request else {
             return Ok(());
         };
-        let page = p["page"]["guid"].as_str().or_else(|| {
-            let frame = self
-                .target(&self.objects.get(request)?.init, "frame", "Frame")
-                .ok()?;
-            Some(frame.parent.as_str())
+        let source = self.objects.get(request).and_then(|req| {
+            if let Some(worker) = req.init["serviceWorker"]["guid"].as_str() {
+                let worker = self.object(worker, "Worker").ok()?;
+                if worker.parent != req.parent {
+                    return None;
+                }
+                return req.init["serviceWorker"]["guid"].as_str();
+            }
+            p["page"]["guid"].as_str().or_else(|| {
+                let frame = self.target(&req.init, "frame", "Frame").ok()?;
+                Some(frame.parent.as_str())
+            })
         });
-        let Some(page) = page else { return Ok(()) };
-        let Ok(tab) = self.tab(page) else {
+        let Some(page) = source else { return Ok(()) };
+        let Ok(tab) = self.tab(page).or_else(|_| self.worker(page)) else {
             return Ok(());
         };
         let (page, request) = (page.to_owned(), request.to_owned());

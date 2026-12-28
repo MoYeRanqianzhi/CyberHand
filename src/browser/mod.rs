@@ -692,6 +692,7 @@ impl Pool {
                 row["result"]["contexts"] = json!(client.contexts());
             }
             if p["_realms"] == true {
+                row["serviceWorkers"] = entry.browser.service_workers(&row["result"]["contexts"]);
                 row["baseURL"] = json!(entry.profile.base_url());
                 row["result"]["userAgent"] = json!(entry.browser.user_agent());
                 row["result"]["engine"] = json!(entry.browser.engine().family());
@@ -962,7 +963,10 @@ impl Pool {
         }
         if script_info {
             result["baseURL"] = json!(entry.profile.base_url());
-            if !matches!(action.as_str(), "info" | "tab-list") {
+            if matches!(action.as_str(), "info" | "tab-list") {
+                result["serviceWorkers"] =
+                    entry.browser.service_workers(&result["result"]["contexts"]);
+            } else {
                 let context = result["tab"]
                     .as_str()
                     .and_then(|tab| entry.browser.context_name(tab));

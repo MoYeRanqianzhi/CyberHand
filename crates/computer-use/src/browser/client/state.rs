@@ -150,19 +150,38 @@ impl State {
     }
     pub fn worker(&self, key: &str) -> Result<Tab> {
         let o = self.object(key, "Worker")?;
-        let tab = self.tab(&o.parent)?;
+        let (kind, opener, context) = if let Ok(ctx) = self.object(&o.parent, "BrowserContext") {
+            ("service_worker", None, ctx.id.clone())
+        } else {
+            let tab = self.tab(&o.parent)?;
+            ("worker", Some(tab.id), tab.context)
+        };
         Ok(Tab {
             id: o.id.clone(),
-            kind: "worker".into(),
+            kind: kind.into(),
             url: text(&o.init, "url")?.into(),
             title: String::new(),
-            opener: Some(tab.id),
-            context: tab.context,
+            opener,
+            context,
         })
     }
-    pub fn workers(&self, page: &str) -> Vec<Tab> {
+    // A service worker never acquires a page parent, even when a
+    // page was the first target to announce one of its requests.
+    fn page_workers(&self, page: &str) -> impl Iterator<Item = &str> {
         self.children(page, "Worker")
             .into_iter()
+            .chain(self.children(&self.objects[page].parent, "Worker"))
+    }
+    fn worker_source(&self, key: &str) -> Result<Tab> {
+        let worker = self.object(key, "Worker")?;
+        if self.object(&worker.parent, "BrowserContext").is_ok() {
+            self.worker(key)
+        } else {
+            self.tab(&worker.parent)
+        }
+    }
+    pub fn workers(&self, page: &str) -> Vec<Tab> {
+        self.page_workers(page)
             .filter_map(|key| self.worker(key).ok())
             .collect()
     }
@@ -171,7 +190,7 @@ impl State {
     // but retains the worker identity for worker-specific subscriptions.
     pub fn sockets(&self, page: &str) -> Vec<&str> {
         std::iter::once(page)
-            .chain(self.children(page, "Worker"))
+            .chain(self.page_workers(page))
             .flat_map(|owner| self.children(owner, "WebSocket"))
             .map(|guid| self.objects[guid].id.as_str())
             .collect()
@@ -194,13 +213,13 @@ impl State {
             self.object(guid, "WebSocket")?
         };
         let mut data = json!({"id":socket.id,"url":socket.init["url"]});
-        let page = if let Ok(worker) = self.object(&socket.parent, "Worker") {
+        let source = if let Ok(worker) = self.object(&socket.parent, "Worker") {
             data["workerId"] = json!(worker.id);
-            &worker.parent
+            self.worker_source(&socket.parent)
         } else {
-            &socket.parent
+            self.tab(&socket.parent)
         };
-        let Ok(tab) = self.tab(page) else {
+        let Ok(tab) = source else {
             return Ok(());
         };
         let event = match method {
@@ -432,6 +451,16 @@ impl State {
             ("BrowserContext", "request" | "response" | "requestFailed" | "requestFinished") => {
                 self.traffic(method, &p)?
             }
+            ("BrowserContext", "console") if reference(&p, "page").is_none() => {
+                if let Some(key) = reference(&p, "worker")
+                    && self.object(key, "Worker").is_ok_and(|o| o.parent == guid)
+                    && let Ok(worker) = self.worker(key)
+                {
+                    let mut data = super::network::notice(method, &p);
+                    data["workerId"] = json!(worker.id);
+                    self.journal.push(&worker, "console", data);
+                }
+            }
             ("BrowserContext", "console" | "pageError") => {
                 if let Some(page) = reference(&p, "page")
                     && let Ok(tab) = self.tab(page)
@@ -492,6 +521,21 @@ impl State {
                 };
                 self.objects.get_mut(guid).unwrap().init["viewportSize"] = viewport;
             }
+            ("BrowserContext", "serviceWorker") => {
+                if let Some(key) = reference(&p, "worker")
+                    && self.object(key, "Worker").is_ok_and(|o| o.parent == guid)
+                    && let Ok(worker) = self.worker(key)
+                {
+                    self.journal.push(&worker, "serviceworker", json!(worker));
+                    for event in ["console", "webSocket"] {
+                        self.effects.push((
+                            key.into(),
+                            "updateSubscription",
+                            json!({"event":event,"enabled":true}),
+                        ));
+                    }
+                }
+            }
             ("Page", "worker") => {
                 if let Some(key) = reference(&p, "worker")
                     && let Ok(worker) = self.worker(key)
@@ -508,7 +552,7 @@ impl State {
                 }
             }
             ("Worker", "console") => {
-                if let Ok(tab) = self.tab(&source.parent) {
+                if let Ok(tab) = self.worker_source(guid) {
                     let mut data = super::network::notice(method, &p);
                     data["workerId"] = json!(source.id);
                     self.journal.push(&tab, "console", data);
@@ -516,7 +560,7 @@ impl State {
             }
             ("Worker", "close") => {
                 if let Ok(worker) = self.worker(guid)
-                    && let Ok(tab) = self.tab(&source.parent)
+                    && let Ok(tab) = self.worker_source(guid)
                 {
                     self.journal.push(&tab, "workerclosed", json!(worker));
                 }

@@ -1616,6 +1616,61 @@ async function consoleHelpers(browser){
     }
 }
 
+// A context worker has no parent frame. Route and console identities
+// must stay valid after the registering page has gone away.
+async function serviceWorkers(browser){
+    const server=http.createServer((req,res)=>{
+        if(req.url==='/scope.js'){
+            res.writeHead(200,{'Content-Type':'application/javascript'})
+            return res.end("self.value=42;self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()))")
+        }
+        res.writeHead(200,{'Content-Type':'text/html'})
+        res.end('<title>Worker</title>')
+    })
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    const context=await browser.newContext()
+    context.setDefaultTimeout(4000)
+    try{
+        const page=await context.newPage()
+        await page.goto('http://127.0.0.1:'+server.address().port+'/page')
+        const opened=context.waitForEvent('serviceworker',w=>w.url().endsWith('/scope.js'))
+        await page.evaluate(async()=>{
+            await navigator.serviceWorker.register('/scope.js')
+            await navigator.serviceWorker.ready
+        })
+        const worker=await opened
+        assert(context.serviceWorkers().includes(worker))
+        const logged=page.waitForEvent('console',m=>m.text()==='hello-sw')
+        await worker.evaluate(()=>console.log('hello-sw'))
+        const message=await logged
+        assert(message.worker()===worker && message.page()===null)
+        const object=await worker.evaluateHandle(()=>({n:self.value}))
+        await page.close()
+        assert.equal(await object.evaluate(o=>o.n),42)
+        await object.dispose()
+        let source
+        await context.route('**/worker-fetch',route=>{
+            source=route.request().serviceWorker()
+            return route.fulfill({body:'intercepted'})
+        })
+        const received=context.waitForEvent('response',r=>r.url().endsWith('/worker-fetch'))
+        assert.equal(await worker.evaluate(async()=>await (await fetch('/worker-fetch')).text()),'intercepted')
+        const response=await received
+        assert(source===worker && response.request().serviceWorker()===worker)
+        assert.throws(()=>response.frame(),/Service Worker/i)
+        assert.equal(await response.text(),'intercepted')
+        assert.equal(context.pages().length,0)
+        const closed=worker.waitForEvent('close')
+        await context.close()
+        assert(await closed===worker)
+        assert.equal(context.serviceWorkers().length,0)
+    }finally{
+        await context.close()
+        server.close()
+    }
+}
+
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -1634,7 +1689,10 @@ async function test(){
         await first.close()
         return
     }
-    if(mode==='isolated' && engine==='chromium')await performanceTrace(first)
+    if(mode==='isolated' && engine==='chromium'){
+        await performanceTrace(first)
+        await serviceWorkers(first)
+    }
     const second = await connect()
     if(mode==='reuse'||mode==='recordings'||mode==='debug'){
         if(mode==='debug')await debugging(first,second)

@@ -118,6 +118,40 @@ impl Channel {
         self.lifecycle(&frame, "commit");
         Ok(())
     }
+    // A service worker belongs to the BrowserContext and survives
+    // page closure. The native partition ID is resolved against only
+    // the objects published to this connection, including on attach.
+    pub(super) fn publish_service_worker(
+        &mut self,
+        id: &str,
+        partition: &str,
+        url: &str,
+    ) -> Option<String> {
+        let (name, _) = self
+            .browser
+            .contexts
+            .iter()
+            .find(|(_, native)| native.as_str() == partition)?;
+        let context = self.context(name).ok()?;
+        if let Some(guid) = self.find("Worker", |o| {
+            o.parent == context && o.scope.worker.as_deref() == Some(id)
+        }) {
+            return Some(guid);
+        }
+        let scope = Scope {
+            context: name.clone(),
+            worker: Some(id.into()),
+            ..Default::default()
+        };
+        let worker = self.create(&context, "Worker", &scope, json!({"url":url}), Value::Null);
+        self.emit(
+            &context,
+            "serviceWorker",
+            json!({"worker":reference(&worker)}),
+        );
+        Some(worker)
+    }
+
     fn event(&mut self, event: BrowserEvent) -> Result<()> {
         let tab = &event.tab;
         if event.event == "page" {
@@ -133,7 +167,44 @@ impl Channel {
             }
             return Ok(());
         }
+        if event.event == "serviceworker" {
+            if let (Some(ctx), Some(url)) =
+                (event.data["context"].as_str(), event.data["url"].as_str())
+            {
+                self.publish_service_worker(tab, ctx, url);
+            }
+            return Ok(());
+        }
         let Ok(page) = self.page(tab) else {
+            let Some(worker) = self.find("Worker", |o| {
+                o.scope.tab.is_empty() && o.scope.worker.as_ref() == Some(tab)
+            }) else {
+                return Ok(());
+            };
+            let scope = self.objects[&worker].scope.clone();
+            let context = self.objects[&worker].parent.clone();
+            let d = &event.data;
+            match event.event.as_str() {
+                "workerclosed" => {
+                    self.emit(&worker, "close", json!({}));
+                    self.dispose(&worker);
+                }
+                "console"
+                    if self.subscribed(&scope, "console")
+                        || self.worker_subscription(&scope, d, "console").is_some() =>
+                {
+                    let mut msg = console("", d);
+                    msg["worker"] = reference(&worker);
+                    self.emit(&context, "console", msg);
+                }
+                "request" | "response" | "requestfinished" | "requestfailed" => {
+                    self.traffic_event("", &context, &scope, &event.event, d)?
+                }
+                "websocket" | "framesent" | "framereceived" | "socketerror" | "socketclosed" => {
+                    self.socket_event("", &scope, &event.event, d)
+                }
+                _ => {}
+            }
             return Ok(());
         };
         let scope = self.objects[&page].scope.clone();
@@ -283,9 +354,13 @@ impl Channel {
 }
 
 pub(super) fn console(page: &str, d: &Value) -> Value {
-    json!({"page":reference(page),"args":[],"type":d["type"].as_str().unwrap_or("log"),
+    let mut message = json!({"args":[],"type":d["type"].as_str().unwrap_or("log"),
         "text":d["text"].as_str().unwrap_or_default(),"timestamp":d["timestamp"].as_f64().unwrap_or_default(),
-        "location":{"url":d["url"].as_str().unwrap_or_default(),"lineNumber":d["lineNumber"].as_u64().unwrap_or_default(),"columnNumber":d["columnNumber"].as_u64().unwrap_or_default()}})
+        "location":{"url":d["url"].as_str().unwrap_or_default(),"lineNumber":d["lineNumber"].as_u64().unwrap_or_default(),"columnNumber":d["columnNumber"].as_u64().unwrap_or_default()}});
+    if !page.is_empty() {
+        message["page"] = reference(page)
+    }
+    message
 }
 pub(super) fn error(page: &str, d: &Value) -> Value {
     let message = d["text"].as_str().unwrap_or("Error");

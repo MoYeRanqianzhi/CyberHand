@@ -1197,6 +1197,21 @@ const value = await page.evaluate(async ({convert}) => {
 
 求值回调在主框架切换到新文档时释放。`addInitScript()` 可以跨导航，带回调的注册随本次脚本结束释放，纯页面代码可跨脚本保留。调用返回对象的 `dispose()` 可停止向后续文档注入并撤销关联的回调，已经执行的页面代码仍然生效。
 
+Chromium 可用 `context.serviceWorkers()` 列出当前上下文中运行的 Service Worker，或者在注册前订阅 `serviceworker` 事件。它们可以在最后一个页面关闭后继续运行，也可能被浏览器回收。通过只分享标签页的扩展连接时，不授予整个上下文的 Worker 权限。
+
+```js
+const ctx = page.context()
+const ready = ctx.waitForEvent("serviceworker", w => w.url().endsWith("/sw.js"))
+await page.evaluate(async () => {
+    await navigator.serviceWorker.register("/sw.js")
+    await navigator.serviceWorker.ready
+})
+const worker = await ready
+return await worker.evaluate(() => self.registration.scope)
+```
+
+新注册需要安全来源，例如 HTTPS 或 localhost，示例假定站点提供 `/sw.js`。Worker 可以求值、创建句柄、监听控制台和 WebSocket 事件。它自己发出的请求由 `context.route()` 拦截，`request.serviceWorker()` 返回同一个 Worker，调用 `request.frame()` 会报错。页面的请求由 Worker 响应时，可用 `response.fromServiceWorker()` 识别。Rust 嵌入可用 `Browser` 或 `PlaywrightBrowser` 的 `service_workers()` 和 `evaluate_service_worker()`，两者都按上下文名检查归属。
+
 用 `browser.newContext({serviceWorkers: "block"})` 或 `browser open --service-workers=block` 阻止新文档注册 Service Worker，默认值为 `allow`。这对需要完整拦截页面请求的路由或 HAR 测试很有用。注册尝试会在控制台发出警告，返回的 Promise 完成后值为 `undefined`。Chromium 还会让受控页面的请求绕过已有 Worker。已有注册和缓存保留在原资料中。要避免已有 Worker 影响测试，请使用独立上下文。
 
 三种引擎均支持初始化脚本、页面回调、模拟时钟与 WebSocket 路由。Firefox 在连接新弹窗前就可能运行页面代码。需要在弹窗首段代码之前设置变量时，在打开弹窗前用 `context.addInitScript()` 注册。这个提前注入的路径要求弹窗保留 `window.opener`，不要依赖首次加载时网页已经能调用宿主回调。

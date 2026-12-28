@@ -355,8 +355,8 @@ impl PlaywrightBrowser {
             context,
         };
         let batch = |s: &mut State| {
-            s.journal
-                .batch(tab, &query, s.guid(tab, "Page").is_ok(), |_| true)
+            let current = s.guid(tab, "Page").and_then(|guid| s.tab(guid)).ok();
+            s.journal.batch(tab, &query, current.as_ref(), |_| true)
         };
         let wait = if one {
             duration(p)
@@ -403,6 +403,31 @@ impl PlaywrightBrowser {
             .remove("_isolatedSelector");
         let action = text(&p, "action")?;
         let result = match action {
+            name if p["contextWide"] == true && p["worker"].is_string() => {
+                let id = text(&p, "worker")?;
+                let worker = self.service_worker(Some(text(&p, "context")?), id)?;
+                // Use the worker itself as the handle owner, never a
+                // currently selected page from another partition.
+                if matches!(name, "request-metadata" | "response-body") {
+                    Box::pin(self.network(id, name, &p, limit)).await?
+                } else {
+                    ensure!(
+                        matches!(
+                            name,
+                            "eval"
+                                | "handle-eval"
+                                | "handle-property"
+                                | "handle-properties"
+                                | "handle-json"
+                                | "handle-dispose"
+                        ) && p.get("frame").is_none()
+                            && p.get("frameId").is_none()
+                            && p.get("target").is_none(),
+                        "expected service worker evaluation or request details"
+                    );
+                    Box::pin(self.operation(&worker, &worker, name, &p, limit)).await?
+                }
+            }
             "info" | "tab-list" => {
                 self.refresh_selection();
                 if p.get("tab").is_none() {

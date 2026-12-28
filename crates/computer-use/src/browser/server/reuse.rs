@@ -41,7 +41,7 @@ impl Channel {
         ensure!(self.private.contains(&name), "expected a private context");
         let guid = self.context(&name)?;
         if notify {
-            self.close_pages(&name);
+            self.close_targets(&name);
             self.emit(&guid, "close", json!({}));
         }
         self.dispose(&guid);

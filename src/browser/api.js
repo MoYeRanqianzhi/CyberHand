@@ -279,6 +279,10 @@ function __browserAPI(host,delay=__chDelay) {
                     nativeContexts.set(row.result.contexts[key],local)
                     if(row.transport==="playwright" || row.result.transport==="playwright")context(local)
                 }
+                for(const [name,workers] of Object.entries(row.serviceWorkers??{})){
+                    const key=name || undefined
+                    if(workers.length || contexts.has(key))context(key)._services.update({workers})
+                }
                 if(row.result.reusableContext!==undefined)
                     reusable=row.result.reusableContext===null?undefined:context(row.result.reusableContext)
                 const current = row.result.tabs
@@ -317,7 +321,7 @@ function __browserAPI(host,delay=__chDelay) {
             state.overlays=__chLocatorHandlers(state,delay)
             if(!tab)initial=state
             if (tab) pages.set(tab,state)
-            state.tree=__chRealms(state,makePage,attachHandles)
+            state.tree=__chRealms(state,makePage,attachHandles,()=>context(state.ctx)._services)
             state.page = makePage(state,[])
             return state
         }
@@ -414,7 +418,8 @@ function __browserAPI(host,delay=__chDelay) {
                 if(typeof fn!=="function")throw new TypeError("Expected a route handler")
                 const rule=await raw("route",{...opts,pattern:typeof match==="function"?"**/*":pattern(match),handler:true})
                 handlers.set(rule.id,{match,fn,owner,invoke:async item=>{
-                    const req=__chTraffic(pages.get(item.tab)?.page??owner,raw,true)(item.request).request
+                    const source=item.serviceWorker?owner._services.source(item.serviceWorker):pages.get(item.tab)?.page??owner
+                    const req=__chTraffic(source,raw,true)(item.request).request
                     const answer=(decision,options)=>raw("route-answer",{ticket:item.ticket,decision,options})
                     return __chRoute(fn,req,answer,typeof match==="function"?match:null,owner)
                 }})
@@ -515,7 +520,7 @@ function __browserAPI(host,delay=__chDelay) {
                 // Chromium retired background pages in favor of
                 // extension service workers. Keep the legacy query.
                 backgroundPages:()=>[],
-                serviceWorkers:()=>Array.from(new Map(members().flatMap(s=>s.tree.workers("service_worker")).map(w=>[w.id(),w])).values()),
+                serviceWorkers:()=>ctx._services.list(),
                 async newPage(url) {
                     if(ctx._ownedPage)throw new Error("Please use browser.newContext() for multi-page scripts")
                     const params={}
@@ -539,6 +544,7 @@ function __browserAPI(host,delay=__chDelay) {
                     if(closed)return
                     const retiring=members()
                     closed=true
+                    await ctx._services.close()
                     if(reusable===ctx)reusable=undefined
                     for(const [native,local] of nativeContexts)if(local===key)nativeContexts.delete(native)
                     for(const s of retiring){
@@ -603,6 +609,7 @@ function __browserAPI(host,delay=__chDelay) {
                 get:({rpId,id}={})=>wide("credentials-get",{rpId,id}),
                 async delete(id){await wide("credentials-delete",{id})}
             }
+            ctx._services=__chServiceWorkers(ctx,wide,attachHandles)
             ctx.request=__chRequestContext(wide,ctx)
             // Keep the tracing scope even when the last tab has closed
             // or when start() precedes the first page in this context.
@@ -610,6 +617,9 @@ function __browserAPI(host,delay=__chDelay) {
             routing(ctx,wide)
             ctx.setHTTPCredentials=credentials=>wide("set-http-credentials",{credentials})
             ctx._events=__chEmitter(ctx,wide,async row=>{
+                if(row.event==="serviceworker" || row.data?.kind==="service_worker" ||
+                    (row.data?.workerId && row.tab===row.data.workerId) || ctx._services.get(row.tab))
+                    return ctx._services.decode(row)
                 const target=closedPages.get(row.tab)??bind(row.tab,key)
                 return target.page._decode(row)
             },true,()=>options.timeout??timeout,delay)
@@ -1057,9 +1067,9 @@ function __browserAPI(host,delay=__chDelay) {
                         return __chDownload(state.page,data,async(action,params)=>
                             (await send(action,{...params,tab})).result)
                     }
-                    case "console":return {worker:()=>state.tree.byWorker(data.workerId),type:()=>data.type,text:()=>data.text,page:()=>page,timestamp:()=>data.timestamp,
-                        args:()=>(data.args||[]).map(value=>({jsonValue:async()=>value,toString:()=>String(value)})),
-                        location:()=>({url:data.url||"",lineNumber:data.lineNumber??0,columnNumber:data.columnNumber??0})}
+                    case "console":return data.workerUrl===undefined
+                        ?__chConsole(data,page,state.tree.byWorker(data.workerId))
+                        :context(state.ctx)._services.decode(row)
                     case "pageerror":return pageError(data)
                     case "weberror":{
                         const error=pageError(data)

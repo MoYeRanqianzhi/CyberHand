@@ -238,6 +238,89 @@ impl State {
 }
 
 impl Browser {
+    /// Live service workers in a single browser partition, including
+    /// when no pages are open. Only a browser-wide connection owns a
+    /// context's service workers. A tab extension never grants them.
+    pub fn service_workers(&self, name: Option<&str>) -> Result<Vec<Tab>> {
+        ensure!(
+            self.extension.is_none(),
+            "service workers require a browser-wide connection"
+        );
+        let context = self.context_id(name)?;
+        Ok(self.wire.state(|s| {
+            s.targets
+                .iter()
+                .filter(|t| {
+                    t.info.kind == "service_worker"
+                        && t.info.context == context
+                        && self.visible_context(s, &context)
+                })
+                .map(|t| t.info.clone())
+                .collect()
+        }))
+    }
+
+    /// Evaluate in a service worker even after its registering tab
+    /// closes. The native ID must still belong to the exact context.
+    pub async fn evaluate_service_worker(
+        &self,
+        name: Option<&str>,
+        id: &str,
+        expression: &str,
+    ) -> Result<Value> {
+        self.service_worker(name, id)
+            .await?
+            .evaluate(expression)
+            .await
+    }
+
+    pub(super) async fn service_worker(&self, name: Option<&str>, id: &str) -> Result<Page<'_>> {
+        ensure!(
+            self.extension.is_none(),
+            "service workers require a browser-wide connection"
+        );
+        let context = self.context_id(name)?;
+        let session = self
+            .wire
+            .state(|s| {
+                s.targets
+                    .iter()
+                    .find(|t| {
+                        t.info.id == id
+                            && t.info.kind == "service_worker"
+                            && t.info.context == context
+                            && self.visible_context(s, &context)
+                    })
+                    .map(|t| t.session.clone())
+            })
+            .context("service worker closed or belongs to another context")?;
+        self.worker_ready(&session).await?;
+        Ok(Page {
+            browser: self,
+            run: None,
+            engines: None,
+            top: session.clone(),
+            session,
+            id: id.to_owned(),
+            frame: Some(String::new()),
+            offset: [0., 0.],
+        })
+    }
+
+    async fn worker_ready(&self, session: &str) -> Result<()> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.wire.wait(|s| match s.find(session) {
+                None => Some(Err(anyhow::anyhow!("worker closed"))),
+                Some(t) if !t.worlds.is_empty() => Some(Ok(())),
+                _ => None,
+            }),
+        )
+        .await
+        .context("worker did not initialize")???;
+        Ok(())
+    }
+
     pub(super) fn realm_data(&self, tab: &str) -> Value {
         self.wire.state(|s| {
             let Some(t) = s
@@ -247,7 +330,8 @@ impl Browser {
             else {
                 return Value::Null;
             };
-            let sockets=s.targets.iter().filter(|c|!c.sockets.is_empty() && s.under(c,&t.session))
+            let sockets=s.targets.iter().filter(|c|!c.sockets.is_empty() &&
+                (s.under(c,&t.session) || (c.info.kind=="service_worker" && c.info.context==t.info.context)))
                 .flat_map(|c|c.sockets.iter()).collect::<Vec<_>>();
             let viewport = &t.settings.viewport;
             let size = viewport.get("width").map(|w| json!({"width":w,"height":viewport["height"]}));
@@ -308,16 +392,7 @@ impl<'a> Page<'a> {
                     .map(|t| t.session.clone())
             })
             .context("worker closed")?;
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            self.browser.wire.wait(|s| match s.find(&session) {
-                None => Some(Err(anyhow::anyhow!("worker closed"))),
-                Some(t) if !t.worlds.is_empty() => Some(Ok(())),
-                _ => None,
-            }),
-        )
-        .await
-        .context("worker did not initialize")???;
+        self.browser.worker_ready(&session).await?;
         Ok(Self {
             session,
             id: tab.id,

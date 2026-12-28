@@ -67,17 +67,28 @@ impl State {
     pub(super) fn intercept(&mut self, source: &str, p: &Value) -> Result<()> {
         let route = self.target(p, "route", "Route")?;
         let req = self.target(&route.init, "request", "Request")?;
-        // A request can outlive its frame. In that case no script may
-        // infer a page from global selection or an unrelated context.
-        let Ok(frame) = self.target(&req.init, "frame", "Frame") else {
+        // A service worker has no frame. Only its own context may
+        // intercept it, even if a controlled page is also subscribed.
+        let target = if let Ok(worker) = self.target(&req.init, "serviceWorker", "Worker") {
+            self.object(source, "BrowserContext")?;
+            ensure!(
+                worker.parent == source && req.parent == source,
+                "foreign worker route"
+            );
+            text(&req.init["serviceWorker"], "guid")?.to_owned()
+        } else if let Ok(frame) = self.target(&req.init, "frame", "Frame") {
+            let page = &frame.parent;
+            let context = &self.object(page, "Page")?.parent;
+            ensure!(source == page || source == context, "foreign route source");
+            page.clone()
+        } else {
+            // A request can outlive its frame. Never infer a page from
+            // global selection or an unrelated context.
             let guid = self.guid(&route.id, "Route")?.to_owned();
             self.effects
                 .push((guid, "continue", json!({"isFallback":true})));
             return Ok(());
         };
-        let page = frame.parent.clone();
-        let context = &self.object(&page, "Page")?.parent;
-        ensure!(source == page || source == context, "foreign route source");
         let data = &req.init;
         let mut request = json!({"url":text(data,"url")?,"method":text(data,"method")?,"headers":headers(&data["headers"])});
         if let Some(post) = data["postData"].as_str() {
@@ -89,7 +100,7 @@ impl State {
             "restartNavigation":data["isNavigationRequest"]==true,
             "resourceType":if data["isNavigationRequest"]==true{json!("Document")}else{data["resourceType"].clone()},
             "request":request});
-        let rules = self.policy(&page);
+        let rules = self.policy(&target);
         let effect = rules.handle("", "Fetch.requestPaused", &input);
         let hits = rules.take_hits();
         let records = self.har_hits(hits)?;
@@ -101,12 +112,17 @@ impl State {
     }
 
     pub(super) fn next_route(&mut self, run: Uuid) -> Option<Value> {
-        self.routes.iter_mut().find_map(|(page, rules)| {
-            if !rules.waiting(run) {
-                return None;
-            }
-            rules.take(run, &self.objects.get(page)?.id)
-        })
+        let key = self.routes.iter().find(|(_, r)| r.waiting(run))?.0.clone();
+        let object = self.objects.get(&key)?;
+        let worker = (object.kind == "Worker")
+            .then(|| self.worker(&key))
+            .transpose()
+            .ok()?;
+        let mut task = self.routes.get_mut(&key)?.take(run, &object.id)?;
+        if let Some(worker) = worker {
+            task["serviceWorker"] = json!(worker);
+        }
+        Some(task)
     }
 
     pub(super) fn release_routes(&mut self, run: Option<Uuid>) -> Vec<Effect> {

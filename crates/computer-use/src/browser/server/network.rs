@@ -65,10 +65,14 @@ impl Channel {
             ));
         }
         let browser = self.browser.view();
-        let tab = object.scope.tab.clone();
+        let scope = object.scope.clone();
         let method = method.to_owned();
         Ok(Command::operation(Box::pin(async move {
-            let page = browser.page(Some(&tab))?;
+            let page = if let Some(worker) = &scope.worker {
+                browser.service_worker(Some(&scope.context), worker).await?
+            } else {
+                browser.page(Some(&scope.tab))?
+            };
             let data = page
                 .request_metadata(&json!({"index":index,"until":until,"detail":method}))
                 .await?;
@@ -104,7 +108,11 @@ impl Channel {
     }
     fn request_guid(&self, scope: &Scope, index: &Value) -> Option<String> {
         let guid = self.traffic.requests.get(&index.as_u64()?)?;
-        (self.objects[guid].scope.tab == scope.tab).then(|| guid.clone())
+        let source = &self.objects[guid].scope;
+        (source.context == scope.context
+            && source.tab == scope.tab
+            && source.worker == scope.worker)
+            .then(|| guid.clone())
     }
     pub(super) fn publish_request(&mut self, scope: &Scope, d: &Value) -> Result<String> {
         if let Some(guid) = self.request_guid(scope, &d["index"]) {
@@ -128,7 +136,14 @@ impl Channel {
             frame: d["frameId"].as_str().map(String::from),
             ..scope.clone()
         };
-        if let Ok(frame) = self.frame(&target).or_else(|_| {
+        if let Some(id) = &scope.worker {
+            let worker = self
+                .find("Worker", |o| {
+                    o.parent == context && o.scope.worker.as_ref() == Some(id)
+                })
+                .context("service worker closed")?;
+            init["serviceWorker"] = reference(&worker);
+        } else if let Ok(frame) = self.frame(&target).or_else(|_| {
             self.frame(&Scope {
                 frame: None,
                 ..scope.clone()
@@ -235,7 +250,10 @@ impl Channel {
             return Ok(());
         }
         let request = self.publish_request(scope, d)?;
-        let mut params = json!({"page":reference(page)});
+        let mut params = json!({});
+        if !page.is_empty() {
+            params["page"] = reference(page)
+        }
         if event != "response" {
             params["request"] = reference(&request);
         }
@@ -262,6 +280,9 @@ impl Channel {
             let Some(url) = d["url"].as_str() else { return };
             let worker = self.worker_subscription(scope, d, "webSocket");
             let owner = worker.as_deref().unwrap_or(page);
+            if owner.is_empty() {
+                return;
+            }
             let guid = self.create(
                 owner,
                 "WebSocket",
@@ -272,11 +293,16 @@ impl Channel {
             if let Some(worker) = worker {
                 self.emit(&worker, "webSocket", json!({"webSocket":reference(&guid)}));
             }
-            self.emit(page, "webSocket", json!({"webSocket":reference(&guid)}));
+            if !page.is_empty() {
+                self.emit(page, "webSocket", json!({"webSocket":reference(&guid)}));
+            }
             return;
         }
         let Some(guid) = self.find("WebSocket", |o| {
-            o.scope.tab == scope.tab && o.data["id"] == id
+            o.scope.context == scope.context
+                && o.scope.tab == scope.tab
+                && o.scope.worker == scope.worker
+                && o.data["id"] == id
         }) else {
             return;
         };

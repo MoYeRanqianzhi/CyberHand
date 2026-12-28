@@ -291,9 +291,16 @@ impl State {
                             "Page.setInterceptFileChooserDialog",
                             json!({"enabled":true}),
                         );
+                        // Chromium also offers a registration to every
+                        // controlled tab. Only the browser-level session
+                        // owns context workers. Attaching a second time
+                        // duplicates network IDs and ties a live worker
+                        // to the lifetime of an arbitrary document.
                         enable(
                             "Target.setAutoAttach",
-                            json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":self.owned}),
+                            json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":self.owned,
+                                "filter":[{"type":"service_worker","exclude":true},
+                                    {"type":"shared_worker","exclude":true},{}]}),
                         );
                     }
                     enable("Runtime.enable", json!({}));

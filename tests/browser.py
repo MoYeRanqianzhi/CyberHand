@@ -2177,6 +2177,59 @@ def check_workers(cli):
         return answers
     }""")["result"]
     assert result==[False,True] and Page.visits[start:].count("/scope.js")==1,result
+    # A context worker must stay reachable with no open tabs. Its
+    # requests have an owner but no frame, including while paused.
+    services=cli("run-code",r"""async page=>{
+        if(browser.browserType().name()!=="chromium")return null
+        const ctx=await browser.newContext()
+        const p=await ctx.newPage(new URL("/first",page.url()).href)
+        const opened=ctx.waitForEvent("serviceworker",{timeout:5000,predicate:w=>w.url().endsWith("/scope.js")})
+        await p.evaluate(async()=>{
+            await navigator.serviceWorker.register("/scope.js")
+            await navigator.serviceWorker.ready
+        })
+        const sw=await opened
+        const result=[ctx.serviceWorkers().includes(sw),p.workers().includes(sw),ctx.pages().length]
+        const msg=p.waitForEvent("console",{timeout:3000,predicate:m=>m.text()==="from service"})
+        await sw.evaluate(()=>console.log("from service"))
+        const log=await msg
+        result.push(log.worker()===sw,log.page()===null)
+        const handle=await sw.evaluateHandle(()=>({value:41}))
+        const socket=sw.waitForWebSocket({timeout:3000})
+        await sw.evaluate(()=>new Promise((done,fail)=>{
+            self.ws=new WebSocket(new URL("/echo",location.href).href.replace("http:","ws:"))
+            ws.onopen=()=>done(true)
+            ws.onerror=fail
+        }))
+        const channel=await socket
+        const frame=channel.waitForFrameReceived({timeout:3000})
+        await sw.evaluate(()=>ws.send("hello"))
+        result.push(channel.worker()===sw,(await frame).payload)
+        await sw.evaluate(()=>ws.close())
+        await p.close()
+        await browser.info()
+        result.push(ctx.serviceWorkers().includes(sw),await handle.evaluate(x=>x.value+1))
+        await handle.dispose()
+        let source,frameless=false
+        await ctx.route("**/from-scope",async route=>{
+            source=route.request().serviceWorker()
+            try{route.request().frame()}catch{frameless=true}
+            await route.fulfill({body:"mock"})
+        })
+        const reply=ctx.waitForEvent("response",{timeout:3000,predicate:r=>r.url().endsWith("/from-scope")})
+        result.push(await sw.evaluate(async()=>await (await fetch("/from-scope")).text()))
+        const response=await reply
+        result.push(source===sw,frameless,response.request().serviceWorker()===sw,
+                    await response.text(),ctx.pages().length)
+        const closed=sw.waitForEvent("close",{timeout:3000})
+        await ctx.close()
+        result.push(await closed===sw,sw.isClosed(),ctx.serviceWorkers().length)
+        await page.bringToFront()
+        return result
+    }""")["result"]
+    assert services is None or services==[
+        True,False,1,True,True,True,"hello",True,42,"mock",True,True,True,"mock",0,True,True,0
+    ],services
     # Windows WebKit can spend over five seconds starting a blob worker
     # before even the page receives its first message. Allow for that
     # startup independently of event delivery and termination deadlines.

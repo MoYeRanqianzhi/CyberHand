@@ -288,7 +288,7 @@ function __chTraffic(page,command,intercepted=false) {
             isNavigationRequest:()=>data.resourceType==="Document",
             failure:()=>data.failure?{errorText:data.failure}:null,
             frame:()=>page._resolveFrame?.(data.frameId)??page.mainFrame(),
-            serviceWorker:()=>page._worker?.(data.workerId)??null,
+            serviceWorker:()=>page._serviceWorker??null,
             timing:()=>({...data.timing,startTime:data.time*1000,responseEnd:data.duration??-1}),
             async sizes(){
                 if(!await request.response())throw new Error("Unable to fetch sizes for failed request")

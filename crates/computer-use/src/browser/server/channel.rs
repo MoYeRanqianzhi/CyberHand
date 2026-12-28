@@ -161,7 +161,7 @@ impl Channel {
         for (name, id) in closed {
             self.browser.download_dirs.remove(&id);
             if let Ok(guid) = self.context(&name) {
-                self.close_pages(&name);
+                self.close_targets(&name);
                 self.emit(&guid, "close", json!({}));
                 self.dispose(&guid);
             }
@@ -459,7 +459,9 @@ impl Channel {
     pub fn worker_subscription(&self, scope: &Scope, data: &Value, event: &str) -> Option<String> {
         let worker = data["workerId"].as_str()?;
         let id = self.find("Worker", |o| {
-            o.scope.tab == scope.tab && o.scope.worker.as_deref() == Some(worker)
+            o.scope.context == scope.context
+                && o.scope.tab == scope.tab
+                && o.scope.worker.as_deref() == Some(worker)
         })?;
         self.subscriptions
             .contains(&(id.clone(), event.into()))
@@ -472,7 +474,10 @@ impl Channel {
                 && self.objects.get(id).is_some_and(|o| {
                     o.kind != "Worker"
                         && o.scope.context == scope.context
-                        && (o.scope.tab.is_empty() || o.scope.tab == scope.tab)
+                        && (o.scope.tab.is_empty() || o.scope.tab == scope.tab
+                            // The peer also forwards service worker logs
+                            // to listening pages inside the script scope.
+                            || (event=="console" && scope.tab.is_empty() && scope.worker.is_some()))
                 })
         })
     }
@@ -518,6 +523,11 @@ impl Channel {
         }
         for tab in self.browser.tabs() {
             self.publish_page(&tab)?;
+        }
+        for name in self.browser.contexts.keys().cloned().collect::<Vec<_>>() {
+            for worker in self.browser.service_workers(Some(&name))? {
+                self.publish_service_worker(&worker.id, &worker.context, &worker.url);
+            }
         }
         Ok(json!({"playwright":reference(&playwright)}))
     }
@@ -730,16 +740,22 @@ impl Channel {
         }
         Ok(json!({"context":reference(&ctx)}))
     }
-    pub(super) fn close_pages(&mut self, name: &str) {
-        let pages: Vec<_> = self
+    // Explicit close, revocation and reuse can all remove a context
+    // before target detachments arrive. Notify the peer while both
+    // the parent and its independently owned workers are still live.
+    pub(super) fn close_targets(&mut self, name: &str) {
+        let targets: Vec<_> = self
             .objects
             .iter()
-            .filter(|(_, o)| o.kind == "Page" && o.scope.context == name)
+            .filter(|(_, o)| {
+                o.scope.context == name
+                    && (o.kind == "Page" || (o.kind == "Worker" && o.scope.tab.is_empty()))
+            })
             .map(|(id, _)| id.clone())
             .collect();
-        for page in pages {
-            self.emit(&page, "close", json!({}));
-            self.dispose(&page)
+        for id in targets {
+            self.emit(&id, "close", json!({}));
+            self.dispose(&id)
         }
     }
     async fn request(
@@ -842,7 +858,7 @@ impl Channel {
                     self.reusable = None;
                 }
                 self.private.remove(&scope.context);
-                self.close_pages(&scope.context);
+                self.close_targets(&scope.context);
                 self.emit(guid, "close", json!({}));
                 self.dispose(guid);
                 json!({})

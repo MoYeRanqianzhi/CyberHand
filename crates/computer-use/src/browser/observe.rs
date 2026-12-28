@@ -84,11 +84,17 @@ impl Journal {
     }
 
     pub fn push(&mut self, tab: &Tab, event: &str, mut data: Value) {
+        // A context can observe a worker's last console or network
+        // event after it has left the live list. Retain its origin so
+        // event readers do not infer a page from the current selection.
+        if tab.kind == "service_worker" && data["workerId"] == tab.id {
+            data["workerUrl"] = json!(tab.url);
+        }
         let mut bytes = data.to_string().len();
         if bytes > 256 << 10 {
             // Large response and console bodies remain available through
             // their own APIs. Keep the event identity even when truncated.
-            data = json!({"index":data["index"],"truncated":true,"status":data["status"]});
+            data = json!({"index":data["index"],"truncated":true,"status":data["status"],"workerId":data["workerId"]});
             bytes = data.to_string().len();
         }
         self.next += 1;
@@ -276,7 +282,7 @@ impl State {
                 && browser.visible_context(self, &t.info.context)
         });
         self.journal
-            .batch(tab, query, current.is_some(), |context| {
+            .batch(tab, query, current.map(|t| &t.info), |context| {
                 browser.visible_context(self, context)
             })
     }
@@ -294,7 +300,7 @@ impl Journal {
         &self,
         tab: &str,
         query: &Query<'_>,
-        current: bool,
+        current: Option<&Tab>,
         visible: impl Fn(&str) -> bool,
     ) -> Result<EventBatch> {
         let log = self;
@@ -325,11 +331,25 @@ impl Journal {
                 (true, "pageerror") => "weberror",
                 (_, name) => name,
             };
-            if query
-                .context
-                .as_ref()
-                .map_or(e.tab == tab, |id| *id == row.context)
-                && query.event.is_none_or(|filter| filter == name)
+            if query.context.as_ref().map_or_else(
+                || {
+                    // A page sees console messages from service workers
+                    // in its script directory. Only the original worker
+                    // row is stored, so context listeners see it once.
+                    e.tab == tab
+                        || (name == "console"
+                            && current.is_some_and(|page| {
+                                page.context == row.context
+                                    && e.data["workerUrl"]
+                                        .as_str()
+                                        .and_then(|script| {
+                                            url::Url::parse(script).ok()?.join(".").ok()
+                                        })
+                                        .is_some_and(|scope| page.url.starts_with(scope.as_str()))
+                            }))
+                },
+                |id| *id == row.context,
+            ) && query.event.is_none_or(|filter| filter == name)
             {
                 if events.len() >= query.limit || bytes + row.bytes > 1 << 20 {
                     more = true;
@@ -345,7 +365,7 @@ impl Journal {
             cursor = e.cursor;
         }
         ensure!(
-            query.context.is_some() || current || closed && !events.is_empty(),
+            query.context.is_some() || current.is_some() || closed && !events.is_empty(),
             "browser tab closed or authorization revoked"
         );
         Ok(EventBatch {
