@@ -2147,9 +2147,12 @@ def check_media(cli, tab, engine):
 
 def check_workers(cli):
     """Keep remote handles, console messages and WebSockets on the originating worker."""
+    # Windows WebKit can spend over five seconds starting a blob worker
+    # before even the page receives its first message. Allow for that
+    # startup independently of event delivery and termination deadlines.
     realms=cli("run-code",r"""async page=>{
         const result=[]
-        const opened=page.waitForEvent("worker",{timeout:3000})
+        const opened=page.waitForEvent("worker",{timeout:10000})
         await page.evaluate(()=>new Promise((ready,reject)=>{
             const src=URL.createObjectURL(new Blob(["self.answer=42;postMessage('ready')"],{type:"application/javascript"}))
             window.worker=new Worker(src)
@@ -2175,7 +2178,7 @@ def check_workers(cli):
     sockets=cli("run-code",r"""async page=>{
         const url=page.url().replace("http:","ws:").replace(/\/[^/]*$/,"/echo")
         const seen=[]
-        const created=page.waitForEvent("worker",{timeout:3000})
+        const created=page.waitForEvent("worker",{timeout:10000})
         await page.evaluate(()=>new Promise(ready=>{
            const js="self.onmessage=e=>{self.ws=new WebSocket(e.data);ws.onopen=()=>postMessage('ok')};postMessage('ready')"
            window.creator=new Worker(URL.createObjectURL(new Blob([js],{type:"application/javascript"})))
@@ -2204,7 +2207,7 @@ def check_workers(cli):
         const ctx=page.context()
         const other=await ctx.newPage(new URL("/second",page.url()).href)
         const start=async p=>{
-            const known=p.waitForEvent("worker",{timeout:4000})
+            const known=p.waitForEvent("worker",{timeout:10000})
             await p.evaluate(()=>new Promise((done,reject)=>{
                 window.w=new Worker(URL.createObjectURL(new Blob(["self.mark=9;postMessage('ok')"],{type:"application/javascript"})))
                 w.onerror=reject
