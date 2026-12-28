@@ -353,6 +353,21 @@ class Xvfb:
         finally:
             x.XFree(children)
 
+    def command_pixels(self, send, hwnd, top, height):
+        """Compare the same visible strip after an edit with unchanged geometry."""
+        # Use actual window coordinates. The facing edge can change sides
+        # on a short display. Skip the side shadows and the scroll thumb.
+        fields = [c.c_int() for _ in range(6)]
+        assert self.lib.XGetGeometry(self.display, c.c_ulong(hwnd), c.byref(c.c_ulong()),
+                                     *(c.byref(field) for field in fields))
+        scale = self.editor()[3]
+        margin = round(22 * scale)
+        region = (fields[0].value + margin, fields[1].value + round(top * scale),
+                  fields[2].value - 2 * margin, round(height * scale))
+        result = send("--no-cursor", "screenshot", "--region", *map(str, region), "--base64")
+        assert result["status"] == "ok"
+        return result["jpeg_base64"]
+
 
 class Exchange:
     """Hold a loopback inference open until the desktop test answers it.
@@ -1307,17 +1322,9 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         if navigation:
             gesture("press", "/")
             current = until(lambda: desk.commands(proc.pid, 432), "missing navigation picker")
-            left, top, width, scale = desk.editor()
 
             def selection():
-                # Exclude both the animated editor and the scrollbar.
-                # A real capture should change and return to the exact
-                # same JPEG after navigating back to the original row.
-                region = (left + width // 2 - round(160 * scale), top - round(361 * scale),
-                          round(320 * scale), round(68 * scale))
-                result = send("--no-cursor", "screenshot", "--region", *map(str, region), "--base64")
-                assert result["status"] == "ok"
-                return result["jpeg_base64"]
+                return desk.command_pixels(send, current, 44, 68)
 
             time.sleep(.1)
             first_row = selection()
@@ -1453,7 +1460,21 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         wake()
         editor = desk.foreground()
         enter("/new")
-        until(lambda: desk.commands(proc.pid, 54), "busy /new did not show its explanation")
+        waiting = until(lambda: desk.commands(proc.pid, 54), "busy /new did not show its explanation")
+        if expect_reuse:
+            # An unavailable command and a typo have identical geometry.
+            # The actual rendered explanations must differ and come back
+            # exactly on Backspace without clearing the editor or its pin.
+            def heading():
+                return desk.command_pixels(send, waiting, 10, 34)
+
+            time.sleep(.08)
+            explanation = heading()
+            gesture("press", "z")
+            until(lambda: heading() != explanation, "busy /new looks like a typo")
+            gesture("press", "backspace")
+            until(lambda: heading() == explanation, "busy command explanation stayed stale")
+            gesture("press", "enter")
         assert control("status")["active"] and pin() == busy and server.pending.empty()
         held.finish("session-released")
         settled()
@@ -1480,6 +1501,15 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         assert not report.payload.get("tools")
         until(lambda: control("status")["task"] == "stopped", "stopped button stayed stale")
         assert focused() and desk.foreground() == before
+        if expect_reuse:
+            # The stop signal releases native input while the private
+            # report is still outstanding. The old worker owns the pin.
+            stopped_pin = pin()
+            enter("/new")
+            until(lambda: desk.commands(proc.pid, 54), "closing worker offered a new session")
+            assert pin() == stopped_pin and focused() and server.pending.empty()
+            gesture("press", "esc")
+            until(lambda: not desk.commands(proc.pid, 54), "explanation did not dismiss")
         # Click the button on the same window before the closing model
         # returns. Reopening the editor would mask a stale action or hitbox.
         assert send("--no-cursor", "click", *desk.action_center())["status"] == "ok"
