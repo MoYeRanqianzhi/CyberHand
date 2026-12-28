@@ -7,6 +7,7 @@ mod artifact;
 mod binding;
 mod cdp;
 mod channel;
+pub(super) mod debugger;
 mod events;
 pub(super) mod expect;
 mod handlers;

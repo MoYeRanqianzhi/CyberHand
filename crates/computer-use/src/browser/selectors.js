@@ -417,6 +417,7 @@ function (steps, operation, options, ...refs) {
   if(Object.prototype.hasOwnProperty.call(reads,operation))return reads[operation](el)
   switch (operation) {
     case "node": return el
+    case "debug-input": return true
     case "file-input": {
       const input=el.control??el
       if(input.localName!=="input"||input.type!=="file")throw Error("Expected a file input")

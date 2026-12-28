@@ -372,6 +372,7 @@ pub(super) fn prepare(
     object: &Object,
     method: &str,
     p: &Value,
+    debug: Option<super::debugger::Input>,
 ) -> Result<BoxFuture<'static, Result<Value>>> {
     let scope = &object.scope;
     let mut out = json!({"_script":peer.run.to_string(),"context":scope.context});
@@ -582,6 +583,7 @@ pub(super) fn prepare(
         && p["omitReturnValue"] != true
         && !matches!(p["state"].as_str(), Some("hidden" | "detached"));
     let mut browser = peer.browser.view();
+    browser.debug_input = debug;
     let monitor = peer.handlers.monitor(&mut browser, &scope.tab, &out);
     let work: BoxFuture<'static, Result<Value>> = Box::pin(async move {
         if get_element {

@@ -52,6 +52,7 @@ pub(super) struct Channel {
     pub(super) movies: HashMap<String, crate::browser::RecordedVideo>,
     pub(super) frames: super::screencast::Frames,
     pub(super) handlers: super::handlers::Store,
+    pub(super) debug: super::debugger::Store,
     pub(super) recordings: super::recording::Store,
     pub(super) uploads: HashMap<String, super::upload::Upload>,
     pub(super) traffic: network::Traffic,
@@ -102,6 +103,7 @@ impl Channel {
             movies: Default::default(),
             frames: Default::default(),
             handlers: Default::default(),
+            debug: Default::default(),
             recordings: Default::default(),
             uploads: HashMap::new(),
             traffic: network::Traffic::default(),
@@ -220,6 +222,7 @@ impl Channel {
                 return Ok(());
             }
             let cursor = self.cursor;
+            let resumed = self.debug.resumed.is_some();
             tokio::select! {
                 result=visible.changed()=>{
                     if result.is_err(){return Ok(())}
@@ -228,13 +231,15 @@ impl Channel {
                 _=wire.wait(|s|(s.journal.advanced(cursor) || s.calls.waiting(self.run) || s.sessions.ready(self.run) ||
                     s.targets.iter().any(|t|t.routes.waiting(self.run)||t.frame_waiting(self.run))).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
                 _=self.handlers.ready.notified()=>self.locator_events(),
+                Some(check)=self.debug.points.recv()=>self.debug_point(check),
                 Some(done)=pending.next(),if !pending.is_empty()=>{
                     self.finish_command(done,&mut active).await?;
                 },
                 incoming=async{
-                    if self.objects.is_empty(){timeout(Duration::from_secs(5),stream.receive()).await?}else{stream.receive().await}
+                    if resumed {Ok(self.debug.resumed.take())}
+                    else if self.objects.is_empty(){timeout(Duration::from_secs(5),stream.receive()).await?}else{stream.receive().await}
                 }=>{
-                    let Some(request)=incoming? else{return Ok(())};
+                    let Some(mut request)=incoming? else{return Ok(())};
                     let method=text(&request,"method")?;
                     if method=="__waitInfo__"{continue}
                     if method=="__abort__"{
@@ -243,13 +248,15 @@ impl Channel {
                                 let _=job.reason.set(reason.chars().take(1024).collect());
                             }
                             job.handle.abort()
+                        }else if self.debug.stopped_request(&request["params"]["id"]){
+                            self.reply(request["params"]["id"].clone(),Err(anyhow::anyhow!("operation aborted")));
                         }
                         continue
                     }
                     // Recent clients prefix command numbers with a random
                     // connection ID. Preserve both representations exactly.
                     let id=request["id"].clone();
-                    ensure!((id.as_u64().is_some_and(|i|i>0)||id.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&!active.contains_key(&id),"invalid channel command id");
+                    ensure!((id.as_u64().is_some_and(|i|i>0)||id.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&!active.contains_key(&id)&&!self.debug.stopped_request(&id),"invalid channel command id");
                     let guid=text(&request,"guid")?;
                     let mut params=request.get("params").cloned().unwrap_or_else(||json!({}));
                     ensure!(params.is_object(),"expected channel parameters");
@@ -261,11 +268,23 @@ impl Channel {
                         let reason=params["reason"].as_str().unwrap_or("Context reused");
                         Box::pin(self.stop_reused(&mut active,&mut pending,reason)).await?;
                     }
-                    if active.len()>=64 || self.objects.len()>8192 {
-                        self.reply(id,Err(anyhow::anyhow!("browser connection has too many pending operations or objects")));
-                        continue
+                    // A fully occupied session must always be able to
+                    // resume its pending input. A resumed request already
+                    // owns its slot and must not consume a second step.
+                    if !resumed && !self.objects.get(guid).is_some_and(|o|o.kind=="Debugger") {
+                        if active.len()+self.debug.parked()>=64 || self.objects.len()>8192 {
+                            self.reply(id,Err(anyhow::anyhow!("browser connection has too many pending operations or objects")));
+                            continue
+                        }
+                        match self.debug_start(&mut request) {
+                            Ok(true)=>continue,
+                            Err(e)=>{self.reply(id,Err(e));continue},
+                            Ok(false)=>{}
+                        }
                     }
-                    match Box::pin(self.request(guid,method,&params)).await {
+                    let guid=text(&request,"guid")?;
+                    let method=text(&request,"method")?;
+                    match Box::pin(self.request(&id,guid,method,&params)).await {
                         Ok(Command::Reply(value))=>self.reply(id,Ok(value)),
                         Err(error)=>self.reply(id,Err(error)),
                         Ok(command)=>{
@@ -302,7 +321,8 @@ impl Channel {
         })
         .await?
     }
-    fn reply(&mut self, id: Value, result: Result<Value>) {
+    pub(super) fn reply(&mut self, id: Value, result: Result<Value>) {
+        self.debug_end(&id, &result);
         if let Err(error) = &result
             && let Some(failure) = error.downcast_ref::<super::expect::Failure>()
         {
@@ -366,11 +386,14 @@ impl Channel {
         self.socket_rules.remove(guid);
         if let Some(object) = self.objects.remove(guid) {
             match object.kind {
-                "BrowserContext" => self
-                    .browser
-                    .wire
-                    .state(|s| s.sessions.revoke(self.run, &object.scope.context)),
+                "BrowserContext" => {
+                    self.forget_debugger(&object);
+                    self.browser
+                        .wire
+                        .state(|s| s.sessions.revoke(self.run, &object.scope.context));
+                }
                 "Page" => {
+                    self.forget_debugger(&object);
                     self.handlers.forget(&object.scope.tab);
                     self.frames.forget(guid)
                 }
@@ -495,6 +518,8 @@ impl Channel {
         };
         let trace = self.create(parent, "Tracing", &scope, json!({}), Value::Null);
         let debug = self.create(parent, "Debugger", &scope, json!({}), Value::Null);
+        self.debug.publish(name, &debug);
+        self.emit(&debug, "pausedStateChanged", json!({}));
         let api_trace = self.create(parent, "Tracing", &scope, json!({}), Value::Null);
         let api = self.create(
             parent,
@@ -691,13 +716,21 @@ impl Channel {
             self.dispose(&page)
         }
     }
-    async fn request(&mut self, guid: &str, method: &str, params: &Value) -> Result<Command> {
+    async fn request(
+        &mut self,
+        id: &Value,
+        guid: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<Command> {
         if guid.is_empty() && method == "initialize" {
             return Ok(Command::Reply(self.initialize()?));
         }
         let object = self.objects.get(guid).context(CLOSED_OBJECT)?.clone();
         let scope = &object.scope;
         let result = match (object.kind, method) {
+            ("Debugger", _) => self.debug_control(&object, method, params)?,
+            ("BrowserContext", "pause") => Value::Null,
             ("Browser", "close") => {
                 self.emit(guid, "close", json!({}));
                 self.closing = true;
@@ -836,7 +869,8 @@ impl Channel {
             }
             ("ElementHandle", "ownerFrame") => json!({"frame":reference(&self.frame(scope)?)}),
             _ => {
-                let work = operations::prepare(self, &object, method, params)?;
+                let work =
+                    operations::prepare(self, &object, method, params, self.debug.input(id))?;
                 return Ok(Command::operation(work));
             }
         };

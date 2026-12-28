@@ -682,6 +682,8 @@ await page.locator("field=email").fill("buyer@example.org")
 
 脚本内用 `context.debugger` 控制该上下文的页面。调用 `requestPause()` 会在下一次页面操作之前暂停。启动操作后，先等待 `pausedstatechanged` 事件并检查 `pausedDetails()`，再调用 `resume()` 放行或用 `next()` 执行一步。用 `runTo({file, line, column})` 继续到脚本指定位置，行和列可选。恢复时同样会发出事件，未暂停时详情为 `null`。
 
+官方 Playwright 客户端连接 CyberHand 服务端时也可以用 `context.debugger`。每个连接和上下文分别维护暂停状态和调用事件。开启 `apicallsupdated` 详情后，定位器点击会在自动等待结束、发送输入前停下，事件中的 `actionPoint` 是当时的坐标。恢复时重新查找目标。暂停期间可从同一连接执行检查、恢复或取消，关闭页面会取消该页尚未执行的输入。
+
 ```js
 const dbg = page.context().debugger
 await dbg.requestPause()

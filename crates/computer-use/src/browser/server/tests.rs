@@ -356,6 +356,102 @@ async fn private_peers_never_publish_targets_to_siblings_or_host() -> Result<()>
     owner.close().await
 }
 
+// Even peers attached to the same target must not share stops or
+// call details. Exercise cancellation on both sides of auto-wait.
+#[tokio::test]
+#[ignore = "needs an installed Chromium browser"]
+async fn debugger_abort_is_private_to_the_attached_peer() -> Result<()> {
+    let mut owner = Browser::launch(Launch {
+        executable: std::env::var_os("CH_TEST_BROWSER").map(Into::into),
+        ..Default::default()
+    })
+    .await?;
+    let url = owner
+        .bind(
+            "Debugger",
+            ServerOptions {
+                port: Some(0),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let page = owner.page(None)?;
+    page.evaluate("window.count=0; document.body.innerHTML='<button>Go</button>'; document.onclick=()=>window.count++; void 0").await?;
+    let (mut a, _) = connect_async(&url).await?;
+    send(
+        &mut a,
+        "",
+        "initialize",
+        json!({"sdkLanguage":"javascript"}),
+    )
+    .await?;
+    let (mut debugger, mut frame) = (String::new(), String::new());
+    while let Some(msg) = a.receive().await? {
+        let p = &msg["params"];
+        if p["type"] == "BrowserContext" {
+            debugger = p["initializer"]["debugger"]["guid"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        }
+        if p["type"] == "Frame" {
+            frame = p["guid"].as_str().unwrap().to_owned();
+        }
+        if msg["id"] == 1 {
+            break;
+        }
+    }
+    assert!(!frame.is_empty() && !debugger.is_empty());
+    let (mut b, _, other) = shared_page(&url).await?;
+    for details in [false, true] {
+        if details {
+            send(&mut a, &debugger, "enable", json!({})).await?;
+            reply(&mut a).await?;
+        }
+        send(&mut a, &debugger, "requestPause", json!({})).await?;
+        reply(&mut a).await?;
+        send(&mut a, &frame, "click", json!({"selector":"button"})).await?;
+        timeout(Duration::from_secs(5), async {
+            while let Some(msg) = a.receive().await? {
+                if msg["method"] == "pausedStateChanged"
+                    && msg["params"]["pausedDetails"].is_object()
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                ensure!(msg["id"] != 1, "unexpected early response {msg}");
+            }
+            anyhow::bail!("peer disconnected")
+        })
+        .await??;
+        send(&mut b, &other, "click", json!({"selector":"button"})).await?;
+        reply(&mut b).await?;
+        a.send(json!({"method":"__abort__","params":{"id":1}}))
+            .await?;
+        a.flush().await?;
+        assert!(
+            reply(&mut a)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("aborted")
+        );
+        send(&mut a, &debugger, "resume", json!({})).await?;
+        assert!(
+            reply(&mut a)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("not paused")
+        );
+    }
+    assert_eq!(page.evaluate("window.count").await?, 2);
+    a.close(None).await?;
+    b.close(None).await?;
+    owner.unbind().await?;
+    owner.close().await?;
+    Ok(())
+}
+
 // Published pages participate in one input sequence per tab. Commands
 // on another transport must not adopt a pressed modifier or the handles
 // and startup scripts of a disconnected client.

@@ -260,7 +260,7 @@ impl Channel {
             "storageState" | "addCookies" | "cookies" | "clearCookies" => {
                 let Some(client) = standalone else {
                     return Ok(Command::operation(operations::prepare(
-                        self, object, method, p,
+                        self, object, method, p, None,
                     )?));
                 };
                 let mut args = json!({});

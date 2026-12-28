@@ -135,6 +135,8 @@ pub struct Browser {
     extension: Option<Extension>,
     // Present only on a suspended script command's private browser view.
     locator_checks: Option<std::sync::Arc<callbacks::LocatorChecks>>,
+    // A remote debugger may stop its operation before real input.
+    debug_input: Option<server::debugger::Input>,
     download_dirs: BTreeMap<String, std::sync::Arc<download::Directory>>,
     artifacts: ArtifactDirectories,
     // Only the owner holds the listening socket. Continuations and
@@ -187,6 +189,7 @@ impl Browser {
             product: self.product.clone(),
             extension: self.extension,
             locator_checks: None,
+            debug_input: None,
             download_dirs: self.download_dirs.clone(),
             artifacts: self.artifacts.clone(),
             server: None,
@@ -345,6 +348,7 @@ impl Browser {
             product: version["product"].as_str().unwrap_or_default().to_owned(),
             extension: None,
             locator_checks: None,
+            debug_input: None,
             download_dirs: BTreeMap::new(),
             artifacts: ArtifactDirectories::default(),
             server: None,

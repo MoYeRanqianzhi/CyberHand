@@ -407,6 +407,19 @@ impl Page<'_> {
             .or_else(|| p.get("selector"))
             .is_some();
         let delay = p["delay"].as_u64().unwrap_or(0);
+        if let Some(debug) = &self.browser.debug_input
+            && matches!(
+                action,
+                "fill" | "press" | "type" | "select" | "upload" | "drop"
+            )
+        {
+            // Keep the pre-input probe read-only. The real operation
+            // resolves the selector again after the debugger lets go.
+            if has_target {
+                self.query(&target(p)?, "debug-input", p.clone()).await?;
+            }
+            debug.reached(None).await?;
+        }
         if matches!(
             action,
             "fill"

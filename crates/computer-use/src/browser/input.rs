@@ -687,7 +687,7 @@ impl Page<'_> {
         action: &str,
         options: &Value,
     ) -> Result<()> {
-        let start = match target {
+        let mut start = match target {
             Some(l) => self.query(l, action, options.clone()).await?,
             None => options.clone(),
         };
@@ -701,6 +701,23 @@ impl Page<'_> {
         };
         if check.is_some_and(|v| start["checked"] == v) {
             return Ok(());
+        }
+        if let Some(debug) = &self.browser.debug_input {
+            let point = self.point(&start)?;
+            if debug.reached(Some(point)).await?
+                && let Some(locator) = target
+            {
+                // A pause may outlive the element or its layout. No button
+                // is held, and a resumed gesture starts with a fresh hit test.
+                start = self.query(locator, action, options.clone()).await?;
+                if check.is_some_and(|v| start["checked"] == v) {
+                    return Ok(());
+                }
+                let current = self.point(&start)?;
+                if point != current {
+                    debug.reached(Some(current)).await?;
+                }
+            }
         }
         let (mut x, mut y) = self.point(&start)?;
         if Box::pin(self.decorate(action, Some((x, y)), &start["box"])).await?

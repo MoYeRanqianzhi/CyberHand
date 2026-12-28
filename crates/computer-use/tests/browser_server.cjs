@@ -1383,6 +1383,110 @@ async function performanceTrace(browser){
     }finally{await page.close()}
 }
 
+// Drive the public client against the Rust peer. Look at the actual
+// DOM after every stop so a notification alone cannot pass the test.
+async function debugging(first,second){
+    const left=await first.newContext(),right=await second.newContext()
+    const page=await left.newPage(),other=await right.newPage()
+    page.setDefaultTimeout(15000)
+    await page.setContent('<button style="position:absolute;left:20px;top:20px">Go</button><input>')
+    await page.evaluate(()=>{
+        window.log=[]
+        document.addEventListener('click',e=>log.push([e.target.textContent,e.isTrusted]))
+    })
+    const dbg=left.debugger
+    const changed=()=>once(dbg,'pausedstatechanged')
+    const calls=new Map(),history=new Map()
+    dbg.on('apicallsupdated',rows=>{
+        for(const row of rows){
+            const previous=calls.get(row.id)
+            calls.set(row.id,{...row,logs:[...(previous?.logs||[]),...row.newLogEntries]})
+            history.set(row.id,[...(history.get(row.id)||[]),row.status])
+        }
+    })
+    const clicks=()=>[...calls.values()].filter(row=>row.title.includes('Click'))
+    assert.equal(dbg.pausedDetails(),null)
+    await page.pause()
+    await assert.rejects(dbg.resume(),/not paused/)
+    await dbg.requestPause()
+    await page._wrapApiCall(()=>page.click('button'),{internal:true})
+    assert.equal(dbg.pausedDetails(),null)
+    let stop=changed()
+    const pending=page.click('button')
+    await stop
+    const detail=dbg.pausedDetails()
+    assert.match(detail.title,/Click/)
+    assert.match(detail.location.file,/browser_server\.cjs/)
+    assert(detail.location.line>0 && detail.location.column>0)
+    await assert.rejects(dbg.requestPause(),/already paused/)
+    await other.setContent('<title>independent</title>')
+    assert.equal(await other.title(),'independent')
+    assert.deepEqual(await page.evaluate(()=>log),[['Go',true]])
+    assert.equal(right.debugger.pausedDetails(),null)
+    await dbg._enable()
+    assert.equal(clicks().length,1)
+    assert.equal(clicks()[0].status,'running')
+    assert.deepEqual(clicks()[0].location,detail.location)
+    await Promise.all([changed(),dbg.next(),pending])
+    assert.equal(dbg.pausedDetails(),null)
+    assert.equal(clicks()[0].status,'success')
+    stop=changed()
+    const pause=page.pause()
+    await stop
+    assert.match(dbg.pausedDetails().title,/Pause/)
+    // Only the click on the chosen source line may consume this stop.
+    const line=Number(Error().stack.match(/browser_server\.cjs:(\d+)/)[1])
+    await Promise.all([changed(),dbg.runTo({file:'browser_server.cjs',line:line+4}),pause])
+    await page.content()
+    stop=changed()
+    const target=page.click('button')
+    await stop
+    assert.equal(dbg.pausedDetails().location.line,line+4)
+    await Promise.all([changed(),dbg.resume(),target])
+    await dbg.requestPause()
+    await page._wrapApiCall(()=>page.click('button'),{internal:true})
+    assert.equal(clicks().length,2)
+    stop=changed()
+    const moving=page.click('button')
+    await stop
+    const paused=clicks().at(-1)
+    assert.equal(paused.status,'running')
+    assert(paused.actionPoint.x>20 && paused.actionPoint.y>20)
+    assert.equal(await page.evaluate(()=>log.length),4)
+    await page.evaluate(()=>{
+        document.querySelector('button').outerHTML=
+            '<div style="position:absolute;left:20px;top:20px;width:100px;height:60px">Wrong</div>'+
+            '<button style="position:absolute;left:230px;top:40px">New</button>'
+    })
+    await Promise.all([changed(),dbg.resume(),moving])
+    assert.deepEqual(await page.evaluate(()=>log.at(-1)),['New',true])
+    const done=calls.get(paused.id)
+    assert(done.actionPoint.x>230 && done.logs.length>=2)
+    assert.equal(history.get(paused.id)[0],'running')
+    assert.equal(history.get(paused.id).at(-1),'success')
+    await dbg.requestPause()
+    stop=changed()
+    const filling=page.fill('input','value')
+    await stop
+    assert.equal(await page.locator('input').inputValue(),'')
+    await Promise.all([changed(),dbg.resume(),filling])
+    assert.equal(await page.locator('input').inputValue(),'value')
+    await assert.rejects(page.click('#missing',{timeout:250}),/timed out|Timeout/)
+    assert.equal(clicks().at(-1).status,'error')
+    assert(clicks().at(-1).error)
+    // Releasing a page with a paused gesture must not block the next
+    // command or let the gesture continue in a different document.
+    await dbg.requestPause()
+    stop=changed()
+    const rejected=assert.rejects(page.click('button'),/closed|disposed/)
+    await stop
+    await page.close()
+    await rejected
+    assert.equal(dbg.pausedDetails(),null)
+    await left.close()
+    await right.close()
+}
+
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -1396,8 +1500,9 @@ async function test(){
     }
     if(mode==='isolated' && engine==='chromium')await performanceTrace(first)
     const second = await connect()
-    if(mode==='reuse'||mode==='recordings'){
-        if(mode==='reuse')await reuse(first,second)
+    if(mode==='reuse'||mode==='recordings'||mode==='debug'){
+        if(mode==='debug')await debugging(first,second)
+        else if(mode==='reuse')await reuse(first,second)
         else {
             await recordings(first,second)
             await videos(first,second)
