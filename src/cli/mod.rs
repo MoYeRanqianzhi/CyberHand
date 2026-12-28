@@ -15,8 +15,10 @@ mod agent_input;
 mod mcp;
 pub(crate) mod resident;
 mod run;
+mod show_report;
 mod testing;
 mod trace;
+mod viewer;
 pub(crate) use resident::start as start_desktop;
 use serde_json::{Value, json};
 use std::{
@@ -41,6 +43,8 @@ enum Cli {
     MergeReports(testing::merge::Args),
     /// Inspect a local or Playwright trace without starting a test.
     Trace(trace::Args),
+    /// Show a test report directory, HTML file or ZIP on loopback.
+    ShowReport(show_report::Args),
     /// Operate a named browser, isolated context or approved extension tab.
     #[command(after_help = crate::browser::command::HELP)]
     Browser(crate::browser::command::Args),
@@ -323,6 +327,11 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
         Cli::Run(args) => args.execute(home, out).await,
         Cli::Test(args) => args.execute(home, out).await,
         Cli::MergeReports(args) => args.execute(home, out).await,
+        Cli::ShowReport(args) => {
+            *out = json!({});
+            *out = args.execute(home).await?;
+            Ok(())
+        }
         Cli::Trace(args) => {
             *out = json!({});
             *out = args.execute(home).await?;

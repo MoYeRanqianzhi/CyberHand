@@ -4,12 +4,13 @@
 mod model;
 mod source;
 
+use super::viewer::Selection;
 use crate::browser::Controller;
 use anyhow::{Context, Result, bail, ensure};
 use model::{Model, content, failed, field, nth};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
-use source::{Selection, Source};
+use source::Source;
 use std::{
     fs,
     io::Write,
@@ -226,7 +227,7 @@ fn request(source: &mut Source, row: &Value) -> Value {
 impl Args {
     pub(super) async fn execute(self, home: PathBuf) -> Result<Value> {
         let owner = Controller::cli(self.controller.as_deref())?;
-        let selection = Selection::new(&home, &owner)?;
+        let selection = Selection::new(&home, &owner, "traces")?;
         match self.command {
             Command::InstallSkill => {
                 return crate::browser::install::workspace(&json!({"skills":"agents"}));
@@ -251,7 +252,9 @@ impl Args {
         let path = if let Some(file) = self.trace {
             file
         } else {
-            selection.selected()?
+            selection
+                .read()?
+                .context("no active trace. Use ch trace open <file> or --trace <file>")?
         };
         let mut source = Source::local(&path)?;
         let model = Model::load(&mut source)?;

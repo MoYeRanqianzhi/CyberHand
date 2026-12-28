@@ -1,13 +1,11 @@
 //! Open only the selected trace and named resources. Never expand a ZIP
 //! into the project or use a page URL, stack path or attachment path as
 //! a local filename. A live .trace may be growing between two commands.
-use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use super::super::viewer::{read_limited, regular};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
-    fs::{self, File},
-    io::{Read, Seek, Write},
+    io::{Read, Seek},
     path::{Path, PathBuf},
 };
 use zip::ZipArchive;
@@ -19,26 +17,6 @@ impl<T: Read + Seek + Send> Reader for T {}
 pub(super) enum Source {
     Zip(ZipArchive<Box<dyn Reader>>),
     Live { root: PathBuf, name: String },
-}
-
-fn regular(path: &Path) -> Result<File> {
-    ensure!(
-        path.symlink_metadata()?.is_file(),
-        "expected a regular trace file"
-    );
-    let file = File::open(path)?;
-    ensure!(file.metadata()?.is_file(), "expected a regular trace file");
-    Ok(file)
-}
-
-pub(crate) fn read_limited(mut input: impl Read, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    input.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "trace resource exceeds size limit"
-    );
-    Ok(bytes)
 }
 
 impl Source {
@@ -169,58 +147,5 @@ impl Source {
                 read_limited(regular(&target)?, ENTRY_LIMIT)
             }
         }
-    }
-}
-
-/// An open trace is a private pointer, not a directory of extracted files.
-/// Store it independently for each controller and canonical workspace.
-/// Replacing or closing a selection never changes the archive.
-pub(super) struct Selection(PathBuf);
-impl Selection {
-    pub fn new(home: &Path, owner: &crate::browser::Controller) -> Result<Self> {
-        let root = std::env::current_dir()?.canonicalize()?;
-        let key = Sha256::digest(
-            [
-                owner.storage_key().as_bytes(),
-                root.as_os_str().as_encoded_bytes(),
-            ]
-            .concat(),
-        );
-        Ok(Self(home.join("traces").join(format!("{key:x}.json"))))
-    }
-    fn read(&self) -> Result<Option<PathBuf>> {
-        if !self.0.try_exists()? {
-            return Ok(None);
-        }
-        let data: Value = serde_json::from_slice(&read_limited(regular(&self.0)?, 128 << 10)?)?;
-        ensure!(
-            data["type"] == "cyberhand-trace",
-            "unrecognized trace selection"
-        );
-        match &data["file"] {
-            Value::Null => Ok(None),
-            Value::String(path) => Ok(Some(PathBuf::from(path))),
-            _ => bail!("invalid trace selection"),
-        }
-    }
-    pub fn selected(&self) -> Result<PathBuf> {
-        self.read()?
-            .context("no active trace. Use ch trace open <file> or --trace <file>")
-    }
-    pub fn save(&self, path: Option<&Path>) -> Result<()> {
-        let dir = self.0.parent().unwrap();
-        if self.read()?.is_none() && path.is_none() {
-            return Ok(());
-        }
-        fs::create_dir_all(dir)?;
-        ensure!(
-            dir.symlink_metadata()?.is_dir(),
-            "unexpected trace selection directory"
-        );
-        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-        let data = json!({"type":"cyberhand-trace","file":path});
-        staged.write_all(&serde_json::to_vec(&data)?)?;
-        staged.persist(&self.0)?;
-        Ok(())
     }
 }

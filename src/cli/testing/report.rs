@@ -580,6 +580,13 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
         } else {
             publish(&options.root, &dest, &bytes)?
         };
+        if name == "html" {
+            // An index is a convenience for show-report. A read-only
+            // home must not invalidate a report already published.
+            if let Err(e) = crate::cli::show_report::remember(&options.home, &path) {
+                out["reportWarning"] = json!(e.to_string());
+            }
+        }
         out["reports"][key] = json!(path);
     }
     Ok(())
