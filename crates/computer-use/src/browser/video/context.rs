@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -107,20 +107,63 @@ impl RecordedVideo {
     // A directory may be writable by another application. Verify the
     // generated artifact before copying or removing it. Never copy an
     // arbitrary replacement file into a script response.
-    fn read(&self, digest: [u8; 32]) -> Result<Vec<u8>> {
+    fn open(&self) -> Result<fs::File> {
         ensure!(
             self.path.symlink_metadata()?.is_file() && self.path.canonicalize()? == self.path,
             "video file was replaced"
         );
+        Ok(fs::File::open(&self.path)?)
+    }
+
+    fn read(&self, digest: [u8; 32]) -> Result<Vec<u8>> {
         let mut bytes = vec![];
-        fs::File::open(&self.path)?
-            .take(96 << 20)
-            .read_to_end(&mut bytes)?;
+        self.open()?.take(96 << 20).read_to_end(&mut bytes)?;
         ensure!(
             <[u8; 32]>::from(Sha256::digest(&bytes)) == digest,
             "video content changed"
         );
         Ok(bytes)
+    }
+
+    // Private channel videos live in a host-created temporary directory.
+    // Validate the exact open file, then rewind that same descriptor.
+    // Concurrent saveAs calls get independent cursors without retaining
+    // a movie-sized copy in memory for each pending stream.
+    pub(in crate::browser) async fn stream(&self) -> Result<fs::File> {
+        let Progress::Ready { digest, .. } = self.complete().await? else {
+            bail!("video was deleted")
+        };
+        let movie = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut file = movie.open()?;
+            let mut hash = Sha256::new();
+            let mut buffer = [0u8; 65536];
+            let mut total = 0;
+            loop {
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                total += count;
+                ensure!(total <= 96 << 20, "video file exceeds recording limit");
+                hash.update(&buffer[..count]);
+            }
+            ensure!(
+                <[u8; 32]>::from(hash.finalize()) == digest,
+                "video content changed"
+            );
+            file.rewind()?;
+            Ok(file)
+        })
+        .await?
+    }
+
+    pub(in crate::browser) async fn failure(&self) -> Option<String> {
+        match self.complete().await {
+            Ok(Progress::Ready { .. }) => None,
+            Ok(_) => Some("video was deleted".into()),
+            Err(error) => Some(error.to_string()),
+        }
     }
 
     /// Wait for the page to close, then copy its movie to a new file.
@@ -296,7 +339,13 @@ impl Browser {
                 "invalid video action settings"
             );
         }
-        let directory = options.dir.or_else(|| self.artifacts.root.clone());
+        // A connected client owns its output paths on its own machine.
+        // Keep its temporary files separate from the publishing host.
+        let directory = if self.guest {
+            None
+        } else {
+            options.dir.or_else(|| self.artifacts.root.clone())
+        };
         let folder = tokio::task::spawn_blocking(move || -> Result<Folder> {
             if let Some(dir) = directory {
                 fs::create_dir_all(&dir)?;
@@ -370,13 +419,28 @@ impl Browser {
                         && context.is_none_or(|c| t.info.context == c)
                         && tab.is_none_or(|id| id == t.info.id)
                 })
-                .map(|t| t.info.id.clone())
+                .map(|t| {
+                    // A new compositor may not deliver its first paint
+                    // before a short page closes. In that case the
+                    // snapshot is the only source of pixels, not just
+                    // an optional final update to an existing movie.
+                    let first = s
+                        .recordings
+                        .pages
+                        .get(&t.info.id)
+                        .and_then(|entry| entry.active.as_ref())
+                        .is_some_and(|video| video.last.is_none());
+                    (
+                        t.info.id.clone(),
+                        Duration::from_secs(if first { 8 } else { 1 }),
+                    )
+                })
                 .collect::<Vec<_>>()
         });
-        futures_util::future::join_all(ids.into_iter().map(|id| async move {
+        futures_util::future::join_all(ids.into_iter().map(|(id, limit)| async move {
             if let Ok(page) = self.page(Some(&id))
                 && let Ok(Ok(frame)) = tokio::time::timeout(
-                    Duration::from_secs(1),
+                    limit,
                     page.call(
                         "Page.captureScreenshot",
                         json!({"format":"jpeg","quality":88}),
@@ -425,6 +489,13 @@ impl Browser {
                 .collect::<Vec<_>>();
             for (id, _) in &list {
                 all.finish(id)
+            }
+            if self.guest && tab.is_none() {
+                // The originating connection already holds the published
+                // handles. The owner must not accumulate guest recordings.
+                for (id, _) in &list {
+                    all.pages.remove(id);
+                }
             }
             list
         });

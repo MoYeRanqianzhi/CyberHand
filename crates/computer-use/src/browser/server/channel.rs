@@ -44,6 +44,7 @@ pub(super) struct Channel {
     pub(super) requests: api::Store,
     pub(super) streams: super::artifact::Streams,
     pub(super) archives: super::artifact::Archives,
+    pub(super) movies: HashMap<String, crate::browser::RecordedVideo>,
     pub(super) recordings: super::recording::Store,
     pub(super) uploads: HashMap<String, super::upload::Upload>,
     pub(super) traffic: network::Traffic,
@@ -91,6 +92,7 @@ impl Channel {
             requests: api::Store::default(),
             streams: Default::default(),
             archives: Default::default(),
+            movies: Default::default(),
             recordings: Default::default(),
             uploads: HashMap::new(),
             traffic: network::Traffic::default(),
@@ -358,6 +360,7 @@ impl Channel {
                 }
                 "Artifact" => {
                     self.archives.remove(guid);
+                    self.movies.remove(guid);
                 }
                 "Tracing" => self.recordings.forget(guid, &object.parent),
                 "APIRequestContext" => self.requests.dispose(guid),
@@ -517,6 +520,22 @@ impl Channel {
             json!({"url":tab.url,"states":states}),
         );
         let mut init = json!({"mainFrame":reference(&main),"isClosed":false});
+        // Only this connection's private contexts can grant video handles.
+        // A guest sharing a tab cannot delete its host's automatic movie.
+        if self.private.contains(&scope.context)
+            && let Some(movie) = self.browser.recorded_video(&scope.tab)
+        {
+            let parent = self.objects[&ctx].parent.clone();
+            let key = self.create(
+                &parent,
+                "Artifact",
+                &scope,
+                json!({"absolutePath":""}),
+                Value::Null,
+            );
+            self.movies.insert(key.clone(), movie);
+            init["video"] = reference(&key);
+        }
         if viewport["width"].is_number() {
             init["viewportSize"] = json!({"width":viewport["width"],"height":viewport["height"]})
         }

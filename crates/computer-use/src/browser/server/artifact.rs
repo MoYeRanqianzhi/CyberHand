@@ -83,6 +83,25 @@ impl Channel {
                 _ => bail!("remote artifacts require a stream"),
             }));
         }
+        if let Some(movie) = self.movies.get(guid).cloned() {
+            // Waiting for the encoder cannot occupy the channel loop.
+            // The client can ask for a stream before sending Page.close.
+            let action = method.to_owned();
+            return Ok(Command::Work(Box::pin(async move {
+                match action.as_str() {
+                    "stream" | "saveAsStream" => return Ok(Outcome::Stream(movie.stream().await?)),
+                    "failure" => {
+                        if let Some(error) = movie.failure().await {
+                            return Ok(Outcome::Value(json!({"error":error})));
+                        }
+                    }
+                    "delete" => movie.delete().await?,
+                    "cancel" => {}
+                    _ => bail!("remote videos require a stream"),
+                }
+                Ok(Outcome::Value(json!({})))
+            })));
+        }
         let browser = self.browser.view();
         let scope = object.scope.clone();
         let id = text(&object.data, "download")?.to_owned();

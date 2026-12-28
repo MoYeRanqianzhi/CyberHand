@@ -740,6 +740,42 @@ async function reuse(first,second){
 // The client writes all files, including sidecar bodies. A server may
 // have a different filesystem. Replay after stopping the test site to
 // verify the archive actually contains the requested bytes.
+async function videos(first,second){
+    const fs=require('node:fs/promises')
+    const path=require('node:path')
+    const file=name=>path.join(process.env.CH_PEER_DIR,name)
+    const context=await first.newContext({viewport:{width:640,height:480},
+        recordVideo:{dir:file('movies'),size:{width:240,height:180},fps:15}})
+    const page=await context.newPage()
+    const movie=page.video()
+    assert(movie)
+    await assert.rejects(movie.path(),/saveAs/)
+    const pending=movie.saveAs(file('early.webm'))
+    // Report the triggering command if an assertion closes the browser
+    // before we reach the corresponding await below.
+    pending.catch(()=>{})
+    // Closing this page and its enclosing context must remain possible
+    // while the first stream waits for the final encoded frame.
+    await page.setContent('<body style="background:blue">first</body>')
+    await page.waitForTimeout(230)
+    await page.evaluate(()=>document.body.style.background='red')
+    const other=await context.newPage()
+    const next=other.video()
+    await other.setContent('<body style="background:green">second</body>')
+    assert.equal(second.contexts().length,0)
+    await page.close()
+    await pending
+    await context.close()
+    await Promise.all([movie.saveAs(file('late.webm')),next.saveAs(file('other.webm'))])
+    const a=await fs.readFile(file('early.webm')),b=await fs.readFile(file('other.webm'))
+    assert.equal(a.readUInt32BE(),0x1a45dfa3)
+    assert.equal(b.readUInt32BE(),0x1a45dfa3)
+    assert(a.equals(await fs.readFile(file('late.webm'))))
+    assert(!a.equals(b))
+    await Promise.all([movie.delete(),next.delete()])
+    assert(a.equals(await fs.readFile(file('early.webm'))))
+}
+
 async function recordings(first,second){
     const fs=require('node:fs/promises')
     const path=require('node:path')
@@ -822,7 +858,10 @@ async function test(){
     const second = await connect()
     if(mode==='reuse'||mode==='recordings'){
         if(mode==='reuse')await reuse(first,second)
-        else await recordings(first,second)
+        else {
+            await recordings(first,second)
+            await videos(first,second)
+        }
         await first.close()
         await second.close()
         return
