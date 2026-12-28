@@ -774,14 +774,15 @@ def exercise_pipeline(control, pending, pid):
         before_mib=before["rss_mib"], after_mib=after["rss_mib"])
 
 
-def command_navigation(pid, seconds, press):
-    """Alternate the first two rows without scrolling, at a fixed input rate."""
+def command_navigation(pid, seconds, press, *, same_choices=False):
+    """Alternate two selections or two filters with identical visible results."""
+    keys = ("o", "backspace") if same_choices else ("down", "up")
     for rate in (30, 60):
         count = seconds * rate
         before = resources(pid)
         start = time.perf_counter()
         for i in range(count):
-            press("down" if i % 2 == 0 else "up")
+            press(keys[i % 2])
             # Pace from the same origin. Count delivered key presses,
             # not displayed frames, since slow renderers can coalesce.
             delay = start + (i + 1) / rate - time.perf_counter()
@@ -789,7 +790,8 @@ def command_navigation(pid, seconds, press):
                 time.sleep(delay)
         elapsed = time.perf_counter() - start
         after = resources(pid)
-        log(navigation_keys=count, keys_per_second=rate, elapsed_ms=round(elapsed * 1000, 3),
+        totals = {"filter_keys" if same_choices else "navigation_keys": count}
+        log(**totals, keys_per_second=rate, elapsed_ms=round(elapsed * 1000, 3),
             cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3), rss_mib=after["rss_mib"])
 
 
@@ -1379,8 +1381,52 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
                 pixel_p95_ms=round(sorted(times)[math.ceil(.95 * len(times)) - 1], 3),
                 pixel_max_ms=round(max(times), 3))
             assert pin() == first and focused()
+            # A case change keeps the same candidates. An exact /new
+            # followed by a folded /NEW may share pixels but must lose
+            # the right to run. Enter completes it. A subsequent edit
+            # must still operate on the input, not on a pin notice.
+            gesture("press", "ctrl+a")
+            gesture("text", "/NEW")
+            time.sleep(.06)
+            assert bottom_row(92) == reference[92]
+            gesture("press", "enter")
+            gesture("press", "backspace")
+            until(lambda: bottom_row(160) == reference[160], "stale action after case edit")
+            assert pin() == first and focused()
             gesture("press", "esc")
-            until(lambda: not desk.commands(proc.pid, 92), "pixel test picker stayed open")
+            until(lambda: not desk.commands(proc.pid, 160), "pixel test picker stayed open")
+
+            # Both models have the local/ prefix. Filtering from "l" to
+            # "lo" must reset a selected second row. Further edits need
+            # only the editor paint while the menu looks the same.
+            gesture("text", "/model l")
+            models = until(lambda: desk.commands(proc.pid, 126), "missing model choices")
+
+            def model_rows():
+                hwnd = desk.commands(proc.pid, 126)
+                if hwnd:
+                    if expect_reuse:
+                        assert hwnd == models
+                    return desk.command_pixels(send, hwnd, 44, 68)
+
+            time.sleep(.1)
+            choices = model_rows()
+            assert choices
+            gesture("press", "down")
+            until(lambda: (rows := model_rows()) and rows != choices, "second model never highlighted")
+            gesture("press", "o")
+            until(lambda: model_rows() == choices, "model highlight survived filtering")
+            gesture("press", "backspace")
+            time.sleep(.06)
+            assert model_rows() == choices
+            command_navigation(proc.pid, navigation, lambda key: gesture("press", key),
+                               same_choices=True)
+            until(lambda: model_rows() == choices, "model rows drifted during repeated edits")
+            assert focused()
+            gesture("text", "ocal/other")
+            until(lambda: desk.commands(proc.pid, 92), "missing exact model after repeated edits")
+            gesture("press", "esc")
+            until(lambda: not desk.commands(proc.pid, 92), "model picker stayed open")
     second = switch("/new")
     assert second != first, "no fresh pinned session"
     if isinstance(desk, Xvfb):
