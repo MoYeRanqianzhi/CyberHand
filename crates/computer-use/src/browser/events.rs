@@ -85,6 +85,7 @@ pub(super) struct State {
     pub slow_mo: std::time::Duration,
     pub engine: super::Engine,
     pub launch_proxy: Option<std::sync::Arc<super::Proxy>>,
+    pub origin_policy: Option<super::OriginPolicy>,
     pub user_agent: String,
     pub defaults: HashMap<String, super::context::Defaults>,
     pub credentials: HashMap<String, super::credentials::Store>,
@@ -321,6 +322,19 @@ impl State {
                 self.hars.opened(target);
                 if let Some(defaults) = self.defaults.get(&target.info.context) {
                     defaults.inherit(self.engine, target, &mut enable);
+                }
+                // Apply the host filter before the initial renderer
+                // resumes, even in a popup or a newly reused context.
+                // A user route never owns this interception lifetime.
+                if matches!(kind.as_str(), "page" | "iframe" | "service_worker")
+                    && let Some(policy) = &self.origin_policy
+                {
+                    let enabled = target.routes.active();
+                    target.routes.origin_policy = Some(policy.clone());
+                    if !enabled {
+                        enable("Fetch.enable", target.routes.enable());
+                        enable("Network.setCacheDisabled", json!({"cacheDisabled":true}));
+                    }
                 }
                 if kind == "page" {
                     match self.recordings.attach(target) {

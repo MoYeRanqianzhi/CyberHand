@@ -159,6 +159,39 @@ def exercise(binary, root, origin, *options, testing=False):
         assert {"browser_navigate", "browser_click", "browser_run_code_unsafe",
                 "browser_route", "browser_network_request", "browser_tabs",
                 "browser_generate_locator", "browser_webmcp_call", "browser_devices"} <= names
+        if "--allowed-origins" in options:
+            other=origin.replace("127.0.0.1","localhost")
+            first=len(Page.visits)
+            browser("navigate",url=origin+"/permitted")
+            browser("navigate",url=other+"/not-permitted",fail=True)
+            browser("unroute")
+            browser("route",pattern="**/rewritten",upstream=other+"/rewritten-denied")
+            for url in [other+"/denied",origin+"/rewritten",origin+"/cross-origin-hop"]:
+                ok=browser("evaluate",function="()=>fetch("+json.dumps(url)+",{mode:'no-cors'}).then(()=>true,()=>false)")
+                assert not ok["result"],ok
+            # Both API clients must check the next hop before transmitting
+            # it. The server's visit log also catches a CORS-only failure.
+            results=browser("run",args={"base":origin,"other":other},code="""
+                const independent=await request.newContext()
+                const statuses=[]
+                for(const client of [independent,page.request]){
+                    for(const url of [args.base+'/accepted',args.other+'/denied',args.base+'/cross-origin-hop']){
+                        try{statuses.push((await client.get(url)).status())}
+                        catch{statuses.push(null)}
+                    }
+                }
+                await independent.dispose()
+                return statuses
+            """)["result"]
+            assert results==[200,None,None]*2,results
+            browser("tabs",action="new",isolatedContext="invoice",url=origin+"/invoice")
+            assert browser("evaluate",function="()=>fetch("+json.dumps(other+"/denied2")+",{mode:'no-cors'}).then(()=>1,()=>0)")["result"]==0
+            visited=Page.visits[first:]
+            assert visited.count("/accepted")==2 and visited.count("/cross-origin-hop")==3,visited
+            assert not set(visited)&{"/not-permitted","/denied","/denied2","/rewritten-denied","/redirect-denied"},visited
+            browser("close")
+            print("MCP origin checks, rewritten destinations, HTTP redirects and isolated contexts passed.")
+            return
         if "--config" in options and not testing:
             nav=browser("navigate",url=origin+"/first")
             assert nav["session"]=="actual" and "snapshot" not in nav and nav["codeLanguage"]=="python",nav
@@ -873,6 +906,8 @@ if __name__ == "__main__":
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
+                exercise(executable,root,url,*args,"--allowed-origins",url+";http://localhost:*",
+                         "--blocked-origins","localhost:"+str(server.server_port),"--snapshot-mode","none")
                 directory=root/"launch"
                 directory.mkdir()
                 (directory/"a.js").write_text("window.seed=(window.seed||0)+1")

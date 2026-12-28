@@ -276,6 +276,9 @@ pub struct Launch {
     pub webkit_settings: BTreeMap<String, BrowserPreference>,
     /// Applied to the initial profile and inherited by new contexts.
     pub proxy: Option<super::Proxy>,
+    /// HTTP(S) rules inherited by owned pages, new contexts, and
+    /// requests issued through their shared API request clients.
+    pub origin_policy: Option<super::OriginPolicy>,
     pub extensions: Vec<PathBuf>,
     pub artifacts: ArtifactDirectories,
 }

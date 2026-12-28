@@ -121,6 +121,9 @@ impl Requests {
                 let permit = endpoint.active.acquire().await?;
                 let api = ApiRequestContext {
                     client: endpoint.transport,
+                    // The route has already checked this URL. A redirect
+                    // is returned to the browser for a fresh route check.
+                    origin_policy: None,
                     base: None,
                     jar: Default::default(),
                     origins: Value::Null,

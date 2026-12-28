@@ -261,7 +261,9 @@ impl Pool {
         let key = key(owner, p)?;
         let context = p.get("requestContext").map(id).transpose()?;
         let result = if action == "api-new" {
-            let client = ApiRequestContext::create(p["options"].clone()).await?;
+            let client = ApiRequestContext::create(p["options"].clone())
+                .await?
+                .with_origin_policy(self.3.as_ref().and_then(|d| d.origin_policy.clone()));
             self.insert_client(key, Client::Local(Box::new(client)))?
         } else if action == "api-dispose" {
             let handle = context.context("expected API context")?;
@@ -361,9 +363,11 @@ impl Pool {
         let key = key(owner, p)?;
         let options = &p["options"];
         let client = match &entry.browser {
-            Session::Native(_) => {
-                Client::Local(Box::new(ApiRequestContext::create(options.clone()).await?))
-            }
+            Session::Native(_) => Client::Local(Box::new(
+                ApiRequestContext::create(options.clone())
+                    .await?
+                    .with_origin_policy(self.3.as_ref().and_then(|d| d.origin_policy.clone())),
+            )),
             Session::Playwright(peer) => {
                 Client::Remote(Box::new(peer.new_request_context(options).await?))
             }

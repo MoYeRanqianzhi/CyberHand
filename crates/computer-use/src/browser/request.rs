@@ -151,6 +151,7 @@ impl ApiResponse {
 /// No browser executable or resident service is needed.
 pub struct ApiRequestContext {
     client: Transport,
+    origin_policy: Option<super::OriginPolicy>,
     options: Value,
     base: Option<Url>,
     // Serialize only cookie reads and updates. DNS, handshakes and
@@ -494,11 +495,18 @@ impl ApiRequestContext {
         connector.identities = identities;
         Ok(Self {
             client: Transport::new(connector),
+            origin_policy: None,
             options,
             base,
             jar: Mutex::new(jar),
             origins,
         })
+    }
+    /// Restrict the initial URL and every redirect for this request
+    /// client. Per-call browser options cannot replace the host filter.
+    pub fn with_origin_policy(mut self, policy: Option<super::OriginPolicy>) -> Self {
+        self.origin_policy = policy;
+        self
     }
     pub fn add_cookies(&self, cookies: &[Value]) -> Result<()> {
         self.jar.lock().unwrap().add(cookies)
@@ -618,6 +626,12 @@ impl ApiRequestContext {
         let mut attempts = 0;
         let mut fetch_log = Vec::new();
         'request: loop {
+            ensure!(
+                self.origin_policy
+                    .as_ref()
+                    .is_none_or(|rule| rule.permits(&url)),
+                "net::ERR_BLOCKED_BY_CLIENT (HTTP origin policy)"
+            );
             let mut request = Request::builder()
                 .method(method.clone())
                 .uri(url.as_str())
@@ -846,7 +860,7 @@ impl Browser {
         );
         let id =
             self.setting_context(tab.unwrap_or(&self.selected), &json!({"context":context}))?;
-        let (client, defaults) = self.wire.state(|s| {
+        let (client, defaults, origin_policy) = self.wire.state(|s| {
             let defaults = s.defaults.entry(id.clone()).or_default();
             let mut options = defaults.request_options();
             if options["userAgent"].is_null() && !s.user_agent.is_empty() {
@@ -861,6 +875,7 @@ impl Browser {
                     })
                     .clone(),
                 options,
+                s.origin_policy.clone(),
             )
         });
         let owner = self.wire.downgrade();
@@ -869,6 +884,7 @@ impl Browser {
                 let wire = owner.upgrade().context("browser closed")?;
                 let api = ApiRequestContext {
                     client,
+                    origin_policy,
                     options: defaults,
                     base: None,
                     jar: Mutex::default(),

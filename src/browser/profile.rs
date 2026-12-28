@@ -19,6 +19,7 @@ pub(super) struct Defaults {
     pub file: Option<Value>,
     pub overrides: Value,
     pub scripts: std::rc::Rc<[String]>,
+    pub origin_policy: Option<cyberhand_computer_use::browser::OriginPolicy>,
 }
 
 #[derive(Clone)]
@@ -485,6 +486,7 @@ impl Profile {
         };
         let launch = Launch {
             browser,
+            origin_policy: host.and_then(|h| h.origin_policy.clone()),
             firefox_user_prefs: preferences("firefoxUserPrefs")?,
             webkit_settings: preferences("webkitSettings")?,
             artifacts: cyberhand_computer_use::browser::ArtifactDirectories {

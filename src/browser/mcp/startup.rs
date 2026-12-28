@@ -50,6 +50,22 @@ pub(super) struct Startup {
     /// Override the default user agent for local contexts.
     #[arg(long, requires = "browser", value_name = "STRING")]
     user_agent: Option<String>,
+    /// Limit browser and API requests to these HTTP origins (semicolon-separated).
+    #[arg(
+        long,
+        requires = "browser",
+        value_delimiter = ';',
+        value_name = "ORIGINS"
+    )]
+    allowed_origins: Vec<String>,
+    /// Block HTTP origins, taking priority over the allowlist (semicolon-separated).
+    #[arg(
+        long,
+        requires = "browser",
+        value_delimiter = ';',
+        value_name = "ORIGINS"
+    )]
+    blocked_origins: Vec<String>,
     /// Proxy used by new local browsers.
     #[arg(long, requires = "browser", value_name = "URL")]
     proxy_server: Option<String>,
@@ -129,11 +145,17 @@ impl Options {
                     paths.push(base.join(path))
                 }
             }
+            if launch.allowed_origins.is_empty() {
+                launch.allowed_origins =
+                    setting(&file, "/network/allowedOrigins")?.unwrap_or_default()
+            }
+            if launch.blocked_origins.is_empty() {
+                launch.blocked_origins =
+                    setting(&file, "/network/blockedOrigins")?.unwrap_or_default()
+            }
             // A restrictive host policy cannot be silently treated as
             // an ordinary browser preference by a different transport.
             for key in [
-                "/network/allowedOrigins",
-                "/network/blockedOrigins",
                 "/browser/cdpEndpoint",
                 "/browser/remoteEndpoint",
                 "/browser/initPage",
@@ -189,7 +211,17 @@ impl Options {
         if !p.is_null() {
             command::resolve_files(&std::env::current_dir()?, p)?;
         }
-        if defaults.file.is_none() && p.is_null() && defaults.scripts.is_empty() {
+        if !launch.allowed_origins.is_empty() || !launch.blocked_origins.is_empty() {
+            defaults.origin_policy = Some(cyberhand_computer_use::browser::OriginPolicy::new(
+                &launch.allowed_origins,
+                &launch.blocked_origins,
+            )?);
+        }
+        if defaults.file.is_none()
+            && p.is_null()
+            && defaults.scripts.is_empty()
+            && defaults.origin_policy.is_none()
+        {
             return Ok(None);
         }
         Ok(Some(Rc::new(defaults)))

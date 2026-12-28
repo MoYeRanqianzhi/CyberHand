@@ -621,6 +621,14 @@ impl Pool {
                 state.is_none(),
                 "session {name} already open. Choose another name or close it first"
             );
+            // An externally owned browser can already be transferring
+            // data and may not grant interception at all. Do not start
+            // an unfiltered client under a host's origin restriction.
+            ensure!(
+                !matches!(action.as_str(), "attach" | "connect")
+                    || self.3.as_ref().is_none_or(|d| d.origin_policy.is_none()),
+                "HTTP origin filtering requires a locally launched browser"
+            );
             let defaults = self
                 .3
                 .as_deref()

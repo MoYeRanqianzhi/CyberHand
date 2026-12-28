@@ -173,6 +173,11 @@ class Page(BaseHTTPRequestHandler):
         if self.path == "/invalid":
             self.send_error(404)
             return
+        if self.path == "/cross-origin-hop":
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{self.server.server_port}/redirect-denied")
+            self.end_headers()
+            return
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "/headers")

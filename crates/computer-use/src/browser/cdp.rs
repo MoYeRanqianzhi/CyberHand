@@ -141,7 +141,7 @@ impl Browser {
     /// Attach to a browser WebSocket without taking process ownership.
     /// The embedding host supplies the address. A page cannot select it.
     pub async fn connect(url: &str) -> Result<Self> {
-        Self::connect_native(url, false).await
+        Self::connect_native(url, false, None).await
     }
 
     /// Connect to an HTTP(S) discovery root or a WS(S) browser endpoint.
@@ -154,7 +154,7 @@ impl Browser {
             if matches!(url.scheme(), "http" | "https") {
                 url = discover(url, &headers).await?;
             }
-            let mut browser = Self::handshake(url, headers, false).await?;
+            let mut browser = Self::handshake(url, headers, false, None).await?;
             browser.wire.state(|s| s.local_files = options.is_local);
             browser.artifacts = options.artifacts;
             if options.is_local && !options.no_defaults {
@@ -171,18 +171,27 @@ impl Browser {
         }
     }
 
-    pub(super) async fn connect_native(url: &str, owned: bool) -> Result<Self> {
+    pub(super) async fn connect_native(
+        url: &str,
+        owned: bool,
+        policy: Option<super::OriginPolicy>,
+    ) -> Result<Self> {
         let parsed = Url::parse(url)?;
         validate(&parsed)?;
         tokio::time::timeout(
             Duration::from_secs(10),
-            Self::handshake(parsed, HeaderMap::new(), owned),
+            Self::handshake(parsed, HeaderMap::new(), owned, policy),
         )
         .await
         .context("browser connection timed out")?
     }
 
-    async fn handshake(url: Url, headers: HeaderMap, owned: bool) -> Result<Self> {
+    async fn handshake(
+        url: Url,
+        headers: HeaderMap,
+        owned: bool,
+        policy: Option<super::OriginPolicy>,
+    ) -> Result<Self> {
         ensure!(
             matches!(url.scheme(), "ws" | "wss"),
             "expected a browser WebSocket URL"
@@ -191,6 +200,7 @@ impl Browser {
         request.headers_mut().extend(headers);
         let (socket, _) = tokio_tungstenite::connect_async(request).await?;
         let wire = Wire::websocket(socket);
+        wire.state(|s| s.origin_policy = policy);
         // Discovery is browser-wide, including incognito targets created
         // by unrelated clients. Establish the default identity before
         // subscribing. On older channels take the page snapshot first,

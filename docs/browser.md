@@ -1452,6 +1452,16 @@ ch mcp --browser --config ./checks/browser.jsonc --init-script ./checks/seed.js
 - `--executable-path`、`--headless`、`--headed`、`--proxy-server`、`--proxy-bypass` 控制本地启动。`--idle-timeout` 以毫秒计，0 关闭空闲回收。
 - `--user-agent`、`--grant-permissions geolocation`、`--block-service-workers` 和 `--storage-state FILE` 设置上下文。服务启动时读取状态文件，每个新上下文只导入一次，打开标签不会恢复已经退出的登录。`--init-script FILE` 可指定多个文件，在新文档的网页脚本前执行。配置文件中的等效字段为 `browser.initScript` 数组。
 
+可对本地启动的浏览器和脚本 HTTP 客户端指定来源规则。例如只允许测试站及本机任意端口，排除一个子域名。
+
+```sh
+ch mcp --browser --allowed-origins "https://*.example.org;http://localhost:*" --blocked-origins "https://private.example.org"
+```
+
+来源可写完整 HTTP(S) 来源、主机名或主机加端口。省略协议时同时匹配 HTTP 和 HTTPS，省略端口时仅匹配默认端口。`*.` 匹配子域，`:*` 匹配任意端口。禁止规则优先；没有允许列表时，其余来源默认允许。配置文件可用 `network.allowedOrigins` 和 `network.blockedOrigins` 字符串数组。使用来源规则时不接受外部浏览器连接。
+
+这些规则可减少意外访问，不能代替防火墙。浏览器只检查可拦截的请求。Firefox 和 WebKit 的页面重定向可能绕过检查，WebSocket、浏览器后台流量等也不在保证范围内。Rust HTTP 客户端会逐跳核对重定向。普通页面路由和 `unroute` 不会移除宿主规则。嵌入应用可通过 `Launch::origin_policy` 和 `ApiRequestContext::with_origin_policy` 设置相同的 `OriginPolicy`。
+
 可以在启动时控制模型收到的信息量。
 
 | 启动选项 | 行为 |

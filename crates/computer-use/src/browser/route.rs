@@ -17,6 +17,8 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct Routes {
     rules: Vec<Arc<Rule>>,
+    // Owned by the launch, independent of removable user rules.
+    pub origin_policy: Option<super::OriginPolicy>,
     pub certificates: super::request::page::Requests,
     inherited_credentials: Option<Credentials>,
     credentials: Option<Credentials>,
@@ -1091,6 +1093,24 @@ impl Routes {
         method: &'static str,
         args: Value,
     ) -> Option<Effect> {
+        // A mock, script, or fallback can change the destination after
+        // the original check. Test the effective URL before resuming.
+        if method == "Fetch.continueRequest"
+            && let Some(url) = args["url"].as_str()
+            && self
+                .origin_policy
+                .as_ref()
+                .is_some_and(|rule| rule.blocks(url))
+        {
+            if let Some(id) = args["requestId"].as_str() {
+                self.cors.remove(id);
+            }
+            return Some((
+                session.into(),
+                "Fetch.failRequest",
+                json!({"requestId":args["requestId"],"errorReason":"BlockedByClient"}),
+            ));
+        }
         if method == "Fetch.continueRequest" && self.certificates.endpoint.is_some() {
             let creds = self.api_credentials();
             return self
@@ -1101,7 +1121,8 @@ impl Routes {
     }
 
     pub fn active(&self) -> bool {
-        self.certificates.endpoint.is_some()
+        self.origin_policy.is_some()
+            || self.certificates.endpoint.is_some()
             || self.handles_challenges()
             || !self.rules.is_empty()
             || !self.paused.is_empty()
@@ -1187,6 +1208,17 @@ impl Routes {
 
     fn dispatch(&mut self, session: &str, p: &Value, before: usize) -> Option<Effect> {
         let id = p["requestId"].as_str().unwrap_or_default();
+        if self.origin_policy.as_ref().is_some_and(|rule| {
+            p["request"]["url"]
+                .as_str()
+                .is_none_or(|url| rule.blocks(url))
+        }) {
+            return Some((
+                session.into(),
+                "Fetch.failRequest",
+                json!({"requestId":id,"errorReason":"BlockedByClient"}),
+            ));
+        }
         // A HAR update is a pass-through route. A higher-priority
         // handler may have consumed the request without reaching it.
         // Lower rules may still fulfill the request or change its URL.

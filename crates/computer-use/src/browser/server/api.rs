@@ -164,7 +164,9 @@ impl Channel {
         if let Some(entries) = p.get("clientCertificates") {
             config["clientCertificates"] = entries.clone();
         }
-        let client = ApiRequestContext::create(config).await?;
+        let client = ApiRequestContext::create(config)
+            .await?
+            .with_origin_policy(self.browser.wire.state(|s| s.origin_policy.clone()));
         let scope = Scope::default();
         let trace = self.create(parent, "Tracing", &scope, json!({}), Value::Null);
         let guid = self.create(

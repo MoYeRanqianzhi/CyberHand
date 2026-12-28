@@ -39,6 +39,7 @@ mod launch;
 mod locator;
 mod network;
 mod observe;
+mod origin;
 mod permissions;
 mod picker;
 mod pipe;
@@ -90,6 +91,7 @@ pub use launch::{ArtifactDirectories, BrowserPackage, BrowserPreference, Engine,
 pub use locator::{Locator, NormalizedLocator};
 pub use network::har::HarRecording;
 pub use observe::{BrowserEvent, EventBatch};
+pub use origin::OriginPolicy;
 pub use proxy::Proxy;
 pub use realm::Frame;
 pub use request::{ApiRequestContext, ApiResponse, PreparedFetch};
@@ -322,10 +324,15 @@ impl Browser {
     async fn start(options: &Launch, startup_page: bool) -> Result<Self> {
         let (process, endpoint) = options.start(startup_page).await?;
         let mut browser = match endpoint {
-            launch::Endpoint::WebSocket(url) => Self::connect_native(&url, true).await?,
+            launch::Endpoint::WebSocket(url) => {
+                Self::connect_native(&url, true, options.origin_policy.clone()).await?
+            }
             launch::Endpoint::Pipe(pipe) => {
                 let wire = Wire::start(inspector::Inspector::new(pipe, options));
-                wire.state(|s| s.engine = options.browser);
+                wire.state(|s| {
+                    s.engine = options.browser;
+                    s.origin_policy.clone_from(&options.origin_policy);
+                });
                 timeout(Duration::from_secs(20), Self::from_wire(wire, true))
                     .await
                     .context("browser inspector did not start. Check the engine and executable")??
@@ -937,6 +944,17 @@ impl Page<'_> {
             ),
             "invalid navigation wait state"
         );
+        // A blocked navigation may not produce a load event. Reject it
+        // before changing the current document or starting a wait.
+        if matches!(parsed.scheme(), "http" | "https") {
+            ensure!(
+                self.browser.wire.state(|s| s
+                    .origin_policy
+                    .as_ref()
+                    .is_none_or(|rule| rule.permits(&parsed))),
+                "navigation failed: net::ERR_BLOCKED_BY_CLIENT"
+            );
+        }
         let mut params = json!({"url":url});
         if let Some(value) = referer {
             ensure!(
