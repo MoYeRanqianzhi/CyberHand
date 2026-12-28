@@ -53,6 +53,14 @@ Use `cyberhand browser -s work open URL` for a disposable browser. Check install
 
 Browser names are separate from desktop task IDs. Give independent callers distinct `CYBERHAND_BROWSER_CONTROLLER` values when no conversation ID is available. The corresponding CLI flags are `browser --controller NAME` and `run --browser-controller NAME`. Use `browser list` to inspect your own browsers. Browser MCP requires `mcp --browser`. Local browser file transfers require a host-selected `--browser-root DIR`.
 
+### Tests and agent tools
+
+Use `cyberhand test --list` before selecting a JS or TS test. Pass a file with an optional line, `--project NAME` and `--trace retain-on-failure` as needed. `test --ui` opens a local explorer. `test --debug=cli` prints a private session for `browser -s SESSION debug-status`, `step-over` and `resume`. Keep the controller name with the session.
+
+For an MCP client, start `cyberhand run-test-mcp-server -c CONFIG --headless`. Use `test_list`, `test_run` and `test_debug` with the listed testId and title. A failed test can leave its fixture open for inspection. `planner_setup_page` or `generator_setup_page` can start a seed and suspend it before cleanup. Use the same MCP conversation for browser tools and finish with `browser_resume`. A generator needs a plan string. Describe actions with `intent`, check `generator_read_log` for durable locators and write a new test inside testDir. Keep secrets out of plan and intent fields.
+
+For requested project setup, `cyberhand init-agents --loop CLIENT --prompts` creates three roles. Inspect `preserved` and `merge` for local edits. For `--loop harness`, review the returned `settings` before adding the skills and server to the trusted host configuration.
+
 ### Trace diagnostics
 
 Use `cyberhand trace open trace.zip`, then `trace summary`, `trace actions --errors-only` and `trace action 3`. Use the stable ordinal from the result. Inspect `trace requests --failed`, `trace request 2`, `trace console --warnings`, `trace errors`, `trace screenshot 3`, `trace attachments` and `trace attachment 1` as needed. Filter long lists with `--grep`. Prefer `trace --trace FILE summary` for one-shot queries. Each controller and workspace has a separate selection. `trace close` forgets the selection and leaves the archive intact.

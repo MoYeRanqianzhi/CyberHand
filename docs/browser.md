@@ -1289,6 +1289,31 @@ await page.reload()
 
 路由在当前脚本中有效，只接管页面和子框架中注册以后的新连接。Worker 连接支持观察。回调参数和结果受脚本的数据量限制。
 
+## 初始化测试代理
+
+在项目目录执行。初始化使用当前可执行文件中的模板，不会运行模型或改动全局客户端配置。
+
+```sh
+ch init-agents --loop codex -c playwright.config.ts --project web --prompts
+ch init-agents --loop harness
+ch init-skills --loop agents
+```
+
+`init-agents` 从所选配置的目录写入三个角色，分别负责规划、生成和修复。优先复用对应项目里的种子测试。首次创建的 `seed.spec.ts` 打开空页面，可换成自己的测试站点和准备步骤。`--prompts` 另写规划、生成、修复和覆盖检查四个提示样例。
+
+| `--loop` | 角色文件 | MCP 设置 |
+| --- | --- | --- |
+| `codex` | `.codex/agents/*.toml` | 每个角色单独声明工具 |
+| `claude` | `.claude/agents/*.md` | `.mcp.json` |
+| `opencode` | `.opencode/prompts/*.md` | `opencode.json` |
+| `copilot`（默认）、`vscode` | `.github/agents/*.agent.md` | `.vscode/mcp.json`，Copilot 角色另含服务器定义 |
+| `vscode-legacy` | `.github/chatmodes/*.chatmode.md` | `.vscode/mcp.json` |
+| `harness` | `.agents/skills/cyberhand-test-*/SKILL.md` | 结果的 `settings.agent` 给出本机绝对路径，可按需合并到受信任的配置中 |
+
+其他客户端需从项目根目录启动 `cyberhand`。命令保留已有文件，结果的 `written` 列出新文件，`preserved` 列出定制过的角色。已有客户端配置与生成内容不同时，`merge` 给出需要合并的条目。先审查内容再授权客户端启动服务。初始化不写 CI 工作流。
+
+`init-skills` 单独安装内置 CLI 指南，覆盖浏览器操作、脚本和测试。默认安装到 `.claude/skills`，`--loop agents` 安装到 `.agents/skills`，不会修改已定制的同名技能。
+
 ## 测试代理 MCP
 
 在可信项目里运行 `ch run-test-mcp-server -c playwright.config.ts --headless`。默认使用标准输入输出。用 `--preset NAME` 选择浏览器，`--test-env NAME` 显式传入环境变量。配置里的 `webServer` 启动命令需要服务器启动者授权 `--allow-web-server`。代理不能打开自定义报告器或更新已有快照基线。

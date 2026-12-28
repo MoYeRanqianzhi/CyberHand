@@ -12,6 +12,7 @@ Read the guide for the requested operation.
 | --- | --- | --- |
 | Choose each action yourself | `cyberhand use screenshot` | [Screens, input and accessibility](references/desktop.md) |
 | Control a website or a shared tab | `cyberhand browser -s work open` | [Browsers and session isolation](references/desktop.md#browser-automation) |
+| Plan, run or debug browser tests | `cyberhand test --list` | [Tests and agent tools](references/desktop.md#tests-and-agent-tools) |
 | Inspect a saved browser trace | `cyberhand trace open trace.zip` | [Trace diagnostics](references/desktop.md#trace-diagnostics) |
 | Branch on desktop observations in one process | `cyberhand run --file inspect.js` | [JavaScript automation](references/desktop.md#javascript-automation) |
 | Point something out or pin an image | `cyberhand use annotate --help` | [Screen annotations](references/desktop.md#screen-annotations) |

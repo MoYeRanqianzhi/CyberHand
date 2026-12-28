@@ -39,6 +39,10 @@ enum Cli {
     Run(run::Args),
     /// Run JavaScript or TypeScript tests with isolated browser fixtures.
     Test(Box<testing::Args>),
+    /// Prepare repository roles and a seed test for an agent client.
+    InitAgents(testing::init::Agents),
+    /// Install the bundled CLI and test guide in this project.
+    InitSkills(testing::init::Skills),
     /// Serve test planning, generation and live failure inspection over MCP.
     RunTestMcpServer {
         #[command(flatten)]
@@ -344,6 +348,14 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
         }
         Cli::Run(args) => args.execute(home, out).await,
         Cli::Test(args) => args.execute(home, out).await,
+        Cli::InitAgents(args) => {
+            *out = Box::pin(args.execute(home)).await?;
+            Ok(())
+        }
+        Cli::InitSkills(args) => {
+            *out = args.execute()?;
+            Ok(())
+        }
         Cli::MergeReports(args) => args.execute(home, out).await,
         Cli::ShowTrace(args) => {
             *out = json!({});

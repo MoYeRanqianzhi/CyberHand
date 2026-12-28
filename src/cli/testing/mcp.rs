@@ -347,6 +347,14 @@ impl Service {
             }
         }
         if inspect {
+            args.headed = !self.flags.headless
+                && std::env::var_os("CI").is_none()
+                && (!cfg!(target_os = "linux")
+                    || std::env::var_os("DISPLAY").is_some()
+                    || std::env::var_os("WAYLAND_DISPLAY").is_some());
+            if !setup {
+                args.timeout = Some(0)
+            }
             args.workers = Some("1".into());
             args.retries = Some(0);
             args.global_timeout = Some(0);
@@ -358,15 +366,29 @@ impl Service {
             }
         }
         let mut options = Box::pin(Options::load(&args, self.home.clone())).await?;
-        if self.flags.headless {
-            for project in &mut options.projects {
-                project.settings["use"]["headless"] = json!(true);
+        if self.flags.headless || name == "test_debug" {
+            for (i, project) in options.projects.iter_mut().enumerate() {
+                let settings = &mut project.settings["use"];
+                if self.flags.headless {
+                    settings["headless"] = json!(true)
+                }
+                if name == "test_debug" {
+                    settings["actionTimeout"] = json!(5000)
+                }
+                options.config["projects"][i]["use"] = settings.clone();
             }
         }
         let (ready, mut waiting) = oneshot::channel();
         let mut journal = None;
         let target = if setup {
-            let (project, path) = seed(&options, p)?;
+            let (project, path, create) = seed(&options, p)?;
+            if create {
+                report::publish(
+                    &options.root,
+                    path.strip_prefix(&options.root)?,
+                    SEED.as_bytes(),
+                )?;
+            }
             if name == "generator_setup_page" {
                 journal = Some(tools::Journal::new(
                     &options.root,
@@ -444,10 +466,12 @@ impl Service {
     }
 }
 
+pub(super) const SEED: &str = "import { test } from '@playwright/test'\n\ntest('seed', async ({ page }) => {\n    // Navigate or prepare the application here. Keep the page open for inspection.\n    await page.goto('about:blank')\n})\n";
+
 pub(super) fn seed<'a>(
     options: &'a Options,
     args: &Value,
-) -> Result<(&'a config::Project, PathBuf)> {
+) -> Result<(&'a config::Project, PathBuf, bool)> {
     let project = options
         .projects
         .iter()
@@ -472,7 +496,7 @@ pub(super) fn seed<'a>(
         for base in [dir, root] {
             let path = source::local(root, base, name)?;
             if files.contains(&path) {
-                return Ok((project, path));
+                return Ok((project, path, false));
             }
         }
         bail!("seed file not found in this project's tests")
@@ -481,13 +505,12 @@ pub(super) fn seed<'a>(
         .into_iter()
         .find(|p| p.file_name().unwrap().to_string_lossy().contains("seed"))
     {
-        return Ok((project, path));
+        return Ok((project, path, false));
     }
     let path = dir.strip_prefix(root)?.join("seed.spec.ts");
-    let src = b"import { test } from '@playwright/test'\n\ntest('seed', async ({ page }) => {\n    // Navigate or prepare the application here. Keep the page open for inspection.\n    await page.goto('about:blank')\n})\n";
     ensure!(
         discover::TestFiles::new(project)?.accepts(&root.join(&path)),
         "seed.spec.ts is excluded by this project, specify a matching seedFile"
     );
-    Ok((project, report::publish(root, &path, src)?))
+    Ok((project, root.join(path), true))
 }

@@ -6,6 +6,7 @@ mod config;
 mod coverage;
 mod discover;
 mod global;
+pub(in crate::cli) mod init;
 mod inline;
 pub(in crate::cli) mod mcp;
 pub(super) mod merge;

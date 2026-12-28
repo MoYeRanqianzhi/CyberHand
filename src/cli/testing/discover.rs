@@ -528,6 +528,11 @@ impl TestFiles {
 }
 
 pub(super) fn project_files(options: &Options, project: &Project) -> Result<Vec<PathBuf>> {
+    // A configured project may be waiting for its first test. Empty
+    // siblings must not prevent collection of another project.
+    if !project.directory.try_exists()? {
+        return Ok(vec![]);
+    }
     let rules = TestFiles::new(project)?;
     let row = &project.settings;
     let mut paths = files(

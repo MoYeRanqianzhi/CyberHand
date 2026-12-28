@@ -17,7 +17,6 @@ use std::{
 /// Keep private browser output ignored even when the workspace is moved
 /// into a Git checkout later. Leave existing project ignore rules alone.
 pub(crate) fn workspace(p: &Value) -> Result<Value> {
-    use crate::install::{Command, Component as SkillKind, Skill};
     let global = p["global"] == true;
     ensure!(
         !global || p.get("skills").is_some(),
@@ -54,23 +53,29 @@ pub(crate) fn workspace(p: &Value) -> Result<Value> {
         result["workspace"] = json!(work);
     }
     if let Some(dir) = skills {
-        let base = root.canonicalize()?;
-        for path in [PathBuf::from(dir), Path::new(dir).join("skills")] {
-            if let Ok(meta) = root.join(&path).symlink_metadata() {
-                ensure!(
-                    meta.is_dir() && root.join(&path).canonicalize()? == base.join(&path),
-                    "unexpected skill directory link"
-                );
-            }
-        }
-        let install = Command::Skill(Skill::Install {
-            component: SkillKind::Cli,
-            dir: Some(root.join(dir).join("skills")),
-        })
-        .run()?;
-        result["skills"] = install["skills"].clone();
+        result["skills"] = install_skills(&root, dir)?["skills"].take();
     }
     Ok(json!({"result":result}))
+}
+
+// Both initializers install the identical offline bundle. A skills-only
+// invocation does not need to create browser workspace directories.
+pub(crate) fn install_skills(root: &Path, dir: &str) -> Result<Value> {
+    use crate::install::{Command, Component, Skill};
+    let base = root.canonicalize()?;
+    for path in [PathBuf::from(dir), Path::new(dir).join("skills")] {
+        if let Ok(meta) = root.join(&path).symlink_metadata() {
+            ensure!(
+                meta.is_dir() && root.join(&path).canonicalize()? == base.join(&path),
+                "unexpected skill directory link"
+            );
+        }
+    }
+    Command::Skill(Skill::Install {
+        component: Component::Cli,
+        dir: Some(root.join(dir).join("skills")),
+    })
+    .run()
 }
 
 #[cfg(target_os = "linux")]

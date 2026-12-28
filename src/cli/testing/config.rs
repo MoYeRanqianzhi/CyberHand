@@ -486,14 +486,26 @@ impl Options {
                 row.get("testDir").is_none()
             };
             row["respectGitIgnore"] = json!(respect);
-            let directory = root
-                .join(row["testDir"].as_str().unwrap_or("."))
-                .canonicalize()
-                .with_context(|| format!("missing testDir in {name}"))?;
-            ensure!(
-                directory.is_dir() && directory.starts_with(&root),
-                "testDir must be inside the configuration directory"
-            );
+            let directory = root.join(row["testDir"].as_str().unwrap_or("."));
+            let directory = if !directory.try_exists()? {
+                // An empty project can declare testDir before it has any
+                // files. Only publication of the chosen seed creates it.
+                let local = relative(
+                    directory
+                        .strip_prefix(&root)
+                        .context("testDir must be inside the configuration directory")?,
+                )?;
+                source::local(&root, &root, &local.to_string_lossy().replace('\\', "/"))?
+            } else {
+                let dir = directory
+                    .canonicalize()
+                    .with_context(|| format!("missing testDir in {name}"))?;
+                ensure!(
+                    dir.is_dir() && dir.starts_with(&root),
+                    "testDir must be inside the configuration directory"
+                );
+                dir
+            };
             let timeout = if args.debug.is_some() {
                 0
             } else {
