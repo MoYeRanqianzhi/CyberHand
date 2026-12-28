@@ -6,6 +6,7 @@ mod commands;
 mod input;
 mod network;
 mod operations;
+mod routing;
 mod selector;
 mod snapshot;
 mod state;

@@ -27,6 +27,7 @@ pub(super) struct State {
     pub error: Option<String>,
     pub journal: Journal,
     pub callbacks: super::callbacks::Callbacks,
+    pub routes: HashMap<String, crate::browser::route::Routes>,
     // Replies to events without a waiting host task. The reader sends
     // them before consuming the next message or any reused wire GUID.
     pub effects: Vec<(String, &'static str, Value)>,
@@ -220,6 +221,12 @@ impl State {
             self.views.remove(&id);
             if let Some(o) = self.objects.remove(&id) {
                 self.callbacks.disposed(&id, &o);
+                self.routes.remove(&id);
+                if o.kind == "Route" {
+                    for rules in self.routes.values_mut() {
+                        rules.retire(&o.id);
+                    }
+                }
                 if o.kind == "Request" {
                     self.transfers.remove(&o.order);
                 }
@@ -266,6 +273,7 @@ impl State {
             ("Browser", "close") => return Ok(false),
             ("BrowserContext", "dialog" | "dialogClosed") => self.prompt(guid, method, &p)?,
             ("BrowserContext" | "Page", "bindingCall") => self.binding(guid, &p)?,
+            ("BrowserContext" | "Page", "route") => self.intercept(guid, &p)?,
             ("BrowserContext", "request" | "response" | "requestFailed" | "requestFinished") => {
                 self.traffic(method, &p)?
             }

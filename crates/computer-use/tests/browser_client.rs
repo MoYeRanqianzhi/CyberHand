@@ -234,6 +234,53 @@ async fn network(browser: &mut cyberhand_computer_use::browser::PlaywrightBrowse
             result["result"].to_string().contains("hello remote"),
             "{result}"
         );
+        // Cancelling one run while a fetch is intercepted must release
+        // the transfer without removing the next run's rules.
+        let one = uuid::Uuid::new_v4();
+        let two = uuid::Uuid::new_v4();
+        let register = |owner: uuid::Uuid, pattern: &str| {
+            json!({"action":"route","pattern":pattern,
+            "handler":true,"_script":owner.to_string()})
+        };
+        browser.execute(register(one, "**/paused")).await?;
+        let next = browser.execute(register(two, "**/other")).await?;
+        let fetch = |owner: uuid::Uuid, path: &str| {
+            json!({"action":"eval","code":format!("fetch('/{path}').then(r=>r.text())"),
+            "_script":owner.to_string(),"_callbacks":true,"timeout":4000})
+        };
+        let parked = browser.execute(fetch(one, "paused")).await?;
+        let answer = |ticket: &serde_json::Value| {
+            json!({"action":"route-answer","_script":two.to_string(),
+            "ticket":ticket,"decision":"fulfill","options":{"body":"still active"}})
+        };
+        assert_eq!(parked["callback"]["kind"], "route");
+        assert!(
+            browser
+                .execute(answer(&parked["callback"]["ticket"]))
+                .await
+                .is_err()
+        );
+        browser.release(Some(one)).await;
+        let parked = browser.execute(fetch(two, "other")).await?;
+        assert_eq!(parked["callback"]["handler"], next["result"]["id"]);
+        let decision = answer(&parked["callback"]["ticket"]);
+        browser.execute(decision.clone()).await?;
+        assert!(browser.execute(decision).await.is_err());
+        let result = browser
+            .execute(
+                json!({"action":"resume-operation","_script":two.to_string(),
+            "continuation":parked["continuation"]}),
+            )
+            .await?;
+        assert_eq!(result["result"], "still active");
+        browser.release(Some(two)).await;
+        assert_eq!(
+            browser
+                .page(None)?
+                .evaluate("fetch('/paused').then(r=>r.status)")
+                .await?,
+            404
+        );
         Ok(())
     };
     tokio::select! { result=serve(listener)=>result, result=client=>result }

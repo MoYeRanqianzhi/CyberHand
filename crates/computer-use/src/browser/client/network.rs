@@ -33,7 +33,7 @@ pub(super) fn notice(method: &str, p: &Value) -> Value {
     }
 }
 
-fn headers(v: &Value) -> Value {
+pub(super) fn headers(v: &Value) -> Value {
     let mut fields = json!({});
     for row in v.as_array().into_iter().flatten() {
         if let (Some(key), Some(value)) = (row["name"].as_str(), row["value"].as_str()) {

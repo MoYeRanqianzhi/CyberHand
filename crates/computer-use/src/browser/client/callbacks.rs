@@ -189,6 +189,9 @@ impl State {
             d.owner = Some(run);
             return Ok(Some(json!({"kind":"dialog","tab":tab,"dialog":d.data})));
         }
+        if let Some(task) = self.next_route(run) {
+            return Ok(Some(task));
+        }
         let Some(index) = self
             .callbacks
             .calls
@@ -511,7 +514,7 @@ impl PlaywrightBrowser {
             .retain(|_, p| run.is_some_and(|id| p.run != id));
         let ending = |id: Uuid| run.is_none_or(|only| only == id);
         let actions = self.rpc.state(|s| {
-            let mut out = Vec::new();
+            let mut out = s.release_routes(run);
             s.callbacks.listeners.retain(|page, owners| {
                 owners.retain(|id| !ending(*id));
                 if owners.is_empty() {

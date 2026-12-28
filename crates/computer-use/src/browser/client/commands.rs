@@ -304,6 +304,9 @@ impl PlaywrightBrowser {
                     "selected":self.selected,"tabs":self.tabs(),"contexts":self.contexts(),"transport":"playwright"})
             }
             "realms" => self.rpc.state(|s| s.realms(&tab))?,
+            "route" | "unroute" | "route-list" | "route-from-har" | "route-answer" => {
+                self.routing(&tab, action, &p, limit).await?
+            }
             "dialog" | "dialog-accept" | "dialog-dismiss" | "binding-answer" | "expose-binding"
             | "add-init-script" | "remove-init-script" => {
                 self.callback_command(&tab, action, &p, limit).await?

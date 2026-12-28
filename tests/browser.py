@@ -4623,6 +4623,69 @@ def check_cdp(cli, root, origin):
     print("CDP discovery, profile, detach, preset restrictions and concurrent controller contexts passed.")
 
 
+def check_channel_routes(cli):
+    """Serve real navigations, fallback edits and simultaneous fetches."""
+    before=len(Page.visits)
+    posts=len(Page.posts)
+    result=cli("run-code","""async p=>{
+        p.setDefaultTimeout(6000)
+        const c=p.context(), out=[], calls=[]
+        const base=new URL(p.url()).origin
+        const doc=title=>({contentType:"text/html",body:"<title>"+title+"</title>"})
+        const wide=async (r,req)=>{
+            calls.push([req.isNavigationRequest(),r.request()===req])
+            await r.fulfill(doc("Context"))
+        }
+        await c.route("**/ch-doc",wide,{times:2})
+        await p.route("**/ch-doc",r=>r.fallback())
+        await p.route(/ch-doc$/,r=>r.fulfill(doc("Page")),{times:1})
+        const go=async page=>{
+            const response=await page.goto(base+"/ch-doc")
+            out.push([response.status(),await page.title()])
+        }
+        await go(p)
+        await go(p)
+        const other=await c.newPage()
+        await go(other)
+        await go(other)
+        await other.close()
+        await p.bringToFront()
+        await c.unroute("**/ch-doc",wide)
+        await p.route("**/ch-rewrite",async(r,req)=>{
+            out.push([req.method(),req.headers()["x-run"],req.url().endsWith("/echo"),Array.from(req.postDataBuffer())])
+            await r.continue()
+        })
+        await p.route("**/ch-rewrite",r=>r.fallback({url:base+"/echo",method:"PUT",
+            postData:new Uint8Array([255,0,7,6,5]),headers:{"X-Run":"remote"}}))
+        out.push(await p.evaluate(async()=>{
+            const r=await fetch("/ch-rewrite",{method:"POST",body:"abc"})
+            return [r.status,Array.from(new Uint8Array(await r.arrayBuffer()))]
+        }))
+        await p.route("**/ch-stop",r=>r.abort("connectionrefused"))
+        await p.route("**/ch-bin",r=>r.fulfill({body:new Uint8Array([1,0,255])}))
+        await p.route("**/ch-json/*",async(r,req)=>{
+            let invalid=false
+            try{await r.fulfill({status:900})}catch{invalid=true}
+            await r.fulfill({status:202,json:{n:req.url().split("/").pop(),invalid}})
+        })
+        out.push(await p.evaluate(()=>Promise.all([
+            fetch("/ch-stop").then(()=>false,()=>true),
+            fetch("/ch-bin").then(r=>r.arrayBuffer()).then(buf=>Array.from(new Uint8Array(buf))),
+            ...[1,2,3].map(n=>fetch("/ch-json/"+n).then(async r=>[r.status,await r.json()]))
+        ])))
+        await p.unrouteAll()
+        await p.goto(base+"/first")
+        return [calls,out]
+    }""")["result"]
+    body=[255,0,7,6,5]
+    assert result==[[[True,True]]*2,[[200,"Page"],[200,"Context"],[200,"Context"],[200,"Local only"],
+        ["PUT","remote",True,body],[201,body],[True,[1,0,255],
+        *[[202,{"n":str(i),"invalid":True}] for i in (1,2,3)]]]],result
+    assert [p for p in Page.visits[before:] if p.startswith("/ch-")]==["/ch-doc"],Page.visits[before:]
+    assert Page.posts[posts:]==["/echo"],Page.posts[posts:]
+    print("Connected navigation routes, context limits, fallback edits, concurrency and raw bytes passed.")
+
+
 def check_channel_callbacks(cli):
     """A parked operation can call into another page operation and resume once."""
     result=cli("run-code","""async p=>{
@@ -4699,6 +4762,7 @@ def check_clients(cli,root,origin,config):
         peer("title","--tab="+page["tab"],fail=True)
         check_channel_callbacks(peer)
         check_dialog_events(peer)
+        check_channel_routes(peer)
         peer("close")
         run('await ENGINE.connect({preset:"remote",headers:{foo:"bar"}})',fail=True)
         run('await ENGINE.connect({preset:"remote",wsEndpoint:"ws://127.0.0.1:1/other"})',fail=True)
@@ -4765,6 +4829,7 @@ def check_clients(cli,root,origin,config):
                 peer("tab-new",origin+"/first","--isolated-context=same")
                 check_channel_callbacks(peer)
                 check_dialog_events(peer)
+                check_channel_routes(peer)
                 peer("close")
             finally:
                 source.stdin.close()

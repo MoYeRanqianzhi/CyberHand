@@ -764,6 +764,18 @@ impl Routes {
         self.paused.iter().any(|p| p.run == run && !p.delivered)
     }
 
+    pub fn owns(&self, ticket: Uuid, run: Uuid) -> bool {
+        self.paused
+            .iter()
+            .any(|p| p.ticket == ticket && p.run == run)
+    }
+
+    // A channel may dispose a Route before a handler replies, for
+    // example when its frame detached. Never revive the old ticket.
+    pub fn retire(&mut self, id: &str) {
+        self.paused.retain(|p| p.request["requestId"] != id);
+    }
+
     pub fn take_channel(
         &mut self,
         run: Uuid,
@@ -851,7 +863,7 @@ impl Routes {
 
     // Validate the entire decision before consuming the ticket. A malformed
     // fulfillment can still be corrected or aborted by its owning handler.
-    fn answer(&mut self, session: &str, p: &Value) -> Result<(Value, Option<Effect>)> {
+    pub fn answer(&mut self, session: &str, p: &Value) -> Result<(Value, Option<Effect>)> {
         let run = super::callbacks::run_id(p)?;
         let ticket = Uuid::parse_str(text(p, "ticket")?)?;
         let at = self
@@ -995,6 +1007,9 @@ impl Routes {
                 return Ok((network, self.dispatch(session, &next, before)));
             }
         }
+        if decision == "fallback" && item.request["isFallback"] == true {
+            args["isFallback"] = json!(true);
+        }
         args["requestId"] = id;
         Ok((network, Some((session.into(), method, args))))
     }
@@ -1136,6 +1151,10 @@ impl Routes {
                 self.cors.insert(id.to_owned(), cors.clone());
             }
             rule.decision(p)
+        } else if p["isFallback"] == true {
+            // On a shared server a miss must let the next controller
+            // try its own rules. Explicit continue remains terminal.
+            ("Fetch.continueRequest", json!({"isFallback":true}))
         } else {
             ("Fetch.continueRequest", json!({}))
         };
@@ -1220,6 +1239,25 @@ impl Routes {
         self.credentials
             .as_ref()
             .or(self.inherited_credentials.as_ref())
+    }
+
+    pub fn list(&self) -> Value {
+        json!(self.rules.iter().map(|r| r.describe()).collect::<Vec<_>>())
+    }
+
+    // Only rules registered directly on this scope require a wire
+    // subscription. Inherited rules share their counters and are
+    // already subscribed on the enclosing context.
+    pub fn subscribed(&self, wide: bool) -> bool {
+        self.rules.iter().any(|r| r.wide == wide)
+    }
+
+    pub fn configure(&mut self, action: &str, p: &Value) -> Result<Value> {
+        let rule = matches!(action, "route" | "route-from-har")
+            .then(|| Rule::parse(p))
+            .transpose()?
+            .map(Arc::new);
+        self.change(action, p, rule, None)
     }
 
     fn change(
@@ -1340,12 +1378,7 @@ impl super::Browser {
                 let t = s
                     .targets
                     .iter_mut()
-                    .find(|t| {
-                        t.routes
-                            .paused
-                            .iter()
-                            .any(|q| q.ticket == ticket && q.run == run)
-                    })
+                    .find(|t| t.routes.owns(ticket, run))
                     .context("request was already handled or belongs to another run")?;
                 let (network, effect) = t.routes.answer(&t.session, p)?;
                 t.routes.record_hits(&t.session, &mut s.hars);
@@ -1393,13 +1426,7 @@ impl super::Browser {
                         .context("page closed")?
                         .routes
                 };
-                Ok(json!(
-                    routes
-                        .rules
-                        .iter()
-                        .map(|r| r.describe())
-                        .collect::<Vec<_>>()
-                ))
+                Ok(routes.list())
             });
         }
         let rule = (matches!(action, "route" | "route-from-har")
