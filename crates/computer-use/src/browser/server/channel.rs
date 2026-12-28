@@ -39,6 +39,7 @@ pub(super) struct Channel {
     pub run: Uuid,
     pub objects: HashMap<String, Object>,
     pub(super) private: HashSet<String>,
+    pub(super) reusable: Option<super::reuse::Reusable>,
     subscriptions: HashSet<(String, String)>,
     pub(super) requests: api::Store,
     pub(super) streams: super::artifact::Streams,
@@ -67,6 +68,7 @@ type Pending = FuturesUnordered<BoxFuture<'static, Done>>;
 struct Active {
     handle: AbortHandle,
     reason: Arc<OnceLock<String>>,
+    context: String,
 }
 
 impl Channel {
@@ -82,6 +84,7 @@ impl Channel {
             run: Uuid::new_v4(),
             objects: HashMap::new(),
             private: HashSet::new(),
+            reusable: None,
             subscriptions: HashSet::new(),
             requests: api::Store::default(),
             streams: Default::default(),
@@ -145,6 +148,43 @@ impl Channel {
         }
     }
 
+    async fn finish_command(
+        &mut self,
+        done: Done,
+        active: &mut HashMap<Value, Active>,
+    ) -> Result<()> {
+        active.remove(&done.id);
+        self.events().await?;
+        let value = done
+            .result
+            .and_then(|result| self.complete(&done.guid, &done.method, result));
+        self.reply(done.id, value);
+        Ok(())
+    }
+
+    // Abort and drop each old operation before a new generation can
+    // acquire the native partition. Polling only the cancelled futures
+    // could leave a finished command from another context unacknowledged.
+    async fn stop_reused(
+        &mut self,
+        active: &mut HashMap<Value, Active>,
+        pending: &mut Pending,
+        reason: &str,
+    ) -> Result<()> {
+        let Some(name) = self.reusable_name().map(String::from) else {
+            return Ok(());
+        };
+        for job in active.values().filter(|job| job.context == name) {
+            let _ = job.reason.set(reason.chars().take(1024).collect());
+            job.handle.abort()
+        }
+        while active.values().any(|job| job.context == name) {
+            let done = pending.next().await.context("missing context operation")?;
+            self.finish_command(done, active).await?;
+        }
+        Ok(())
+    }
+
     async fn interact(
         &mut self,
         stream: &mut impl Transport,
@@ -171,10 +211,7 @@ impl Channel {
                 _=wire.wait(|s|(s.journal.advanced(cursor) || s.calls.waiting(self.run) ||
                     s.targets.iter().any(|t|t.routes.waiting(self.run))).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
                 Some(done)=pending.next(),if !pending.is_empty()=>{
-                    active.remove(&done.id);
-                    self.events().await?;
-                    let value=done.result.and_then(|result|self.complete(&done.guid,&done.method,result));
-                    self.reply(done.id,value);
+                    self.finish_command(done,&mut active).await?;
                 },
                 incoming=async{
                     if self.objects.is_empty(){timeout(Duration::from_secs(5),stream.receive()).await?}else{stream.receive().await}
@@ -201,6 +238,11 @@ impl Channel {
                     if let Some(ms)=request["metadata"]["timeout"].as_f64(){
                         params["timeout"]=json!(if ms>0.{ms.ceil().clamp(1.,300000.) as u64}else{300000});
                     }
+                    if matches!(method,"disconnectFromReusedContext"|"newContextForReuse") &&
+                        self.objects.get(guid).is_some_and(|o|o.kind=="Browser"){
+                        let reason=params["reason"].as_str().unwrap_or("Context reused");
+                        Box::pin(self.stop_reused(&mut active,&mut pending,reason)).await?;
+                    }
                     if active.len()>=64 || self.objects.len()>8192 {
                         self.reply(id,Err(anyhow::anyhow!("browser connection has too many pending operations or objects")));
                         continue
@@ -211,7 +253,8 @@ impl Channel {
                         Ok(command)=>{
                             let (handle,registration)=AbortHandle::new_pair();
                             let reason=Arc::new(OnceLock::new());
-                            active.insert(id.clone(),Active{handle,reason:reason.clone()});
+                            let context=self.objects.get(guid).map(|o|o.scope.context.clone()).unwrap_or_default();
+                            active.insert(id.clone(),Active{handle,reason:reason.clone(),context});
                             let guid=guid.to_owned();
                             let method=method.to_owned();
                             pending.push(Box::pin(async move{
@@ -486,12 +529,17 @@ impl Channel {
         Ok(guid)
     }
 
-    async fn new_context(&mut self, parent: &str, params: &Value) -> Result<Value> {
+    pub(super) async fn new_context(
+        &mut self,
+        parent: &str,
+        params: &Value,
+        existing: Option<String>,
+        restore_tab: bool,
+    ) -> Result<Value> {
         ensure!(
-            self.private.len() < 32,
+            existing.is_some() || self.private.len() < 32,
             "too many contexts on this connection"
         );
-        let name = Uuid::new_v4().to_string();
         let proxy = params
             .get("proxy")
             .cloned()
@@ -527,19 +575,52 @@ impl Channel {
         if let Some(headers) = params.get("extraHTTPHeaders") {
             settings["extraHTTPHeaders"] = operations::headers(headers)?;
         }
-        Box::pin(self.browser.new_context_with_proxy(&name, proxy)).await?;
-        self.private.insert(name.clone());
-        if let Err(e) = Box::pin(self.browser.configure_context(Some(&name), &settings, true)).await
-        {
-            if Box::pin(self.browser.close_context(&name)).await.is_ok() {
-                self.private.remove(&name);
+        let name = if let Some(previous) = existing {
+            previous
+        } else {
+            let name = Uuid::new_v4().to_string();
+            Box::pin(self.browser.new_context_with_proxy(&name, proxy)).await?;
+            self.private.insert(name.clone());
+            name
+        };
+        let configured = async {
+            Box::pin(self.browser.configure_context(Some(&name), &settings, true)).await?;
+            if restore_tab {
+                let id = Box::pin(self.browser.new_page(Some(&name))).await?;
+                Ok::<_, anyhow::Error>(Some(
+                    self.browser
+                        .tabs()
+                        .into_iter()
+                        .find(|t| t.id == id)
+                        .context("replacement page closed")?,
+                ))
+            } else {
+                Ok(None)
             }
-            return Err(e);
         }
+        .await;
+        let tab = match configured {
+            Ok(tab) => tab,
+            Err(e) => {
+                // Configuration can partially mutate a previously
+                // parked partition. It is no longer a reuse candidate,
+                // even when closing it fails and teardown must retry.
+                if self.reusable_name() == Some(&name) {
+                    self.reusable = None;
+                }
+                if Box::pin(self.browser.close_context(&name)).await.is_ok() {
+                    self.private.remove(&name);
+                }
+                return Err(e);
+            }
+        };
         let ctx = self.publish_context(parent, &name, options);
+        if let Some(tab) = tab {
+            self.publish_page(&tab)?;
+        }
         Ok(json!({"context":reference(&ctx)}))
     }
-    fn close_pages(&mut self, name: &str) {
+    pub(super) fn close_pages(&mut self, name: &str) {
         let pages: Vec<_> = self
             .objects
             .iter()
@@ -567,8 +648,13 @@ impl Channel {
                 self.closing = true;
                 json!({})
             }
-            ("Browser", "newContext" | "newContextForReuse") => {
-                Box::pin(self.new_context(guid, params)).await?
+            ("Browser", "newContext") => {
+                Box::pin(self.new_context(guid, params, None, false)).await?
+            }
+            ("Browser", "newContextForReuse") => Box::pin(self.checkout(guid, params)).await?,
+            ("Browser", "disconnectFromReusedContext") => {
+                Box::pin(self.disconnect_reusable(false)).await?;
+                Value::Null
             }
             ("Frame", "expect") => return super::expect::prepare(self, &object, params),
             ("Playwright", "newRequest") => self.new_request(guid, params)?,
@@ -611,6 +697,9 @@ impl Channel {
                     "only the owner can close a published context"
                 );
                 Box::pin(self.browser.close_context(&scope.context)).await?;
+                if self.reusable_name() == Some(scope.context.as_str()) {
+                    self.reusable = None;
+                }
                 self.private.remove(&scope.context);
                 self.close_pages(&scope.context);
                 self.emit(guid, "close", json!({}));

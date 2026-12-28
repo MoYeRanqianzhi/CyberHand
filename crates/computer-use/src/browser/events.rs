@@ -399,6 +399,22 @@ impl State {
                 let removed = t.frame_event(method, p);
                 if method == "Page.frameNavigated" {
                     t.webmcp.forget(&p["frame"]["id"]);
+                    // This includes local child frames and Chromium's
+                    // separate iframe targets. Keep the marker after
+                    // detach, even if no child frame remains at reset.
+                    if !t.storage_document
+                        && self.guest_contexts.contains(&t.info.context)
+                        && (t.info.kind == "iframe"
+                            || p["frame"]["parentId"].is_string()
+                            || p["frame"]["url"]
+                                .as_str()
+                                .is_some_and(|url| url.starts_with("file:")))
+                    {
+                        self.defaults
+                            .entry(t.info.context.clone())
+                            .or_default()
+                            .partitioned_storage = true;
+                    }
                 }
                 if method == "Page.frameDetached" {
                     t.webmcp.forget(&p["frameId"]);

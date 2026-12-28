@@ -119,7 +119,14 @@ impl Channel {
     fn event(&mut self, event: BrowserEvent) -> Result<()> {
         let tab = &event.tab;
         if event.event == "page" {
-            if let Some(info) = self.browser.tabs().iter().find(|t| t.id == *tab) {
+            // A late attachment can refer to a context between two
+            // checkouts. Never publish it into the next object table.
+            if let Some(info) = self.browser.tabs().iter().find(|t| t.id == *tab)
+                && self
+                    .browser
+                    .context_name(tab)
+                    .is_some_and(|name| self.context(name).is_ok())
+            {
                 self.publish_page(info)?;
             }
             return Ok(());

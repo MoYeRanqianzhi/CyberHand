@@ -199,6 +199,29 @@ impl Browser {
         Ok(())
     }
 
+    // A reused partition has no application pages. Use the same private
+    // storage document as state import, but also retire workers and
+    // cached resources outside the storage-state file format.
+    pub(super) async fn reset_storage(&self, name: &str) -> Result<()> {
+        let context = self.context_id(Some(name))?;
+        {
+            let (_guard, page) = self.storage_document(&context, None).await?;
+            page.restore(&json!(StorageState::default()), true, true)
+                .await?;
+        }
+        // A context viewport update also resizes any storage documents.
+        // Juggler may wait forever for a closing renderer to resize.
+        // Park only after all their detach events have been delivered.
+        self.wire
+            .wait(|s| {
+                (!s.targets
+                    .iter()
+                    .any(|t| t.storage_document && t.info.context == context))
+                .then_some(())
+            })
+            .await
+    }
+
     async fn storage_document(
         &self,
         context: &str,
@@ -675,10 +698,19 @@ impl Page<'_> {
     // Inspectors without Storage.clearDataForOrigin can still clear
     // these stores in the isolated world of this exact origin. Keep the
     // browser's other contexts, service workers and permissions intact.
-    async fn clear_origin(&self, origin: &str) -> Result<()> {
+    async fn clear_origin(&self, origin: &str, reuse: bool) -> Result<()> {
         let params = json!({"executionContextId":self.world(false).await?,"returnByValue":true,"awaitPromise":true,
-            "functionDeclaration":r#"async (origin,files)=>{
+            "functionDeclaration":r#"async (origin,files,reuse)=>{
                 if (location.origin!==origin) throw Error("Storage origin changed")
+                if(reuse){
+                    if(navigator.serviceWorker){
+                        for(const registration of await navigator.serviceWorker.getRegistrations())
+                            await registration.unregister()
+                    }
+                    if(globalThis.caches){
+                        for(const name of await caches.keys())await caches.delete(name)
+                    }
+                }
                 for(const {name} of await indexedDB.databases()){
                     await new Promise((ok,no)=>{
                         const drop=indexedDB.deleteDatabase(name)
@@ -698,12 +730,12 @@ impl Page<'_> {
                 }
                 localStorage.clear()
                 sessionStorage.clear()
-            }"#,"arguments":[{"value":origin},{"value":self.origin_files_available()?}]});
+            }"#,"arguments":[{"value":origin},{"value":self.origin_files_available()?},{"value":reuse}]});
         super::value(self.call("Runtime.callFunctionOn", params).await?)?;
         Ok(())
     }
 
-    async fn restore(&self, state: &Value, replace: bool) -> Result<()> {
+    async fn restore(&self, state: &Value, replace: bool, reuse: bool) -> Result<()> {
         ensure!(
             self.browser.extension.is_none(),
             "cannot import profile state through an extension"
@@ -759,19 +791,19 @@ impl Page<'_> {
             for origin in &visited {
                 if self.browser.inspector() {
                     if let Some(page) = pages.get(origin) {
-                        page.clear_origin(origin).await?;
+                        page.clear_origin(origin, reuse).await?;
                     } else {
                         let (_doc, page) = self
                             .browser
                             .storage_document(&context, Some(origin))
                             .await?;
-                        page.clear_origin(origin).await?;
+                        page.clear_origin(origin, reuse).await?;
                     }
                 } else {
                     self.call(
                         "Storage.clearDataForOrigin",
                         json!({"origin":origin,
-                        "storageTypes":"local_storage,indexeddb,file_systems"}),
+                        "storageTypes":if reuse{"all"}else{"local_storage,indexeddb,file_systems"}}),
                     )
                     .await?;
                 }
@@ -927,7 +959,7 @@ impl Page<'_> {
                 return store.call(op, key, value).await;
             }
             "state-save" => return Box::pin(self.state(p)).await,
-            "state-load" => Box::pin(self.restore(&p["state"], p["merge"] != true)).await?,
+            "state-load" => Box::pin(self.restore(&p["state"], p["merge"] != true, false)).await?,
             "viewport" => return self
                 .evaluate(
                     "({width:innerWidth,height:innerHeight,deviceScaleFactor:devicePixelRatio})",

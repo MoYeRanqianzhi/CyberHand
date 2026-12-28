@@ -130,6 +130,94 @@ async fn uploads_are_complete_and_owned_by_one_context() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires CH_TEST_BROWSER, CH_TEST_FIREFOX or CH_TEST_WEBKIT"]
+async fn reusable_partitions_keep_native_identity_and_retire_wire_objects() -> Result<()> {
+    for (engine, key) in [
+        (crate::browser::Engine::Chromium, "CH_TEST_BROWSER"),
+        (crate::browser::Engine::Firefox, "CH_TEST_FIREFOX"),
+        (crate::browser::Engine::WebKit, "CH_TEST_WEBKIT"),
+    ] {
+        if let Some(exe) = std::env::var_os(key) {
+            check_partition(Launch {
+                browser: engine,
+                executable: Some(exe.into()),
+                ..Default::default()
+            })
+            .await
+            .with_context(|| format!("{} reuse", engine.family()))?;
+        }
+    }
+    Ok(())
+}
+async fn check_partition(launch: Launch) -> Result<()> {
+    let mut owner = Browser::launch(launch).await?;
+    let url = owner.bind_isolated(ServerOptions::default()).await?;
+    let (mut peer, browser, _, sibling) = new_page(&url).await.context("new sibling")?;
+    let before = owner.wire.state(|s| s.guest_contexts.clone());
+    let options = json!({"viewport":{"width":640,"height":480},"locale":"en-US"});
+    send(&mut peer, &browser, "newContextForReuse", options).await?;
+    let original = reply(&mut peer).await.context("create first partition")?["context"]["guid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send(&mut peer, &original, "newPage", json!({})).await?;
+    let page = reply(&mut peer).await.context("first page")?["page"]["guid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let native = owner.wire.state(|s| s.guest_contexts.clone());
+    assert_eq!(native.len(), before.len() + 1);
+    send(
+        &mut peer,
+        &browser,
+        "disconnectFromReusedContext",
+        json!({"reason":"done"}),
+    )
+    .await?;
+    reply(&mut peer).await.context("first reset")?;
+    assert_eq!(
+        owner.wire.state(|s| s.guest_contexts.clone()),
+        native,
+        "reset discarded partition"
+    );
+    send(
+        &mut peer,
+        &browser,
+        "newContextForReuse",
+        json!({"viewport":{"width":800,"height":600},"selectorEngines":[]}),
+    )
+    .await?;
+    let next = reply(&mut peer).await.context("checkout with viewport")?["context"]["guid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(original, next);
+    assert_eq!(owner.wire.state(|s| s.guest_contexts.clone()), native);
+    for id in [&page, &original] {
+        send(&mut peer, id, "close", json!({})).await?;
+        assert!(reply(&mut peer).await.is_err());
+    }
+    // Incompatible options must allocate another native storage partition.
+    send(
+        &mut peer,
+        &browser,
+        "newContextForReuse",
+        json!({"locale":"de-DE"}),
+    )
+    .await?;
+    reply(&mut peer).await.context("incompatible checkout")?;
+    let replacement = owner.wire.state(|s| s.guest_contexts.clone());
+    assert_eq!(replacement.len(), native.len());
+    assert_ne!(replacement, native);
+    assert!(before.is_subset(&replacement));
+    send(&mut peer, &sibling, "title", json!({})).await?;
+    assert_eq!(reply(&mut peer).await?["value"], "");
+    owner.unbind().await?;
+    assert!(owner.wire.state(|s| s.guest_contexts.is_empty()));
+    owner.close().await
+}
+
+#[tokio::test]
 #[ignore = "needs an installed Chromium browser"]
 async fn private_peers_never_publish_targets_to_siblings_or_host() -> Result<()> {
     let mut owner = Browser::launch(Launch {

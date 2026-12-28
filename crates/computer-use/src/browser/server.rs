@@ -10,6 +10,7 @@ mod events;
 pub(super) mod expect;
 mod network;
 mod operations;
+mod reuse;
 mod route;
 mod selector;
 pub(super) mod serialized;

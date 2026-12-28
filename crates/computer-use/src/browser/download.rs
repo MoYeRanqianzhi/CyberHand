@@ -187,6 +187,10 @@ impl State {
         vec![]
     }
 
+    pub fn owns_downloads(&self, context: &str) -> bool {
+        self.downloads.iter().any(|row| row.context == context)
+    }
+
     pub fn forget_downloads(&mut self, context: &str) {
         self.denied_downloads.remove(context);
         self.downloads.retain(|row| row.context != context)

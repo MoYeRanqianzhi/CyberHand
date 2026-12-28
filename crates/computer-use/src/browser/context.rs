@@ -16,6 +16,10 @@ pub(super) struct Defaults {
     // A site can leave data behind after all its tabs close. Track only
     // committed top-level origins, independently for each context.
     pub origins: BTreeSet<String>,
+    // A subframe can write to a partition keyed by both its own origin
+    // and the embedding site. Top-level storage export intentionally
+    // omits these keys, so resetting it cannot establish a clean slate.
+    pub partitioned_storage: bool,
     pub pending_sessions: BTreeMap<String, Value>,
     pub grants: BTreeMap<String, BTreeSet<&'static str>>,
     commands: BTreeMap<&'static str, Value>,

@@ -619,6 +619,117 @@ async function assertions(page){
     assert.equal(await save.textContent(),'Pay')
 }
 
+// A disconnected client loses its handles, but a compatible checkout
+// preserves the presence of a single tab. Exercise the old partition
+// through real storage APIs, independently of the server's snapshot.
+async function reuse(first,second){
+    const server=http.createServer((req,res)=>{
+        res.setHeader('Content-Type','text/html')
+        res.end('<title>Fixture</title>')
+    })
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    const origin='http://127.0.0.1:'+server.address().port
+    const sibling=await first.newPage()
+    const foreign=await second.newPage()
+    try{
+        const ctx=await first._newContextForReuse({viewport:{width:620,height:420},userAgent:'one'})
+        const page=await ctx.newPage()
+        await ctx.newPage()
+        await ctx.addInitScript(()=>window.oldScript=true)
+        await ctx.exposeBinding('oldBinding',()=>42)
+        await Promise.all([page.goto(origin),sibling.goto(origin),foreign.goto(origin)])
+        for(const p of [sibling,foreign])
+            await p.evaluate(()=>{localStorage.kept='yes';document.cookie='kept=yes'})
+        assert.equal(await page.evaluate(()=>window.oldScript&&window.oldBinding()),42)
+        await page.evaluate(async()=>{
+            localStorage.stale='1'
+            sessionStorage.stale='2'
+            document.cookie='oldCookie=3'
+            await new Promise((ok,no)=>{
+                const open=indexedDB.open('oldDB',1)
+                open.onupgradeneeded=()=>open.result.createObjectStore('store')
+                open.onsuccess=()=>{open.result.close();ok()}
+                open.onerror=()=>no(open.error)
+            })
+        })
+        const old=await page.evaluateHandle(()=>({a:1}))
+        const pending=page.locator('#absent').click({timeout:20000}).then(()=>false,()=>true)
+        const other=sibling.locator('#later').textContent({timeout:20000})
+        await page.title()
+        await first._disconnectFromReusedContext('test boundary')
+        assert.equal(await pending,true)
+        assert.equal(page.isClosed(),true)
+        await sibling.setContent('<span id=later>unaffected</span>')
+        assert.equal(await other,'unaffected')
+        const next=await first._newContextForReuse({viewport:{width:720,height:500},userAgent:'two'})
+        assert.equal(next.pages().length,1)
+        const [clean]=next.pages()
+        assert.equal(clean.url(),'about:blank')
+        assert.notEqual(clean,page)
+        await assert.rejects(old.jsonValue())
+        await clean.goto(origin)
+        assert.deepEqual(await clean.evaluate(async()=>[
+            innerWidth,navigator.userAgent,localStorage.length,sessionStorage.length,
+            document.cookie,(await indexedDB.databases()).map(d=>d.name),
+            typeof window.oldBinding,typeof window.oldScript
+        ]),[720,'two',0,0,'',[],'undefined','undefined'])
+        for(const p of [sibling,foreign])
+            assert.deepEqual(await p.evaluate(()=>[localStorage.kept,document.cookie]),['yes','kept=yes'])
+        if(mode!=='official'){
+            // Reset even settings installed after creation. Do not
+            // allow pending input, callbacks or a clock to reach a new
+            // checkout on this connection.
+            await next.clock.setFixedTime(new Date('2010-01-02T00:00:00Z'))
+            await next.grantPermissions(['geolocation'],{origin})
+            await next.setGeolocation({latitude:1,longitude:2})
+            await next.route('**/blocked',route=>route.fulfill({body:'old'}))
+            await clean.keyboard.down('Shift')
+            await next.setOffline(true)
+            await first._disconnectFromReusedContext('updated settings')
+            const reset=await first._newContextForReuse()
+            const [blank]=reset.pages()
+            await blank.goto(origin+'/blocked',{timeout:10000})
+            assert.equal(await blank.title(),'Fixture')
+            assert.equal(await blank.evaluate(()=>new Date().getUTCFullYear()!==2010),true)
+            assert.equal(await blank.evaluate(()=>navigator.onLine),true)
+            assert.notEqual(await blank.evaluate(()=>navigator.userAgent),'two')
+            await blank.evaluate(()=>window.onkeydown=event=>window.shift=event.shiftKey)
+            await blank.keyboard.press('a')
+            assert.equal(await blank.evaluate(()=>window.shift),false)
+            const child=http.createServer((req,res)=>{
+                res.setHeader('Content-Type','text/html')
+                res.end('<title>Child</title>')
+            })
+            child.listen(0,'127.0.0.1')
+            await once(child,'listening')
+            try{
+                const url='http://127.0.0.1:'+child.address().port+'/'
+                await blank.setContent('<iframe src="'+url+'"></iframe>')
+                await blank.frames()[1].evaluate(()=>localStorage.left='first')
+                await blank.evaluate(()=>document.querySelector('iframe').remove())
+                await first._disconnectFromReusedContext('detached child')
+                const fresh=await first._newContextForReuse()
+                const [tab]=fresh.pages()
+                await tab.goto(origin)
+                await tab.setContent('<iframe src="'+url+'"></iframe>')
+                assert.equal(await tab.frames()[1].evaluate(()=>localStorage.left),undefined)
+            }finally{
+                child.close()
+                child.closeAllConnections()
+            }
+        }
+        await first._disconnectFromReusedContext('change config')
+        const replaced=await first._newContextForReuse({locale:'de-DE'})
+        assert.deepEqual(replaced.pages(),[])
+        await replaced.close()
+    }finally{
+        await sibling.close()
+        await foreign.close()
+        server.close()
+        server.closeAllConnections()
+    }
+}
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -630,6 +741,12 @@ async function test(){
         return
     }
     const second = await connect()
+    if(mode==='reuse'){
+        await reuse(first,second)
+        await first.close()
+        await second.close()
+        return
+    }
     const {selectors}=require(process.env.CH_TEST_PLAYWRIGHT_CORE)
     await selectors.register('by-key',()=>({
         queryAll(root,key){return Array.from(root.querySelectorAll('[data-key]')).filter(e=>e.dataset.key===key)}
