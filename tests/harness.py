@@ -759,7 +759,8 @@ def exercise_pipeline(control, pending, pid):
         before_mib=before["rss_mib"], after_mib=after["rss_mib"])
 
 
-def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, expect_reuse):
+def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, expect_reuse,
+             cold_commands):
     root = Path(env["CYBERHAND_HOME"])
     settings = root / "app.jsonc"
     # No enabled flag means no connections, even across a restart.
@@ -873,6 +874,50 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         assert proc.wait(timeout=12) == 0
 
     assert not control("status", error="not_running")["running"]
+    if cold_commands:
+        # A warm shader cache can conceal a second driver compilation
+        # when opening the first popup. Keep the input connection warm
+        # while giving each new process its own empty graphics cache.
+        launches, slashes, cpu = [], [], []
+        for index in range(samples):
+            with tempfile.TemporaryDirectory(prefix="harness-cache-") as cache:
+                env = dict(env, XDG_CACHE_HOME=cache, MESA_SHADER_CACHE_DIR=cache)
+                start = time.perf_counter_ns()
+                proc = launch()
+                try:
+                    until(focused, "cold editor did not acquire focus", 30)
+                    launches.append((time.perf_counter_ns() - start) / 1e6)
+                    time.sleep(.2)
+                    if not index and idle:
+                        log(phase="visible_editor")
+                        observe_idle(proc.pid, idle, connected=False)
+                    before = resources(proc.pid)
+                    start = time.perf_counter_ns()
+                    gesture("press", "/")
+                    until(lambda: desk.commands(proc.pid, 432), "cold slash did not map",
+                          interval=.0004)
+                    slashes.append((time.perf_counter_ns() - start) / 1e6)
+                    cpu.append(resources(proc.pid)["cpu_ms"] - before["cpu_ms"])
+                    if not index and idle:
+                        time.sleep(.2)
+                        log(phase="visible_commands")
+                        observe_idle(proc.pid, idle, connected=False)
+                    gesture("press", "esc")
+                    until(lambda: not desk.commands(proc.pid, 432), "cold menu stayed visible")
+                    close()
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=10)
+
+        def distribution(values):
+            return dict(p50=round(statistics.median(values), 3),
+                        p95=round(sorted(values)[math.ceil(.95 * len(values)) - 1], 3),
+                        maximum=round(max(values), 3))
+
+        log(samples=samples, cold_focus_ms=distribution(launches),
+            first_slash_ms=distribution(slashes), first_slash_cpu_ms=distribution(cpu))
+        return
     start = time.perf_counter_ns()
     proc = launch()
     if isinstance(desk, Windows):
@@ -2289,6 +2334,8 @@ def main():
     parser.add_argument("--idle", type=float, default=5)
     parser.add_argument("--expect-reuse", action="store_true",
                         help="require a stable picker window ID while filtering on Xvfb")
+    parser.add_argument("--cold-commands", action="store_true",
+                        help="only measure fresh Xvfb launches and the first slash in each")
     parser.add_argument("--virtual-mic", action="store_true",
                         help="exercise a private PulseAudio source named cyberhand_test_mic on Xvfb")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -2297,6 +2344,8 @@ def main():
     args = parser.parse_args()
     if args.expect_reuse and not args.xvfb:
         parser.error("--expect-reuse requires --xvfb")
+    if args.cold_commands and (not args.xvfb or args.expect_reuse or args.virtual_mic):
+        parser.error("--cold-commands requires --xvfb without --expect-reuse or --virtual-mic")
     if not __debug__ or args.samples < 1 or not math.isfinite(args.idle) or args.idle < 0:
         parser.error("enable assertions, use positive samples and a non-negative idle interval")
     if args.virtual_mic and (not args.xvfb or os.getenv("PULSE_SOURCE") != "cyberhand_test_mic"
@@ -2327,7 +2376,8 @@ def main():
             driver = environment(home)
             with service(cli, driver), connection(cli, driver) as send, ExitStack() as cleanup:
                 exercise(args.app.resolve(strict=True), env, server, desk, send,
-                         args.samples, args.idle, cleanup, args.virtual_mic, args.expect_reuse)
+                         args.samples, args.idle, cleanup, args.virtual_mic, args.expect_reuse,
+                         args.cold_commands)
         finally:
             server.shutdown()
             worker.join()
