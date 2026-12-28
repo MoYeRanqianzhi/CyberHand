@@ -1,15 +1,15 @@
 ---
 name: promo-video
-description: 查找 CyberHand 两部早期宣传片的制作工程或当时导出的成片时读取
+description: 查找或推送 CyberHand 宣传片制作工程时读取
 metadata:
   type: reference
-  scope: 《一笔山河》和《给 AI 一双手》的历史归档
+  scope: 《一笔山河》和《给 AI 一双手》的制作分支
   status: active
   last_verified: 2026-12-28
 ---
 
-两部早期宣传片在独立仓库 [CyberHand-Films](https://github.com/MoYeRanqianzhi/CyberHand-Films) 留档。`promo-video` 保存《一笔山河》的工程，`promo-film` 保存《给 AI 一双手》的工程。查找当时的画面和声音请取 Release 附件。后者的工程还包含导出后的镜头修正。
+两个制作分支都属于 `MoYeRanqianzhi/CyberHand`，各有独立的提交历史。`promo-video` 保存《一笔山河》的工程，`promo-film` 保存《给 AI 一双手》的工程。分支中保留封面和制作素材，导出的 MP4 不进 Git。
 
-**Evidence:** 2026-12-28 用户要求从 Git 历史移除成片，仅作历史记录。已核对两条远端分支和 [《一笔山河》](https://github.com/MoYeRanqianzhi/CyberHand-Films/releases/tag/v2026.12.20)、[《给 AI 一双手》](https://github.com/MoYeRanqianzhi/CyberHand-Films/releases/tag/v2026.12.24) 共六个附件的 SHA-256。
+**Evidence:** 2026-12-28 用户明确要求在同一仓库推送。已用 `git ls-remote` 核对 [promo-video](https://github.com/MoYeRanqianzhi/CyberHand/tree/promo-video) 和 [promo-film](https://github.com/MoYeRanqianzhi/CyberHand/tree/promo-film)，并用 `git rev-list --objects` 确认两条分支的历史均无 MP4。
 
-**Recheck when:** 归档仓库迁移、分支改名或附件被替换时。
+**Recheck when:** 分支改名、迁移或成片存放方式改变时。
