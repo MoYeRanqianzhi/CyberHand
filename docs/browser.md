@@ -1019,7 +1019,7 @@ MCP 对应 `browser_har_start`、`browser_har_stop`、`browser_har_save` 和 `br
 
 ### 追踪和离线查看
 
-在同一个浏览器上下文中开始和停止追踪。CLI 和 MCP 默认在操作前后截屏、采集 DOM 结构并记录网络活动。用 `--aria-snapshots` 增加无障碍树，`--screen-snapshots` 将截图明确标记到相应操作的前后阶段。解压 ZIP 后直接打开其中的 `index.html`，可按操作筛选，查看截图、结构、失败原因、请求和控制台消息。
+在同一个浏览器上下文中开始和停止追踪。CLI 和 MCP 默认在操作前后截屏、采集 DOM 结构并记录网络活动。开启快照时，点击、填表和键盘输入还有一个 `action` 阶段，记录实际发送输入前的页面状态。指针操作同时记录命中点。用 `--aria-snapshots` 增加无障碍树，`--screen-snapshots` 将截图明确标记到相应操作的前后阶段。解压 ZIP 后直接打开其中的 `index.html`，可按操作筛选，查看截图、结构、失败原因、请求和控制台消息。
 
 用 `ch trace` 离线查阅 CyberHand 和 Playwright 的 ZIP，或直接检查实时追踪目录中的 `.trace` 文件。选中的文件仅对当前工作目录和控制者生效。通过 `--controller NAME` 区分不同的调用者，用 `--trace FILE` 临时读取另一个文件。筛选后保留原编号。列表命令加 `--json` 可直接得到数组。
 

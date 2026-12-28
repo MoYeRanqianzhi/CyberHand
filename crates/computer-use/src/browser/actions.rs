@@ -96,7 +96,7 @@ impl Browser {
         if let Some(action) = &trace {
             Box::pin(action.capture(self, "before")).await;
         }
-        let result = Box::pin(self.dispatch(request)).await;
+        let result = Box::pin(self.dispatch(request, trace.as_ref())).await;
         if let Some(action) = trace {
             Box::pin(action.finish(self, &result)).await;
         }
@@ -109,16 +109,20 @@ impl Browser {
         result
     }
 
-    async fn dispatch(&mut self, request: Value) -> Result<Value> {
+    async fn dispatch(
+        &mut self,
+        request: Value,
+        trace: Option<&super::trace::Action>,
+    ) -> Result<Value> {
         if request["action"] != "handle-wait" || request.get("target").is_none() {
-            return Box::pin(self.dispatch_once(request)).await;
+            return Box::pin(self.dispatch_once(request, trace)).await;
         }
         // A locator predicate is a wait on a selector, not a particular
         // node. Resolve its frame chain and execution world afresh on
         // every attempt, with a single budget for all renderer calls.
         timeout(duration(&request), async {
             loop {
-                match Box::pin(self.dispatch_once(request.clone())).await {
+                match Box::pin(self.dispatch_once(request.clone(), trace)).await {
                     Ok(mut row) if row["result"] == true => {
                         row["result"] = Value::Null;
                         return Ok(row);
@@ -141,7 +145,11 @@ impl Browser {
         .context("locator.waitForFunction timed out")?
     }
 
-    async fn dispatch_once(&mut self, mut request: Value) -> Result<Value> {
+    async fn dispatch_once(
+        &mut self,
+        mut request: Value,
+        trace: Option<&super::trace::Action>,
+    ) -> Result<Value> {
         let action = text(&request, "action")?.to_owned();
         let realms = request["_realms"] == true;
         let selected = request
@@ -377,7 +385,7 @@ impl Browser {
                 // protocol calls and waits. Keeping a small cleanup margin
                 // lets the more specific locator timeout reach the caller.
                 let limit = duration(&request) + Duration::from_millis(100);
-                timeout(limit, Box::pin(page.perform(&action, &mut request)))
+                timeout(limit, Box::pin(page.perform(&action, &mut request, trace)))
                     .await
                     .with_context(|| {
                         format!("{action} timed out. Inspect the page before repeating it")
@@ -420,7 +428,12 @@ impl Browser {
 }
 
 impl Page<'_> {
-    async fn perform(&self, action: &str, p: &mut Value) -> Result<Value> {
+    async fn perform(
+        &self,
+        action: &str,
+        p: &mut Value,
+        trace: Option<&super::trace::Action>,
+    ) -> Result<Value> {
         let until = p["waitUntil"].as_str().unwrap_or("load");
         let has_target = p
             .get("target")
@@ -428,10 +441,11 @@ impl Page<'_> {
             .or_else(|| p.get("selector"))
             .is_some();
         let delay = p["delay"].as_u64().unwrap_or(0);
-        if let Some(debug) = &self.browser.debug_input
+        if (self.browser.debug_input.is_some()
+            || trace.is_some_and(super::trace::Action::needs_input))
             && matches!(
                 action,
-                "fill" | "press" | "type" | "select" | "upload" | "drop"
+                "fill" | "press" | "type" | "clear" | "select" | "upload" | "drop"
             )
         {
             // Keep the pre-input probe read-only. The real operation
@@ -439,7 +453,9 @@ impl Page<'_> {
             if has_target {
                 self.query(&target(p)?, "debug-input", p.clone()).await?;
             }
-            debug.reached(None).await?;
+            if let Some(debug) = &self.browser.debug_input {
+                debug.reached(None).await?;
+            }
         }
         if matches!(
             action,
@@ -461,6 +477,31 @@ impl Page<'_> {
                 | "fill-form"
         ) {
             Box::pin(self.decorate(action, None, &Value::Null)).await?;
+        }
+        if let Some(trace) = trace
+            && matches!(
+                action,
+                "fill"
+                    | "press"
+                    | "type"
+                    | "clear"
+                    | "select"
+                    | "upload"
+                    | "drop"
+                    | "select-text"
+                    | "insert-text"
+                    | "keydown"
+                    | "keyup"
+                    | "mousedown"
+                    | "mouseup"
+                    | "mousewheel"
+                    | "fill-form"
+                    | "dispatch"
+                    | "focus"
+                    | "blur"
+            )
+        {
+            Box::pin(trace.input(self.browser, None, &Value::Null)).await;
         }
         match action {
             name if name.starts_with("video-") => return Box::pin(self.video(p)).await,
@@ -723,7 +764,7 @@ impl Page<'_> {
             }
             "click" | "dblclick" | "hover" | "drag" | "check" | "uncheck" | "tap" => {
                 let query = has_target.then(|| target(p)).transpose()?;
-                self.gesture(query.as_ref(), action, p).await?;
+                self.gesture(query.as_ref(), action, p, trace).await?;
             }
             "bounding-box" => {
                 let mut rect = self.query(&target(p)?, "bounding-box", p.take()).await?;
@@ -781,7 +822,7 @@ impl Page<'_> {
                     let value = &field["value"];
                     let result=match field["type"].as_str().unwrap_or("textbox") {
                         "textbox"|"text"=>self.fill(&locator,text(field,"value")?).await,
-                        "checkbox"|"radio"=>self.gesture(Some(&locator),if value==false || value=="false" {"uncheck"}else{"check"},field).await,
+                        "checkbox"|"radio"=>self.gesture(Some(&locator),if value==false || value=="false" {"uncheck"}else{"check"},field,None).await,
                         "combobox"|"select"=>self.query(&locator,"select",json!({"values":value})).await.map(|_|()),
                         "slider"=>self.evaluate_on(Some(&locator),"(el,v)=>{el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}))}",value.clone()).await.map(|_|()),
                         _=>bail!("unsupported field type at index {i}")

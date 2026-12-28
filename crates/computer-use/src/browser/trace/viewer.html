@@ -38,8 +38,11 @@ for(const e of trace){
   if(e.type==="before")actions.set(e.callId,{...e,details:[]})
   if(e.type==="screencast-frame")images.push(e)
   if(e.type==="console")consoleRows.push(e)
+  if(e.type==="event"&&e.method==="pageError")
+    consoleRows.push({...e,messageType:"pageError",text:e.params.error.error.message})
   const d=e.snapshot??e,a=actions.get(d.callId)
-  if(e.type==="after"&&a)Object.assign(a,{endTime:e.endTime,error:e.error})
+  if(e.type==="input"&&a)a.details.push({...e,phase:"action"})
+  else if(e.type==="after"&&a)Object.assign(a,{endTime:e.endTime,error:e.error})
   else if(a&&e.type!=="before")a.details.push({...d,type:e.type})
 }
 $("#title").textContent=trace[0].title+"  ·  "+new Date(trace[0].wallTime).toLocaleString()
@@ -83,11 +86,11 @@ function render(){
     add(root,"a","ARIA snapshot").href=e.file
   for(const e of a.details)if(e.type==="log")add(root,"pre",e.message)
 }
-for(const label of ["Before","After","Network","Console"])add($("#views"),"button",label,()=>{view=label;render()})
+for(const label of ["Before","Action","After","Network","Console"])add($("#views"),"button",label,()=>{view=label;render()})
 function select(a){
   current=a
   for(const b of $("#actions").children)b.setAttribute("aria-pressed",b===a.button)
-  if(!["Before","After"].includes(view))view="After"
+  if(!["Before","Action","After"].includes(view))view="After"
   render()
 }
 for(const a of actions.values()){

@@ -91,6 +91,12 @@ impl Trace {
     }
     pub fn console(&mut self, tab: &str, row: &Value) {
         if let Some(chunk) = self.chunk.as_mut() {
+            if row["exception"] == true {
+                chunk.push(json!({"type":"event","time":chunk.time(),"pageId":tab,
+                    "class":"BrowserContext","method":"pageError","params":{"error":{"error":{
+                        "name":"Error","message":row["text"],"stack":row["text"]}}}}));
+                return;
+            }
             chunk.push(json!({"type":"console","time":chunk.time(),"pageId":tab,
                 "messageType":row["type"],"text":row["text"],"location":{"url":row["url"].as_str().unwrap_or(""),
                 "lineNumber":row["lineNumber"].as_u64().unwrap_or(0),"columnNumber":row["columnNumber"].as_u64().unwrap_or(0)}}))
@@ -273,6 +279,36 @@ impl Action {
             }
         })
     }
+    pub fn needs_input(&self) -> bool {
+        self.options.dom || self.options.aria || self.options.screen
+    }
+
+    // Input belongs to the action that resolved the target. A suspended
+    // locator handler can start an independent operation on this same tab,
+    // so no mutable "current action" is stored in the shared event pump.
+    pub async fn input(
+        &self,
+        browser: &Browser,
+        point: Option<(f64, f64)>,
+        bounds: &Value,
+    ) -> bool {
+        self.apply(|c| {
+            let mut row = json!({"type":"input","callId":self.id,"pageId":self.tab});
+            if let Some((x, y)) = point {
+                row["point"] = json!({"x":x,"y":y})
+            }
+            if bounds.is_object() {
+                row["box"] = bounds.clone()
+            }
+            c.push(row)
+        });
+        if self.needs_input() {
+            self.capture(browser, "action").await;
+            true
+        } else {
+            false
+        }
+    }
     pub async fn capture(&self, browser: &Browser, phase: &str) {
         let Ok(page) = browser.page(Some(&self.tab)) else {
             return;
@@ -284,7 +320,7 @@ impl Action {
             return;
         }
         let opts = self.options;
-        if opts.coverage && (phase == "after" || self.leaving) {
+        if opts.coverage && (phase == "after" || phase == "before" && self.leaving) {
             coverage::collect(&self.wire, &self.context, self.chunk, Some(&self.tab)).await;
         }
         if !(opts.dom || opts.aria || opts.screen || opts.screenshots) {

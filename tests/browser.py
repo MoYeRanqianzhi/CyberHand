@@ -6469,7 +6469,9 @@ def check(folder, binary, server, engine=None):
             assert {"before","after","console","aria-snapshot","frame-snapshot","screencast-frame","screenshot"}<={r["type"] for r in rows},rows[:5]
             assert any(r.get("snapshot",{}).get("isMainFrame") and r["snapshot"]["html"][0]=="HTML" for r in rows)
             assert any(r.get("error") for r in rows)
-            assert any(r.get("parentId") and r.get("method")=="fill" for r in rows)
+            fill=next(r["callId"] for r in rows if r.get("parentId") and r.get("method")=="fill")
+            assert any(r["type"]=="input" and r["callId"]==fill for r in rows)
+            assert {r["phase"] for r in rows if r["type"]=="screenshot" and r["callId"]==fill}=={"before","action","after"}
             assert any(b"Message" in z.read(r["file"]) for r in rows if r["type"]=="aria-snapshot")
             assert all(z.read(r["file"]).startswith(b"\xff\xd8") for r in rows if r["type"] in ("screenshot","screencast-frame"))
             entries=[json.loads(line)["snapshot"] for line in z.read("trace.network").splitlines()]

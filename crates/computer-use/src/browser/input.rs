@@ -671,7 +671,7 @@ impl Page<'_> {
     }
 
     pub async fn click(&self, target: &Locator) -> Result<()> {
-        self.gesture(Some(target), "click", &json!({})).await
+        self.gesture(Some(target), "click", &json!({}), None).await
     }
 
     fn point(&self, point: &Value) -> Result<(f64, f64)> {
@@ -686,6 +686,7 @@ impl Page<'_> {
         target: Option<&Locator>,
         action: &str,
         options: &Value,
+        trace: Option<&super::trace::Action>,
     ) -> Result<()> {
         let mut start = match target {
             Some(l) => self.query(l, action, options.clone()).await?,
@@ -720,16 +721,21 @@ impl Page<'_> {
             }
         }
         let (mut x, mut y) = self.point(&start)?;
-        if Box::pin(self.decorate(action, Some((x, y)), &start["box"])).await?
+        let decorated = Box::pin(self.decorate(action, Some((x, y)), &start["box"])).await?;
+        let mut sampled = false;
+        if let Some(trace) = trace {
+            sampled = Box::pin(trace.input(self.browser, Some((x, y)), &start["box"])).await;
+        }
+        if (decorated || sampled)
             && let Some(locator) = target
         {
-            // A moving decoration adds time for a reflow or overlay. Run
-            // hit testing again before sending any trusted pointer input.
+            // A trace snapshot or a moving cursor adds time for a reflow
+            // or overlay. Revalidate before any trusted pointer input.
             let current = self.query(locator, action, options.clone()).await?;
             let (cx, cy) = self.point(&current)?;
             ensure!(
                 (x - cx).abs() < 0.5 && (y - cy).abs() < 0.5,
-                "target moved during cursor animation"
+                "target moved during input preparation"
             );
             if check.is_some_and(|v| current["checked"] == v) {
                 return Ok(());
