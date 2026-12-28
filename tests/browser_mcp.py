@@ -154,8 +154,39 @@ def check_form(browser, session, attribute="data-testid"):
     assert actual==[1,"North",True,"B","30"],actual
 
 
+def check_registered_client(root, env, title):
+    """The official MCP client resolves a title in the isolated test registry."""
+    import shutil
+    node=shutil.which("node")
+    cli=Path(os.environ["CH_TEST_PLAYWRIGHT_CORE"])/"cli.js"
+    with subprocess.Popen([node,cli,"mcp","--endpoint",title],env=env,cwd=root,
+                          stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as peer:
+        def call(method,params,number=None):
+            row=dict(jsonrpc="2.0",method=method,params=params)
+            if number:
+                row["id"]=number
+            peer.stdin.write(json.dumps(row).encode()+b"\n")
+            peer.stdin.flush()
+            if number:
+                while True:
+                    line=peer.stdout.readline()
+                    assert line,peer.stderr.read().decode(errors="replace")[-800:]
+                    reply=json.loads(line)
+                    if reply.get("id")==number:
+                        assert "result" in reply,reply
+                        return reply["result"]
+        call("initialize",dict(protocolVersion="2025-11-25",capabilities={},
+                              clientInfo=dict(name="local-check",version="1.0")),1)
+        call("notifications/initialized",{})
+        result=call("tools/call",dict(name="browser_evaluate",
+            arguments={"function":"()=>{document.title='Official visitor';return location.pathname}"}),2)
+        assert not result.get("isError") and "/registered" in str(result),str(result)[:720]
+        peer.stdin.close()
+
+
 def exercise(binary, root, origin, *options, testing=False):
-    env = dict(os.environ, PATH="", CYBERHAND_HOME=str(root))
+    env = dict(os.environ, PATH="", CYBERHAND_HOME=str(root),
+               PWTEST_SERVER_REGISTRY=str(root/"discovery"))
     command = "run-test-mcp-server" if testing else "mcp"
     with subprocess.Popen([binary, command, *options], env=env, cwd=root,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
@@ -301,6 +332,35 @@ def exercise(binary, root, origin, *options, testing=False):
                 assert browser("evaluate",function="()=>document.title")["result"]=="Served 1"
             browser("close")
             print("Page hook initialization and per-tab lifetime passed.")
+            return
+        if "--bind" in options or "invite.json" in options:
+            registry=root/"discovery"
+            name="local-host" if "--bind" in options else "Local Review"
+            first=browser("navigate",url=origin+"/registered")
+            assert browser("sessions")["sessions"][0]["binding"]==name
+            second=browser("open","b",url=origin+"/own-page")
+            assert second["binding"]==name+" (2)" and second["browserId"]!=first["browserId"]
+            records=[json.loads(path.read_text(encoding="utf8")) for path in registry.iterdir()]
+            assert {r["title"] for r in records}=={name,name+" (2)"}
+            for record in records:
+                assert record["endpoint"] not in str([first,second,browser("sessions")])
+                assert "userDataDir" not in record["browser"] and "executable" not in str(record)
+            browser("close","b")
+            assert len(list(registry.iterdir()))==1
+            browser("unbind",fail=True)
+            exercise(binary,root,origin,"--browser","--endpoint",name)
+            assert browser("evaluate",function="()=>document.title")["result"]=="Visitor"
+            if name=="local-host" and os.environ.get("CH_TEST_PLAYWRIGHT_CORE"):
+                check_registered_client(root,env,name)
+                assert browser("evaluate",function="()=>document.title")["result"]=="Official visitor"
+            browser("close")
+            assert not list(registry.iterdir())
+            print("MCP private browser registration, titles, clients and retirement passed.")
+            return
+        if "--endpoint" in options and options[options.index("--endpoint")+1] in ("local-host","Local Review"):
+            assert browser("evaluate",function="()=>location.pathname")["result"]=="/registered"
+            browser("evaluate",function="()=>document.title='Visitor'")
+            browser("close")
             return
         if "remote-publisher" in options:
             # Only the host fixture knows the endpoint. An empty server
@@ -1107,6 +1167,10 @@ if __name__ == "__main__":
                 exercise(executable,root,url,"--browser","--config","forms.json",
                          "--secrets","samples.env","--browser-root",str(root/"workspace"),
                          "--output-dir",str(root/"form-output"),"--save-session")
+                exercise(executable,root,url,*args,"--bind")
+                (root/"invite.json").write_text(json.dumps({"browser":{"bind":"Local Review",
+                    "launchOptions":{"executablePath":os.environ["CH_TEST_BROWSER"]}}}))
+                exercise(executable,root,url,"--browser","--config","invite.json")
                 setup=root/"setup"
                 setup.mkdir()
                 (setup/"content.ts").write_text("export const title:string='From relative import'")

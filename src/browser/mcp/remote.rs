@@ -20,8 +20,8 @@ pub(super) struct Destination {
     /// Timeout for a debugger or extension connection in milliseconds.
     #[arg(long, requires = "browser", value_name = "MS")]
     cdp_timeout: Option<u64>,
-    /// Connect to a Playwright browser server. Empty servers receive a private context.
-    #[arg(long, requires = "browser", value_name = "URL")]
+    /// Connect to a Playwright server by URL, local pipe or registered browser title.
+    #[arg(long, requires = "browser", value_name = "ENDPOINT")]
     endpoint: Option<String>,
     /// Request tab sharing through the Playwright or CyberHand extension.
     #[arg(long,requires="browser",num_args=0..=1,default_missing_value="playwright",value_parser=["playwright","cyberhand"])]
@@ -161,9 +161,26 @@ impl Destination {
                     setting(&remote, "/timeout")?,
                 )
             };
+            let certificates = self.endpoint.is_none()
+                && setting::<bool>(file, "/browser/allowClientCertificates")?.unwrap_or(false);
+            // Resolve a title once, before accepting client traffic.
+            // A local registry entry may never inherit the credentials
+            // granted to an explicitly configured server address.
+            let endpoint =
+                if endpoint.contains("://") || std::path::Path::new(&endpoint).is_absolute() {
+                    endpoint
+                } else {
+                    ensure!(
+                        fields.is_empty() && !certificates,
+                        "named connections do not accept headers or certificate grants"
+                    );
+                    let (endpoint, engine) = crate::browser::server::registry::find(&endpoint)?;
+                    overrides["browserName"] = json!(engine);
+                    endpoint
+                };
             let connection = Connection::configured(
                 &json!({"wsEndpoint":endpoint,"wsHeaders":fields,
-                "allowClientCertificates":self.endpoint.is_none() && setting::<bool>(file,"/browser/allowClientCertificates")?.unwrap_or(false)}),
+                "allowClientCertificates":certificates}),
                 true,
             )?;
             return Ok(Some(Remote {

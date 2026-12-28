@@ -313,6 +313,7 @@ impl Gateway {
                     let owner = Controller {
                         key: key.clone(),
                         label: entry.label.clone(),
+                        client_name: None,
                     };
                     pending.push((owner, session.clone(), run))
                 }

@@ -59,6 +59,10 @@ pub(crate) fn redact_fixtures(value: &mut Value) {
 pub(crate) struct Controller {
     key: String,
     label: String,
+    // The transport name is only a display hint when a host opts in
+    // to discovery. It never selects a controller or an IPC path.
+    #[serde(skip)]
+    client_name: Option<String>,
 }
 
 impl Controller {
@@ -70,8 +74,14 @@ impl Controller {
         let key = format!("{:x}", Sha256::digest(format!("{kind}\0{id}")));
         Self {
             label: format!("{kind} {}", &key[..8]),
+            client_name: None,
             key,
         }
+    }
+    pub(crate) fn mcp(client: &str, server: &str, conversation: &str) -> Self {
+        let mut owner = Self::new("MCP", &format!("{server}\0{client}\0{conversation}"));
+        owner.client_name = Some(client.into());
+        owner
     }
     pub fn cli(explicit: Option<&str>) -> Result<Self> {
         if let Some(name) = explicit {
@@ -510,6 +520,9 @@ impl Pool {
             .3
             .as_deref()
             .filter(|_| matches!(p["action"].as_str(), Some("open" | "launch-server")));
+        let registry = defaults
+            .and_then(|settings| settings.registry.as_ref())
+            .filter(|registry| p["action"] == "open" && registry.includes(&p));
         let remote = defaults
             .and_then(|settings| settings.remote.as_ref())
             .filter(|_| p["action"] == "open" && p.get("preset").is_none());
@@ -731,6 +744,26 @@ impl Pool {
                 let _ = browser.close().await;
                 return Err(error);
             }
+            let binding = if let Some(registry) = registry {
+                // Publish only after a successful connection and context
+                // setup. A failed invitation cannot leave an untracked
+                // browser running, or fall back to a different target.
+                match Box::pin(registry.publish(
+                    browser.native_mut()?,
+                    &profile,
+                    owner.client_name.as_deref(),
+                ))
+                .await
+                {
+                    Ok(binding) => Some(binding),
+                    Err(error) => {
+                        let _ = browser.close().await;
+                        return Err(error);
+                    }
+                }
+            } else {
+                binding
+            };
             let debugger = debug::Debugger::default();
             let browser_has_page = !browser.selected().is_empty();
             *state = Some(Instance {
@@ -765,8 +798,13 @@ impl Pool {
             let entry = state.as_ref().unwrap();
             let mut row = entry.describe(&name);
             if let Some(binding) = &entry.binding {
-                row["result"] = binding.receipt(entry.browser.native()?);
-                return Ok(row);
+                if binding.dedicated {
+                    row["result"] = binding.receipt(entry.browser.native()?);
+                    return Ok(row);
+                }
+                // A registered endpoint is delivered to the trusted
+                // host's registry, never to a model or an activity log.
+                row["binding"] = json!(binding.title);
             }
             if let Session::Native(browser) = &entry.browser
                 && browser.recorded_video(browser.selected()).is_some()

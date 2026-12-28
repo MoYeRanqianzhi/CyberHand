@@ -35,6 +35,9 @@ pub(super) struct Startup {
         value_name = "FILE"
     )]
     config: Option<String>,
+    /// Register the default browser with local Playwright clients under this title or the MCP client's name.
+    #[arg(long, requires = "browser", num_args=0..=1, value_name = "TITLE")]
+    bind: Option<Option<String>>,
     /// Read exact form input aliases from a host dotenv file. No environment expansion.
     #[arg(long, requires = "browser", value_name = "FILE")]
     secrets: Option<PathBuf>,
@@ -156,6 +159,14 @@ impl Options {
             let base = std::path::absolute(path)?;
             let base = base.parent().context("expected a configuration file")?;
             self.settings.configure(&file)?;
+            if launch.bind.is_none() {
+                launch.bind = match file.pointer("/browser/bind") {
+                    None | Some(Value::Bool(false)) => None,
+                    Some(Value::Bool(true)) => Some(None),
+                    Some(Value::String(title)) => Some(Some(title.clone())),
+                    _ => anyhow::bail!("expected browser.bind to be a boolean or title"),
+                };
+            }
             if self.tools.caps.is_none() {
                 self.tools.caps = setting(&file, "/capabilities")?;
             }
@@ -245,6 +256,19 @@ impl Options {
             p,
             launch.session_name.is_some(),
         )?;
+        if let Some(title) = launch.bind.take() {
+            ensure!(
+                !defaults.remote.as_ref().is_some_and(|r| matches!(
+                    r.mode,
+                    crate::browser::connection::Transport::Playwright { .. }
+                )),
+                "cannot publish another Playwright server"
+            );
+            defaults.registry = Some(crate::browser::server::registry::Registry::new(
+                title,
+                self.browser_preset.clone(),
+            )?);
+        }
         if defaults.remote.is_some() {
             ensure!(
                 self.browser_preset.is_none(),
@@ -265,6 +289,7 @@ impl Options {
             )?);
         }
         if defaults.file.is_none()
+            && defaults.registry.is_none()
             && defaults.remote.is_none()
             && p.is_null()
             && defaults.scripts.is_empty()

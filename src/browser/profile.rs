@@ -17,6 +17,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Defaults {
     pub remote: Option<super::connection::Remote>,
+    pub registry: Option<super::server::registry::Registry>,
     pub file: Option<Value>,
     pub overrides: Value,
     pub scripts: std::rc::Rc<[String]>,

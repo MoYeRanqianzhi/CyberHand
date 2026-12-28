@@ -1,6 +1,7 @@
 //! A controller can publish a fresh isolated server or lend its current
 //! pages. Only trusted configuration may grant a tool the latter. Script
 //! lifetimes come from the interpreter host, never a parameter in the VM.
+pub(super) mod registry;
 use super::{Access, Browser, Instance, profile::Profile};
 use anyhow::{Context, Result, ensure};
 use cyberhand_computer_use::browser::ServerOptions;
@@ -8,6 +9,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub(super) struct Binding {
+    // Only an explicitly configured MCP host registers with other
+    // local clients. The record expires together with the listener.
+    registration: Option<registry::Registration>,
     run: Option<Uuid>,
     direct: bool,
     pub dedicated: bool,
@@ -93,6 +97,7 @@ impl Binding {
             browser.bind_isolated(options).await?
         };
         Ok(Self {
+            registration: None,
             run: owner,
             direct: access == Access::Direct,
             engine: browser.engine(),

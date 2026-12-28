@@ -323,7 +323,7 @@ fn work(
         }
         // Independent stdio hosts can use identical client and thread
         // names. The process identity never comes from tool arguments.
-        let owner = Controller::new("MCP", &format!("{server_id}\0{client}\0{id}"));
+        let owner = Controller::mcp(client, server_id, &id);
         let args = params
             .as_object_mut()
             .unwrap()
