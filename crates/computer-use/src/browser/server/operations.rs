@@ -582,7 +582,8 @@ pub(super) fn prepare(
         && p["omitReturnValue"] != true
         && !matches!(p["state"].as_str(), Some("hidden" | "detached"));
     let mut browser = peer.browser.view();
-    Ok(Box::pin(async move {
+    let monitor = peer.handlers.monitor(&mut browser, &scope.tab, &out);
+    let work: BoxFuture<'static, Result<Value>> = Box::pin(async move {
         if get_element {
             Box::pin(browser.execute(out.clone())).await?;
             out["action"] = json!("handle-node")
@@ -593,5 +594,9 @@ pub(super) fn prepare(
         } else {
             result["result"].clone()
         })
-    }))
+    });
+    Ok(match monitor {
+        Some(checks) => Box::pin(checks.run(work)),
+        None => work,
+    })
 }

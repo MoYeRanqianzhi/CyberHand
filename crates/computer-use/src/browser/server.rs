@@ -8,6 +8,7 @@ mod binding;
 mod channel;
 mod events;
 pub(super) mod expect;
+mod handlers;
 mod network;
 mod operations;
 mod recording;

@@ -383,6 +383,7 @@ impl State {
         match (source.kind.as_str(), method) {
             ("Browser", "close") => return Ok(false),
             ("Page", "screencastFrame") => self.screencast_frame(guid, p)?,
+            ("Page", "locatorHandlerTriggered") => self.locator_trigger(guid, &p)?,
             ("Page", "download") => self.download_event(guid, &p)?,
             ("Page", "fileChooser") => self.file_chooser(guid, &p)?,
             ("Page", "webmcpToolsUpdated") => {

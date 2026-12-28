@@ -22,8 +22,8 @@ pub(super) fn run_id(p: &Value) -> Result<Uuid> {
 // view, so it cannot wake the outer action or re-enter the same handler.
 #[derive(Default)]
 pub(super) struct LocatorChecks {
-    requested: Notify,
-    resume: Notify,
+    pub(super) requested: Notify,
+    pub(super) resume: Notify,
     retired: AtomicBool,
 }
 

@@ -293,6 +293,16 @@ impl Browser {
                 {
                     page = page.frame(&Locator::from_value(frame)?).await?;
                 }
+                // An empty collection still calls evaluateAll once in
+                // the initiating frame, even when an intermediate
+                // iframe no longer exists. Never evaluate a trailing
+                // selector in an ancestor that happened to survive.
+                let collection = (action == "handle-eval"
+                    && request["all"] == true
+                    && request["frames"]
+                        .as_array()
+                        .is_some_and(|frames| !frames.is_empty()))
+                .then(|| page.clone());
                 for frame in request["frames"].as_array().into_iter().flatten() {
                     let owner = Locator::from_value(frame)?;
                     // An immediate presence probe must not auto-wait for a
@@ -301,6 +311,14 @@ impl Browser {
                         "visible" | "attached" | "handle-wait" => Some(json!(false)),
                         "hidden" | "detached" => Some(json!(true)),
                         "count" => Some(json!(0)),
+                        "texts" | "handle-nodes" => Some(json!([])),
+                        "handle-node" if request["optional"] == true => Some(Value::Null),
+                        "handle-eval" if collection.is_some() => Some(Value::Null),
+                        "wait-for"
+                            if matches!(request["state"].as_str(), Some("hidden" | "detached")) =>
+                        {
+                            Some(Value::Null)
+                        }
                         "aria-snapshot-json" if request["_expect"] == true => Some(Value::Null),
                         "assertion-value" if request["list"] == true => Some(json!({"value":[]})),
                         "assertion-value" => Some(json!({"missing":true})),
@@ -309,6 +327,11 @@ impl Browser {
                     page = if let Some(result) = absent {
                         let node = page.resolve(&owner, "node", &json!({})).await?;
                         if node.get("retry").is_some() {
+                            if let Some(origin) = collection {
+                                page = origin;
+                                request.as_object_mut().unwrap().remove("target");
+                                break;
+                            }
                             break 'command result;
                         }
                         page.frame_from_node(&node).await?

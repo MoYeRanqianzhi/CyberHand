@@ -376,6 +376,10 @@ impl Page<'_> {
                 args.push(json!({"objectId":object["objectId"]}));
                 "rest[refs],"
             }
+        } else if p["all"] == true {
+            // A missing frame owner has no nodes to adopt. Preserve
+            // the callback's ordinary argument in the second slot.
+            "[],"
         } else {
             ""
         };

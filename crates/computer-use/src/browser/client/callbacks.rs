@@ -25,6 +25,159 @@ pub(super) struct Pending {
     // Only a callback handoff may have work awaiting a script reply.
     yielded: bool,
     future: Pin<Box<dyn Future<Output = Result<Value>> + Send>>,
+    // Drop the active command before unregistering its checkpoint so
+    // cancellation reaches the peer before it can resume the input.
+    checkpoint: Option<Checkpoint>,
+}
+
+// The channel can ask for a pre-action check, but cannot execute a
+// script closure. A temporary document-root handler forwards safe retry
+// points to the original operation. The interpreter re-resolves its
+// actual trigger locators there, including frame chains and custom
+// engines, using the original action deadline and invocation limits.
+struct Checkpoint {
+    rpc: super::transport::Rpc,
+    cleanup: super::transport::Release,
+    tab: String,
+    uid: u64,
+    checking: bool,
+}
+
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        self.rpc.state(|s| {
+            s.callbacks
+                .checkpoints
+                .remove(&(self.tab.clone(), self.uid));
+        });
+    }
+}
+
+#[derive(Default)]
+struct Signal {
+    first_seen: bool,
+    requested: bool,
+}
+
+impl State {
+    pub(super) fn locator_trigger(&mut self, page: &str, p: &Value) -> Result<()> {
+        let uid = p["uid"]
+            .as_u64()
+            .context("invalid locator handler identifier")?;
+        let tab = self.object(page, "Page")?.id.clone();
+        let Some(signal) = self.callbacks.checkpoints.get_mut(&(tab, uid)) else {
+            // An in-flight trigger can outlive its operation. Do not
+            // hand a late callback to a different command or script.
+            self.effects.push((
+                page.into(),
+                "resolveLocatorHandlerNoReply",
+                json!({"uid":uid,"remove":true}),
+            ));
+            return Ok(());
+        };
+        if !signal.first_seen {
+            // The interpreter already checked the initial attempt.
+            // A second callback here would double a noWaitAfter handler.
+            signal.first_seen = true;
+            self.effects.push((
+                page.into(),
+                "resolveLocatorHandlerNoReply",
+                json!({"uid":uid}),
+            ));
+        } else {
+            signal.requested = true;
+        }
+        Ok(())
+    }
+}
+
+impl Checkpoint {
+    async fn register(browser: &PlaywrightBrowser, p: &Value) -> Result<Option<Self>> {
+        if p["_locatorChecks"] != true
+            || p["force"] == true
+            || p["_expect"] == true
+            || p["action"] == "assertion-value"
+        {
+            return Ok(None);
+        }
+        let tab = p["tab"].as_str().unwrap_or(&browser.selected).to_owned();
+        let rpc = browser.rpc.clone();
+        let mut cleanup = rpc.reserve_release().await?;
+        let page = rpc.state(|s| s.guid(&tab, "Page").map(String::from))?;
+        let params = json!({"selector":"css=:root","noWaitAfter":true});
+        let result = rpc
+            .call(
+                &page,
+                "registerLocatorHandler",
+                params,
+                crate::browser::actions::duration(p),
+            )
+            .await?;
+        let uid = result["uid"]
+            .as_u64()
+            .context("missing locator handler identifier")?;
+        cleanup.arm(
+            tab.clone(),
+            "Page",
+            "unregisterLocatorHandler",
+            json!({"uid":uid}),
+        );
+        rpc.state(|s| -> Result<()> {
+            ensure!(
+                s.guid(&tab, "Page")? == page,
+                "locator handler target closed"
+            );
+            let slot = s.callbacks.checkpoints.entry((tab.clone(), uid));
+            ensure!(
+                matches!(slot, std::collections::hash_map::Entry::Vacant(_)),
+                "duplicate locator handler"
+            );
+            slot.or_default();
+            Ok(())
+        })?;
+        Ok(Some(Self {
+            rpc,
+            cleanup,
+            tab,
+            uid,
+            checking: false,
+        }))
+    }
+
+    async fn requested(current: Option<&Self>) -> Result<()> {
+        let Some(check) = current else {
+            return std::future::pending().await;
+        };
+        let key = (check.tab.clone(), check.uid);
+        check
+            .rpc
+            .wait(|s| {
+                Ok(s.callbacks
+                    .checkpoints
+                    .get_mut(&key)
+                    .and_then(|signal| std::mem::take(&mut signal.requested).then_some(())))
+            })
+            .await
+    }
+
+    async fn resume(&mut self, remove: bool) -> Result<()> {
+        let page = self
+            .rpc
+            .state(|s| s.guid(&self.tab, "Page").map(String::from))?;
+        self.rpc
+            .call(
+                &page,
+                "resolveLocatorHandlerNoReply",
+                json!({"uid":self.uid,"remove":remove}),
+                super::DEFAULT,
+            )
+            .await?;
+        if remove {
+            self.cleanup.disarm()
+        }
+        self.checking = false;
+        Ok(())
+    }
 }
 
 struct Registration {
@@ -54,6 +207,7 @@ pub(super) struct Callbacks {
     calls: VecDeque<Invocation>,
     prompts: HashMap<String, Prompt>,
     listeners: HashMap<String, HashSet<Uuid>>,
+    checkpoints: HashMap<(String, u64), Signal>,
 }
 
 impl Callbacks {
@@ -289,6 +443,15 @@ impl PlaywrightBrowser {
             if let Some(id) = work.frame.take() {
                 self.resume_frame(id).await?;
             }
+            if let Some(check) = &mut work.checkpoint
+                && check.checking
+            {
+                let remove = p["_locatorChecks"] != true;
+                check.resume(remove).await?;
+                if remove {
+                    work.checkpoint = None
+                }
+            }
             work
         } else {
             ensure!(
@@ -325,6 +488,7 @@ impl PlaywrightBrowser {
                 prompt,
                 cooperative: p["_cooperative"] == true,
                 yielded: false,
+                checkpoint: Box::pin(Checkpoint::register(self, &p)).await?,
                 future: Box::pin(async move { view.dispatch(p).await }),
             }
         };
@@ -332,6 +496,11 @@ impl PlaywrightBrowser {
             biased;
             ready=self.rpc.wait(|s|s.next_callback(run,work.prompt.as_ref()))=>Some(ready?),
             result=&mut work.future=>return result,
+            ready=Checkpoint::requested(work.checkpoint.as_ref())=>{
+                ready?;
+                work.checkpoint.as_mut().unwrap().checking=true;
+                None
+            }
             _=tokio::time::sleep(Duration::from_millis(25)),if work.cooperative=>None,
             // Poll the actual command first. Slow handlers on a page
             // that repaints continuously must still let it complete.
@@ -344,6 +513,9 @@ impl PlaywrightBrowser {
         let key = Uuid::new_v4();
         let mut out = json!({"browserId":self.id,"continuation":key.to_string()});
         work.yielded = task.is_none();
+        if work.checkpoint.as_ref().is_some_and(|check| check.checking) {
+            out["locatorCheck"] = json!(true);
+        }
         if let Some(task) = task {
             if task["kind"] == "dialog" {
                 work.cooperative = true;

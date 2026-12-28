@@ -77,6 +77,7 @@ pub(super) fn prepare(peer: &Channel, object: &Object, params: &Value) -> Result
 
 pub(super) struct Check {
     browser: Browser,
+    handlers: Option<Arc<super::handlers::Handlers>>,
     run: Uuid,
     scope: Scope,
     target: Locator,
@@ -136,6 +137,7 @@ impl Check {
         }
         Ok(Self {
             browser: peer.browser.view(),
+            handlers: peer.handlers.for_page(&object.scope.tab),
             run: peer.run,
             scope: object.scope.clone(),
             target,
@@ -147,6 +149,9 @@ impl Check {
     }
 
     async fn observe(&self, ms: u64) -> Result<Value> {
+        if let Some(handlers) = &self.handlers {
+            Box::pin(handlers.check(&self.browser)).await?;
+        }
         let mut page = self.browser.page(Some(&self.scope.tab))?;
         page.run = Some(self.run);
         page.engines = self.engines.clone();

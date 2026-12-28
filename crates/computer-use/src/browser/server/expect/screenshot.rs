@@ -30,6 +30,7 @@ pub(in crate::browser::server) fn prepare(
 
 struct Capture {
     browser: Browser,
+    handlers: Option<Arc<super::super::handlers::Handlers>>,
     options: Value,
     tolerance: PixelTolerance,
     comparator: ScreenshotComparator,
@@ -81,6 +82,7 @@ impl Capture {
         );
         Ok(Self {
             browser: peer.browser.view(),
+            handlers: peer.handlers.for_page(&object.scope.tab),
             options,
             tolerance,
             comparator,
@@ -94,6 +96,9 @@ impl Capture {
     // Closing the page or cancelling the channel drops the normal
     // screenshot guard, including its temporary page styles.
     async fn take(&mut self, deadline: Instant) -> Result<Image> {
+        if let Some(handlers) = &self.handlers {
+            Box::pin(handlers.check(&self.browser)).await?;
+        }
         let mut options = self.options.clone();
         options["timeout"] = json!(
             deadline

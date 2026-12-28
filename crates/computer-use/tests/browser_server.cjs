@@ -570,6 +570,73 @@ async function uploads(page){
     assert.equal(await child.element().evaluate(e=>e.files[0].text()),'subframe')
 }
 
+// A handler may itself perform actions and must not receive a second
+// callback while the original target is paused before dispatch.
+async function locatorHandlers(context){
+    const p=await context.newPage()
+    const limit=engine==='webkit'?14000:6500
+    p.setDefaultTimeout(limit)
+    try{
+        await p.setContent('<button id=pay>Pay</button><input disabled>'+
+            '<aside hidden style="position:fixed;inset:0;z-index:1;background:silver"><button style="margin:70px">Dismiss</button></aside>')
+        await p.evaluate(()=>{
+            const panel=document.querySelector('aside'),pay=document.querySelector('#pay')
+            window.down=window.hits=0
+            window.show=()=>panel.hidden=false
+            window.hide=()=>{panel.hidden=true;pay.hidden=false;document.querySelector('input').disabled=false}
+            pay.onmouseover=()=>{if(window.block){window.block=false;window.show()}}
+            pay.onmousedown=()=>window.down++
+            pay.onclick=()=>window.hits++
+            panel.querySelector('button').onclick=()=>setTimeout(window.hide,40)
+        })
+        const dismiss=p.getByRole('button',{name:'Dismiss'})
+        const target=p.locator('#pay')
+        let calls=0
+        await p.addLocatorHandler(dismiss,async trigger=>{
+            assert.equal(trigger,dismiss)
+            calls++
+            await trigger.click()
+        })
+        await p.mouse.move(400,250)
+        await p.evaluate(()=>{window.block=true})
+        await target.click()
+        assert.deepEqual([calls,...await p.evaluate(()=>[down,hits])],[1,1,1])
+        await p.evaluate(()=>{document.querySelector('#pay').hidden=true;setTimeout(show,140)})
+        await target.waitFor()
+        await p.evaluate(()=>{document.querySelector('input').disabled=true;setTimeout(show,140)})
+        await p.locator('input').fill('accepted')
+        await p.evaluate(()=>{document.querySelector('#pay').hidden=true;show()})
+        const observed=await target._expect('to.be.visible',{timeout:limit,isNot:false})
+        assert(observed.matches)
+        assert.equal(calls,4)
+        await p.evaluate(()=>show())
+        await target.click({force:true})
+        assert.equal(calls,4)
+        await p.removeLocatorHandler(p.getByRole('button',{name:'Dismiss'}))
+        await assert.rejects(target.click({timeout:250}))
+        assert.equal(await p.evaluate(()=>down),1)
+        await p.evaluate(()=>hide())
+        let checks=0
+        await p.addLocatorHandler(p.locator('body'),()=>{checks++},{noWaitAfter:true,times:2})
+        for(let i=0;i<3;i++)await target.click()
+        assert.deepEqual([checks,...await p.evaluate(()=>[down,hits])],[2,4,4])
+        let resume,enter
+        const ready=new Promise(done=>enter=done)
+        const wait=new Promise(done=>resume=done)
+        await p.addLocatorHandler(dismiss,async()=>{enter();await wait},{times:1})
+        await p.evaluate(()=>show())
+        const pending=target.click({timeout:900}).then(()=>false,()=>true)
+        assert.equal(await Promise.race([ready.then(()=>true),pending.then(()=>false)]),true)
+        assert(await pending)
+        resume()
+        await p.evaluate(()=>hide())
+        await target.click()
+        assert.equal(await p.evaluate(()=>down),5)
+    }finally{
+        await p.close()
+    }
+}
+
 // The official client validates the returned entry shape. The two
 // collectors on one tab have independent recording lifetimes.
 async function coverage(context){
@@ -1253,6 +1320,7 @@ async function test(){
     const left = await first.newContext({viewport:{width:620,height:420},locale:'en-US'})
     const right = await second.newContext()
     await api(left,right)
+    await locatorHandlers(left)
     await coverage(left)
     await unload(left)
     await webmcp(left)

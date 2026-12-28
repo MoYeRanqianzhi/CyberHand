@@ -2465,7 +2465,9 @@ def check_locator_handlers(cli):
             await loc.click()
         })
         await p.evaluate(()=>window.remaining=2)
-        await target.click({timeout:3500})
+        // The Windows WebKit shell may acknowledge its first trusted
+        // pointer move after five seconds, including on an official peer.
+        await target.click({timeout:12000})
         expect([count,await p.evaluate(()=>window.presses),await p.evaluate(()=>window.hits)]).toEqual([2,1,1])
         await p.evaluate(()=>{window.show();document.querySelector("#buy").hidden=true})
         await expect(target).toBeVisible({timeout:2500})
@@ -2535,6 +2537,13 @@ def check_locator_handlers(cli):
         await target.click({timeout:2000})
         await expect(child).toBeHidden({timeout:500})
         await expect(p.locator("iframe")).toHaveCount(0)
+        // The surviving parent also has a button. Collection operations
+        // must see zero children and still receive the supplied argument.
+        const missing=p.frameLocator("iframe").locator("button")
+        expect(await missing.evaluateAll((items,n)=>[items.length,n,document.title],73)).toEqual([0,73,""])
+        expect(await missing.allTextContents()).toEqual([])
+        await missing.waitFor({state:"hidden",timeout:750})
+        await missing.waitFor({state:"detached",timeout:750})
         // An exception during a retry abandons the click, never its sibling handles.
         const independent=await p.evaluateHandle(()=>({status:"alive"}))
         await p.addLocatorHandler(p.locator("dialog"),async()=>{throw Error("manual approval")})
@@ -5428,6 +5437,7 @@ def check_clients(cli,root,origin,config):
         peer("title","--tab="+page["tab"],fail=True)
         check_channel_callbacks(peer)
         check_channel_coverage(peer,engine)
+        check_locator_handlers(peer)
         check_dialog_events(peer)
         check_channel_routes(peer)
         check_channel_requests(peer)
@@ -5510,6 +5520,7 @@ def check_clients(cli,root,origin,config):
                 remote_page=peer("tab-new",origin+"/first","--isolated-context=same")
                 check_channel_callbacks(peer)
                 check_channel_coverage(peer,engine)
+                check_locator_handlers(peer)
                 check_dialog_events(peer)
                 check_channel_routes(peer)
                 check_channel_requests(peer)

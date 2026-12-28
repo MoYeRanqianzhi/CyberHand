@@ -51,6 +51,7 @@ pub(super) struct Channel {
     pub(super) archives: super::artifact::Archives,
     pub(super) movies: HashMap<String, crate::browser::RecordedVideo>,
     pub(super) frames: super::screencast::Frames,
+    pub(super) handlers: super::handlers::Store,
     pub(super) recordings: super::recording::Store,
     pub(super) uploads: HashMap<String, super::upload::Upload>,
     pub(super) traffic: network::Traffic,
@@ -100,6 +101,7 @@ impl Channel {
             archives: Default::default(),
             movies: Default::default(),
             frames: Default::default(),
+            handlers: Default::default(),
             recordings: Default::default(),
             uploads: HashMap::new(),
             traffic: network::Traffic::default(),
@@ -224,6 +226,7 @@ impl Channel {
                 },
                 _=wire.wait(|s|(s.journal.advanced(cursor) || s.calls.waiting(self.run) ||
                     s.targets.iter().any(|t|t.routes.waiting(self.run)||t.frame_waiting(self.run))).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
+                _=self.handlers.ready.notified()=>self.locator_events(),
                 Some(done)=pending.next(),if !pending.is_empty()=>{
                     self.finish_command(done,&mut active).await?;
                 },
@@ -362,7 +365,10 @@ impl Channel {
         self.socket_rules.remove(guid);
         if let Some(object) = self.objects.remove(guid) {
             match object.kind {
-                "Page" => self.frames.forget(guid),
+                "Page" => {
+                    self.handlers.forget(&object.scope.tab);
+                    self.frames.forget(guid)
+                }
                 "WritableStream" => {
                     self.uploads.remove(guid);
                 }
@@ -685,6 +691,12 @@ impl Channel {
                 Value::Null
             }
             ("Frame", "expect") => return super::expect::prepare(self, &object, params),
+            (
+                "Page",
+                "registerLocatorHandler"
+                | "unregisterLocatorHandler"
+                | "resolveLocatorHandlerNoReply",
+            ) => self.locator_handler(scope, method, params)?,
             ("Page", "expectScreenshot") => {
                 return super::expect::screenshot(self, &object, params);
             }
