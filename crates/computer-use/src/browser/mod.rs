@@ -113,6 +113,36 @@ use uuid::Uuid;
 pub use video::{RecordedVideo, VideoOptions, VideoSize};
 use wire::Wire;
 
+// A path describes a resource on the browser's own machine. Only an
+// explicitly authorized local launch may navigate there. Apply the same
+// scheme check before forwarding a URL over a Playwright connection.
+fn navigation_url(url: &str, allow_files: bool) -> Result<Url> {
+    let parsed = Url::parse(url).context("expected an absolute URL")?;
+    if parsed.scheme() == "file" {
+        ensure!(
+            allow_files,
+            "file: navigation requires a local browser with host file authorization"
+        );
+        let path = parsed.to_file_path().ok();
+        ensure!(
+            parsed.host().is_none() && path.as_deref().is_some_and(|p| p.is_absolute()),
+            "expected a local file URL"
+        );
+        #[cfg(windows)]
+        ensure!(
+            matches!(path.unwrap().components().next(), Some(std::path::Component::Prefix(prefix))
+                if matches!(prefix.kind(), std::path::Prefix::Disk(_))),
+            "expected a local drive file URL"
+        );
+    } else {
+        ensure!(
+            matches!(parsed.scheme(), "http" | "https" | "data") || url == "about:blank",
+            "unsupported navigation scheme"
+        );
+    }
+    Ok(parsed)
+}
+
 // URL globs match the whole URL. Escape all regular-expression syntax
 // before recognizing a single-component * or a recursive **.
 fn pattern(glob: &str) -> Result<regex::Regex> {
@@ -338,7 +368,10 @@ impl Browser {
                     .context("browser inspector did not start. Check the engine and executable")??
             }
         };
-        browser.wire.state(|s| s.engine = options.browser);
+        browser.wire.state(|s| {
+            s.engine = options.browser;
+            s.allow_file_navigation = options.allow_file_navigation;
+        });
         browser.process = Some(process);
         browser.artifacts = options.artifacts.clone();
         browser.init_downloads("").await?;
@@ -932,11 +965,7 @@ impl Page<'_> {
         until: &str,
         referer: Option<&str>,
     ) -> Result<Value> {
-        let parsed = Url::parse(url).context("expected an absolute URL")?;
-        ensure!(
-            matches!(parsed.scheme(), "http" | "https" | "data") || url == "about:blank",
-            "unsupported navigation scheme"
-        );
+        let parsed = navigation_url(url, self.browser.wire.state(|s| s.allow_file_navigation))?;
         ensure!(
             matches!(
                 until,

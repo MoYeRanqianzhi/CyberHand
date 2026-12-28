@@ -279,6 +279,9 @@ pub struct Launch {
     /// HTTP(S) rules inherited by owned pages, new contexts, and
     /// requests issued through their shared API request clients.
     pub origin_policy: Option<super::OriginPolicy>,
+    /// Permit explicit navigation to local file URLs. This is a broad
+    /// host grant, independent of uploads or any workspace directory.
+    pub allow_file_navigation: bool,
     pub extensions: Vec<PathBuf>,
     pub artifacts: ArtifactDirectories,
 }

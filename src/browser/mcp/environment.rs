@@ -120,6 +120,7 @@ fn merge(mut args: Vec<OsString>, read: impl Fn(&str) -> Option<String>) -> Vec<
         }
     }
     for flag in [
+        "allow-unrestricted-file-access",
         "background",
         "block-service-workers",
         "close-tabs-on-disconnect",
@@ -135,6 +136,7 @@ fn merge(mut args: Vec<OsString>, read: impl Fn(&str) -> Option<String>) -> Vec<
     ] {
         if has(flag)
             || match flag {
+                "allow-unrestricted-file-access" => has("browser-root"),
                 "extension" => endpoint,
                 "mobile" => has("device"),
                 "isolated" => has("user-data-dir"),
@@ -172,6 +174,10 @@ fn merge(mut args: Vec<OsString>, read: impl Fn(&str) -> Option<String>) -> Vec<
 // Positive flags supplied explicitly still take precedence above it.
 pub(super) fn clear_disabled(file: &mut serde_json::Value) {
     for (name, path) in [
+        (
+            "allow-unrestricted-file-access",
+            "/allowUnrestrictedFileAccess",
+        ),
         ("bind", "/browser/bind"),
         ("background", "/background"),
         ("close-tabs-on-disconnect", "/closeTabsOnDisconnect"),

@@ -487,6 +487,17 @@ impl PlaywrightBrowser {
         params: Value,
         limit: Duration,
     ) -> Result<Value> {
+        if method == "goto" {
+            let url = text(&params, "url")?;
+            // A relative URL is resolved against the remote context's
+            // HTTP base URL. Never grant access to the peer's local disk.
+            if !matches!(
+                url::Url::parse(url),
+                Err(url::ParseError::RelativeUrlWithoutBase)
+            ) {
+                super::navigation_url(url, false)?;
+            }
+        }
         if !self.slow_mo.is_zero() {
             tokio::time::sleep(self.slow_mo).await
         }

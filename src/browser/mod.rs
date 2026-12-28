@@ -442,7 +442,7 @@ impl Pool {
         root: Option<&Path>,
         p: Value,
     ) -> Result<Value> {
-        Box::pin(self.workspace_response(home, owner, root, p, None)).await
+        Box::pin(self.workspace_response(home, owner, root, FileAccess::Workspace, p, None)).await
     }
 
     // A transport may filter text destined for an observation file.
@@ -452,6 +452,7 @@ impl Pool {
         home: &Path,
         owner: &Controller,
         root: Option<&Path>,
+        files: FileAccess,
         p: Value,
         filter: Option<&dyn Fn(&mut Value)>,
     ) -> Result<Value> {
@@ -464,17 +465,14 @@ impl Pool {
             "unexpected nested arguments"
         );
         if action == "compare-snapshot" {
-            return agent::browser::snapshot(root, FileAccess::Workspace, p).await;
+            return agent::browser::snapshot(root, files, p).await;
         }
         let scripted = command::return_contents(&p);
         let (p, transfer, out) = if agent::browser::needs_files(&p) {
             let dir = root
                 .context("browser file access requires --browser-root")?
                 .to_owned();
-            tokio::task::spawn_blocking(move || {
-                agent::browser::prepare(&dir, FileAccess::Workspace, p)
-            })
-            .await??
+            tokio::task::spawn_blocking(move || agent::browser::prepare(&dir, files, p)).await??
         } else {
             (p, None, None)
         };
@@ -486,8 +484,7 @@ impl Pool {
         let resources = p["resourcesDir"].as_str().map(std::path::PathBuf::from);
         let mut answer = Box::pin(self.transfer(home, owner, access, p, transfer)).await?;
         if let Some(root) = root
-            && let Some(path) =
-                agent::browser::video_output(root, FileAccess::Workspace, out, &action, &answer)?
+            && let Some(path) = agent::browser::video_output(root, files, out, &action, &answer)?
         {
             if let Some(filter) = filter {
                 filter(&mut answer["result"]);

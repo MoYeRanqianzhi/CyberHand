@@ -163,6 +163,9 @@ impl Options {
             let base = std::path::absolute(path)?;
             let base = base.parent().context("expected a configuration file")?;
             self.settings.configure(&file)?;
+            self.allow_unrestricted_file_access |=
+                setting::<bool>(&file, "/allowUnrestrictedFileAccess")?.unwrap_or(false)
+                    && self.browser_root.is_none();
             launch.shared_browser_context |=
                 setting::<bool>(&file, "/sharedBrowserContext")?.unwrap_or(false);
             if setting::<bool>(&file, "/browser/isolated")?.unwrap_or(false)
@@ -238,6 +241,7 @@ impl Options {
         paths.append(&mut launch.init_script);
         defaults.scripts = scripts(paths)?;
         defaults.disable_webmcp = self.tools.no_webmcp;
+        defaults.allow_file_navigation = self.allow_unrestricted_file_access;
         let p = &mut defaults.overrides;
         if let Some(path) = &launch.executable_path {
             p["executable"] = json!(path)
@@ -314,6 +318,7 @@ impl Options {
             && p.is_null()
             && defaults.scripts.is_empty()
             && !defaults.disable_webmcp
+            && !defaults.allow_file_navigation
             && defaults.origin_policy.is_none()
         {
             return Ok(None);

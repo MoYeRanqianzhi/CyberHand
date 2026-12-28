@@ -35,6 +35,9 @@ pub(crate) struct Options {
     /// Permit browser files only within this existing directory.
     #[arg(long, requires = "browser", value_name = "DIRECTORY")]
     browser_root: Option<PathBuf>,
+    /// Grant full host file access and file: navigation in locally launched browsers.
+    #[arg(long, requires = "browser", conflicts_with = "browser_root")]
+    allow_unrestricted_file_access: bool,
     /// Settings name from browser.jsonc for new isolated browsers.
     #[arg(long, requires = "browser", value_name = "NAME")]
     browser_preset: Option<String>,
@@ -1160,6 +1163,7 @@ pub(crate) struct Gateway {
     pool: Pool,
     home: PathBuf,
     root: Option<PathBuf>,
+    files: FileAccess,
     preset: Option<String>,
     device: Option<String>,
     mobile: bool,
@@ -1179,7 +1183,18 @@ impl Gateway {
         transport: &mut Transport,
     ) -> Result<Self> {
         let launch = options.load(transport)?;
-        let root = super::workspace(options.browser_root)?;
+        // The directory and access mode come exclusively from this
+        // server's startup configuration, never a client's tool arguments.
+        let (root, files) = if options.allow_unrestricted_file_access {
+            ensure!(
+                options.browser_root.is_none(),
+                "choose --browser-root or unrestricted file access"
+            );
+            (Some(std::env::current_dir()?), FileAccess::Full)
+        } else {
+            (options.browser_root, FileAccess::Workspace)
+        };
+        let root = super::workspace(root)?;
         if let Some(device) = &options.device {
             ensure!(
                 cyberhand_computer_use::browser::devices().contains_key(device),
@@ -1207,6 +1222,7 @@ impl Gateway {
             output: Rc::new(output::Output::new(&home, root.as_deref(), options.output)?),
             home,
             root,
+            files,
             preset: options.browser_preset,
             device: options.device,
             mobile: options.mobile,
@@ -1463,10 +1479,14 @@ impl Gateway {
             .settings
             .filter_file(action)
             .then_some(&filter as &dyn Fn(&mut Value));
-        Box::pin(
-            self.pool
-                .workspace_response(&self.home, owner, self.root.as_deref(), p, filter),
-        )
+        Box::pin(self.pool.workspace_response(
+            &self.home,
+            owner,
+            self.root.as_deref(),
+            self.files,
+            p,
+            filter,
+        ))
         .await
     }
 
@@ -1503,7 +1523,7 @@ impl Gateway {
                 .root
                 .as_ref()
                 .context("script files require --browser-root")?;
-            let (_, file) = agent::files::browser_input(root, FileAccess::Workspace, path)?;
+            let (_, file) = agent::files::browser_input(root, self.files, path)?;
             let mut code = String::new();
             file.take((crate::script::SOURCE_BYTES + 1) as u64)
                 .read_to_string(&mut code)?;

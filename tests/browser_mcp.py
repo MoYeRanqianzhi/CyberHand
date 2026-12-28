@@ -380,6 +380,23 @@ def exercise(binary, root, origin, *options, testing=False, environment=None):
             assert "<secret>ALIAS</secret>" in log and "Alex Example" not in log and "demo-value" not in log
             print("MCP local form aliases, code, files, errors and session log masking passed.")
             return
+        if "files.js" in options:
+            full="--allow-unrestricted-file-access" in options
+            document=(root/"document test.html").as_uri()
+            browser("navigate",url=document,fail=not full)
+            browser("run",code="await page.goto("+json.dumps(document)+")",fail=not full)
+            read_title=browser("run_code_unsafe",filename=str(root/"read.js"),fail=not full)
+            if full:
+                assert read_title["result"]=="Local document",read_title
+            capture=root/"document.png"
+            browser("take_screenshot",filename=str(capture),fail=not full)
+            assert capture.exists()==full
+            if full:
+                assert capture.read_bytes().startswith(b"\x89PNG")
+                browser("take_screenshot",filename=str(capture),fail=True)
+            browser("close")
+            print("Local browser document and script file permissions passed.",full)
+            return
         if "--init-page" in options or "setup/browser.json" in options or "setup/browser.ini" in options:
             def error(action):
                 send("tools/call",{"name":"browser_"+action,"arguments":{},"_meta":{"threadId":"a"}},6)
@@ -1306,6 +1323,16 @@ if __name__ == "__main__":
                 """)
                 exercise(executable,root,url,*args,"--init-page","page.ts","route.js",
                          "--browser-root",str(root/"workspace"))
+                (root/"document test.html").write_text("<title>Local document</title>")
+                (root/"read.js").write_text("async page=>page.title()")
+                (root/"files.js").write_text("""
+                    export default async ({page})=>{
+                        const save=page.screenshot.bind(page)
+                        page.screenshot=options=>save(options)
+                    }
+                """)
+                exercise(executable,root,url,*args,"--init-page","files.js","--browser-root","workspace")
+                exercise(executable,root,url,*args,"--init-page","files.js","--allow-unrestricted-file-access")
                 exercise(executable,root,url,*args,"--session-name","remote-publisher")
                 exercise(executable,root,url,*args,"--caps=core")
                 exercise(executable,root,url,*args,"--caps=vision,testing","--no-webmcp")

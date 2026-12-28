@@ -1,7 +1,7 @@
 //! Host-supplied JavaScript runs once for a tab. An ordinary initializer
 //! is released immediately. A wrapper or listener can keep lexical state
 //! by suspending at a private host call until the next page operation.
-use super::{Controller, Event, FileAccess, Gateway, Script, agent};
+use super::{Controller, Event, Gateway, Script, agent};
 use crate::{
     browser::{Session, command, session_name},
     script::{Reply, Source},
@@ -246,8 +246,7 @@ impl Target<'_> {
                 .root
                 .as_deref()
                 .context("browser file access requires --browser-root")?;
-            let (options, _, out) =
-                agent::browser::prepare(root, FileAccess::Workspace, p.clone())?;
+            let (options, _, out) = agent::browser::prepare(root, gateway.files, p.clone())?;
             (options, out)
         } else {
             (p.clone(), None)

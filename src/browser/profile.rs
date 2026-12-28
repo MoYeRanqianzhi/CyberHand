@@ -22,6 +22,7 @@ pub(super) struct Defaults {
     pub overrides: Value,
     pub scripts: std::rc::Rc<[String]>,
     pub disable_webmcp: bool,
+    pub allow_file_navigation: bool,
     pub origin_policy: Option<cyberhand_computer_use::browser::OriginPolicy>,
 }
 
@@ -236,6 +237,7 @@ impl Profile {
                 "endpoint",
                 "proxy",
                 "allowClientCertificates",
+                "allowFileNavigation",
                 "closeTabsOnDisconnect",
                 "resumeSession",
             ] {
@@ -319,6 +321,7 @@ impl Profile {
             "hasTouch",
             "offline",
             "noDefaults",
+            "allowFileNavigation",
             "isLocal",
         ] {
             ensure!(
@@ -496,6 +499,10 @@ impl Profile {
         };
         let mut launch = Launch {
             browser,
+            // The grant belongs to a local launch. A controller cannot
+            // carry it to a remote browser by switching the session type.
+            allow_file_navigation: host.is_some_and(|h| h.allow_file_navigation)
+                || direct && find("allowFileNavigation") == Some(&Value::Bool(true)),
             origin_policy: host.and_then(|h| h.origin_policy.clone()),
             firefox_user_prefs: preferences("firefoxUserPrefs")?,
             webkit_settings: preferences("webkitSettings")?,

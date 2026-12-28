@@ -76,6 +76,8 @@ pub(super) struct State {
     // A socket on localhost can still be a forward to another machine.
     // Only the host can opt an attached browser into native file paths.
     pub local_files: bool,
+    // An upload grant alone must never enable file: navigations.
+    pub allow_file_navigation: bool,
     pub default_downloads: bool,
     pub denied_downloads: std::collections::HashSet<String>,
     pub cdp_contexts: std::collections::HashSet<String>,

@@ -1549,3 +1549,7 @@ ch mcp --browser --browser-root ./workspace --output-dir ./workspace/output --fi
 首次导航可以自动启动浏览器。`browser_sessions` 列出当前对话的浏览器，`browser_tabs` 列出或切换标签，`browser_snapshot` 返回页面结构。跨对话共享同一服务的宿主应在 MCP 请求的 `_meta` 里传不同的 `threadId` 或 `conversationId`。没有可区分的标识时，用独立的 stdio 服务。脚本和工具参数都不能指定其他对话的控制者。
 
 服务默认不开放本地文件传输。`--browser-root` 必须指向已存在的目录，用于上传、读取脚本和保存文件。`browser_run_code_unsafe` 使用内置解释器，授权它就意味着允许脚本操作真实网页。
+
+只有当客户端和脚本都可信时，才可用 `--allow-unrestricted-file-access` 或配置项 `allowUnrestrictedFileAccess` 允许读取工作区外的文件、创建输出文件并在本地启动的浏览器内打开 `file:` 地址。相对路径默认从服务的工作目录解析。显式指定 `--browser-root` 时忽略环境和文件中的全盘授权，命令行不能同时给出两项。
+
+单独使用 CLI 时，可以在 `ch browser open` 加 `--allow-file-navigation` 打开本机文件页面。Rust 应用使用 `Launch::allow_file_navigation`。该授权仅用于本次启动的浏览器，不改变脚本上传或保存文件的范围。外接、远程浏览器不接受这项授权。
