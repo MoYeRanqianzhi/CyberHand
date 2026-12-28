@@ -79,8 +79,34 @@ function __chSuite(api,browserDefaults) {
     const describeRoot=Object.assign(describeApi(undefined),{
         configure,serial:describeApi("serial"),parallel:describeApi("parallel")
     })
-    function failure(e){
-        return {message:String(e?.message??e?.error??e).slice(0,4096),stack:String(e?.stack??"").slice(0,8192)}
+    function failure(e,ancestors=[]){
+        const issue={message:String(e?.message??e?.error??e).slice(0,4096),stack:String(e?.stack??"").slice(0,8192)}
+        if(!(e instanceof Error) && !issue.stack)issue.value=issue.message
+        const snapshot=e?.matcherResult?.ariaSnapshot
+        if(typeof snapshot==="string")issue.errorContext=snapshot.slice(0,8192)
+        // Causes may refer to each other. Serialize a finite chain of
+        // errors, never user objects or arbitrary matcher return values.
+        const cause=e?.cause
+        if(cause instanceof Error && cause!==e && ancestors.length<3 && !ancestors.includes(cause))
+            issue.cause=failure(cause,[...ancestors,e])
+        return issue
+    }
+    // TestInfo retains all failures during the test. A very long list
+    // of soft errors must still fit the final message to the host.
+    function reportErrors(errors){
+        if(!errors.length)return []
+        const rows=[],encoder=new TextEncoder()
+        let left=65536
+        for(const error of errors){
+            const size=encoder.encode(JSON.stringify(error)).length+1
+            if(size>left){
+                rows.push({message:String(error.message).slice(0,1024),truncated:true})
+                break
+            }
+            rows.push(error)
+            left-=size
+        }
+        return rows
     }
     async function step(title,fn,options={}){
         const info=here()
@@ -270,7 +296,7 @@ function __chSuite(api,browserDefaults) {
                     const page=await scope.page()
                     if(page && !page.isClosed()){
                         const browser=page.context().browser()
-                        signal({event:"checkpoint",errors:info.errors,page:{
+                        signal({event:"checkpoint",errors:reportErrors(info.errors),page:{
                             session:browser.name,browserId:browser.id(),tab:page.id()
                         }})
                     }else if(info._checkpoint==="seed")throw new Error("The seed test must leave its page fixture open")
@@ -290,7 +316,7 @@ function __chSuite(api,browserDefaults) {
             info._elapsed()
             const {status,expectedStatus,errors,steps,attachments,annotations}=info
             current=undefined
-            signal({event:"end",status,expectedStatus,errors,steps,attachments,annotations})
+            signal({event:"end",status,expectedStatus,errors:reportErrors(errors),steps,attachments,annotations})
             if(unexpected())break
         }
         return null

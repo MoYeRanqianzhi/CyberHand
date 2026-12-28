@@ -82,6 +82,9 @@ function __chExpect(delay,host) {
         return same(error,expected)
     }
     function capture(error) {
+        // Inside a test, soft failures are observable immediately by
+        // the body and its teardown. Standalone scripts have no TestInfo.
+        if(test){test._record(error);return}
         if(failures.length<16)failures.push(String(error?.message??error).slice(0,256))
     }
     function finish(consume=false) {
@@ -333,7 +336,18 @@ function __chWebAssertions(actual,result,verify,negated,same,options,retryProbe)
     const retry=(name,opts,test)=>retryProbe(async timeout=>{
         const pass=await test(timeout)
         try{verify(pass,name)}catch(error){return error}
-    },{intervals:[50,100,250],...opts},options.timeout)
+    },{intervals:[50,100,250],...opts},options.timeout).catch(async error=>{
+        // Channel assertions already carry the receiver snapshot. For
+        // a native assertion, capture it only after the last failed probe.
+        // Losing the node or timing out must preserve the original error.
+        if(options._case && error?.matcherResult && actual.ariaSnapshot){
+            try{
+                const text=await actual.ariaSnapshot({timeout:200,_expect:true})
+                if(text)error.matcherResult.ariaSnapshot=text.slice(0,8192)
+            }catch{}
+        }
+        throw error
+    })
     // A missing element satisfies hidden and detached, but neither
     // toHaveText nor its negation. A missing attribute on an existing
     // element is a distinct observation.

@@ -807,6 +807,8 @@ await expect(Promise.resolve({count: 3})).resolves.toEqual({count: expect.any(Nu
 
 `expect.soft(value, "检查名称")` 记录失败并继续执行，结束时仍会报告失败。自定义匹配器可用 `expect.extend()` 添加。每个工作流有独立的 `w.expect`，可以共用外层的普通变量。
 
+运行用例时，软断言失败会立即出现在 `test.info().errors` 中。`info.error` 保留首个错误。支持 `cause`、抛出的普通值 `value` 和断言目标的 `errorContext`。目标仍可读取时，失败的定位器断言会尽量保留当时的无障碍快照。报告可能含页面文字，分享前请检查。
+
 页面和定位器断言会重新查找元素，直到匹配或超时。单元素断言遇到多个匹配项会报错。元素不存在时，可以用 `toBeHidden()` 或 `not.toBeAttached()`。如果要检查内容，即使用 `not.toHaveText()` 也会等元素出现。字符串文本会合并连续空白，正则表达式匹配原文。
 
 通过 Playwright 通道连接时，常用页面和元素断言在浏览器服务端重试。捕获断言失败时，可从 `error.matcherResult` 读取 `timedOut`、`log` 和可用的 `actual`、`ariaSnapshot`。这些字段可能包含页面内容。传入 URL 谓词、自定义轮询间隔、有重复引用的 JS 属性值或启用本地遮罩处理器时，由脚本逐次检查。可用 `signal` 取消单个远程等待。Rust 中用 `PlaywrightPage::expect`，断言失败返回 `passed == false`，连接错误返回 `Err`。

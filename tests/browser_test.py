@@ -1192,6 +1192,41 @@ test('component gallery',async({mount,page,baseURL})=>{
     assert run("gallery")["expected"] == len(presets)
     print("Story fixtures, prop callbacks, updates, unmount and fresh navigation passed for",list(presets))
 
+    write("diagnostics/playwright.config.json",json.dumps({
+        "workers":3,"reporter":["blob","json"],
+        "projects":[{"name":name,"use":{"browserName":name,"preset":name}} for name in presets]}))
+    write("diagnostics/detail.ts", """export function conflict(){
+    const cause = new Error('inner')
+    const outer = new Error('outer',{cause})
+    throw outer
+}""")
+    write("diagnostics/demo.spec.ts","""import {test,expect} from '@playwright/test'
+import {conflict} from './detail'
+test('immediate',async({page},info)=>{
+    await page.setContent('<button>first value</button><input type=password value=omitted>')
+    await expect.soft(page.getByRole('button')).toHaveText('absent',{timeout:120})
+    expect(info.errors).toHaveLength(1)
+    expect(info.error.errorContext).toContain('first value')
+    await page.setContent('<button>replacement</button>')
+    expect.soft(1,'second').toBe(2)
+    expect(test.info().errors).toHaveLength(2)
+    conflict()
+})
+""")
+    result=run("diagnostics",fail=True)
+    assert result["unexpected"]==len(presets),result
+    for test in result["tests"]:
+        row=test["results"][0]
+        failures=row["errors"]
+        assert len(failures)==3,failures
+        assert failures[2]['message']=='outer',failures[2]
+        assert "first value" in failures[0]["errorContext"] and "omitted" not in str(failures)
+        assert "second" in failures[1]["message"]
+        assert failures[2]["cause"]["message"]=="inner" and "cause" not in failures[2]["cause"]
+        loc=failures[2]["location"]
+        assert Path(loc["file"]).name=="detail.ts" and loc["line"]==3,loc
+    print("Immediate soft errors, receiver snapshots and mapped error causes passed for",list(presets))
+
     if "chromium" in presets:
         def browser(*args):
             result=subprocess.run([exe,"browser","-s","fixturehost",*args],cwd=root,env=env,

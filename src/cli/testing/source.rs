@@ -205,6 +205,9 @@ impl Program {
     // program frames, leaving library and browser-side stacks intact.
     // Rendered stack text is never used to authorize a file read.
     pub fn map_error(&self, error: &mut Value) {
+        if let Some(cause) = error.get_mut("cause") {
+            self.map_error(cause);
+        }
         let Some(stack) = error.get("stack").and_then(Value::as_str) else {
             return;
         };
@@ -212,6 +215,7 @@ impl Program {
             regex::Regex::new(r"<program>:(\d{1,9}):(\d{1,9})").unwrap()
         });
         let mut output = String::new();
+        let mut location = None;
         let mut pos = 0;
         for frame in FRAME.captures_iter(stack) {
             let (Ok(line), Ok(column)) = (frame[1].parse(), frame[2].parse()) else {
@@ -221,6 +225,9 @@ impl Program {
             if line == 0 || line as usize > file.text.lines().count() {
                 continue;
             }
+            location.get_or_insert_with(
+                || serde_json::json!({"file":file.file,"line":line,"column":column}),
+            );
             let span = frame.get(0).unwrap();
             output.push_str(&stack[pos..span.start()]);
             let _ = write!(output, "{}:{line}:{column}", file.file);
@@ -229,10 +236,11 @@ impl Program {
                 break;
             }
         }
-        if pos > 0 {
+        if let Some(location) = location {
             output.push_str(&stack[pos..]);
             output.truncate(output.floor_char_boundary(8192));
             error["stack"] = Value::String(output);
+            error["location"] = location;
         }
     }
 
