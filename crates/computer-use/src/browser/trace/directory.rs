@@ -24,6 +24,47 @@ pub(super) struct Directory {
     temp: Option<tempfile::TempDir>,
 }
 
+// The Windows temp directory may include a DOS short name such as
+// RUNNER~1. Expanding that spelling preserves the path through a
+// junction, unlike canonicalize(), which resolves its destination.
+// Accept a spelling change only when both names still agree.
+#[cfg(windows)]
+fn matches_directory(path: &Path, actual: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    if path == actual {
+        return true;
+    }
+    let Some(normal) = actual.to_str().and_then(|p| p.strip_prefix(r"\\?\")) else {
+        return false;
+    };
+    if path
+        .to_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case(normal))
+    {
+        return true;
+    }
+    let short = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    // Include room for the terminator. A longer result could not
+    // match the canonical path and is rejected without another lookup.
+    let mut long = vec![0u16; actual.as_os_str().encode_wide().count() + 1];
+    // SAFETY: the input is terminated. The writable buffer contains
+    // exactly the number of UTF-16 units supplied to the system call.
+    let n =
+        unsafe { GetLongPathNameW(short.as_ptr(), long.as_mut_ptr(), long.len() as u32) } as usize;
+    n > 0
+        && n < long.len()
+        && String::from_utf16(&long[..n]).is_ok_and(|p| {
+            p.strip_prefix(r"\\?\")
+                .unwrap_or(&p)
+                .eq_ignore_ascii_case(normal)
+        })
+}
+
 impl Directory {
     pub fn open(path: Option<&Path>) -> Result<Arc<Self>> {
         let mut temp = None;
@@ -55,13 +96,7 @@ impl Directory {
             // A workspace grants its canonical directory. Do not silently
             // follow a link installed between launch and tracing.start.
             #[cfg(windows)]
-            let matches = {
-                let normal = actual.to_str().and_then(|s| s.strip_prefix(r"\\?\"));
-                actual == absolute
-                    || normal.is_some_and(|s| {
-                        absolute.to_str().is_some_and(|p| p.eq_ignore_ascii_case(s))
-                    })
-            };
+            let matches = matches_directory(&absolute, &actual);
             #[cfg(target_os = "linux")]
             let matches = actual == absolute;
             ensure!(matches, "trace directory changed or contains a link");

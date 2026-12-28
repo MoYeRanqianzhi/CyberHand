@@ -95,8 +95,16 @@ jobs:
           /usr/bin/python3 tests/resident.py "$CYBERHAND_TEST_BINARY"
           /usr/bin/python3 tests/desktop.py "$CYBERHAND_TEST_BINARY"
           /usr/bin/python3 tests/desktop.py "$CYBERHAND_TEST_BINARY" --daemon
+          # The hosted image supplies regular Chrome for the browser,
+          # server and Harness tests. The inspector builds, extension
+          # fixtures and official protocol peers need separate installs.
+          CH_TEST_BROWSER=$(command -v google-chrome)
+          export CH_TEST_BROWSER
+          "$CH_TEST_BROWSER" --version
           cargo test --locked --workspace -- --ignored --test-threads=1 \
-            --skip reject_moved_or_replaced_monitor_without_resize --skip desktop::wayland::
+            --skip reject_moved_or_replaced_monitor_without_resize --skip desktop::wayland:: \
+            --skip browser::pipe::tests:: --skip browser::extension::tests:: \
+            --skip official_server --skip channel_server
           TESTS
           # Keep the RandR layout created by the pixel fixture alive while
           # decoding a real H.264 frame from each output over loopback.
