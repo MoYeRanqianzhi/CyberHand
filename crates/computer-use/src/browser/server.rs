@@ -3,6 +3,7 @@
 //! publishes its current contexts. Neither gives a peer the process handle,
 //! host filesystem or another peer's private contexts.
 mod api;
+mod artifact;
 mod binding;
 mod channel;
 mod events;

@@ -371,7 +371,7 @@ def check_origin_storage(cli, tab, engine=None):
 def check_download_stream(cli, root, tab):
     """Two readers have independent cursors and no authority after deletion."""
     body=r"""async page=>{
-        const ctx=await browser.newContext()
+        const ctx=await browser.newContext({baseURL:page.url()})
         const p=await ctx.newPage("/first")
         const pending=p.waitForEvent("download")
         await p.evaluate(()=>{const a=document.createElement("a");a.href="/bytes";a.download="one.dat";a.click()})
@@ -392,9 +392,27 @@ def check_download_stream(cli, root, tab):
         await ctx.close()
         return [path.endsWith(dl.id()),dl.page()===p,Array.from(part),total,last.length,last[0],last[243],end,second.closed,denied]
     }"""
-    result=cli("run-code",body,"--browser-root=.")["result"]
+    workspace=root/("downloads-"+tab)
+    workspace.mkdir()
+    result=cli("run-code",body,"--browser-root="+workspace.name)["result"]
     assert result==[True,True,list(range(12)),256,244,12,255,None,True,True],result
-    assert (root/"stream-copy.dat").read_bytes()==bytes(range(256))
+    assert (workspace/"stream-copy.dat").read_bytes()==bytes(range(256))
+    cli("tab-select",tab)
+    # Rejection must settle without waiting for a native completion
+    # notification. Some engines omit that event on denied transfers.
+    refused=cli("run-code",r"""async page=>{
+        const ctx=await browser.newContext({acceptDownloads:false,baseURL:page.url()})
+        const p=await ctx.newPage("/first")
+        const event=p.waitForEvent("download",{timeout:5000})
+        await p.evaluate(()=>{const a=document.createElement("a");a.href="/bytes";a.download="blocked.dat";a.click()})
+        const dl=await event
+        const error=await dl.failure()
+        let blocked=false
+        try{await dl.path()}catch{blocked=true}
+        await ctx.close()
+        return [!!error,blocked]
+    }""")["result"]
+    assert refused==[True,True],refused
     cli("tab-select",tab)
     print("Independent download streams, end of data, file publishing and deletion passed.")
 
@@ -4818,6 +4836,7 @@ def check_clients(cli,root,origin,config):
         check_socket_events(peer)
         check_workers(peer)
         check_socket_routes(peer)
+        check_download_stream(peer,root,second["tab"])
         peer("close")
         run('await ENGINE.connect({preset:"remote",headers:{foo:"bar"}})',fail=True)
         run('await ENGINE.connect({preset:"remote",wsEndpoint:"ws://127.0.0.1:1/other"})',fail=True)
@@ -4881,7 +4900,7 @@ def check_clients(cli,root,origin,config):
                 assert endpoint.startswith("ws://127.0.0.1:")
                 peer("connect",endpoint,"--browser="+engine)
                 peer("context-new","same")
-                peer("tab-new",origin+"/first","--isolated-context=same")
+                remote_page=peer("tab-new",origin+"/first","--isolated-context=same")
                 check_channel_callbacks(peer)
                 check_dialog_events(peer)
                 check_channel_routes(peer)
@@ -4889,6 +4908,7 @@ def check_clients(cli,root,origin,config):
                 check_socket_events(peer)
                 check_workers(peer)
                 check_socket_routes(peer)
+                check_download_stream(peer,root,remote_page["tab"])
                 peer("close")
             finally:
                 source.stdin.close()

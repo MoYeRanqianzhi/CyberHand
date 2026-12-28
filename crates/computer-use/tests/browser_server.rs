@@ -7,11 +7,13 @@ use tokio::{process::Command, time::timeout};
 use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
 
 async fn peer(engine: Engine, endpoint: &str, mode: &str) -> Result<()> {
+    let scratch = tempfile::tempdir()?;
     let mut cmd = Command::new("node");
     cmd.arg("tests/browser_server.cjs")
         .arg(engine.family())
         .arg(mode)
         .env("CH_ENDPOINT", endpoint)
+        .env("CH_PEER_DIR", scratch.path())
         .kill_on_drop(true);
     let result = timeout(Duration::from_secs(90), cmd.output())
         .await

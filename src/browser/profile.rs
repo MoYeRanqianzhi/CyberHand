@@ -593,15 +593,6 @@ impl Profile {
             .configure_context(name, &self.context, initialize)
             .await
     }
-
-    // Download policy needs a visible target. Permission grants have
-    // already been applied before the first page can be created.
-    pub async fn seed(&self, browser: &mut Browser) -> Result<()> {
-        if let Some(value) = self.context.get("acceptDownloads") {
-            Box::pin(browser.execute(json!({"action":"accept-downloads","enabled":value}))).await?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

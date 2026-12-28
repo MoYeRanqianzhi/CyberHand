@@ -29,6 +29,7 @@ pub(super) struct State {
     pub callbacks: super::callbacks::Callbacks,
     pub routes: HashMap<String, crate::browser::route::Routes>,
     pub sockets: super::socket::Sockets,
+    pub downloads: HashMap<String, std::sync::Arc<super::artifact::Item>>,
     // Replies to events without a waiting host task. The reader sends
     // them before consuming the next message or any reused wire GUID.
     pub effects: Vec<(String, &'static str, Value)>,
@@ -285,6 +286,9 @@ impl State {
             self.views.remove(&id);
             if let Some(o) = self.objects.remove(&id) {
                 self.callbacks.disposed(&id, &o);
+                if o.kind == "Artifact" {
+                    self.downloads.remove(&o.id);
+                }
                 if matches!(
                     o.kind.as_str(),
                     "WebSocketRoute" | "Page" | "BrowserContext"
@@ -341,6 +345,7 @@ impl State {
         };
         match (source.kind.as_str(), method) {
             ("Browser", "close") => return Ok(false),
+            ("Page", "download") => self.download_event(guid, &p)?,
             ("Page" | "Worker", "webSocket") | ("WebSocket", _) => {
                 self.socket_event(guid, method, &p)?
             }

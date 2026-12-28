@@ -202,8 +202,14 @@ impl Rpc {
                 _=shutdown.changed()=>Ok(()),
                 result=drive(&mut stream,&mut rx,&state,&notify)=>result,
             };
-            if let Err(error) = result {
-                state.lock().unwrap().error = Some(error.to_string())
+            {
+                // Disconnect can arrive without individual disposals.
+                // Remove private files even if the host retains its view.
+                let mut data = state.lock().unwrap();
+                data.downloads.clear();
+                if let Err(error) = result {
+                    data.error = Some(error.to_string())
+                }
             }
             drop(rx);
             drop(notify);

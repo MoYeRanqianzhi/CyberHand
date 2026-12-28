@@ -304,6 +304,10 @@ impl PlaywrightBrowser {
                     "selected":self.selected,"tabs":self.tabs(),"contexts":self.contexts(),"transport":"playwright"})
             }
             "realms" => self.rpc.state(|s| s.realms(&tab))?,
+            "downloads" | "download" | "download-save" | "download-path" | "download-read"
+            | "download-delete" | "download-cancel" => {
+                Box::pin(self.download(&tab, action, &p, limit)).await?
+            }
             "route-websocket" | "unroute-websocket" | "socket-action" | "socket-answer" => {
                 self.socket_command(&tab, action, &p, limit).await?
             }

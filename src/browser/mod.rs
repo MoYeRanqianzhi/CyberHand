@@ -514,7 +514,6 @@ impl Pool {
                     }
                     if !profile.no_defaults && !browser.selected().is_empty() {
                         profile.configure(&mut browser, None, true).await?;
-                        profile.seed(&mut browser).await?;
                     }
                     if p.get("url").is_some() {
                         profile.resolve_url(&mut p)?;
@@ -888,7 +887,6 @@ impl Instance {
                     if configure && !self.contexts.contains_key(&name) && (first || self.attached) {
                         profile.configure(self.browser.native_mut()?,(!name.is_empty()).then_some(name.as_str()),first).await?;
                     }
-                    if configure && first {profile.seed(self.browser.native_mut()?).await?;}
                     self.initialized.insert(name);
                     if let Some(url)=url{
                         Box::pin(self.browser.execute(json!({"action":"goto","url":url,"tab":id,"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))).await?;

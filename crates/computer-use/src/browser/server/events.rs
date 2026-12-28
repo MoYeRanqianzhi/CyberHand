@@ -122,6 +122,7 @@ impl Channel {
             self.retire_sockets(tab, event.event == "close");
         }
         match event.event.as_str() {
+            "download" => self.publish_download(&page, &context, &scope, d)?,
             "request" | "response" | "requestfinished" | "requestfailed" => {
                 self.traffic_event(&page, &context, &scope, &event.event, d)?;
             }

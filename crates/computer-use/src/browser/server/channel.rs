@@ -40,6 +40,7 @@ pub(super) struct Channel {
     pub(super) private: HashSet<String>,
     subscriptions: HashSet<(String, String)>,
     pub(super) requests: api::Store,
+    pub(super) streams: super::artifact::Streams,
     pub(super) traffic: network::Traffic,
     pub(super) socket_rules: HashMap<String, socket::Rule>,
     pub(super) cursor: u64,
@@ -74,6 +75,7 @@ impl Channel {
             private: HashSet::new(),
             subscriptions: HashSet::new(),
             requests: api::Store::default(),
+            streams: Default::default(),
             traffic: network::Traffic::default(),
             socket_rules: HashMap::new(),
             cursor,
@@ -274,6 +276,9 @@ impl Channel {
         self.socket_rules.remove(guid);
         if let Some(object) = self.objects.remove(guid) {
             match object.kind {
+                "Stream" => {
+                    self.streams.remove(guid);
+                }
                 "APIRequestContext" => self.requests.dispose(guid),
                 "Request" => self.traffic.remove(&object),
                 _ => {}
@@ -531,6 +536,8 @@ impl Channel {
             }
             ("Playwright", "newRequest") => self.new_request(guid, params)?,
             ("APIRequestContext", _) => return self.api_command(guid, &object, method, params),
+            ("Artifact", _) => return self.artifact_command(&object, method),
+            ("Stream", _) => return self.stream_command(guid, method, params),
             ("Request" | "Response", _) => return self.network_command(&object, method),
             ("BindingCall", _) => return self.answer_binding(&object, method, params),
             ("Route", _) => return self.answer_route(&object, method, params),
@@ -660,10 +667,18 @@ impl Channel {
             .clone();
         let scope = &object.scope;
         let mut result = match outcome {
+            Outcome::Stream(file) => return self.publish_stream(guid, scope, file),
             Outcome::Value(result) => result,
             Outcome::Fetched(response) => return self.requests.publish(guid, *response),
         };
+        if object.kind == "Artifact" {
+            if method == "delete" {
+                self.dispose(guid);
+            }
+            return Ok(result);
+        }
         Ok(match method {
+            "read" if object.kind == "Stream" => result,
             "goto" | "reload" | "goBack" | "goForward" | "response" => {
                 self.navigation_response(scope, &result)?
             }
@@ -757,6 +772,7 @@ impl Channel {
 
 pub(super) enum Outcome {
     Value(Value),
+    Stream(std::fs::File),
     Fetched(Box<api::Fetched>),
 }
 

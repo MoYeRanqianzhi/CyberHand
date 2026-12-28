@@ -77,6 +77,7 @@ pub(super) struct State {
     // Only the host can opt an attached browser into native file paths.
     pub local_files: bool,
     pub default_downloads: bool,
+    pub denied_downloads: std::collections::HashSet<String>,
     pub cdp_contexts: std::collections::HashSet<String>,
     pub guest_contexts: std::collections::HashSet<String>,
     pub sessions: super::session::Sessions,

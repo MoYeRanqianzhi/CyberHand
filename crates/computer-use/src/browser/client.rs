@@ -2,6 +2,7 @@
 //! endpoint. The remote browser owns contexts, pages and evaluation
 //! worlds. A connection never opens a second native debugger transport.
 mod api;
+mod artifact;
 mod callbacks;
 mod commands;
 mod input;

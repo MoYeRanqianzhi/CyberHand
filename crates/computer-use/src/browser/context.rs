@@ -378,6 +378,19 @@ impl Browser {
         initialize: bool,
     ) -> Result<()> {
         ensure!(ctx.is_object(), "expected context settings");
+        if initialize
+            && let Some(policy) = ctx
+                .get("acceptDownloads")
+                .filter(|v| *v != "internal-browser-default")
+        {
+            let accept = match policy.as_str() {
+                Some("accept") => true,
+                Some("deny") => false,
+                _ => policy.as_bool().context("expected a download policy")?,
+            };
+            self.download_policy(&self.context_id(name)?, accept)
+                .await?;
+        }
         let mut operations = Vec::new();
         if initialize && let Some(state) = ctx.get("storageState") {
             operations.push(json!({"action":"state-load","state":state,"merge":true}));

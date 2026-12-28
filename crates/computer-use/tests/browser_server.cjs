@@ -440,6 +440,36 @@ async function sharedRoutes(first){
     }finally{server.close()}
 }
 
+// The file belongs to the context. Closing its tab and consuming a
+// second cursor must neither invalidate nor rewind an open stream.
+async function downloads(context){
+    const page=await context.newPage()
+    const pending=page.waitForEvent('download',{timeout:7000})
+    const size=640*1024+17
+    await page.evaluate(size=>{
+        const a=document.createElement('a')
+        a.href=URL.createObjectURL(new Blob([Uint8Array.from({length:size},(_,i)=>i%251)]))
+        a.download='example.bin'
+        document.body.appendChild(a)
+        a.click()
+    },size)
+    const item=await pending
+    assert.equal(item.suggestedFilename(),'example.bin')
+    assert.equal(item.page(),page)
+    assert.equal(await item.failure(),null)
+    await page.close()
+    const expected=Buffer.from(Uint8Array.from({length:size},(_,i)=>i%251))
+    const target=require('node:path').join(process.env.CH_PEER_DIR,'saved.bin')
+    async function read(){
+        const result=[]
+        for await(const chunk of await item.createReadStream())result.push(chunk)
+        assert.deepEqual(Buffer.concat(result),expected)
+    }
+    await Promise.all([read(),read(),item.saveAs(target)])
+    assert.deepEqual(await require('node:fs/promises').readFile(target),expected)
+    await item.delete()
+    await assert.rejects(item.createReadStream())
+}
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -456,6 +486,7 @@ async function test(){
     const left = await first.newContext({viewport:{width:620,height:420},locale:'en-US'})
     const right = await second.newContext()
     await api(left,right)
+    await downloads(left)
     const a = await left.newPage()
     const b = await right.newPage()
     assert.equal(first.contexts().length,1)

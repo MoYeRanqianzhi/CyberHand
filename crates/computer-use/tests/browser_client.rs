@@ -84,12 +84,27 @@ async fn isolated(engine: Engine, endpoint: &str) -> Result<()> {
     page.wait_for_event(before, "workerclosed", Duration::from_secs(5))
         .await?;
     assert!(page.evaluate_worker(&worker.id, "self.x").await.is_err());
+    // Neither the download event nor the local cache is visible to a
+    // sibling connection, even when both use the same context name.
+    let before = a.event_cursor();
+    page.evaluate("(()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([new Uint8Array([0,255,7])]));a.download='x.bin';document.body.append(a);a.click()})()").await?;
+    page.wait_for_event(before, "download", Duration::from_secs(6))
+        .await?;
+    let item = page.downloads().pop().context("download not announced")?;
+    assert!(b.page(None)?.downloads().is_empty());
+    assert!(b.page(None)?.download_file(&item.id).await.is_err());
+    let path = page.download_path(&item.id).await?;
+    assert!(path.ends_with(&item.id));
+    assert_eq!(std::fs::read(&path)?, [0, 255, 7]);
+    assert_eq!(page.downloads()[0].received, 3);
     commands(&mut a).await?;
     callbacks(&mut a).await?;
     network(&mut a).await?;
     a.close_page(&left).await?;
     assert!(a.page(Some(&left)).is_err());
+    assert!(path.exists());
     a.close_context("test").await?;
+    assert!(!path.exists());
     a.close().await?;
     assert!(b.connected());
     b.page(None)?
