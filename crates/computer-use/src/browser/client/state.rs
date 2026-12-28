@@ -33,6 +33,7 @@ pub(super) struct State {
     pub routes: HashMap<String, crate::browser::route::Routes>,
     pub recordings: super::recording::Recordings,
     pub movies: super::video::Movies,
+    pub casts: super::screencast::Casts,
     pub sockets: super::socket::Sockets,
     pub choosers: HashMap<String, super::upload::Chooser>,
     pub engines: HashMap<String, super::selector::Engines>,
@@ -301,6 +302,7 @@ impl State {
                 self.callbacks.disposed(&id, &o);
                 self.movies.forget(&o.kind, &o.id);
                 if o.kind == "Page" {
+                    self.close_cast(&o.id);
                     self.choosers.remove(&id);
                 }
                 if o.kind == "BrowserContext" {
@@ -371,6 +373,7 @@ impl State {
         };
         match (source.kind.as_str(), method) {
             ("Browser", "close") => return Ok(false),
+            ("Page", "screencastFrame") => self.screencast_frame(guid, p)?,
             ("Page", "download") => self.download_event(guid, &p)?,
             ("Page", "fileChooser") => self.file_chooser(guid, &p)?,
             ("Page" | "Worker", "webSocket") | ("WebSocket", _) => {
@@ -425,6 +428,7 @@ impl State {
             }
             ("BrowserContext", "close") => self.objects.get_mut(guid).unwrap().retired = true,
             ("Page", "close" | "crash") => {
+                self.close_cast(&source.id.clone());
                 if let Ok(tab) = self.tab(guid) {
                     self.journal.push(&tab, method, Value::Null)
                 }

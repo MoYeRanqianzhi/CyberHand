@@ -27,6 +27,9 @@ impl Movies {
     pub fn has(&self, tab: &str) -> bool {
         self.pages.contains_key(tab)
     }
+    pub fn owns(&self, artifact: &str) -> bool {
+        self.pages.values().any(|m| m.id == artifact)
+    }
     pub fn forget(&mut self, kind: &str, id: &str) {
         match kind {
             "BrowserContext" => {
@@ -169,8 +172,7 @@ impl PlaywrightBrowser {
             let mut data = if webm {
                 video::webm_metadata(&bytes)?
             } else {
-                ensure!(bytes.get(4..8) == Some(b"ftyp"), "invalid MP4 video");
-                json!({"mime":"video/mp4"})
+                video::mp4_metadata(&bytes)?
             };
             data["base64"] = json!(STANDARD.encode(bytes));
             Ok(data)

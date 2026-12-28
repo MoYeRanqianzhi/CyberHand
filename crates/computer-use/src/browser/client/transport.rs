@@ -216,6 +216,7 @@ impl Rpc {
                 // Remove private files even if the host retains its view.
                 let mut data = state.lock().unwrap();
                 data.downloads.clear();
+                data.casts = Default::default();
                 if let Err(error) = result {
                     data.error = Some(error.to_string())
                 }

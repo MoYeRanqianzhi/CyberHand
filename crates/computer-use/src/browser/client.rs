@@ -10,6 +10,7 @@ mod network;
 mod operations;
 mod recording;
 mod routing;
+mod screencast;
 mod selector;
 mod snapshot;
 mod socket;

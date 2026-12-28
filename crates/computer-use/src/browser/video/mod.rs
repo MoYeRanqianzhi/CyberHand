@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 pub(super) use context::Recordings;
 pub use context::{RecordedVideo, VideoOptions, VideoSize};
+pub(super) use mp4::inspect as mp4_metadata;
 pub(super) use webm::inspect as webm_metadata;
 
 #[derive(Clone, Copy)]
@@ -149,6 +150,39 @@ impl Config {
     }
 }
 
+// Apply the same size, codec and rate constraints to both transports.
+// A remote peer receives only display parameters. A caller-supplied
+// filename is always resolved on the machine that owns the workspace.
+pub(super) struct RemoteCapture {
+    pub args: Value,
+    pub info: Value,
+    pub format: &'static str,
+    pub encoder: Option<Video>,
+}
+
+pub(super) fn remote_options(p: &Value, viewport: &Value, local: bool) -> Result<RemoteCapture> {
+    let config = Config::parse(
+        p,
+        &json!({"clientWidth":viewport["width"],"clientHeight":viewport["height"]}),
+        true,
+    )?;
+    let format = if config.mp4 { "mp4" } else { "webm" };
+    let quality = p["quality"].as_u64().unwrap_or(88);
+    ensure!(quality <= 100, "JPEG quality must be between 0 and 100");
+    let args = json!({"size":{"width":config.width,"height":config.height},"fps":config.fps,"format":format,"quality":quality});
+    let info =
+        json!({"width":config.width,"height":config.height,"fps":config.fps,"mime":config.mime()});
+    let encoder = local
+        .then(|| Video::new(config, None, &Value::Null, &Value::Null))
+        .transpose()?;
+    Ok(RemoteCapture {
+        args,
+        info,
+        format,
+        encoder,
+    })
+}
+
 impl Video {
     fn encoder(config: Config) -> Result<(SyncSender<Event>, oneshot::Receiver<Result<Encoded>>)> {
         let (tx, rx) = mpsc::sync_channel(5);
@@ -198,7 +232,7 @@ impl Video {
             config,
         })
     }
-    fn frame(&mut self, p: &Value) {
+    pub(super) fn frame(&mut self, p: &Value) {
         let ms = self.start.elapsed().as_millis() as u64;
         let fps = self.config.fps as u64;
         let Some(image) = p["data"].as_str() else {
@@ -257,6 +291,14 @@ impl Video {
             self.last = Some(ms)
         }
     }
+    pub(super) async fn inline(self, final_frame: Option<String>) -> Result<Value> {
+        Ok(self
+            .finish(final_frame)
+            .await?
+            .map(Encoded::inline)
+            .unwrap_or_default())
+    }
+
     async fn finish(self, final_frame: Option<String>) -> Result<Option<Encoded>> {
         let ms = self.start.elapsed().as_millis() as u64;
         let Some((tx, done)) = self.encoder else {
@@ -544,11 +586,7 @@ impl Page<'_> {
                     })
                     .context("recording stopped")?;
                 cleanup.armed = false;
-                Ok(video
-                    .finish(final_frame)
-                    .await?
-                    .map(Encoded::inline)
-                    .unwrap_or_default())
+                video.inline(final_frame).await
             }
             "video-show-actions" | "video-hide-actions" => {
                 let show = p["action"] == "video-show-actions";

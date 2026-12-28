@@ -4908,6 +4908,74 @@ def check_channel_callbacks(cli):
     print("Connected browser callbacks, nested actions, graphs and initialization passed.")
 
 
+def check_channel_casts(guest, folder):
+    """The peer may queue frames before the first reply and during a callback."""
+    guest("run-code",r"""async page=>{
+        await page.screencast.start({onFrame:()=>{}})
+        throw new Error("interrupt cast")
+    }""",fail=True)
+    guest("video-stop",fail=True)
+    earliest=time.time()*1000-1000
+    frames,maximum,movie,again,viewport=guest("run-code",r"""async page=>{
+        const frames=[], cast=page.screencast
+        const viewport=await page.evaluate(()=>[innerWidth,innerHeight])
+        let active=0,max=0
+        await page.evaluate(()=>document.body.style.background="white")
+        const note=await cast.showOverlay("<div>Sample</div>")
+        await cast.hideOverlays()
+        await cast.showOverlays()
+        await note.dispose()
+        await cast.showChapter("Demo",{duration:100})
+        const style=await cast.showActions({position:"bottom",fontSize:16,cursor:"none"})
+        await cast.start({size:{width:320,height:180},fps:15,path:"live.webm",onFrame:async f=>{
+            max=Math.max(max,++active)
+            await page.title()
+            frames.push([f.data[0],f.data[1],f.timestamp,f.viewportWidth,f.viewportHeight])
+            await page.waitForTimeout(75)
+            --active
+        }})
+        await page.waitForTimeout(180)
+        for(const color of ["blue","green","red","yellow","purple"]){
+            await page.evaluate(color=>document.body.style.background=color,color)
+            await page.waitForTimeout(160)
+        }
+        const movie=await cast.stop()
+        await style.dispose()
+        let next=0
+        const later=await cast.start({onFrame:async()=>{
+            ++next
+            await cast.stop()
+        }})
+        await page.evaluate(()=>document.body.style.background="blue")
+        await page.waitForTimeout(380)
+        await later.dispose()
+        return [frames,max,movie,next,viewport]
+    }""","--browser-root=.","--timeout=35000")["result"]
+    latest=time.time()*1000+1000
+    assert len(frames)>=2 and maximum==1 and again==1,(frames,maximum,again)
+    assert all(f[:2]==[255,216] and f[3:]==viewport and earliest<=f[2]<=latest for f in frames),frames
+    assert movie["frames"]>=2 and movie["bytes"]==(folder/"live.webm").stat().st_size,movie
+    assert (folder/"live.webm").read_bytes()[:4]==bytes.fromhex("1a45dfa3")
+    # A script chooses neither the stop target nor the destination of
+    # a recording started by a separate host command on the same page.
+    guest("video-start","manual.mp4","--size=320x180","--fps=15")
+    denied=guest("run-code",r"""async page=>{
+        let denied=false
+        try{await page.screencast.stop()}catch(e){denied=e.message.includes("owned")}
+        await page.evaluate(()=>document.body.style.background="red")
+        await page.waitForTimeout(290)
+        await page.evaluate(()=>document.body.style.background="blue")
+        await page.waitForTimeout(550)
+        return denied
+    }""")["result"]
+    result=guest("video-stop")["result"]
+    data=(folder/"manual.mp4").read_bytes()
+    assert denied and data[4:8]==b"ftyp" and result["bytes"]==len(data),result
+    assert result["frames"]>=2 and result["fps"]==15 and result["duration"]>=400,result
+    assert 0<result["width"]<=320 and 0<result["height"]<=180,result
+    print("Remote screencast callbacks, nested stop, overlays and video export passed.")
+
+
 def check_channel_movies(guest, folder, tab):
     """A save must not occupy the slot needed to close its recording page."""
     result=guest("run-code",r"""async page=>{
@@ -4977,6 +5045,7 @@ def check_channel_recordings(peer, folder, tab):
             assert {"frame-snapshot","screencast-frame"}<=kinds,kinds
             assert (b'"visit"' in z.read("trace.trace"))==(name=="first")
     print("Channel HAR and trace chunks with screenshots and DOM snapshots passed.")
+    check_channel_casts(guest,folder)
     check_channel_movies(guest,folder,tab)
 
 

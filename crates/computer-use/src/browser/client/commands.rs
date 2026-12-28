@@ -316,6 +316,9 @@ impl PlaywrightBrowser {
             }
             "realms" => self.rpc.state(|s| s.realms(&tab))?,
             "har-save" => Box::pin(self.save_har(&tab, &p, limit)).await?,
+            name if name.starts_with("video-") => {
+                Box::pin(self.cast_command(&tab, name, &p, limit)).await?
+            }
             "page-video-save" | "page-video-path" | "page-video-delete" => {
                 Box::pin(self.video_artifact(&tab, action, limit)).await?
             }

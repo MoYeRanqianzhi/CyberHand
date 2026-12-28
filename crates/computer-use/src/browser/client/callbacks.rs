@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 pub(super) struct Pending {
     run: Uuid,
+    frame: Option<Uuid>,
     prompt: Option<(String, u64)>,
     cooperative: bool,
     future: Pin<Box<dyn Future<Output = Result<Value>> + Send>>,
@@ -250,6 +251,12 @@ impl PlaywrightBrowser {
                         | "unroute-websocket"
                         | "socket-action"
                         | "socket-answer"
+                        | "video-start"
+                        | "video-stop"
+                        | "video-drain"
+                        | "page-video-save"
+                        | "page-video-delete"
+                        | "page-video-path"
                         | "info"
                         | "tab-list"
                 ))
@@ -259,7 +266,7 @@ impl PlaywrightBrowser {
         let run = run_id(&p)?;
         let mut work = if continuing {
             let id = Uuid::parse_str(text(&p, "continuation")?)?;
-            let work = {
+            let mut work = {
                 let mut pending = self.pending.lock().unwrap();
                 ensure!(
                     pending.get(&id).is_some_and(|c| c.run == run),
@@ -271,6 +278,9 @@ impl PlaywrightBrowser {
                 drop(work);
                 self.release(Some(run)).await;
                 return Ok(json!({"browserId":self.id,"result":null}));
+            }
+            if let Some(id) = work.frame.take() {
+                self.resume_frame(id).await?;
             }
             work
         } else {
@@ -304,6 +314,7 @@ impl PlaywrightBrowser {
             };
             Pending {
                 run,
+                frame: None,
                 prompt,
                 cooperative: p["_cooperative"] == true,
                 future: Box::pin(async move { view.dispatch(p).await }),
@@ -314,6 +325,13 @@ impl PlaywrightBrowser {
             ready=self.rpc.wait(|s|s.next_callback(run,work.prompt.as_ref()))=>Some(ready?),
             result=&mut work.future=>return result,
             _=tokio::time::sleep(Duration::from_millis(25)),if work.cooperative=>None,
+            // Poll the actual command first. Slow handlers on a page
+            // that repaints continuously must still let it complete.
+            ready=self.rpc.wait(|s|Ok(s.casts.take(run,None)))=>{
+                let (id,task)=ready?;
+                work.frame=Some(id);
+                Some(task)
+            }
         };
         let key = Uuid::new_v4();
         let mut out = json!({"browserId":self.id,"continuation":key.to_string()});
@@ -521,6 +539,7 @@ impl PlaywrightBrowser {
         let ending = |id: Uuid| run.is_none_or(|only| only == id);
         let actions = self.rpc.state(|s| {
             let mut out = s.release_routes(run);
+            out.extend(s.release_casts(run));
             for group in s.engines.values_mut() {
                 group.release(run, &mut out);
             }

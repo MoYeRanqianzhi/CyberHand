@@ -166,3 +166,156 @@ pub(super) fn mux(movie: Movie) -> Result<Vec<u8>> {
     });
     Ok(bytes)
 }
+
+// CyberHand emits a sample table, while Chromium streams one or more
+// movie fragments with an initially empty table. Both contain a single
+// AV1 video track. Report its actual dimensions, which can be smaller
+// than the requested bounding box. Never visit compressed sample data.
+pub(in crate::browser) fn inspect(bytes: &[u8]) -> Result<serde_json::Value> {
+    fn word(b: &[u8], i: usize) -> Result<u32> {
+        Ok(u32::from_be_bytes(
+            b.get(i..i + 4).context("truncated MP4 field")?.try_into()?,
+        ))
+    }
+    fn wide(b: &[u8], i: usize) -> Result<u64> {
+        Ok(u64::from_be_bytes(
+            b.get(i..i + 8).context("truncated MP4 field")?.try_into()?,
+        ))
+    }
+    ensure!(bytes.get(4..8) == Some(b"ftyp"), "invalid MP4 header");
+    let (mut dimensions, mut duration) = (None, None);
+    let (mut frames, mut media, mut sizes) = (0u64, 0u64, 0u64);
+    let mut stack = vec![(b"root", bytes)];
+    let mut boxes = 0;
+    while let Some((parent, rest)) = stack.last_mut() {
+        if rest.is_empty() {
+            stack.pop();
+            continue;
+        }
+        boxes += 1;
+        ensure!(boxes <= 1_500_000, "too many MP4 boxes");
+        let kind: &[u8; 4] = rest.get(4..8).context("truncated MP4 box")?.try_into()?;
+        let (n, header) = match word(rest, 0)? {
+            0 => (rest.len(), 8),
+            1 => (usize::try_from(wide(rest, 8)?)?, 16),
+            n => (n as usize, 8),
+        };
+        let body = rest.get(header..n).context("invalid MP4 box size")?;
+        *rest = &rest[n..];
+        match (*parent, kind) {
+            (b"root", b"moov" | b"moof")
+            | (b"moov", b"trak")
+            | (b"trak", b"mdia")
+            | (b"mdia", b"minf")
+            | (b"minf", b"stbl")
+            | (b"moof", b"traf") => stack.push((kind, body)),
+            (b"root", b"mdat") => media += body.len() as u64,
+            (b"moov", b"mvhd") => {
+                let (scale, ticks) = match body.first() {
+                    Some(0) => (word(body, 12)?, word(body, 16)? as u64),
+                    Some(1) => (word(body, 20)?, wide(body, 24)?),
+                    _ => anyhow::bail!("invalid MP4 movie header"),
+                };
+                ensure!(scale > 0, "invalid video timescale");
+                duration = Some(u64::try_from(
+                    (ticks as u128 * 1000 + scale as u128 / 2) / scale as u128,
+                )?);
+            }
+            (b"stbl", b"stsd") => {
+                ensure!(
+                    dimensions.is_none()
+                        && word(body, 4)? == 1
+                        && body.get(12..16) == Some(b"av01"),
+                    "expected one AV1 track"
+                );
+                let wh = word(body, 40)?;
+                dimensions = Some((wh >> 16, wh & 65535));
+            }
+            (b"stbl", b"stsz") => {
+                let size = word(body, 4)? as u64;
+                let n = word(body, 8)? as usize;
+                ensure!(frames + n as u64 <= 1_500_000, "too many video samples");
+                if size == 0 {
+                    ensure!(body.len() == 12 + 4 * n, "invalid video sample sizes");
+                    for i in 0..n {
+                        sizes += word(body, 12 + 4 * i)? as u64;
+                    }
+                } else {
+                    sizes += size * n as u64;
+                }
+                frames += n as u64;
+            }
+            (b"traf", b"trun") => {
+                let flags = word(body, 0)?;
+                let n = word(body, 4)? as usize;
+                let start = 8 + 4 * (flags & 5).count_ones() as usize;
+                let stride = 4 * (flags & 0xf00).count_ones() as usize;
+                ensure!(
+                    frames + n as u64 <= 1_500_000 && body.len() == start + stride * n,
+                    "invalid video sample run"
+                );
+                if flags & 0x200 != 0 {
+                    let first = start + if flags & 0x100 != 0 { 4 } else { 0 };
+                    for i in 0..n {
+                        sizes += word(body, first + stride * i)? as u64;
+                    }
+                }
+                frames += n as u64;
+            }
+            _ => {}
+        }
+    }
+    let (width, height) = dimensions.context("missing MP4 video track")?;
+    let duration = duration.context("missing MP4 duration")?;
+    ensure!(
+        width > 0 && height > 0 && frames > 0 && frames <= media && sizes <= media,
+        "invalid MP4 samples"
+    );
+    Ok(
+        serde_json::json!({"mime":"video/mp4","width":width,"height":height,"duration":duration,"frames":frames}),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn sample_tables_and_fragments_respect_their_box_boundaries() {
+    use super::Sample;
+    let bytes = mux(Movie {
+        width: 320,
+        height: 180,
+        fps: 25,
+        duration: 694,
+        samples: vec![
+            Sample {
+                ms: 0,
+                key: true,
+                data: vec![10, 4, 0, 0, 0, 0],
+            },
+            Sample {
+                ms: 423,
+                key: false,
+                data: vec![1, 2, 3],
+            },
+        ],
+    })
+    .unwrap();
+    assert_eq!(
+        inspect(&bytes).unwrap(),
+        serde_json::json!({"mime":"video/mp4","width":320,"height":180,"duration":694,"frames":2})
+    );
+    for n in 0..bytes.len() {
+        assert!(inspect(&bytes[..n]).is_err())
+    }
+    let mut fragments = bytes;
+    atom(&mut fragments, b"moof", |b| {
+        atom(b, b"traf", |b| {
+            atom(b, b"trun", |b| {
+                words(b, &[0x01000305, 2, 128, 0, 234, 1, 912, 3]);
+            })
+        })
+    });
+    assert!(inspect(&fragments).is_err());
+    atom(&mut fragments, b"mdat", |b| words(b, &[0]));
+    assert_eq!(inspect(&fragments).unwrap()["frames"], 4);
+    assert!(inspect(b"\0\0\0\x01ftyp").is_err());
+}
