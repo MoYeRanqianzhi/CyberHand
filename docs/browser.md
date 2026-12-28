@@ -564,6 +564,20 @@ ch test --only-changed=main
 
 界面使用独立的临时 Chromium 窗口，`--ui-executable PATH` 只选择这个窗口的程序。使用 `--ui-no-open` 可打印含私有地址的 JSON，在本机浏览器中手动打开。用 `--ui-host localhost` 和 `--ui-port 0` 选择回环地址和可用端口，用 `--ui-timeout 600000` 限制服务时长为十分钟。地址持有者可以读取用例源码、下载附件并触发执行，请勿分享。网页只能选择已收集的用例，环境变量和启动服务的权限仍由命令行授予。
 
+调试时运行 `ch test form.spec.ts --debug` 或 `--debug inspector`。测试只用一个执行器，默认显示浏览器窗口，在每条用例的第一次页面操作前暂停。检查器可查看当前页面、接管后释放、单步和继续。调试期间禁用用例和步骤计时，首个意外失败后停止，`--global-timeout` 仍然生效。普通有窗口的测试也可用 `await page.pause()` 打开检查器，普通无头测试会略过这句。
+
+用 `ch test form.spec.ts --debug cli --controller review` 可以只启动调试通道。标准错误会打印本次用例的 `tw-` 会话名。在第二个终端使用相同控制者和打印出的完整名称。下面用 `$session` 代表这个名称。
+
+```sh
+ch browser --controller review attach "$session"
+ch browser --controller review -s "$session" debug-status
+ch browser --controller review -s "$session" step-over
+ch browser --controller review -s "$session" snapshot
+ch browser --controller review -s "$session" resume
+```
+
+`attach` 返回测试浏览器的当前信息。后续命令直接使用同一短期名称，可用 `--tab` 指定暂停的标签，用 `--pause-id` 和 `--browser-id` 核对目标。调试通道随用例结束撤销，无法用它发布、关闭或替换工作进程的浏览器。中途关闭暂停的标签会使该次操作报告错误。
+
 报告器可在配置中使用 `reporter: [["html", {outputFolder: "site", title: "Checkout"}], ["json", {outputFile: "data/run.json"}], ["junit", {outputFile: "data/run.xml", includeProjectInTestName: true}]]`。输出路径相对于配置根目录，目标文件须为新文件。JSON 同时提供 `tests`、按项目和用例组织的 `suites` 以及 `stats`。JUnit 输出包含附件路径。选择 `github` 时向标准错误写入带文件和行号的工作流批注。
 
 运行 `ch show-report` 打开当前工作区和控制者最近生成的 HTML 报告。也可以提供 HTML 文件、目录或根目录包含 `index.html` 的 ZIP。默认使用独立的临时浏览器和回环端口 9323。可用 `--browser firefox`、`--executable PATH`、`--host localhost` 和 `--port 0` 选择浏览器及本地端口。指定 `--no-open` 时仅打印含私有地址的 JSON，关闭服务用 Ctrl+C。HTML 报告可包含脚本，只打开可信来源的报告。

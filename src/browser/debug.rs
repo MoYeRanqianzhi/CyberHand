@@ -12,6 +12,7 @@ pub(super) struct Debugger(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     manual: bool,
+    test: Option<Uuid>,
     stop: Option<Breakpoint>,
     paused: Option<Paused>,
 }
@@ -80,6 +81,17 @@ impl Debugger {
     pub fn manual(&self, active: bool) {
         self.0.lock().unwrap().manual = active;
     }
+    // Tests share a worker but a step belongs to one attempt. Only
+    // the original interpreter can consume the initial breakpoint.
+    pub fn arm(&self, run: Uuid) {
+        let mut state = self.0.lock().unwrap();
+        state.test = Some(run);
+        state.stop = Some(Breakpoint {
+            run: Some(run),
+            at: None,
+            resumed: None,
+        });
+    }
     pub fn status(&self) -> Value {
         let state = self.0.lock().unwrap();
         if let Some(paused) = &state.paused {
@@ -103,6 +115,10 @@ impl Debugger {
     }
     pub fn release(&self, run: Option<Uuid>) {
         let mut state = self.0.lock().unwrap();
+        if state.test.is_some() && (run.is_none() || state.test == run) {
+            state.test = None;
+            state.stop = None;
+        }
         if state
             .paused
             .as_ref()
@@ -171,6 +187,17 @@ impl Debugger {
         Ok(self.status())
     }
 
+    // Only page operations have a frame scope and a tab. A test
+    // worker also sends setup, tracing and context disposal commands
+    // through the same channel. They must not consume a step.
+    pub fn page_action(p: &Value) -> bool {
+        p["tab"].is_string()
+            && p["frames"].is_array()
+            && !matches!(
+                p["action"].as_str(),
+                Some("events" | "realms" | "event-cursor" | "debug-hold" | "debug-status")
+            )
+    }
     pub fn before(&self, action: &str, p: &Value, tab: &str) -> Result<Option<Suspension>> {
         // Internal housekeeping is invisible to the user. A step stops
         // before an actual action, never halfway through a callback reply.
@@ -203,6 +230,12 @@ impl Debugger {
         }
         let site = &p["_site"];
         let run = Uuid::parse_str(site["run"].as_str().context("missing script ID")?)?;
+        if !immediate
+            && let Some(test) = state.test
+            && (test != run || !Self::page_action(p))
+        {
+            return Ok(None);
+        }
         let file = site["file"].as_str().unwrap_or("run.js").replace('\\', "/");
         let line = site["line"].as_u64().unwrap_or(0);
         if !immediate

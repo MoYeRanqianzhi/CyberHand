@@ -356,16 +356,34 @@ impl Worker<'_> {
     }
     async fn drive(&mut self, pool: &Pool, owner: &Controller, mut script: Script) -> Result<()> {
         let mut idle = Instant::now() + Duration::from_secs(30);
+        let mut debug = crate::browser::ipc::test::Session::default();
         loop {
             let local = self.current.as_ref().map_or(Some(idle), |case| {
+                // A user may inspect a timed step or a test with its
+                // own timeout. The outer run deadline still applies.
+                if self.run.options.debug.is_some() {
+                    return None;
+                }
                 deadline(case.start, case.timeout)
                     .into_iter()
                     .chain(case.steps.iter().copied())
                     .min()
             });
-            let end = local.into_iter().chain(self.run.global).min();
+            // A headed page.pause() can also occur without --debug.
+            // Suspend just its local budget, never a global deadline,
+            // the Stop command, or the timeout of a subsequent call.
+            let pausing = Cell::new(false);
+            let global = self.run.global;
             let stop = async {
-                if let Some(time) = end {
+                if let Some(time) = local
+                    && global.is_none_or(|g| time < g)
+                {
+                    tokio::time::sleep_until(time).await;
+                    if !pausing.get() {
+                        return;
+                    }
+                }
+                if let Some(time) = global {
                     tokio::time::sleep_until(time).await
                 } else {
                     std::future::pending::<()>().await
@@ -374,7 +392,7 @@ impl Worker<'_> {
             let run = self.run;
             ensure!(!run.stopped(), "test run stopped");
             let next = async {
-                match script.next().await {
+                match debug.during(script.next()).await? {
                     Event::Done(result) => {
                         result?;
                         ensure!(
@@ -387,9 +405,41 @@ impl Worker<'_> {
                     }
                     Event::Call(call) => {
                         let answer = if call.name == "browser" {
-                            Box::pin(self.browser(pool, owner, call.args)).await
+                            let pause = (call.args["action"] == "pause").then(Instant::now);
+                            pausing.set(pause.is_some());
+                            if Box::pin(debug.prepare(
+                                run.options.debug.as_ref(),
+                                &run.options.home,
+                                pool,
+                                owner,
+                                &call.args,
+                            ))
+                            .await?
+                            {
+                                let reply = debug
+                                    .during(Box::pin(self.browser(pool, owner, call.args)))
+                                    .await?;
+                                if let (Some(start), Some(case)) = (pause, &mut self.current) {
+                                    let delay = start.elapsed();
+                                    if case.timeout != 0 {
+                                        case.timeout =
+                                            case.timeout.saturating_add(delay.as_millis() as u64);
+                                    }
+                                    for end in &mut case.steps {
+                                        *end += delay;
+                                    }
+                                }
+                                reply
+                            } else {
+                                Ok(
+                                    json!({"result":null,"tab":call.args["tab"],"browserId":call.args["browserId"]}),
+                                )
+                            }
                         } else {
-                            self.control(call.args).await
+                            if call.args["event"] == "end" {
+                                debug.close().await;
+                            }
+                            debug.during(self.control(call.args)).await?
                         };
                         let _ = call
                             .reply

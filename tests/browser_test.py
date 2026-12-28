@@ -859,6 +859,50 @@ test('fresh',async({browser,context,page})=>{
         assert files["video"].read_bytes().startswith(b"\x1aE\xdf\xa3")
     print("Shared browser, isolated context, automatic trace, screenshot and video passed for", list(presets))
     if "chromium" in presets:
+        # The worker owns the page, even between actions. Explicitly
+        # request a headless fixture so this also runs without a desktop.
+        write("debug/example.spec.ts", """
+            import { test } from '@playwright/test'
+            test.use({headless:true})
+            test("control", async ({page}) => {
+                await page.setContent("<h1>Ready</h1>")
+                await page.pause()
+            })
+        """)
+        debug = subprocess.Popen([exe, "test", "--debug", "cli", "--controller=probe",
+                                  "--preset=chromium", "--global-timeout=20000"],
+                                 cwd=root / "debug", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            line = next((s for s in debug.stderr if b"ch browser attach tw-" in s), None)
+            assert line, debug.stdout.read()
+            session = line.split()[-1].decode()
+            def inspect(*args, name="probe", fail=False):
+                r = subprocess.run([exe, "browser", "--controller", name, "-s", session, *args],
+                                   cwd=root / "debug", env=env, capture_output=True, timeout=5)
+                assert (r.returncode != 0) == fail, r
+                return json.loads(r.stdout)
+            inspect("attach", session, name="other", fail=True)
+            first = inspect("debug-status")["result"]
+            assert first["action"] == "set-content" and first["line"] == 5, first
+            inspect("step-over", "--pause-id=" + first["pauseId"])
+            until = time.monotonic() + 5
+            while True:
+                second = inspect("debug-status")["result"]
+                if second["paused"]:
+                    break
+                assert time.monotonic() < until, second
+                time.sleep(.05)
+            assert second["action"] == "pause" and second["line"] == 6, second
+            inspect("resume", "--pause-id=" + first["pauseId"], fail=True)
+            assert inspect("eval", "() => document.body.innerText")["result"] == "Ready"
+            inspect("resume", "--pause-id=" + second["pauseId"])
+            assert json.loads(debug.stdout.read())["expected"] == 1
+            inspect("debug-status", fail=True)
+        finally:
+            debug.wait(timeout=25)
+        assert run("debug", "--preset=chromium")["expected"] == 1
+        print("Test debugger, scoped attachment, stepping, stale pause and headless pause passed.")
+
         write("images/playwright.config.json", json.dumps({
             "use": {"preset": "chromium", "viewport": {"width": 320, "height": 240}},
             "expect": {"timeout": 1000, "toHaveScreenshot": {"pathTemplate": "shots/{arg}{ext}"},

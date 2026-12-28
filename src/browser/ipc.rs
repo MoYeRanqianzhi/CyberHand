@@ -15,6 +15,8 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
+pub(crate) mod test;
+
 const CHANNEL: &str = "browser-v1";
 const REQUEST: usize = 16 << 20;
 const RESPONSE: usize = 96 << 20;
@@ -43,7 +45,13 @@ async fn receive(pipe: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Va
 trait Channel: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin> Channel for T {}
 
-async fn connect(home: &Path, p: &Value) -> Result<Option<Box<dyn Channel>>> {
+async fn connect(home: &Path, p: &Value, allow_test: bool) -> Result<Option<Box<dyn Channel>>> {
+    if allow_test && let Some(name) = test::binding(p) {
+        let pipe = LocalListener::connect(home, &test::channel(name))
+            .await?
+            .context("no active test with this debug session")?;
+        return Ok(Some(Box::new(pipe)));
+    }
     let mut pipe = LocalListener::connect(home, CHANNEL).await?;
     if pipe.is_none() {
         if p["action"] == "list"
@@ -83,7 +91,7 @@ async fn connect(home: &Path, p: &Value) -> Result<Option<Box<dyn Channel>>> {
 }
 
 pub(crate) async fn call(home: &Path, p: Value, owner: &Controller) -> Result<Value> {
-    let Some(mut pipe) = connect(home, &p).await? else {
+    let Some(mut pipe) = connect(home, &p, true).await? else {
         if p["action"] == "show" {
             return Ok(json!({"result":{"stopped":0}}));
         }
@@ -179,7 +187,13 @@ impl ScriptClient {
             .context("expected browser action")?
             .to_owned();
         if self.pipe.is_none() {
-            self.pipe = connect(home, &p).await?;
+            // A test endpoint is available only when the host selected
+            // its exact session, never from a script-supplied name.
+            let explicit = self
+                .session
+                .as_deref()
+                .is_some_and(|name| p["session"] == name);
+            self.pipe = connect(home, &p, explicit).await?;
         }
         let Some(pipe) = self.pipe.as_mut() else {
             return Ok(json!({"sessions":[]}));
@@ -241,6 +255,7 @@ async fn exchange(
     home: &Path,
     pool: Pool,
     panels: Panels,
+    test: Option<&test::Target>,
 ) -> Result<()> {
     let mut envelope = timeout(Duration::from_secs(10), receive(&mut pipe, REQUEST)).await??;
     // Only the outer envelope of the first request establishes a root.
@@ -260,10 +275,25 @@ async fn exchange(
     } else {
         Access::Tool
     };
+    let owner = match test {
+        Some(target) if owner != target.controller => {
+            return send(
+                &mut pipe,
+                &json!({"error":"this test belongs to another controller"}),
+                RESPONSE,
+            )
+            .await;
+        }
+        Some(target) => target.owner.clone(),
+        None => owner,
+    };
     let mut scripts = std::collections::BTreeMap::new();
     let result = async {
         loop {
-            let p = envelope["request"].take();
+            let mut p = envelope["request"].take();
+            if let Some(target) = test && let Err(e) = target.pin(&mut p, access) {
+                return send(&mut pipe, &json!({"error":format!("{e:#}")}), RESPONSE).await;
+            }
             if let Some(run) = p.get("_script").or_else(|| p["_site"].get("run")) {
                 ensure!(
                     access == Access::Tool,
@@ -313,6 +343,12 @@ async fn exchange(
                     }
                 }
             };
+            if let Some(target) = test && let Some(row) = response.get_mut("reply")
+                && row.get("session").is_some()
+            {
+                row["session"] = json!(target.title);
+                row["controller"] = json!(target.controller.label);
+            }
             if response["reply"]["result"]["base64"]
                 .as_str()
                 .is_some_and(|s| s.len() > RESPONSE - 65536)
@@ -366,7 +402,7 @@ pub(crate) async fn serve() -> Result<()> {
                     let pool=pool.clone();
                     let home=home.clone();
                     let panels=panels.clone();
-                    tasks.spawn_local(async move{let _=exchange(pipe,&home,pool,panels).await;});
+                    tasks.spawn_local(async move{let _=exchange(pipe,&home,pool,panels,None).await;});
                 }
                 _=panels.changed.notified()=>pool.reap().await,
                 _=tasks.join_next(),if !tasks.is_empty()=>{pool.reap().await;}

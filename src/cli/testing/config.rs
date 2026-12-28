@@ -15,6 +15,7 @@ use std::{
 
 pub(super) struct Options {
     pub home: PathBuf,
+    pub debug: Option<(crate::browser::ipc::test::Mode, crate::browser::Controller)>,
     pub ui: Option<std::rc::Rc<super::ui::Session>>,
     pub root: PathBuf,
     pub tsconfig: Option<PathBuf>,
@@ -351,7 +352,7 @@ impl Options {
         if let Some(url) = &base {
             environment.insert("PLAYWRIGHT_TEST_BASE_URL".into(), url.clone());
         }
-        let workers = if args.debug {
+        let workers = if args.debug.is_some() {
             1
         } else if let Some(value) = args.workers.as_deref() {
             concurrency(value)?
@@ -375,7 +376,7 @@ impl Options {
             .clone()
             .unwrap_or_else(|| output.join(".last-run.json"));
         relative(&last_run)?;
-        let max_failures = if args.fail_fast || args.debug {
+        let max_failures = if args.fail_fast || args.debug.is_some() {
             1
         } else {
             args.max_failures
@@ -492,7 +493,7 @@ impl Options {
                 directory.is_dir() && directory.starts_with(&root),
                 "testDir must be inside the configuration directory"
             );
-            let timeout = if args.debug {
+            let timeout = if args.debug.is_some() {
                 0
             } else {
                 args.timeout.unwrap_or(number(&row, "timeout", 30000)?)
@@ -532,7 +533,7 @@ impl Options {
             } else if args.ui.enabled() && options.get("trace").is_none() {
                 options["trace"] = json!({"mode":"on","snapshots":{"dom":true,"aria":true,"screen":true},"screenshots":true,"sources":true});
             }
-            if args.headed || args.debug {
+            if args.headed || args.debug.is_some() {
                 options["headless"] = json!(false)
             }
             if options["browserName"].is_null() {
@@ -594,6 +595,13 @@ impl Options {
         Ok(Self {
             home,
             ui: None,
+            debug: args
+                .debug
+                .map(|mode| {
+                    crate::browser::Controller::cli(args.controller.as_deref())
+                        .map(|owner| (mode, owner))
+                })
+                .transpose()?,
             root,
             tsconfig,
             config,

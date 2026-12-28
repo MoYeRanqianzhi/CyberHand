@@ -113,9 +113,12 @@ pub(super) struct Args {
     /// Show browser windows.
     #[arg(long)]
     headed: bool,
-    /// Use one visible worker without a test timeout and stop at the first failure.
-    #[arg(long)]
-    debug: bool,
+    /// Pause at the first page action of each test in an inspector or a CLI session.
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "inspector")]
+    debug: Option<crate::browser::ipc::test::Mode>,
+    /// CLI controller permitted to inspect a paused test.
+    #[arg(long, requires = "debug")]
+    controller: Option<String>,
     /// Browser tracing mode.
     #[arg(long)]
     trace: Option<String>,

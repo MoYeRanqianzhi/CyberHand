@@ -34,7 +34,7 @@ function source(frame) {
 }
 const target = (session, tab) => ({session:session.session, browserId:session.browserId, tab})
 const cards = new Map()
-let current = null, controlling = false, pending = false
+let current = null, controlling = false, pending = false, inspectorPause
 const screenImage = el('screen')
 function controlled(value) {
   controlling = value
@@ -135,6 +135,13 @@ async function refresh() {
   if (selected !== current) return
   el('owner').textContent = data.controller
   if (data.annotate) return annotate(data)
+  if (data.inspector) {
+    const pinned = data.sessions.find(s=>s.debug.paused && s.tabs.some(t=>t.id===s.debug.tab))
+    if (pinned && pinned.debug.pauseId !== inspectorPause) {
+      inspectorPause = pinned.debug.pauseId
+      if (selected?.tab !== pinned.debug.tab) return select(pinned,pinned.debug.tab)
+    }
+  }
   if (!selected) {
     status('Live')
     return drawGrid(data.sessions)

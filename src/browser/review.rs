@@ -269,6 +269,7 @@ impl Panels {
                 host,
                 auth: format!("Bearer {secret}"),
                 pinned_id,
+                inspector: p["inspector"] == true,
                 frozen,
                 idle: Cell::new(Instant::now() + IDLE),
                 lease: Cell::new(None),
@@ -371,6 +372,7 @@ struct Site {
     host: String,
     auth: String,
     pinned_id: Option<String>,
+    inspector: bool,
     frozen: Option<Frozen>,
     idle: Cell<Instant>,
     lease: Cell<Option<Instant>>,
@@ -382,6 +384,9 @@ impl Panel {
     /// A window is ready only after its own page has loaded.
     pub fn monitor(&mut self, opened: tokio::sync::oneshot::Sender<()>) -> watch::Sender<bool> {
         self.opened = Some(opened);
+        self.stop_handle()
+    }
+    pub fn stop_handle(&self) -> watch::Sender<bool> {
         self._registration.registry.running.borrow()[&self._registration.id]
             .stop
             .clone()
@@ -598,7 +603,9 @@ impl Site {
                     sessions.push(row);
                 }
             }
-            return Ok(json!({"controller":self.owner.label,"sessions":sessions}));
+            return Ok(
+                json!({"controller":self.owner.label,"sessions":sessions,"inspector":self.inspector}),
+            );
         }
         Box::pin(self.live(p, action)).await
     }
