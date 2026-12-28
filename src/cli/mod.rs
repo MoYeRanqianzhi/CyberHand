@@ -43,6 +43,8 @@ enum Cli {
     MergeReports(testing::merge::Args),
     /// Inspect a local or Playwright trace without starting a test.
     Trace(trace::Args),
+    /// Inspect an archived or live trace on a private interactive timeline.
+    ShowTrace(trace::Show),
     /// Show a test report directory, HTML file or ZIP on loopback.
     ShowReport(show_report::Args),
     /// Operate a named browser, isolated context or approved extension tab.
@@ -327,6 +329,11 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
         Cli::Run(args) => args.execute(home, out).await,
         Cli::Test(args) => args.execute(home, out).await,
         Cli::MergeReports(args) => args.execute(home, out).await,
+        Cli::ShowTrace(args) => {
+            *out = json!({});
+            *out = Box::pin(args.execute()).await?;
+            Ok(())
+        }
         Cli::ShowReport(args) => {
             *out = json!({});
             *out = args.execute(home).await?;

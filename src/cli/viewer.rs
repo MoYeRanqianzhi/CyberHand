@@ -183,6 +183,7 @@ impl Window {
             tokio::select! {
                 result=Box::pin(viewing)=>result,
                 result=Box::pin(server.run(listener))=>result,
+                result=Box::pin(site.background())=>result,
                 _=tokio::time::sleep(Duration::from_millis(self.timeout)),if self.timeout>0=>Ok(()),
             }
         };
@@ -220,6 +221,11 @@ pub(super) trait Site {
     fn get(&self, path: &str) -> Result<Option<Asset>>;
     async fn post(&self, _path: &str, _data: Bytes) -> Result<Option<Asset>> {
         Ok(None)
+    }
+    // A viewer may also receive host input (e.g. a trace stream). Keep
+    // that work in the lifetime of its listener and isolated browser.
+    async fn background(&self) -> Result<()> {
+        std::future::pending().await
     }
     fn max_body(&self, _path: &str) -> usize {
         64 << 10

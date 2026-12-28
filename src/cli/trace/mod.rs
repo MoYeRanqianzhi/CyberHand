@@ -2,8 +2,10 @@
 //! never renumbers rows. Ordinary commands return compact JSON and the
 //! explicit --json form exposes the corresponding array without a wrapper.
 mod model;
+mod show;
 mod snapshot;
 mod source;
+pub(super) use show::Show;
 
 use super::viewer::Selection;
 use crate::browser::Controller;

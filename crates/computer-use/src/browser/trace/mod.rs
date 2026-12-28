@@ -22,10 +22,10 @@ use std::{
 use tokio::time::timeout;
 use uuid::Uuid;
 
-pub(super) fn source_name(file: &str) -> String {
-    // The viewer indexes source by the SHA-1 of the stack
-    // filename, not the file contents. The original spelling
-    // stays in the stack and never becomes a filesystem path.
+/// Archive entries for a stack frame's source, in preferred lookup order.
+/// The trace format hashes the original spelling of the path. Consumers
+/// can resolve both formats without opening any path named by the trace.
+pub fn source_entries(file: &str) -> impl Iterator<Item = String> + use<> {
     let hash = sha1::Sha1::digest(file.as_bytes());
     let base = file.rsplit(['/', '\\']).next().unwrap_or_default();
     let ext = base
@@ -33,11 +33,15 @@ pub(super) fn source_name(file: &str) -> String {
         .filter(|&i| i > 0)
         .map(|i| &base[i..])
         .unwrap_or_default();
-    if ext.len() <= 24 && ext.bytes().skip(1).all(|c| c.is_ascii_alphanumeric()) {
-        format!("src/{hash:x}{ext}")
-    } else {
+    let current = (ext.len() <= 24 && ext.bytes().skip(1).all(|c| c.is_ascii_alphanumeric()))
+        .then(|| format!("src/{hash:x}{ext}"));
+    current.into_iter().chain(std::iter::once_with(move || {
         format!("resources/src@{hash:x}.txt")
-    }
+    }))
+}
+
+pub(super) fn source_name(file: &str) -> String {
+    source_entries(file).next().unwrap()
 }
 
 const LIMIT: usize = 48 << 20;

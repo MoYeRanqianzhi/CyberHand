@@ -40,6 +40,9 @@ impl Source {
         ensure!(file.metadata()?.len() <= 1 << 30, "trace exceeds 1 GiB");
         Self::archive(Box::new(file))
     }
+    pub fn bytes(bytes: hyper::body::Bytes) -> Result<Self> {
+        Self::archive(Box::new(std::io::Cursor::new(bytes)))
+    }
     fn archive(reader: Box<dyn Reader>) -> Result<Self> {
         let zip = ZipArchive::new(reader).context("expected a trace ZIP or .trace file")?;
         ensure!(zip.len() <= 65536, "too many trace entries");

@@ -103,6 +103,7 @@ use std::{collections::BTreeMap, time::Duration};
 use tokio::time::timeout;
 pub use trace::api::ApiTracing;
 pub use trace::coverage::{IstanbulCoverage, IstanbulFileCoverage};
+pub use trace::source_entries as trace_source_entries;
 pub use upload::file_content_type;
 use url::Url;
 use uuid::Uuid;

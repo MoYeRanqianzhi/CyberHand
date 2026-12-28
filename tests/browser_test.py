@@ -5,6 +5,7 @@ corresponding real browsers. Configuration, fixtures and HTTP-only tests
 do not require any browser installation.
 """
 
+import http.client
 import json
 import os
 import shutil
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -114,6 +116,37 @@ def check(exe, root, server):
     trace("summary",fail=True)
     assert trace("--trace",trace_file,"summary")["errors"]["total"] == 2
     print("Offline trace queries, selection isolation and attachment exports passed.")
+
+    # Only explicit input selects a local path. Replacing an archive
+    # invalidates all outstanding links even when ordinals coincide.
+    viewer = subprocess.Popen([exe, "show-trace", trace_file, "--no-open", "--timeout=15000"],
+                              cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    url = urlsplit(json.loads(viewer.stdout.readline())["url"])
+    def view(path, body=None, status=200, origin=None):
+        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+        try:
+            conn.request("POST" if body is not None else "GET", url.path + path, body,
+                         {"Origin": origin or f"http://{url.netloc}"})
+            response = conn.getresponse()
+            assert response.status == status, (path, response.status)
+            return response.read()
+        finally:
+            conn.close()
+    try:
+        assert b"Trace viewer" in view("")
+        markup = view("1/dom/2/after")
+        assert b"Editor" in markup and b"Saved" in markup
+        assert b"onclick" not in markup and b"document.title" not in markup
+        assert view("1/attachment/1") == b"test data"
+        view("open", b"bad", 403, "https://example.invalid")
+        view("open", b"bad", 400)
+        assert json.loads(view("open", trace_file.read_bytes()))["version"] == 2
+        view("1/overview", status=404)
+        assert len(json.loads(view("2/overview"))["actions"]) == 2
+    finally:
+        view("close", b"")
+        assert viewer.wait(timeout=5) == 0
+    print("Trace viewer, passive DOM, origin checks and recording isolation passed.")
 
     write("reports/playwright.config.ts", """
         export default {projects:[{name:"team"}],reporter:[

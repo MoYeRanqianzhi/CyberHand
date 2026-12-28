@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Trace viewer · CyberHand</title>
+<style>
+:root{font:13px/1.45 system-ui,sans-serif;color:#18283b;background:#fff;--line:#dce2e8;--muted:#5c6c80;--active:#006960;--wash:#e5f5f1;--red:#b82b3d;--mono:ui-monospace,"Cascadia Mono",Consolas,monospace}
+*{box-sizing:border-box}
+body,h1,h2,pre{margin:0}
+body{height:100dvh;display:flex;flex-direction:column}
+[hidden]{display:none!important}
+header,nav,.row{display:flex;align-items:center;gap:8px}
+header{padding:0 16px;background:#122234;color:#fff;min-height:54px}
+header strong{font-size:16px;letter-spacing:-.4px}
+header svg{color:#6ce3c2}
+header h1{font-size:13px;font-weight:500;color:#dce9f4;border-left:1px solid #475464;margin-left:7px;padding-left:14px;white-space:nowrap}
+#label,#url,.cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+#label{flex:1;text-align:right;color:#b8c9d9;margin:0 12px}
+button,select,input{font:inherit;color:inherit;border-radius:5px;border:1px solid var(--line);background:white;padding:6px 10px;min-width:0}
+button,select{cursor:pointer;white-space:nowrap}
+button:hover:not(:disabled){background:#edf1f5}
+button[aria-pressed=true],button[aria-pressed=true]:hover{background:var(--wash);color:var(--active);border-color:#b3dcd2}
+button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid #008b80;outline-offset:-2px}
+header button{color:white;border-color:#415368;background:#25374b}
+header button:hover:not(:disabled){background:#3c5068}
+#notice{padding:8px 16px;color:var(--red);background:#fff0f0;overflow:auto}
+#welcome{margin:auto;padding:36px;border:1px dashed #b6c6d5;background:#f7fafc;border-radius:12px;max-width:90%;text-align:center}
+h2{font-size:20px;letter-spacing:-.4px}
+#welcome button{background:var(--active);color:white;padding:8px 18px}
+#info{padding:8px 16px 0;gap:20px;flex-wrap:wrap}
+#info span{color:var(--muted);font-size:12px}
+#info b{font-variant-numeric:tabular-nums;margin-right:5px;color:#192e42}
+#info .bad b,.bad{color:var(--red)}
+#timeline{display:block;width:100%;height:64px;cursor:crosshair;border-bottom:1px solid var(--line)}
+main{display:grid;grid-template-columns:clamp(260px,26%,420px) minmax(0,1fr);min-height:0;flex:1}
+aside,section,article{min-height:0;min-width:0;display:flex;flex-direction:column}
+aside{border-right:1px solid var(--line)}
+nav{padding:9px 12px;overflow:auto;border-bottom:1px solid var(--line);flex:none}
+nav input{width:100%}
+#list,#details{min-height:0;overflow:auto;flex:1}
+#list button,.entry{display:flex;text-align:left;align-items:center;width:100%;border:0;border-bottom:1px solid #e9edf1;border-radius:0;padding:9px 12px;gap:10px;background:transparent}
+#list button[aria-pressed=true]{box-shadow:inset 3px 0 var(--active)}
+small,code,pre,#url,.entry,.number{font:12px/1.55 var(--mono)}
+small,.number,#url,.dim{color:var(--muted)}
+#list .cut,.entry .cut{flex:1}
+#list .number{min-width:2ch;text-align:right;font-size:11px}
+#list .bad{color:var(--red)}
+.dot{width:7px;height:7px;border-radius:50%;background:#249e88;flex:none}
+.bad .dot{background:var(--red)}
+section{display:grid;grid-template-rows:auto minmax(0,1fr) 5px minmax(0,var(--panel,35%))}
+#url{margin-right:auto}
+#phase{display:flex}
+#phase button{border-radius:0}
+#phase button:first-child{border-radius:5px 0 0 5px}
+#phase button:last-child{border-radius:0 5px 5px 0}
+#stage{overflow:auto;position:relative;min-height:0;background-color:#eef2f6;background-image:radial-gradient(#d1dce5 1px,transparent 1px);background-size:15px 15px}
+#stage.live{display:grid;place-items:center;overflow:hidden}
+#viewport{position:absolute;transform-origin:0 0;background:white;box-shadow:0 3px 22px #132d4820}
+iframe,img{width:100%;height:100%;border:0;display:block}
+#point{position:absolute;width:20px;height:20px;transform:translate(-50%,-50%);background:#e03245;border:3px solid white;box-shadow:0 0 0 7px #e0324530;border-radius:50%;pointer-events:none}
+#split{cursor:row-resize;background:var(--line);touch-action:none}
+#split:hover,#split:focus{background:#77b8b6}
+#tabs{gap:6px;padding:0 10px}
+#tabs button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:10px 8px}
+#tabs button[aria-pressed=true]{border-color:var(--active);font-weight:600}
+#tabs input{margin-left:auto;width:156px;flex:none;padding:4px 8px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:14px 16px;background:#fff}
+#details pre{padding:7px 16px}
+.entry{white-space:normal;overflow-wrap:anywhere}
+.entry:hover{background:#f6f9fb}
+.entry a{margin-left:auto}
+.entry pre{padding:0!important;background:transparent;flex:1}
+a{color:var(--active)}
+.empty{margin:auto;padding:24px;color:var(--muted);text-align:center}
+h3{font-size:12px;color:var(--muted);padding:12px 16px 2px;margin:0}
+mark{background:#ffe4a4;color:#4c3100}
+details summary{cursor:pointer}
+details[open]{border-bottom:1px solid var(--line)}
+.source{overflow-x:auto;white-space:pre}
+@media(max-width:760px){
+header h1,#url,#info span:nth-child(n+4){display:none}
+header{padding:0 9px}
+main{grid-template-columns:1fr;grid-template-rows:minmax(105px,28%) 1fr}
+aside{border-bottom:1px solid var(--line);border-right:0}
+nav{padding:5px 7px}
+#timeline{height:43px}
+#list button{padding:6px 10px}
+#info{padding-left:8px}
+}
+</style>
+<header>
+<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+<path d="M9 3H4v18h5M15 3h5v18h-5M8 13h2l2-5 2 8 1-3h1"/></svg>
+<strong>CyberHand</strong><h1>Trace viewer</h1><span id="label"></span>
+<input type="file" accept=".zip" id="file" hidden><button id="open">Open trace</button><button id="close">Close</button>
+</header>
+<div role="alert" id="notice" hidden></div>
+<div id="welcome" hidden><h2>Inspect a browser trace</h2><p>Drop a trace ZIP here or choose one from your computer.</p><button id="choose">Choose ZIP</button></div>
+<div class="row" id="info" hidden></div>
+<canvas id="timeline" aria-label="Action timeline. Click to select an action." hidden></canvas>
+<main hidden>
+<aside>
+<nav><input type="search" id="search" placeholder="Filter actions" aria-label="Filter actions"><button id="failed" aria-pressed="false">Failed</button></nav>
+<div id="list" aria-label="Actions"></div>
+</aside>
+<section>
+<nav><span id="url"></span><div id="phase" aria-label="Phase"></div>
+<select id="mode" aria-label="View"><option value="dom">DOM</option><option value="image">Screenshot</option><option value="aria">Accessibility</option></select></nav>
+<div id="stage"></div>
+<div id="split" role="separator" aria-label="Resize diagnostics" aria-orientation="horizontal" tabindex="0"></div>
+<article>
+<nav id="tabs"><input type="search" id="filter" aria-label="Filter diagnostics" placeholder="Filter details"></nav>
+<div id="details"></div>
+</article>
+</section>
+</main>
+<script src="viewer.js"></script>
+</html>
