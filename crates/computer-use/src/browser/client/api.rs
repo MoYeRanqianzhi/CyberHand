@@ -10,9 +10,41 @@ use crate::browser::{
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use hyper::{HeaderMap, Response};
+use hyper::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{Value, json};
 use std::time::Duration;
+
+// The peer may include cookies, credentials, full URLs and custom
+// headers in this diagnostic stream. Parse only complete exchanges
+// and rebuild their summaries before dropping the wire message.
+fn fetch_log(reply: &Value) -> Vec<String> {
+    let mut log = Vec::new();
+    let mut request = None;
+    for line in reply["log"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if let Some(raw) = line.strip_prefix("→ ") {
+            request = raw.split_once(' ').and_then(|(method, url)| {
+                Some((
+                    Method::from_bytes(method.as_bytes()).ok()?,
+                    route::origin(url).ok()?,
+                ))
+            });
+        } else if let Some(raw) = line.strip_prefix("← ")
+            && let Some((method, url)) = request.take()
+            && let Some(status) = raw
+                .split_ascii_whitespace()
+                .next()
+                .and_then(|s| StatusCode::from_bytes(s.as_bytes()).ok())
+        {
+            request::log_exchange(&mut log, &method, &url, status);
+        }
+    }
+    log
+}
 
 impl PlaywrightBrowser {
     /// Send an HTTP request through the selected remote browser context.
@@ -163,10 +195,15 @@ impl PlaywrightBrowser {
         if row["responseEndTiming"].is_number() {
             timing["responseEnd"] = row["responseEndTiming"].take();
         }
-        let bytes = self
-            .rpc
-            .call(&guid, "fetchResponseBody", key, limit)
-            .await?;
+        // Read both parts before releasing the remote response. Neither
+        // request depends on the other, so this costs one round trip.
+        let (bytes, diagnostics) = tokio::try_join!(
+            self.rpc
+                .call(&guid, "fetchResponseBody", key.clone(), limit),
+            self.rpc.call(&guid, "fetchLog", key, limit),
+        )?;
+        let fetch_log = fetch_log(&diagnostics);
+        drop(diagnostics);
         let encoded = text(&bytes, "binary")?;
         ensure!(
             encoded.len() <= request::MAX_BODY.div_ceil(3) * 4,
@@ -184,6 +221,7 @@ impl PlaywrightBrowser {
                 url,
                 headers,
                 body,
+                fetch_log,
                 server_addr,
                 security_details,
                 timing,

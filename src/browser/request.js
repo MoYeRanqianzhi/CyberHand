@@ -32,6 +32,11 @@ function __chApiResponse(row,command) {
             }
             return out
         },
+        async fetchLog(){
+            if(disposed)throw new Error("API response disposed")
+            return command("api-log",{responseId})
+        },
+        async _fetchLog(){return response.fetchLog()},
         async body(){
             if(disposed)throw new Error("API response disposed")
             const result=__chBrowserBuffer(row.size)

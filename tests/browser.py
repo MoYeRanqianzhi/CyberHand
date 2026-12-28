@@ -5063,7 +5063,13 @@ def check_channel_requests(cli):
         out.push(await res.body().then(()=>false,()=>true))
         out.push(await p.evaluate(()=>document.cookie))
         await p.evaluate(()=>{document.cookie="fromPage=three; Path=/"})
-        const headers=await (await api.get(base+"/redirect")).json()
+        const redirect=await api.get(base+"/redirect",{headers:{"X-Note":"private"}})
+        const headers=await redirect.json()
+        const log=await redirect.fetchLog()
+        if(JSON.stringify(log)!==JSON.stringify(["→ GET "+base,"← 302 Found","→ GET "+base,"← 200 OK"]))
+            throw Error("Unexpected redirect diagnostics "+JSON.stringify(log))
+        await redirect.dispose()
+        if(!await redirect._fetchLog().then(()=>false,()=>true))throw Error("Log survived disposal")
         out.push((headers.Cookie??headers.cookie).split(";").map(s=>s.trim()).sort())
         const blank=await browser.newContext({baseURL:base})
         const isolated=await (await blank.request.get("/headers")).json()
@@ -5917,6 +5923,9 @@ def check(folder, binary, server, engine=None):
             try{await api.get("/api-slow",{timeout:100})}catch{timeout=true}
             const redirect=await api.get("/redirect",{maxRedirects:0})
             const following=await api.get("/redirect")
+            const log=await following._fetchLog()
+            if(log.length!==4 || log[0]!=="→ GET "+args.origin || log[3]!=="← 200 OK")
+                throw Error("Unexpected standalone diagnostics "+JSON.stringify(log))
             const cross=await (await api.get("/cross",{headers:{"authorization":"test","x-secret":"secret"}})).json()
             const result=[headers.length,sent.cookie,sent["x-context"],data.status(),await data.json(),await form.text(),qs.url(),
                 body.includes('filename="x.txt"') && body.includes("test file"),state.cookies.length,changed.length,copied.length,

@@ -3,7 +3,7 @@
 //! Only control-plane changes mutate the owner's view. Page operations run
 //! concurrently, so a dialog, route or a second promise can unblock them.
 use super::{api, network, operations, serialized, socket};
-use crate::browser::{Browser, ScriptCommands, Tab, actions::text, wire::Transport};
+use crate::browser::{ApiResponse, Browser, ScriptCommands, Tab, actions::text, wire::Transport};
 use anyhow::{Context, Result, ensure};
 use futures_util::{
     StreamExt,
@@ -1095,7 +1095,7 @@ pub(super) enum Outcome {
     Movie(crate::browser::RecordedVideo),
     Archive(Vec<u8>),
     Stream(std::fs::File),
-    Fetched(Box<api::Fetched>),
+    Fetched(Box<ApiResponse>),
 }
 
 pub(super) enum Command {

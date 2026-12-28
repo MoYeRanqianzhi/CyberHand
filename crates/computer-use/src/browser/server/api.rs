@@ -13,11 +13,6 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-pub(super) struct Fetched {
-    method: String,
-    response: ApiResponse,
-}
-
 struct Body {
     owner: String,
     data: Vec<u8>,
@@ -50,8 +45,7 @@ impl Store {
         self.bodies.retain(|_, b| b.owner != guid);
     }
 
-    pub fn publish(&mut self, guid: &str, fetched: Fetched) -> Result<Value> {
-        let Fetched { method, response } = fetched;
+    pub fn publish(&mut self, guid: &str, response: ApiResponse) -> Result<Value> {
         ensure!(
             self.bodies.len() < 256
                 && self.bodies.values().map(|b| b.data.len()).sum::<usize>() + response.body.len()
@@ -65,18 +59,12 @@ impl Store {
         meta.as_object_mut()
             .unwrap()
             .retain(|k, v| k != "size" && !v.is_null());
-        // A diagnostic log should not retain credentials, cookies or
-        // request bodies after the transfer is complete.
-        let log = vec![
-            format!("→ {method} {}", response.url.origin().ascii_serialization()),
-            format!("← {} {}", response.status, response.status_text),
-        ];
         self.bodies.insert(
             uid,
             Body {
                 owner: guid.into(),
                 data: response.body,
-                log,
+                log: response.fetch_log,
             },
         );
         Ok(json!({"response":meta}))
@@ -228,10 +216,6 @@ impl Channel {
                     }
                 }
                 Ok(Command::Work(Box::pin(async move {
-                    let method = options["method"]
-                        .as_str()
-                        .unwrap_or("GET")
-                        .to_ascii_uppercase();
                     // Allocate a shared journal only once a tracing
                     // command selected this request context. Ordinary
                     // page requests keep their own independent futures.
@@ -254,7 +238,7 @@ impl Channel {
                             .fetch_traced(None, Some(&context), &url, &options, trace)
                             .await?
                     };
-                    Ok(Outcome::Fetched(Box::new(Fetched { method, response })))
+                    Ok(Outcome::Fetched(Box::new(response)))
                 })))
             }
             "storageState" | "addCookies" | "cookies" | "clearCookies" => {

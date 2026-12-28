@@ -101,11 +101,14 @@ impl Requests {
                 self.responses.remove(&id(&p["responseId"])?);
                 Ok(Value::Null)
             }
-            "api-read" => {
+            "api-read" | "api-log" => {
                 let (_, r) = self
                     .responses
                     .get(&id(&p["responseId"])?)
                     .context("API response disposed")?;
+                if action == "api-log" {
+                    return Ok(json!(r.fetch_log));
+                }
                 let pos = p["offset"].as_u64().unwrap_or_default();
                 ensure!(pos <= r.body.len() as u64, "invalid API response offset");
                 let start = pos as usize;
@@ -122,9 +125,12 @@ impl Pool {
     pub(super) async fn api(&self, owner: &Controller, p: &Value, action: &str) -> Result<Value> {
         let key = key(owner, p)?;
         let context = p.get("requestContext").map(id).transpose()?;
-        let result = if let Some(handle) = context
-            .filter(|_| !matches!(action, "api-dispose" | "api-read" | "api-response-dispose"))
-        {
+        let result = if let Some(handle) = context.filter(|_| {
+            !matches!(
+                action,
+                "api-dispose" | "api-read" | "api-log" | "api-response-dispose"
+            )
+        }) {
             let entry = self
                 .2
                 .borrow()

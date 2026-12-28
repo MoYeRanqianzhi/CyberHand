@@ -94,12 +94,30 @@ pub struct ApiResponse {
     pub status_text: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Alternating request and response lines, including redirects and
+    /// authentication challenges. Only the HTTP method, origin, status
+    /// and its standard reason phrase are included.
+    pub fetch_log: Vec<String>,
     /// Remote peer and TLS details of the final response in a redirect chain.
     pub server_addr: Option<std::net::SocketAddr>,
     pub security_details: Option<Value>,
     /// Resource Timing fields in milliseconds. Missing connection phases
     /// are -1 for pooled connections.
     pub timing: Value,
+}
+
+// Retain at most one challenge and one reply per allowed redirect hop.
+// Both transports use this representation so a custom status message,
+// request path or header can never turn into a saved diagnostic line.
+pub(super) fn log_exchange(log: &mut Vec<String>, method: &Method, url: &Url, status: StatusCode) {
+    if log.len() >= 404
+        || method.as_str().len() > 32
+        || url.host_str().is_none_or(|h| h.len() > 255)
+    {
+        return;
+    }
+    log.push(format!("→ {method} {}", url.origin().ascii_serialization()));
+    log.push(format!("← {status}"));
 }
 
 impl ApiResponse {
@@ -489,6 +507,7 @@ impl ApiRequestContext {
         let mut challenges = false;
         let mut hops = 0;
         let mut attempts = 0;
+        let mut fetch_log = Vec::new();
         loop {
             let mut request = Request::builder()
                 .method(method.clone())
@@ -559,6 +578,7 @@ impl ApiRequestContext {
             let (status_text, metadata) = connection::metadata(&response);
             exchange.headers(&response, &status_text, &metadata);
             let status = response.status();
+            log_exchange(&mut fetch_log, &method, &url, status);
             let fields = response.headers();
             let cookies = fields
                 .get_all(header::SET_COOKIE)
@@ -663,6 +683,7 @@ impl ApiRequestContext {
                 status_text,
                 headers: metadata,
                 body,
+                fetch_log,
             });
         }
     }
