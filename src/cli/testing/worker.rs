@@ -350,7 +350,7 @@ pub(super) async fn browser(
     Ok(value)
 }
 
-fn outcome(attempts: &[Value]) -> &'static str {
+pub(super) fn outcome(attempts: &[Value]) -> &'static str {
     let Some(last) = attempts.last() else {
         return "skipped";
     };
@@ -446,7 +446,7 @@ async fn execute(run: &Run<'_>, group: &Group, slot: usize) -> Result<Vec<Value>
     Ok(describe(group, attempts))
 }
 
-fn progress(options: &Options, tests: &[Value]) {
+pub(super) fn progress(options: &Options, tests: &[Value]) {
     if options.quiet {
         return;
     }

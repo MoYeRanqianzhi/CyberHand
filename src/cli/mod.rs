@@ -36,6 +36,8 @@ enum Cli {
     Run(run::Args),
     /// Run JavaScript or TypeScript tests with isolated browser fixtures.
     Test(Box<testing::Args>),
+    /// Combine test report archives without launching browsers or tests.
+    MergeReports(testing::merge::Args),
     /// Operate a named browser, isolated context or approved extension tab.
     #[command(after_help = crate::browser::command::HELP)]
     Browser(crate::browser::command::Args),
@@ -317,6 +319,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
         Cli::Mcp { no_cursor, web } => mcp::serve(home, no_cursor, web).await,
         Cli::Run(args) => args.execute(home, out).await,
         Cli::Test(args) => args.execute(home, out).await,
+        Cli::MergeReports(args) => args.execute(home, out).await,
         Cli::Browser(args) => {
             *out = json!({});
             *out = args.execute(home).await?;

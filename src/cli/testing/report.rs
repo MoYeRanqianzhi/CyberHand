@@ -24,7 +24,7 @@ fn parents(root: &Path, relative: &Path) -> Result<()> {
 
 // Existing parents need the same checks as newly created ones. In
 // particular an output directory can be a link outside the workspace.
-fn destination(root: &Path, path: &Path) -> Result<PathBuf> {
+pub(super) fn destination(root: &Path, path: &Path) -> Result<PathBuf> {
     parents(root, relative(path)?)?;
     let parent = path.parent().context("missing output parent")?;
     let directory = if parent.as_os_str().is_empty() {
@@ -431,6 +431,9 @@ pub(super) fn public_config(options: &Options) -> Value {
 fn json_report(options: &Options, out: &Value) -> Result<Vec<u8>> {
     let mut data = out.clone();
     data["config"] = public_config(options);
+    if let Some(projects) = out.get("projects") {
+        data["config"]["projects"] = projects.clone();
+    }
     data["stats"] = json!({"startTime":timestamp(&out["startTime"])?,"duration":out["duration"],
         "expected":out["expected"],"unexpected":out["unexpected"],"skipped":out["skipped"],"flaky":out["flaky"]});
     let mut suites = Vec::<Value>::new();
@@ -525,7 +528,17 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
     for (index, reporter) in options.reporters.iter().enumerate() {
         let name = reporter.name.as_str();
         let settings = &reporter.settings;
+        let default_blob = options.shard.map_or_else(
+            || String::from("report.zip"),
+            |(index, total)| {
+                format!(
+                    "report-{index:0width$}.zip",
+                    width = total.to_string().len()
+                )
+            },
+        );
         let (file, bytes) = match name {
+            "blob" => (default_blob.as_str(), vec![]),
             "html" => ("index.html", markup(out, true, settings).into_bytes()),
             "junit" => ("junit.xml", markup(out, false, settings).into_bytes()),
             "json" => ("report.json", json_report(options, out)?),
@@ -539,7 +552,13 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
             .as_str()
             .or_else(|| settings["outputDir"].as_str())
             .map(Path::new)
-            .unwrap_or(base);
+            .unwrap_or_else(|| {
+                if name == "blob" {
+                    Path::new("blob-report")
+                } else {
+                    base
+                }
+            });
         let dest = settings["outputFile"]
             .as_str()
             .map(PathBuf::from)
@@ -549,7 +568,12 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
         } else {
             format!("{name}-{}", index + 1)
         };
-        out["reports"][key] = json!(publish(&options.root, &dest, &bytes)?);
+        let path = if name == "blob" {
+            super::blob::write(options, out, &dest)?
+        } else {
+            publish(&options.root, &dest, &bytes)?
+        };
+        out["reports"][key] = json!(path);
     }
     Ok(())
 }
@@ -580,9 +604,14 @@ fn save_index(options: &Options, failed: &[&Value], status: &str) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn finish(options: &Options, results: Results, elapsed: Duration) -> Result<Value> {
-    let revisions = results.revisions.publish(options, &results.base)?;
-    let tests = results.tests;
+pub(super) fn summary(
+    options: &Options,
+    tests: Vec<Value>,
+    errors: Vec<Value>,
+    timed_out: bool,
+    elapsed: Duration,
+    start: u64,
+) -> Value {
     let count = |name: &str| tests.iter().filter(|row| row["outcome"] == name).count();
     let (expected, unexpected, flaky, skipped) = (
         count("expected"),
@@ -590,22 +619,34 @@ pub(super) fn finish(options: &Options, results: Results, elapsed: Duration) -> 
         count("flaky"),
         count("skipped"),
     );
-    let ok = results.errors.is_empty()
-        && unexpected == 0
-        && (!options.fail_flaky || flaky == 0)
-        && !results.timed_out;
-    let failed = tests
+    let ok =
+        errors.is_empty() && unexpected == 0 && (!options.fail_flaky || flaky == 0) && !timed_out;
+
+    json!({"status":if ok{"ok"}else{"error"},"result":if ok{"passed"}else{"failed"},"total":tests.len(),"expected":expected,
+        "unexpected":unexpected,"skipped":skipped,"flaky":flaky,"timedOut":timed_out,"errors":errors,"duration":elapsed.as_millis(),
+        "startTime":start,"workers":options.workers,"seed":options.seed,"tests":tests,"reports":{}})
+}
+
+pub(super) fn finish(options: &Options, results: Results, elapsed: Duration) -> Result<Value> {
+    let revisions = results.revisions.publish(options, &results.base)?;
+    let mut out = summary(
+        options,
+        results.tests,
+        results.errors,
+        results.timed_out,
+        elapsed,
+        start_time(elapsed),
+    );
+    let failed = out["tests"]
+        .as_array()
+        .unwrap()
         .iter()
         .filter(|row| {
             row["outcome"] == "unexpected" || options.fail_flaky && row["outcome"] == "flaky"
         })
         .map(|row| &row["testId"])
         .collect::<Vec<_>>();
-    let status = if ok { "passed" } else { "failed" };
-    save_index(options, &failed, status)?;
-    let mut out = json!({"status":if ok{"ok"}else{"error"},"result":status,"total":tests.len(),"expected":expected,
-        "unexpected":unexpected,"skipped":skipped,"flaky":flaky,"timedOut":results.timed_out,"errors":results.errors,"duration":elapsed.as_millis(),
-        "startTime":start_time(elapsed),"workers":options.workers,"seed":options.seed,"tests":tests,"reports":{}});
+    save_index(options, &failed, out["result"].as_str().unwrap())?;
     if !revisions.is_null() {
         out["sourceUpdates"] = revisions
     }

@@ -1,10 +1,12 @@
 //! Test files register cases in a browser-free pass. The scheduler
 //! replays only selected groups in isolated interpreters. Rust owns
 //! timeouts and all resources, including during fixture teardown.
+mod blob;
 mod config;
 mod discover;
 mod global;
 mod inline;
+pub(super) mod merge;
 mod report;
 mod source;
 mod tsconfig;
@@ -16,7 +18,7 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 use tokio::time::Instant;
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Default)]
 pub(super) struct Args {
     /// File patterns, optionally followed by :line or :line:column.
     filters: Vec<String>,

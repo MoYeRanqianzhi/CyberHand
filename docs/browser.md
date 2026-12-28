@@ -562,6 +562,16 @@ ch test --only-changed=main
 
 在 Git 工作区内，`--only-changed` 选择相对 `HEAD` 有变化的用例文件，以及直接或间接导入变动模块的用例文件。比较包括已暂存、未暂存和未被忽略的新文件。也可以指定本地提交、分支或标签。命令只读取本地仓库，无需另装 Git。没有受影响的用例时返回成功。通过筛选的项目仍会运行需要的准备和清理项目，除非指定 `--no-deps`。
 
+在不同机器或进程运行分片时，使用 `blob` 报告器。每个 ZIP 包含用例、重试、步骤和附件。把各片的 ZIP 放在同一目录，合并时无需浏览器或原始测试源码。
+
+```sh
+ch test --shard=1/2 --reporter=blob
+ch test --shard=2/2 --reporter=blob
+ch merge-reports --reporter=html,json,junit blob-report
+```
+
+可用 `["blob", {outputDir: "bundles"}]` 或 `outputFile` 指定位置。合并命令识别 Playwright 的 `report.jsonl` 和归档资源，用 `-c` 显式指定输出配置。合并时会给附件分配新文件名，不读取报告中的本机路径。重试失败、超时和全局钩子错误都会反映在汇总状态中。
+
 自动收集用例时，默认读取各级 `.gitignore`。显式设置 `testDir` 后默认不应用忽略规则。可在全局配置或各项目中设置 `respectGitIgnore` 切换。
 
 默认收集 `*.spec.js`、`*.test.ts` 等 JS、TS 文件，也识别 `.mjs`、`.cjs`、`.mts` 和 `.cts`。可用 `文件名:行号`、`--grep-invert`、`--test-list` 和 `--project` 筛选。用 `--fully-parallel` 拆开独立用例，`--repeat-each 2` 重复运行，`--shard 1/3` 选择第一片。显式串行组保持顺序，失败时在新 Worker 中从组首重试。普通用例失败时只重试该用例。每个 Worker 拥有独立解释器和浏览器控制者。

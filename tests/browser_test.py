@@ -79,6 +79,51 @@ def check(exe, root, server):
     assert "ATTACHMENT" in xml.findtext("testcase/system-out")
     print("Configured JSON, HTML and JUnit paths, timestamps and suites passed.")
 
+    write("shards/playwright.config.ts", """
+        export default {reporter:[["blob",{outputDir:"bundles"}]], workers:1}
+    """)
+    for letter in ("a","b"):
+        write("shards/"+letter+".spec.ts", """
+            import {test} from '@playwright/test'
+            test.describe("suite",()=>{
+                test("case", async ({},info)=>{
+                    await test.step("outer",async ()=>{
+                        await test.step("inner",async step=>await step.attach("proof",{body:"saved"}))
+                    })
+                })
+                test.skip("later",()=>{})
+            })
+        """)
+    for i in (1,2):
+        shard=run("shards","--shard="+str(i)+"/2")
+        with ZipFile(shard["reports"]["blob"]) as z:
+            events=[json.loads(line) for line in z.read("report.jsonl").splitlines()]
+            assert events[0]["params"]["version"] == 2
+            assert events[0]["params"]["shard"]["current"] == i
+            assert any(name.startswith("resources/") for name in z.namelist())
+    def merge(folder):
+        result=subprocess.run([exe,"merge-reports","--reporter=json,junit,html",folder],
+                              cwd=root/"shards",capture_output=True,env=env,timeout=30)
+        return json.loads(result.stdout)
+    data=merge("bundles")
+    assert data["merged"] == 2 and data["expected"] == 2 and data["skipped"] == 2,data
+    for case in data["tests"]:
+        if case["outcome"] == "expected":
+            attempt=case["results"][0]
+            inner=attempt["steps"][1]
+            assert inner["titlePath"] == ["outer","inner"]
+            assert Path(inner["attachments"][0]["path"]).read_bytes() == b"saved"
+    # A report can refer only to members of its own archive. Never
+    # resolve a claimed artifact against the reader's working directory.
+    bad=root/"shards/bad"
+    bad.mkdir()
+    attach=next(e for e in events if e["method"]=="onAttach")
+    attach["params"]["attachments"][0]["path"]="../playwright.config.ts"
+    with ZipFile(bad/"report.zip","w") as z:
+        z.writestr("report.jsonl","\n".join(json.dumps(e) for e in events))
+    assert "invalid resource member" in merge("bad")["error"]
+    print("Blob shards, nested steps, restored attachments and input boundaries passed.")
+
     write("fixtures/playwright.config.ts", """
         import {defineConfig} from '@playwright/test'
         export default defineConfig({testDir: './tests', workers:2, use:{fruit:'fig'},

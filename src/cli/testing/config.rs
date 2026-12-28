@@ -190,6 +190,7 @@ fn reporters(args: &Args, config: &Value) -> Result<Vec<Reporter>> {
                         | "line"
                         | "failures"
                         | "github"
+                        | "blob"
                         | "null"
                 ),
                 "unsupported reporter {name}"
@@ -231,7 +232,26 @@ fn hooks(config: &mut Value, root: &Path, name: &str) -> Result<Vec<PathBuf>> {
 
 impl Options {
     pub async fn load(args: &Args, home: PathBuf) -> Result<Self> {
-        let (root, path) = file(args)?;
+        Self::from_config(args, home, file(args)?, false).await
+    }
+
+    pub async fn load_merge(args: &Args, home: PathBuf) -> Result<Self> {
+        // A report archive never nominates a configuration or a script.
+        // Only an explicit merge configuration supplies reporter options.
+        let location = if args.config.is_some() {
+            file(args)?
+        } else {
+            (std::env::current_dir()?.canonicalize()?, None)
+        };
+        Self::from_config(args, home, location, true).await
+    }
+
+    async fn from_config(
+        args: &Args,
+        home: PathBuf,
+        (root, path): (PathBuf, Option<PathBuf>),
+        merging: bool,
+    ) -> Result<Self> {
         // Only a command-line override is known while evaluating the
         // configuration itself. Its own tsconfig setting applies later.
         let mut tsconfig = args
@@ -246,6 +266,21 @@ impl Options {
             None => json!({}),
         };
         ensure!(config.is_object(), "expected a test configuration object");
+        if merging {
+            // Merge hosts often have no checkout of the original tests,
+            // setup hooks or browsers.
+            config.as_object_mut().unwrap().retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "reporter"
+                        | "outputDir"
+                        | "failOnFlakyTests"
+                        | "quiet"
+                        | "metadata"
+                        | "tsconfig"
+                )
+            });
+        }
         if tsconfig.is_none()
             && let Some(file) = config.get("tsconfig")
         {
