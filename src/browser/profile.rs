@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone)]
 pub(super) struct Profile {
     pub launch: Launch,
+    #[cfg(windows)]
+    managed: bool,
     pub connection: super::connection::Connection,
     pub allow_binding: bool,
     pub no_defaults: bool,
@@ -71,6 +73,24 @@ pub(super) fn device_info(p: &Value) -> Result<Value> {
     Ok(json!({"result":result}))
 }
 
+// Windows refuses to rename a directory while a child file is
+// open. Serialize the transition between the in-profile lifetime lock
+// and the directory rename using a separate, exclusive sibling file.
+// CREATE_NEW never replaces an existing file. The kernel removes only
+// this new file even if the owner exits during startup or retirement.
+#[cfg(windows)]
+fn transition(path: &Path) -> Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+    std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path.with_extension("transition"))
+        .context("cannot reserve browser profile during startup or cleanup")
+}
+
 /// Only automatically allocated profiles belong to the CLI. Configured
 /// directories may be personal browser profiles even when placed under
 /// CyberHand's home. Resolve the same engine, preset and controller that
@@ -83,6 +103,7 @@ pub(super) fn delete_data(home: &Path, owner: &Controller, mut p: Value) -> Resu
     let path = profile
         .launch
         .profile
+        .as_deref()
         .context("expected a managed browser profile")?;
     let mut result = json!({"session":name,"browser":profile.launch.browser,"dryRun":dry,
         "existed":false,"deletedUserDataDir":false});
@@ -116,6 +137,8 @@ pub(super) fn delete_data(home: &Path, owner: &Controller, mut p: Value) -> Resu
         path.canonicalize()? == home.canonicalize()?.join(relative),
         "profile path changed"
     );
+    #[cfg(windows)]
+    let gate = if dry { None } else { Some(transition(path)?) };
     // A missing lock is not an unused profile. Require the regular file
     // written by the launcher and share its OS lock across all processes.
     let lock = crate::agent::files::regular(&path.join("CyberHand.lock"))
@@ -124,13 +147,20 @@ pub(super) fn delete_data(home: &Path, owner: &Controller, mut p: Value) -> Resu
         .context("profile in use. Close the browser before deleting its data")?;
     result["existed"] = json!(true);
     if !dry {
-        // Change names while the lock is held. A simultaneous reopen
-        // of the original name can never be swept up by recursive removal.
+        // Keep the profile reserved until its new name is committed.
+        // A simultaneous reopen of the original name can never be
+        // swept up by recursive removal.
         let parent = path.parent().context("missing browser profile parent")?;
         let retired = tempfile::Builder::new()
             .prefix(".retired-")
             .tempdir_in(parent)?;
-        std::fs::rename(&path, retired.path().join("profile"))?;
+        #[cfg(windows)]
+        drop(lock);
+        std::fs::rename(path, retired.path().join("profile"))
+            .context("could not retire browser profile")?;
+        #[cfg(windows)]
+        drop(gate);
+        #[cfg(unix)]
         drop(lock);
         let location = retired.path().to_owned();
         retired
@@ -142,6 +172,17 @@ pub(super) fn delete_data(home: &Path, owner: &Controller, mut p: Value) -> Resu
 }
 
 impl Profile {
+    // User-supplied directories never get a sibling file. Only names
+    // allocated by the host can be retired through delete-data.
+    #[cfg(windows)]
+    pub fn reserve_launch(&self) -> Result<Option<std::fs::File>> {
+        let Some(path) = self.launch.profile.as_deref().filter(|_| self.managed) else {
+            return Ok(None);
+        };
+        std::fs::create_dir_all(path.parent().context("missing browser profile parent")?)?;
+        transition(path).map(Some)
+    }
+
     pub fn base_url(&self) -> Option<&str> {
         self.context["baseURL"].as_str()
     }
@@ -519,6 +560,8 @@ impl Profile {
             .unwrap_or_default();
         let profile = Self {
             launch,
+            #[cfg(windows)]
+            managed: configured_dir.is_none(),
             // An inline parameter or nested context option cannot grant
             // a tool the right to share a profile with another client.
             allow_binding: defaults
@@ -696,6 +739,34 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retire_only_an_idle_managed_profile() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let owner = Controller::new("cli", "cleanup");
+        let request = json!({"action":"delete-data","session":"managed","persistent":true});
+        let profile = Profile::parse(home.path(), &owner, "managed", &request, Access::Direct)?;
+        let path = profile.launch.profile.as_ref().unwrap();
+        std::fs::create_dir_all(path)?;
+        let remove = || delete_data(home.path(), &owner, request.clone());
+        assert!(remove().is_err());
+        let lock = std::fs::File::create_new(path.join("CyberHand.lock"))?;
+        lock.try_lock()?;
+        assert!(remove().is_err());
+        drop(lock);
+        #[cfg(windows)]
+        {
+            let reservation = profile.reserve_launch()?.unwrap();
+            assert!(remove().is_err());
+            assert!(profile.reserve_launch().is_err());
+            drop(reservation);
+        }
+        assert_eq!(remove()?["result"]["deletedUserDataDir"], true);
+        assert!(!path.exists());
+        assert!(path.parent().unwrap().read_dir()?.next().is_none());
+        assert_eq!(remove()?["result"]["existed"], false);
+        Ok(())
+    }
 
     #[test]
     fn profile_names_are_isolated_from_sessions_and_other_controllers() -> Result<()> {

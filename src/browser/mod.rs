@@ -592,10 +592,14 @@ impl Pool {
             } else {
                 let mut browser = if action == "attach" {
                     Box::pin(connection::attach(&profile, &label, &p, access)).await?
-                } else if dedicated {
-                    Box::pin(Browser::launch_for_server(profile.launch.clone())).await?
                 } else {
-                    Box::pin(Browser::launch(profile.launch.clone())).await?
+                    #[cfg(windows)]
+                    let _reservation = profile.reserve_launch()?;
+                    if dedicated {
+                        Box::pin(Browser::launch_for_server(profile.launch.clone())).await?
+                    } else {
+                        Box::pin(Browser::launch(profile.launch.clone())).await?
+                    }
                 };
                 browser.set_slow_mo(profile.slow_mo);
                 let initial = async {
