@@ -8,7 +8,7 @@ use cyberhand_computer_use::browser::{
     ApiRequestContext, ApiResponse, ApiTracing, PlaywrightApiRequestContext,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, rc::Rc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -21,16 +21,39 @@ enum Client {
 
 struct Independent {
     client: Client,
-    tracing: ApiTracing,
+    tracing: Mutex<ApiTracing>,
+}
+
+// A slow fetch must leave the interpreter available to abort the
+// operation, dispose its context or drive a different page. The ticket
+// grants no access outside the original run and exact context identity.
+#[derive(PartialEq, Eq)]
+enum Target {
+    Independent(Uuid),
+    Shared(String, String),
+}
+
+struct Fetch {
+    target: Target,
+    handle: tokio::task::JoinHandle<Result<ApiResponse>>,
+    interval: Duration,
+    started: tokio::time::Instant,
+}
+
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Requests {
-    clients: BTreeMap<Uuid, Rc<Mutex<Independent>>>,
+    pending: BTreeMap<Uuid, Fetch>,
+    clients: BTreeMap<Uuid, Arc<Independent>>,
     // A browser name can be reopened and a context name can be reused.
     // Retain API traces only under the actual pair of native identities
     // and only for this controller's interpreter invocation.
-    shared: BTreeMap<(String, String), Rc<Mutex<ApiTracing>>>,
+    shared: BTreeMap<(String, String), Arc<Mutex<ApiTracing>>>,
     responses: BTreeMap<Uuid, (Option<Uuid>, ApiResponse)>,
 }
 
@@ -89,10 +112,10 @@ impl Requests {
         let handle = Uuid::new_v4();
         self.clients.insert(
             handle,
-            Rc::new(Mutex::new(Independent {
+            Arc::new(Independent {
                 client,
-                tracing: ApiTracing::default(),
-            })),
+                tracing: Mutex::default(),
+            }),
         );
         Ok(json!(handle.to_string()))
     }
@@ -124,6 +147,116 @@ impl Requests {
 }
 
 impl Pool {
+    pub(super) fn forget_context(&self, browser: &str, context: &str) {
+        let key = (browser.to_owned(), context.to_owned());
+        for run in self.2.borrow_mut().values_mut() {
+            run.pending.retain(|_, job| {
+                !matches!(&job.target, Target::Shared(id, ctx) if id == browser && context == ctx)
+            });
+            run.shared.remove(&key);
+        }
+    }
+
+    // Short ordinary requests need neither a new task nor a script
+    // callback. Only a request that actually yields gets a ticket.
+    async fn fetch_progress(
+        &self,
+        key: &(String, Uuid),
+        target: Target,
+        p: &Value,
+        start: impl FnOnce() -> Result<futures_util::future::BoxFuture<'static, Result<ApiResponse>>>,
+    ) -> Result<Value> {
+        if p["cancelPending"] == true {
+            if let Some(run) = self.2.borrow_mut().get_mut(key) {
+                run.pending.retain(|_, job| job.target != target);
+            }
+            return Ok(Value::Null);
+        }
+        let mut job = if let Some(ticket) = p.get("fetchTicket") {
+            let ticket = id(ticket)?;
+            let mut store = self.2.borrow_mut();
+            let run = store.get_mut(key).context("API context disposed")?;
+            ensure!(
+                run.pending
+                    .get(&ticket)
+                    .is_some_and(|job| job.target == target),
+                "request cancelled, disposed or belongs to another context"
+            );
+            let job = run.pending.remove(&ticket).unwrap();
+            if p["abort"] == true {
+                return Ok(Value::Null);
+            }
+            job
+        } else {
+            ensure!(
+                self.2
+                    .borrow()
+                    .get(key)
+                    .is_some_and(|r| r.pending.len() < 8),
+                "await earlier API requests before starting more"
+            );
+            let mut task = start()?;
+            let interval = Duration::from_millis(if p["interruptible"] == true { 25 } else { 120 });
+            if p["progress"] != true {
+                return self.finish_fetch(key, &target, task.await?);
+            }
+            if let Ok(reply) = tokio::time::timeout(interval, &mut task).await {
+                return self.finish_fetch(key, &target, reply?);
+            }
+            return self.park_fetch(
+                key,
+                Fetch {
+                    target,
+                    interval,
+                    started: tokio::time::Instant::now(),
+                    handle: tokio::spawn(task),
+                },
+            );
+        };
+        // A long request must fit in the interpreter's call budget.
+        // Prefer a shorter cancellation delay during the first second.
+        if job.started.elapsed() >= Duration::from_secs(1) {
+            job.interval = Duration::from_millis(120);
+        }
+        match tokio::time::timeout(job.interval, &mut job.handle).await {
+            Ok(reply) => {
+                self.finish_fetch(key, &job.target, reply.context("API request cancelled")??)
+            }
+            Err(_) => self.park_fetch(key, job),
+        }
+    }
+
+    fn park_fetch(&self, key: &(String, Uuid), job: Fetch) -> Result<Value> {
+        let mut store = self.2.borrow_mut();
+        let run = store.get_mut(key).context("API context disposed")?;
+        ensure!(run.pending.len() < 8, "too many pending API requests");
+        if let Target::Independent(handle) = job.target {
+            ensure!(run.clients.contains_key(&handle), "API context disposed");
+        }
+        // Issue a new capability after each wait. A repeated resume or
+        // a late abort cannot consume a later wait for the same task.
+        let ticket = Uuid::new_v4();
+        run.pending.insert(ticket, job);
+        Ok(json!({"fetchTicket":ticket.to_string()}))
+    }
+
+    fn finish_fetch(
+        &self,
+        key: &(String, Uuid),
+        target: &Target,
+        response: ApiResponse,
+    ) -> Result<Value> {
+        let mut store = self.2.borrow_mut();
+        let run = store.get_mut(key).context("API context disposed")?;
+        let client = if let Target::Independent(handle) = target {
+            ensure!(run.clients.contains_key(handle), "API context disposed");
+            Some(*handle)
+        } else {
+            None
+        };
+        run.retain_response(client, response)
+    }
+
     pub(super) async fn api(&self, owner: &Controller, p: &Value, action: &str) -> Result<Value> {
         let key = key(owner, p)?;
         let context = p.get("requestContext").map(id).transpose()?;
@@ -135,12 +268,14 @@ impl Pool {
             let entry = self.2.borrow_mut().get_mut(&key).and_then(|run| {
                 run.responses
                     .retain(|_, (client, _)| *client != Some(handle));
+                run.pending
+                    .retain(|_, job| job.target != Target::Independent(handle));
                 run.clients.remove(&handle)
             });
             // A fetch already holding a borrow checks the registry again
             // before publishing. Its last reference also owns cleanup.
-            if let Some(entry) = entry.and_then(|rc| Rc::try_unwrap(rc).ok())
-                && let Client::Remote(client) = entry.into_inner().client
+            if let Some(entry) = entry.and_then(|rc| Arc::try_unwrap(rc).ok())
+                && let Client::Remote(client) = entry.client
             {
                 client.dispose().await?;
             }
@@ -155,23 +290,34 @@ impl Pool {
                 .and_then(|m| m.clients.get(&handle))
                 .cloned()
                 .context("API context disposed")?;
-            let mut active = entry.lock().await;
-            let Independent { client, tracing } = &mut *active;
+            if action == "api-fetch" {
+                let result = self
+                    .fetch_progress(&key, Target::Independent(handle), p, || {
+                        let opts = fetch_options(p)?;
+                        let url = p["url"]
+                            .as_str()
+                            .context("expected request URL")?
+                            .to_owned();
+                        Ok(Box::pin(async move {
+                            // Only an active recorder needs exclusive use during
+                            // a request. Ordinary fetches share the HTTP pool.
+                            let guard = entry.tracing.lock().await;
+                            let mut active = guard.is_active().then_some(guard);
+                            let mut spare = ApiTracing::default();
+                            let tracing = active.as_deref_mut().unwrap_or(&mut spare);
+                            match &entry.client {
+                                Client::Local(c) => c.fetch_traced(&url, &opts, tracing).await,
+                                Client::Remote(c) => c.fetch_traced(&url, &opts, tracing).await,
+                            }
+                        }))
+                    })
+                    .await?;
+                return Ok(json!({"result":result,"controller":owner.label}));
+            }
+            let client = &entry.client;
             let opts = &p["options"];
             match action {
-                _ if p["apiTracing"] == true => tracing.command(p).await?,
-                "api-fetch" => {
-                    let opts = fetch_options(p)?;
-                    let url = p["url"].as_str().context("expected request URL")?;
-                    let response = match client {
-                        Client::Local(c) => c.fetch_traced(url, &opts, tracing).await?,
-                        Client::Remote(c) => c.fetch_traced(url, &opts, tracing).await?,
-                    };
-                    let mut store = self.2.borrow_mut();
-                    let run = store.get_mut(&key).context("API context disposed")?;
-                    ensure!(run.clients.contains_key(&handle), "API context disposed");
-                    run.retain_response(Some(handle), response)?
-                }
+                _ if p["apiTracing"] == true => entry.tracing.lock().await.command(p).await?,
                 "api-cookies" => json!(match client {
                     Client::Local(c) => c.cookies(opts)?,
                     Client::Remote(c) => c.cookies(opts).await?,
@@ -256,10 +402,7 @@ impl Pool {
             .or_else(|| entry.browser.context_name(&tab));
         let scope = (
             entry.browser.id().to_owned(),
-            match &entry.browser {
-                Session::Native(b) => b.context_id(name)?,
-                Session::Playwright(b) => b.context_id(name)?.to_owned(),
-            },
+            entry.browser.context_id(name)?,
         );
         let trace = {
             let mut store = self.2.borrow_mut();
@@ -283,15 +426,15 @@ impl Pool {
                             .or(dirs.root.as_ref())
                             .map(ApiTracing::with_directory)
                             .unwrap_or_default();
-                        Rc::new(Mutex::new(trace))
+                        Arc::new(Mutex::new(trace))
                     })
                     .clone()
             } else {
                 run.shared.get(&scope).cloned().unwrap_or_default()
             }
         };
-        let mut trace = trace.lock().await;
         if p["apiTracing"] == true {
+            let mut trace = trace.lock().await;
             let result = trace.command(p).await;
             if !trace.is_active()
                 && let Some(run) = self.2.borrow_mut().get_mut(&key)
@@ -301,24 +444,36 @@ impl Pool {
             let result = result?;
             return Ok(json!({"browserId":entry.browser.id(),"tab":tab,"result":result}));
         }
-        let profile = name
-            .and_then(|n| entry.contexts.get(n))
-            .unwrap_or(&entry.profile);
-        profile.resolve_url(p)?;
-        let opts = fetch_options(p)?;
-        let url = p["url"].as_str().context("expected request URL")?;
-        let response = match &entry.browser {
-            Session::Native(b) => {
-                b.fetch_traced(Some(&tab), context.as_deref(), url, &opts, &mut trace)
-                    .await?
-            }
-            Session::Playwright(b) => b.fetch_traced(name, url, &opts, &mut trace).await?,
-        };
-        let mut store = self.2.borrow_mut();
-        let result = store
-            .get_mut(&key)
-            .context("API context disposed")?
-            .retain_response(None, response)?;
+        if p.get("fetchTicket").is_none() && p["cancelPending"] != true {
+            let profile = name
+                .and_then(|n| entry.contexts.get(n))
+                .unwrap_or(&entry.profile);
+            profile.resolve_url(p)?;
+        }
+        let result = self
+            .fetch_progress(&key, Target::Shared(scope.0, scope.1), p, || {
+                let opts = fetch_options(p)?;
+                let url = p["url"]
+                    .as_str()
+                    .context("expected request URL")?
+                    .to_owned();
+                let operation = match &entry.browser {
+                    Session::Native(b) => b.prepare_fetch(Some(&tab), context.as_deref())?,
+                    Session::Playwright(b) => b.prepare_fetch(name)?,
+                };
+                let mut stop = entry.registration.stopped.clone();
+                Ok(Box::pin(async move {
+                    tokio::select! {
+                        biased;
+                        _=stop.wait_for(|v|*v)=>bail!("browser stopped by user"),
+                        result=async {
+                            let mut trace=trace.lock().await;
+                            operation(&url,&opts,&mut trace).await
+                        }=>result,
+                    }
+                }))
+            })
+            .await?;
         Ok(json!({"browserId":entry.browser.id(),"tab":tab,"result":result}))
     }
 

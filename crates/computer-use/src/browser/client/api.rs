@@ -237,6 +237,13 @@ impl PlaywrightBrowser {
         opts: &Value,
         trace: &mut ApiTracing,
     ) -> Result<ApiResponse> {
+        self.prepare_fetch(context)?(url, opts, trace).await
+    }
+
+    /// Bind a single fetch to this endpoint and its current context
+    /// object. An outstanding request never owns the connection's stop
+    /// sender or follows a context name to a replacement object.
+    pub fn prepare_fetch(&self, context: Option<&str>) -> Result<request::PreparedFetch> {
         let context = self.context(context.unwrap_or_default())?;
         let (api, base) = self.rpc.state(|s| -> Result<_> {
             let ctx = s.object(&context, "BrowserContext")?;
@@ -251,9 +258,10 @@ impl PlaywrightBrowser {
             ))
         })?;
         let base = base.as_deref().map(url::Url::parse).transpose()?;
-        self.rpc
-            .api_fetch(api, base.as_ref(), url, opts, trace)
-            .await
+        let rpc = self.rpc.child();
+        Ok(Box::new(move |url, opts, trace| {
+            Box::pin(async move { rpc.api_fetch(api, base.as_ref(), url, opts, trace).await })
+        }))
     }
 }
 

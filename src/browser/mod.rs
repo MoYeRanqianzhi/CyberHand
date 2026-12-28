@@ -202,6 +202,7 @@ impl Pool {
     }
 
     pub async fn shutdown(&self) {
+        self.2.borrow_mut().clear();
         let entries = std::mem::take(&mut *self.0.borrow_mut());
         futures_util::future::join_all(entries.into_values().map(|slot| async move {
             if let Some(entry) = slot.state.lock().await.take() {
@@ -919,6 +920,16 @@ impl Pool {
                 stabilize_webkit_upload(&files)?;
             }
             entry.uploads.push(files);
+        }
+        // Cancel work bound to the original native context before
+        // the engine can release or recycle the name. A whole browser
+        // going away closes its registration's stop channel instead.
+        if action == "context-close" {
+            let context = p["name"].as_str().context("expected context name")?;
+            self.forget_context(
+                entry.browser.id(),
+                &entry.browser.context_id(Some(context))?,
+            );
         }
         let mut stop = entry.registration.stopped.clone();
         let response = tokio::select! {

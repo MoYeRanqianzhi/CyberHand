@@ -53,13 +53,7 @@ function __chCDP(send,timeout,delay,errors){
                 const ms=opts.timeout??timeout()??0
                 if(!Number.isFinite(ms) || ms<0)throw new TypeError("Invalid CDP timeout")
                 const signal=opts.signal
-                function abort(){
-                    if(!signal?.aborted)return
-                    const error=new Error("The operation was aborted")
-                    error.name="AbortError"
-                    error.cause=signal.reason
-                    throw error
-                }
+                const abort=()=>__chCheckSignal(signal)
                 abort()
                 try{
                     const row=await send("cdp-send",{identifier:id,method,arguments:params,timeout:Math.ceil(ms)},undefined,signal)
@@ -137,27 +131,93 @@ function __chCDP(send,timeout,delay,errors){
     }
 }
 
-// The interpreter has no DOM globals. A controller carries only its
-// local reason and callbacks. It never exposes a native cancellation
-// handle or lets one workflow address another workflow by numeric ID.
-function __chAbortController(controller){
-    const listeners=new Set()
-    let reason
-    const signal={
-        get aborted(){return reason!==undefined},
-        get reason(){return reason},
-        throwIfAborted(){if(reason!==undefined)throw reason},
-        addEventListener(name,fn){if(name==="abort")listeners.add(fn)},
-        removeEventListener(name,fn){if(name==="abort")listeners.delete(fn)}
+function __chCheckSignal(signal){
+    if(!signal?.aborted)return
+    const error=new Error("The operation was aborted")
+    error.name="AbortError"
+    error.cause=signal.reason
+    throw error
+}
+
+// Timers are local to this interpreter. Rust owns the actual sleep,
+// and discards any unused deadlines when the script ends. A token
+// cannot address another run or an arbitrary native operation.
+function __chAbortTypes(){
+    const timers=new Map()
+    let next=1
+    function setTimeout(fn,ms=0,...args){
+        if(typeof fn!=="function")throw new TypeError("Expected timer callback")
+        ms=Math.max(0,Math.ceil(Number(ms)))
+        if(!Number.isFinite(ms) || ms>300000)throw new RangeError("Expected at most 300000 ms")
+        if(timers.size>=64)throw new RangeError("Too many pending timers")
+        const timer=__chDeadline()
+        const id=next++
+        timers.set(id,timer)
+        timer.wait(ms).then(()=>{
+            if(timers.delete(id))fn(...args)
+        })
+        return id
     }
-    controller.signal=signal
-    controller.abort=value=>{
-        if(signal.aborted)return
-        if(value===undefined){value=new Error("The operation was aborted");value.name="AbortError"}
-        reason=value
-        const event={type:"abort",target:signal}
-        signal.onabort?.(event)
-        for(const fn of listeners)fn.call(signal,event)
-        listeners.clear()
+    function clearTimeout(id){
+        const timer=timers.get(id)
+        if(timers.delete(id))timer.cancel()
     }
+    const create={}
+    class AbortSignal{
+        constructor(key,controller){
+            if(key!==create)throw new TypeError("Use AbortController")
+            const listeners=new Set()
+            let reason
+            Object.defineProperties(this,{
+                aborted:{get:()=>reason!==undefined},
+                reason:{get:()=>reason}
+            })
+            this.addEventListener=(name,fn)=>{if(name==="abort" && fn && !this.aborted)listeners.add(fn)}
+            this.removeEventListener=(name,fn)=>{if(name==="abort")listeners.delete(fn)}
+            controller.abort=value=>{
+                if(this.aborted)return
+                if(value===undefined){value=new Error("The operation was aborted");value.name="AbortError"}
+                reason=value
+                const event={type:"abort",target:this,currentTarget:this}
+                this.onabort?.(event)
+                for(const fn of listeners){
+                    if(typeof fn==="function")fn.call(this,event)
+                    else fn.handleEvent(event)
+                }
+                listeners.clear()
+            }
+        }
+        throwIfAborted(){if(this.aborted)throw this.reason}
+        static abort(reason){
+            const c=new AbortController()
+            c.abort(reason)
+            return c.signal
+        }
+        static timeout(ms){
+            if(!Number.isInteger(ms) || ms<0)throw new RangeError("Expected a non-negative integer timeout")
+            const c=new AbortController()
+            setTimeout(()=>{
+                const error=new Error("The operation timed out")
+                error.name="TimeoutError"
+                c.abort(error)
+            },ms)
+            return c.signal
+        }
+        static any(input){
+            const signals=Array.from(input)
+            const c=new AbortController()
+            for(const signal of signals){
+                if(!(signal instanceof AbortSignal))throw new TypeError("Expected AbortSignal")
+                if(signal.aborted)return AbortSignal.abort(signal.reason)
+            }
+            function forward(event){
+                for(const signal of signals)signal.removeEventListener("abort",forward)
+                c.abort(event.target.reason)
+            }
+            for(const signal of signals)signal.addEventListener("abort",forward)
+            return c.signal
+        }
+    }
+    class AbortController{constructor(){this.signal=new AbortSignal(create,this)}}
+    return {AbortSignal,AbortController,setTimeout,clearTimeout}
 }

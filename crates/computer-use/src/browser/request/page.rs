@@ -2,7 +2,7 @@
 //! the same verified Rust transport as context.request. Return a single
 //! response to the renderer so its cookie, redirect, CSP and CORS rules
 //! still apply. Unmatched traffic stays on the browser's network stack.
-use super::{ApiRequestContext, Connector, Jar, Transport, identity::Certificates};
+use super::{ApiRequestContext, Connector, Transport, identity::Certificates};
 use crate::browser::{Browser, actions::text, events::Effect, network, route, wire::WeakWire};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -119,10 +119,10 @@ impl Requests {
             let _reserved = reservation;
             let task = async {
                 let permit = endpoint.active.acquire().await?;
-                let mut api = ApiRequestContext {
+                let api = ApiRequestContext {
                     client: endpoint.transport,
                     base: None,
-                    jar: Jar::default(),
+                    jar: Default::default(),
                     origins: Value::Null,
                     options: json!({"httpCredentials":credentials}),
                 };

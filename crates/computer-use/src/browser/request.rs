@@ -87,6 +87,18 @@ impl Transport {
     }
 }
 
+/// A single HTTP request bound to a native or Playwright context.
+/// Call with a URL, options and a mutable trace. The returned future is
+/// safe to move between threads, and cancellation releases its resources.
+pub type PreparedFetch = Box<
+    dyn for<'a> FnOnce(
+            &'a str,
+            &'a Value,
+            &'a mut ApiTracing,
+        ) -> futures_util::future::BoxFuture<'a, Result<ApiResponse>>
+        + Send,
+>;
+
 /// A response owns its decompressed bytes. Repeated fields such as
 /// Set-Cookie remain separate and in wire order.
 #[derive(Debug)]
@@ -141,7 +153,9 @@ pub struct ApiRequestContext {
     client: Transport,
     options: Value,
     base: Option<Url>,
-    jar: Jar,
+    // Serialize only cookie reads and updates. DNS, handshakes and
+    // response bodies can run concurrently on the shared HTTP pool.
+    jar: Mutex<Jar>,
     origins: Value,
 }
 
@@ -482,28 +496,28 @@ impl ApiRequestContext {
             client: Transport::new(connector),
             options,
             base,
-            jar,
+            jar: Mutex::new(jar),
             origins,
         })
     }
-    pub fn add_cookies(&mut self, cookies: &[Value]) -> Result<()> {
-        self.jar.add(cookies)
+    pub fn add_cookies(&self, cookies: &[Value]) -> Result<()> {
+        self.jar.lock().unwrap().add(cookies)
     }
     /// Match all supplied name, domain and path predicates. Invalid
     /// regular expressions leave the entire cookie jar unchanged.
-    pub fn clear_cookies(&mut self, filter: &Value) -> Result<()> {
-        self.jar.clear(filter)
+    pub fn clear_cookies(&self, filter: &Value) -> Result<()> {
+        self.jar.lock().unwrap().clear(filter)
     }
     pub fn cookies(&self, query: &Value) -> Result<Vec<Value>> {
-        self.jar.list(query)
+        self.jar.lock().unwrap().list(query)
     }
     pub fn storage_state(&self) -> Result<Value> {
-        Ok(json!({"cookies":self.jar.list(&Value::Null)?,"origins":self.origins}))
+        Ok(json!({"cookies":self.jar.lock().unwrap().list(&Value::Null)?,"origins":self.origins}))
     }
     /// Send an HTTP(S) request. The timeout covers DNS, headers, all
     /// redirects and the response body. An interrupted future owns no
     /// background retry loop.
-    pub async fn fetch(&mut self, url: &str, options: &Value) -> Result<ApiResponse> {
+    pub async fn fetch(&self, url: &str, options: &Value) -> Result<ApiResponse> {
         self.fetch_traced(url, options, &mut ApiTracing::default())
             .await
     }
@@ -511,7 +525,7 @@ impl ApiRequestContext {
     /// Send one API action and record every actual HTTP exchange in
     /// the supplied trace, including redirects and retries.
     pub async fn fetch_traced(
-        &mut self,
+        &self,
         url: &str,
         options: &Value,
         tracing: &mut ApiTracing,
@@ -520,10 +534,10 @@ impl ApiRequestContext {
     }
 
     async fn fetch_with(
-        &mut self,
+        &self,
         raw: &str,
         options: &Value,
-        shared: Option<(&Browser, &str)>,
+        shared: Option<(&super::wire::Wire, &str)>,
         tracing: &mut ApiTracing,
     ) -> Result<ApiResponse> {
         let timeout = options
@@ -551,10 +565,10 @@ impl ApiRequestContext {
     }
 
     async fn send(
-        &mut self,
+        &self,
         raw: &str,
         options: &Value,
-        shared: Option<(&Browser, &str)>,
+        shared: Option<(&super::wire::Wire, &str)>,
         call: &mut super::trace::api::Call<'_>,
     ) -> Result<ApiResponse> {
         let (mut url, mut method) = destination(raw, options)?;
@@ -611,12 +625,12 @@ impl ApiRequestContext {
             let fields = request.headers_mut();
             fields.clone_from(&headers);
             if !fields.contains_key(header::COOKIE) {
-                let value = if let Some((browser, id)) = shared {
+                let value = if let Some((wire, id)) = shared {
                     let mut args = json!({});
                     if !id.is_empty() {
                         args["browserContextId"] = json!(id)
                     }
-                    let data = browser.wire.call("", "Storage.getCookies", args).await?;
+                    let data = wire.call("", "Storage.getCookies", args).await?;
                     cookies::header(
                         data["cookies"]
                             .as_array()
@@ -624,7 +638,7 @@ impl ApiRequestContext {
                         &url,
                     )
                 } else {
-                    self.jar.request_header(&url)
+                    self.jar.lock().unwrap().request_header(&url)
                 };
                 if !value.is_empty() {
                     fields.insert(header::COOKIE, HeaderValue::from_str(&value)?);
@@ -674,14 +688,14 @@ impl ApiRequestContext {
                 .filter_map(|v| cookies::from_header(&url, v.to_str().ok()?))
                 .collect::<Vec<_>>();
             if !cookies.is_empty() {
-                if let Some((browser, id)) = shared {
+                if let Some((wire, id)) = shared {
                     let mut args = json!({"cookies":cookies});
                     if !id.is_empty() {
                         args["browserContextId"] = json!(id)
                     }
-                    browser.wire.call("", "Storage.setCookies", args).await?;
+                    wire.call("", "Storage.setCookies", args).await?;
                 } else {
-                    self.jar.add(&cookies)?
+                    self.jar.lock().unwrap().add(&cookies)?
                 }
             }
             if status == StatusCode::UNAUTHORIZED
@@ -818,6 +832,14 @@ impl Browser {
         options: &Value,
         tracing: &mut ApiTracing,
     ) -> Result<ApiResponse> {
+        self.prepare_fetch(tab, context)?(url, options, tracing).await
+    }
+
+    /// Bind a single request to the current native context before
+    /// releasing a host's browser lock. The returned operation owns
+    /// neither the browser nor a task. Dropping its future cancels the
+    /// request, and changing the selected page cannot retarget it.
+    pub fn prepare_fetch(&self, tab: Option<&str>, context: Option<&str>) -> Result<PreparedFetch> {
         ensure!(
             self.extension.is_none(),
             "API requests require a browser-wide context"
@@ -841,14 +863,20 @@ impl Browser {
                 options,
             )
         });
-        let mut api = ApiRequestContext {
-            client,
-            options: defaults,
-            base: None,
-            jar: Jar::default(),
-            origins: json!([]),
-        };
-        api.fetch_with(url, options, Some((self, &id)), tracing)
-            .await
+        let owner = self.wire.downgrade();
+        Ok(Box::new(move |url, options, tracing| {
+            Box::pin(async move {
+                let wire = owner.upgrade().context("browser closed")?;
+                let api = ApiRequestContext {
+                    client,
+                    options: defaults,
+                    base: None,
+                    jar: Mutex::default(),
+                    origins: json!([]),
+                };
+                api.fetch_with(url, options, Some((&wire, &id)), tracing)
+                    .await
+            })
+        }))
     }
 }

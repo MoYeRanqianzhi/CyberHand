@@ -6,13 +6,7 @@ function __browserAPI(host,delay=__chDelay) {
     const errors={TimeoutError:class TimeoutError extends Error {
         constructor(message){super(message);this.name="TimeoutError"}
     }}
-    function checkSignal(signal) {
-        if(!signal?.aborted)return
-        const error=new Error("The operation was aborted")
-        error.name="AbortError"
-        error.cause=signal.reason
-        throw error
-    }
+    const checkSignal=__chCheckSignal
     const list = value => Array.isArray(value) ? value : [value]
     // Only the paths branch requests access to host files. An empty
     // array clears the input and requires no workspace authorization.
@@ -491,6 +485,7 @@ function __browserAPI(host,delay=__chDelay) {
                 // a page-owned context directly or shuts down its browser.
                 let first
                 try{await ctx._events.emit("beforeclose",ctx)}catch(error){first=error}
+                try{await ctx.request._cancel()}catch(error){first??=error}
                 try{await ctx.request.tracing.stopHar()}catch(error){first??=error}
                 for(const handle of Array.from(recordings.values())){
                     try{await handle.dispose()}catch(error){first??=error}

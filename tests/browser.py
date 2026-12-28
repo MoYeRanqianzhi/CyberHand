@@ -6216,6 +6216,18 @@ def check(folder, binary, server, engine=None):
             try{await login.text()}catch{disposed=true}
             try{await api.get("/invalid",{failOnStatusCode:true})}catch{failed=true}
             try{await api.get("/api-slow",{timeout:100})}catch{timeout=true}
+            // A pending HTTP response must leave the interpreter and
+            // the same client's cookie jar available to another call.
+            const controller=new AbortController()
+            const reason=Error("cancel this request")
+            const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(30000)])
+            const slow=api.get("/api-slow",{signal}).then(()=>false,e=>e.name==="AbortError" && e.cause===reason)
+            await api.cookies()
+            controller.abort(reason)
+            if(!await slow)throw Error("request did not abort")
+            const timed=await api.get("/api-slow",{signal:AbortSignal.timeout(35)})
+                .then(()=>false,e=>e.name==="AbortError" && e.cause.name==="TimeoutError")
+            if(!timed)throw Error("deadline did not abort request")
             const redirect=await api.get("/redirect",{maxRedirects:0})
             const following=await api.get("/redirect")
             const log=await following._fetchLog()

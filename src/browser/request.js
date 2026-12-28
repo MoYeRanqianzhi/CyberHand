@@ -203,13 +203,19 @@ function __chTracing(command,startHar,stopHar) {
 }
 
 function __chRequestContext(raw,shared) {
-    let disposed=false
+    let disposed=false,activeFetches=0
+    async function cancel(){
+        if(activeFetches)await raw("api-fetch",{cancelPending:true})
+    }
     const call=async(action,data)=>{
         if(disposed)throw new Error("API context disposed")
         return raw(action,data)
     }
     async function fetch(input,options={}) {
         const opts={...options}
+        const signal=opts.signal
+        delete opts.signal
+        __chCheckSignal(signal)
         let url=input
         if(input && typeof input.url==="function"){
             url=opts.url??input.url()
@@ -242,7 +248,26 @@ function __chRequestContext(raw,shared) {
         }
         if(opts.form instanceof URLSearchParams)opts.form=opts.form.toString()
         if(opts.multipart)opts.multipart=__chMultipart(opts.multipart)
-        return __chApiResponse(await call("api-fetch",{url:String(url),options:opts}),call)
+        // Keep the signal and its reason in this interpreter. Each
+        // continuation consumes one ticket, never repeats the request
+        // or copies its payload. Cancellation drops the Rust future.
+        activeFetches++
+        try{
+            let row=await call("api-fetch",{url:String(url),options:opts,progress:true,interruptible:!!signal})
+            while(row?.fetchTicket){
+                const abort=!!signal?.aborted || disposed
+                row=await raw("api-fetch",{fetchTicket:row.fetchTicket,abort})
+            }
+            if(signal?.aborted || disposed){
+                if(row?.responseId)await raw("api-response-dispose",{responseId:row.responseId})
+                __chCheckSignal(signal)
+                throw new Error("API context disposed")
+            }
+            return __chApiResponse(row,call)
+        }catch(error){
+            __chCheckSignal(signal)
+            throw error
+        }finally{activeFetches--}
     }
     const record=(action,opts)=>call(action,{...opts,apiTracing:true})
     let active
@@ -263,12 +288,14 @@ function __chRequestContext(raw,shared) {
     async function stopHar(){if(active)await active.dispose()}
     const api={
         tracing:__chTracing(record,startHar,stopHar),
+        _cancel:cancel,
         fetch,
         cookies:urls=>shared?shared.cookies(urls):call("api-cookies",{options:urls===undefined?{}:{urls:Array.isArray(urls)?urls:[urls]}}),
         addCookies:cookies=>shared?shared.addCookies(cookies):call("api-add-cookies",{options:{cookies}}),
         clearCookies:opts=>shared?shared.clearCookies(opts):call("api-clear-cookies",{options:__chCookieFilter(opts)}),
         storageState:opts=>shared?shared.storageState(opts):call("api-storage-state",{options:opts??{},path:opts?.path}),
         async dispose(){
+            if(!disposed)await cancel()
             if(!disposed)await stopHar()
             if(!disposed && !shared)await call("api-dispose",{})
             disposed=true

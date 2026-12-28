@@ -479,7 +479,7 @@ mod tests {
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                     .unwrap();
             });
-            let mut api = super::super::ApiRequestContext::new(
+            let api = super::super::ApiRequestContext::new(
                 json!({"proxy":{"server": format!("socks{version}://{address}")}}),
             )
             .unwrap();

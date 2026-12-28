@@ -10,7 +10,6 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 struct Body {
@@ -21,7 +20,7 @@ struct Body {
 
 #[derive(Default)]
 pub(super) struct Store {
-    clients: HashMap<String, Arc<Mutex<ApiRequestContext>>>,
+    clients: HashMap<String, Arc<ApiRequestContext>>,
     bodies: HashMap<String, Body>,
 }
 
@@ -176,9 +175,7 @@ impl Channel {
             Value::Null,
         );
         self.adopt(&guid, &trace);
-        self.requests
-            .clients
-            .insert(guid.clone(), Arc::new(Mutex::new(client)));
+        self.requests.clients.insert(guid.clone(), Arc::new(client));
         Ok(json!({"request":reference(&guid)}))
     }
 
@@ -229,11 +226,7 @@ impl Channel {
                         &mut local
                     };
                     let response = if let Some(client) = standalone {
-                        client
-                            .lock()
-                            .await
-                            .fetch_traced(&url, &options, trace)
-                            .await?
+                        client.fetch_traced(&url, &options, trace).await?
                     } else {
                         browser
                             .fetch_traced(None, Some(&context), &url, &options, trace)
@@ -251,7 +244,7 @@ impl Channel {
                 let mut args = json!({});
                 let action = operations::context_action(method, p, &mut args)?;
                 Ok(Command::operation(Box::pin(async move {
-                    let mut api = client.lock().await;
+                    let api = client;
                     match action {
                         "state-save" => api.storage_state(),
                         "cookie-list" => Ok(json!(api.cookies(&args)?)),

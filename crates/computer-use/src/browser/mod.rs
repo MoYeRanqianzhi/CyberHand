@@ -91,7 +91,7 @@ pub use network::har::HarRecording;
 pub use observe::{BrowserEvent, EventBatch};
 pub use proxy::Proxy;
 pub use realm::Frame;
-pub use request::{ApiRequestContext, ApiResponse};
+pub use request::{ApiRequestContext, ApiResponse, PreparedFetch};
 use serde_json::{Value, json};
 pub use server::{BrowserServer, RecorderMode, RecorderOptions, ServerOptions};
 pub use session::{CdpEvent, CdpSession, ChromiumTrace, ChromiumTracingOptions};

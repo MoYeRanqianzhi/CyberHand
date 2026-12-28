@@ -46,7 +46,7 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/websocket.js"),
 );
-const PRELUDE: &str = "const {Blob,File,FormData,multipart:__chMultipart}=__chFormTypes();const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices,errors}=__browserAPI(tools.browser);const AbortController=class{constructor(){__chAbortController(this)}};";
+const PRELUDE: &str = "const {Blob,File,FormData,multipart:__chMultipart}=__chFormTypes();const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices,errors}=__browserAPI(tools.browser);const {AbortController,AbortSignal,setTimeout,clearTimeout}=__chAbortTypes();";
 
 /// Workflow identity is captured in Rust closures, never read from JS
 /// arguments. A retained method cannot reopen a finished group.
@@ -122,6 +122,7 @@ struct Budget {
     sources: Arc<[Source]>,
     calls: AtomicUsize,
     pending: AtomicUsize,
+    deadlines: AtomicUsize,
     workflows: AtomicUsize,
     transfers: AtomicUsize,
 }
@@ -200,6 +201,7 @@ impl Budget {
         self: &Arc<Self>,
         scope: Option<Arc<Scope>>,
         cancel: Option<Arc<tokio::sync::Notify>>,
+        deadline: bool,
     ) -> HostValue {
         let budget = self.clone();
         HostFunction::new(move |args, _| {
@@ -209,7 +211,7 @@ impl Budget {
                 // numeric identifiers that another workflow can guess.
                 [] if cancel.is_none() => {
                     let signal = Arc::new(tokio::sync::Notify::new());
-                    let wait = budget.delay(scope.clone(), Some(signal.clone()));
+                    let wait = budget.delay(scope.clone(), Some(signal.clone()), deadline);
                     let stop = HostFunction::new(move |_, _| {
                         signal.notify_one();
                         HostValue::Undefined
@@ -222,7 +224,15 @@ impl Budget {
                 [HostValue::Number(ms)] if (0.0..=300_000.0).contains(ms) => ms.ceil() as u64,
                 _ => return Returned::Now(Err(HostValue::from("invalid polling delay"))),
             };
-            if budget.pending.load(Ordering::Relaxed) >= PENDING {
+            // A deadline belongs to the interpreter. A completed script
+            // must not have to wait for its unused AbortSignal to fire.
+            // Keep the number of these passive timers bounded separately.
+            let counter = if deadline {
+                &budget.deadlines
+            } else {
+                &budget.pending
+            };
+            if counter.load(Ordering::Relaxed) >= PENDING {
                 return Returned::Now(Err(HostValue::from("too many pending operations")));
             }
             let scope = scope.clone();
@@ -232,7 +242,7 @@ impl Budget {
                 }
                 owner.pending.fetch_add(1, Ordering::Relaxed);
             }
-            budget.pending.fetch_add(1, Ordering::Relaxed);
+            counter.fetch_add(1, Ordering::Relaxed);
             let budget = budget.clone();
             let cancel = cancel.clone();
             Returned::Pending(Box::pin(async move {
@@ -259,7 +269,12 @@ impl Budget {
                     timer.await;
                     false
                 };
-                budget.pending.fetch_sub(1, Ordering::Release);
+                let counter = if deadline {
+                    &budget.deadlines
+                } else {
+                    &budget.pending
+                };
+                counter.fetch_sub(1, Ordering::Release);
                 if cancelled {
                     Err(HostValue::from("workflow is closed"))
                 } else {
@@ -508,7 +523,7 @@ impl Budget {
                     "agent",
                     budget.function("agent", tx.clone(), Some(group.clone())),
                 ),
-                ("delay", budget.delay(Some(group.clone()), None)),
+                ("delay", budget.delay(Some(group.clone()), None, false)),
                 ("close", budget.function("close", tx.clone(), Some(group))),
                 ("claim", claim.into()),
                 // Leave capacity for independent calls and stop messages.
@@ -667,7 +682,8 @@ impl Script {
                     ("require", HostValue::Undefined),
                 ];
                 if browser {
-                    globals.push(("__chDelay", functions.delay(None, None)));
+                    globals.push(("__chDelay", functions.delay(None, None, false)));
+                    globals.push(("__chDeadline", functions.delay(None, None, true)));
                     // Match a context's run-to location without making a
                     // browser round trip for every intervening operation.
                     // A pause itself still uses the trusted call site

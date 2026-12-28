@@ -66,6 +66,12 @@ impl Session {
             Self::Playwright(b) => b.selected(),
         }
     }
+    pub fn context_id(&self, name: Option<&str>) -> Result<String> {
+        match self {
+            Self::Native(b) => b.context_id(name),
+            Self::Playwright(b) => b.context_id(name).map(str::to_owned),
+        }
+    }
     pub fn context_name(&self, tab: &str) -> Option<&str> {
         match self {
             Self::Native(b) => b.context_name(tab),
