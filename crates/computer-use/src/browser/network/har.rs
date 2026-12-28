@@ -38,7 +38,6 @@ struct Capture {
     // with identical URLs. Redirects can reuse a single network ID.
     reached: VecDeque<Hit>,
     destination: Option<Value>,
-    extra: VecDeque<Supplement>,
     pending: usize,
     stopping: bool,
     bytes: usize,
@@ -49,17 +48,6 @@ struct Hit {
     session: String,
     native: String,
     edits: Value,
-    bytes: usize,
-}
-
-// Chromium emits wire headers independently of the renderer event,
-// sometimes before it. Keep each stream in redirect order under the
-// originating attachment, only for this recording's lifetime.
-struct Supplement {
-    session: String,
-    native: String,
-    response: bool,
-    headers: Value,
     bytes: usize,
 }
 
@@ -147,46 +135,6 @@ pub(in crate::browser) fn entity(entry: &mut Value, body: &str, base64: bool, mi
 }
 
 impl Capture {
-    fn supplement(&mut self, t: &Target, native: &str, response: bool, headers: &Value) {
-        if !self.accepts(t) || !headers.is_object() {
-            return;
-        }
-        let bytes = headers.to_string().len() + native.len() + t.session.len();
-        if self.extra.len() >= 2048
-            && let Some(item) = self.extra.pop_front()
-        {
-            self.bytes -= item.bytes;
-        }
-        if self.reserve(bytes) {
-            self.extra.push_back(Supplement {
-                session: t.session.clone(),
-                native: native.into(),
-                response,
-                headers: headers.clone(),
-                bytes,
-            });
-        }
-    }
-
-    fn with_headers(&mut self, r: &Request) -> Option<Request> {
-        if r.end == 0 || self.extra.is_empty() {
-            return None;
-        }
-        let mut updated = None;
-        for (response, field) in [(false, "requestHeaders"), (true, "responseHeaders")] {
-            if let Some(i) = self.extra.iter().position(|h| {
-                h.response == response && h.session == r.session && h.native == r.native
-            }) {
-                let item = self.extra.remove(i).unwrap();
-                self.bytes -= item.bytes;
-                if item.headers.as_object().is_some_and(|v| !v.is_empty()) {
-                    updated.get_or_insert_with(|| r.clone()).data[field] = item.headers;
-                }
-            }
-        }
-        updated
-    }
-
     fn accepts(&self, t: &Target) -> bool {
         !self.stopping && self.error.is_none() && self.context == t.info.context
     }
@@ -227,7 +175,13 @@ impl Capture {
         {
             return Ok(false);
         }
-        let mut updated = self.with_headers(r);
+        // A recording starts at a request boundary. Its raw fields
+        // belong to the same hop as the body and status in the journal.
+        let mut updated = (r.end != 0 && r.raw.iter().any(Option::is_some)).then(|| {
+            let mut row = r.clone();
+            r.full_headers(&mut row.data);
+            row
+        });
         if self.kind == "update" {
             // Either Fetch or Network may announce the request first.
             // The first response (or failure) follows the route decision.
@@ -468,26 +422,6 @@ impl Recordings {
         method: &str,
         p: &Value,
     ) {
-        if matches!(
-            method,
-            "Network.requestWillBeSentExtraInfo" | "Network.responseReceivedExtraInfo"
-        ) {
-            if let Some(native) = p["requestId"].as_str() {
-                for c in self
-                    .captures
-                    .values_mut()
-                    .filter(|c| c.tab.as_deref().is_none_or(|id| Some(id) == owner))
-                {
-                    c.supplement(
-                        t,
-                        native,
-                        method == "Network.responseReceivedExtraInfo",
-                        &p["headers"],
-                    );
-                }
-            }
-            return;
-        }
         if !matches!(
             method,
             "Network.requestWillBeSent"
@@ -599,13 +533,6 @@ impl Recordings {
                     return false;
                 }
                 true
-            });
-            c.extra.retain(|item| {
-                if !sessions.contains(&item.session) {
-                    return true;
-                }
-                c.bytes -= item.bytes;
-                false
             });
         }
         let mut queued = std::mem::take(&mut self.queue);
@@ -764,7 +691,6 @@ impl Browser {
                     entries: Default::default(),
                     reached: Default::default(),
                     destination: None,
-                    extra: VecDeque::new(),
                     bytes: 0,
                     stopping: false,
                     pending: 0,

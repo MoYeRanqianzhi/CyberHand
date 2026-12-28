@@ -223,27 +223,44 @@ function __chDownload(page,data,command){
     return api
 }
 
-function __chHeaders(get) {
-    function values() {
-        const out={}
-        for(const [key,value] of Object.entries(get()||{}))out[key.toLowerCase()]=String(value)
-        return out
+function __chHeaders(get,load) {
+    // The inexpensive snapshot can omit headers supplied by the
+    // browser. Resolve the original list only when explicitly requested.
+    const snapshot=()=>Object.entries(get()||{}).flatMap(([name,text])=>String(text).split("\n").map(value=>({name,value})))
+    let reading
+    const actual=()=>reading??=(load?load():Promise.resolve(snapshot()))
+    const values=(rows,name)=>rows.filter(row=>row.name.toLowerCase()===name.toLowerCase()).map(row=>row.value)
+    const join=(name,items)=>items.join(name.toLowerCase()==="set-cookie"?"\n":", ")
+    function map(rows){
+        const buckets=new Map()
+        for(const row of rows){
+            const name=row.name.toLowerCase()
+            if(!buckets.has(name))buckets.set(name,[])
+            buckets.get(name).push(row.value)
+        }
+        return Object.fromEntries([...buckets].map(([key,items])=>[key,join(key,items)]))
     }
     return {
-        headers:values,allHeaders:async()=>values(),
-        headersArray:async()=>Object.entries(get()||{}).flatMap(([name,text])=>String(text).split("\n").map(value=>({name,value}))),
-        headerValue:async name=>values()[name.toLowerCase()]??null,
-        headerValues:async name=>values()[name.toLowerCase()]?.split("\n")??[]
+        headers:()=>map(snapshot()),
+        allHeaders:async()=>map(await actual()),
+        headersArray:async()=>(await actual()).map(({name,value})=>({name,value})),
+        async headerValue(name){
+            const items=values(await actual(),name)
+            return items.length?join(name,items):null
+        },
+        headerValues:async name=>values(await actual(),name)
     }
 }
 
 // A request and its response share identity across callbacks. Updating
 // metadata after completion does not change the original request object.
-function __chTraffic(page,command) {
+function __chTraffic(page,command,intercepted=false) {
     const seen=new Map()
     function pair(data) {
         if(!data || data.index==null)return null
         const index=data.index
+        const previous=seen.get(data.redirectedFrom)
+        if(previous)previous.data.redirectedTo=index
         if(seen.has(index)){
             const entry=seen.get(index)
             Object.assign(entry.data,data)
@@ -253,8 +270,11 @@ function __chTraffic(page,command) {
             Object.assign(data,await command("request-metadata",{index,until}))
             return data
         }
+        const details=(detail,until)=>command("request-metadata",{index,detail,until})
+        // A route can be paused before the network journal sees its
+        // request. Its header overrides belong to that handler alone.
         const request={
-            ...__chHeaders(()=>data.requestHeaders),
+            ...__chHeaders(()=>data.requestHeaders,intercepted?null:async()=>(await details("rawRequestHeaders")).headers),
             url:()=>data.url,method:()=>data.method,
             resourceType:()=>String(data.resourceType||"other").toLowerCase(),
             postData:()=>data.requestBody??null,
@@ -271,10 +291,8 @@ function __chTraffic(page,command) {
             serviceWorker:()=>page._worker?.(data.workerId)??null,
             timing:()=>({...data.timing,startTime:data.time*1000,responseEnd:data.duration??-1}),
             async sizes(){
-                const row=await refresh("finished")
-                const headerBytes=fields=>Object.entries(fields||{}).reduce((n,[key,value])=>n+key.length+String(value).length+4,2)
-                return {requestBodySize:request.postDataBuffer()?.length??0,requestHeadersSize:headerBytes(row.requestHeaders),
-                    responseBodySize:row.bytes??0,responseHeadersSize:headerBytes(row.responseHeaders)}
+                if(!await request.response())throw new Error("Unable to fetch sizes for failed request")
+                return (await details("sizes","finished")).sizes
             },
             redirectedFrom:()=>seen.get(data.redirectedFrom)?.request??null,
             redirectedTo:()=>seen.get(data.redirectedTo)?.request??null,
@@ -282,13 +300,13 @@ function __chTraffic(page,command) {
             async response(){if(!data.status && !data.failure)await refresh("response");return data.status?response:null}
         }
         const response={
-            ...__chHeaders(()=>data.responseHeaders),
+            ...__chHeaders(()=>data.responseHeaders,async()=>(await details("rawResponseHeaders")).headers),
             url:request.url,request:()=>request,frame:request.frame,
             status:()=>data.status,statusText:()=>data.statusText||"",ok:()=>data.status>=200 && data.status<300,
             fromServiceWorker:()=>!!data.fromServiceWorker,
-            serverAddr:async()=>data.address?{ipAddress:data.address,port:data.port}:null,
-            securityDetails:async()=>data.securityDetails??null,
-            httpVersion:()=>data.protocol,
+            serverAddr:async()=>(await details("serverAddr")).value??null,
+            securityDetails:async()=>(await details("securityDetails")).value??null,
+            httpVersion:async()=>(await details("httpVersion","finished")).value,
             async finished(){if(!data.finished)await refresh("finished");return data.failure?new Error(data.failure):null},
             async body(){
                 const error=await response.finished()
@@ -302,6 +320,21 @@ function __chTraffic(page,command) {
         if(seen.size>=512)seen.delete(seen.keys().next().value)
         seen.set(index,entry)
         return entry
+    }
+    // A navigation result may be the first observed object in a
+    // redirect chain if the script has no request listeners. Resolve
+    // predecessors before exposing synchronous redirectedFrom()/To().
+    pair.navigation=async data=>{
+        if(!data?.status)return null
+        const chain=[data]
+        let index=data.redirectedFrom
+        while(index!=null && !seen.has(index) && chain.length<32){
+            const previous=await command("request-metadata",{index})
+            chain.push(previous)
+            index=previous.redirectedFrom
+        }
+        while(chain.length>1)pair(chain.pop())
+        return pair(data)?.response??null
     }
     return pair
 }

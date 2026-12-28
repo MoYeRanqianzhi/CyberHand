@@ -120,6 +120,15 @@ impl PlaywrightBrowser {
             {
                 continue;
             }
+            if !row["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("http://") || url.starts_with("https://"))
+            {
+                continue;
+            }
+            // Use the retained channel objects to read wire fields. The
+            // lightweight list intentionally omits browser-added headers.
+            let row = &self.network(tab, "har-metadata", row, limit).await?;
             let Some(mut entry) = crate::browser::network::har_metadata(row)? else {
                 continue;
             };

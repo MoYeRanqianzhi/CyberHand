@@ -407,7 +407,7 @@ function __browserAPI(host,delay=__chDelay) {
                 if(typeof fn!=="function")throw new TypeError("Expected a route handler")
                 const rule=await raw("route",{...opts,pattern:typeof match==="function"?"**/*":pattern(match),handler:true})
                 handlers.set(rule.id,{match,fn,owner,invoke:async item=>{
-                    const req=__chTraffic(pages.get(item.tab)?.page??owner,raw)(item.request).request
+                    const req=__chTraffic(pages.get(item.tab)?.page??owner,raw,true)(item.request).request
                     const answer=(decision,options)=>raw("route-answer",{ticket:item.ticket,decision,options})
                     return __chRoute(fn,req,answer,typeof match==="function"?match:null,owner)
                 }})
@@ -908,7 +908,7 @@ function __browserAPI(host,delay=__chDelay) {
             const traffic=__chTraffic(page,raw)
             async function navigate(action,opts){
                 const data=await run(action,{...opts,response:true})
-                return traffic(data)?.response??null
+                return traffic.navigation(data)
             }
             function portable(tab) {
                 const child=bind(tab.id,nativeContexts.get(tab.context))
@@ -1069,7 +1069,7 @@ function __browserAPI(host,delay=__chDelay) {
                 await page.waitForLoadState(opts?.waitUntil??"load",opts)
                 const loaderId=navigated._loader()
                 if(!loaderId)return null
-                return traffic(await raw("request-metadata",{document:true,loaderId}))?.response??null
+                return traffic.navigation(await raw("request-metadata",{document:true,loaderId}))
             }
             page.requests=async()=>(await raw("requests",{all:true,static:true,limit:100,metadata:true})).map(row=>traffic(row).request)
             for (const action of ["click","dblclick","tap","hover","check","uncheck","focus","fill","press","type","getAttribute",

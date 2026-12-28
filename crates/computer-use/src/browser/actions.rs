@@ -851,7 +851,7 @@ impl Page<'_> {
                 }
                 return Ok(result);
             }
-            "request-metadata" => return self.request_metadata(p).await,
+            "request-metadata" => return self.request_detail(p).await,
             "har-save" => return Box::pin(self.har(p)).await,
 
             "requests" | "request" | "request-headers" | "request-body" | "response-headers"

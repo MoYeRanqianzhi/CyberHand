@@ -5093,6 +5093,33 @@ def check_channel_requests(cli):
     assert result==[[200,"ok",2],True,"other=two",["fromPage=three","other=two","secret=one"],
         True,"decoded",302,True,True,{"count":2},"word=a%2Bb",True,[209,"accepted",[0,253,129,65]]],result
     print("Connected API cookie isolation, HTTP bodies, redirect, timeout and route.fetch passed.")
+    check_channel_headers(cli)
+
+
+def check_channel_headers(cli):
+    """The navigation response must work even without event subscriptions."""
+    result=cli("run-code",r"""async page=>{
+        const base=new URL(page.url()).origin
+        const response=await page.goto(base+"/redirect")
+        const req=response.request(), prev=req.redirectedFrom(), sizes=await req.sizes()
+        const next=await page.goto(base+"/api-login")
+        const lines=(await next.headersArray()).filter(r=>r.name.toLowerCase()==="set-cookie")
+        const out=[prev.url().endsWith("/redirect"),prev.redirectedTo()===req,(await prev.response()).status(),
+            (await response.httpVersion()).toUpperCase().startsWith("HTTP/"),
+            sizes.requestHeadersSize>0,sizes.responseHeadersSize>0,sizes.requestBodySize,sizes.responseBodySize>0,
+            !!(await req.allHeaders()).host,await response.headerValue("CONtent-type"),
+            lines.length,(await next.headerValues("SET-cookie")).length,(await next.allHeaders())["set-cookie"].split("\n").length,
+            await next.text()]
+        await page.context().clearCookies()
+        await page.goto(base+"/first")
+        return out
+    }""")["result"]
+    assert result==[True,True,302,True,True,True,0,True,True,"application/json",2,2,2,"ok"],result
+    rows=cli("requests","--all","--static")["result"]
+    i=str(next(r["index"] for r in reversed(rows) if r["url"].endswith("/api-login")))
+    headers=cli("response-headers",i)["result"]
+    assert len(next(v for k,v in headers.items() if k.lower()=="set-cookie").splitlines())==2
+    print("Channel raw headers, duplicate values, redirect identity and transfer sizes passed.")
 
 
 def check_channel_routes(cli):

@@ -982,6 +982,10 @@ CLI 和 MCP 可用 `webmcp-list` 和 `browser_webmcp_list` 查看当前标签的
 
 ### HTTP 请求与路由
 
+检查页面流量时，用 `ch browser requests` 找到请求编号，再用 `request-headers 编号` 或 `response-headers 编号` 查看浏览器提供的完整字段。编号只在当前页面的记录保留期间有效。脚本中的 `request.headers()` 和 `response.headers()` 同步返回事件快照，可能不含浏览器补充的字段。用 `await response.headersArray()` 逐项读取，`await response.headerValues("set-cookie")` 保留同名值，`await response.allHeaders()` 按小写字段名合并。完整字段、HAR 和追踪可能包含 Cookie。
+
+`page.goto()` 返回最终响应。即使没有注册事件监听器，也可以从 `response.request().redirectedFrom()` 逐跳查看之前的请求，用 `await request.sizes()` 区分请求头、请求体、响应头和编码后的响应体大小。浏览器未给出头部字节数时使用估算值。
+
 `httpCredentials` 可指定单个账号或有序数组。每项包含 `username` 和 `password`，建议明确指定 `origin`，包括协议、主机和非默认端口。认证时使用第一项匹配的账号。可用 `context.setHTTPCredentials(...)` 替换，传 `null` 取消配置。浏览器可能保留已经成功的认证，切换账号时请创建独立上下文。单独请求 API 时，未指定来源的凭据仅限最初请求的来源。跨来源重定向不会携带原有认证头。
 
 `page.goto(url, {waitUntil: "networkidle"})` 和 `page.waitForLoadState("networkidle")` 会等待页面及其子框架的请求结束并持续空闲 500 毫秒。持续请求的页面宜直接等待需要操作的元素。

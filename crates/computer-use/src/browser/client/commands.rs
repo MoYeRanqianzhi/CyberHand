@@ -391,8 +391,9 @@ impl PlaywrightBrowser {
             | "add-init-script" | "remove-init-script" => {
                 self.callback_command(&tab, action, &p, limit).await?
             }
-            "request-metadata" | "requests" | "response-body" | "request-body" => {
-                self.network(&tab, action, &p, limit).await?
+            "request-metadata" | "requests" | "request" | "response-body" | "request-body"
+            | "request-headers" | "response-headers" | "response-base64" => {
+                Box::pin(self.network(&tab, action, &p, limit)).await?
             }
             "event-cursor" | "events" | "wait-for-event" => self.events(&tab, action, &p).await?,
             "context-new" => {

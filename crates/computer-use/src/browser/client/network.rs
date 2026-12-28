@@ -271,7 +271,12 @@ impl PlaywrightBrowser {
         } else {
             p["index"].as_u64().context("missing request index")?
         };
-        let until = p["until"].as_str().unwrap_or_default();
+        let part = p["part"].as_str().unwrap_or(action);
+        let until = if part == "response-headers" {
+            "response"
+        } else {
+            p["until"].as_str().unwrap_or_default()
+        };
         let wait = self.rpc.wait(|s| {
             let item = s.transfers.get(&index).context("expired request")?;
             ensure!(!item.cleared, "request was cleared");
@@ -281,27 +286,152 @@ impl PlaywrightBrowser {
             {
                 return Ok(None);
             }
-            Ok(Some((s.metadata(index)?, item.response.clone())))
+            Ok(Some((
+                s.metadata(index)?,
+                item.request.clone(),
+                item.response.clone(),
+            )))
         });
-        let (row, resp) = if limit.is_zero() {
+        let (mut row, request, response) = if limit.is_zero() {
             wait.await?
         } else {
             tokio::time::timeout(limit, wait)
                 .await
                 .context("waiting for request timed out")??
         };
+        // The caller supplies only a local transfer index. Choose the
+        // exact peer object and method here, after checking the tab and
+        // lifetime, even for a later read on a retained script object.
         if action == "request-metadata" {
+            let Some(detail) = p["detail"].as_str() else {
+                return Ok(row);
+            };
+            let guid = match detail {
+                "rawRequestHeaders" => &request,
+                "rawResponseHeaders" | "securityDetails" | "serverAddr" | "httpVersion"
+                | "sizes" => response
+                    .as_ref()
+                    .context("missing response for this request")?,
+                _ => anyhow::bail!("unsupported request metadata"),
+            };
+            return self.rpc.call(guid, detail, json!({}), limit).await;
+        }
+        // A single-request inspection and a one-shot HAR both use the
+        // completed hop's actual headers. A still-paused route can only
+        // provide its provisional fields. Never wait for it during export.
+        if matches!(part, "request" | "har-metadata") && row["finished"] == true {
+            let raw = self
+                .rpc
+                .call(&request, "rawRequestHeaders", json!({}), limit)
+                .await?;
+            row["requestHeaders"] = headers(&raw["headers"]);
+            if let Some(guid) = response.as_deref() {
+                let raw = self
+                    .rpc
+                    .call(guid, "rawResponseHeaders", json!({}), limit)
+                    .await?;
+                row["responseHeaders"] = headers(&raw["headers"]);
+                if part == "har-metadata" {
+                    // Issue independent diagnostics together for this
+                    // response, bounding in-flight work to one HAR entry.
+                    let read = |method| self.rpc.call(guid, method, json!({}), limit);
+                    let (mut sizes, mut version, mut address, mut tls) = Box::pin(async {
+                        tokio::try_join!(
+                            read("sizes"),
+                            read("httpVersion"),
+                            read("serverAddr"),
+                            read("securityDetails")
+                        )
+                    })
+                    .await?;
+                    row["sizes"] = sizes["sizes"].take();
+                    row["protocol"] = version["value"].take();
+                    if let Some(addr) = address.get_mut("value").filter(|v| v.is_object()) {
+                        row["address"] = addr["ipAddress"].take();
+                        row["port"] = addr["port"].take();
+                    }
+                    row["securityDetails"] =
+                        tls.get_mut("value").map(Value::take).unwrap_or_default();
+                }
+            }
+        }
+        if part == "har-metadata" {
             return Ok(row);
         }
-        if action == "request-body" {
-            return Ok(json!({"base64":row["requestBodyBase64"]}));
+        if matches!(part, "request-headers" | "response-headers") {
+            let (guid, method) = if part == "request-headers" {
+                (&request, "rawRequestHeaders")
+            } else {
+                (
+                    response.as_ref().context("missing response")?,
+                    "rawResponseHeaders",
+                )
+            };
+            return Ok(headers(
+                &self.rpc.call(guid, method, json!({}), limit).await?["headers"],
+            ));
         }
-        let mut result = self
-            .rpc
-            .call(&resp.context("missing response")?, "body", json!({}), limit)
-            .await?;
-        let mut bytes = json!({});
-        bytes["base64"] = result["binary"].take();
-        Ok(bytes)
+        if part == "request-body" {
+            return Ok(if row["requestBody"].is_string() {
+                row["requestBody"].take()
+            } else if row["requestBodyBase64"].is_string() {
+                json!({"base64":row["requestBodyBase64"]})
+            } else {
+                Value::Null
+            });
+        }
+        ensure!(
+            matches!(part, "request" | "response-body" | "response-base64"),
+            "unknown request part"
+        );
+        if part == "request"
+            && (row["finished"] != true || response.is_none() || !row["redirectedTo"].is_null())
+        {
+            return Ok(row);
+        }
+        ensure!(
+            row["redirectedTo"].is_null(),
+            "a redirect has no readable response body"
+        );
+        let body = async {
+            let mut result = self
+                .rpc
+                .call(
+                    &response.context("missing response")?,
+                    "body",
+                    json!({}),
+                    limit,
+                )
+                .await?;
+            let encoded = result["binary"].take();
+            let bytes = encoded.as_str().context("missing response body")?;
+            ensure!(
+                bytes.len() <= 64 << 20,
+                "large response. Use a browser download"
+            );
+            if part == "response-base64" {
+                return Ok(encoded);
+            }
+            let mime = row["mime"].as_str().unwrap_or_default();
+            if part == "request"
+                && (mime.starts_with("text/")
+                    || mime.ends_with("json")
+                    || mime.ends_with("xml")
+                    || mime.ends_with("javascript"))
+                && let Ok(body) = String::from_utf8(STANDARD.decode(bytes)?)
+            {
+                return Ok(json!(body));
+            }
+            Ok::<_, anyhow::Error>(json!({"base64":encoded,"mime":mime}))
+        }
+        .await;
+        if part != "request" {
+            return body;
+        }
+        match body {
+            Ok(value) => row["responseBody"] = value,
+            Err(error) => row["bodyError"] = json!(error.to_string()),
+        }
+        Ok(row)
     }
 }

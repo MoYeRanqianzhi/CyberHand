@@ -3,7 +3,7 @@
 //! URL are distinct. The channel keeps references, never a second body
 //! cache. All byte reads go back through the page's scoped request store.
 use super::channel::{Channel, Command, Object, Scope, reference};
-use crate::browser::network::pairs;
+use crate::browser::network::{metadata, pairs};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -34,92 +34,6 @@ fn timing(d: &Value) -> Value {
         "domainLookupStart":phase("dnsStart"),"domainLookupEnd":phase("dnsEnd"),
         "connectStart":phase("connectStart"),"connectEnd":phase("connectEnd"),
         "secureConnectionStart":phase("sslStart"),"requestStart":phase("sendStart"),"responseStart":response})
-}
-
-fn version(d: &Value) -> &str {
-    match d["protocol"].as_str() {
-        None | Some("" | "http/1.1") => "HTTP/1.1",
-        Some("h2") => "HTTP/2.0",
-        Some(v) => v,
-    }
-}
-
-fn sizes(d: &Value) -> Result<Value> {
-    let fields = |h: &Value| {
-        pairs(h)
-            .iter()
-            .map(|p| {
-                p["name"].as_str().unwrap_or_default().len()
-                    + p["value"].as_str().unwrap_or_default().len()
-                    + 4
-            })
-            .sum::<usize>()
-            + 2
-    };
-    let request = if let Some(encoded) = d["requestBodyBase64"].as_str() {
-        STANDARD.decode(encoded)?.len()
-    } else {
-        d["requestBody"].as_str().map_or(0, str::len)
-    };
-    let path = url::Url::parse(d["url"].as_str().unwrap_or_default())
-        .ok()
-        .map_or(1, |u| {
-            u[url::Position::BeforePath..url::Position::AfterQuery].len()
-        });
-    let req = fields(&d["requestHeaders"])
-        + d["method"].as_str().map_or(0, str::len)
-        + path
-        + version(d).len()
-        + 4;
-    let res = fields(&d["responseHeaders"])
-        + version(d).len()
-        + 7
-        + d["statusText"].as_str().map_or(0, str::len);
-    let body = d["encodedBodySize"]
-        .as_u64()
-        .or_else(|| {
-            d["responseHeaders"]
-                .as_object()?
-                .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))?
-                .1
-                .as_str()?
-                .parse()
-                .ok()
-        })
-        .unwrap_or(0);
-    Ok(json!({"requestBodySize":request,"requestHeadersSize":req,
-        "responseBodySize":body,"responseHeadersSize":res}))
-}
-
-fn metadata(method: &str, d: &Value) -> Result<Value> {
-    Ok(match method {
-        "response" => d.clone(),
-        "rawRequestHeaders" => json!({"headers":pairs(&d["requestHeaders"])}),
-        "rawResponseHeaders" => json!({"headers":pairs(&d["responseHeaders"])}),
-        "securityDetails" => {
-            if d["securityDetails"].is_object() {
-                let mut details = json!({});
-                for key in ["issuer", "protocol", "subjectName", "validFrom", "validTo"] {
-                    if let Some(v) = d["securityDetails"].get(key).filter(|v| !v.is_null()) {
-                        details[key] = v.clone()
-                    }
-                }
-                json!({"value":details})
-            } else {
-                json!({})
-            }
-        }
-        "serverAddr" => match (d["address"].as_str(), d["port"].as_u64()) {
-            (Some(ip), Some(port)) if !ip.is_empty() => {
-                json!({"value":{"ipAddress":ip,"port":port}})
-            }
-            _ => json!({}),
-        },
-        "httpVersion" => json!({"value":version(d)}),
-        "sizes" => json!({"sizes":sizes(d)?}),
-        _ => bail!("unsupported response metadata"),
-    })
 }
 
 impl Channel {
@@ -156,7 +70,7 @@ impl Channel {
         Ok(Command::operation(Box::pin(async move {
             let page = browser.page(Some(&tab))?;
             let data = page
-                .request_metadata(&json!({"index":index,"until":until}))
+                .request_metadata(&json!({"index":index,"until":until,"detail":method}))
                 .await?;
             if method == "body" {
                 ensure!(!data["failure"].is_string(), "request failed");
@@ -404,12 +318,13 @@ mod tests {
                 .len(),
             3
         );
-        assert_eq!(sizes(&d)?["requestBodySize"], 3);
-        assert_eq!(sizes(&d)?["responseBodySize"], 42);
+        assert_eq!(metadata("sizes", &d)?["sizes"]["requestBodySize"], 3);
+        assert_eq!(metadata("sizes", &d)?["sizes"]["requestHeadersSize"], 21);
+        assert_eq!(metadata("sizes", &d)?["sizes"]["responseBodySize"], 42);
         assert_eq!(timing(&d)["startTime"], 1500.);
         assert_eq!(timing(&d)["responseStart"], 8.25);
         assert_eq!(timing(&d)["secureConnectionStart"], -1.);
-        assert_eq!(version(&d), "HTTP/2.0");
+        assert_eq!(metadata("httpVersion", &d)?["value"], "HTTP/2.0");
         Ok(())
     }
 }

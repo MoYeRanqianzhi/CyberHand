@@ -47,6 +47,22 @@ fn separate_cookies(response: &mut Value) {
     }
 }
 
+// Inspector sends IPv4:port, and IPv6 with a colon or a final
+// dot before the port. Validate the address before exposing it.
+fn remote_address(value: &str) -> Option<(String, u16)> {
+    let (ip, port) = value.rsplit_once([':', '.'])?;
+    let ip = ip
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .ok()?;
+    let host = match ip {
+        std::net::IpAddr::V4(_) => ip.to_string(),
+        std::net::IpAddr::V6(_) => format!("[{ip}]"),
+    };
+    Some((host, port.parse().ok()?))
+}
+
 fn dictionary(rows: &Value) -> Value {
     let mut headers = json!({});
     for row in rows.as_array().into_iter().flatten() {
@@ -228,13 +244,34 @@ impl Page {
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
                 self.network.inflight.remove(&id);
-                if p["metrics"]["requestHeaders"].is_object() {
-                    p["requestHeaders"] = p["metrics"]["requestHeaders"].take();
+                // WebKit reports wire details only at EOF. A body byte
+                // count excludes the response headers, even on HTTP/1.
+                let mut metrics = p["metrics"].take();
+                if metrics["requestHeaders"].is_object() {
+                    p["requestHeaders"] = metrics["requestHeaders"].take();
                 }
-                if let Some(size) = p["metrics"].get("responseBodyBytesReceived") {
-                    let size = size.clone();
-                    p["encodedDataLength"] = size.clone();
-                    p["encodedBodySize"] = size;
+                if let Some(protocol) = metrics["protocol"].as_str() {
+                    p["protocol"] = json!(protocol);
+                }
+                if let Some((host, port)) =
+                    metrics["remoteAddress"].as_str().and_then(remote_address)
+                {
+                    p["address"] = json!(host);
+                    p["port"] = json!(port);
+                }
+                if let Some(protocol) = metrics["securityConnection"]["protocol"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    p["securityDetails"] = json!({"protocol":protocol});
+                }
+                let headers = metrics["responseHeaderBytesReceived"].as_u64();
+                if let Some(n) = headers {
+                    p["responseHeadersSize"] = json!(n);
+                }
+                if let Some(n) = metrics["responseBodyBytesReceived"].as_u64() {
+                    p["encodedDataLength"] = json!(n.saturating_add(headers.unwrap_or_default()));
+                    p["encodedBodySize"] = json!(n);
                 }
                 emit(method, p)
             }

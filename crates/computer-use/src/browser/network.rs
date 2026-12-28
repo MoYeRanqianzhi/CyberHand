@@ -25,10 +25,25 @@ pub(super) struct Traffic {
     // A channel route can publish a Request before the Network event.
     // Reserve its index until the matching native request arrives.
     reserved: VecDeque<(String, String, u64)>,
+    // Chromium reuses a network ID on redirects. The two ordered
+    // header streams can arrive before the matching response. Only
+    // hops marked hasExtraInfo may consume a pair from these queues.
+    pending_headers: VecDeque<WireHeaders>,
+    header_bytes: usize,
     entries: VecDeque<Entry>,
     next: u64,
     bytes: usize,
     entry_bytes: usize,
+}
+
+#[derive(Clone)]
+struct WireHeaders {
+    session: String,
+    native: String,
+    response: bool,
+    fields: Value,
+    text_size: Option<usize>,
+    bytes: usize,
 }
 
 struct EarlyBody {
@@ -49,12 +64,40 @@ struct Request {
     data: Value,
     synthetic: Option<std::sync::Arc<str>>,
     body_bytes: u64,
+    expects_headers: bool,
+    // Keep wire-only fields out of the normal event stream and the
+    // synchronous headers() snapshot. Explicit reads and HAR opt in.
+    raw: [Option<WireHeaders>; 2],
     bytes: usize,
 }
 
 impl Request {
     fn weight(&self) -> usize {
-        self.data.to_string().len() + self.synthetic.as_deref().map_or(0, str::len)
+        self.data.to_string().len()
+            + self.synthetic.as_deref().map_or(0, str::len)
+            + self.raw.iter().flatten().map(|h| h.bytes).sum::<usize>()
+    }
+
+    fn full_headers(&self, data: &mut Value) {
+        if let Some(request) = &self.raw[0] {
+            data["requestHeaders"] = request.fields.clone()
+        }
+        if let Some(response) = &self.raw[1] {
+            data["responseHeaders"] = response.fields.clone();
+            if let Some(n) = response.text_size {
+                data["responseHeadersSize"] = json!(n)
+            }
+        }
+    }
+
+    // Archive views can carry fields omitted by normal page events.
+    // Borrow the journal when the engine already supplied every field.
+    fn archive_data(&self) -> std::borrow::Cow<'_, Value> {
+        let mut row = std::borrow::Cow::Borrowed(&self.data);
+        if self.raw.iter().any(Option::is_some) {
+            self.full_headers(row.to_mut());
+        }
+        row
     }
 
     fn summary(&self) -> Value {
@@ -343,6 +386,7 @@ impl Traffic {
     }
     pub fn remove(&mut self, sessions: &[String]) {
         self.activity.remove(sessions);
+        self.discard_headers(sessions);
         self.early.retain(|r| !sessions.contains(&r.session));
         self.reserved
             .retain(|(session, _, _)| !sessions.contains(session));
@@ -370,11 +414,72 @@ impl Traffic {
             + self.early.iter().map(|r| r.content.len()).sum::<usize>();
         self.entry_bytes = self.entries.iter().map(|r| r.bytes).sum();
     }
+    fn discard_headers(&mut self, sessions: &[String]) {
+        self.pending_headers.retain(|h| {
+            if sessions.contains(&h.session) {
+                self.header_bytes -= h.bytes;
+                false
+            } else {
+                true
+            }
+        })
+    }
+
+    fn attach_headers(&mut self, session: &str, native: &str) {
+        if self.pending_headers.is_empty() {
+            return;
+        }
+        for request in self
+            .requests
+            .iter_mut()
+            .filter(|r| r.session == session && r.native == native && r.expects_headers)
+        {
+            for (i, slot) in request.raw.iter_mut().enumerate() {
+                if slot.is_some() {
+                    continue;
+                }
+                if let Some(index) = self.pending_headers.iter().position(|h| {
+                    h.session == session && h.native == native && h.response == (i == 1)
+                }) {
+                    let item = self.pending_headers.remove(index).unwrap();
+                    self.header_bytes -= item.bytes;
+                    request.bytes += item.bytes;
+                    self.bytes += item.bytes;
+                    *slot = Some(item)
+                }
+            }
+            request.expects_headers = request.raw.iter().any(Option::is_none);
+        }
+    }
+
     pub fn record(&mut self, target: &mut Target, method: &str, p: &Value, sequence: u64) {
         self.activity.record(target, method, p);
         let session = target.session.as_str();
         let native = p["requestId"].as_str().unwrap_or_default();
         match method {
+            "Network.requestWillBeSentExtraInfo" | "Network.responseReceivedExtraInfo" => {
+                let fields = &p["headers"];
+                if native.is_empty() || !fields.is_object() {
+                    return;
+                }
+                let bytes = fields.to_string().len() + session.len() + native.len();
+                if bytes > 1 << 20 {
+                    return;
+                }
+                self.pending_headers.push_back(WireHeaders {
+                    session: session.into(),
+                    native: native.into(),
+                    response: method == "Network.responseReceivedExtraInfo",
+                    fields: fields.clone(),
+                    text_size: p["headersText"].as_str().map(str::len),
+                    bytes,
+                });
+                self.header_bytes += bytes;
+                while self.pending_headers.len() > 2048 || self.header_bytes > 4 << 20 {
+                    self.header_bytes -= self.pending_headers.pop_front().unwrap().bytes
+                }
+                self.attach_headers(session, native);
+            }
             "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => {
                 self.log(
                     session,
@@ -457,11 +562,15 @@ impl Traffic {
                 {
                     self.bytes -= previous.bytes;
                     previous.response(response, sequence);
+                    previous.expects_headers = p["redirectHasExtraInfo"] == true;
                     previous.end = sequence;
                     redirected = Some(previous.index);
                     previous.data["redirectedTo"] = json!(index);
                     previous.bytes = previous.weight();
                     self.bytes += previous.bytes;
+                }
+                if redirected.is_some() {
+                    self.attach_headers(session, native)
                 }
                 // Juggler starts a distinct native request for each
                 // redirect. Keep the original completion and link the
@@ -508,6 +617,8 @@ impl Traffic {
                     data,
                     synthetic,
                     body_bytes: 0,
+                    expects_headers: false,
+                    raw: Default::default(),
                     bytes,
                 });
             }
@@ -544,6 +655,7 @@ impl Traffic {
                 match method {
                     "Network.responseReceived" => {
                         row.response(&p["response"], sequence);
+                        row.expects_headers = p["hasExtraInfo"] == true;
                         if let (Some(end), Some(start)) =
                             (p["timestamp"].as_f64(), row.data["timestamp"].as_f64())
                         {
@@ -553,6 +665,11 @@ impl Traffic {
                     "Network.requestServedFromCache" => row.data["fromCache"] = json!(true),
                     _ => {
                         row.end = sequence;
+                        // A connection failure may be preceded by request
+                        // headers with no response or hasExtraInfo flag.
+                        if method == "Network.loadingFailed" && row.response == 0 {
+                            row.expects_headers = true;
+                        }
                         if p["requestHeaders"]
                             .as_object()
                             .is_some_and(|h| !h.is_empty())
@@ -566,8 +683,16 @@ impl Traffic {
                         {
                             row.data["encodedBodySize"] = json!(body);
                         }
-                        if let Some(protocol) = p.get("protocol") {
-                            row.data["protocol"] = protocol.clone()
+                        for key in [
+                            "protocol",
+                            "address",
+                            "port",
+                            "securityDetails",
+                            "responseHeadersSize",
+                        ] {
+                            if let Some(value) = p.get(key).filter(|v| !v.is_null()) {
+                                row.data[key] = value.clone();
+                            }
                         }
                         row.data["failure"] = p["errorText"].clone();
                         row.data["duration"] = json!(
@@ -586,6 +711,9 @@ impl Traffic {
                 }
                 row.bytes = row.weight();
                 self.bytes += row.bytes;
+                if row.expects_headers {
+                    self.attach_headers(session, native)
+                }
             }
             _ => return,
         }
@@ -600,6 +728,102 @@ impl Traffic {
             }
         }
     }
+}
+
+#[test]
+fn wire_headers_follow_each_hop_and_attachment() {
+    let mut s = State::default();
+    for sid in ["a", "b"] {
+        s.event(
+            json!({"method":"Target.attachedToTarget","params":{"sessionId":sid,
+            "targetInfo":{"type":"page","targetId":sid}}}),
+        );
+    }
+    let mut emit = |sid: &str, name: &str, mut p: Value| {
+        p["requestId"] = json!("1");
+        s.event(json!({"sessionId":sid,"method":format!("Network.{name}"),"params":p}));
+    };
+    emit(
+        "a",
+        "requestWillBeSent",
+        json!({"request":{"url":"http://localhost/first"}}),
+    );
+    // Cached redirects contribute no extra fields even if a subsequent
+    // hop's response header event has already reached the reader.
+    emit(
+        "a",
+        "responseReceivedExtraInfo",
+        json!({"headers":{"X-Step":"two"},"headersText":"abc"}),
+    );
+    emit(
+        "b",
+        "requestWillBeSentExtraInfo",
+        json!({"headers":{"Host":"b"}}),
+    );
+    emit(
+        "a",
+        "requestWillBeSent",
+        json!({"redirectResponse":{"status":302},
+        "redirectHasExtraInfo":false,"request":{"url":"http://localhost/second"}}),
+    );
+    emit(
+        "a",
+        "requestWillBeSent",
+        json!({"redirectResponse":{"status":302},
+        "redirectHasExtraInfo":true,"request":{"url":"http://localhost/third"}}),
+    );
+    emit(
+        "a",
+        "requestWillBeSentExtraInfo",
+        json!({"headers":{"Host":"two"}}),
+    );
+    emit(
+        "a",
+        "responseReceived",
+        json!({"response":{"status":200},"hasExtraInfo":true}),
+    );
+    emit(
+        "a",
+        "requestWillBeSentExtraInfo",
+        json!({"headers":{"Host":"three"}}),
+    );
+    emit(
+        "a",
+        "responseReceivedExtraInfo",
+        json!({"headers":{"X-Step":"three"}}),
+    );
+    emit(
+        "b",
+        "requestWillBeSent",
+        json!({"request":{"url":"http://localhost/failed"}}),
+    );
+    emit("b", "loadingFailed", json!({"errorText":"cancelled"}));
+    emit(
+        "b",
+        "requestWillBeSentExtraInfo",
+        json!({"headers":{"Host":"pending"}}),
+    );
+    let rows = &s.traffic.requests;
+    assert!(rows[0].raw.iter().all(Option::is_none));
+    assert!(rows[1].data["responseHeaders"]["X-Step"].is_null());
+    assert_eq!(rows[1].archive_data()["responseHeadersSize"], 3);
+    for (i, name) in [(1, "two"), (2, "three")] {
+        let d = rows[i].archive_data();
+        assert_eq!(d["requestHeaders"]["Host"], name);
+        assert_eq!(d["responseHeaders"]["X-Step"], name);
+    }
+    assert_eq!(rows[3].archive_data()["requestHeaders"]["Host"], "b");
+    assert_eq!(s.traffic.pending_headers.len(), 1);
+    s.traffic.remove(&["b".into()]);
+    assert_eq!(s.traffic.header_bytes, 0);
+    assert_eq!(
+        s.traffic.bytes,
+        s.traffic
+            .requests
+            .iter()
+            .map(Request::weight)
+            .sum::<usize>()
+    );
 }
 
 #[test]
@@ -678,7 +902,14 @@ impl Page<'_> {
     // Keep the finished flag alongside the headers so a response listener
     // can inspect status immediately and defer reading the body until EOF.
     pub(super) async fn request_metadata(&self, p: &Value) -> Result<Value> {
-        let wait = p["until"].as_str().unwrap_or("");
+        let wait = match p["detail"].as_str() {
+            Some("serverAddr" | "securityDetails")
+                if self.browser.engine() == super::Engine::WebKit =>
+            {
+                "finished"
+            }
+            _ => p["until"].as_str().unwrap_or(""),
+        };
         let index = p["index"].as_u64();
         let document = p["document"] == true;
         ensure!(document || index.is_some(), "supply a request number");
@@ -724,10 +955,27 @@ impl Page<'_> {
                     return None;
                 }
                 let mut data = r.data.clone();
+                if p["detail"].is_string() {
+                    r.full_headers(&mut data)
+                }
                 data["finished"] = json!(r.end > 0);
                 Some(Ok(data))
             })
             .await?
+    }
+
+    pub(super) async fn request_detail(&self, p: &Value) -> Result<Value> {
+        let data = self.request_metadata(p).await?;
+        let Some(method) = p["detail"].as_str() else {
+            return Ok(data);
+        };
+        if method == "sizes" {
+            ensure!(
+                data["status"].is_number(),
+                "Unable to fetch sizes for failed request"
+            );
+        }
+        metadata(method, &data)
     }
 
     fn requests(&self, p: &Value) -> Result<Vec<Request>> {
@@ -793,6 +1041,7 @@ impl Page<'_> {
                     recording && r.end == 0
                 });
                 if !recording {
+                    s.traffic.discard_headers(&ids);
                     s.traffic.early.retain(|r| !ids.contains(&r.session));
                 }
                 s.traffic.recount();
@@ -931,12 +1180,19 @@ impl Page<'_> {
                     .context("request expired or belongs to a different page")?;
                 let part = p["part"].as_str().unwrap_or(action);
                 match part {
-                    "request-headers" => Ok(r.data["requestHeaders"].clone()),
+                    "request-headers" => Ok(r.raw[0]
+                        .as_ref()
+                        .map_or(&r.data["requestHeaders"], |h| &h.fields)
+                        .clone()),
                     "request-body" => self.request_body(&r).await,
-                    "response-headers" => Ok(r.data["responseHeaders"].clone()),
+                    "response-headers" => Ok(r.raw[1]
+                        .as_ref()
+                        .map_or(&r.data["responseHeaders"], |h| &h.fields)
+                        .clone()),
                     "response-body" => self.response_body(&r).await,
                     "request" => {
                         let mut data = r.data.clone();
+                        r.full_headers(&mut data);
                         if let Ok(value) = self.request_body(&r).await {
                             data["requestBody"] = value;
                         }
@@ -1014,6 +1270,101 @@ impl Page<'_> {
     }
 }
 
+// Native scripts and channel clients use the same byte counts and
+// protocol spelling. A response body excludes the header block even
+// when a browser reports only a combined transfer size.
+fn version(d: &Value) -> &str {
+    match d["protocol"].as_str() {
+        None | Some("" | "http/1.1") => "HTTP/1.1",
+        Some("h2") => "HTTP/2.0",
+        Some(v) => v,
+    }
+}
+
+fn sizes(d: &Value) -> Result<Value> {
+    // The channel estimates sizes in JS string units when the browser
+    // has no measurement. A repeated header contributes one line per value.
+    let length = |s: &str| s.encode_utf16().count();
+    let fields = |h: &Value| {
+        h.as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, value)| {
+                let overhead = length(name) + 4;
+                value
+                    .as_str()
+                    .unwrap_or_default()
+                    .split('\n')
+                    .map(|line| overhead + length(line))
+                    .sum::<usize>()
+            })
+            .sum::<usize>()
+    };
+    let request = if let Some(encoded) = d["requestBodyBase64"].as_str() {
+        STANDARD.decode(encoded)?.len()
+    } else {
+        d["requestBody"].as_str().map_or(0, str::len)
+    };
+    let path = url::Url::parse(d["url"].as_str().unwrap_or_default())
+        .ok()
+        .map_or(1, |u| length(u.path()));
+    // The estimate uses a fixed eight-character protocol token. The
+    // request counts the pathname without a query and no blank line.
+    let req = fields(&d["requestHeaders"]) + d["method"].as_str().map_or(0, length) + path + 12;
+    let res = fields(&d["responseHeaders"]) + 17 + d["statusText"].as_str().map_or(0, length);
+    let res = d["responseHeadersSize"].as_u64().unwrap_or(res as u64);
+    let body = d["encodedBodySize"]
+        .as_u64()
+        .or_else(|| {
+            d["responseHeadersSize"]
+                .as_u64()
+                .and_then(|n| d["bytes"].as_u64()?.checked_sub(n))
+        })
+        .or_else(|| {
+            d["responseHeaders"]
+                .as_object()?
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))?
+                .1
+                .as_str()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0);
+    Ok(json!({"requestBodySize":request,"requestHeadersSize":req,
+        "responseBodySize":body,"responseHeadersSize":res}))
+}
+
+pub(super) fn metadata(method: &str, d: &Value) -> Result<Value> {
+    Ok(match method {
+        "response" => d.clone(),
+        "rawRequestHeaders" => json!({"headers":pairs(&d["requestHeaders"])}),
+        "rawResponseHeaders" => json!({"headers":pairs(&d["responseHeaders"])}),
+        "securityDetails" => {
+            if d["securityDetails"].is_object() {
+                let mut details = json!({});
+                for key in ["issuer", "protocol", "subjectName", "validFrom", "validTo"] {
+                    if let Some(v) = d["securityDetails"].get(key).filter(|v| !v.is_null()) {
+                        details[key] = v.clone()
+                    }
+                }
+                json!({"value":details})
+            } else {
+                json!({})
+            }
+        }
+        "serverAddr" => match (d["address"].as_str(), d["port"].as_u64()) {
+            (Some(ip), Some(port)) if !ip.is_empty() => {
+                json!({"value":{"ipAddress":ip,"port":port}})
+            }
+            _ => json!({}),
+        },
+        "httpVersion" => json!({"value":version(d)}),
+        "sizes" => json!({"sizes":sizes(d)?}),
+        _ => bail!("unsupported response metadata"),
+    })
+}
+
 // HAR captures are explicit. The archive contains request credentials and
 // bodies and should be handled like a storage state file, never a log.
 pub(super) fn pairs(headers: &Value) -> Vec<Value> {
@@ -1081,6 +1432,22 @@ pub(super) fn har_metadata(d: &Value) -> Result<Option<Value>> {
                     "headersSize":-1,"bodySize":d["bytes"].as_u64().unwrap_or(0)},
                 "cache":{},"timings":{"send":0,"wait":duration,"receive":0},"_resourceType":d["resourceType"]});
     super::har::details(&mut entry, d);
+    if d["status"].is_number() {
+        let counts = if d["sizes"].is_object() {
+            std::borrow::Cow::Borrowed(&d["sizes"])
+        } else {
+            std::borrow::Cow::Owned(sizes(d)?)
+        };
+        entry["request"]["headersSize"] = counts["requestHeadersSize"].clone();
+        entry["request"]["bodySize"] = counts["requestBodySize"].clone();
+        entry["response"]["headersSize"] = counts["responseHeadersSize"].clone();
+        if d["sizes"].is_object()
+            || d["encodedBodySize"].is_number()
+            || (d["responseHeadersSize"].is_number() && d["bytes"].is_number())
+        {
+            entry["response"]["bodySize"] = counts["responseBodySize"].clone();
+        }
+    }
     if let Some(failure) = d["failure"].as_str() {
         entry["response"]["_failureText"] = json!(failure);
     }
@@ -1123,7 +1490,7 @@ impl Traffic {
             .rev()
             .find(|r| r.end == sequence && r.session == t.session && r.native == native)
             && trace.accepts_network(r.start)
-            && let Ok(Some(mut entry)) = har_metadata(&r.data)
+            && let Ok(Some(mut entry)) = har_metadata(&r.archive_data())
         {
             if let Some(body) = r.data["requestBodyBase64"].as_str() {
                 har::entity(&mut entry, body, true, mime(&r.data["requestHeaders"]));
@@ -1171,10 +1538,10 @@ impl Page<'_> {
             {
                 continue;
             }
-            let Some(mut entry) = har_metadata(&r.data)? else {
+            let d = r.archive_data();
+            let Some(mut entry) = har_metadata(&d)? else {
                 continue;
             };
-            let d = &r.data;
             let request = &mut entry["request"];
             if d["hasPostData"] == true && settings.content != super::HarContent::Omit {
                 if let Some(encoded) = d["requestBodyBase64"].as_str() {
