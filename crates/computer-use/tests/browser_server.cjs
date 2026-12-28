@@ -833,6 +833,16 @@ async function screenshotAssertions(first){
         await success({expected,isNot:true})
         await success({expected:masked.actual,mask:[locator]})
         await success({expected,maxDiffPixels:800,maxDiffPixelRatio:0.04})
+        // A small change on a flat area is below the default YIQ
+        // threshold but above the perceptual threshold. The first and
+        // last row and column exercise padding around the SSIM window.
+        await locator.evaluate(el=>el.style.background='rgb(10,10,10)')
+        await success({expected})
+        const noticeable=await check({expected,comparator:'ssim-cie94',threshold:1})
+        assert.match(noticeable.errorMessage,/684 pixels \(ratio 0\.04/)
+        png(noticeable.diff,180,120)
+        await success({expected,comparator:'ssim-cie94',maxDiffPixels:800})
+        await locator.evaluate(el=>el.style.background='red')
         const failure=await check({expected,maxDiffPixels:800,maxDiffPixelRatio:0.03})
         assert.match(failure.errorMessage,/800 pixels/)
         assert.equal(failure.timedOut,false)

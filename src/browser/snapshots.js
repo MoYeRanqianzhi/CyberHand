@@ -15,6 +15,8 @@ function __chSnapshots(host,delay){
             name=name.join("/")
         }
         const {threshold,maxDiffPixels,maxDiffPixelRatio}=opts
+        const comparator=opts._comparator??opts.comparator??"pixelmatch"
+        if(!["pixelmatch","ssim-cie94"].includes(comparator))throw new TypeError("Unknown screenshot comparator")
         for(const n of [threshold,maxDiffPixelRatio])if(n!==undefined && !(Number.isFinite(n)&&n>=0&&n<=1))
             throw new TypeError("Expected a threshold and ratio from 0 to 1")
         if(maxDiffPixels!==undefined && (!Number.isInteger(maxDiffPixels)||maxDiffPixels<0))
@@ -25,7 +27,7 @@ function __chSnapshots(host,delay){
         if(name===undefined)name=(opts.autoName??"snapshot")+"-"+(++index)+extension
         if(!name || typeof name!=="string")throw new TypeError("Expected a snapshot name")
         if(opts.snapshotDir)name=opts.snapshotDir+"/"+name
-        const request={name,update,suffix:opts.suffix,tolerance:{threshold,maxDiffPixels,maxDiffPixelRatio}}
+        const request={name,update,suffix:opts.suffix,comparator,tolerance:{threshold,maxDiffPixels,maxDiffPixelRatio}}
         return {opts,request}
     }
     function compare(request){
@@ -44,6 +46,7 @@ function __chSnapshots(host,delay){
                 text+=", expected "+row.expectedSize.join("x")+", received "+row.actualSize.join("x")
         }else if(row.offset!==undefined)text+=" differs at byte "+row.offset
         else text+=" differs"
+        if(row.previous)text+=". Previous "+row.previous
         if(row.actual)text+=". Actual "+row.actual
         if(row.diff)text+=". Diff "+row.diff
         return text
@@ -82,10 +85,11 @@ function __chSnapshots(host,delay){
             for(const key of ["animations","caret","clip","fullPage","mask","maskColor","omitBackground","scale","style","stylePath"])
                 if(opts[key]!==undefined)capture[key]=opts[key]
             const input={...request,kind:"screenshot",negated}
-            let previous,latest,row,round=0
-            // A single matching frame can be transient. Require a pair
-            // under the same tolerances, then compare against the file.
-            // Publish diagnostics only for the final failed observation.
+            let previous,latest,round=0
+            // A matching baseline passes on the first observation. After
+            // a mismatch or when generating a new file, compare adjacent
+            // captures before deciding what to publish. Negated checks
+            // pass immediately on the first difference.
             for(;;){
                 if(opts.signal?.aborted)throw opts.signal.reason??new Error("Assertion aborted")
                 const left=end-Date.now()
@@ -102,15 +106,23 @@ function __chSnapshots(host,delay){
                 if(opts.signal?.aborted)throw opts.signal.reason??new Error("Assertion aborted")
                 previous=latest
                 latest=next.base64
-                if(previous!==undefined){
-                    row=compare({...input,base64:latest,previous:latest===previous?undefined:previous})
-                    if(row.missing || (row.stable && row.pass!==negated))return check("toHaveScreenshot",request,row)
+                if(negated || previous===undefined){
+                    const probe=compare({...input,base64:latest,probe:true})
+                    if(!probe.missing && probe.pass!==negated)return check("toHaveScreenshot",request,probe)
+                }else{
+                    const row=compare({...input,base64:latest,previous:latest===previous?undefined:previous})
+                    if(row.missing || row.stable){
+                        if(row.missing || row.pass)return check("toHaveScreenshot",request,row)
+                        break
+                    }
                 }
-                const wait=Math.min([50,100,200][Math.min(2,round++)],end-Date.now())
+                const wait=Math.min([100,250,500,1000][Math.min(3,round++)],end-Date.now())
                 if(wait<=0)break
                 await delay(wait)
             }
-            const last=compare({...input,base64:latest,unstable:!row?.stable,final:true})
+            if(opts.signal?.aborted)throw opts.signal.reason??new Error("Assertion aborted")
+            const last=compare({...input,base64:latest,previous:negated?undefined:previous,
+                unstable:!negated && previous===undefined,final:true})
             check("toHaveScreenshot",request,last)
         }
         result.toMatchAriaSnapshot=async(template,extra={})=>{

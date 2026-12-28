@@ -68,7 +68,7 @@ pub use capture::{
 pub use cdp::CdpOptions;
 pub use client::{ConnectOptions, PlaywrightBrowser, PlaywrightPage};
 pub use clock::{ClockAction, ClockReading};
-pub use comparison::{PixelTolerance, ScreenshotDifference};
+pub use comparison::{PixelTolerance, ScreenshotComparator, ScreenshotDifference};
 pub use coverage::{
     CoverageKind, CoverageOptions, CoverageReport, ExecutionCount, FunctionCoverage,
     ScriptCoverage, StyleCoverage, UsedRange,

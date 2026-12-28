@@ -6,6 +6,19 @@ use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
+mod ssim;
+
+/// Pixelmatch uses a per-color YIQ threshold. SSIM-CIE94 uses the
+/// just-noticeable color difference and a local structural comparison.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum ScreenshotComparator {
+    #[default]
+    #[serde(rename = "pixelmatch")]
+    Pixelmatch,
+    #[serde(rename = "ssim-cie94")]
+    SsimCie94,
+}
+
 /// Color threshold in normalized YIQ distance. When both an absolute and
 /// a relative limit are set, the comparison must satisfy both limits.
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
@@ -167,6 +180,45 @@ fn edge(a: &Pixmap, b: &Pixmap, x: u32, y: u32) -> bool {
     lower && higher
 }
 
+fn pixelmatch(a: &Pixmap, b: &Pixmap, threshold: f64, mut diff: Option<&mut Pixmap>) -> u64 {
+    let threshold = threshold.powi(2) * 35201.146;
+    let w = a.width().max(b.width());
+    let h = a.height().max(b.height());
+    let mut pixels = 0;
+    for y in 0..h {
+        for x in 0..w {
+            let left = if x < a.width() { a.pixel(x, y) } else { None };
+            let right = if x < b.width() { b.pixel(x, y) } else { None };
+            let mut smooth = false;
+            let changed = match (left, right) {
+                (Some(first), Some(second))
+                    if first != second && distance(first, second) > threshold =>
+                {
+                    smooth = edge(a, b, x, y) || edge(b, a, x, y);
+                    !smooth
+                }
+                (None, Some(_)) | (Some(_), None) => true,
+                _ => false,
+            };
+            if changed {
+                pixels += 1;
+            }
+            if let Some(out) = &mut diff {
+                let [r, g, b] = if changed {
+                    [255, 0, 0]
+                } else if smooth {
+                    [255, 210, 0]
+                } else {
+                    let tone = left.or(right).map_or(255., |v| luma(rgb(v)));
+                    [(230. + tone * 25. / 255.).round() as u8; 3]
+                };
+                out.pixels_mut()[(y * w + x) as usize] = Pixel::from_rgba(r, g, b, 255).unwrap();
+            }
+        }
+    }
+    pixels
+}
+
 impl PixelTolerance {
     pub fn validate(self) -> Result<()> {
         for ratio in [self.threshold, self.max_diff_pixel_ratio]
@@ -189,6 +241,24 @@ impl PixelTolerance {
         actual: &[u8],
         diagnostics: bool,
     ) -> Result<ScreenshotDifference> {
+        self.compare_with(
+            ScreenshotComparator::Pixelmatch,
+            expected,
+            actual,
+            diagnostics,
+        )
+    }
+
+    /// Apply the requested image metric. Both modes obey the same
+    /// absolute and proportional limits. The YIQ threshold has no effect
+    /// on SSIM-CIE94's perceptual cutoff.
+    pub fn compare_with(
+        self,
+        comparator: ScreenshotComparator,
+        expected: &[u8],
+        actual: &[u8],
+        diagnostics: bool,
+    ) -> Result<ScreenshotDifference> {
         self.validate()?;
         let a = decode(expected).context("cannot decode expected snapshot")?;
         if expected == actual {
@@ -207,45 +277,17 @@ impl PixelTolerance {
         let h = a.height().max(b.height());
         dimensions(w, h)?;
         let total = u64::from(w) * u64::from(h);
-        let threshold = self.threshold.unwrap_or(0.2).powi(2) * 35201.146;
-        let mut pixels = 0;
         let mut diff = if diagnostics {
             Some(Pixmap::new(w, h).context("invalid difference image size")?)
         } else {
             None
         };
-        for y in 0..h {
-            for x in 0..w {
-                let left = if x < a.width() { a.pixel(x, y) } else { None };
-                let right = if x < b.width() { b.pixel(x, y) } else { None };
-                let mut smooth = false;
-                let changed = match (left, right) {
-                    (Some(first), Some(second))
-                        if first != second && distance(first, second) > threshold =>
-                    {
-                        smooth = edge(&a, &b, x, y) || edge(&b, &a, x, y);
-                        !smooth
-                    }
-                    (None, Some(_)) | (Some(_), None) => true,
-                    _ => false,
-                };
-                if changed {
-                    pixels += 1;
-                }
-                if let Some(out) = &mut diff {
-                    let [r, g, b] = if changed {
-                        [255, 0, 0]
-                    } else if smooth {
-                        [255, 210, 0]
-                    } else {
-                        let tone = left.or(right).map_or(255., |v| luma(rgb(v)));
-                        [(230. + tone * 25. / 255.).round() as u8; 3]
-                    };
-                    out.pixels_mut()[(y * w + x) as usize] =
-                        Pixel::from_rgba(r, g, b, 255).unwrap();
-                }
+        let pixels = match comparator {
+            ScreenshotComparator::SsimCie94 => ssim::compare(&a, &b, diff.as_mut()),
+            ScreenshotComparator::Pixelmatch => {
+                pixelmatch(&a, &b, self.threshold.unwrap_or(0.2), diff.as_mut())
             }
-        }
+        };
         let ratio = pixels as f64 / total as f64;
         let allowed = self
             .max_diff_pixels

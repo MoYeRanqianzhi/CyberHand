@@ -3,7 +3,7 @@
 //! image or the evidence for a failed comparison.
 use super::{Channel, Command, Failure, Object, selector};
 use crate::browser::{
-    Browser, PixelTolerance, ScreenshotDifference,
+    Browser, PixelTolerance, ScreenshotComparator, ScreenshotDifference,
     actions::{duration, text},
     server::operations,
 };
@@ -32,6 +32,7 @@ struct Capture {
     browser: Browser,
     options: Value,
     tolerance: PixelTolerance,
+    comparator: ScreenshotComparator,
     expected: Option<Image>,
     negate: bool,
     limit: Duration,
@@ -52,10 +53,11 @@ impl Capture {
             matches!(kind, "png" | "webp"),
             "screenshot assertions require PNG or WebP"
         );
-        ensure!(
-            p["comparator"].is_null() || p["comparator"] == "pixelmatch",
-            "unknown screenshot comparator"
-        );
+        let comparator: ScreenshotComparator = serde_json::from_value(
+            p.get("comparator")
+                .cloned()
+                .unwrap_or_else(|| json!("pixelmatch")),
+        )?;
         let mut limits = json!({});
         operations::copy(p, &mut limits, "threshold maxDiffPixels maxDiffPixelRatio");
         let tolerance: PixelTolerance = serde_json::from_value(limits)?;
@@ -81,6 +83,7 @@ impl Capture {
             browser: peer.browser.view(),
             options,
             tolerance,
+            comparator,
             expected,
             negate,
             limit: duration(p),
@@ -116,9 +119,11 @@ impl Capture {
         let a = expected.clone();
         let b = actual.clone();
         let tolerance = self.tolerance;
+        let comparator = self.comparator;
         // Keep the channel responsive while decoding or generating a
         // full-page diff. Each attempt holds at most two source images.
-        tokio::task::spawn_blocking(move || tolerance.compare(&a, &b, diff)).await?
+        tokio::task::spawn_blocking(move || tolerance.compare_with(comparator, &a, &b, diff))
+            .await?
     }
 
     async fn run(&mut self) -> Result<Value> {

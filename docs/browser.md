@@ -375,6 +375,8 @@ Harness 可使用同名浏览器操作，MCP 提供 `browser_launch_server`、`b
 
 当前通道支持页面、定位器、输入、求值、句柄、绑定、截图、Cookie 和 API 请求等操作。可从导航结果或网络事件读取重定向链、请求和响应正文，也可以监听 WebSocket 帧。每条连接最多保留最近 512 个已发布的请求对象，正文仍受浏览器自身缓存限制。尚未覆盖所有 Playwright 协议方法。远端上传使用内存数据，不能指定宿主路径。
 
+官方客户端发起页面和元素截图断言时，基准文件由客户端读取。服务端在所属页面中重复解析定位器与遮罩，并返回实际图和可用的差异图。单幅断言图片上限 12 MiB。同一渲染进程内的父子框架可将元素作为求值参数传递，普通 JavaScript 对象仍属于创建它的执行环境。
+
 通过 `page.route()` 或 `context.route()` 拦截 HTTP 请求。处理函数可以调用 `route.continue()`、`route.fallback()`、`route.abort()`，也可以先 `route.fetch()` 再用 `route.fulfill({response})` 返回上游响应。对同一页面，多条连接的规则分别管理。页面规则优先，回退时同一连接的上下文处理函数只执行一次。解除路由或断开连接只撤销本连接的规则。
 
 用 `page.routeWebSocket()` 或 `context.routeWebSocket()` 模拟网页接下来建立的连接，或用 `connectToServer()` 在真实连接的两个方向处理消息。页面规则优先。共享页面时请为不同客户端分配互不重叠的 URL 范围。客户端函数条件无法通过协议完整传输，可能接收全部连接。断开客户端会撤销它的规则和已接管的连接。页面切换文档后旧句柄失效。
@@ -459,7 +461,11 @@ expect(await cart.screenshot()).toMatchSnapshot("device.png")
 
 首次匹配缺失的基准会创建文件并报告失败。核对内容后重跑。只检查已有基准时用 `expect.configure({updateSnapshots: "none"})`。否定断言不会创建基准。已有文件始终保留，失败时会在同目录另存实际内容和可用的差异图。基准和失败产物可能包含页面中的个人信息。
 
-`toHaveScreenshot` 默认隐藏光标、禁用动画并按 CSS 像素截图。它等待两次连续的观察稳定后比较 PNG 或无损 WebP，还可指定 `stylePath`。`toMatchSnapshot` 同步比较字符串或字节，不重新截图。图像阈值 `threshold` 默认为 0.2，取值 0 到 1。只要尺寸不同就会失败。默认不允许有差异像素，同时设置数量和比例时必须两项都满足。Rust 可用 `PixelTolerance::compare` 直接比较两份编码图像。
+`toHaveScreenshot` 默认隐藏光标、禁用动画并按 CSS 像素截图，可用 `stylePath` 提供截图样式。支持 PNG 和无损 WebP。首帧匹配已有基准时立即通过。缺少基准或首帧不匹配时，等待两次连续截图稳定后再判断。超时仍在变化时保留实际图、可用的前一帧和差异图，不会把不稳定的画面保存为基准。否定断言在首次观察到差异时通过。
+
+`toMatchSnapshot` 同步比较字符串或字节，不重新截图。两种图像断言默认用 `pixelmatch`，颜色阈值 `threshold` 默认为 0.2，范围为 0 到 1。可指定 `_comparator: "ssim-cie94"`，按感知色差和局部结构比较，此模式使用固定的感知阈值。尺寸不同始终失败。默认不允许有差异像素，同时设置数量和比例时必须两项都满足。
+
+Rust 调用 `PixelTolerance::compare` 比较两份编码图像，或调用 `compare_with(ScreenshotComparator::SsimCie94, expected, actual, true)` 在失败时生成差异图。图片和合并画布均不得超过 3200 万像素。
 
 ## 运行测试
 

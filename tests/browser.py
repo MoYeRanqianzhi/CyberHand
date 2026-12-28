@@ -2862,6 +2862,11 @@ def check_file_assertions(cli, root):
         await check(box).toHaveScreenshot("box.png")
         const actual=await box.screenshot()
         expect(actual).toMatchSnapshot("box.png")
+        await box.evaluate(el=>el.style.background="rgb(245,245,245)")
+        await check(box).toHaveScreenshot("box.png")
+        await check(box).not.toHaveScreenshot("box.png",{_comparator:"ssim-cie94"})
+        expect(await box.screenshot()).not.toMatchSnapshot("box.png",{_comparator:"ssim-cie94"})
+        await box.evaluate(el=>el.style.background="white")
         await box.locator("i").evaluate(el=>el.style.background="black")
         await check(box).not.toHaveScreenshot("box.png")
         await check(box).toHaveScreenshot("box.png",{maxDiffPixels:100,maxDiffPixelRatio:0.02})
@@ -2877,6 +2882,34 @@ def check_file_assertions(cli, root):
     for suffix in ["actual","diff"]:
         artifacts=list(folder.glob("box-*-"+suffix+".png"))
         assert len(artifacts)==1 and artifacts[0].read_bytes().startswith(b"\x89PNG"),artifacts
+    # An unstable first run can emit evidence but must not leave a
+    # baseline for subsequent workers to accept by accident.
+    changing=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage("/snap")
+        try{
+            await p.setContent('<canvas width=160 height=40></canvas>')
+            await p.evaluate(()=>{
+                const g=document.querySelector("canvas").getContext("2d")
+                let n=0
+                const draw=()=>{
+                    n++
+                    for(let i=0;i<16;i++){
+                        g.fillStyle=n&(1<<i)?"white":"black"
+                        g.fillRect(i*10,0,10,40)
+                    }
+                    requestAnimationFrame(draw)
+                }
+                draw()
+            })
+            try{await expect(p.locator("canvas")).toHaveScreenshot("changing.png",{timeout:1350})}
+            catch(e){return e.message}
+            throw Error("changing canvas appeared stable")
+        }finally{await p.close();await page.bringToFront()}
+    }""",*opts)["result"]
+    assert "did not stabilize" in changing and not (folder/"changing.png").exists(),changing
+    for kind in ["actual","previous","diff"]:
+        output,=folder.glob("changing-*-"+kind+".png")
+        assert output.name in changing and output.read_bytes().startswith(b"\x89PNG"),changing
     print("Synchronous text and binary matches, ARIA files, screenshot tolerance and failure artifacts passed.")
 
     d=root/"baselines"
@@ -2914,12 +2947,14 @@ def check_file_assertions(cli, root):
         if(!errors[0]?.includes("was missing. Created"))throw new Error("First capture: "+JSON.stringify(errors))
         await check(p).toHaveScreenshot("square.webp",opts)
         const square=p.locator("#square")
-        await square.evaluate(el=>setTimeout(()=>el.style.background="lime",220))
+        // Finish changing within the first polling interval. Two
+        // consecutive equal but incorrect frames are a stable mismatch.
+        await square.evaluate(el=>setTimeout(()=>el.style.background="lime",75))
         await check(square).toHaveScreenshot(["square.webp"])
         const current=await square.screenshot()
         expect(current).toMatchSnapshot("square.webp")
         await check(p).not.toHaveScreenshot("square.webp",{...opts,mask:[square]})
-        for(const invalid of [{name:"box.jpeg"},{threshold:-0.1},{maxDiffPixels:3.1},{maxDiffPixelRatio:2},{name:"../bad.png"}]){
+        for(const invalid of [{name:"box.jpeg"},{threshold:-0.1},{maxDiffPixels:3.1},{maxDiffPixelRatio:2},{_comparator:"invalid"},{name:"../bad.png"}]){
             try{await check(square).toHaveScreenshot(invalid)}catch(e){errors.push(e.message)}
         }
         try{await check(p).toMatchAriaSnapshot()}catch(e){errors.push(e.message)}
@@ -2931,7 +2966,7 @@ def check_file_assertions(cli, root):
         await page.bringToFront()
         return errors
     }""",*opts)["result"]
-    assert len(r)==8 and "differs" in r[-1],r
+    assert len(r)==9 and "differs" in r[-1],r
     assert not (root/"bad.png").exists()
     assert (d/"square.webp").read_bytes()[8:12]==b"WEBP"
     assert (d/"snapshot-1.aria.yml").read_text()=='- heading "Heading" [level=1]'

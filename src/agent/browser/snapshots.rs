@@ -3,7 +3,7 @@
 //! baseline and publishing a new one are separate, exclusive operations.
 use super::{Engine as _, FileAccess, Path, PathBuf, Read, STANDARD, Value, files, json};
 use anyhow::{Context, Result, bail, ensure};
-use cyberhand_computer_use::browser::PixelTolerance;
+use cyberhand_computer_use::browser::{PixelTolerance, ScreenshotComparator};
 use std::{
     io::{ErrorKind, Write},
     path::Component,
@@ -164,6 +164,11 @@ fn compare(root: &Path, access: FileAccess, p: &Value, staged: &mut Staged) -> R
     let tolerance: PixelTolerance =
         serde_json::from_value(p.get("tolerance").cloned().unwrap_or_else(|| json!({})))?;
     tolerance.validate()?;
+    let comparator: ScreenshotComparator = serde_json::from_value(
+        p.get("comparator")
+            .cloned()
+            .unwrap_or_else(|| json!("pixelmatch")),
+    )?;
     let actual = match kind {
         "bytes" | "screenshot" => STANDARD.decode(files::string(p, "base64")?)?,
         "text" | "aria" => files::string(p, "text")?.as_bytes().to_vec(),
@@ -172,29 +177,42 @@ fn compare(root: &Path, access: FileAccess, p: &Value, staged: &mut Staged) -> R
     ensure!(actual.len() <= MAX_BYTES, "snapshot exceeds 12 MiB");
     let final_attempt = p["final"] == true || kind != "screenshot";
     let negate = p["negated"] == true;
-    let stable = if kind == "screenshot"
-        && let Some(previous) = p["previous"].as_str()
-    {
-        tolerance
-            .compare(&STANDARD.decode(previous)?, &actual, false)?
-            .matches
-    } else {
-        p["unstable"] != true
-    };
-    if !stable {
-        let mut result = json!({"stable":false});
-        if final_attempt {
-            result["actual"] = json!(base.artifact("actual", &actual)?);
+    if kind == "screenshot" && !negate {
+        // Unstable captures are evidence against each other. In
+        // particular they must never become a new baseline, even when
+        // this was the first run and the deadline allowed only one shot.
+        let previous = p["previous"]
+            .as_str()
+            .map(|s| STANDARD.decode(s))
+            .transpose()?;
+        let delta = previous
+            .as_ref()
+            .map(|bytes| tolerance.compare_with(comparator, bytes, &actual, final_attempt))
+            .transpose()?;
+        if p["unstable"] == true || delta.as_ref().is_some_and(|d| !d.matches) {
+            let mut result = json!({"stable":false});
+            if final_attempt {
+                result["actual"] = json!(base.artifact("actual", &actual)?);
+                if let Some(bytes) = previous {
+                    result["previous"] = json!(base.artifact("previous", &bytes)?);
+                }
+                if let Some(diff) = delta.and_then(|d| d.png) {
+                    result["diff"] = json!(base.artifact("diff", &diff)?);
+                }
+            }
+            return Ok(result);
         }
-        return Ok(result);
     }
     let Some(expected) = base.read()? else {
         ensure!(
             !negate,
             "missing baseline for a negated snapshot assertion: {name}"
         );
+        if kind == "screenshot" && p["probe"] == true {
+            return Ok(json!({"missing":true}));
+        }
         if image {
-            tolerance.compare(&actual, &actual, false)?;
+            tolerance.compare_with(comparator, &actual, &actual, false)?;
         }
         let create = p["update"] != "none";
         if create {
@@ -205,7 +223,8 @@ fn compare(root: &Path, access: FileAccess, p: &Value, staged: &mut Staged) -> R
     let mut result = json!({"stable":true});
     let mut diff = None;
     let pass = if image {
-        let summary = tolerance.compare(&expected, &actual, final_attempt && !negate)?;
+        let summary =
+            tolerance.compare_with(comparator, &expected, &actual, final_attempt && !negate)?;
         result["pixels"] = json!(summary.pixels);
         result["ratio"] = json!(summary.ratio);
         result["expectedSize"] = json!(summary.expected);
