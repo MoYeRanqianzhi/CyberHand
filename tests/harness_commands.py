@@ -255,6 +255,24 @@ def exercise(proc, hwnd, settings, samples, seconds, strict):
     log(after_expiry_ms=round(ms, 3), resources=sample(proc))
     step("esc", 0)
     time.sleep(.06)
+    # Type four keys in less than one animation interval. Never wait for
+    # any intermediate geometry. An appended typo must revoke the action
+    # synchronously, and Backspace must recover it without another open.
+    # A geometry checkpoint before Enter respects TranslateMessage order.
+    bursts = []
+    for _ in range(samples):
+        start = time.perf_counter_ns()
+        for token in "/ne":
+            key(token)
+            time.sleep(.003)
+        step("w", 92)
+        bursts.append(elapsed(start))
+        step("z", 54)
+        key("enter")
+        step("back", 92)
+        assert uuid.UUID(json.loads(settings.read_text())["pinned_session"]) == pinned
+        _, pinned, _ = confirm(pinned)
+    log(rapid_new=summary(bursts), typo_recovered=len(bursts))
     key("esc")
     wait(proc, lambda: not window(proc.pid, "Harness"), "hide")
     time.sleep(.3)
@@ -270,8 +288,8 @@ def main():
     parser.add_argument("--idle", type=float, default=5.)
     parser.add_argument("--expect-reuse", action="store_true")
     args = parser.parse_args()
-    if min(args.cold, args.samples, args.idle) <= 0:
-        parser.error("use positive sample counts and idle duration")
+    if not __debug__ or not math.isfinite(args.idle) or min(args.cold, args.samples, args.idle) <= 0:
+        parser.error("enable assertions and use positive sample counts and idle duration")
     app = args.app.resolve(strict=True)
     times = []
     with desktop() as name:
