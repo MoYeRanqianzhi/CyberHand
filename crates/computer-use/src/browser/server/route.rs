@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 // This filter is only a preselection. Glob resolution against a base URL,
 // URLPattern and JavaScript-specific regexp constructs require the client
 // matcher. In those cases send a superset and honor its fallback.
-fn filter(items: &[Value], base: bool) -> Result<Value> {
+pub(super) fn filter(items: &[Value], base: bool) -> Result<Value> {
     ensure!(
         items.len() <= 256
             && items

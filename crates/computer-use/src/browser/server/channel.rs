@@ -2,7 +2,7 @@
 //! and script identities never come from the client's command parameters.
 //! Only control-plane changes mutate the owner's view. Page operations run
 //! concurrently, so a dialog, route or a second promise can unblock them.
-use super::{api, network, operations, serialized};
+use super::{api, network, operations, serialized, socket};
 use crate::browser::{Browser, ScriptCommands, Tab, actions::text, wire::Transport};
 use anyhow::{Context, Result, ensure};
 use futures_util::{
@@ -41,6 +41,7 @@ pub(super) struct Channel {
     subscriptions: HashSet<(String, String)>,
     pub(super) requests: api::Store,
     pub(super) traffic: network::Traffic,
+    pub(super) socket_rules: HashMap<String, socket::Rule>,
     pub(super) cursor: u64,
     outgoing: Vec<Value>,
     closing: bool,
@@ -74,6 +75,7 @@ impl Channel {
             subscriptions: HashSet::new(),
             requests: api::Store::default(),
             traffic: network::Traffic::default(),
+            socket_rules: HashMap::new(),
             cursor,
             outgoing: Vec::new(),
             closing: false,
@@ -269,6 +271,7 @@ impl Channel {
         self.emit(parent, "__adopt__", reference(child));
     }
     fn forget(&mut self, guid: &str) {
+        self.socket_rules.remove(guid);
         if let Some(object) = self.objects.remove(guid) {
             match object.kind {
                 "APIRequestContext" => self.requests.dispose(guid),
@@ -520,6 +523,12 @@ impl Channel {
             ("Request" | "Response", _) => return self.network_command(&object, method),
             ("BindingCall", _) => return self.answer_binding(&object, method, params),
             ("Route", _) => return self.answer_route(&object, method, params),
+            ("BrowserContext" | "Page", "setWebSocketInterceptionPatterns") => {
+                Box::pin(self.socket_interception(guid, &object, params)).await?
+            }
+            ("WebSocketRoute", _) => {
+                Box::pin(self.socket_command(guid, &object, method, params)).await?
+            }
             ("BrowserContext" | "Page", "setNetworkInterceptionPatterns") => {
                 Box::pin(self.interception(&object, params)).await?
             }

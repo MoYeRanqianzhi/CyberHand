@@ -114,6 +114,13 @@ impl Channel {
         let scope = self.objects[&page].scope.clone();
         let context = self.context(&scope.context)?;
         let d = &event.data;
+        if matches!(
+            event.event.as_str(),
+            "framenavigated" | "framedetached" | "close"
+        ) && !self.socket_rules.is_empty()
+        {
+            self.retire_sockets(tab, event.event == "close");
+        }
         match event.event.as_str() {
             "request" | "response" | "requestfinished" | "requestfailed" => {
                 self.traffic_event(&page, &context, &scope, &event.event, d)?;

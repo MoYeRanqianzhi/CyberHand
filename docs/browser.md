@@ -316,6 +316,8 @@ Harness 可使用同名浏览器操作，MCP 提供 `browser_launch_server`、`b
 
 通过 `page.route()` 或 `context.route()` 拦截 HTTP 请求。处理函数可以调用 `route.continue()`、`route.fallback()`、`route.abort()`，也可以先 `route.fetch()` 再用 `route.fulfill({response})` 返回上游响应。对同一页面，多条连接的规则分别管理。页面规则优先，回退时同一连接的上下文处理函数只执行一次。解除路由或断开连接只撤销本连接的规则。
 
+用 `page.routeWebSocket()` 或 `context.routeWebSocket()` 模拟网页接下来建立的连接，或用 `connectToServer()` 在真实连接的两个方向处理消息。页面规则优先。共享页面时请为不同客户端分配互不重叠的 URL 范围。客户端函数条件无法通过协议完整传输，可能接收全部连接。断开客户端会撤销它的规则和已接管的连接。页面切换文档后旧句柄失效。
+
 ### 独立 CDP 会话
 
 用 `context.newCDPSession(page)` 订阅原生 Chromium 事件。参数也可为主框架或单独运行在其他进程的 iframe。与父框架共用进程的 iframe 没有独立会话。使用 `browser.newBrowserCDPSession()` 获取版本或订阅当前连接可见的目标。扩展、Firefox 和 WebKit 不提供这个接口。

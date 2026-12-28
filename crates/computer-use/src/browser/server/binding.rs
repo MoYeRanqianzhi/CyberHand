@@ -15,14 +15,19 @@ impl Channel {
         // Yield back to command processing even when a page keeps
         // submitting malformed invocations during rejection delivery.
         for _ in 0..64 {
-            let Some(task) = self.browser.wire.state(|s| s.calls.take(self.run)) else {
+            let Some(task) = self.browser.wire.state(|s| s.calls.take_channel(self.run)) else {
                 break;
             };
             ensure!(
                 self.objects.len() < 8192,
                 "too many outstanding browser objects"
             );
-            if let Err(error) = self.publish_binding(&task) {
+            let result = if self.socket_rules.values().any(|r| task["handler"] == r.id) {
+                self.socket_event_from_page(&task).await
+            } else {
+                self.publish_binding(&task)
+            };
+            if let Err(error) = result {
                 // Navigation and disposal can overtake an invocation.
                 // Malformed page values must not terminate the channel.
                 let answer = json!({"_script":self.run.to_string(),"ticket":task["ticket"],"error":error.to_string()});

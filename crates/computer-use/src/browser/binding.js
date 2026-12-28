@@ -12,7 +12,9 @@
             const id=++next
             // Each Playwright argument has its own graph of reference
             // IDs. Local scripts receive the arguments in one graph.
-            const payload=JSON.stringify([id,channel?args.map(encode):encode(args)])
+            // Socket messages already have a small typed envelope.
+            // The host validates that envelope independently of JS.
+            const payload=JSON.stringify([id,channel==="socket"?args[0]:channel?args.map(encode):encode(args)])
             if(payload.length>262144)throw new Error("Binding arguments too large")
             pending.set(id,{resolve,reject})
             try{send(payload)}catch(error){pending.delete(id);reject(error)}
@@ -23,9 +25,9 @@
         if(!call)return
         pending.delete(id)
         if(error!==null)call.reject(new Error(error))
-        else try{call.resolve(decode(data,[]))}catch(e){call.reject(e)}
+        else try{call.resolve(channel==="socket"?data:decode(data,[]))}catch(e){call.reject(e)}
     }})
-    const unmount=hidden?hidden(name,exposed,decode):mount?.(exposed,wide)
+    const unmount=hidden?hidden(name,exposed,decode):mount?.(exposed,wide,name)
     Object.defineProperty(send,"dispose",{value:()=>{
         closed=true
         unmount?.()

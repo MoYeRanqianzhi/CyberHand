@@ -294,6 +294,15 @@ impl Wire {
         self.enqueue(Work::One((message(session, method, params), None, None)));
     }
 
+    // Queue ordered one-way traffic with backpressure. A socket send
+    // must not overtake the preceding open, even when the queue fills.
+    pub async fn post(&self, (session, method, params): Effect) -> Result<()> {
+        self.tx
+            .send(Work::One((message(&session, method, params), None, None)))
+            .await
+            .map_err(|_| self.disconnected())
+    }
+
     // A single script can own more resources than there are queue slots.
     // Post the entire teardown before accepting a subsequent script.
     pub fn release_all(&self, effects: Vec<Effect>) {

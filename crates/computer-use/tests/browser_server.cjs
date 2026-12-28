@@ -88,6 +88,7 @@ async function network(a,b){
         res.setHeader('X-Test-Channel','document')
         res.end('<title>Network</title><link rel="icon" href="data:,">')
     })
+    const upstreamClose=Promise.withResolvers()
     server.on('upgrade',(req,socket)=>{
         const accept=require('node:crypto').createHash('sha1')
             .update(req.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
@@ -102,6 +103,12 @@ async function network(a,b){
                 const length=6+(pending[1]&127)
                 if(pending.length<length)return
                 const opcode=pending[0]&15
+                if(opcode===8 && req.url==='/forward-close'){
+                    const payload=Buffer.from(pending.subarray(6,length))
+                    for(let i=0;i<payload.length;i++)payload[i]^=pending[2+(i%4)]
+                    upstreamClose.resolve(payload)
+                    socket.write(Buffer.concat([Buffer.from([136,payload.length]),payload]))
+                }
                 pending=pending.subarray(length)
                 if(opcode===8)return socket.end()
                 socket.write(Buffer.concat([Buffer.from([130,bytes.length]),bytes,Buffer.from([136,2,3,232])]))
@@ -181,6 +188,10 @@ async function network(a,b){
         const ref=await a.goto(base+'/from',{referer:base+'/source'})
         assert.equal(await ref.text(),base+'/source')
         await routes(a,base,events)
+        // A fulfilled document has no local network address space in
+        // Chromium. Test the real socket on a real same-origin document.
+        await a.goto(base+'/socket')
+        await socketRoutes(a,base.replace('http:','ws:'),bytes,upstreamClose.promise)
         assert.deepEqual(other,[])
     }finally{
         a.off('request',observe)
@@ -295,6 +306,88 @@ async function routes(page,base,events){
     assert((await page.evaluate(async()=>(await fetch('/layer')).text())).includes('Network'))
 }
 
+// A route may send before setup finishes, or retain its half until a
+// later command. Updating patterns keeps existing connections alive.
+async function socketRoutes(page,origin,bytes,upstreamClose){
+    const opened=[],closed=[]
+    let retained
+    await page.context().routeWebSocket('**/context',ws=>{
+        ws.onMessage(data=>ws.send('context '+data))
+    })
+    await page.routeWebSocket('**/mock',async ws=>{
+        opened.push([ws.url(),ws.protocols(),await page.title()])
+        retained=ws
+        ws.send('greeting')
+        ws.onMessage(message=>ws.send(Buffer.from([...message,42])))
+        ws.onClose((code,reason)=>closed.push([code,reason]))
+    })
+    const values=await page.evaluate(origin=>new Promise((resolve,reject)=>{
+        const socket=window.mock=new WebSocket(origin+'/mock',['example','chat'])
+        const values=[]
+        socket.binaryType='arraybuffer'
+        socket.onerror=()=>reject(Error('mock failed'))
+        socket.onopen=()=>{values.push(socket.protocol);socket.send(new Uint8Array([1,0,255]))}
+        socket.onmessage=e=>{
+            values.push(typeof e.data==='string'?e.data:Array.from(new Uint8Array(e.data)))
+            if(values.length===3)resolve(values)
+        }
+    }),origin)
+    assert.deepEqual(opened,[[origin+'/mock',['example','chat'],'Network']])
+    assert.deepEqual(values,['example','greeting',[1,0,255,42]])
+    const observed=[]
+    await page.routeWebSocket('**/ws',ws=>{
+        const server=ws.connectToServer()
+        ws.onMessage(data=>{observed.push(data);server.send('ok')})
+        server.onMessage(data=>{observed.push(data);ws.send(Buffer.from([...data,12]))})
+    })
+    const native=await page.evaluate(origin=>new Promise((resolve,reject)=>{
+        const socket=new WebSocket(origin+'/ws')
+        socket.binaryType='arraybuffer'
+        socket.onerror=()=>reject(Error('forward failed'))
+        socket.onopen=()=>socket.send('request')
+        let payload
+        socket.onmessage=e=>payload=Array.from(new Uint8Array(e.data))
+        socket.onclose=e=>resolve([payload,e.code])
+    }),origin)
+    assert.deepEqual(observed,['request',bytes])
+    assert.deepEqual(native,[[...bytes,12],1000])
+    // A forwarded close crosses the channel after the page has already
+    // called close. Read the masked wire payload on the actual server.
+    await page.routeWebSocket('**/forward-close',ws=>ws.connectToServer())
+    await page.evaluate(origin=>new Promise((resolve,reject)=>{
+        const socket=new WebSocket(origin+'/forward-close')
+        socket.onerror=()=>reject(Error('close forwarding failed'))
+        socket.onopen=()=>socket.close(3102,'goodbye')
+        socket.onclose=()=>resolve(true)
+    }),origin)
+    assert.deepEqual(await upstreamClose,Buffer.from([12,30,...Buffer.from('goodbye')]))
+    await page.evaluate(()=>{window.later=new Promise(resolve=>mock.onmessage=e=>resolve(e.data))})
+    retained.send('retained')
+    assert.equal(await page.evaluate(()=>window.later),'retained')
+    await page.evaluate(()=>new Promise(resolve=>{
+        mock.onclose=()=>resolve(true)
+        mock.close(3123,'bye')
+    }))
+    assert.deepEqual(closed,[[3123,'bye']])
+    const child=await page.context().newPage()
+    await child.goto(origin.replace('ws:','http:')+'/child')
+    const context=await child.evaluate(origin=>new Promise((resolve,reject)=>{
+        const socket=new WebSocket(origin+'/context')
+        socket.onopen=()=>socket.send('hello')
+        socket.onmessage=e=>{resolve(e.data);socket.close()}
+        socket.onerror=()=>reject(Error('context socket failed'))
+    }),origin)
+    assert.equal(context,'context hello')
+    await child.close()
+    await page.evaluate(origin=>new Promise(resolve=>{
+        window.left=new WebSocket(origin+'/mock')
+        left.onopen=()=>resolve(true)
+    }),origin)
+    await page.reload()
+    assert.equal(closed.length,2)
+    retained.send('expired')
+}
+
 // Two clients share only the owner-published context. Replacing,
 // removing or disconnecting one client's rules must preserve its peer's.
 async function sharedRoutes(first){
@@ -321,7 +414,24 @@ async function sharedRoutes(first){
         await sibling.unrouteAll()
         assert.equal(await read(),'first')
         await sibling.route('**/scope',route=>route.fulfill({body:'second'}))
+        // Two independent registrations see the same document. One
+        // retiring client must leave the other's live socket usable.
+        await page.routeWebSocket('**/left',ws=>ws.send('left'))
+        await sibling.routeWebSocket('**/right',ws=>ws.onMessage(data=>ws.send('right:'+data)))
+        const start=await sibling.evaluate(base=>Promise.all(['left','right'].map(path=>new Promise((resolve,reject)=>{
+            const ws=window[path+'Socket']=new WebSocket(base+'/'+path)
+            ws.onerror=()=>reject(Error('shared socket failed'))
+            ws.onmessage=event=>resolve(event.data)
+            if(path==='right')ws.onopen=()=>ws.send('first')
+            else window.leftClosed=new Promise(done=>ws.onclose=event=>done(event.code))
+        }))),origin.replace('http:','ws:'))
+        assert.deepEqual(start,['left','right:first'])
         await first.close()
+        assert.equal(await sibling.evaluate(()=>window.leftClosed),1001)
+        assert.equal(await sibling.evaluate(()=>new Promise(resolve=>{
+            rightSocket.onmessage=event=>{rightSocket.close();resolve(event.data)}
+            rightSocket.send('again')
+        })),'right:again')
         assert.equal(await read(),'second')
         await sibling.unrouteAll()
         assert.equal(await read(),'plain')

@@ -16,7 +16,7 @@ function __chSocketRule(match,fn,base){
         for(const byte of message)binary+=String.fromCharCode(byte)
         return {base64:btoa(binary)}
     }
-    function connection(frame,open){
+    function connection(frame,open,owner){
         let connected=false,actions,started=false
         const handlers=new Map()
         function post(action){
@@ -24,10 +24,9 @@ function __chSocketRule(match,fn,base){
             // An endpoint may also be retained by the script and used
             // between callbacks. Its random document ID must still exist.
             if(frame.isDetached())return
-            return frame.evaluate(({id,action})=>{
-                const socket=globalThis[Symbol.for("CyberHand.WebSocket")]?.sockets.get(id)
-                socket?.apply(action)
-            },{id:open.id,action}).catch(e=>{if(!frame.isDetached())throw e})
+            return frame.evaluate(({owner,id,action})=>{
+                globalThis[Symbol.for("CyberHand.WebSocket")]?.apply(owner,id,action)
+            },{owner,id:open.id,action}).catch(e=>{if(!frame.isDetached())throw e})
         }
         function listen(key,callback){
             if(typeof callback!=="function")throw new TypeError("Expected a WebSocket listener")
@@ -65,14 +64,14 @@ function __chSocketRule(match,fn,base){
             }finally{actions=undefined}
         }
     }
-    const route=async ({frame},event)=>{
+    const route=async ({frame,registration},event)=>{
         if(typeof event?.id!=="string" || event.id.length>80)throw new Error("Invalid socket identity")
         const key=frame.id()+"/"+frame._frameId()+"/"+event.id
         if(event.kind==="ended"){connections.delete(key);return}
         if(event.kind==="open"){
             if(!await matches(event.url))return null
             if(connections.size>=512||connections.has(key))throw new Error("Too many WebSocket routes")
-            connections.set(key,{frame,loader:frame._loader(),dispatch:connection(frame,event)})
+            connections.set(key,{frame,loader:frame._loader(),dispatch:connection(frame,event,registration)})
         }
         const active=connections.get(key)
         if(!active || active.frame!==frame)throw new Error("WebSocket route no longer active")

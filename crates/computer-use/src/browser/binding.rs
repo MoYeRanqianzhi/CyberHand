@@ -26,10 +26,14 @@ pub(super) struct Binding {
 }
 
 impl Binding {
-    pub fn new(p: &Value) -> Result<Self> {
+    pub fn new(p: &Value, id: Uuid) -> Result<Self> {
         let socket = p["action"] == "route-websocket";
         let hidden = !socket && p["noGlobal"] == true;
-        let name = if socket || (hidden && p["name"].is_null()) {
+        let name = if socket {
+            // Also scope late socket actions inside a shared document.
+            // The renderer's own socket ID is only unique within a rule.
+            id.to_string()
+        } else if hidden && p["name"].is_null() {
             Uuid::new_v4().to_string()
         } else {
             text(p, "name")?.to_owned()
@@ -62,7 +66,13 @@ impl Binding {
                 "null"
             },
             self.wide,
-            channel && !self.socket,
+            if channel && self.socket {
+                "'socket'"
+            } else if channel {
+                "true"
+            } else {
+                "false"
+            },
             if self.hidden {
                 include_str!("server/binding.js")
             } else {
@@ -126,6 +136,18 @@ impl Calls {
             .find(|item| item.run == run && item.data.is_some())?
             .data
             .take()
+    }
+    // Channel socket actions may arrive after the opening call has
+    // returned. Only the browser supplies this execution address.
+    pub fn take_channel(&mut self, run: Uuid) -> Option<Value> {
+        let item = self
+            .0
+            .iter_mut()
+            .find(|item| item.run == run && item.data.is_some())?;
+        let mut data = item.data.take()?;
+        data["session"] = json!(item.session);
+        data["world"] = json!(item.world);
+        Some(data)
     }
     pub fn destroyed(&mut self, session: &str, world: Option<i64>) {
         self.0
@@ -195,11 +217,10 @@ impl State {
 }
 
 impl Browser {
-    pub(super) async fn answer_binding(&self, p: &Value) -> Result<Value> {
+    pub(super) fn binding_reply(&self, p: &Value) -> Result<Effect> {
         let run = run_id(p)?;
         let ticket = Uuid::parse_str(text(p, "ticket")?)?;
-        let (sid, method, params) = self
-            .wire
+        self.wire
             .state(|s| {
                 let index = s
                     .calls
@@ -208,7 +229,10 @@ impl Browser {
                     .position(|v| v.run == run && v.ticket == ticket && v.data.is_none())?;
                 Some(s.calls.0.remove(index)?.reply(&p["arg"], &p["error"]))
             })
-            .context("binding document or ticket expired")?;
+            .context("binding document or ticket expired")
+    }
+    pub(super) async fn answer_binding(&self, p: &Value) -> Result<Value> {
+        let (sid, method, params) = self.binding_reply(p)?;
         value(self.wire.call(&sid, method, params).await?)?;
         Ok(Value::Null)
     }

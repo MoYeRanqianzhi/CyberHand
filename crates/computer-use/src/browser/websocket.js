@@ -1,7 +1,7 @@
 // The browser owns the network connection, including cookies, proxy,
 // Origin, TLS and CSP checks. A mock stays entirely in this document.
 // Each installed route disappears with the binding that created it.
-(call,wide)=>{
+(call,wide,owner)=>{
     const key=Symbol.for("CyberHand.WebSocket")
     function create(){
         const Native=globalThis.WebSocket
@@ -42,11 +42,12 @@
                     this.#protocols.some(p=>!/^[-!#$%&'*+.^_\x60|~0-9A-Za-z]+$/.test(p)))
                     throw new DOMException("Invalid WebSocket subprotocol","SyntaxError")
                 if(sockets.size>=512)throw new DOMException("Too many routed sockets","QuotaExceededError")
+                if(sockets.has(this.#id))throw new DOMException("Duplicate socket id","InvalidStateError")
                 sockets.set(this.#id,this)
                 this.#enqueue(()=>this.#start())
             }
             get url(){return this.#url}
-            get protocol(){return this.#server?.protocol??""}
+            get protocol(){return this.#server?.protocol??(this.#state===1?this.#protocols[0]??"":"")}
             get extensions(){return this.#server?.extensions??""}
             get readyState(){return this.#state}
             get binaryType(){return this.#binary}
@@ -74,7 +75,7 @@
             #enqueue(fn){
                 this.#chain=this.#chain.then(fn).catch(()=>{
                     this.dispatchEvent(new Event("error"))
-                    this.#server?.close()
+                    this.#closeServer()
                     this.#finish(1006,"",false)
                 })
             }
@@ -85,7 +86,7 @@
                     if(!decision)continue
                     this.#rule=candidate
                     this.#handlers=decision.handlers
-                    this.#before=decision.actions
+                    this.#before.push(...decision.actions)
                     if(!decision.connect){this.#open();return}
                     break
                 }
@@ -101,7 +102,7 @@
                 if(this.#state!==0)return
                 this.#state=1
                 this.dispatchEvent(new Event("open"))
-                for(const action of this.#before)this.apply(action)
+                for(const action of this.#before)this.#apply(action)
                 this.#before=[]
             }
             #deliver(data){
@@ -109,17 +110,31 @@
                 if(typeof data!=="string")data=this.#binary==="blob"?new Blob([data]):bytes(data).buffer
                 this.dispatchEvent(new MessageEvent("message",{data,origin:new URL(this.url).origin}))
             }
+            // Page and upstream are independent. In particular, the
+            // client may still forward a close code after the page has
+            // seen its own close event. Retain that upstream until the
+            // client closes it, the server exits, or the rule retires.
+            #cleanup(){
+                if(this.#state!==3 || this.#server?.readyState<3 || !sockets.delete(this.#id))return
+                this.#rule?.call({id:this.#id,kind:"ended"}).catch(()=>{})
+            }
+            #closeServer(code,reason){
+                if(!this.#server || this.#server.readyState>=2)return
+                // Reserved receive-only codes (e.g. abnormal closure)
+                // cannot be passed back into WebSocket.close().
+                if(code===1000 || (code>=3000 && code<=4999))this.#server.close(code,reason)
+                else this.#server.close()
+            }
             #finish(code=1000,reason="",wasClean=true){
                 if(this.#state===3)return
                 this.#state=3
-                sockets.delete(this.#id)
-                this.#rule?.call({id:this.#id,kind:"ended"}).catch(()=>{})
                 this.dispatchEvent(new CloseEvent("close",{code,reason,wasClean}))
+                this.#cleanup()
             }
             async #request(kind,side,params){
                 const result=await this.#rule.call({kind,id:this.#id,side,...params})
                 this.#handlers=result.handlers
-                for(const action of result.actions)this.apply(action)
+                for(const action of result.actions)this.#apply(action)
             }
             async #message(side,data){
                 if(this.#handlers[side])return this.#request("message",side,{message:await toWire(data)})
@@ -127,13 +142,15 @@
                 else if(this.#server?.readyState===1)this.#server.send(data)
             }
             async #end(side,code,reason,clean){
+                if(this.#state===3 && side==="page")return
                 if(this.#handlers[side+"Close"]){
-                    await this.#request("close",side,{code,reason})
+                    await this.#request("close",side,{code,reason,wasClean:clean})
                     if(side==="page")this.#finish(code,reason,clean)
                 }else{
-                    if(side==="page")this.#server?.close(code,reason)
+                    if(side==="page")this.#closeServer(code,reason)
                     this.#finish(code,reason,clean)
                 }
+                this.#cleanup()
             }
             send(data){
                 if(this.#state===0)throw new DOMException("Socket is connecting","InvalidStateError")
@@ -156,37 +173,46 @@
                 this.#state=2
                 this.#enqueue(()=>this.#end("page",code,reason,true))
             }
-            apply(action){
+            #apply(action){
                 if(action.listen){this.#handlers[action.listen]=true;return}
                 if(this.#state===0){this.#before.push(action);return}
                 if(action.side==="server"){
-                    if(action.close)this.#server?.close(action.code,action.reason)
+                    if(action.close)this.#closeServer(action.code,action.reason)
                     else if(this.#server?.readyState===1)this.#server.send(fromWire(action.message))
-                }else if(action.close)this.#finish(action.code,action.reason)
-                else this.#deliver(fromWire(action.message))
+                }else if(action.close){
+                    if(this.#state!==3)this.#enqueue(()=>this.#end("page",action.code,action.reason,action.wasClean))
+                }else this.#deliver(fromWire(action.message))
             }
-            retire(rule){
-                if(this.#rule!==rule)return
-                this.#server?.close()
-                this.#finish(1001,"Route disposed")
+            static dispatchAction(owner,id,action){
+                const socket=sockets.get(id)
+                if(socket && socket.#rule?.owner===owner)socket.#apply(action)
+            }
+            static retire(rule){
+                for(const socket of sockets.values()){
+                    if(socket.#rule!==rule)continue
+                    socket.#closeServer()
+                    socket.#finish(1001,"Route disposed")
+                    sockets.delete(socket.#id)
+                }
             }
         }
-        const registry={Native,Routed,rules,sockets}
+        const registry=Object.freeze({apply:Routed.dispatchAction,register(rule){
+            rules.unshift(rule)
+            rules.sort((a,b)=>Number(a.wide)-Number(b.wide))
+            return ()=>{
+                const index=rules.indexOf(rule)
+                if(index>=0)rules.splice(index,1)
+                Routed.retire(rule)
+                if(!rules.length){
+                    if(globalThis.WebSocket===Routed)globalThis.WebSocket=Native
+                    if(globalThis[key]===registry)delete globalThis[key]
+                }
+            }
+        }})
         globalThis[key]=registry
         globalThis.WebSocket=Routed
         return registry
     }
     const state=globalThis[key]??create()
-    const rule={call,wide}
-    state.rules.unshift(rule)
-    state.rules.sort((a,b)=>Number(a.wide)-Number(b.wide))
-    return ()=>{
-        const index=state.rules.indexOf(rule)
-        if(index>=0)state.rules.splice(index,1)
-        for(const socket of state.sockets.values())socket.retire(rule)
-        if(!state.rules.length){
-            if(globalThis.WebSocket===state.Routed)globalThis.WebSocket=state.Native
-            delete globalThis[key]
-        }
-    }
+    return state.register({call,wide,owner})
 }

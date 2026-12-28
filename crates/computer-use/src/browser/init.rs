@@ -408,7 +408,7 @@ impl Browser {
         }
         let id = Uuid::new_v4();
         let binding = (p["action"] == "expose-binding" || p["action"] == "route-websocket")
-            .then(|| Binding::new(p))
+            .then(|| Binding::new(p, id))
             .transpose()?;
         let recording = if recording {
             Some(Recording::new(

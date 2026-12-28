@@ -302,6 +302,7 @@ function __browserAPI(host,delay=__chDelay) {
                         const args=attachHandles.decode(item.args)
                         if(!Array.isArray(args))throw new TypeError("Expected a binding argument list")
                         const info={context:state.page.context(),page:state.page,frame}
+                        if(operation==="route-websocket")info.registration=identifier
                         const result=source?await fn(info,...args):await fn(...args)
                         const packed=attachHandles.pack(result)
                         if(packed.handles.length)throw new TypeError("Return a value from an exposed function")

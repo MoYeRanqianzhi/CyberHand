@@ -11,6 +11,7 @@ mod operations;
 mod route;
 mod selector;
 mod serialized;
+mod socket;
 #[cfg(test)]
 mod tests;
 mod transport;
