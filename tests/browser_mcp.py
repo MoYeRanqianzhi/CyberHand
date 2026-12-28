@@ -361,7 +361,7 @@ def exercise(binary, root, origin, *options, testing=False):
             assert "<secret>ALIAS</secret>" in log and "Alex Example" not in log and "demo-value" not in log
             print("MCP local form aliases, code, files, errors and session log masking passed.")
             return
-        if "--init-page" in options or "setup/browser.json" in options:
+        if "--init-page" in options or "setup/browser.json" in options or "setup/browser.ini" in options:
             def error(action):
                 send("tools/call",{"name":"browser_"+action,"arguments":{},"_meta":{"threadId":"a"}},6)
                 reply=read(6)["result"]
@@ -370,7 +370,7 @@ def exercise(binary, root, origin, *options, testing=False):
             if "broken.ts" in options:
                 assert "failed on purpose" in error("snapshot")
                 assert "failed on purpose" in error("take_screenshot")
-            elif "setup/browser.json" in options:
+            elif "setup/browser.json" in options or "setup/browser.ini" in options:
                 assert "From relative import" in str(browser("snapshot"))
                 browser("navigate",url=origin+"/first")
                 assert browser("evaluate",function="()=>[window.early,window.setup]")["result"]==[1,"ready"]
@@ -1245,6 +1245,10 @@ if __name__ == "__main__":
                     "launchOptions":{"executablePath":os.environ["CH_TEST_BROWSER"]},
                     "initPage":["first.ts"],"initScript":["early.js"]}}))
                 exercise(executable,root,url,"--browser","--config","setup/browser.json")
+                (setup/"browser.ini").write_text(
+                    "browser.launchOptions.executablePath="+json.dumps(os.environ["CH_TEST_BROWSER"])+
+                    "\n[browser]\ninitPage[]=first.ts\ninitScript[]=early.js\n")
+                exercise(executable,root,url,"--browser","--config","setup/browser.ini")
                 (root/"broken.ts").write_text("export default async ()=>{throw Error('failed on purpose')}")
                 exercise(executable,root,url,*args,"--init-page","broken.ts")
                 (root/"page.ts").write_text("""

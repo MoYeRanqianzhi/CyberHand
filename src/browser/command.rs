@@ -179,8 +179,15 @@ pub(crate) fn read_archive(
 
 pub(super) fn configuration(path: &str) -> Result<Value> {
     let mut bytes = read(path)?;
-    crate::config::strip_jsonc(&mut bytes)?;
-    let mut value: Value = serde_json::from_slice(&bytes)?;
+    let mut value: Value = if Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ini"))
+    {
+        super::ini::parse(&bytes)?
+    } else {
+        crate::config::strip_jsonc(&mut bytes)?;
+        serde_json::from_slice(&bytes)?
+    };
     ensure!(value.is_object(), "browser configuration must be an object");
     // Resolve paths on the client before any request is sent. The local
     // service is intentionally independent of the client's directory.
