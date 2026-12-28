@@ -1035,10 +1035,16 @@ ch trace requests --failed --method GET
 ch trace request 2
 ch trace errors
 ch trace screenshot 3 --phase after
+ch trace snapshot 3
+ch trace snapshot 3 --phase action find Save
+ch trace snapshot 3 --phase after eval '() => document.title'
+ch trace snapshot 3 --serve
 ch trace attachments
 ch trace attachment 1 -o example.bin
 ch trace close
 ```
+
+快照默认依次选择 `before`、`action`、`after` 中存在的第一个阶段。没有附加命令时优先返回录下的无障碍树。追加 `snapshot`、`find`、`eval`、`screenshot` 等查询时，会创建一次性离线浏览器，在录下的 DOM 副本上执行。浏览器选项 `--browser` 和 `--executable` 放在查询之前。用 `--serve` 仅打印私有回环地址。重建时禁用页面脚本和外部请求，只引用已记录的资源。缺失资源、动态画布和动画可能与现场不同，需要对照像素时请用 `trace screenshot`。
 
 动作、控制台和请求支持 `--grep` 正则筛选。截图和附件只写入新文件，默认放在 `.playwright-cli/`。关闭选择不会改动原文件。归档中声明的宿主绝对路径不作为附件来源。请求详情、控制台和截图可能含有私人数据。可用 `ch trace install-skill` 把随程序发布的 CLI 使用指南安装到当前项目。
 

@@ -97,6 +97,10 @@ impl Source {
     // Older traces refer to a digest, newer ones include the folder.
     // Restrict standalone log references to the recorder's fixed layout.
     pub fn resource(&mut self, reference: &str) -> Result<Vec<u8>> {
+        self.resource_limited(reference, ENTRY_LIMIT)
+    }
+    pub fn resource_limited(&mut self, reference: &str, limit: u64) -> Result<Vec<u8>> {
+        let limit = limit.min(ENTRY_LIMIT);
         let (dir, leaf) = reference
             .split_once('/')
             .unwrap_or(("resources", reference));
@@ -125,10 +129,10 @@ impl Source {
             Self::Zip(zip) => {
                 let file = zip.by_name(&path).context("missing trace resource")?;
                 ensure!(
-                    !file.is_dir() && file.size() <= ENTRY_LIMIT,
+                    !file.is_dir() && file.size() <= limit,
                     "invalid trace resource"
                 );
-                read_limited(file, ENTRY_LIMIT)
+                read_limited(file, limit)
             }
             Self::Live { root, .. } => {
                 // A live trace cannot grant access to arbitrary neighboring
@@ -144,7 +148,7 @@ impl Source {
                     target.canonicalize()? == target,
                     "unexpected link in trace resource"
                 );
-                read_limited(regular(&target)?, ENTRY_LIMIT)
+                read_limited(regular(&target)?, limit)
             }
         }
     }

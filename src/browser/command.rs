@@ -355,6 +355,21 @@ fn positionals(action: &str) -> &'static [&'static str] {
     }
 }
 
+// CLI eval accepts a function or a plain expression. Detect only a
+// top-level function literal without evaluating a side effect twice or
+// mistaking a nested callback in an expression for the function to run.
+fn function_literal(code: &str) -> bool {
+    use oxc_ast::ast::{Expression, Statement};
+    if !code.contains("=>") && !code.contains("function") {
+        return false;
+    }
+    let arena = oxc_allocator::Allocator::default();
+    let wrapped = format!("({code}\n)");
+    let parsed = oxc_parser::Parser::new(&arena, &wrapped, oxc_span::SourceType::mjs()).parse();
+    parsed.diagnostics.errors().next().is_none()
+        && matches!(parsed.program.body.as_slice(), [Statement::ExpressionStatement(expr)] if matches!(expr.expression.get_inner_expression(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)))
+}
+
 pub(crate) fn parse(words: &[String]) -> Result<Value> {
     let action = words.first().context("expected action")?.as_str();
     let mut p = json!({"action":action});
@@ -595,7 +610,11 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
     if p["hide"] == true && action == "highlight" {
         p["action"] = json!("hide-highlight");
     }
-    if p["asFunction"] == true {
+    if p["asFunction"] == true
+        || (action == "eval"
+            && p.get("asFunction").is_none()
+            && p["code"].as_str().is_some_and(function_literal))
+    {
         p["function"] = json!(true);
     }
     if action == "attach" {

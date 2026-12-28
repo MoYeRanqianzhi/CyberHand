@@ -19,7 +19,7 @@ fn id(value: &Value) -> String {
         .map(|i| format!("call@{i}"))
         .unwrap_or_else(|| value.as_str().unwrap_or_default().to_owned())
 }
-fn resource(row: &Value) -> Option<&str> {
+pub(super) fn resource(row: &Value) -> Option<&str> {
     ["file", "sha1", "_file", "_sha1"]
         .iter()
         .find_map(|key| row[key].as_str())

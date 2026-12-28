@@ -67,6 +67,22 @@ def check(exe, root, server):
                  {"name": "../test.txt", "file": "resources/value.txt", "contentType": "text/plain"},
                  {"name": "unavailable", "path": str(trace_file), "contentType": "text/plain"}]},
             {"type": "stderr", "text": "details", "timestamp": 13},
+            {"type": "aria-snapshot", "callId": "call@2", "phase": "before", "text": "- button Save"},
+            # Text and elements are indexed in postorder. The repeated
+            # label belongs to this frame even when a sibling intervenes.
+            {"type": "frame-snapshot", "snapshot": {
+                "callId": "call@2", "phase": "before", "frameId": "main", "isMainFrame": True,
+                "html": ["HTML", {}, ["BODY", {}, ["H1", {}, "Editor"], ["BUTTON", {}, "Save"]]]}},
+            {"type": "frame-snapshot", "snapshot": {
+                "callId": "call@2", "phase": "before", "frameId": "other", "isMainFrame": False,
+                "html": ["HTML", {}, "Sibling"]}},
+            {"type": "frame-snapshot", "snapshot": {
+                "callId": "call@2", "phase": "after", "frameId": "main", "isMainFrame": True,
+                "html": ["HTML", {}, ["BODY", {}, [[1, 1]], ["BUTTON", {"onclick": "alert(1)"}, "Saved"],
+                         ["INPUT", {"checked": "", "__playwright_checked_": "false", "__playwright_value_": "edit"}],
+                         ["SCRIPT", {}, "document.title='active'"]]]}},
+            {"type": "frame-snapshot", "snapshot": {
+                "callId": "call@1", "phase": "after", "frameId": "main", "html": [[0, 0]]}},
         ]
         z.writestr("trace.trace", "\n".join(map(json.dumps, events)))
         z.writestr("trace.stacks", json.dumps({"files": ["test.ts"], "stacks": [[2, [[0, 7, 2]]]]}))
@@ -85,6 +101,15 @@ def check(exe, root, server):
     assert output.parent.name == ".playwright-cli" and output.read_bytes() == b"test data"
     trace("attachment","1","--output",output,fail=True)
     trace("attachment","2",fail=True)
+    assert trace("snapshot", "2")["result"] == "- button Save"
+    trace("snapshot", "1", "--phase=after", fail=True)
+    trace("snapshot", "2", "goto", origin, fail=True)
+    if os.environ.get("CH_TEST_BROWSER"):
+        result = trace("snapshot", "2", "--phase=after", "--executable", os.environ["CH_TEST_BROWSER"],
+                       "eval", """() => [document.title, document.querySelector('h1').textContent,
+                          document.querySelector('button').textContent, document.querySelector('button').onclick,
+                          document.querySelector('input').value, document.querySelector('input').checked]""")
+        assert result["result"] == ["", "Editor", "Saved", None, "edit", False], result
     trace("close")
     trace("summary",fail=True)
     assert trace("--trace",trace_file,"summary")["errors"]["total"] == 2

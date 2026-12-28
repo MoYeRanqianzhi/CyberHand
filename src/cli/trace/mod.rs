@@ -2,6 +2,7 @@
 //! never renumbers rows. Ordinary commands return compact JSON and the
 //! explicit --json form exposes the corresponding array without a wrapper.
 mod model;
+mod snapshot;
 mod source;
 
 use super::viewer::Selection;
@@ -85,6 +86,8 @@ enum Command {
         #[arg(long,value_parser=["before","action","after"])]
         phase: Option<String>,
     },
+    /// Inspect one recorded DOM, optionally serving it or running a browser query.
+    Snapshot(snapshot::Args),
     /// List recorded attachments without reading their binary bodies.
     Attachments,
     /// Save a single attachment to a new file.
@@ -267,6 +270,7 @@ impl Args {
         };
         Ok(match self.command {
             Command::Summary => model.summary(),
+            Command::Snapshot(args) => Box::pin(args.execute(&model, &mut source)).await?,
             Command::Actions { grep, errors_only } => {
                 let re = regex(grep.as_deref())?;
                 list(
