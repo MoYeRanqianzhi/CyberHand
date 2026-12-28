@@ -83,6 +83,12 @@ Windows 上 `d50adad` 至 `5dbe294` 核对三引擎两种服务端的定位器�
 
 `a639664` 和 `8ef8c7c` 分别支持本机浏览器登记和显式共享默认上下文。用临时 `PWTEST_SERVER_REGISTRY` 做过双向检查，Playwright 1.67.0-alpha-2026-12-26 MCP 按名称接入 CyberHand，CyberHand 也能接入该版本浏览器发布的管道。读登记时不采信库路径和启动参数，写登记时由对端加载自己的 playwright-core。两个 HTTP 会话已验证共享存储、独立选中标签、私有命名会话、过期标签拒绝输入和最后退出回收。测试须隔离登记目录、浏览器环境变量及资料目录。
 
+`b1c748e` 至 `28fd268` 补充 MCP 的宿主文件范围、客户端工作区协商和 Chromium 沙箱设置。Windows 临时工作区核对过含空格路径、越界与覆盖拒绝、stdio 和 HTTP 的 roots 回复、根目录优先级，两个空白实例的命令行符合显式沙箱设置。文件授权不等于允许本地导航。
+
+`b855829` 允许三个引擎与 Rust 请求按精确 HTTPS 来源指定测试 CA，保留证书和主机名检查。Windows 本机私有 CA 的页面和 API 请求通过。全局 `ignoreHTTPSErrors` 仍未支持。
+
+`d6a0261` 至 `c8de68f` 统一了组合定位器的解析和旧式字符串查询、可见性、扩展 CSS、即时文本、布局和开放阴影树的匹配。Windows Chromium 用原生、CyberHand 和官方服务端检查了 `tests/browser.py` 的注册引擎与代表性组合查询。相同页面上另用固定官方客户端核对排序和作用域。旧式 `text:light` 在官方 1.67.0-alpha-2026-12-26 中命中后会报错，本地仍支持。该版本将 `_react`、`_vue` 同样列为停用选择器，见 `packages/injected/src/injectedScript.ts`。
+
 ## 后续核验
 
-逐项比对固定版本的脚本、CLI、MCP 和测试契约。继续核对文件授权、浏览器启动策略、HAR、网络、选择器、输入和测试配置。固定版本中 `--run-agents` 只在命令声明和文档出现，尚未找到 `page.perform` 的可执行对照，需要检查完整 API 和代理文档。工具数量和通道方法名不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
+逐项比对固定版本的脚本、CLI、MCP 和测试契约。继续核对测试夹具和配置、角色匹配、HAR、网络、输入、浏览器启动策略。固定版本中 `--run-agents` 只在命令声明和文档出现，尚未找到 `page.perform` 的可执行对照，需要检查完整 API 和代理文档。工具数量和通道方法名不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
