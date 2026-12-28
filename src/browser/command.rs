@@ -16,6 +16,8 @@ pub(crate) const HELP: &str = r##"Examples
   ch browser open https://example.org --browser=chrome
   ch browser open --browser=firefox --executable=ABSOLUTE_PATH
   ch browser open --browser=webkit
+  ch browser open --browser=webkit --webkit-settings='{"TabsToLinks":true}'
+  ch browser open --browser=firefox --firefox-user-prefs='{"browser.tabs.warnOnClose":false}'
   ch browser devices "Pixel 10"
   ch browser open --device="iPhone 15" --browser=webkit
   ch browser -s work open --config=browser.json --persistent
@@ -284,7 +286,8 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
         }
         "params" | "stateJson" | "headers" | "modifiers" | "arg" | "fields" | "init"
         | "credentials" | "permissions" | "clip" | "mask" | "margin" | "position" | "viewport"
-        | "screen" | "geolocation" | "options" | "metadata" => {
+        | "screen" | "geolocation" | "options" | "metadata" | "firefoxUserPrefs"
+        | "webkitSettings" => {
             serde_json::from_str(raw).with_context(|| format!("{key} expects JSON"))?
         }
         _ => json!(raw),

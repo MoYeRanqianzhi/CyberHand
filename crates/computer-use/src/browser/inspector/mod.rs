@@ -45,7 +45,6 @@ pub(super) struct Inspector {
 struct Client {
     firefox: bool,
     webview: bool,
-    webmcp: bool,
     renderer: Option<String>,
     proxy: Option<super::Proxy>,
     output: mpsc::Sender<Value>,
@@ -58,6 +57,9 @@ struct Client {
 struct State {
     #[cfg(windows)]
     children: HashMap<u64, webkit_process::Child>,
+    // Browser.enable consumes preferences once. Page operations only
+    // clone the shared state handle, never the preference strings.
+    user_prefs: Vec<Value>,
     sequence: u64,
     world_id: i64,
     // The map belongs to a single private pipe, never to a process-wide
@@ -190,14 +192,20 @@ enum Scope<'a> {
 
 impl Inspector {
     pub(super) fn new(pipe: Pipe, options: &Launch) -> Self {
-        let state = Arc::default();
+        let state = Arc::new(Mutex::new(State {
+            user_prefs: if options.browser == Engine::Firefox {
+                commands::firefox_preferences(options)
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        }));
         #[cfg(windows)]
         let (launcher, input) = webkit_process::Input::new(options, pipe.input, Arc::clone(&state));
         Self {
             client: Client {
                 firefox: options.browser == Engine::Firefox,
                 webview: false,
-                webmcp: options.webmcp,
                 renderer: None,
                 proxy: options.proxy.clone(),
                 output: pipe.output,

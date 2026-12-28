@@ -3,10 +3,13 @@
 //! unless its author explicitly asked to reopen the same data directory.
 use super::{Access, Browser, Controller, Engine, Launch};
 use anyhow::{Context, Result, ensure};
-use cyberhand_computer_use::browser::devices;
+use cyberhand_computer_use::browser::{BrowserPreference, devices};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone)]
 pub(super) struct Profile {
@@ -405,20 +408,57 @@ impl Profile {
                 .map(read_path)
                 .transpose()
         };
+        // Arbitrary engine settings can change proxy routing, local
+        // file access and security policy. A guest may opt into the
+        // existing WebMCP capability or choose link tabbing. Other
+        // values come only from a host preset or a direct CLI call.
+        let preferences = |key: &str| -> Result<BTreeMap<String, BrowserPreference>> {
+            let parse = |v: &Value| -> Result<BTreeMap<String, BrowserPreference>> {
+                serde_json::from_value(v.clone())
+                    .with_context(|| format!("{key} expects an object of scalar preferences"))
+            };
+            let mut values = defaults
+                .get(key)
+                .or_else(|| launch_options.get(key))
+                .map(parse)
+                .transpose()?
+                .unwrap_or_default();
+            if let Some(overrides) = p.get(key) {
+                ensure!(
+                    !matches!(p["action"].as_str(), Some("attach" | "connect")),
+                    "{key} requires launching a browser"
+                );
+                for (name, value) in parse(overrides)? {
+                    let safe = matches!(value, BrowserPreference::Flag(_))
+                        && matches!(
+                            (key, name.as_str()),
+                            ("webkitSettings", "TabsToLinks")
+                                | (
+                                    "firefoxUserPrefs",
+                                    "dom.modelcontext.enabled" | "dom.modelcontext.testing.enabled"
+                                )
+                        );
+                    ensure!(
+                        direct || safe,
+                        "{key} requires a host browser preset for this preference"
+                    );
+                    values.insert(name, value);
+                }
+            }
+            Ok(values)
+        };
         let launch = Launch {
             browser,
+            firefox_user_prefs: preferences("firefoxUserPrefs")?,
+            webkit_settings: preferences("webkitSettings")?,
             artifacts: cyberhand_computer_use::browser::ArtifactDirectories {
                 root: directory("artifactsDir")?,
                 downloads: directory("downloadsPath")?,
                 traces: directory("tracesDir")?,
             },
             webmcp: find("webmcp") == Some(&Value::Bool(true))
-                // Recognize the explicit feature switches used in
-                // launch presets. Do not forward arbitrary browser
-                // flags or preferences from an untrusted script.
-                || (browser==Engine::Firefox
-                    && launch_options["firefoxUserPrefs"]["dom.modelcontext.enabled"]==true
-                    && launch_options["firefoxUserPrefs"]["dom.modelcontext.testing.enabled"]==true)
+                // Only extract the WebMCP switch from preset arguments.
+                // Never forward arbitrary command-line flags.
                 || (browser.family()=="chromium" && launch_options["args"]
                     .as_array().is_some_and(|flags| flags.iter().filter_map(Value::as_str)
                         .filter_map(|s|s.strip_prefix("--enable-features="))
@@ -748,6 +788,40 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferences_belong_to_the_launching_host() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let owner = Controller::new("cli", "preferences");
+        let parse = |p: &Value, access| Profile::parse(home.path(), &owner, "example", p, access);
+        let opts = json!({"browser":"firefox","action":"open","firefoxUserPrefs":{"network.proxy.type":1,"sample":"test"}});
+        let profile = parse(&opts, Access::Direct)?;
+        assert_eq!(
+            profile.launch.firefox_user_prefs["network.proxy.type"],
+            BrowserPreference::Integer(1)
+        );
+        assert!(!profile.describe().to_string().contains("network.proxy"));
+        for access in [Access::HostTool, Access::Tool] {
+            assert!(parse(&opts, access).is_err());
+            assert!(parse(&json!({"action":"open","browser":"webkit","webkitSettings":{"AllowFileAccessFromFileURLs":true}}),access).is_err());
+            let profile = parse(
+                &json!({"action":"open","browser":"webkit","webkitSettings":{"TabsToLinks":true}}),
+                access,
+            )?;
+            assert_eq!(
+                profile.launch.webkit_settings["TabsToLinks"],
+                BrowserPreference::Flag(true)
+            );
+        }
+        assert!(
+            parse(
+                &json!({"action":"open","browser":"webkit","webkitSettings":{"nested":{}}}),
+                Access::Direct
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn retire_only_an_idle_managed_profile() -> Result<()> {

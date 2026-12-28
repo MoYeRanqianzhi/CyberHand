@@ -85,7 +85,7 @@ pub use download::Download;
 pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};
 pub use har::{HarArchive, HarContent, HarFilter, HarMode, HarOptions, read_har};
-pub use launch::{ArtifactDirectories, BrowserPackage, Engine, Launch};
+pub use launch::{ArtifactDirectories, BrowserPackage, BrowserPreference, Engine, Launch};
 pub use locator::{Locator, NormalizedLocator};
 pub use network::har::HarRecording;
 pub use observe::{BrowserEvent, EventBatch};

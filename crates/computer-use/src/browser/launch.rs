@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     env,
     fs::{self, File},
     path::{Path, PathBuf},
@@ -243,8 +244,21 @@ pub struct ArtifactDirectories {
     pub traces: Option<PathBuf>,
 }
 
+/// A native engine preference. Firefox stores signed 32-bit integers.
+/// WebKit also accepts fractional numbers. A preference is always one
+/// scalar, never an object, a list or a command-line fragment.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum BrowserPreference {
+    Flag(bool),
+    Integer(i32),
+    Decimal(f64),
+    Text(String),
+}
+
 /// Settings provided by the embedding application. Never deserialize path
-/// overrides from page content, a model tool request or an uploaded script.
+/// or preference overrides from page content, a model tool request or an
+/// uploaded script. Preferences can affect proxies, files and permissions.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Launch {
@@ -254,6 +268,12 @@ pub struct Launch {
     pub headed: bool,
     /// Enable the browser's experimental WebMCP API for this launch.
     pub webmcp: bool,
+    /// Firefox applies these through Juggler before the first page.
+    /// User preferences can persist in a caller-supplied profile.
+    pub firefox_user_prefs: BTreeMap<String, BrowserPreference>,
+    /// Passed as one serialized object to each WebKit shell, including
+    /// any private processes used to isolate proxy configurations.
+    pub webkit_settings: BTreeMap<String, BrowserPreference>,
     /// Applied to the initial profile and inherited by new contexts.
     pub proxy: Option<super::Proxy>,
     pub extensions: Vec<PathBuf>,
@@ -451,8 +471,59 @@ fn webkit_command(exe: &Path) -> Result<Command> {
     Ok(cmd)
 }
 
+// WebKit consumes the complete settings object as a single argument.
+// Let Command handle operating system quoting, even for JSON strings
+// containing spaces, quotes, backslashes or apparent command options.
+pub(super) fn webkit_settings(
+    cmd: &mut Command,
+    settings: &BTreeMap<String, BrowserPreference>,
+) -> Result<()> {
+    if !settings.is_empty() {
+        cmd.arg(format!(
+            "--webkit-settings={}",
+            serde_json::to_string(settings)?
+        ));
+    }
+    Ok(())
+}
+
 impl Launch {
+    // Validate before creating a profile directory or starting a child.
+    // Juggler's integer setter cannot preserve fractions or wraparound.
+    pub(super) fn validate_preferences(&self) -> Result<()> {
+        ensure!(
+            self.firefox_user_prefs.is_empty() || self.browser == Engine::Firefox,
+            "firefoxUserPrefs requires Firefox"
+        );
+        ensure!(
+            self.webkit_settings.is_empty() || self.browser == Engine::WebKit,
+            "webkitSettings requires WebKit"
+        );
+        for (name, value) in self.firefox_user_prefs.iter().chain(&self.webkit_settings) {
+            ensure!(
+                !name.is_empty() && !name.chars().any(char::is_control),
+                "invalid browser preference name"
+            );
+            match value {
+                BrowserPreference::Decimal(v) => {
+                    ensure!(v.is_finite(), "browser preferences require finite numbers");
+                    ensure!(
+                        self.browser != Engine::Firefox
+                            || (v.fract() == 0. && *v >= i32::MIN as f64 && *v <= i32::MAX as f64),
+                        "Firefox preferences require signed 32-bit integers"
+                    );
+                }
+                BrowserPreference::Text(s) => {
+                    ensure!(!s.contains('\0'), "invalid browser preference string")
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn start(&self, startup_page: bool) -> Result<(Process, Endpoint)> {
+        self.validate_preferences()?;
         let exe = match &self.executable {
             Some(exe) => exe.clone(),
             None => self.browser.executable_for(self.headed)?,
@@ -510,6 +581,7 @@ impl Launch {
             } else {
                 // Without a starter page the shell has no default
                 // context backed by the selected profile directory.
+                webkit_settings(&mut cmd, &self.webkit_settings)?;
                 cmd.arg("--inspector-pipe").arg(format!(
                     "--user-data-dir={}",
                     dir.to_str().context("browser profile must be UTF-8")?

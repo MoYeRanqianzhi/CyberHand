@@ -4,18 +4,35 @@ use super::{Client, Scope, fields, text};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
+// Juggler persists preferences in user profiles. Always send both
+// WebMCP flags, even when disabled, so a later controller does not
+// inherit testing permissions. An explicit WebMCP grant sets both.
+pub(super) fn firefox_preferences(options: &super::Launch) -> Vec<Value> {
+    let mut prefs = options.firefox_user_prefs.clone();
+    for flag in [
+        "dom.modelcontext.enabled",
+        "dom.modelcontext.testing.enabled",
+    ] {
+        if options.webmcp || !prefs.contains_key(flag) {
+            prefs.insert(
+                flag.to_owned(),
+                super::super::BrowserPreference::Flag(options.webmcp),
+            );
+        }
+    }
+    prefs
+        .into_iter()
+        .map(|(name, value)| json!({"name":name,"value":value}))
+        .collect()
+}
+
 impl Client {
     async fn enable(&self) -> Result<Value> {
         if !self.firefox {
             return self.root("Playwright.enable", json!({})).await;
         }
-        // Firefox persists Juggler preferences in the profile. Apply
-        // both values on every launch so a later run cannot inherit a
-        // previous controller's permission to use the testing API.
-        let options = json!({"attachToDefaultContext":true,"userPrefs":[
-            {"name":"dom.modelcontext.enabled","value":self.webmcp},
-            {"name":"dom.modelcontext.testing.enabled","value":self.webmcp}
-        ]});
+        let prefs = self.state(|s| std::mem::take(&mut s.user_prefs));
+        let options = json!({"attachToDefaultContext":true,"userPrefs":prefs});
         self.root("Browser.enable", options).await?;
         if let Some(proxy) = &self.proxy {
             self.root("Browser.setBrowserProxy", proxy.firefox_options())

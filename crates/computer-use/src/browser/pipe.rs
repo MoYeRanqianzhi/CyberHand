@@ -162,21 +162,46 @@ mod windows {
     }
 
     fn quoted(line: &mut Vec<u16>, arg: &OsStr) -> Result<()> {
-        // Only fixed switches, absolute paths and validated URLs reach this
-        // launcher. Quotes and NUL cannot appear in a Windows filename.
-        let arg = arg.encode_wide().collect::<Vec<_>>();
-        ensure!(
-            !arg.contains(&0) && !arg.contains(&34),
-            "invalid browser launch argument"
-        );
+        // CreateProcessW receives one UTF-16 string. Always surround
+        // each argument with quotes. Backslashes are literal until a
+        // quote follows them. Double the run there and add one more
+        // slash for a literal quote inside a JSON setting.
         if !line.is_empty() {
-            line.push(32)
+            line.push(32);
         }
         line.push(34);
-        let trailing = arg.iter().rev().take_while(|&&c| c == 92).count();
-        line.extend(arg);
-        line.extend(std::iter::repeat_n(92, trailing));
+        let mut slashes = 0;
+        for ch in arg.encode_wide() {
+            ensure!(ch != 0, "invalid browser launch argument");
+            if ch == 92 {
+                slashes += 1;
+                continue;
+            }
+            let count = if ch == 34 { 2 * slashes + 1 } else { slashes };
+            line.extend(std::iter::repeat_n(92, count));
+            slashes = 0;
+            line.push(ch);
+        }
+        line.extend(std::iter::repeat_n(92, 2 * slashes));
         line.push(34);
+        Ok(())
+    }
+
+    #[test]
+    fn quote_browser_settings_as_one_argument() -> Result<()> {
+        let mut line = Vec::new();
+        for field in [
+            r"C:\Program Files\browser.exe",
+            r#"--webkit-settings={"Fill":"a \" --test"}"#,
+            r"C:\temp\",
+        ] {
+            quoted(&mut line, OsStr::new(field))?;
+        }
+        assert_eq!(
+            String::from_utf16(&line)?,
+            r#""C:\Program Files\browser.exe" "--webkit-settings={\"Fill\":\"a \\\" --test\"}" "C:\temp\\""#
+        );
+        assert!(quoted(&mut line, OsStr::new("bad\0value")).is_err());
         Ok(())
     }
 
@@ -307,13 +332,13 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser::{Browser, Engine, Launch, Locator};
+    use crate::browser::{Browser, BrowserPreference, Engine, Launch, Locator};
     use serde_json::json;
 
     // Test the public entry point including descriptor inheritance, page
     // initialization and shutdown. The target runs with a private profile.
     async fn exercise(engine: Engine, path: &str) -> Result<()> {
-        let launch = Launch {
+        let mut launch = Launch {
             browser: engine,
             executable: Some(
                 std::env::var_os(path)
@@ -322,10 +347,35 @@ mod tests {
             ),
             ..Default::default()
         };
+        if engine == Engine::Firefox {
+            launch.firefox_user_prefs.insert(
+                "general.useragent.override".into(),
+                BrowserPreference::Text("Test browser/1.0".into()),
+            );
+        } else {
+            launch
+                .webkit_settings
+                .insert("TabsToLinks".into(), BrowserPreference::Flag(true));
+        }
         let mut browser = Browser::launch(launch).await?;
         let first = browser.selected().to_string();
         let page = browser.page(None)?;
         assert_eq!(page.evaluate("1+2").await?, 3);
+        // Observe preferences through document behavior on the initial
+        // page, including Windows JSON argument quoting.
+        if engine == Engine::Firefox {
+            assert_eq!(
+                page.evaluate("navigator.userAgent").await?,
+                "Test browser/1.0"
+            );
+        } else {
+            page.evaluate(r##"document.body.innerHTML='<input><a href="#link">Next</a><button>Last</button>'; document.querySelector('input').focus()"##).await?;
+            page.press("Tab").await?;
+            assert_eq!(
+                page.evaluate("document.activeElement.localName").await?,
+                "a"
+            );
+        }
         page.goto("data:text/html,<title>Native</title><input><button onclick='document.title=this.textContent'>Apply</button>").await?;
         assert_eq!(page.title().await?, "Native");
         assert_eq!(

@@ -22,6 +22,7 @@ type Event = (u64, Option<Value>);
 pub(super) struct Launcher {
     executable: Option<PathBuf>,
     headed: bool,
+    settings: std::collections::BTreeMap<String, launch::BrowserPreference>,
     events: mpsc::Sender<Event>,
 }
 pub(super) struct Input {
@@ -65,6 +66,7 @@ impl Input {
             Arc::new(Launcher {
                 executable: options.executable.clone(),
                 headed: options.headed,
+                settings: options.webkit_settings.clone(),
                 events,
             }),
             Self {
@@ -148,6 +150,7 @@ impl Launcher {
         };
         let mut cmd = launch::command(&exe)?;
         cmd.args(["--inspector-pipe", "--no-startup-window"]);
+        launch::webkit_settings(&mut cmd, &self.settings)?;
         // Separate profile processes need the same paint source as
         // the initial view for pages with fixed-position content.
         #[cfg(windows)]
