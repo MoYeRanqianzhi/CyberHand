@@ -215,6 +215,13 @@ def exercise(proc, hwnd, settings, samples, seconds, strict):
 
     time.sleep(.3)
     assert not panel(), "unexpected startup notice"
+    if not samples:
+        # The preceding cold launches only measure first use. Running
+        # the long edit loop once in the last process keeps cold and
+        # repeated menu timings independent of one another.
+        first_ms, _, _ = step("/", 432)
+        step("esc", 0)
+        return first_ms
     log(scale=scale, visible_idle=idle(proc, seconds))
     starts, filters, pins = [], [], []
     missing = changed = 0
@@ -278,6 +285,7 @@ def exercise(proc, hwnd, settings, samples, seconds, strict):
     time.sleep(.3)
     if proc.is_running():
         log(hidden_idle=idle(proc, seconds))
+    return starts[0]
 
 
 def main():
@@ -291,14 +299,17 @@ def main():
     if not __debug__ or not math.isfinite(args.idle) or min(args.cold, args.samples, args.idle) <= 0:
         parser.error("enable assertions and use positive sample counts and idle duration")
     app = args.app.resolve(strict=True)
-    times = []
+    times, slashes = [], []
     with desktop() as name:
         for index in range(args.cold):
             with editor(app, name) as (proc, hwnd, settings, ms, size):
                 times.append(ms)
-                if index + 1 == args.cold:
+                last = index + 1 == args.cold
+                if last:
                     log(launch=summary(times), editor_size=size, dpi=dpi(hwnd))
-                    exercise(proc, hwnd, settings, args.samples, args.idle, args.expect_reuse)
+                slashes.append(exercise(proc, hwnd, settings, args.samples if last else 0,
+                                        args.idle, args.expect_reuse))
+    log(cold_slash=summary(slashes))
 
 
 if __name__ == "__main__":
