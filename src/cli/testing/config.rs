@@ -26,6 +26,7 @@ pub(super) struct Options {
     pub max_failures: usize,
     pub global_timeout: u64,
     pub update_snapshots: SnapshotUpdate,
+    pub source_method: super::inline::Method,
     pub fail_flaky: bool,
     pub forbid_only: bool,
     pub quiet: bool,
@@ -217,6 +218,15 @@ impl Options {
                 .unwrap_or_default(),
         };
         config["updateSnapshots"] = json!(update_snapshots);
+        let source_method = match args.update_source_method {
+            Some(method) => method,
+            None => config
+                .get("updateSourceMethod")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?
+                .unwrap_or_default(),
+        };
+        config["updateSourceMethod"] = json!(source_method);
         let setup = hooks(&mut config, &root, "globalSetup")?;
         let teardown = hooks(&mut config, &root, "globalTeardown")?;
         ensure!(
@@ -445,6 +455,7 @@ impl Options {
             max_failures,
             global_timeout,
             update_snapshots,
+            source_method,
             fail_flaky,
             forbid_only,
             quiet,

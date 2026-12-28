@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::Duration,
@@ -33,6 +33,7 @@ struct Run<'a> {
     stop: Notify,
     global: Option<Instant>,
     timed_out: Cell<bool>,
+    revisions: RefCell<super::inline::Revisions>,
 }
 
 impl Run<'_> {
@@ -58,6 +59,7 @@ struct Active {
     paths: Paths,
     review: bool,
     snapshots: Vec<Value>,
+    inline_sites: Vec<Value>,
 }
 
 struct Worker<'a> {
@@ -111,6 +113,7 @@ impl Worker<'_> {
             paths,
             review: false,
             snapshots: vec![],
+            inline_sites: vec![],
         });
         Ok(info)
     }
@@ -192,6 +195,32 @@ impl Worker<'_> {
             .context("browser operation outside a test")?;
         let options = self.run.options;
         if p["action"] == "compare-snapshot" {
+            // Awaiting a renderer drops the JS caller frame. Remember
+            // its host-observed position before yielding and let a
+            // resumed matcher refer only to a position in this case.
+            if p["kind"] == "inline-site" {
+                let index = current.inline_sites.len();
+                current.inline_sites.push(p["_site"].take());
+                return Ok(json!({"result":index}));
+            }
+            if p["kind"] == "inline" {
+                let index = p["site"]
+                    .as_u64()
+                    .context("missing inline snapshot origin")?;
+                p["_site"] = current
+                    .inline_sites
+                    .get_mut(index as usize)
+                    .context("unknown inline snapshot origin")?
+                    .take();
+                let (source, literals) = self.group.code.inline_site(&p)?;
+                let result = self
+                    .run
+                    .revisions
+                    .borrow_mut()
+                    .record(options, source, literals, &p)?;
+                current.review |= result["result"]["review"] == true;
+                return Ok(result);
+            }
             let name = p["name"].as_str().context("expected a snapshot name")?;
             p["name"] = json!(current.paths.snapshot_path(Path::new(name), &p)?);
             let path = p["name"].clone();
@@ -458,6 +487,7 @@ pub(super) async fn run(
         stop: Notify::new(),
         global: deadline(start, options.global_timeout),
         timed_out: Cell::new(false),
+        revisions: RefCell::default(),
     };
     let mut pending = (0..groups.len()).collect::<BTreeSet<_>>();
     let mut results = BTreeMap::new();
@@ -520,6 +550,7 @@ pub(super) async fn run(
     }
     drop(running);
     Ok(Results {
+        revisions: run.revisions.into_inner(),
         base: run.base,
         tests: results.into_values().flatten().collect(),
         timed_out: run.timed_out.get(),

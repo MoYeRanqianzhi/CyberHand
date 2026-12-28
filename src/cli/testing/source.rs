@@ -1,6 +1,7 @@
 //! Link test modules before entering the interpreter. Only the embedded
 //! APIs and explicit relative files under the configuration root exist.
 //! Neither a package manager nor a host module loader runs user code.
+use super::inline::Literal;
 use crate::{
     agent::files,
     script::{SOURCE_BYTES, Script, Source},
@@ -140,9 +141,22 @@ pub(super) fn resolve(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
 pub(super) struct Program {
     code: String,
     sources: Arc<[Source]>,
+    literals: Vec<Vec<Literal>>,
 }
 
 impl Program {
+    pub fn inline_site(&self, p: &Value) -> Result<(&Source, &[Literal])> {
+        let file = p["_site"]["file"]
+            .as_str()
+            .context("missing inline snapshot site")?;
+        let index = self
+            .sources
+            .iter()
+            .position(|s| s.file == file)
+            .context("unknown inline snapshot module")?;
+        Ok((&self.sources[index], &self.literals[index]))
+    }
+
     // A caught exception carries a textual VM stack. Map only recognized
     // program frames, leaving library and browser-side stacks intact.
     // Rendered stack text is never used to authorize a file read.
@@ -223,6 +237,7 @@ impl Import {
 
 #[derive(Default)]
 struct Unit {
+    literals: Vec<Literal>,
     imports: Vec<usize>,
     required: Vec<(usize, String)>,
     exports: BTreeMap<String, String>,
@@ -325,7 +340,14 @@ fn parse(root: &Path, path: &Path, paths: &mut Vec<PathBuf>, source: &mut Source
     }
     let semantic = result.semantic;
     let dir = path.parent().context("missing module directory")?;
-    let mut unit = Unit::default();
+    let mut unit = Unit {
+        literals: semantic
+            .nodes()
+            .iter()
+            .filter_map(|node| Literal::from_node(node.kind()))
+            .collect(),
+        ..Unit::default()
+    };
     let mut edits = vec![];
     let mut aliases = BTreeMap::new();
     let mut locals = vec![];
@@ -567,6 +589,7 @@ pub(super) fn module(root: &Path, path: &Path) -> Result<Program> {
     Ok(Program {
         code,
         sources: sources.into(),
+        literals: units.into_iter().map(|unit| unit.literals).collect(),
     })
 }
 

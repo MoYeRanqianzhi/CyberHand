@@ -4,6 +4,7 @@
 mod config;
 mod discover;
 mod global;
+mod inline;
 mod report;
 mod source;
 mod worker;
@@ -105,6 +106,9 @@ pub(super) struct Args {
     /// Accept missing or changed snapshots. Without a mode, use changed.
     #[arg(short='u',long,num_args=0..=1,default_missing_value="changed",value_enum)]
     update_snapshots: Option<crate::agent::browser::SnapshotUpdate>,
+    /// Emit a patch, mark conflicts, or rewrite inline ARIA literals.
+    #[arg(long, value_enum)]
+    update_source_method: Option<inline::Method>,
     /// Skip screenshot and snapshot comparisons.
     #[arg(long)]
     ignore_snapshots: bool,

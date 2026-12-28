@@ -7,6 +7,7 @@ do not require any browser installation.
 
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -388,6 +389,34 @@ test('fresh',async({browser,context,page})=>{
             assert (root / "images/shots/frame.png").read_bytes().startswith(b"\x89PNG")
         assert run("images", "--update-snapshots=none")["expected"] == 1
         print("Stable screenshot and ARIA baseline updates passed.")
+        write("inline/playwright.config.json", json.dumps({
+            "use": {"preset": "chromium"}, "expect": {"timeout": 500}}))
+        write("inline/helpers.js", """export async function tree(page) {
+    await expect(page.getByRole('button')).toMatchAriaSnapshot('')
+}""")
+        write("inline/spec file.spec.ts", """import { tree } from './helpers.js'
+test('inline',async({page})=>{
+    await page.setContent('<button>Test ` ${unknown}</button>')
+    await tree(page)
+    await expect(page.getByRole('button')).toMatchAriaSnapshot(``)
+})""")
+        entry = root / "inline/spec file.spec.ts"
+        helper = root / "inline/helpers.js"
+        original = entry.read_bytes()
+        r = run("inline", "-u")
+        patch = Path(r["sourceUpdates"]["patch"])
+        assert entry.read_bytes() == original and "helpers.js" in patch.read_text(), r
+        if shutil.which("git"):
+            subprocess.run(["git", "apply", "--check", str(patch)], check=True, cwd=entry.parent)
+        r = run("inline", "--update-source-method=overwrite", "-u")
+        assert len(r["sourceUpdates"]["files"]) == 2
+        assert r"\${unknown}" in helper.read_text() and r"\`" in entry.read_text()
+        assert run("inline")["expected"] == 1
+        write("inline/helpers.js", helper.read_text().replace("Test", "Outdated"))
+        run("inline", "--update-source-method=3way", "-u", "all")
+        assert "<<<<<<< current" in helper.read_text() and ">>>>>>>" in helper.read_text()
+        print("Inline ARIA patches, escaped templates, overwrite and conflict markers passed.")
+
 
 
 

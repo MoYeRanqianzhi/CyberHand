@@ -151,6 +151,16 @@ function __chSnapshots(host,delay){
                 }
                 template=read.template
             }
+            const mode=settings._case?.config.updateSnapshots
+            const site=!external && !negated && mode && mode!=="none" && (mode==="changed" || mode==="all" || !template.trim())
+                ? compare({kind:"inline-site"}) : undefined
+            const inline=async()=>{
+                const text=await actual.ariaSnapshot({timeout:opts.timeout??settings.timeout})
+                const row=compare({kind:"inline",text,site})
+                return check("toMatchAriaSnapshot",{name:row.file},row)
+            }
+            if(!external && !negated && mode && mode!=="none" && (mode==="all" || !template.trim()))
+                return inline()
             const compiled=external && !template?{test:rows=>!rows.length}:__chAriaTemplate(template,opts.children)
             let tree
             try{
@@ -159,7 +169,11 @@ function __chSnapshots(host,delay){
                     try{verify(tree===null?negated:compiled.test(tree),"toMatchAriaSnapshot")}catch(error){return error}
                 },{intervals:[50,100,250],...opts},settings.timeout)
             }catch(error){
-                if(!file || !error.matcherResult || tree===null || negated)throw error
+                if(!error.matcherResult || tree===null || negated)throw error
+                if(!file){
+                    if(mode==="changed")return inline()
+                    throw error
+                }
                 const text=await actual.ariaSnapshot({timeout:opts.timeout??settings.timeout,boxes:compiled.boxes,mode:compiled.mode})
                 const row=compare({...file,text})
                 check("toMatchAriaSnapshot",file,row)

@@ -569,6 +569,8 @@ export default async function setup(config) {
 | `changed` | 生成并接受 | 按匹配器和容差判断，更新不匹配的基准 |
 | `all` | 生成并接受 | 按实际内容更新，包括容差内的差异 |
 
+内联 ARIA 断言可以先写成 `await expect(button).toMatchAriaSnapshot('')`。默认生成统一差异补丁，路径在回执的 `sourceUpdates.patch`。在仓库根目录用 `git apply --check <补丁路径>` 核对。需要直接修改源文件时，使用 `ch test -u --update-source-method=overwrite`。选择 `3way` 会在源文件里留下冲突标记供手工选择。配置项为 `updateSourceMethod`。只能更新静态字符串或没有插值的模板字符串。同一位置的多个结果不一致、存在动态参数或源文件在运行期间变化时，请先核对报错。
+
 否定断言和不稳定的截图不会更新基准。新增和替换的文件见每次尝试的 `snapshots`。普通 `run` 和 Harness 脚本无法授予自己替换基准的权限。
 
 标准输出是一条 JSON 回执。每个用例的 `results` 保留历次尝试、步骤、错误、耗时和附件。重试成功标记为 `flaky`，需要严格检查时加 `--fail-on-flaky-tests`。报告及附件写入 `test-results` 下独立的运行目录，路径见 `reports` 和 `attachments`。截图、录像、源码和网络追踪可能含敏感信息。文件快照默认在测试文件旁的 `文件名-snapshots` 目录，首次生成基线仍会报告失败，审核后再执行。硬超时会中止解释器并关闭其浏览器，未执行的 JS 清理代码不会继续运行。

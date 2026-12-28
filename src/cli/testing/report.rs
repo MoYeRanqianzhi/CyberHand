@@ -35,7 +35,7 @@ fn destination(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(directory.join(path.file_name().context("missing output file")?))
 }
 
-fn publish(root: &Path, path: &Path, data: &[u8]) -> Result<PathBuf> {
+pub(super) fn publish(root: &Path, path: &Path, data: &[u8]) -> Result<PathBuf> {
     let dest = destination(root, path)?;
     let mut file = tempfile::NamedTempFile::new_in(dest.parent().unwrap())?;
     file.write_all(data)?;
@@ -278,6 +278,7 @@ pub(super) struct Results {
     pub base: PathBuf,
     pub timed_out: bool,
     pub errors: Vec<Value>,
+    pub revisions: super::inline::Revisions,
 }
 
 fn escape(text: &str) -> String {
@@ -394,6 +395,7 @@ fn save_index(options: &Options, failed: &[&Value], status: &str) -> Result<()> 
 }
 
 pub(super) fn finish(options: &Options, results: Results, elapsed: Duration) -> Result<Value> {
+    let revisions = results.revisions.publish(options, &results.base)?;
     let tests = results.tests;
     let count = |name: &str| tests.iter().filter(|row| row["outcome"] == name).count();
     let (expected, unexpected, flaky, skipped) = (
@@ -418,6 +420,9 @@ pub(super) fn finish(options: &Options, results: Results, elapsed: Duration) -> 
     let mut out = json!({"status":if ok{"ok"}else{"error"},"result":status,"total":tests.len(),"expected":expected,
         "unexpected":unexpected,"skipped":skipped,"flaky":flaky,"timedOut":results.timed_out,"errors":results.errors,"duration":elapsed.as_millis(),
         "workers":options.workers,"seed":options.seed,"tests":tests,"reports":{}});
+    if !revisions.is_null() {
+        out["sourceUpdates"] = revisions
+    }
     for reporter in &options.reporters {
         let (name, bytes) = match reporter.as_str() {
             "html" => ("index.html", markup(&out, true).into_bytes()),
