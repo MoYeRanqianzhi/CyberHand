@@ -3041,10 +3041,41 @@ def check_file_assertions(cli, root):
     print("Named and generated baselines, standalone bytes, retries, soft and negative matches and file scopes passed.")
 
 
+def check_har_navigation(cli, origin, folder):
+    """Follow both relative redirects without sending any hop to the server."""
+    before=len(Page.visits)
+    chain=[("/har/in","/har/via"),("/har/via","done"),("/har/done",None)]
+    entries=[{"request":{"url":origin+src,"method":"GET","headers":[]},
+              "response":{"status":302 if loc else 200,
+                  "headers":[{"name":"Location","value":loc}] if loc else [{"name":"Content-Type","value":"text/html"}],
+                  "content":{"text":"<title>END!</title>" if not loc else ""}}}
+             for src,loc in chain]
+    (folder/"chain.har").write_text(json.dumps({"log":{"entries":entries}}))
+    result=cli("run-code",r"""async p=>{
+        const base=new URL(p.url()).origin
+        const q=await p.context().newPage()
+        try{
+            q.setDefaultTimeout(6000)
+            await q.routeFromHAR("chain.har",{url:"**/har/**"})
+            const res=await q.goto(base+"/har/in")
+            const out=[res.status(),res.url(),q.url(),await q.title(),await q.evaluate(()=>document.baseURI)]
+            await q.route("**/alias",r=>r.redirectNavigation(base+"/har/done"))
+            await q.goto(base+"/alias")
+            out.push(q.url(),await q.title())
+            return out
+        }finally{await q.close();await p.bringToFront()}
+    }""","--browser-root="+folder.name)["result"]
+    target=origin+"/har/done"
+    assert result==[200,target,target,"END!",target,target,"END!"],(result,Page.visits[before:])
+    assert not any(s.startswith("/har/") or s=="/alias" for s in Page.visits[before:]),Page.visits[before:]
+    print("HAR navigation chain and explicit document redirect passed.")
+
+
 def check_har_replay(cli, origin, tab, root):
     """Replay independent HTTP fixtures without sending a matching request to the origin."""
     folder=root/"har-input"
     folder.mkdir()
+    check_har_navigation(cli,origin,folder)
     def record(url, value, method="GET", post=None, headers=None, redirect=None):
         request={"url":origin+url,"method":method,"headers":headers or {}}
         if post is not None:
@@ -5549,6 +5580,7 @@ def check_channel_recordings(peer, folder, tab):
         return peer(*args, cwd=folder, **kwargs)
     guest("tab-select",tab)
     guest("goto","/first")
+    check_har_navigation(peer,guest("eval","location.origin")["result"],folder)
     check_har_recording(guest,tab,folder)
     check_har_update(guest,tab,folder)
     check_har_attachments(guest,tab,folder)

@@ -918,7 +918,7 @@ impl Page<'_> {
         }
         // A cross-site navigation may retire the current child session
         // before its reply. The tab owns the frame across renderer swaps.
-        let result = self
+        let mut result = self
             .browser
             .wire
             .call(&self.top, "Page.navigate", params)
@@ -926,7 +926,8 @@ impl Page<'_> {
         if let Some(error) = result["errorText"].as_str() {
             bail!("navigation failed: {error}");
         }
-        if let Some(loader) = result["loaderId"].as_str() {
+        if let Some(mut loader) = result["loaderId"].as_str().map(str::to_owned) {
+            let mut redirects = 0;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             tokio::time::timeout_at(
                 deadline,
@@ -934,6 +935,33 @@ impl Page<'_> {
                     let Some(t) = s.find(&self.top) else {
                         return Some(Err(anyhow::anyhow!("page closed during navigation")));
                     };
+                    // Follow only an explicit handoff from this frame's
+                    // loader. An unrelated navigation must still fail the
+                    // old wait, even if its URL happens to be identical.
+                    while s.engine.inspector()
+                        && let Some((_, event)) = s.history.iter().rev().find(|(_, event)| {
+                            event["sessionId"] == self.top
+                                && event["method"] == "Page.navigationRedirect"
+                                && event["params"]["loaderId"] == loader
+                        })
+                    {
+                        let params = &event["params"];
+                        if params["pending"] == true {
+                            return None;
+                        }
+                        let Some(next) = params["replacement"].as_str() else {
+                            return Some(Err(anyhow::anyhow!(
+                                "navigation redirect failed: {}",
+                                params["errorText"]
+                            )));
+                        };
+                        redirects += 1;
+                        if redirects > 20 {
+                            return Some(Err(anyhow::anyhow!("too many navigation redirects")));
+                        }
+                        loader = next.to_owned();
+                    }
+                    let loader = loader.as_str();
                     if let Some((_, event)) = s.history.iter().rev().find(|(_, event)| {
                         event["sessionId"] == self.top
                             && event["method"] == "Page.navigationFailed"
@@ -973,8 +1001,11 @@ impl Page<'_> {
             )
             .await
             .with_context(|| format!("navigation did not reach {until}"))???;
+            if redirects > 0 {
+                result["loaderId"] = json!(loader);
+            }
             if until == "networkidle" {
-                tokio::time::timeout_at(deadline, self.wait_network_idle(Some(loader)))
+                tokio::time::timeout_at(deadline, self.wait_network_idle(Some(&loader)))
                     .await
                     .context("navigation did not reach networkidle")??;
             }

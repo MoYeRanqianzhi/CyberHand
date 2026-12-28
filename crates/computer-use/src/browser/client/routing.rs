@@ -45,6 +45,7 @@ impl State {
     fn route_reply(&self, (_, method, p): Effect) -> Result<Effect> {
         let route = self.guid(text(&p, "requestId")?, "Route")?.to_owned();
         let (method, args) = match method {
+            "redirectNavigationRequest" => (method, json!({"url":text(&p,"url")?})),
             "Fetch.failRequest" => (
                 "abort",
                 json!({"errorCode":text(&p,"errorReason")?.to_ascii_lowercase()}),
@@ -85,6 +86,7 @@ impl State {
             request["postData"] = json!(String::from_utf8_lossy(&bytes));
         }
         let input = json!({"requestId":route.id,"networkId":req.id,"isFallback":true,
+            "restartNavigation":data["isNavigationRequest"]==true,
             "resourceType":if data["isNavigationRequest"]==true{json!("Document")}else{data["resourceType"].clone()},
             "request":request});
         let rules = self.policy(&page);

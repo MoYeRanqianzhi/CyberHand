@@ -378,6 +378,8 @@ async function __chRoute(fn,request,answer,predicate,owner) {
     const route={request:()=>request,continue:opts=>finish("continue",opts),
         fetch:opts=>{if(done)throw new Error("Route already handled");return owner.request.fetch(request,opts)},
         fulfill:opts=>finish("fulfill",opts),fallback:opts=>finish("fallback",opts),
+        redirectNavigation:url=>finish("redirect-navigation",{url:String(url)}),
+        _redirectNavigationRequest:url=>route.redirectNavigation(url),
         abort:(errorCode="failed")=>finish("abort",{errorCode})}
     try{
         if(predicate && !await predicate(new URL(request.url())))return await route.fallback()

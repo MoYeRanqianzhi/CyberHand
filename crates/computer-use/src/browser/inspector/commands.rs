@@ -328,6 +328,53 @@ impl Client {
         }
     }
 
+    async fn navigate(&self, sid: &str, p: &Value) -> Result<Value> {
+        let (id, raw) = self.page(sid, |page| {
+            let frame = p["frameId"].as_str().unwrap_or(&page.native);
+            Ok((frame.to_owned(), page.raw_frame(frame)?.to_owned()))
+        })?;
+        if self.firefox {
+            let mut options = json!({"url":p["url"],"frameId":raw});
+            if let Some(value) = p.get("referrer") {
+                options["referer"] = value.clone();
+            }
+            let data = self.render(sid, "Page.navigate", options).await?;
+            Ok(json!({"frameId":id,"loaderId":data["navigationId"]}))
+        } else {
+            let mut options = json!({"pageProxyId":sid,"url":p["url"]});
+            if let Some(value) = p.get("referrer") {
+                options["referrer"] = value.clone();
+            }
+            if p["frameId"].is_string() {
+                options["frameId"] = json!(raw)
+            }
+            let data = self.root("Playwright.navigate", options).await?;
+            Ok(json!({"frameId":id,"loaderId":data["loaderId"]}))
+        }
+    }
+
+    // A synthetic redirect is either not interceptable (Firefox) or
+    // interrupts the load (WebKit). Start a real navigation in the
+    // original frame. Mark the handoff before sending the command: a
+    // cancellation for the superseded loader can precede the new ID.
+    async fn redirect_navigation(&self, sid: &str, p: &Value) -> Result<Value> {
+        let loader = text(p, "loaderId")?;
+        let notify = |mut params: Value| {
+            params["loaderId"] = json!(loader);
+            self.state(|s| {
+                s.events
+                    .push_back(super::events::event(sid, "Page.navigationRedirect", params))
+            });
+        };
+        notify(json!({"pending":true}));
+        let result = self.navigate(sid, p).await;
+        notify(match &result {
+            Ok(data) => json!({"replacement":data["loaderId"]}),
+            Err(e) => json!({"errorText":e.to_string()}),
+        });
+        result
+    }
+
     pub(super) async fn command(&self, sid: &str, method: &str, p: &Value) -> Result<Value> {
         if sid.is_empty() {
             return self.command_root(method, p).await;
@@ -386,30 +433,8 @@ impl Client {
                 }
                 Ok(json!({"frameTree":tree}))
             }),
-            "Page.navigate" => {
-                let (id, raw) = self.page(sid, |page| {
-                    let frame = p["frameId"].as_str().unwrap_or(&page.native);
-                    Ok((frame.to_owned(), page.raw_frame(frame)?.to_owned()))
-                })?;
-                if ff {
-                    let mut options=json!({"url":p["url"],"frameId":raw});
-                    if let Some(value)=p.get("referrer"){
-                        options["referer"]=value.clone();
-                    }
-                    let data = self.render(sid, "Page.navigate", options).await?;
-                    Ok(json!({"frameId":id,"loaderId":data["navigationId"]}))
-                } else {
-                    let mut options = json!({"pageProxyId":sid,"url":p["url"]});
-                    if let Some(value)=p.get("referrer"){
-                        options["referrer"]=value.clone();
-                    }
-                    if p["frameId"].is_string() {
-                        options["frameId"] = json!(raw)
-                    }
-                    let data = self.root("Playwright.navigate", options).await?;
-                    Ok(json!({"frameId":id,"loaderId":data["loaderId"]}))
-                }
-            }
+            "Page.navigate" => self.navigate(sid, p).await,
+            "redirectNavigationRequest" => self.redirect_navigation(sid, p).await,
             "Page.goBack" | "Page.goForward" => {
                 let options = if ff { json!({"frameId":self.page(sid,|page|Ok(page.root.clone()))?}) } else { json!({}) };
                 self.render(sid, method, options).await

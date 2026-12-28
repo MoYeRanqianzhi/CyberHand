@@ -839,6 +839,8 @@ await ctx.close()
 
 `page.routeFromHAR` 只在指定页面拦截，`ctx.routeFromHAR` 对上下文生效。同一 URL 按方法、正文和匹配的请求头选择记录。默认中止未命中的请求，`notFound: "fallback"` 会让下一个路由或真实网络处理。Service Worker 已接管的请求可能不会进入路由。
 
+连接 Playwright 服务端回放 HAR 时，文档跳转先在归档内解析，再导航到最终地址。若设置了 `url` 过滤器，需覆盖最终地址。也可在路由回调中用 `await route.redirectNavigation(url)` 把文档导航到指定的 HTTP 或 HTTPS 地址。地址栏和相对链接的基准随之改变。子资源不能调用这个方法。
+
 用 `await page.routeFromHAR("shop.har", {update: true, url: u => u.pathname.startsWith("/api/")})` 更新归档。只有实际到达这条规则的请求才会录入，包括上一个处理器用 `fallback` 改写的请求和后续处理器返回的模拟响应。页面规则优先于上下文规则，同一范围内后注册的优先。录制和回放的 `url` 都接受通配符、正则或函数。
 
 更新默认使用 `updateMode: "minimal"` 和 `updateContent: "attach"`。需要诊断信息或单个 JSON 文件时可选 `"full"` 和 `"embed"`。等 `ctx.close()` 完成后再读取新文件。只有显式更新才允许替换已有的有效 HAR。发布前会重新检查原文件，发现内容已变化会报错。替换不会清理旧附件。

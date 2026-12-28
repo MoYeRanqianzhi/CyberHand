@@ -185,7 +185,8 @@ impl Page {
                 if self.network.inflight.len() >= 4096 {
                     self.network.inflight.clear()
                 }
-                let meta = json!({"requestId":id,"networkId":id,"resourceType":p["type"],"frameId":p["frameId"]});
+                let meta = json!({"requestId":id,"networkId":id,"resourceType":p["type"],"frameId":p["frameId"],
+                    "loaderId":p["loaderId"],"restartNavigation":p["type"]=="Document"});
                 self.network.inflight.insert(id, meta.clone());
                 if intercepted {
                     let mut pause = meta;

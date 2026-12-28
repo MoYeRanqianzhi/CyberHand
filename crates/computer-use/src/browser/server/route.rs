@@ -155,7 +155,7 @@ impl Channel {
                     "expected a navigation request"
                 );
                 opts["url"] = json!(text(p, "url")?);
-                "continue"
+                "redirect-navigation"
             }
             _ => bail!("unsupported route method {method}"),
         };

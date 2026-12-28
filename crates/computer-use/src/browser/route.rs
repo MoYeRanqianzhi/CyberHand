@@ -142,6 +142,10 @@ struct Archive {
     entries: BTreeMap<(String, String), Vec<Recorded>>,
     fallback: bool,
 }
+enum Replay<'a> {
+    Response(&'a Recorded),
+    Redirect(&'a str),
+}
 struct Recorded {
     body: Option<Vec<u8>>,
     headers: Vec<Value>,
@@ -281,7 +285,7 @@ impl Archive {
         }
         Ok(Self { entries, fallback })
     }
-    fn find(&self, p: &Value) -> Option<&Recorded> {
+    fn find(&self, p: &Value) -> Option<Replay<'_>> {
         let request = &p["request"];
         let mut key = (
             request["method"].as_str()?.to_owned(),
@@ -302,9 +306,11 @@ impl Archive {
             })
             .and_then(|(_, v)| v.as_str())
             .and_then(boundary);
-        // A subresource redirect may escape interception in the target
-        // browser. Resolve it inside the archive. Documents use the real
-        // redirect response so address, history and relative URLs change.
+        // CDP intercepts each document redirect. Other transports can
+        // skip interception after a synthetic 3xx. Resolve their chains
+        // here before restarting at the final document. Subresources
+        // always use the final response directly.
+        let mut navigation = None;
         for _ in 0..=20 {
             let best = self
                 .entries
@@ -321,10 +327,16 @@ impl Archive {
                     )
                 })?;
             let Some(target) = &best.redirect else {
-                return Some(best);
+                return Some(match navigation {
+                    Some(url) => Replay::Redirect(url),
+                    None => Replay::Response(best),
+                });
             };
             if p["resourceType"] == "Document" {
-                return Some(best);
+                if p["restartNavigation"] != true {
+                    return Some(Replay::Response(best));
+                }
+                navigation = Some(target.as_str());
             }
             let status = best.response.as_ref()?["responseCode"].as_u64()?;
             if (matches!(status, 301 | 302) && key.0 == "POST")
@@ -359,6 +371,32 @@ fn fulfilled(status: u64, fields: Vec<Value>, body: String) -> Value {
         .and_then(|s| s.canonical_reason())
         .unwrap_or("Unknown");
     json!({"responseCode":status,"responsePhrase":phrase,"responseHeaders":fields,"body":body})
+}
+
+// A URL override only changes the upstream server. A navigation
+// redirect must change the committed URL, history and document base.
+// The channel and inspector transports both restart the target frame.
+// Chromium CDP can follow the synthetic 303 and intercept its next GET.
+fn redirect_navigation(req: &Value, url: &str) -> (&'static str, Value) {
+    if req["restartNavigation"] == true {
+        let mut params = json!({"url":url,"frameId":req["frameId"],"loaderId":req["loaderId"]});
+        if let Some((_, referer)) = req["request"]["headers"].as_object().and_then(|headers| {
+            headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("referer"))
+        }) {
+            params["referrer"] = referer.clone();
+        }
+        return ("redirectNavigationRequest", params);
+    }
+    let headers = vec![
+        json!({"name":"Location","value":url}),
+        json!({"name":"Cache-Control","value":"no-store"}),
+    ];
+    (
+        "Fetch.fulfillRequest",
+        fulfilled(303, headers, String::new()),
+    )
 }
 
 fn abort(code: &Value) -> Result<&'static str> {
@@ -714,9 +752,13 @@ impl Rule {
 
     fn decision(&self, p: &Value) -> (&'static str, Value) {
         if let Some(archive) = &self.archive {
-            return match archive.find(p).and_then(|r| r.response.as_ref()) {
-                Some(response) => ("Fetch.fulfillRequest", response.clone()),
-                None => ("Fetch.failRequest", json!({"errorReason":"Failed"})),
+            return match archive.find(p) {
+                Some(Replay::Redirect(url)) => redirect_navigation(p, url),
+                Some(Replay::Response(Recorded {
+                    response: Some(response),
+                    ..
+                })) => ("Fetch.fulfillRequest", response.clone()),
+                _ => ("Fetch.failRequest", json!({"errorReason":"Failed"})),
             };
         }
         if let Some(reason) = self.reason {
@@ -914,6 +956,21 @@ impl Routes {
                 }
             }
             return Ok((network, self.dispatch(session, &item.request, before)));
+        }
+        if decision == "redirect-navigation" {
+            let req = &self.paused[at].request;
+            ensure!(
+                req["resourceType"] == "Document",
+                "expected a navigation request"
+            );
+            let target = origin(text(&p["options"], "url")?)?;
+            let (method, mut args) = redirect_navigation(req, target.as_str());
+            let item = self.paused.remove(at);
+            args["requestId"] = item.request["requestId"].clone();
+            return Ok((
+                item.request["networkId"].clone(),
+                Some((session.into(), method, args)),
+            ));
         }
         let mut options = p["options"].clone();
         ensure!(options.is_object(), "invalid route options");
