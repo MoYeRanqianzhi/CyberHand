@@ -503,6 +503,31 @@ impl Page<'_> {
         trace: Option<&super::trace::Action>,
     ) -> Result<Value> {
         let _input = uses_input(action).then(|| self.sequence()).transpose()?;
+        if action != "fill-form" {
+            return Box::pin(self.perform_one(action, p, trace)).await;
+        }
+        // Validate the entire form first and reserve input for the whole
+        // sequence. Poll one ordinary field at a time, without nesting
+        // two full page dispatchers on the native thread stack.
+        let fields = form_actions(p)?;
+        Box::pin(self.decorate(action, None, &Value::Null)).await?;
+        if let Some(trace) = trace {
+            Box::pin(trace.input(self.browser, None, &Value::Null)).await;
+        }
+        for (index, (action, mut field)) in fields.into_iter().enumerate() {
+            Box::pin(self.perform_one(action, &mut field, None))
+                .await
+                .with_context(|| format!("form field {index} failed"))?;
+        }
+        Ok(Value::Null)
+    }
+
+    async fn perform_one(
+        &self,
+        action: &str,
+        p: &mut Value,
+        trace: Option<&super::trace::Action>,
+    ) -> Result<Value> {
         let until = p["waitUntil"].as_str().unwrap_or("load");
         let has_target = p
             .get("target")
@@ -543,7 +568,6 @@ impl Page<'_> {
                 | "keydown"
                 | "keyup"
                 | "scroll"
-                | "fill-form"
         ) {
             Box::pin(self.decorate(action, None, &Value::Null)).await?;
         }
@@ -564,7 +588,6 @@ impl Page<'_> {
                     | "mousedown"
                     | "mouseup"
                     | "mousewheel"
-                    | "fill-form"
                     | "dispatch"
                     | "focus"
                     | "blur"
@@ -888,13 +911,6 @@ impl Page<'_> {
                     p,
                 )
                 .await?
-            }
-            "fill-form" => {
-                for (i, (action, mut field)) in form_actions(p)?.into_iter().enumerate() {
-                    Box::pin(self.perform(action, &mut field, None))
-                        .await
-                        .with_context(|| format!("form field {i} failed"))?;
-                }
             }
             "press" | "keydown" | "keyup" | "type" | "insert-text" => {
                 if has_target {
