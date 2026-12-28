@@ -32,6 +32,12 @@ pub struct AriaOptions {
     pub timeout: Option<u64>,
 }
 
+impl AriaOptions {
+    /// The same template language matches portable ARIA snapshots in
+    /// embedded JavaScript interpreters and on a browser connection.
+    pub const JAVASCRIPT_MATCHER: &str = include_str!("aria_template.js");
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Reference {
     pub frame: String,
@@ -271,7 +277,71 @@ fn scalar(text: &str) -> String {
 }
 
 pub(super) fn render(tree: &Value) -> String {
+    render_tree(tree, false)
+}
+
+// Snapshot suggestions can generalize counters, timestamps, UUIDs and
+// amounts. Escape the rest as literal JavaScript regex text. In
+// particular, punctuation in an accessible name cannot form a pattern.
+fn dynamic(text: &str) -> Option<String> {
+    use std::sync::LazyLock;
+    static TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i-u:\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b)|",
+            r"(?-u:\b[0-9]+(?:[.,][0-9]+)*(?:[bkmBKM]+|[hmsp]+)\b)|",
+            r"(?-u:\b(?:[0-9]+,[0-9]+|[0-9]{2,}\.[0-9]+|[0-9]+\.[0-9]{2,}|[0-9]{2,})\b)"
+        ))
+        .expect("snapshot tokens")
+    });
+    let mut pattern = String::from("/");
+    let mut end = 0;
+    let escape = |s: &str, pattern: &mut String| {
+        for c in s.chars() {
+            if r"\^$.*+?()[]{}|/".contains(c) {
+                pattern.push('\\')
+            }
+            pattern.push(c)
+        }
+    };
+    for token in TOKENS.find_iter(text) {
+        escape(&text[end..token.start()], &mut pattern);
+        end = token.end();
+        let word = token.as_str();
+        let kind = if word.contains('-') {
+            r"[0-9a-fA-F-]+"
+        } else if word.ends_with(['b', 'k', 'm', 'B', 'K', 'M']) {
+            r"[\d,.]+[bkmBKM]+"
+        } else if word.ends_with(['h', 's', 'p']) {
+            if word.contains(['.', ',']) {
+                r"[\d,.]+[hmsp]+"
+            } else {
+                r"\d+[hmsp]+"
+            }
+        } else if word.contains('.') {
+            r"\d+\.\d+"
+        } else if word.contains(',') {
+            r"\d+,\d+"
+        } else {
+            r"\d+"
+        };
+        pattern.push_str(kind);
+    }
+    if end == 0 {
+        return None;
+    }
+    escape(&text[end..], &mut pattern);
+    pattern.push('/');
+    Some(pattern)
+}
+
+pub(super) fn suggestion(tree: &Value) -> String {
+    render_tree(tree, true)
+}
+
+fn render_tree(tree: &Value, suggest: bool) -> String {
     let mut lines = Vec::new();
+    let suggested = |s: &str| if suggest { dynamic(s) } else { None };
+    let content = |s: &str| suggested(s).unwrap_or_else(|| scalar(s));
     let mut stack = vec![(tree, 0)];
     while let Some((node, depth)) = stack.pop() {
         if let Some(items) = node.as_array() {
@@ -281,7 +351,7 @@ pub(super) fn render(tree: &Value) -> String {
         let mut key = node["role"].as_str().unwrap_or("text").to_string();
         if let Some(name) = node["name"].as_str() {
             key.push(' ');
-            key.push_str(&json!(name).to_string());
+            key.push_str(&suggested(name).unwrap_or_else(|| json!(name).to_string()));
         }
         for flag in [
             "checked", "disabled", "expanded", "active", "invalid", "level", "pressed", "required",
@@ -317,14 +387,14 @@ pub(super) fn render(tree: &Value) -> String {
                 }
             }
             if let Some(s) = text {
-                lines.push(format!("{pad}  - text: {}", scalar(s)))
+                lines.push(format!("{pad}  - text: {}", content(s)))
             }
             if let Some(children) = node.get("children") {
                 stack.push((children, depth + 1))
             }
         } else {
             if let Some(s) = text {
-                line.push_str(&format!(": {}", scalar(s)))
+                line.push_str(&format!(": {}", content(s)))
             }
             lines.push(line);
         }

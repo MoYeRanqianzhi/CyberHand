@@ -1,4 +1,5 @@
-// Parse the ARIA list dialect once per assertion, independent of retries.
+// Compile the ARIA list dialect into a predicate shared by the local
+// interpreter and the browser channel's renderer-side assertions.
 // Template text never enters a JavaScript program or a browser selector.
 function __chAriaTemplate(source,mode="contain"){
     if(typeof source!=="string")throw new TypeError("Expected an ARIA snapshot template")

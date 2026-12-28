@@ -343,6 +343,13 @@ impl<'a> Page<'a> {
     /// Resolve a frame ID through its complete path in this tab. Offsets
     /// use the content edge of the owner rather than its outer border.
     pub async fn frame_by_id(&self, id: &str) -> Result<Page<'a>> {
+        Ok(self.frame_with_visibility(id).await?.0)
+    }
+
+    // An element can have a layout box inside a hidden frame. Observe
+    // each owner in its own parent world while computing the offsets.
+    pub(super) async fn frame_with_visibility(&self, id: &str) -> Result<(Page<'a>, bool)> {
+        let mut visible = true;
         let frames = self.frames();
         let top = &frames.first().context("no main frame")?.id;
         let mut path = Vec::new();
@@ -379,9 +386,10 @@ impl<'a> Page<'a> {
                 .await?;
             let point=super::value(page.call("Runtime.callFunctionOn",json!({
                 "objectId":text(&owner["object"],"objectId")?,"returnByValue":true,
-                "functionDeclaration":"function(){const r=this.getBoundingClientRect(),s=getComputedStyle(this);return r.width&&r.height?[r.left+this.clientLeft+parseFloat(s.paddingLeft),r.top+this.clientTop+parseFloat(s.paddingTop)]:[0,0]}"
+                "functionDeclaration":"function(){const r=this.getBoundingClientRect(),s=getComputedStyle(this);return r.width&&r.height?[r.left+this.clientLeft+parseFloat(s.paddingLeft),r.top+this.clientTop+parseFloat(s.paddingTop),s.visibility==='visible']:[0,0,false]}"
             })).await?)?;
             drop(group);
+            visible &= point[2] == true;
             page.offset[0] += point[0].as_f64().context("invalid iframe position")?;
             page.offset[1] += point[1].as_f64().context("invalid iframe position")?;
             if let Some((sid, target)) = self.browser.wire.state(|s| {
@@ -395,6 +403,6 @@ impl<'a> Page<'a> {
             }
             page.frame = Some(key.clone());
         }
-        Ok(page)
+        Ok((page, visible))
     }
 }

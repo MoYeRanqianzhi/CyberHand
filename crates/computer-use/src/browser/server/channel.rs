@@ -13,6 +13,7 @@ use futures_util::{
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{sync::watch, time::timeout};
@@ -60,6 +61,13 @@ struct Done {
     result: Result<Outcome>,
 }
 type Pending = FuturesUnordered<BoxFuture<'static, Done>>;
+
+// Cancellation carries the client's reason separately from the wakeup
+// so a waiting assertion can keep its most recent observation.
+struct Active {
+    handle: AbortHandle,
+    reason: Arc<OnceLock<String>>,
+}
 
 impl Channel {
     pub async fn serve(
@@ -144,7 +152,7 @@ impl Channel {
     ) -> Result<()> {
         let wire = self.browser.wire.clone();
         self.revoke(&visible.borrow_and_update());
-        let mut active: HashMap<Value, AbortHandle> = HashMap::new();
+        let mut active: HashMap<Value, Active> = HashMap::new();
         let mut pending = Pending::new();
         loop {
             self.events().await?;
@@ -175,8 +183,11 @@ impl Channel {
                     let method=text(&request,"method")?;
                     if method=="__waitInfo__"{continue}
                     if method=="__abort__"{
-                        if let Some(handle)=active.get(&request["params"]["id"]){
-                            handle.abort()
+                        if let Some(job)=active.get(&request["params"]["id"]){
+                            if let Some(reason)=request["params"]["reason"].as_str(){
+                                let _=job.reason.set(reason.chars().take(1024).collect());
+                            }
+                            job.handle.abort()
                         }
                         continue
                     }
@@ -197,13 +208,18 @@ impl Channel {
                     match Box::pin(self.request(guid,method,&params)).await {
                         Ok(Command::Reply(value))=>self.reply(id,Ok(value)),
                         Err(error)=>self.reply(id,Err(error)),
-                        Ok(Command::Work(work))=>{
+                        Ok(command)=>{
                             let (handle,registration)=AbortHandle::new_pair();
-                            active.insert(id.clone(),handle);
+                            let reason=Arc::new(OnceLock::new());
+                            active.insert(id.clone(),Active{handle,reason:reason.clone()});
                             let guid=guid.to_owned();
                             let method=method.to_owned();
                             pending.push(Box::pin(async move{
-                                let result=Abortable::new(work,registration).await.unwrap_or_else(|_|Err(anyhow::anyhow!("operation aborted")));
+                                let result=match command{
+                                    Command::Work(work)=>Abortable::new(work,registration).await.unwrap_or_else(|_|Err(anyhow::anyhow!("operation aborted"))),
+                                    Command::Expect(check)=>Box::pin(check.run(registration,&reason)).await.map(Outcome::Value),
+                                    Command::Reply(_)=>unreachable!(),
+                                };
                                 Done{id,guid,method,result}
                             }));
                         }
@@ -226,6 +242,12 @@ impl Channel {
         .await?
     }
     fn reply(&mut self, id: Value, result: Result<Value>) {
+        if let Err(error) = &result
+            && let Some(failure) = error.downcast_ref::<super::expect::Failure>()
+        {
+            self.outgoing.push(failure.reply(id));
+            return;
+        }
         self.outgoing.push(match result {
             // A void write/close has no result field. The official
             // WritableStream forwards a truthy value as a stream error.
@@ -548,6 +570,7 @@ impl Channel {
             ("Browser", "newContext" | "newContextForReuse") => {
                 Box::pin(self.new_context(guid, params)).await?
             }
+            ("Frame", "expect") => return super::expect::prepare(self, &object, params),
             ("Playwright", "newRequest") => self.new_request(guid, params)?,
             ("APIRequestContext", _) => return self.api_command(guid, &object, method, params),
             ("Artifact", _) => return self.artifact_command(&object, method),
@@ -694,6 +717,7 @@ impl Channel {
             return Ok(result);
         }
         Ok(match method {
+            "expect" if object.kind == "Frame" => Value::Null,
             "write" | "close" if object.kind == "WritableStream" => Value::Null,
             "read" if object.kind == "Stream" => result,
             "goto" | "reload" | "goBack" | "goForward" | "response" => {
@@ -796,6 +820,7 @@ pub(super) enum Outcome {
 pub(super) enum Command {
     Reply(Value),
     Work(BoxFuture<'static, Result<Outcome>>),
+    Expect(Box<super::expect::Check>),
 }
 
 impl Command {

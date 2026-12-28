@@ -7,6 +7,7 @@ mod artifact;
 mod binding;
 mod channel;
 mod events;
+pub(super) mod expect;
 mod network;
 mod operations;
 mod route;

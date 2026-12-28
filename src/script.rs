@@ -24,6 +24,7 @@ const SUITE: &str = concat!(
 );
 const SUITE_PRELUDE: &str = "const __chTestAPI=__chSuite({browser,request,chromium,firefox,webkit,expect,selectors,devices,errors});const {test,mergeTests,mergeExpects,defineConfig}=__chTestAPI;";
 const LOCATOR_TEXT: &str = cyberhand_computer_use::browser::Locator::JAVASCRIPT_FORMATTER;
+const ARIA_MATCHER: &str = cyberhand_computer_use::browser::AriaOptions::JAVASCRIPT_MATCHER;
 const BROWSER: &str = concat!(
     include_str!("browser/api.js"),
     "\n",
@@ -32,8 +33,6 @@ const BROWSER: &str = concat!(
     include_str!("browser/debug.js"),
     "\n",
     include_str!("browser/expect.js"),
-    "\n",
-    include_str!("browser/aria.js"),
     "\n",
     include_str!("browser/snapshots.js"),
     "\n",
@@ -460,6 +459,8 @@ impl Script {
             code.push_str(BROWSER);
             code.push('\n');
             code.push_str(LOCATOR_TEXT);
+            code.push('\n');
+            code.push_str(ARIA_MATCHER);
             if testing {
                 code.push('\n');
                 code.push_str(SUITE);
@@ -481,6 +482,7 @@ impl Script {
                         + WORKFLOW.len()
                         + BROWSER.len()
                         + LOCATOR_TEXT.len()
+                        + ARIA_MATCHER.len()+1
                         + PRELUDE.len()
                         + if testing {SUITE_PRELUDE.len()+SUITE.len()+128} else {32},
                 ),

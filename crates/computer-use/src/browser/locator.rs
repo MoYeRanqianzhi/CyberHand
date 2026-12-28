@@ -291,13 +291,20 @@ impl<'b> Page<'b> {
     }
 
     pub(super) async fn frame_from_node(&self, description: &Value) -> Result<Page<'b>> {
+        Ok(self.frame_owner_visibility(description).await?.0)
+    }
+
+    pub(super) async fn frame_owner_visibility(
+        &self,
+        description: &Value,
+    ) -> Result<(Page<'b>, bool)> {
         let id = description["frameId"]
             .as_str()
             .context("locator does not belong to an iframe")?;
         if !self.frames().iter().any(|f| f.id == id) {
             self.refresh_tree().await?;
         }
-        self.frame_by_id(id).await
+        self.frame_with_visibility(id).await
     }
 
     pub(super) async fn resolve(
@@ -307,7 +314,10 @@ impl<'b> Page<'b> {
         options: &Value,
     ) -> Result<Value> {
         let mut steps = locator.0.clone();
-        let mut main = false;
+        // JS properties and handles belong to the page world. Ordinary
+        // assertions use the same isolated query as locator operations.
+        let channel = operation == "channel-expect";
+        let mut main = channel && options["expression"] == "to.have.property";
         let mut references = vec![];
         let group = Group {
             page: self,
@@ -410,13 +420,28 @@ impl<'b> Page<'b> {
             }
         }
         args[0] = json!({"value":steps});
+        if channel {
+            for handle in options["handles"].as_array().into_iter().flatten() {
+                ensure!(main, "expected handles require a page-world property");
+                args.push(
+                    self.remote(handle.as_str().context("expected handle ID")?)
+                        .await?
+                        .argument,
+                )
+            }
+        }
+        let declaration = if channel {
+            super::server::expect::QUERY
+        } else {
+            QUERY
+        };
         let remote = matches!(operation, "node" | "nodes" | "file-input");
         // WebKit denies focus in a cross-origin frame without a gesture
         // in that frame. Grant it to the focus operation only. Merely
         // looking up an element must not activate its document.
         let gesture = matches!(operation, "focus" | "focus-input" | "fill" | "select-text");
         let response=self.call("Runtime.callFunctionOn",json!({
-            "executionContextId":world, "functionDeclaration":QUERY,
+            "executionContextId":world, "functionDeclaration":declaration,
             "arguments":args, "awaitPromise":true, "returnByValue":!remote, "objectGroup":group.name,
             "userGesture":gesture
         })).await?;

@@ -283,7 +283,7 @@ fn locator_action(method: &str, p: &Value, out: &mut Value) -> Result<&'static s
     })
 }
 
-fn argument(peer: &Channel, source: &Object, p: &Value, out: &mut Value) -> Result<()> {
+pub(super) fn argument(peer: &Channel, source: &Object, p: &Value, out: &mut Value) -> Result<()> {
     let mut handles = Vec::new();
     for reference in p["handles"]
         .as_array()

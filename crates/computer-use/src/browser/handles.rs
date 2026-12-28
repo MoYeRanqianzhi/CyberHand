@@ -16,7 +16,7 @@ use uuid::Uuid;
 pub(super) struct Remote {
     run: Uuid,
     world: i64,
-    argument: Value,
+    pub argument: Value,
     pub backend: Option<u64>,
 }
 
