@@ -46,19 +46,35 @@ impl Offscreen {
         }
     }
 
+    #[cfg(test)]
     pub fn draw(&mut self, renderer: &Renderer, frame: &Frame) -> Result<&mut [u8]> {
+        self.draw_rows(renderer, frame, None)
+    }
+
+    pub fn draw_rows(
+        &mut self,
+        renderer: &Renderer,
+        frame: &Frame,
+        rows: Option<[u32; 2]>,
+    ) -> Result<&mut [u8]> {
         // Submit the render and its copy together. Only one frame is in
         // flight, so slow software devices cannot accumulate pending work.
-        let encoder = renderer.encode(&self.target, frame);
+        let encoder = renderer.encode(&self.target, frame, rows);
         // A shrinking X11 picker keeps its original allocation. Copy,
         // map and send only the rows that the window can actually show.
         // Offscreen tests of live composition also inspect the unused
         // tail of the swap chain, including the second coverage strip.
         let mut extent = self.target.size();
-        if frame.popup() && !frame.live() {
-            extent.height = renderer.ink_size.height;
+        let mut top = 0;
+        if !frame.live() {
+            if let Some([start, end]) = rows {
+                top = start;
+                extent.height = end - start;
+            } else if frame.popup() {
+                extent.height = renderer.ink_size.height;
+            }
         }
-        self.read(renderer, encoder, extent)
+        self.read(renderer, encoder, extent, top)
     }
 
     #[cfg(test)]
@@ -75,7 +91,7 @@ impl Offscreen {
             .gpu
             .device
             .create_command_encoder(&Default::default());
-        self.read(editor, encoder, self.target.size())
+        self.read(editor, encoder, self.target.size(), 0)
     }
 
     fn read(
@@ -83,9 +99,12 @@ impl Offscreen {
         renderer: &Renderer,
         mut encoder: CommandEncoder,
         extent: Extent3d,
+        top: u32,
     ) -> Result<&mut [u8]> {
+        let mut source = self.target.as_image_copy();
+        source.origin.y = top;
         encoder.copy_texture_to_buffer(
-            self.target.as_image_copy(),
+            source,
             TexelCopyBufferInfo {
                 buffer: &self.staging,
                 layout: TexelCopyBufferLayout {

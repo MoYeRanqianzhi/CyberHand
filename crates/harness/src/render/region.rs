@@ -31,6 +31,17 @@ impl InputRegion {
         self.outline = Outline::default();
     }
 
+    // Only a bounding shape clips *output*. A composited X11 client
+    // with just an input shape can show a shadow beyond these rows.
+    // Inline Wayland canvases have no InputRegion at all.
+    pub fn visible_rows(&self) -> Option<[u32; 2]> {
+        #[cfg(target_os = "linux")]
+        if !self.display.clips(self.outline.popup) {
+            return None;
+        }
+        self.outline.visible_rows()
+    }
+
     pub fn update(&mut self, frame: &Frame) -> Result<()> {
         let Some(bands) = self.outline.update(self.size, frame) else {
             return Ok(());
@@ -63,6 +74,19 @@ struct Outline {
 }
 
 impl Outline {
+    // Bands are sorted by y and half-open. Using the installed shape
+    // automatically includes raised and rotated attachments, even at
+    // fractional DPI. Keep the full popup pass for its separate header,
+    // scrollbar and possible live ink plane.
+    fn visible_rows(&self) -> Option<[u32; 2]> {
+        if self.popup {
+            return None;
+        }
+        let top = self.bands.first()?[1];
+        let bottom = self.bands.last()?[3];
+        Some([top as u32, bottom as u32])
+    }
+
     fn update(&mut self, size: PhysicalSize<u32>, frame: &Frame) -> Option<&[Band]> {
         let scale = frame.scale;
         let popup = frame.popup();
@@ -139,6 +163,13 @@ impl Outline {
         self.bands = bands;
         Some(&self.bands)
     }
+}
+
+#[cfg(test)]
+pub(super) fn editor_rows(size: PhysicalSize<u32>, frame: &Frame) -> [u32; 2] {
+    let mut outline = Outline::default();
+    outline.update(size, frame);
+    outline.visible_rows().unwrap()
 }
 
 #[cfg(windows)]

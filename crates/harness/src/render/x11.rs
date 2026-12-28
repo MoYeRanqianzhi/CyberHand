@@ -100,12 +100,16 @@ impl Display {
         Ok(())
     }
 
-    pub fn shape(&self, window: &Window, popup: bool, bands: &[Band]) -> Result<()> {
+    pub fn clips(&self, popup: bool) -> bool {
         // Reparenting window managers can keep a rectangular frame above
         // the desktop even when its client has an empty input margin. They
         // mirror the client's bounding shape. Override-redirect popups and
         // unmanaged composited windows can keep their full painted shadows.
-        let kind = if !self.alpha || (self.managed && !popup) {
+        !self.alpha || (self.managed && !popup)
+    }
+
+    pub fn shape(&self, window: &Window, popup: bool, bands: &[Band]) -> Result<()> {
+        let kind = if self.clips(popup) {
             SK::BOUNDING
         } else {
             SK::INPUT
@@ -188,8 +192,16 @@ impl ArgbWindow {
         Ok((size.width.try_into()?, band, layer))
     }
 
-    pub fn draw(&mut self, renderer: &Renderer, frame: &Frame) -> Result<()> {
-        let pixels = self.layer.draw(renderer, frame)?;
+    pub fn draw(
+        &mut self,
+        renderer: &Renderer,
+        frame: &Frame,
+        rows: Option<[u32; 2]>,
+    ) -> Result<()> {
+        // An expose can require every visible pixel again. Send the
+        // complete shape, including cards, at its actual client offset.
+        let top = rows.map_or(0, |bounds| bounds[0] as usize);
+        let pixels = self.layer.draw_rows(renderer, frame, rows)?;
         let row = usize::from(self.width) * 4;
         for (i, bytes) in pixels.chunks(self.band * row).enumerate() {
             self.conn.put_image(
@@ -199,7 +211,7 @@ impl ArgbWindow {
                 self.width,
                 (bytes.len() / row) as u16,
                 0,
-                (i * self.band) as i16,
+                (top + i * self.band) as i16,
                 0,
                 32,
                 bytes,

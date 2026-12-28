@@ -541,6 +541,15 @@ impl Canvas {
     }
 
     fn present(&mut self, state: &Frame, panel: Option<&crate::tooltip::Popup>) -> Result<bool> {
+        // A full-screen snip uses no glass shape. For an editor, the
+        // native window region already excludes the transparent margins.
+        let rows = if state.info[0] == 0. {
+            self.input
+                .as_ref()
+                .and_then(region::InputRegion::visible_rows)
+        } else {
+            None
+        };
         let (surface, config) = match &mut self.presentation {
             #[cfg(target_os = "linux")]
             Presentation::Inline(_) => return Ok(false),
@@ -560,7 +569,7 @@ impl Canvas {
             }
             #[cfg(target_os = "linux")]
             Presentation::X11(window) => {
-                window.draw(&self.renderer, state)?;
+                window.draw(&self.renderer, state, rows)?;
                 return Ok(true);
             }
         };
@@ -589,7 +598,7 @@ impl Canvas {
                 layer,
             );
         } else {
-            let encoder = self.renderer.encode(&frame.texture, state);
+            let encoder = self.renderer.encode(&frame.texture, state, rows);
             self.renderer.gpu.queue.submit([encoder.finish()]);
         }
         frame.present();
@@ -1244,10 +1253,10 @@ impl Renderer {
         let x = (target.width() - w) / 2;
         let layer = layer.filter(|_| w == size.width);
         if let Some((surface, false)) = layer {
-            let paint = menu.encode(surface, popup);
+            let paint = menu.encode(surface, popup, None);
             queue.submit([paint.finish()]);
         }
-        let mut editor = self.encode_area(target, state, [0, 0, target.width(), h]);
+        let mut editor = self.encode_area(target, state, [0, 0, target.width(), h], None);
         if let Some((surface, _)) = layer {
             let mut dest = target.as_image_copy();
             dest.origin = Origin3d { x, y: h, z: 0 };
@@ -1263,18 +1272,18 @@ impl Renderer {
             queue.submit([editor.finish()]);
         } else {
             queue.submit([editor.finish()]);
-            let paint = menu.encode_area(target, popup, [x, h, w, size.height]);
+            let paint = menu.encode_area(target, popup, [x, h, w, size.height], None);
             queue.submit([paint.finish()]);
         }
     }
 
-    fn encode(&self, target: &Texture, f: &Frame) -> CommandEncoder {
+    fn encode(&self, target: &Texture, f: &Frame, rows: Option<[u32; 2]>) -> CommandEncoder {
         let total = if f.popup() {
             self.ink_size.height * if f.live() { 2 } else { 1 }
         } else {
             target.height()
         };
-        self.encode_area(target, f, [0, 0, target.width(), total])
+        self.encode_area(target, f, [0, 0, target.width(), total], rows)
     }
 
     fn encode_area(
@@ -1282,6 +1291,7 @@ impl Renderer {
         target: &Texture,
         f: &Frame,
         [x, y, width, total]: [u32; 4],
+        rows: Option<[u32; 2]>,
     ) -> CommandEncoder {
         let height = total - if f.live() { self.ink_size.height } else { 0 };
         let popup = f.popup();
@@ -1377,13 +1387,27 @@ impl Renderer {
                 pass.set_viewport(x as f32, y as f32, width as f32, total as f32, 0., 1.);
                 pass.set_scissor_rect(x, y, width, total);
             }
+            // Keep the viewport and fragment coordinates unchanged.
+            // Scissoring only the installed rows avoids shading both
+            // transparent margins. The live contrast strip is addressed
+            // separately and must always cover the entire text plane.
+            if let Some([top, bottom]) = rows {
+                debug_assert!(top < bottom && bottom <= height);
+                if f.live() {
+                    pass.set_scissor_rect(x, y + height, width, total - height);
+                    pass.draw(0..3, 0..1);
+                }
+                pass.set_scissor_rect(x, y + top, width, bottom - top);
+            }
             pass.draw(0..3, 0..1);
             if items > 0 {
                 // The live swap chain has an extra glyph strip below
                 // the desktop. Project card quads into just the visible
                 // window or their upper edges clip at fractional DPI.
                 pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0., 1.);
-                pass.set_scissor_rect(x, y, width, height);
+                if rows.is_none() {
+                    pass.set_scissor_rect(x, y, width, height);
+                }
                 pass.draw(0..6, 1..items + 1);
             }
         }

@@ -83,6 +83,76 @@ fn partial_editor_writes_match_fresh_rasters_after_backspace_and_batched_edits()
 
 #[test]
 #[ignore = "requires a GPU adapter"]
+fn editor_scissor_preserves_visible_rows_attachments_and_live_coverage() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = instance();
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Bgra8Unorm;
+    let gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    let bg = Backdrop {
+        width: 2,
+        height: 1,
+        rgba: vec![0, 0, 0, 255, 255, 255, 255, 255],
+    };
+    for scale in [1., 1.25, 1.5, 2.] {
+        let size = PhysicalSize::new((WIDTH * scale) as u32, (HEIGHT * scale) as u32);
+        let mut line = Line::new(size.width, scale);
+        let mut draft = Input::default();
+        draft.replace("/new");
+        let mut frame = Frame {
+            scale,
+            blink: 1.,
+            ..Default::default()
+        };
+        for attached in [false, true] {
+            if attached {
+                draft.attach("note.txt".into());
+                draft.attach("frame.png".into());
+            }
+            line.layout(&draft, &mut frame);
+            if attached {
+                frame.hovered = Some(frame.cards[0].id);
+                frame.cards[0].lift = 0.42;
+            }
+            let renderer = Renderer::new(gpu.clone(), &line, &bg);
+            let [top, bottom] = region::editor_rows(size, &frame);
+            if attached {
+                assert!(bottom > (92. * scale) as u32);
+            } else {
+                assert_eq!(bottom - top, size.height / 2);
+            }
+            for blend in [
+                DesktopBlend::Alpha,
+                DesktopBlend::Live,
+                #[cfg(target_os = "linux")]
+                DesktopBlend::Shaped,
+            ] {
+                frame.blend = blend;
+                let h = size.height + if frame.live() { line.height } else { 0 };
+                let mut target = offscreen::Offscreen::new(&gpu.device, size.width, h, format);
+                let full = target.draw(&renderer, &frame)?.to_vec();
+                let pixels = target.draw_rows(&renderer, &frame, Some([top, bottom]))?;
+                let row = |y: u32| (size.width * y * 4) as usize;
+                let visible = row(top)..row(bottom);
+                if frame.live() {
+                    // A second scissor paints the entire mask, even on
+                    // editor frames with no visible change to the text.
+                    assert!(pixels[visible.clone()] == full[visible]);
+                    assert!(pixels[row(size.height)..] == full[row(size.height)..]);
+                    assert!(pixels[..row(top)].iter().all(|b| *b == 0));
+                } else {
+                    // Only these rows cross the software X11 connection.
+                    assert!(pixels == &full[visible]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
 fn filtered_live_menu_matches_new_material_and_ink_at_every_height() -> Result<()> {
     #[cfg(target_os = "linux")]
     let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
