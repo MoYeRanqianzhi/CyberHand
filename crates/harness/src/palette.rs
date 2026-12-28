@@ -1095,6 +1095,66 @@ mod tests {
     use super::*;
     use crate::input::Input;
 
+    /// Separate local matching, CPU rasterization and cursor-only edits
+    /// from the native window measurements in tests. Keep the same open
+    /// picker across backspaces, with no wall-clock assertions in CI.
+    #[test]
+    #[ignore = "release measurement, run with --ignored --nocapture"]
+    fn measure_command_edits() {
+        use std::hint::black_box;
+        let scale = 1.5;
+        let mut line = Line::new(936, scale);
+        let mut frame = crate::render::Frame {
+            scale,
+            ..Default::default()
+        };
+        let controls = Controls::default();
+        let mut panel = Panel::default();
+        let samples = if cfg!(debug_assertions) { 2 } else { 200 };
+        let report = |label: &str, mut times: Vec<Duration>| {
+            times.sort_unstable();
+            let us = |p: usize| times[(times.len() * p).div_ceil(100) - 1].as_secs_f64() * 1e6;
+            println!(
+                "{label} n={} p50={:.2} us p95={:.2} us",
+                times.len(),
+                us(50),
+                us(95)
+            );
+        };
+        let mut queries = vec![];
+        let mut masks = vec![];
+        for i in 0..=samples {
+            for query in ["", "n", "ne", "new", "ne", "n"] {
+                let start = Instant::now();
+                panel.filter(Panel::query(&controls, Task::Idle, black_box(query)));
+                let matched = start.elapsed();
+                let start = Instant::now();
+                black_box(panel.contents(&mut line, scale, 470.));
+                if i != 0 {
+                    masks.push(start.elapsed());
+                    queries.push(matched);
+                }
+            }
+        }
+        report("match", queries);
+        report("picker mask", masks);
+
+        // The caret stays inside a single viewport. Moving it or editing
+        // a separate command above this draft must not repaint the text.
+        let mut draft = Input::default();
+        draft.replace(&"abcdefgh".repeat(2048));
+        line.layout(&draft, &mut frame);
+        let mut cursor = vec![];
+        for i in 0..samples {
+            draft.place(draft.value().len() - i % 8, false);
+            let start = Instant::now();
+            line.layout(&draft, &mut frame);
+            black_box((&line.mask, &frame));
+            cursor.push(start.elapsed());
+        }
+        report("16 KiB draft caret", cursor);
+    }
+
     #[test]
     fn duplex_requires_exact_consent_and_a_shared_speech_profile() -> Result<()> {
         let home = tempfile::tempdir()?;
