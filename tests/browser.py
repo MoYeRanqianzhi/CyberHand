@@ -2901,8 +2901,49 @@ def check_screenshots(cli, root, engine):
     print("CSS and device scales, finite and infinite animations, style files and artifact publishing passed.")
 
 
+def check_image_expectations(cli,root,folder):
+    """Use explicit bytes for an in-memory comparison. File baselines stay with the host."""
+    (root/folder).mkdir()
+    (root/folder/"reset.css").write_text("button { background: red !important }")
+    receipt=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage()
+        try{
+            await p.setContent('<button style="background:red; border:none;width:80px;height:40px"></button><iframe srcdoc="<i style=display:block;background:green;width:50px;height:42px></i>"></iframe>')
+            const x=p.locator("button")
+            // The first Windows WebKit capture can consume five seconds,
+            // even against an independent official server.
+            const opts={timeout:10000}
+            const first=await x.expectScreenshot(opts)
+            if(!first.passed||!first.actual)throw Error(JSON.stringify(first))
+            const expected=first.actual
+            const same=await x.expectScreenshot({...opts,expected})
+            const nested=p.frameLocator("iframe").locator("i")
+            const layer=await nested.expectScreenshot({...opts,mask:[nested]})
+            await x.evaluate(el=>el.style.background="blue")
+            const different=await x.expectScreenshot({...opts,expected})
+            const negative=await x.expectScreenshot({...opts,expected,isNot:true})
+            const restyled=await x.expectScreenshot({...opts,expected,stylePath:"reset.css"})
+            const full=await p.expectScreenshot({...opts,fullPage:true,mask:[x,nested]})
+            const png=bytes=>bytes instanceof Uint8Array && bytes[0]===137 && bytes[1]===80
+            const problems=[]
+            try{await expect(x).toHaveScreenshot("local.png",opts)}catch(e){problems.push(e.message)}
+            await expect(x).toHaveScreenshot("local.png",opts)
+            try{await x.expectScreenshot({expected:"local.png"})}catch(e){problems.push(e.message)}
+            return [png(expected),same.passed,png(layer.actual),different.passed,
+                png(different.actual),png(different.diff),different.message,different.log.length,
+                negative.passed,restyled.passed,png(full.actual),problems]
+        }finally{await p.close();await page.bringToFront()}
+    }""","--browser-root="+folder)["result"]
+    assert receipt[:6]==[True,True,True,False,True,True] and receipt[6] and receipt[7]>0,receipt
+    assert receipt[8:11]==[True,True,True] and len(receipt[-1])==2,receipt
+    assert "was missing" in receipt[-1][0] and "bytes" in receipt[-1][1],receipt
+    assert (root/folder/"local.png").read_bytes().startswith(b"\x89PNG")
+    print("In-memory comparison, local baseline, nested masks and styles passed.")
+
+
 def check_file_assertions(cli, root):
     """Compare actual output in the approved root and preserve prior files on every failure."""
+    check_image_expectations(cli, root, "native-shots")
     folder=root/"snapshots"
     folder.mkdir()
     (folder/"abc.txt").write_text("abc")
@@ -5765,6 +5806,7 @@ def check_clients(cli,root,origin,config):
         check_channel_locators(peer)
         check_web_assertions(peer)
         check_channel_assertions(peer)
+        check_image_expectations(peer,root,"ch-shots")
         check_selector_engines(peer,root)
         check_channel_inputs(peer,second["tab"],origin)
         check_channel_recordings(peer,root/"ch-recordings",second["tab"])
@@ -5854,6 +5896,7 @@ def check_clients(cli,root,origin,config):
                 check_channel_locators(peer)
                 check_web_assertions(peer)
                 check_channel_assertions(peer)
+                check_image_expectations(peer,root,"pw-shots")
                 check_selector_engines(peer,root)
                 check_channel_inputs(peer,remote_page["tab"],origin,official=True)
                 check_channel_recordings(peer,root/"pw-recordings",remote_page["tab"])

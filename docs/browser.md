@@ -487,6 +487,19 @@ expect(await cart.screenshot()).toMatchSnapshot("device.png")
 
 `toHaveScreenshot` 默认隐藏光标、禁用动画并按 CSS 像素截图，可用 `stylePath` 提供截图样式。支持 PNG 和无损 WebP。首帧匹配已有基准时立即通过。缺少基准或首帧不匹配时，等待两次连续截图稳定后再判断。超时仍在变化时保留实际图、可用的前一帧和差异图，不会把不稳定的画面保存为基准。否定断言在首次观察到差异时通过。
 
+连接 Playwright 服务端时，新基准可由服务端连续截图，直到画面稳定。已有基准文件始终留在本机比较。只想比较内存中的图片时，使用 `page.expectScreenshot()` 或 `locator.expectScreenshot()`。不传 `expected` 会返回稳定截图。显式传入 `expected` 会把该图片发给当前浏览器端点，不能传文件名。
+
+```js
+const button = page.getByRole("button", {name: "提交"})
+const before = await button.expectScreenshot({timeout: 3000})
+if (!before.passed) throw Error(before.message)
+await button.hover()
+const after = await button.expectScreenshot({expected: before.actual, isNot: true})
+if (!after.passed) throw Error(after.message)
+```
+
+回执中的 `actual`、`previous`、`diff` 是可选的 `Uint8Array`，可配合 `timedOut`、`message`、`log` 排查失败。Rust 的 `Page::expect_screenshot` 和 `PlaywrightPage::expect_screenshot` 都接收 `ScreenshotExpectation` 和可选的基准字节。
+
 `toMatchSnapshot` 同步比较字符串或字节，不重新截图。两种图像断言默认用 `pixelmatch`，颜色阈值 `threshold` 默认为 0.2，范围为 0 到 1。可指定 `_comparator: "ssim-cie94"`，按感知色差和局部结构比较，此模式使用固定的感知阈值。尺寸不同始终失败。默认不允许有差异像素，同时设置数量和比例时必须两项都满足。
 
 Rust 调用 `PixelTolerance::compare` 比较两份编码图像，或调用 `compare_with(ScreenshotComparator::SsimCie94, expected, actual, true)` 在失败时生成差异图。图片和合并画布均不得超过 3200 万像素。

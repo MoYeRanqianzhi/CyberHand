@@ -2,7 +2,8 @@
 //! also be an independently installed Playwright, used only as a test peer.
 use anyhow::{Context, Result, ensure};
 use cyberhand_computer_use::browser::{
-    Browser, BrowserServer, ConnectOptions, Engine, Launch, Locator, ServerOptions,
+    Browser, BrowserServer, ConnectOptions, Engine, Launch, Locator, ScreenshotExpectation,
+    ServerOptions,
 };
 use serde_json::json;
 use std::{path::PathBuf, process::Stdio, time::Duration};
@@ -343,6 +344,21 @@ async fn commands(browser: &mut cyberhand_computer_use::browser::PlaywrightBrows
     assert!(browser.execute(foreign).await.is_err());
     browser.release(None).await;
     assert!(browser.execute(read).await.is_err());
+    let page = browser.page(None)?;
+    let button = Locator::css("button");
+    let check = page
+        .expect(Some(&button), "to.have.count", &json!({"expectedNumber":1}))
+        .await?;
+    assert!(check.passed);
+    let mut settings = ScreenshotExpectation::default();
+    settings.capture.target = Some(button);
+    let shot = page.expect_screenshot(settings.clone(), None).await?;
+    assert!(shot.passed && shot.actual.is_some());
+    assert!(
+        page.expect_screenshot(settings, shot.actual.as_deref())
+            .await?
+            .passed
+    );
     let capture = browser
         .execute(json!({"action":"screenshot","target":"button"}))
         .await?;

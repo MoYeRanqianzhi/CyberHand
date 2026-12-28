@@ -774,7 +774,7 @@ function __browserAPI(host,delay=__chDelay) {
             // A mask may target a different frame of the same page. Pass
             // its own frame chain, never the opaque JS object or a tab
             // index that could change while awaiting the screenshot.
-            async function screenshotData(op,opts={}) {
+            async function screenshotData(op,opts={},action="screenshot") {
                 const options={...opts,_bytes:true}
                 if(options.mask!==undefined) {
                     if(!Array.isArray(options.mask))throw new TypeError("Expected mask locators")
@@ -785,12 +785,35 @@ function __browserAPI(host,delay=__chDelay) {
                         return {frameId,frames,target:locator._steps}
                     })
                 }
-                return await op("screenshot",options)
+                return await op(action,options)
             }
             // Wire assertions can carry graph values but never an
             // element from an unrelated page or interpreter.
             function channelAssertions(op,target){
+                // Baselines never come from a path here. Passing bytes
+                // explicitly opts into comparison by this browser.
+                async function capture(opts={}){
+                    const params={type:"png",caret:"hide",animations:"disabled",scale:"css",_expect:true}
+                    for(const key of ["type","animations","caret","clip","fullPage","mask","maskColor",
+                        "omitBackground","scale","style","stylePath","signal","timeout","threshold",
+                        "maxDiffPixels","maxDiffPixelRatio","isNot","quality","comparator"])
+                        if(opts[key]!==undefined)params[key]=opts[key]
+                    if(opts.expected!==undefined){
+                        if(!(opts.expected instanceof Uint8Array))throw new TypeError("Expected screenshot bytes")
+                        params.expected=__chBase64(opts.expected)
+                    }
+                    if(params.timeout!==undefined && (!Number.isFinite(params.timeout)||params.timeout<0))
+                        throw new TypeError("Expected a non-negative screenshot timeout")
+                    return screenshotData(op,params,"expect-screenshot")
+                }
                 return {
+                    _expectScreenshotData:capture,
+                    async expectScreenshot(options){
+                        const row=await capture(options)
+                        for(const key of ["actual","previous","diff"])
+                            if(row[key]!==undefined)row[key]=__chBytes({base64:row[key]})
+                        return row
+                    },
                     _canExpect:()=>channel && target?.[0]?.by!=="handle" && !state.overlays.active(),
                     async _wireExpect(params){
                         if("expectedValue" in params){

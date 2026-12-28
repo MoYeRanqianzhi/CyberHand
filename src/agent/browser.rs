@@ -71,7 +71,7 @@ pub(crate) fn needs_files(p: &Value) -> bool {
         || p.get("files").is_some()
         || p.get("bodyFile").is_some()
         || (action == "route-answer" && p.pointer("/options/path").is_some())
-        || (action == "screenshot" && p.get("stylePath").is_some())
+        || (matches!(action, "screenshot" | "expect-screenshot") && p.get("stylePath").is_some())
         || p.pointer("/options/recordVideo/dir").is_some()
         || (matches!(action, "open" | "attach" | "connect" | "launch-server")
             && ["artifactsDir", "downloadsPath", "tracesDir"]
@@ -154,7 +154,7 @@ pub(crate) fn prepare(
     }
     let mut transfer = None;
     let action = files::string(&p, "action")?.to_owned();
-    if action == "screenshot"
+    if matches!(action.as_str(), "screenshot" | "expect-screenshot")
         && let Some(styles) = p.as_object_mut().unwrap().remove("stylePath")
     {
         let paths = if styles.is_string() {
@@ -400,7 +400,11 @@ pub(super) async fn execute(
     ensure!(
         command::within_result_limit(
             &data,
-            scripted && matches!(action.as_str(), "pdf" | "screenshot" | "cdp-tracing-stop")
+            scripted
+                && matches!(
+                    action.as_str(),
+                    "pdf" | "screenshot" | "expect-screenshot" | "cdp-tracing-stop"
+                )
         ),
         "large browser result. Specify a filename or narrow the query"
     );

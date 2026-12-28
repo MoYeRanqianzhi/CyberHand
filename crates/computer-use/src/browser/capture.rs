@@ -133,7 +133,7 @@ impl ScreenshotOptions {
         Ok(serde_json::from_value(options)?)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         if let Some(q) = self.quality {
             ensure!(
                 self.format != ScreenshotFormat::Png,

@@ -96,6 +96,16 @@ function __chSnapshots(host,delay){
             for(const key of ["animations","caret","clip","fullPage","mask","maskColor","omitBackground","scale","style","stylePath"])
                 if(opts[key]!==undefined)capture[key]=opts[key]
             const input={...request,kind:"screenshot",negated}
+            // A connected browser can collect a stable new baseline
+            // in one call. For an existing file keep every comparison
+            // here so the server never receives private reference bytes.
+            if(actual._canExpect?.() && !negated && timeout>0 && compare({...input,read:true}).missing){
+                const row=await actual._expectScreenshotData({...capture,timeout,signal:opts.signal,
+                    ...request.tolerance,comparator:request.comparator})
+                if(!row.actual)return verify(false,"toHaveScreenshot",()=>row.message??"No stable screenshot")
+                return check("toHaveScreenshot",request,compare({...input,base64:row.actual,
+                    previous:row.previous,unstable:!row.passed,final:true}))
+            }
             let previous,latest,round=0
             // A matching baseline passes on the first observation. After
             // a mismatch or when generating a new file, compare adjacent

@@ -189,6 +189,10 @@ impl Browser {
             "events" | "event-cursor" | "wait-for-event" => {
                 self.event_command(&tab, &action, &request).await?
             }
+            "expect-screenshot" => {
+                request["tab"] = json!(tab);
+                Box::pin(super::server::expect::capture(self, &request)).await?
+            }
             "info" | "tab-list" => {
                 let tabs = self.refresh_tabs().await;
                 if !tabs.iter().any(|t| t.id == self.selected) {

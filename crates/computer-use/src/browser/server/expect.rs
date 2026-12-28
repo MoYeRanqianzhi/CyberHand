@@ -20,6 +20,7 @@ use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
 mod screenshot;
+pub(in crate::browser) use screenshot::capture;
 pub(super) use screenshot::prepare as screenshot;
 
 // The browser receives only fixed program text here. Locator values,

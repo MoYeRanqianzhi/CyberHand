@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
+pub(super) mod expect;
 mod ssim;
 
 /// Pixelmatch uses a per-color YIQ threshold. SSIM-CIE94 uses the

@@ -298,6 +298,9 @@ impl PlaywrightBrowser {
         {
             return Box::pin(self.choose_files(page, action, p, limit)).await;
         }
+        if action == "expect-screenshot" {
+            return Box::pin(self.expect_capture(page, frame, p, limit)).await;
+        }
         if action == "expect" {
             let selector = self.target(frame, p)?;
             return Ok(json!(self.expect_frame(frame, selector, p, limit).await?));
@@ -666,22 +669,7 @@ impl PlaywrightBrowser {
             "screenshot" => {
                 page_op = !has_target;
                 element = has_target;
-                args = fields(
-                    p,
-                    "type quality fullPage clip omitBackground animations caret scale style maskColor",
-                );
-                if args.get("type").is_none() {
-                    args["type"] = json!(p["format"].as_str().unwrap_or("png"))
-                }
-                let mut masks = vec![];
-                for mask in p["mask"].as_array().into_iter().flatten() {
-                    let id = self
-                        .rpc
-                        .state(|s| s.destination(&s.object(page, "Page")?.id, mask))?
-                        .1;
-                    masks.push(json!({"frame":{"guid":id},"selector":self.target(&id, mask)?.context("missing mask locator")?}))
-                }
-                args["mask"] = Value::Array(masks);
+                args = self.screenshot_params(page, p)?;
                 "screenshot"
             }
             "pdf" => {

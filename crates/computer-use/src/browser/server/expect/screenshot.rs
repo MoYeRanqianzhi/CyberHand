@@ -5,6 +5,7 @@ use super::{Channel, Command, Failure, Object, selector};
 use crate::browser::{
     Browser, PixelTolerance, ScreenshotComparator, ScreenshotDifference,
     actions::{duration, text},
+    comparison::expect::{baseline, receipt},
     server::operations,
 };
 use anyhow::{Result, ensure};
@@ -28,9 +29,32 @@ pub(in crate::browser::server) fn prepare(
     )))
 }
 
+// The native entry point uses the same stabilization loop as the
+// protocol server. Only capture fields cross into the repeated command.
+// In particular, no baseline or output path participates in a capture.
+pub(in crate::browser) async fn capture(browser: &Browser, p: &Value) -> Result<Value> {
+    let mut options = json!({"action":"screenshot"});
+    operations::copy(
+        p,
+        &mut options,
+        "_script _selectorEngines tab context frameId frames frame target selector ref type fullPage clip omitBackground animations caret scale style mask maskColor",
+    );
+    let mut check = Capture::configure(browser, None, options, p)?;
+    let needs_actual = check.expected.is_none();
+    match check.run().await {
+        Ok(data) => receipt(true, data, &Value::Null, needs_actual),
+        Err(error) => {
+            let failure = error.downcast::<Failure>()?;
+            receipt(false, failure.details, &json!(failure.log), needs_actual)
+        }
+    }
+}
+
+type Handlers = Arc<super::super::handlers::Handlers>;
+
 struct Capture {
     browser: Browser,
-    handlers: Option<Arc<super::super::handlers::Handlers>>,
+    handlers: Option<Handlers>,
     options: Value,
     tolerance: PixelTolerance,
     comparator: ScreenshotComparator,
@@ -49,11 +73,20 @@ impl Capture {
         }
         let ctx = peer.context(&object.scope.context)?;
         selector::attach(&peer.objects[&ctx].data, &mut options)?;
-        let kind = p["type"].as_str().unwrap_or("png");
-        ensure!(
-            matches!(kind, "png" | "webp"),
-            "screenshot assertions require PNG or WebP"
-        );
+        Self::configure(
+            &peer.browser,
+            peer.handlers.for_page(&object.scope.tab),
+            options,
+            p,
+        )
+    }
+
+    fn configure(
+        browser: &Browser,
+        handlers: Option<Handlers>,
+        options: Value,
+        p: &Value,
+    ) -> Result<Self> {
         let comparator: ScreenshotComparator = serde_json::from_value(
             p.get("comparator")
                 .cloned()
@@ -64,31 +97,20 @@ impl Capture {
         let tolerance: PixelTolerance = serde_json::from_value(limits)?;
         tolerance.validate()?;
         let negate = p["isNot"] == true;
-        let expected = if p.get("expected").is_some() {
-            let data = STANDARD.decode(text(p, "expected")?)?;
-            let valid = if kind == "png" {
-                data.starts_with(b"\x89PNG\r\n\x1a\n")
-            } else {
-                data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP")
-            };
-            ensure!(valid, "expected a {kind} screenshot baseline");
-            Some(Image::from(data))
-        } else {
-            None
-        };
-        ensure!(
-            !negate || expected.is_some(),
-            "negated screenshot assertion requires an expected image"
-        );
+        let expected = baseline(p)?.map(Image::from);
         Ok(Self {
-            browser: peer.browser.view(),
-            handlers: peer.handlers.for_page(&object.scope.tab),
+            browser: browser.view(),
+            handlers,
             options,
             tolerance,
             comparator,
             expected,
             negate,
-            limit: duration(p),
+            limit: if p["timeout"] == 0 {
+                Duration::from_secs(300)
+            } else {
+                duration(p)
+            },
         })
     }
 

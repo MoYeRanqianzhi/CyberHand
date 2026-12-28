@@ -108,7 +108,7 @@ struct Baseline<'a> {
 }
 
 impl Baseline<'_> {
-    fn read(&self) -> Result<Option<Vec<u8>>> {
+    fn open(&self) -> Result<Option<std::fs::File>> {
         let (_, file) = match files::browser_input(self.root, self.access, self.name) {
             Ok(input) => input,
             Err(error)
@@ -124,6 +124,13 @@ impl Baseline<'_> {
             file.metadata()?.len() <= MAX_BYTES as u64,
             "snapshot too large"
         );
+        Ok(Some(file))
+    }
+
+    fn read(&self) -> Result<Option<Vec<u8>>> {
+        let Some(file) = self.open()? else {
+            return Ok(None);
+        };
         let mut bytes = vec![];
         file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= MAX_BYTES, "snapshot too large");
@@ -221,7 +228,12 @@ fn compare(
         ensure!(
             matches!(ext.as_str(), "png" | "webp"),
             "expected a .png or .webp screenshot name"
-        )
+        );
+        if p["read"] == true {
+            // Expose existence only. A new baseline still needs a
+            // fresh comparison and exclusive publication after capture.
+            return Ok(json!({"missing":base.open()?.is_none()}));
+        }
     }
     if aria {
         ensure!(

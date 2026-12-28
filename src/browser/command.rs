@@ -653,7 +653,9 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
 pub(crate) fn return_contents(p: &Value) -> bool {
     p.get("_site").is_some()
         && match p["action"].as_str() {
-            Some("pdf" | "screenshot" | "cdp-tracing-stop") => p["_bytes"] == true,
+            Some("pdf" | "screenshot" | "expect-screenshot" | "cdp-tracing-stop") => {
+                p["_bytes"] == true
+            }
             Some("state-save" | "api-storage-state") => true,
             _ => false,
         }
@@ -665,6 +667,16 @@ pub(crate) fn return_contents(p: &Value) -> bool {
 pub(crate) fn within_result_limit(row: &Value, bytes: bool) -> bool {
     if bytes && let Some(data) = row["result"]["base64"].as_str() {
         return data.len() <= 12 << 20;
+    }
+    if bytes && row["result"]["passed"].is_boolean() {
+        // A comparison can return multiple images. They share the
+        // same interpreter memory budget as one ordinary capture.
+        return ["actual", "previous", "diff"]
+            .iter()
+            .filter_map(|key| row["result"][key].as_str())
+            .map(str::len)
+            .sum::<usize>()
+            <= 12 << 20;
     }
     row.to_string().len() <= 4 << 20
 }

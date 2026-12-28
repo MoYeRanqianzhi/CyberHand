@@ -71,7 +71,10 @@ pub use client::{
     PlaywrightPage,
 };
 pub use clock::{ClockAction, ClockReading};
-pub use comparison::{PixelTolerance, ScreenshotComparator, ScreenshotDifference};
+pub use comparison::{
+    PixelTolerance, ScreenshotComparator, ScreenshotDifference,
+    expect::{ScreenshotAssertion, ScreenshotExpectation},
+};
 pub use coverage::{
     CoverageKind, CoverageOptions, CoverageReport, ExecutionCount, FunctionCoverage,
     ScriptCoverage, StyleCoverage, UsedRange,
