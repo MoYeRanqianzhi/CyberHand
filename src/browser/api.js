@@ -874,7 +874,13 @@ function __browserAPI(host,delay=__chDelay) {
                             async cancel(){await frame._run("cancel-file-chooser",{chooserId})}
                         }))
                     }
-                    case "download":return __chDownload(state.page,data,raw)
+                    case "download":{
+                        // Download ownership ends with the context. Keep
+                        // the initiating tab even when its page is gone.
+                        const tab=state.tab
+                        return __chDownload(state.page,data,async(action,params)=>
+                            (await send(action,{...params,tab})).result)
+                    }
                     case "console":return {worker:()=>state.tree.byWorker(data.workerId),type:()=>data.type,text:()=>data.text,page:()=>page,timestamp:()=>data.timestamp,
                         args:()=>(data.args||[]).map(value=>({jsonValue:async()=>value,toString:()=>String(value)})),
                         location:()=>({url:data.url||"",lineNumber:data.lineNumber??0,columnNumber:data.columnNumber??0})}

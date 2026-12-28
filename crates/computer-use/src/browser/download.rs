@@ -297,13 +297,26 @@ impl Page<'_> {
     pub async fn cancel_download(&self, id: &str) -> Result<()> {
         self.transfers()?.cancel(id).await
     }
+}
 
-    pub(super) async fn download(&self, action: &str, p: &Value) -> Result<Value> {
-        let owner = self.transfers()?;
-        if action == "downloads" {
-            return Ok(json!(self.downloads()));
-        }
+impl Browser {
+    // A page may close between downloadWillBegin and the first read.
+    // Retain the original tab identity, and recheck the current view's
+    // right to its recorded context even when no live page remains.
+    pub(super) async fn download(&self, tab: &str, action: &str, p: &Value) -> Result<Value> {
         let id = text(p, "id")?;
+        let context = self
+            .wire
+            .state(|s| {
+                s.downloads
+                    .iter()
+                    .find(|d| {
+                        d.info.tab == tab && d.info.id == id && self.visible_context(s, &d.context)
+                    })
+                    .map(|d| d.context.clone())
+            })
+            .context("unknown download for this tab")?;
+        let owner = self.transfers(tab, &context)?;
         match action {
             "download-path" => return Ok(json!(owner.path(id).await?)),
             "download-read" => return read(owner.file(id).await?, p).await,

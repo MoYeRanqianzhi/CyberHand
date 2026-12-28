@@ -130,6 +130,13 @@ impl Browser {
             "page-video-path" | "page-video-save" | "page-video-delete" => {
                 Box::pin(self.video_artifact(&tab, &action)).await?
             }
+            "download" | "download-save" | "download-cancel" | "download-delete"
+            | "download-read" | "download-path" => timeout(
+                duration(&request),
+                Box::pin(self.download(&tab, &action, &request)),
+            )
+            .await
+            .context("download operation timed out")??,
             name if name.starts_with("tracing-") => {
                 Box::pin(self.trace_command(&tab, &request)).await?
             }
@@ -749,10 +756,7 @@ impl Page<'_> {
                 Box::pin(self.file_input(locator.as_ref(), action == "drop", p)).await?;
             }
             "screenshot" | "pdf" => return Box::pin(self.capture(action, p)).await,
-            "downloads" | "download" | "download-save" | "download-cancel" | "download-delete"
-            | "download-read" | "download-path" => {
-                return self.download(action, p).await;
-            }
+            "downloads" => return Ok(json!(self.downloads())),
             "accept-downloads" => {
                 self.accept_downloads(p["enabled"].as_bool().context("expected enabled")?)
                     .await?

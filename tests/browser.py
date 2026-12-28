@@ -376,6 +376,7 @@ def check_download_stream(cli, root, tab):
         const pending=p.waitForEvent("download")
         await p.evaluate(()=>{const a=document.createElement("a");a.href="/bytes";a.download="one.dat";a.click()})
         const dl=await pending
+        await p.close()
         const path=await dl.path()
         const first=await dl.createReadStream()
         const part=await first.read(12)
@@ -390,6 +391,7 @@ def check_download_stream(cli, root, tab):
         let denied=false
         try{await other.read()}catch{denied=true}
         await ctx.close()
+        try{await dl.path();denied=false}catch{}
         return [path.endsWith(dl.id()),dl.page()===p,Array.from(part),total,last.length,last[0],last[243],end,second.closed,denied]
     }"""
     workspace=root/("downloads-"+tab)
