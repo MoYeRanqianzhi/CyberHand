@@ -9,12 +9,16 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
     // and never require a command on a closed transport.
     const local=name=>!command || name==="error" || (wide && name==="close")
     const active=()=>Array.from(listeners.keys()).some(name=>!local(name))
-    let cursor,dispatching=false,choosers=false
+    let cursor,dispatching=false,choosers=false,webmcp=false
     // On a connected page the peer must intercept the file dialog
     // before the gesture which opens it. Claim it only for this run.
     const start=async name=>{
         const enable=!wide && (name==="filechooser" || listeners.has("filechooser"))
-        const after=await command("event-cursor",enable?{_fileChooser:true,_handles:true}:{})
+        const tools=!wide && (name==="webmcptoolsupdated" || listeners.has("webmcptoolsupdated"))
+        const flags=enable?{_fileChooser:true,_handles:true}:{}
+        if(tools){flags._webmcp=true;flags._handles=true}
+        const after=await command("event-cursor",flags)
+        if(tools)webmcp=true
         if(enable)choosers=true
         return after
     }
@@ -116,7 +120,8 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
         wantsDialog:()=>waitingForDialog>0 || listeners.has("dialog"),
         emit,
         async before() {
-            if(active() && !dispatching && (cursor===undefined || (!wide && !choosers && listeners.has("filechooser")))){
+            if(active() && !dispatching && (cursor===undefined || (!wide && !choosers && listeners.has("filechooser")) ||
+                (!wide && !webmcp && listeners.has("webmcptoolsupdated")))){
                 const next=await start()
                 if(cursor===undefined)cursor=next
             }

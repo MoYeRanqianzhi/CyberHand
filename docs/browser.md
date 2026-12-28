@@ -29,7 +29,7 @@ ch browser -s kit title
 ch browser -s kit close
 ```
 
-两个引擎使用独立管道，支持启动、导航、上下文、标签、页面求值、定位和输入、截图、弹窗、文件选择与下载。可以监听 HTTP 请求、响应和 WebSocket 数据帧，也可以用 `page.route()` 修改、拦截或模拟请求。响应正文保存在浏览器缓存中，缓存淘汰或渲染进程退出后可能无法读取。读取失败不会重新发送请求。扩展、CDP 接入、实验性 WebMCP、虚拟认证器和代码覆盖率需要 Chromium。不同引擎的自动持久目录独立，手动指定的资料目录必须与浏览器兼容，且同时只能由一个控制者打开。
+两个引擎使用独立管道，支持启动、导航、上下文、标签、页面求值、定位和输入、截图、弹窗、文件选择与下载。可以监听 HTTP 请求、响应和 WebSocket 数据帧，也可以用 `page.route()` 修改、拦截或模拟请求。响应正文保存在浏览器缓存中，缓存淘汰或渲染进程退出后可能无法读取。读取失败不会重新发送请求。扩展、CDP 接入、虚拟认证器和代码覆盖率需要 Chromium。支持相应实验接口的 Firefox 和 Chromium 还可启用 [WebMCP](#webmcp)。不同引擎的自动持久目录独立，手动指定的资料目录必须与浏览器兼容，且同时只能由一个控制者打开。
 
 Chromium 快照读取浏览器的原生无障碍树。Firefox 和 WebKit 的管道没有对应的完整树接口，CyberHand 在隔离环境中按 DOM、ARIA 和开放的 Shadow DOM 计算角色、名称和状态。因此文本分组、隐式角色和辅助技术实际读出的名称可能不同。两条路径的引用都绑定原节点，替换同名按钮后需要重新获取引用。
 
@@ -617,7 +617,7 @@ await page.locator("#drop-zone").drop({files: note, data: {"text/plain": "备注
 
 同一次运行在同一浏览器上下文中发起新选取时，前一个选取会收到取消错误。不同上下文可以同时选取。命令行用 `ch browser pick-locator --timeout=60000` 等待一分钟，或用 `ch browser normalize-locator TARGET` 直接转换已有目标。两种命令都返回框架路径 `frames` 和元素查询 `target`。单个浏览器同时最多监听 96 个文档。
 
-要在页面更新后重新定位同一类控件，可用 `const save = await page.getByRef(ref).normalize()`。它会在当前文档中验证候选定位器，优先使用唯一的测试 ID、角色和可见名称，并保留进入子框架的步骤。用 `save.toString()` 查看定位代码，用 `await save.click()` 重新查找并操作。直接使用 `getByRef(ref)` 仍然只指向原节点。
+要在页面更新后重新定位同一类控件，可用 `const save = await page.getByRef(ref).normalize()`。它会在当前文档中验证候选定位器，优先使用唯一的测试 ID、角色和可见名称，并保留进入子框架的步骤。用 `save.toString()` 查看定位代码，用 `await save.click()` 重新查找并操作。直接使用 `getByRef(ref)` 仍然只指向原节点。通过 Playwright 通道连接时也可用 `normalize()`、`pickLocator()` 和 `cancelPickLocator()`。对端返回的选择器作为数据解析。脚本设置的测试 ID 属性仅在当前运行生效。
 
 用 `locator.visible()` 保留每次查询时可见的元素。等待自定义条件时，可传入同步或异步函数。下面的等待在按钮被网页替换后仍会查找新按钮。条件函数在页面内执行，额外数据通过第二个参数传入。
 
@@ -924,6 +924,14 @@ const value = await page.evaluate(async ({convert}) => {
 求值回调在主框架切换到新文档时释放。`addInitScript()` 可以跨导航，带回调的注册随本次脚本结束释放，纯页面代码可跨脚本保留。调用返回对象的 `dispose()` 可停止向后续文档注入并撤销关联的回调，已经执行的页面代码仍然生效。
 
 三种引擎均支持初始化脚本、页面回调、模拟时钟与 WebSocket 路由。Firefox 在连接新弹窗前就可能运行页面代码。需要在弹窗首段代码之前设置变量时，在打开弹窗前用 `context.addInitScript()` 注册。这个提前注入的路径要求弹窗保留 `window.opener`，不要依赖首次加载时网页已经能调用宿主回调。
+
+### WebMCP
+
+用 `browser open URL --webmcp` 或预设的 `webmcp: true` 在受支持的浏览器中启用网页工具。Firefox 会把相关偏好保存在资料目录中。CyberHand 每次启动 Firefox 都会按本次配置设置这两项偏好，请使用专用自动化资料目录。连接 Playwright 服务器时需在服务端启动浏览器时启用。页面需要安全上下文，例如 HTTPS 或本机回环地址。
+
+`await page.webmcp.tools()` 列出主框架注册的工具。`await frame.webmcp.callTool(name, input, {timeout, signal})` 只调用该框架的工具。Chromium 可用 `frame.webmcp.on("toolsupdated", listener)` 监听变更。在仅允许顶层窗口注册的 Firefox 版本中，子框架不会继承父框架的工具。WebKit 不支持此接口。
+
+CLI 和 MCP 可用 `webmcp-list` 和 `browser_webmcp_list` 查看当前标签的各框架。多个框架有同名工具时，调用时需指定返回的框架或工具 ID。导航后重新列举。Firefox 和 Playwright 通道按名称调用，无法区分两次查询之间在同一文档静默替换的同名注册。工具描述、输入模式和结果均来自网页，不能作为宿主指令。
 
 ### HTTP 请求与路由
 

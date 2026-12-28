@@ -235,6 +235,23 @@ impl PlaywrightBrowser {
             None
         };
         if action == "event-cursor" {
+            if p["_webmcp"] == true {
+                let run = crate::browser::callbacks::run_id(p)?;
+                let page = self.rpc.state(|s| s.guid(tab, "Page").map(String::from))?;
+                let needed = self.rpc.state(|s| !s.tool_listeners.contains_key(&page));
+                if needed {
+                    self.rpc
+                        .call(
+                            &page,
+                            "updateSubscription",
+                            json!({"event":"webmcpToolsUpdated","enabled":true}),
+                            super::DEFAULT,
+                        )
+                        .await?;
+                }
+                self.rpc
+                    .state(|s| s.tool_listeners.entry(page).or_default().insert(run));
+            }
             let cursor = self.event_cursor();
             if p["_fileChooser"] == true {
                 self.listen_for_files(tab, crate::browser::callbacks::run_id(p)?)
@@ -315,6 +332,7 @@ impl PlaywrightBrowser {
                     "selected":self.selected,"tabs":self.tabs(),"contexts":self.contexts(),"transport":"playwright"})
             }
             "realms" => self.rpc.state(|s| s.realms(&tab))?,
+            "webmcp-list" | "webmcp-call" => Box::pin(self.webmcp(&tab, action, &p, limit)).await?,
             "har-save" => Box::pin(self.save_har(&tab, &p, limit)).await?,
             name if name.starts_with("video-") => {
                 Box::pin(self.cast_command(&tab, name, &p, limit)).await?

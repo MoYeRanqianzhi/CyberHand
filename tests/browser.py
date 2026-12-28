@@ -5109,6 +5109,84 @@ def check_channel_movies(guest, folder, tab):
     print("Remote video streaming, early saves, independent files and deletion passed.")
 
 
+def check_webmcp(cli, engine):
+    """A saved registration never resolves another document's same-name tool."""
+    if engine=="webkit":
+        assert "WebKit" in cli("webmcp-list",fail=True)["error"]
+        return
+    code=r"""async page=>{
+        await page.evaluate(()=>{
+            const f=document.createElement("iframe")
+            f.name="sub"
+            f.srcdoc="<button>Inner</button>"
+            document.body.appendChild(f)
+        })
+        await page.frameLocator("iframe[name=sub]").locator("button").waitFor({timeout:7000})
+        const child=page.frame("sub")
+        const events=[]
+        page.webmcp.on('toolsupdated',()=>events.push("main"))
+        child.webmcp.on('toolsupdated',()=>events.push("sub"))
+        const register=word=>{
+            const ctx=document.modelContext??navigator.modelContext
+            ctx.registerTool({name:"fixture",description:"Local "+word,annotations:{readOnlyHint:true,untrustedContentHint:true},
+                inputSchema:{type:"object",properties:{value:{type:"string"}}},
+                execute:async ({value})=>({content:[{type:"text",text:word+"/"+value}]})})
+        }
+        await page.evaluate(register,"main")
+        if(CHROMIUM)await child.evaluate(register,"sub")
+        const list=await page.webmcp.tools()
+        const inner=await child.webmcp.tools()
+        const outer=await page.webmcp.callTool("fixture",{value:"hi"})
+        const ret=await child.webmcp.callTool("fixture",{value:"hi"}).catch(e=>e.message)
+        return [page.webmcp===page.mainFrame().webmcp,events,list,inner,outer,ret]
+    }"""
+    result=cli("run-code",code.replace("CHROMIUM",json.dumps(engine=="chromium")))["result"]
+    main,events,outer,inner,first,second=result
+    assert main and len(outer)==1 and outer[0]["description"]=="Local main",result
+    assert outer[0]["annotations"]["readOnly"] and first["content"][0]["text"]=="main/hi",result
+    assert "frameId" not in outer[0] and "toolId" not in outer[0]
+    if engine=="chromium":
+        assert events==["main","sub"] and len(inner)==1 and inner[0]["description"]=="Local sub",result
+        assert second["content"][0]["text"]=="sub/hi",result
+        assert "multiple frames" in cli("webmcp-call","fixture",fail=True)["error"]
+    else:
+        assert not inner and "No WebMCP tool" in second,result
+    rows=cli("webmcp-list")["result"]["tools"]
+    assert len(rows)==(2 if engine=="chromium" else 1),rows
+    for item in rows:
+        reply=cli("webmcp-call","fixture","--frame="+item["frameId"],"--tool-id="+item["toolId"],
+                  '--params={"value":"ok"}')["result"]
+        assert reply["untrusted"] and reply["output"]["content"][0]["text"]==item["description"][6:]+"/ok",reply
+    item=next(t for t in rows if t["description"]=="Local main")
+    cli("goto","/first")
+    assert cli("webmcp-list")["result"]["tools"]==[]
+    cli("eval",r"""(document.modelContext??navigator.modelContext).registerTool({name:"fixture",
+        description:"Replacement",execute:async()=>({content:[{type:"text",text:"new"}]})})""")
+    cli("webmcp-call","fixture","--tool-id="+item["toolId"],fail=True)
+    cli("goto","/first")
+    # A caller can abandon a tool that never replies without losing
+    # live handles from another operation in the same run.
+    row=cli("run-code",r"""async page=>{
+        const reg=await page.evaluate(()=>{
+            const ctx=document.modelContext??navigator.modelContext
+            ctx.registerTool({name:'pending',description:'Never answers',inputSchema:{type:"object"},execute:()=>new Promise(()=>{})})
+            return true
+        })
+        const keep=await page.evaluateHandle(()=>({marker:37}))
+        const cancel=new AbortController()
+        const active=page.webmcp.callTool("pending",{}, {timeout:4500,signal:cancel.signal}).then(()=>false,e=>e.name)
+        await page.waitForTimeout(100)
+        cancel.abort()
+        const result=await active
+        let timeout=false
+        try{await page.webmcp.callTool("pending",{}, {timeout:190})}catch(e){timeout=/time/i.test(e.message)||String(e)}
+        return [reg,result,timeout,await keep.evaluate(o=>o.marker)]
+    }""")["result"]
+    assert row==[True,"AbortError",True,37],row
+    cli("goto","/first")
+    print("WebMCP scope, updates, revocation, timeout and cancellation passed.")
+
+
 def check_channel_locators(peer):
     """The wire parent may be the querying frame, not the DOM owner."""
     row=peer("run-code",r"""async page=>{
@@ -5197,7 +5275,7 @@ def check_clients(cli,root,origin,config):
     engine=config["browser"]["browserName"]
     catalog=root/"home"/"browser.jsonc"
     catalog.parent.mkdir(exist_ok=True)
-    local={**config,"allowBrowserBinding":True}
+    local={**config,"allowBrowserBinding":True,"webmcp":engine!="webkit"}
     catalog.write_text(json.dumps({"presets":{"local":local}}))
     def run(code,fail=False):
         return cli(code.replace("ENGINE",engine),"--args="+json.dumps({"origin":origin}),entry="run",fail=fail)
@@ -5241,6 +5319,7 @@ def check_clients(cli,root,origin,config):
         check_download_stream(peer,root,second["tab"])
         check_upload_stream(peer,root,second["tab"])
         check_file_events(peer,root,second["tab"])
+        check_webmcp(peer,engine)
         check_channel_locators(peer)
         check_web_assertions(peer)
         check_selector_engines(peer,root)
@@ -5321,6 +5400,7 @@ def check_clients(cli,root,origin,config):
                 check_download_stream(peer,root,remote_page["tab"])
                 check_upload_stream(peer,root,remote_page["tab"])
                 check_file_events(peer,root,remote_page["tab"],official=True)
+                check_webmcp(peer,engine)
                 check_channel_locators(peer)
                 check_web_assertions(peer)
                 check_selector_engines(peer,root)
@@ -5433,7 +5513,17 @@ def check(folder, binary, server, engine=None):
     try:
         check_clients(cli,root,origin,config)
         if engine:
-            a = cli("open", "/first", "--config=browser.json")
+            if engine=="firefox":
+                # Juggler persists both preferences in this profile.
+                # The second controller must start without the testing API.
+                for enabled in (True,False):
+                    cli("open","/first","--config=browser.json","--profile=ff-webmcp",
+                        *(["--webmcp"] if enabled else []))
+                    actual=cli("eval","typeof navigator.modelContext?.getTools")["result"]
+                    cli("close")
+                    assert (actual=="function")==enabled,(enabled,actual)
+            a = cli("open", "/first", "--config=browser.json",*(["--webmcp"] if engine=="firefox" else []))
+            check_webmcp(cli,engine)
             check_browser_proxy(cli, root, origin)
             check_inspector(cli, root, a["tab"])
             check_native_video(cli, root, server, origin, a["tab"])
@@ -5529,6 +5619,7 @@ def check(folder, binary, server, engine=None):
         print("Independent API cookies, requests, cross-origin redirect, payloads and disposal passed.")
         open_args = ["open", "/first", "--config=browser.json"]
         a = cli(*open_args, "--webmcp")
+        check_webmcp(cli,"chromium")
         check_string_evaluation(cli)
         check_cdp(cli, root, origin)
         check_cdp_sessions(cli, origin)

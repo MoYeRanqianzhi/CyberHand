@@ -21,10 +21,12 @@ mod upload;
 mod video;
 
 use super::{
-    Browser, BrowserEvent, Engine, Frame, Locator, Tab, actions::text, observe::Query,
-    server::serialized,
+    Browser, BrowserEvent, Engine, Frame, Locator, Tab,
+    actions::text,
+    observe::Query,
+    server::serialized::{self, plain},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -468,26 +470,4 @@ impl PlaywrightPage<'_> {
         .await
         .context("browser event timed out")?
     }
-}
-
-fn plain(row: &Value) -> Result<Value> {
-    let items = || row[1].as_array().context("expected serialized properties");
-    Ok(match row[0].as_str().unwrap_or_default() {
-        "value" | "date" | "url" | "bytes" => row[1].clone(),
-        "undefined" => Value::Null,
-        "object" => {
-            let mut v = json!({});
-            for entry in items()? {
-                v[entry[0].as_str().context("invalid property")?] = plain(&entry[1])?
-            }
-            v
-        }
-        "list" => Value::Array(
-            items()?
-                .iter()
-                .map(|pair| plain(&pair[1]))
-                .collect::<Result<_>>()?,
-        ),
-        _ => bail!("expected a JSON-valued Playwright result"),
-    })
 }

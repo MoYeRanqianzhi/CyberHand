@@ -162,6 +162,25 @@ impl Channel {
                 self.dispose(&page);
             }
             "crash" => self.emit(&page, "crash", json!({})),
+            "webmcptoolsupdated" if self.subscribed(&scope, "webmcpToolsUpdated") => {
+                // The wire uses the page's scope for its main frame.
+                // Ignore updates from a document detached in this batch.
+                if let Some(id) = d["frameId"].as_str() {
+                    let frames = self.browser.page(Some(tab))?.frames();
+                    if let Some(owner) = frames.iter().find(|f| f.id == id)
+                        && let Ok(frame) = self.frame(&Scope {
+                            frame: owner.parent_id.as_ref().map(|_| id.into()),
+                            ..scope.clone()
+                        })
+                    {
+                        self.emit(
+                            &page,
+                            "webmcpToolsUpdated",
+                            json!({"frame":reference(&frame)}),
+                        );
+                    }
+                }
+            }
             "framenavigated" => self.navigation(&page, &scope, d)?,
             "frameattached" => {
                 if let Some(id) = d["frameId"].as_str() {

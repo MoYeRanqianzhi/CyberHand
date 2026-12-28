@@ -562,6 +562,17 @@ impl PlaywrightBrowser {
                 }
                 true
             });
+            s.tool_listeners.retain(|page, owners| {
+                owners.retain(|id| !ending(*id));
+                if owners.is_empty() {
+                    out.push((
+                        page.clone(),
+                        "updateSubscription",
+                        json!({"event":"webmcpToolsUpdated","enabled":false}),
+                    ));
+                }
+                !owners.is_empty()
+            });
             s.callbacks.listeners.retain(|page, owners| {
                 owners.retain(|id| !ending(*id));
                 if owners.is_empty() {

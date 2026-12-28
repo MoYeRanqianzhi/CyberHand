@@ -410,9 +410,10 @@ impl Launch {
         #[cfg(windows)]
         let mut cmd = command(&exe)?;
         if self.browser.inspector() {
+            ensure!(self.extensions.is_empty(), "extensions require Chromium");
             ensure!(
-                self.extensions.is_empty() && !self.webmcp,
-                "extensions and WebMCP require Chromium"
+                !self.webmcp || self.browser == Engine::Firefox,
+                "WebMCP is not supported in WebKit"
             );
             if self.browser == Engine::Firefox {
                 // A modifier held on the desktop must not change the

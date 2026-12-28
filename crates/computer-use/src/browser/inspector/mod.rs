@@ -43,6 +43,7 @@ pub(super) struct Inspector {
 #[derive(Clone)]
 struct Client {
     firefox: bool,
+    webmcp: bool,
     renderer: Option<String>,
     proxy: Option<super::Proxy>,
     output: mpsc::Sender<Value>,
@@ -172,6 +173,7 @@ impl Inspector {
         Self {
             client: Client {
                 firefox: options.browser == Engine::Firefox,
+                webmcp: options.webmcp,
                 renderer: None,
                 proxy: options.proxy.clone(),
                 output: pipe.output,

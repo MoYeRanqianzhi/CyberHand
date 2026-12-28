@@ -284,7 +284,17 @@ impl State {
                     enable("Log.enable", json!({}));
                     enable("Network.enable", json!({"maxPostDataSize":65536}));
                 }
+                // Out-of-process children can attach after the initial
+                // subscription. Follow only descendants of this page.
+                let listen = kind == "iframe"
+                    && self
+                        .find(session)
+                        .is_some_and(|parent| parent.webmcp.enabled);
                 let target = self.targets.last_mut().unwrap();
+                if listen {
+                    target.webmcp.enabled = true;
+                    enable("WebMCP.enable", json!({}));
+                }
                 self.hars.opened(target);
                 if let Some(defaults) = self.defaults.get(&target.info.context) {
                     defaults.inherit(self.engine, target, &mut enable);
@@ -403,6 +413,9 @@ impl State {
                     }
                 }
                 let removed = t.frame_event(method, p);
+                for id in &removed {
+                    t.webmcp.forget(&json!(id));
+                }
                 if method == "Page.frameNavigated" {
                     t.webmcp.forget(&p["frame"]["id"]);
                     // This includes local child frames and Chromium's
@@ -429,6 +442,29 @@ impl State {
                 match method {
                     name if name.starts_with("WebMCP.") => {
                         t.webmcp.event(name, p);
+                        if matches!(name, "WebMCP.toolsAdded" | "WebMCP.toolsRemoved")
+                            && !t.storage_document
+                            && let Some(id) = self.page_owner(session)
+                            && let Some(owner) =
+                                self.targets.iter().find(|target| target.info.id == id)
+                        {
+                            // A batch can contain multiple registrations
+                            // from one frame. Publish its identity once,
+                            // never a tool description or invocation data.
+                            let ids = p["tools"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|v| v["frameId"].as_str())
+                                .collect::<std::collections::BTreeSet<_>>();
+                            for id in ids {
+                                self.journal.push(
+                                    &owner.info,
+                                    "webmcptoolsupdated",
+                                    json!({"frameId":id}),
+                                );
+                            }
+                        }
                         return effects;
                     }
                     "Fetch.requestPaused" if t.storage_document => {

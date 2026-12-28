@@ -466,6 +466,21 @@ pub(super) fn prepare(
                 "dialog-dismiss"
             }
         }
+        ("Frame", "webmcpTools" | "webmcpCallTool") => {
+            out["frameOnly"] = json!(true);
+            if method == "webmcpTools" {
+                "webmcp-list"
+            } else {
+                out["name"] = json!(text(p, "name")?);
+                let input = &p["input"];
+                ensure!(
+                    input["handles"].as_array().is_some_and(Vec::is_empty),
+                    "WebMCP expects JSON input"
+                );
+                out["params"] = serialized::plain(&serialized::decode(&input["value"], 0)?)?;
+                "webmcp-call"
+            }
+        }
         ("Frame", "frameElement") => {
             // The iframe node is in its parent document. Resolve the
             // parent from this tab's own live tree, including for nested

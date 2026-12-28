@@ -559,6 +559,50 @@ async function uploads(page){
 }
 // Use the official wire client so return values, error details and
 // cancellation are all checked through its protocol validators.
+// Use a loopback document because modelContext requires a secure origin.
+// Test same-name tools independently and ensure child lookups never
+// fall through to the main frame after a navigation.
+async function webmcp(context){
+    const p=await context.newPage()
+    try{
+        if(engine==='webkit'){
+            await assert.rejects(p.webmcp.tools(),/not supported in WebKit/)
+            return
+        }
+        await p.route('http://127.0.0.1/model',route=>route.fulfill({contentType:'text/html',
+            body:'<iframe name="child" srcdoc="<main>child</main>"></iframe>'}))
+        await p.goto('http://127.0.0.1/model')
+        const child=p.frame({name:'child'})
+        const events=[]
+        const register=label=>(document.modelContext??navigator.modelContext).registerTool({
+            name:'pick',description:label,annotations:{readOnlyHint:true},
+            inputSchema:{type:'object',properties:{text:{type:'string'}}},
+            execute:async input=>({content:[{type:'text',text:label+'/'+input.text}]})
+        })
+        p.webmcp.on('toolsupdated',()=>events.push('outer'))
+        child.webmcp.on('toolsupdated',()=>events.push('inner'))
+        await p.evaluate(register,'outer')
+        if(engine==='chromium')await child.evaluate(register,'inner')
+        const available=await p.webmcp.tools()
+        assert.equal(available.length,1)
+        assert.equal(available[0].description,'outer')
+        assert(available[0].annotations.readOnly)
+        assert.equal(available[0].inputSchema.properties.text.type,'string')
+        const data={text:'line\n"quoted"'}
+        assert.equal((await p.webmcp.callTool('pick',data)).content[0].text,'outer/'+data.text)
+        if(engine==='chromium'){
+            assert.deepEqual(events,['outer','inner'])
+            assert.equal((await child.webmcp.callTool('pick',data)).content[0].text,'inner/'+data.text)
+        }else{
+            assert.deepEqual(await child.webmcp.tools(),[])
+            await assert.rejects(child.webmcp.callTool('pick',data),/No WebMCP tool named/)
+        }
+        await p.reload()
+        assert.deepEqual(await p.webmcp.tools(),[])
+        await assert.rejects(p.webmcp.callTool('pick',data),/No WebMCP tool named/)
+    }finally{await p.close()}
+}
+
 async function assertions(page){
     await page.setContent('<title>Client   title</title><style>#save::before{color:rgb(7,12,55);content:""}</style>'+
         '<main><button id=save data-key="pay" class="hot active" aria-description="Submit order">Pay</button>'+
@@ -1112,6 +1156,7 @@ async function test(){
     const left = await first.newContext({viewport:{width:620,height:420},locale:'en-US'})
     const right = await second.newContext()
     await api(left,right)
+    await webmcp(left)
     await downloads(left)
     const a = await left.newPage()
     const b = await right.newPage()

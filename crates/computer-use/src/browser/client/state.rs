@@ -30,6 +30,8 @@ pub(super) struct State {
     pub error: Option<String>,
     pub journal: Journal,
     pub callbacks: super::callbacks::Callbacks,
+    pub tools: crate::browser::webmcp::Catalog,
+    pub tool_listeners: HashMap<String, HashSet<Uuid>>,
     pub routes: HashMap<String, crate::browser::route::Routes>,
     pub recordings: super::recording::Recordings,
     pub movies: super::video::Movies,
@@ -303,6 +305,7 @@ impl State {
                 self.callbacks.disposed(&id, &o);
                 self.movies.forget(&o.kind, &o.id);
                 if o.kind == "Page" {
+                    self.tool_listeners.remove(&id);
                     self.close_cast(&o.id);
                     self.choosers.remove(&id);
                 }
@@ -310,6 +313,7 @@ impl State {
                     self.engines.remove(&id);
                 }
                 if o.kind == "Frame" {
+                    self.tools.forget(&o.id);
                     self.expire_engines(&id);
                 }
                 if o.kind == "Artifact" {
@@ -377,6 +381,17 @@ impl State {
             ("Page", "screencastFrame") => self.screencast_frame(guid, p)?,
             ("Page", "download") => self.download_event(guid, &p)?,
             ("Page", "fileChooser") => self.file_chooser(guid, &p)?,
+            ("Page", "webmcpToolsUpdated") => {
+                if let Ok(frame) = self.target(&p, "frame", "Frame")
+                    && frame.parent == guid
+                    && let Ok(tab) = self.tab(guid)
+                {
+                    let frame = frame.id.clone();
+                    self.tools.forget(&frame);
+                    self.journal
+                        .push(&tab, "webmcptoolsupdated", json!({"frameId":frame}));
+                }
+            }
             ("Page" | "Worker", "webSocket") | ("WebSocket", _) => {
                 self.socket_event(guid, method, &p)?
             }
@@ -496,6 +511,7 @@ impl State {
                         )
                     }
                     if method == "frameDetached" {
+                        self.tools.forget(&frame.id);
                         self.expire_engines(key);
                         self.invalidate_views(guid);
                         self.expire_chooser(guid, Some(key));
@@ -521,6 +537,7 @@ impl State {
                 }
                 let frame = self.objects.get_mut(guid).unwrap();
                 if p["newDocument"].is_object() {
+                    self.tools.forget(&frame.id);
                     frame.loader = Some(Uuid::new_v4().to_string())
                 }
                 let url = text(&p, "url")?;

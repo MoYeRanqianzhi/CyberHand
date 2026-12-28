@@ -1,25 +1,13 @@
 //! Per-page protocol operations. Locator paths are resolved by the
 //! browser at action time. Methods that exist only on an ElementHandle
 //! borrow one for the shortest possible time and dispose it on return.
+use super::serialized::argument;
 use super::{PlaywrightBrowser, commands::fields, plain, selector, serialized, state::State};
 use crate::browser::{actions::text, callbacks::run_id, route};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::time::Duration;
 use uuid::Uuid;
-
-fn argument(v: &Value) -> Value {
-    match v {
-        Value::Array(a) => json!({"a":a.iter().map(argument).collect::<Vec<_>>()}),
-        Value::Object(o) => {
-            json!({"o":o.iter().map(|(k,v)|json!({"k":k,"v":argument(v)})).collect::<Vec<_>>()})
-        }
-        Value::Null => json!({"v":"null"}),
-        Value::String(_) => json!({"s":v}),
-        Value::Number(_) => json!({"n":v}),
-        Value::Bool(_) => json!({"b":v}),
-    }
-}
 
 impl State {
     fn handle(&self, id: &str, owner: Uuid, page: &str) -> Result<String> {
@@ -149,6 +137,78 @@ impl PlaywrightBrowser {
             limit,
         )
         .await
+    }
+
+    // Keep frame identity local to this connection. The peer addresses
+    // tools by name only. Recheck the exact document and registration
+    // after every await before forwarding a name from a saved CLI ID.
+    pub(super) async fn webmcp(
+        &self,
+        tab: &str,
+        action: &str,
+        p: &Value,
+        limit: Duration,
+    ) -> Result<Value> {
+        use crate::browser::webmcp;
+        let frames = self
+            .rpc
+            .state(|s| -> Result<_> { Ok(s.frames(s.guid(tab, "Page")?)) })?;
+        let mut tools = vec![];
+        let mut bytes = 0;
+        for frame in webmcp::select_frames(&frames, p)? {
+            let guid = self
+                .rpc
+                .state(|s| s.guid(&frame.id, "Frame").map(String::from))?;
+            let result = self
+                .rpc
+                .call(&guid, "webmcpTools", json!({}), limit)
+                .await?;
+            bytes += result.to_string().len();
+            ensure!(bytes <= 2 << 20, "WebMCP catalog exceeds 2 MiB");
+            let mut rows = result["tools"]
+                .as_array()
+                .context("expected remote WebMCP tools")?
+                .iter()
+                .map(webmcp::description)
+                .collect::<Result<Vec<_>>>()?;
+            self.rpc.state(|s| -> Result<_> {
+                let current = s.frame(&guid)?;
+                ensure!(
+                    current.id == frame.id && current.loader_id == frame.loader_id,
+                    "WebMCP document changed"
+                );
+                s.tools.identify(&frame.id, &mut rows)
+            })?;
+            tools.extend(rows.into_iter().filter(|t| webmcp::matches(t, p)));
+        }
+        if action == "webmcp-list" {
+            if p["frameOnly"] == true {
+                tools = tools
+                    .iter()
+                    .map(webmcp::description)
+                    .collect::<Result<_>>()?
+            }
+            return Ok(json!({"untrusted":true,"tools":tools}));
+        }
+        let tool = webmcp::choose(&tools, p)?;
+        let frame = text(tool, "frameId")?;
+        let guid = self.rpc.state(|s| -> Result<_> {
+            ensure!(s.tools.current(tool)?, "WebMCP document changed");
+            let guid = s.guid(frame, "Frame")?;
+            ensure!(
+                s.object(guid, "Frame")?.parent == s.guid(tab, "Page")?,
+                "foreign WebMCP frame"
+            );
+            Ok(guid.to_owned())
+        })?;
+        let args = json!({"name":tool["name"],"input":{"value":argument(&webmcp::input(p)?),"handles":[]}});
+        let result = self.rpc.call(&guid, "webmcpCallTool", args, limit).await?;
+        let output = plain(&serialized::decode(&result["result"], 0)?)?;
+        ensure!(
+            output.to_string().len() <= 2 << 20,
+            "WebMCP output exceeds 2 MiB"
+        );
+        Ok(json!({"untrusted":true,"output":output}))
     }
 
     pub(super) async fn operation(

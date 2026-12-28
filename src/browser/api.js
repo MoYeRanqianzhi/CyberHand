@@ -592,7 +592,7 @@ function __browserAPI(host,delay=__chDelay) {
                 if(["handle-eval","handle-wait","eval","goto","reload","go-back","go-forward","click","dblclick",
                     "tap","press","keydown","keyup","type","fill","select","set-content","dispatch-event","wait-for-timeout",
                     "mousemove","mousedown","mouseup","mousewheel","insert-text","check","uncheck","hover","focus","drag",
-                    "wait-for-load-state","wait-for-url"].includes(action))p._dialogs=true
+                    "wait-for-load-state","wait-for-url","webmcp-call"].includes(action))p._dialogs=true
                 if(frame?.parentId)p.frameId=frame.id
                 if (state.tab) p.tab=state.tab
                 const opts=context(state.ctx)._options
@@ -811,8 +811,13 @@ function __browserAPI(host,delay=__chDelay) {
                 snapshot:opts=>run("snapshot",opts),ariaSnapshot:opts=>run("aria-snapshot",opts),
                 ariaSnapshotJSON:opts=>run("aria-snapshot-json",opts),find:(query,opts)=>run("find",{...opts,query}),
                 webmcp:{
-                    async tools(){return (await run("webmcp-list")).tools},
-                    async callTool(name,params={}){return (await run("webmcp-call",{name,params})).output}
+                    async tools(opts={}){
+                        const row=await run("webmcp-list",{timeout:opts.timeout,signal:opts.signal,frameOnly:true})
+                        return row.tools
+                    },
+                    async callTool(name,params={},opts={}){
+                        return (await run("webmcp-call",{name,params,timeout:opts.timeout,signal:opts.signal,frameOnly:true})).output
+                    }
                 },
                 consoleMessages:async opts=>(await run("console",{...opts,onlyMessages:true,limit:200,level:"debug"})).map(data=>decode({event:"console",data})),
                 pageErrors:async opts=>(await run("page-errors",{...opts,limit:200})).map(pageError),
@@ -868,6 +873,7 @@ function __browserAPI(host,delay=__chDelay) {
             function decode(row){
                 const data=row.data
                 switch(row.event){
+                    case "webmcptoolsupdated":return state.tree.get(data.frameId)
                     case "websocket":return state.tree.socket(data)
                     case "framenavigated":case "frameattached":case "framedetached":return state.tree.frame(data)
                     case "worker":case "serviceworker":case "workerclosed":return state.tree.worker(data)
@@ -986,6 +992,12 @@ function __browserAPI(host,delay=__chDelay) {
                 showOverlays:()=>run("video-overlays",{visible:true}),
                 hideOverlays:()=>run("video-overlays",{visible:false})
             }
+            // Main-frame and page listeners share one event source.
+            // Route updates by the actual frame object, even after
+            // another frame has reused a previous document's name.
+            if(frame && !frame.parentId)page.webmcp=state.page.webmcp
+            else __chChildEvents(page.webmcp,state.page??page,{toolsupdated:"webmcptoolsupdated"},
+                (_,owner)=>owner===(frame?page:page.mainFrame()),()=>undefined)
             page._events=events
             page._decode=decode
             page.waitForRequest=(match,opts)=>page.waitForEvent("request",{...opts,predicate:__chMatchURL(match)})

@@ -9,8 +9,14 @@ impl Client {
         if !self.firefox {
             return self.root("Playwright.enable", json!({})).await;
         }
-        self.root("Browser.enable", json!({"attachToDefaultContext":true}))
-            .await?;
+        // Firefox persists Juggler preferences in the profile. Apply
+        // both values on every launch so a later run cannot inherit a
+        // previous controller's permission to use the testing API.
+        let options = json!({"attachToDefaultContext":true,"userPrefs":[
+            {"name":"dom.modelcontext.enabled","value":self.webmcp},
+            {"name":"dom.modelcontext.testing.enabled","value":self.webmcp}
+        ]});
+        self.root("Browser.enable", options).await?;
         if let Some(proxy) = &self.proxy {
             self.root("Browser.setBrowserProxy", proxy.firefox_options())
                 .await?;

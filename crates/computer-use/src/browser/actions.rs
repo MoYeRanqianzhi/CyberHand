@@ -793,7 +793,21 @@ impl Page<'_> {
                 self.accept_downloads(p["enabled"].as_bool().context("expected enabled")?)
                     .await?
             }
-            "webmcp-list" | "webmcp-call" => return self.webmcp(action, p).await,
+            "webmcp-list" | "webmcp-call" => {
+                let mut result = Box::pin(self.webmcp(action, p)).await?;
+                if action == "webmcp-list" && p["frameOnly"] == true {
+                    let tools = result["tools"]
+                        .as_array()
+                        .context("expected WebMCP tools")?;
+                    result["tools"] = Value::Array(
+                        tools
+                            .iter()
+                            .map(super::webmcp::description)
+                            .collect::<Result<_>>()?,
+                    );
+                }
+                return Ok(result);
+            }
             "request-metadata" => return self.request_metadata(p).await,
             "har-save" => return Box::pin(self.har(p)).await,
 

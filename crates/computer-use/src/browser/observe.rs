@@ -400,7 +400,10 @@ impl Browser {
             .transpose()?;
         if action == "event-cursor" {
             if context.is_none() {
-                self.page(Some(tab))?;
+                let page = self.page(Some(tab))?;
+                if p["_webmcp"] == true && !self.engine().inspector() {
+                    Box::pin(page.enable_webmcp()).await?;
+                }
             }
             return Ok(json!(self.event_cursor()));
         }

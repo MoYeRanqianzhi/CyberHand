@@ -292,9 +292,16 @@ impl Profile {
                 traces: directory("tracesDir")?,
             },
             webmcp: find("webmcp") == Some(&Value::Bool(true))
-                || launch_options["args"]
-                    .as_array()
-                    .is_some_and(|flags| flags.iter().any(|arg| arg == "--enable-features=WebMCP")),
+                // Recognize the explicit feature switches used in
+                // launch presets. Do not forward arbitrary browser
+                // flags or preferences from an untrusted script.
+                || (browser==Engine::Firefox
+                    && launch_options["firefoxUserPrefs"]["dom.modelcontext.enabled"]==true
+                    && launch_options["firefoxUserPrefs"]["dom.modelcontext.testing.enabled"]==true)
+                || (browser.family()=="chromium" && launch_options["args"]
+                    .as_array().is_some_and(|flags| flags.iter().filter_map(Value::as_str)
+                        .filter_map(|s|s.strip_prefix("--enable-features="))
+                        .flat_map(|s|s.split(',')).any(|feature|feature=="WebMCP"))),
             profile,
             executable,
             headed: find("headed")

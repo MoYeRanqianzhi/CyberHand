@@ -6,6 +6,44 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+// The browser's JSON-only APIs never receive a remote handle or a
+// graph back-reference. Both sides of the channel share the same
+// rejection rules and send strings and property names as data.
+pub(in crate::browser) fn argument(v: &Value) -> Value {
+    match v {
+        Value::Array(a) => json!({"a":a.iter().map(argument).collect::<Vec<_>>()}),
+        Value::Object(o) => {
+            json!({"o":o.iter().map(|(k,v)|json!({"k":k,"v":argument(v)})).collect::<Vec<_>>()})
+        }
+        Value::Null => json!({"v":"null"}),
+        Value::String(_) => json!({"s":v}),
+        Value::Number(_) => json!({"n":v}),
+        Value::Bool(_) => json!({"b":v}),
+    }
+}
+
+pub(in crate::browser) fn plain(row: &Value) -> Result<Value> {
+    let items = || row[1].as_array().context("expected serialized properties");
+    Ok(match row[0].as_str().unwrap_or_default() {
+        "value" | "date" | "url" | "bytes" => row[1].clone(),
+        "undefined" => Value::Null,
+        "object" => {
+            let mut v = json!({});
+            for entry in items()? {
+                v[entry[0].as_str().context("invalid property")?] = plain(&entry[1])?
+            }
+            v
+        }
+        "list" => Value::Array(
+            items()?
+                .iter()
+                .map(|pair| plain(&pair[1]))
+                .collect::<Result<_>>()?,
+        ),
+        _ => bail!("expected a JSON-valued Playwright result"),
+    })
+}
+
 pub(in crate::browser) fn decode(v: &Value, handles: usize) -> Result<Value> {
     read(v, handles, &mut HashMap::new(), &mut 0)
 }

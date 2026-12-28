@@ -754,6 +754,14 @@ impl Channel {
                     event.len() <= 64 && self.subscriptions.len() < 8192,
                     "invalid subscription"
                 );
+                if object.kind == "Page"
+                    && event == "webmcpToolsUpdated"
+                    && params["enabled"] == true
+                    && !self.browser.engine().inspector()
+                {
+                    let page = self.browser.page(Some(&scope.tab))?;
+                    Box::pin(page.enable_webmcp()).await?;
+                }
                 let key = (guid.to_owned(), event.into());
                 if params["enabled"] == true {
                     self.subscriptions.insert(key);
@@ -883,6 +891,8 @@ impl Channel {
             return Ok(result);
         }
         Ok(match method {
+            "webmcpTools" => json!({"tools":result["tools"]}),
+            "webmcpCallTool" => json!({"result":serialized::argument(&result["output"])}),
             "expect" if object.kind == "Frame" => Value::Null,
             "screencastShowOverlay" => json!({"id":result}),
             "write" | "close" if object.kind == "WritableStream" => Value::Null,

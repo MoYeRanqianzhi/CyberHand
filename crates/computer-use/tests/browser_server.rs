@@ -44,6 +44,7 @@ async fn channel_server() -> Result<()> {
         };
         let launch = Launch {
             browser: engine,
+            webmcp: engine != Engine::WebKit,
             executable: Some(exe),
             ..Default::default()
         };
