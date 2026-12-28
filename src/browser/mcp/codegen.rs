@@ -283,6 +283,16 @@ impl Renderer<'_> {
         Some(receiver)
     }
 
+    fn form_value(&self, loc: &Value, value: &Value, index: usize) -> Option<String> {
+        if let Some(key) = value
+            .as_str()
+            .filter(|key| self.settings.inputs.contains(key))
+        {
+            return Some(self.environment(key));
+        }
+        self.text_value(loc, value, index)
+    }
+
     fn text_value(&self, loc: &Value, value: &Value, index: usize) -> Option<String> {
         if loc["sensitive"] != false {
             Some(self.environment(&format!("CYBERHAND_INPUT_{index}")))
@@ -419,7 +429,7 @@ impl Renderer<'_> {
             }
             "type" => {
                 let receiver = target()?;
-                let mut value = self.text_value(targets.first()?, &p["text"], 1)?;
+                let mut value = self.form_value(targets.first()?, &p["text"], 1)?;
                 let method = if p["slowly"] == true {
                     value = self.arguments(
                         "Locator",
@@ -454,7 +464,7 @@ impl Renderer<'_> {
                         ),
                         "combobox" | "select" => ("selectOption", self.quote(value.as_str()?)),
                         "textbox" | "text" | "slider" => {
-                            ("fill", self.text_value(loc, value, index + 1)?)
+                            ("fill", self.form_value(loc, value, index + 1)?)
                         }
                         _ => return None,
                     };

@@ -35,6 +35,9 @@ pub(super) struct Startup {
         value_name = "FILE"
     )]
     config: Option<String>,
+    /// Read exact form input aliases from a host dotenv file. No environment expansion.
+    #[arg(long, requires = "browser", value_name = "FILE")]
+    secrets: Option<PathBuf>,
     /// Default browser session name within each conversation.
     #[arg(long, requires = "browser", value_name = "NAME")]
     pub(super) session_name: Option<String>,
@@ -140,12 +143,16 @@ impl Options {
         let launch = &mut self.startup;
         let mut defaults = Defaults::default();
         let mut paths = vec![];
+        let mut inputs = None;
         if let Some(path) = &launch.config {
             ensure!(
                 path != "-",
                 "MCP configuration requires a file, stdin carries MCP messages"
             );
-            let file = command::configuration(path)?;
+            let mut file = command::configuration(path)?;
+            // This host-only table must never be merged into a browser
+            // preset or sent to an external browser connection.
+            inputs = file.as_object_mut().unwrap().remove("secrets");
             let base = std::path::absolute(path)?;
             let base = base.parent().context("expected a configuration file")?;
             self.settings.configure(&file)?;
@@ -185,12 +192,6 @@ impl Options {
                 transport.host = transport.host.take().or(server.host);
                 transport.allowed_hosts = transport.allowed_hosts.take().or(server.allowed_hosts);
             }
-            // A restrictive host policy cannot be silently treated as
-            // an ordinary browser preference by a different transport.
-            ensure!(
-                file.get("secrets").is_none(),
-                "unsupported MCP configuration /secrets"
-            );
             if launch.init_page.is_empty() {
                 for path in setting::<Vec<PathBuf>>(&file, "/browser/initPage")?.unwrap_or_default()
                 {
@@ -199,6 +200,7 @@ impl Options {
             }
             defaults.file = Some(file);
         }
+        self.settings.inputs = super::inputs::Inputs::load(launch.secrets.as_deref(), inputs)?;
         if let Some(session) = &launch.session_name {
             session_name(&json!({"session":session}))?;
         }

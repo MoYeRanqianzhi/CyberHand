@@ -1506,7 +1506,13 @@ ch mcp --browser --allowed-origins "https://*.example.org;http://localhost:*" --
 | `--timeout-settle 100` | 需要观察操作结果时，给页面额外留出指定毫秒数。默认不额外等待 |
 | `--redact-url-params code,ticket` | 遮盖文字回复和保存的快照、网络列表、控制台记录中的同名查询与片段参数 |
 
-遮盖仅影响输出。网页、脚本仍然能读取原始 URL，截图、下载、HAR、追踪、登录态等文件可能包含原始数据。
+浏览器 MCP 默认在网络详情、请求头和响应头文件及错误日志中遮盖 `Cookie`、`Set-Cookie`、`Authorization` 和 `Proxy-Authorization`。宿主在受信任的调试环境中可用 `--show-sensitive-headers` 或配置 `showSensitiveHeaders: true` 查看原始头。URL 参数名忽略大小写。
+
+用 `--secrets ./samples.env` 为受信任的测试页面配置输入别名。也可在配置的 `secrets` 对象中指定字符串值。同名时文件中的值优先，空值跳过。文件限 64 KiB，合计最多 128 项，不展开环境变量。
+
+例如在文件中写 `DISPLAY_NAME="Alex Example"`，调用 `browser_type` 时传 `text: "DISPLAY_NAME"`。整项匹配时才替换，`browser_fill_form` 中的文本框和滑块同样适用。复选框、选项、定位器、脚本和网址不会展开别名。生成的代码按别名引用回放环境中的变量。工具的文字结果、快照和控制台文件中匹配的原文会显示为 `<secret>DISPLAY_NAME</secret>`。
+
+遮盖只能减少意外显示。页面和脚本能读取实际输入及原始 URL，经过编码或拆分的内容、截图、下载、HAR、追踪、登录态等文件可能包含原始数据。仅对可信客户端和目标页面启用输入别名，并把配置文件放在可操作工作区以外。
 
 打开代码生成时，导航、点击、填写、选择、等待、断言等工具可在文字回复里返回 `code` 和 `codeLanguage`。例如 `--codegen python` 会把按钮引用转成 `page.get_by_role("button", name="Submit").click()`。启动参数优先于 `PLAYWRIGHT_MCP_CODEGEN` 和 `PW_LANG_NAME`，默认使用 TypeScript。选择 `none` 可跳过额外的定位和生成步骤。只返回图片时没有代码。无法生成稳定定位器或没有可用片段时，仍返回操作本身的结果。
 

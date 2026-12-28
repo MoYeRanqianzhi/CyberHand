@@ -51,6 +51,11 @@ pub(super) struct Settings {
     /// Comma-separated query and fragment names to mask in text responses and observation files.
     #[arg(long, requires="browser", value_name="NAMES",value_parser=redaction)]
     redact_url_params: Option<Regex>,
+    /// Include sensitive headers in explicit network observations. Session logs remain masked.
+    #[arg(long, requires = "browser")]
+    show_sensitive_headers: bool,
+    #[arg(skip)]
+    pub(super) inputs: super::inputs::Inputs,
 }
 
 fn attribute(name: &str) -> Result<String> {
@@ -83,7 +88,7 @@ fn redaction(list: &str) -> Result<Regex> {
     // Keep the delimiter and the name. A match may be embedded in a
     // diagnostic or in a fragment with its own query, not just a URL.
     Ok(Regex::new(&format!(
-        r#"([?&#](?:{})=)[^&#\s"\\]*"#,
+        r#"(?i)([?&#](?:{})=)[^&#\s"'<>()\[\]`\\]+"#,
         names.join("|")
     ))?)
 }
@@ -91,6 +96,8 @@ fn redaction(list: &str) -> Result<Regex> {
 impl Settings {
     pub(super) fn configure(&mut self, file: &Value) -> Result<()> {
         use super::startup::setting;
+        self.show_sensitive_headers |=
+            setting::<bool>(file, "/showSensitiveHeaders")?.unwrap_or_default();
         self.snapshot_mode = self.snapshot_mode.or(setting(file, "/snapshot/mode")?);
         self.snapshot_boxes |= setting::<bool>(file, "/snapshot/boxes")?.unwrap_or_default();
         self.image_responses = self.image_responses.or(setting(file, "/imageResponses")?);
@@ -131,7 +138,7 @@ impl Settings {
         Ok(())
     }
     pub(super) fn redacts(&self) -> bool {
-        self.redact_url_params.is_some()
+        self.redact_url_params.is_some() || self.inputs.active()
     }
     pub(super) fn automatic(&self) -> bool {
         self.snapshot_mode.unwrap_or_default() == Snapshots::Full
@@ -207,9 +214,56 @@ impl Settings {
     }
 
     pub(super) fn text<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        match &self.redact_url_params {
-            Some(pattern) => pattern.replace_all(text, "$1<redacted>"),
-            None => Cow::Borrowed(text),
+        let mut filtered = self.inputs.mask(text);
+        if let Some(pattern) = &self.redact_url_params
+            && let Cow::Owned(masked) = pattern.replace_all(&filtered, "$1<redacted>")
+        {
+            filtered = Cow::Owned(masked);
+        }
+        filtered
+    }
+
+    // Browser diagnostics may include a textual call log with ANSI
+    // styling. Keep its header names while hiding the associated values.
+    pub(super) fn diagnostic(&self, text: &str) -> String {
+        static HEADER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"(?im)^((?:\x1b\[[0-9;]*m)*[ \t]*(?:-[ \t]+)?(?:cookie|set-cookie|authorization|proxy-authorization):[ \t]*)[^\r\n]*").unwrap()
+        });
+        if self.show_sensitive_headers || !text.contains(':') {
+            return self.text(text).into_owned();
+        }
+        self.text(&HEADER.replace_all(text, "$1<redacted>"))
+            .into_owned()
+    }
+
+    // Network tools expose structured maps. Apply the policy to the
+    // header sections only, including the single-part file exports.
+    pub(super) fn filter_headers(&self, action: &str, data: &mut Value) {
+        if self.show_sensitive_headers {
+            return;
+        }
+        let mask = |object: &mut Value| {
+            if let Some(fields) = object.as_object_mut() {
+                for (name, value) in fields {
+                    if matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+                    ) {
+                        *value = json!("<redacted>");
+                    }
+                }
+            }
+        };
+        match action {
+            "request-headers" | "response-headers" => mask(data),
+            "request" => {
+                for key in ["requestHeaders", "responseHeaders"] {
+                    if let Some(fields) = data.get_mut(key) {
+                        mask(fields);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -217,26 +271,28 @@ impl Settings {
     // as data. Textual browser observations get the same filtering as
     // the inline result before publication to an authorized workspace.
     pub(super) fn filter_file(&self, action: &str) -> bool {
-        self.redact_url_params.is_some()
-            && matches!(
-                action,
-                "snapshot"
-                    | "aria-snapshot"
-                    | "aria-snapshot-json"
-                    | "find"
-                    | "console"
-                    | "requests"
-                    | "request"
-                    | "request-headers"
-                    | "response-headers"
-                    | "page-errors"
-                    | "websockets"
-                    | "recording-stop"
-            )
+        (!self.show_sensitive_headers
+            && matches!(action, "request" | "request-headers" | "response-headers"))
+            || self.redacts()
+                && matches!(
+                    action,
+                    "snapshot"
+                        | "aria-snapshot"
+                        | "aria-snapshot-json"
+                        | "find"
+                        | "console"
+                        | "requests"
+                        | "request"
+                        | "request-headers"
+                        | "response-headers"
+                        | "page-errors"
+                        | "websockets"
+                        | "recording-stop"
+                )
     }
 
     pub(super) fn filter(&self, value: &mut Value) {
-        if self.redact_url_params.is_none() {
+        if !self.redacts() {
             return;
         }
         match value {

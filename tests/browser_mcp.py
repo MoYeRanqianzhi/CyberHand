@@ -234,6 +234,43 @@ def exercise(binary, root, origin, *options, testing=False):
         assert {"browser_navigate", "browser_click", "browser_run_code_unsafe",
                 "browser_route", "browser_network_request", "browser_tabs",
                 "browser_generate_locator", "browser_webmcp_call", "browser_devices"} <= names
+        if "--secrets" in options:
+            target="input[aria-label]"
+            browser("navigate",url=origin+"/recorder")
+            filled=browser("type",target=target,text="DISPLAY",slowly=True)
+            assert "process.env['DISPLAY']" in filled["code"] and "Alex Example" not in str(filled)
+            assert browser("evaluate",function="""()=> {
+                const v=document.querySelector('input[aria-label]').value
+                console.warn('entered '+v+'?TICKET=demo-value')
+                return {[v]:[v,v.length]}
+            }""")["result"]=={"<secret>DISPLAY</secret>":["<secret>DISPLAY</secret>",13]}
+            filled=browser("fill_form",fields=[{"type":"textbox","target":target,"value":"ALIAS"}])
+            assert "process.env['ALIAS']" in filled["code"] and "Alex Example" not in str(filled)
+            assert browser("evaluate",function="()=>document.querySelector('input[aria-label]').value")["result"]=="<secret>ALIAS</secret>"
+            # A script receives only its own ordinary arguments.
+            assert browser("run",code="return args.label",args={"label":"DISPLAY"})["result"]=="DISPLAY"
+            send("tools/call",{"name":"browser_evaluate","arguments":{
+                "function":"()=>{throw Error(document.querySelector('input[aria-label]').value)}"},
+                "_meta":{"threadId":"a"}},7)
+            failure=read(7)["result"]
+            assert failure["isError"] and "Alex Example" not in str(failure)
+            browser("console_messages",filename="form-console.json")
+            saved=(root/"workspace"/"form-console.json").read_text(encoding="utf8")
+            assert "<secret>DISPLAY</secret>" in saved and "Alex Example" not in saved
+            assert "TICKET=<redacted>" in saved and "demo-value" not in saved
+            browser("evaluate",function="()=>fetch('/api-login').then(r=>r.text())")
+            idx=browser("network_requests",filter="/api-login$")["result"][-1]["index"]
+            for part in ("request","response-headers"):
+                data=browser("network_request",index=idx,**({} if part=="request" else {"part":part}))
+                assert "<redacted>" in str(data) and "other=two" not in str(data),str(data)[:400]
+            browser("network_request",index=idx,part="response-headers",filename="form-headers.json")
+            headers=(root/"workspace"/"form-headers.json").read_text(encoding="utf8")
+            assert "<redacted>" in headers and "other=two" not in headers
+            browser("close")
+            log=next((root/"form-output").glob("session-*/session.md")).read_text(encoding="utf8")
+            assert "<secret>ALIAS</secret>" in log and "Alex Example" not in log and "demo-value" not in log
+            print("MCP local form aliases, code, files, errors and session log masking passed.")
+            return
         if "--init-page" in options or "setup/browser.json" in options:
             def error(action):
                 send("tools/call",{"name":"browser_"+action,"arguments":{},"_meta":{"threadId":"a"}},6)
@@ -1061,6 +1098,15 @@ if __name__ == "__main__":
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
+                (root/"samples.env").write_text("# local fixture\nDISPLAY='Alex Example+'\n")
+                (root/"forms.json").write_text(json.dumps({
+                    "browser":{"launchOptions":{"executablePath":os.environ["CH_TEST_BROWSER"]}},
+                    "secrets":{"DISPLAY":"overridden","ALIAS":"Alex Example"},
+                    "redactUrlParams":["ticket"]
+                }))
+                exercise(executable,root,url,"--browser","--config","forms.json",
+                         "--secrets","samples.env","--browser-root",str(root/"workspace"),
+                         "--output-dir",str(root/"form-output"),"--save-session")
                 setup=root/"setup"
                 setup.mkdir()
                 (setup/"content.ts").write_text("export const title:string='From relative import'")

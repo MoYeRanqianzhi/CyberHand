@@ -422,6 +422,8 @@ fn scrub(value: &mut Value) {
                         | "set-cookie"
                         | "storagestate"
                         | "headers"
+                        | "requestheaders"
+                        | "responseheaders"
                         | "endpoint"
                         | "wsendpoint"
                         | "postdata"
@@ -569,7 +571,14 @@ impl Gateway {
             p["session"] = json!(session);
         }
         let snippet = Box::pin(self.generate(owner, name, &p)).await;
+        // Render code from aliases. Only the final form action is
+        // allowed to see their expanded values, never script arguments.
+        self.settings.inputs.resolve(name, &mut p)?;
+        let part = (name == "network_request").then(|| p["action"].as_str().unwrap().to_owned());
         let mut row = self.execute(owner, name, p).await?;
+        if let Some(part) = part {
+            self.settings.filter_headers(&part, &mut row["result"]);
+        }
         if !matches!(
             name,
             "sessions"

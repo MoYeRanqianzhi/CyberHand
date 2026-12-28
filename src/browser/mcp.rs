@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf, rc::Rc, time::Duration};
 mod codegen;
 mod init;
+mod inputs;
 pub(super) use init::Pages;
 mod output;
 mod remote;
@@ -1385,7 +1386,10 @@ impl Gateway {
     }
 
     async fn submit(&self, owner: &Controller, action: &str, p: Value) -> Result<Value> {
-        let filter = |row: &mut Value| self.settings.filter(row);
+        let filter = |row: &mut Value| {
+            self.settings.filter_headers(action, row);
+            self.settings.filter(row);
+        };
         let filter = self
             .settings
             .filter_file(action)
@@ -1657,7 +1661,7 @@ impl Gateway {
         let reply = match result {
             Ok(out) => out,
             Err(e) => {
-                json!({"isError":true,"content":[{"type":"text","text":self.settings.text(&e.to_string())}]})
+                json!({"isError":true,"content":[{"type":"text","text":self.settings.diagnostic(&e.to_string())}]})
             }
         };
         if let Some(mut args) = log {
