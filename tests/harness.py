@@ -1337,6 +1337,38 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
             assert current == desk.commands(proc.pid, 432) and desk.foreground() == editor
             gesture("press", "esc")
             until(lambda: not desk.commands(proc.pid, 432), "navigation picker stayed open")
+
+            # A resize can reach the X server before the new glyphs.
+            # Compare the bottom row at the same desktop point across
+            # /ne and /new. Require a settled reference for each, then
+            # count the cost of input, polling, capture and JPEG encoding.
+            # Keep this separate from the lighter geometry measurements.
+            def bottom_row(height):
+                hwnd = desk.commands(proc.pid, height)
+                if hwnd:
+                    return desk.command_pixels(send, hwnd, height - 48, 34)
+
+            reference = {}
+            for text, height in [("/ne", 160), ("w", 92)]:
+                gesture("text", text)
+                until(lambda: desk.commands(proc.pid, height), "missing reference menu")
+                time.sleep(.1)
+                reference[height] = bottom_row(height)
+            assert all(reference.values()) and reference[160] != reference[92]
+            times = []
+            for _ in range(samples):
+                for key, height in [("backspace", 160), ("w", 92)]:
+                    start = time.perf_counter_ns()
+                    gesture("press", key)
+                    until(lambda: bottom_row(height) == reference[height],
+                          f"stale command pixels after {key}", interval=.0004)
+                    times.append((time.perf_counter_ns() - start) / 1e6)
+            log(verified_rows=len(times), pixel_p50_ms=round(statistics.median(times), 3),
+                pixel_p95_ms=round(sorted(times)[math.ceil(.95 * len(times)) - 1], 3),
+                pixel_max_ms=round(max(times), 3))
+            assert pin() == first and focused()
+            gesture("press", "esc")
+            until(lambda: not desk.commands(proc.pid, 92), "pixel test picker stayed open")
     second = switch("/new")
     assert second != first, "no fresh pinned session"
     if isinstance(desk, Xvfb):
@@ -2413,7 +2445,7 @@ def main():
     parser.add_argument("--samples", type=int, default=12)
     parser.add_argument("--idle", type=float, default=5)
     parser.add_argument("--expect-reuse", action="store_true",
-                        help="require a stable picker window ID while filtering on Xvfb")
+                        help="verify retained picker IDs and busy-command feedback on Xvfb")
     parser.add_argument("--cold-commands", action="store_true",
                         help="only measure fresh Xvfb launches and the first slash in each")
     parser.add_argument("--navigation", type=int, default=0,

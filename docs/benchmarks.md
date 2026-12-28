@@ -466,15 +466,17 @@ xvfb-run -a -s "-noreset -screen 0 1600x900x24" \
 
 **指令响应**　先用 `cargo build --locked --release -p cyberhand-cli -p cyberhand-harness --bins` 构建。分别计时进程启动、首次打开 `/`、重复打开和逐键筛选。一个筛选周期依次输入 `n`、`e`、`w`、退格和 `w`，每步检查候选窗口的身份和高度。延迟从发送前的目标检查算起，到系统报告可见窗口达到预期尺寸为止，不含显示器实际扫描输出的时间。对照旧版时去掉 `--expect-reuse`。
 
-Windows 使用 [私有桌面测试](../tests/harness_commands.py)，需要 Python 和 psutil。脚本启动独立进程并清空其 `PATH`。最后一次启动还会在不等待中间画面的情况下快速键入 `/new`，检查错拼时按 Enter 不切换会话、退格改正后再确认会新建会话，并检查短时复用的隐藏窗口按时释放。
+Windows 使用 [私有桌面测试](../tests/harness_commands.py)，需要 Python、psutil 和能用 `VK_OEM_2` 输入 `/` 的键盘布局。脚本启动独立进程并清空其 `PATH`。最后一次启动还会在不等待中间画面的情况下快速键入 `/new`，检查错拼时按 Enter 不切换会话、退格改正后再确认会新建会话，并检查短时复用的隐藏窗口按时释放。
 
 ```powershell
-python -B tests/harness_commands.py target/release/cyberhand-harness.exe --cold 10 --samples 30 --idle 5 --expect-reuse
+python -B tests/harness_commands.py target/release/cyberhand-harness.exe --cold 20 --samples 40 --idle 5 --expect-reuse
 ```
 
 X11 使用常驻 CLI 输入。`--cold-commands` 单独测试新进程，每次使用空的图形缓存目录，首次打开菜单时检查它已映射。普通模式还会验证编辑器焦点、筛选后在同一点单击，以及任务结束后需要再次确认。Wayland 使用 [内嵌菜单测试](../tests/harness_wayland.py)，环境要求同 [Wayland 测试](../tests/wayland.py)。它通过截图检查选中行、过滤、退格、确认和关闭，并在指定 `--idle` 时分别测量各状态的进程开销。
 
 两套 Linux 测试都可以加 `--navigation 6`，在不滚动列表的情况下用上下键交替切换前两项。按每秒 30 和 60 键各运行 6 秒，记录实际耗时和 Harness 进程的 CPU 时间、常驻内存，再用截图检查高亮能否恢复原样。脚本统计已发送的按键数。处理较慢时多个按键可能合并到一帧。
+
+X11 还会单独测量候选文字可见的时间。在 `/ne` 和 `/new` 间连续切换，直到 CLI 截取的末行与对应状态的参考图一致。记录的 `pixel_p50_ms` 和 `pixel_p95_ms` 包括按键、等待、截图和 JPEG 编码。开启 `--expect-reuse` 后还检查同一窗口内的忙碌提示与错拼提示确实不同。
 
 ```sh
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 -B tests/harness.py target/release/cyberhand target/release/cyberhand-harness --xvfb --cold-commands --samples 20 --idle 5
