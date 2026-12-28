@@ -76,7 +76,7 @@ async fn read(path: &Path) -> Result<Value> {
         crate::config::strip_jsonc(&mut bytes)?;
         Ok(serde_json::from_slice(&bytes)?)
     } else {
-        collect(path, source::module(path, true)?, true).await
+        collect(&source::module(path.parent().unwrap(), path)?, true).await
     }
 }
 

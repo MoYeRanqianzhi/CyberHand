@@ -75,6 +75,7 @@ openh264 = "0.9.10"
 oxc_allocator = "0.159"
 oxc_ast = "0.159"
 oxc_parser = { version = "0.159", default-features = false }
+oxc_semantic = "0.159"
 oxc_span = "0.159"
 psychoscript = { version = "0.10.3", default-features = false, features = ["compiler"] }
 regex = "1"

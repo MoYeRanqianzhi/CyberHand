@@ -7,13 +7,10 @@ mod report;
 mod source;
 mod worker;
 
-use crate::script::{Event, Script};
+use crate::script::Event;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 use tokio::time::Instant;
 
 #[derive(clap::Args)]
@@ -121,20 +118,15 @@ pub(super) struct Args {
     quiet: bool,
 }
 
-fn script(path: &Path, code: String, args: Value) -> Result<Script> {
-    Script::named(
-        code,
-        args,
-        vec!["browser", "testRunner"],
-        0,
-        Some(path.to_str().context("invalid test file name")?),
-    )
-}
-
 // Collection and configuration are pure. Refuse browser work before
 // dispatch, including operations that might otherwise open a local file.
-async fn collect(path: &Path, code: String, config: bool) -> Result<Value> {
-    let mut script = script(path, code, json!({"collect":true}))?;
+async fn collect(code: &source::Program, config: bool) -> Result<Value> {
+    let tail = if config {
+        "return __chModule0.default;"
+    } else {
+        ""
+    };
+    let mut script = code.script(json!({"collect":true}), tail)?;
     let mut cases = vec![];
     let run = async {
         loop {

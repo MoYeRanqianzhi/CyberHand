@@ -5,7 +5,6 @@ use super::{
     config::{Options, number},
     discover::{Case, Group},
     report::{Paths, Results},
-    script,
 };
 use crate::{
     browser::{Controller, Pool, command},
@@ -117,6 +116,24 @@ impl Worker<'_> {
         row["workerIndex"] = json!(self.index);
         row["parallelIndex"] = json!(self.slot);
         row["retry"] = json!(self.retry);
+        for error in row
+            .get_mut("errors")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            self.group.code.map_error(error);
+        }
+        for step in row
+            .get_mut("steps")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(error) = step.get_mut("error") {
+                self.group.code.map_error(error);
+            }
+        }
         self.rows.push(row);
         Ok(())
     }
@@ -241,11 +258,7 @@ impl Worker<'_> {
         let pool = Pool::default();
         let owner = Controller::new("test", &uuid::Uuid::new_v4().to_string());
         let ids = self.cases.iter().map(Case::id).collect::<Vec<_>>();
-        let program = script(
-            &self.group.file,
-            (*self.group.code).clone(),
-            json!({"ids":ids}),
-        )?;
+        let program = self.group.code.script(json!({"ids":ids}), "")?;
         let result = Box::pin(self.drive(&pool, &owner, program)).await;
         pool.release_all(&owner).await;
         let closed = Box::pin(pool.close(&owner)).await;

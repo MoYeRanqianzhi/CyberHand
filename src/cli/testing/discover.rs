@@ -23,7 +23,7 @@ pub(super) struct Group {
     pub name: String,
     pub file: PathBuf,
     pub relative: String,
-    pub code: Rc<String>,
+    pub code: Rc<source::Program>,
     pub repeat: usize,
     pub cases: Vec<Case>,
 }
@@ -76,7 +76,7 @@ impl Group {
         let mut path = vec![self.relative.as_str()];
         path.extend(row.path.iter().map(String::as_str));
         json!({"testId":case.key,"title":case.title(),"titlePath":path,
-            "project":self.name,"file":self.file,"line":row.location["line"],"column":row.location["column"],
+            "project":self.name,"file":row.location["file"],"line":row.location["line"],"column":row.location["column"],
             "tags":row.tags,"annotations":row.annotations,"repeatEachIndex":self.repeat,
             "timeout":case.timeout,"retries":case.retries,"skip":row.skip,"only":row.only})
     }
@@ -339,7 +339,7 @@ impl Project {
 pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
     let filters = Filters::new(args, options)?;
     let mut plan = vec![];
-    let mut cache = BTreeMap::<PathBuf, (Rc<String>, Vec<Rc<Declaration>>)>::new();
+    let mut cache = BTreeMap::<PathBuf, (Rc<source::Program>, Vec<Rc<Declaration>>)>::new();
     let mut only = false;
     let mut total = 0;
     let default_pattern = Regex::new(r"(?i)\.(test|spec)\.[cm]?[jt]s$")?;
@@ -371,8 +371,8 @@ pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
             }
             let relative = slash(path.strip_prefix(&project.directory)?);
             if !cache.contains_key(&path) {
-                let code = source::module(&path, false)?;
-                let value = collect(&path, code.clone(), false)
+                let code = source::module(&options.root, &path)?;
+                let value = collect(&code, false)
                     .await
                     .with_context(|| format!("collecting {relative}"))?;
                 let declarations: Vec<Declaration> = serde_json::from_value(value)?;

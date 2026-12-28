@@ -80,14 +80,46 @@ pub(crate) enum Event {
     Done(Result<Value>),
 }
 
+/// Lines in the generated test program retain their original newlines.
+/// Rewritten bindings also record column boundaries in UTF-16 units,
+/// matching the interpreter. Only the host supplies these mappings.
+pub(crate) struct Source {
+    pub file: String,
+    pub first: u32,
+    pub text: String,
+    pub columns: Vec<(u32, u32, u32)>,
+}
+
+impl Source {
+    pub(crate) fn locate(sources: &[Self], line: u32, column: u32) -> (&Self, u32, u32) {
+        // The browser prelude occupies the first line. Ordinary run
+        // scripts use one source starting at line one with no rewrites.
+        let line = line.saturating_sub(1);
+        let index = sources
+            .partition_point(|s| s.first <= line)
+            .saturating_sub(1);
+        let source = &sources[index];
+        let line = line.saturating_sub(source.first - 1);
+        let n = source
+            .columns
+            .partition_point(|&(l, c, _)| (l, c) <= (line, column));
+        if n > 0 {
+            let (l, from, to) = source.columns[n - 1];
+            if l == line {
+                return (source, line, to.saturating_add(column - from));
+            }
+        }
+        (source, line, column)
+    }
+}
+
 /// Count a promise when created, including those the program discards
 /// before its first await. A dropped response cannot turn a partial
 /// operation into a successful script receipt.
 #[derive(Default)]
 struct Budget {
     browser_run: uuid::Uuid,
-    browser_source: Option<String>,
-    browser_file: String,
+    sources: Arc<[Source]>,
     calls: AtomicUsize,
     pending: AtomicUsize,
     workflows: AtomicUsize,
@@ -228,10 +260,11 @@ impl Budget {
                 // Call::location follows program_lines to the nearest user
                 // frame. Never trust a filename, line or run ID from JS.
                 let (line, column) = call.location().unwrap_or_default();
+                let (source, line, column) = Source::locate(&budget.sources, line, column);
                 args["_site"] = json!({"run":budget.browser_run.to_string(),
-                    "file":budget.browser_file,"line":line.saturating_sub(1),"column":column});
+                    "file":source.file,"line":line,"column":column});
                 if args["action"] == "tracing-start" && args["sources"] == true {
-                    args["_source"] = json!(budget.browser_source);
+                    args["_source"] = json!(source.text);
                 }
                 if args["action"].as_str().is_some_and(|v| {
                     v.starts_with("api-")
@@ -415,11 +448,35 @@ impl Script {
     }
 
     pub fn named(
-        mut code: String,
+        code: String,
         args: Value,
         tools: Vec<&'static str>,
         slots: usize,
         file: Option<&str>,
+    ) -> Result<Self> {
+        let sources = if tools.contains(&"browser") {
+            Arc::from([Source {
+                file: file.unwrap_or("run.js").to_owned(),
+                first: 1,
+                text: code.clone(),
+                columns: Vec::new(),
+            }])
+        } else {
+            Arc::default()
+        };
+        Self::start(code, args, tools, slots, sources)
+    }
+
+    pub fn test_program(code: String, args: Value, sources: Arc<[Source]>) -> Result<Self> {
+        Self::start(code, args, vec!["browser", "testRunner"], 0, sources)
+    }
+
+    fn start(
+        mut code: String,
+        args: Value,
+        tools: Vec<&'static str>,
+        slots: usize,
+        sources: Arc<[Source]>,
     ) -> Result<Self> {
         ensure!(!code.trim().is_empty(), "empty script");
         ensure!(code.len() <= SOURCE_BYTES, "script exceeds 128 KiB");
@@ -430,8 +487,7 @@ impl Script {
         let (tx, rx) = mpsc::channel(PENDING * 2);
         let budget = Arc::new(Budget {
             browser_run: uuid::Uuid::new_v4(),
-            browser_file: file.unwrap_or("run.js").to_owned(),
-            browser_source: tools.contains(&"browser").then(|| code.clone()),
+            sources,
             ..Budget::default()
         });
         let functions = budget.clone();
@@ -439,7 +495,8 @@ impl Script {
         let browser = tools.contains(&"browser");
         let testing = tools.contains(&"testRunner");
         let typescript = testing
-            && file.is_some_and(|name| {
+            && budget.sources.iter().any(|source| {
+                let name = &source.file;
                 name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".cts")
             });
         if browser {
@@ -481,9 +538,14 @@ impl Script {
                         + WORKFLOW.len()
                         + BROWSER.len()
                         + LOCATOR_TEXT.len()
-                        + ARIA_MATCHER.len()+1
+                        + ARIA_MATCHER.len()
+                        + 1
                         + PRELUDE.len()
-                        + if testing {SUITE_PRELUDE.len()+SUITE.len()+128} else {32},
+                        + if testing {
+                            SUITE_PRELUDE.len() + SUITE.len() + 128
+                        } else {
+                            32
+                        },
                 ),
                 max_heap_bytes: Some(32 << 20),
                 max_output_bytes: Some(4096),
@@ -511,13 +573,17 @@ impl Script {
                     // browser round trip for every intervening operation.
                     // A pause itself still uses the trusted call site
                     // attached to the tool request by Rust.
-                    let source = functions.browser_file.clone();
+                    let sources = functions.sources.clone();
                     globals.push((
                         "__chCallLocation",
                         HostFunction::new(move |_, call| {
-                            let (line,column)=call.location().unwrap_or_default();
-                            HostValue::from_json(&json!({"file":source,"line":line.saturating_sub(1),"column":column}))
-                        }).into(),
+                            let (line, column) = call.location().unwrap_or_default();
+                            let (source, line, column) = Source::locate(&sources, line, column);
+                            HostValue::from_json(
+                                &json!({"file":source.file,"line":line,"column":column}),
+                            )
+                        })
+                        .into(),
                     ));
                     // Browser response bodies and protocol traces are
                     // contiguous bytes, unlike an array of JS values.
@@ -617,7 +683,12 @@ impl Script {
                 let site = error
                     .location
                     .map(|(line, col)| {
-                        format!(" at {}:{col}", line.saturating_sub(u32::from(browser)))
+                        if testing {
+                            let (source, line, col) = Source::locate(&budget.sources, line, col);
+                            format!(" at {}:{line}:{col}", source.file)
+                        } else {
+                            format!(" at {}:{col}", line.saturating_sub(u32::from(browser)))
+                        }
                     })
                     .unwrap_or_default();
                 let message = error.message_lossy();

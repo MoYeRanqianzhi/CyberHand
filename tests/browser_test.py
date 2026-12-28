@@ -108,6 +108,49 @@ test.describe.skip('disabled',()=>test('not run',()=>{throw Error('must skip')})
         assert Path(steps[0]["attachments"][0]["path"]).read_bytes() == bytes([0, 255])
     print("TypeScript, collection, projects, hooks, fixture teardown, attachments and reports passed.")
 
+    write("modules/playwright.config.js", """import {defineConfig} from '@playwright/test'
+import options from './settings.js'
+export default defineConfig(options)""")
+    write("modules/settings.ts", "export default {testDir:'./specs',use:{fruit:'pear'}}")
+    write("modules/shared/state.ts", """import {again} from './index'
+export let visits:number=0
+export function count(){return ++visits}
+export const {value:repeat}={value:()=>again()}
+export default 'count'""")
+    write("modules/shared/index.ts", """import {test as base} from 'playwright/test'
+import * as state from './state'
+export * from './state'
+export {default as label} from './state.js'
+export {expect as assert} from '@playwright/test'
+export const test=base.extend({fruit:['apple',{option:true}]})
+export function again(){return state.count()}
+export async function check(){await test.step('helper',()=>{})}""")
+    write("modules/specs/fruit.spec.js", """import {
+    test, assert, visits, repeat, label, check
+} from '../shared'
+import {count} from '../shared/state'
+test('module',async({fruit})=>{
+    assert(fruit).toBe('pear')
+    assert(count()).toBe(1)
+    assert(repeat()).toBe(2)
+    assert({visits,label}).toEqual({visits:2,label:'count'})
+    assert(((visits)=>visits)(12)).toBe(12)
+    await check()
+})""")
+    r = run("modules", "fruit.spec.js:5")
+    assert r["expected"] == 1, r
+    place = r["tests"][0]["results"][0]["steps"][0]["location"]
+    assert Path(place["file"]).name == "index.ts" and place["line"] == 8, place
+    write("modules/shared/fail.ts", "export default function(){\n    throw Error('in helper')\n}")
+    write("modules/specs/error.spec.js", "import fail from '../shared/fail'; test('error',()=>fail())")
+    r = run("modules", "error.spec.js", fail=True)
+    assert "fail.ts:2:" in r["tests"][0]["results"][0]["errors"][0]["stack"], r
+    write("modules/shared/state.ts", "export * from '../../elsewhere'")
+    assert "outside workspace" in run("modules", "--list", fail=True)["error"]
+    write("modules/shared/state.ts", "import 'node:fs'")
+    assert "unsupported test module" in run("modules", "--list", fail=True)["error"]
+    print("Project-local modules, live bindings, re-exports and source locations passed.")
+
     write("rerun/example.test.js", """import {test,expect} from 'cyberhand/test'
 test.describe.serial('serial',()=>{
     let count=0
