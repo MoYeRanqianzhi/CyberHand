@@ -947,6 +947,12 @@ impl Channel {
             }
             "screenshot" => json!({"binary":result["base64"].take()}),
             "expectScreenshot" => result,
+            "pickLocator" => {
+                json!({"selector":crate::browser::client::portable_selector(&result)?})
+            }
+            "resolveSelector" => {
+                json!({"resolvedSelector":crate::browser::client::portable_selector(&result)?})
+            }
             "pdf" => json!({"pdf":result["base64"].take()}),
             "credentialsCreate" => json!({"credential":result}),
             "credentialsGet" => json!({"credentials":result}),

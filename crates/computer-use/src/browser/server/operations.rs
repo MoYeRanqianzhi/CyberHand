@@ -435,6 +435,18 @@ pub(super) fn prepare(
             "set-headers"
         }
         ("BrowserContext" | "APIRequestContext", _) => context_action(method, p, &mut out)?,
+        ("Frame", "resolveSelector") | ("Page", "pickLocator") => {
+            let ctx = peer.context(&scope.context)?;
+            if let Some(attr) = peer.objects[&ctx].data["testIdAttributeName"].as_str() {
+                out["attribute"] = json!(attr);
+            }
+            if method == "pickLocator" {
+                "pick-locator"
+            } else {
+                "normalize-locator"
+            }
+        }
+        ("Page", "cancelPickLocator") => "cancel-pick-locator",
         ("Page" | "ElementHandle", "screenshot") => {
             screenshot(peer, object, p, &mut out)?;
             "screenshot"

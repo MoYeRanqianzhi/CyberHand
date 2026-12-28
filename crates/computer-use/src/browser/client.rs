@@ -12,6 +12,7 @@ mod recording;
 mod routing;
 mod screencast;
 mod selector;
+pub(super) use selector::portable_selector;
 mod snapshot;
 mod socket;
 mod state;

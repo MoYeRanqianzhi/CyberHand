@@ -2,6 +2,7 @@
 // looks like a handle is still data unless this interpreter registered it.
 function __chHandles() {
     const handles=new Map()
+    const binders=new WeakMap()
     // Keep an explicit whitelist in both realms. A page-provided type
     // tag must never resolve an arbitrary interpreter global.
     const types={i8:Int8Array,ui8:Uint8Array,ui8c:Uint8ClampedArray,i16:Int16Array,ui16:Uint16Array,i32:Int32Array,ui32:Uint32Array,f16:Float16Array,f32:Float32Array,f64:Float64Array,bi64:BigInt64Array,bui64:BigUint64Array}
@@ -71,8 +72,17 @@ function __chHandles() {
         return {arg:encode(value),handles:refs}
     }
     function attach(page,run,loc,register) {
+        binders.set(page,handle)
         function handle(row){
             if(!row)return null
+            // A FrameLocator walks a live selector chain. Once resolved,
+            // pin the native handle to that frame even when the iframe
+            // owner later stops matching the chain.
+            if(row.frameId && page._frameId?.()!==row.frameId){
+                const frame=page._resolveFrame(row.frameId)
+                if(!frame)throw new Error("Frame detached")
+                return binders.get(frame)(row)
+            }
             const target=[{by:"handle",value:row.id}]
             const obj=row.element?loc(target):{}
             const ref={id:row.id,disposed:false}
@@ -105,7 +115,13 @@ function __chHandles() {
             if(row.element){
                 selectors(obj,selector=>obj.locator(selector))
                 obj.contentFrame=()=>page._contentFrame(target)
-                obj.ownerFrame=async()=>page._frameId()?page:page.mainFrame()
+                obj.ownerFrame=async()=>{
+                    alive()
+                    // The channel parent may be the frame that initiated
+                    // the lookup. Ask the peer for the actual DOM owner.
+                    if(row.frameId===undefined)return page._resolveFrame(await run("handle-owner-frame",{handle:row.id}))
+                    return row.frameId?page._resolveFrame(row.frameId):page.mainFrame()
+                }
                 obj.waitForElementState=async(state,opts)=>{
                     if(state==="stable"){
                         return obj.evaluate(async el=>{

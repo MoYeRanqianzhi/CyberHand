@@ -5109,6 +5109,53 @@ def check_channel_movies(guest, folder, tab):
     print("Remote video streaming, early saves, independent files and deletion passed.")
 
 
+def check_channel_locators(peer):
+    """The wire parent may be the querying frame, not the DOM owner."""
+    row=peer("run-code",r"""async page=>{
+        const p=await page.context().newPage()
+        try{
+            p.setDefaultTimeout(11000)
+            await p.setContent('<button data-testid="go" onclick="window.taps++">Select</button>'+
+                '<input data-qa="note"><iframe name="child" data-qa="sub" srcdoc="<button data-qa=inner>Inner</button>"></iframe>')
+            const leaf=p.frameLocator('[name="child"]').locator("button")
+            const el=await leaf.elementHandle(),owner=await el.ownerFrame(),outer=await owner.frameElement()
+            const normal=await leaf.normalize(),btn=p.locator("button")
+            const out=[owner===p.frame("child"),await outer.ownerFrame()===p.mainFrame(),
+                await outer.contentFrame()===owner,await normal.textContent(),(await btn.normalize()).toString()]
+            selectors.setTestIdAttribute("data-qa")
+            const custom=await leaf.normalize()
+            out.push(custom.toString(),await custom.textContent(),(await p.locator("input").normalize()).toString())
+            await p.locator("iframe").evaluate(f=>f.name="renamed")
+            out.push(await el.ownerFrame()===owner,await el.textContent(),await el.evaluate(n=>n.textContent),
+                await (await el.getProperty("tagName")).jsonValue())
+            let missing=false
+            try{await p.locator(".absent").normalize()}catch(e){missing=true}
+            out.push(missing)
+            await p.evaluate(()=>window.taps=0)
+            const pick=()=>p.pickLocator({timeout:18000}).catch(e=>e.message)
+            const pending=pick()
+            await p.locator("[data-cyberhand-picker],x-pw-glass").first().waitFor({state:"attached"})
+            const box=await btn.boundingBox()
+            await p.mouse.move(box.x+4,box.y+5)
+            await p.mouse.click(box.x+4,box.y+5)
+            const selected=await pending
+            if(typeof selected==="string")throw new Error(selected)
+            out.push(await p.evaluate(()=>window.taps))
+            await selected.click()
+            out.push(await p.evaluate(()=>window.taps))
+            const cancel=pick()
+            await p.cancelPickLocator()
+            return [...out,await cancel]
+        }finally{
+            await p.close()
+            await page.bringToFront()
+        }
+    }""")["result"]
+    assert row==[True,True,True,"Inner","getByTestId('go')","getByTestId('sub').contentFrame().getByTestId('inner')",
+                 "Inner","getByTestId('note')",True,"Inner","Inner","BUTTON",True,0,1,"Locator picking was cancelled"],row
+    print("Remote picker, frame owners, normalized selectors and per-run test IDs passed.")
+
+
 def check_channel_recordings(peer, folder, tab):
     """Exchange bytes only. Each peer has an independent output directory."""
     folder.mkdir()
@@ -5194,6 +5241,7 @@ def check_clients(cli,root,origin,config):
         check_download_stream(peer,root,second["tab"])
         check_upload_stream(peer,root,second["tab"])
         check_file_events(peer,root,second["tab"])
+        check_channel_locators(peer)
         check_web_assertions(peer)
         check_selector_engines(peer,root)
         check_channel_recordings(peer,root/"ch-recordings",second["tab"])
@@ -5273,6 +5321,7 @@ def check_clients(cli,root,origin,config):
                 check_download_stream(peer,root,remote_page["tab"])
                 check_upload_stream(peer,root,remote_page["tab"])
                 check_file_events(peer,root,remote_page["tab"],official=True)
+                check_channel_locators(peer)
                 check_web_assertions(peer)
                 check_selector_engines(peer,root)
                 check_channel_recordings(peer,root/"pw-recordings",remote_page["tab"])

@@ -171,10 +171,10 @@ function __browserAPI(host,delay=__chDelay) {
         async function send(action, params = {}, overlays, signal) {
             const options = {...params, action, _realms:true}
             withEngines(options)
-            if(action==="handle-eval" || action==="handle-wait" || signal)options._cooperative=true
+            if(action==="handle-eval" || action==="handle-wait" || action==="pick-locator" || signal)options._cooperative=true
             if(action.startsWith("handle-"))usedHandles=true
             if(usedHandles)options._handles=true
-            if(handlers.size || options._dialogs || action==="cdp-send" || signal)options._callbacks=true
+            if(handlers.size || options._dialogs || action==="cdp-send" || action==="pick-locator" || signal)options._callbacks=true
             if(cdp.active() && !action.startsWith("cdp-"))options._cdp=true
             if (name !== undefined) options.session = name
             if (id && !["open","attach","connect"].includes(action)) options.browserId = id
@@ -739,6 +739,7 @@ function __browserAPI(host,delay=__chDelay) {
                     async hideHighlight(){await op("hide-highlight")},
                     describe:description=>({...locator,description:()=>description}),
                     description:()=>null,
+                    generateLocator:opts=>op("generate-locator",{attribute:testIdAttribute,...opts}),
                     async normalize(){return portableLocator(await op("normalize-locator",{attribute:testIdAttribute}))},
                     toString:()=>__chLocatorText(frames,target)
                 }
@@ -748,7 +749,7 @@ function __browserAPI(host,delay=__chDelay) {
                     isVisible:"visible",isHidden:"hidden",isEnabled:"enabled",isDisabled:"disabled",isEditable:"editable",
                     isChecked:"checked",boundingBox:"bounding-box",waitFor:"wait-for",
                     ariaSnapshot:"aria-snapshot",ariaSnapshotJSON:"aria-snapshot-json",
-                    read:"read",generateLocator:"generate-locator"}
+                    read:"read"}
                 for (const k of Object.keys(actions)) locator[k]=opts=>op(actions[k],opts)
                 attachLocator(locator,target)
                 return locator

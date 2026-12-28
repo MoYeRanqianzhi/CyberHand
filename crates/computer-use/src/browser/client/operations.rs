@@ -174,7 +174,14 @@ impl PlaywrightBrowser {
             limit
         };
         let mut receiver = frame.to_owned();
-        let mut path = self.target(frame, p)?;
+        // A returned handle already identifies the remote document.
+        // Replaying its original frame selector could select a later
+        // replacement or fail after the owner element was renamed.
+        let mut path = if p["handle"].is_string() || p["target"][0]["by"] == "handle" {
+            None
+        } else {
+            self.target(frame, p)?
+        };
         let handle = p["handle"].as_str().or_else(|| {
             (p["target"][0]["by"] == "handle")
                 .then(|| p["target"][0]["value"].as_str())
@@ -361,6 +368,14 @@ impl PlaywrightBrowser {
                 element = true;
                 "boundingBox"
             }
+            "normalize-locator" | "generate-locator" => {
+                ensure!(path.is_some(), "expected a locator to normalize");
+                "resolveSelector"
+            }
+            "pick-locator" | "cancel-pick-locator" => {
+                return Box::pin(self.pick(page, p, limit, action == "cancel-pick-locator")).await;
+            }
+            "handle-owner-frame" => "ownerFrame",
             "content-frame" => {
                 element = true;
                 "contentFrame"
@@ -632,12 +647,24 @@ impl PlaywrightBrowser {
                     Ok(Value::Array(items))
                 })?
             }
-            "content-frame" => self.rpc.state(|s| {
-                s.target(&result, "frame", "Frame")
-                    .ok()
-                    .map(|o| json!(o.id))
-                    .unwrap_or_default()
-            }),
+            "normalize-locator" | "generate-locator" => {
+                let mut locator =
+                    Box::pin(self.portable(page, text(&result, "resolvedSelector")?, p, limit))
+                        .await?;
+                if action == "generate-locator" {
+                    locator["target"].take()
+                } else {
+                    locator
+                }
+            }
+            "content-frame" | "handle-owner-frame" => self.rpc.state(|s| -> Result<Value> {
+                if result.get("frame").is_none() {
+                    return Ok(Value::Null);
+                }
+                let owner = s.target(&result, "frame", "Frame")?;
+                ensure!(owner.parent == page, "frame belongs to another page");
+                Ok(json!(owner.id))
+            })?,
             "select" => result["values"].take(),
             "set-content" => {
                 self.rpc.state(|s| s.invalidate_views(page));

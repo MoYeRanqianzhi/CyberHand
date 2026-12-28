@@ -13,7 +13,10 @@ function __chLocatorText(frames,steps) {
         if(by==="nth")return value===0?"first()":value===-1?"last()":"nth("+value+")"
         if(by==="custom")return "locator("+quote(engine+"="+value)+")"
         if(["role","text","testId","placeholder","label","title","altText","ref"].includes(by)){
-            const keys=Object.keys(options).filter(k=>k!=="attribute" && /^[A-Za-z]+$/.test(k) && options[k]!==undefined)
+            // In the channel grammar every string carries a matching
+            // mode. Omit implicit defaults when rendering script syntax.
+            const keys=Object.keys(options).filter(k=>k!=="attribute" && /^[A-Za-z]+$/.test(k) && options[k]!==undefined &&
+                (k!=="exact" || (by!=="testId" && options.exact===true)))
             const args=keys.map(k=>k+": "+print(options[k]))
             return "getBy"+by[0].toUpperCase()+by.slice(1)+"("+print(value)+(args.length?", { "+args.join(", ")+" }":"")+")"
         }

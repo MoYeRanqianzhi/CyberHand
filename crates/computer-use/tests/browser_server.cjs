@@ -877,6 +877,7 @@ async function screenshotAssertions(first){
         const inner=await check({locator:frame,mask:[frame]})
         png(inner.actual,50,30)
         await frame.evaluate(e=>e.style.background='green')
+        assert.equal(await (await frame.normalize()).evaluate(e=>e.tagName),'MAIN')
         const element=await frame.elementHandle()
         const child=page.frames()[1]
         assert.equal(await element.ownerFrame(),child)
@@ -1172,6 +1173,31 @@ async function test(){
     assert.equal(await a.locator('main').filter({has:a.locator('by-key=a')}).count(),1)
     selectors.setTestIdAttribute('data-qa')
     assert.equal(await a.getByTestId('save').textContent(),'Apply')
+    // Verify a generated selector can resolve a replacement node. The
+    // picker consumes its trusted click and releases the next one.
+    const normalized=await a.locator('button').normalize()
+    await a.evaluate(()=>{
+        window.taps=0
+        const replacement=document.createElement('button')
+        replacement.dataset.qa='save'
+        replacement.textContent='Confirm'
+        replacement.onclick=()=>++window.taps
+        document.querySelector('button').replaceWith(replacement)
+    })
+    assert.equal(await normalized.textContent(),'Confirm')
+    await assert.rejects(a.locator('.missing').normalize(),/No element matching/)
+    const pick=a.pickLocator()
+    await a.locator('[data-cyberhand-picker]').waitFor({state:'attached'})
+    const button=await normalized.boundingBox()
+    await a.mouse.click(button.x+5,button.y+5)
+    const selected=await pick
+    assert.equal(await a.evaluate(()=>window.taps),0)
+    await selected.click()
+    assert.equal(await a.evaluate(()=>window.taps),1)
+    const cancelled=assert.rejects(a.pickLocator(),/cancelled/)
+    await a.locator('[data-cyberhand-picker]').waitFor({state:'attached'})
+    await a.cancelPickLocator()
+    await cancelled
     await assert.rejects(selectors.register('by-key',()=>({})),/already registered/)
     await assertions(a)
     await left.addCookies([{name:'owner',value:'left',url:'https://example.test'}])

@@ -129,7 +129,157 @@ fn custom_steps(path: &mut Value) -> Result<Vec<&mut Value>> {
     Ok(result)
 }
 
+// A Playwright recorder is shared by every page in one context. Keep
+// the requesting run and page here, because the peer sees a single
+// connection even when several interpreters are using it.
+pub(super) struct Pick {
+    page: String,
+    run: Option<Uuid>,
+    id: Uuid,
+}
+
+struct Picking<'a> {
+    rpc: &'a super::Rpc,
+    context: String,
+    id: Uuid,
+}
+
+impl Drop for Picking<'_> {
+    fn drop(&mut self) {
+        self.rpc.state(|s| {
+            if s.pickers
+                .get(&self.context)
+                .is_some_and(|pick| pick.id == self.id)
+            {
+                s.pickers.remove(&self.context);
+            }
+        });
+    }
+}
+
 impl super::PlaywrightBrowser {
+    pub(super) async fn pick(
+        &self,
+        page: &str,
+        p: &Value,
+        limit: Duration,
+        cancel: bool,
+    ) -> Result<Value> {
+        let run = p.get("_script").map(|_| run_id(p)).transpose()?;
+        let id = Uuid::new_v4();
+        let context = self.rpc.state(|s| -> Result<_> {
+            let context = s.object(page, "Page")?.parent.clone();
+            let active = s.pickers.get(&context);
+            if cancel {
+                return Ok(active
+                    .filter(|pick| pick.run == run && pick.page == page)
+                    .map(|_| context));
+            }
+            ensure!(
+                active.is_none_or(|pick| pick.run == run),
+                "another run is selecting an element"
+            );
+            s.pickers.insert(
+                context.clone(),
+                Pick {
+                    run,
+                    page: page.to_owned(),
+                    id,
+                },
+            );
+            Ok(Some(context))
+        })?;
+        let Some(context) = context else {
+            return Ok(Value::Null);
+        };
+        if cancel {
+            self.rpc
+                .call(page, "cancelPickLocator", json!({}), limit)
+                .await?;
+            return Ok(Value::Null);
+        }
+        // Reserve ownership before the first await. Cancelling a pending
+        // RPC sends its own abort, even if the interpreter never resumes.
+        let guard = Picking {
+            rpc: &self.rpc,
+            context,
+            id,
+        };
+        let result = self.rpc.call(page, "pickLocator", json!({}), limit).await?;
+        drop(guard);
+        self.portable(page, text(&result, "selector")?, p, limit)
+            .await
+    }
+
+    // The peer caches a test ID setting per document. Changing it on
+    // the context would leak across runs and miss already-loaded frames.
+    // Keep the wire's generated frame boundaries, then re-evaluate the
+    // normalizer with the requesting run's attributes in each document.
+    pub(super) async fn portable(
+        &self,
+        page: &str,
+        selector: &str,
+        p: &Value,
+        limit: Duration,
+    ) -> Result<Value> {
+        let mut locator = crate::browser::server::read_portable(selector)?;
+        let Some(attr) = p["attribute"]
+            .as_str()
+            .filter(|name| *name != "data-testid")
+        else {
+            return Ok(locator);
+        };
+        let main = self.rpc.state(|s| s.main(page).map(String::from))?;
+        let mut prefix = String::new();
+        let expression = format!(
+            "(el,attribute)=>({})(null,'generate-locator',{{attribute}},[el])",
+            include_str!("../selectors.js")
+        );
+        let mut frames = locator["frames"].take();
+        for steps in frames
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .chain([&mut locator["target"]])
+        {
+            prefix.push_str(&encode_steps(steps)?);
+            let args = json!({"selector":prefix,"strict":true,"expression":expression,"isFunction":true,
+                "arg":{"value":{"s":attr},"handles":[]}});
+            let result = self.rpc.call(&main, "evalOnSelector", args, limit).await?;
+            let data = super::plain(&super::serialized::decode(&result["value"], 0)?)?;
+            // A compromised page can alter main-world builtins. Accept
+            // only the normalizer's finite set of portable step kinds,
+            // with no document references or custom selector factories.
+            let values = data
+                .as_array()
+                .context("expected generated locator steps")?;
+            ensure!(
+                !values.is_empty()
+                    && values.iter().all(|s| matches!(
+                        s["by"].as_str(),
+                        Some(
+                            "css"
+                                | "text"
+                                | "role"
+                                | "label"
+                                | "placeholder"
+                                | "title"
+                                | "altText"
+                                | "testId"
+                                | "nth"
+                        )
+                    )),
+                "invalid generated locator"
+            );
+            let encoded = encode_steps(&data)?;
+            ensure!(encoded.len() <= 64 << 10, "generated locator too large");
+            *steps = data;
+            prefix.push_str(" >> internal:control=enter-frame >> ");
+        }
+        locator["frames"] = frames;
+        Ok(locator)
+    }
+
     async fn install_path(
         &self,
         page: &str,
@@ -308,6 +458,25 @@ impl super::PlaywrightBrowser {
         self.install_target(page, frame, p, &sources, run, limit)
             .await
     }
+}
+
+fn encode_steps(steps: &Value) -> Result<String> {
+    path(steps, 0, &|_| bail!("nonportable element reference"))
+}
+
+// The wire represents a reusable locator as one selector, including
+// all frame boundaries. Never export a document-local reference.
+pub(in crate::browser) fn portable_selector(locator: &Value) -> Result<String> {
+    let mut items = locator["frames"]
+        .as_array()
+        .context("expected frame steps")?
+        .iter()
+        .map(encode_steps)
+        .collect::<Result<Vec<_>>>()?;
+    items.push(encode_steps(&locator["target"])?);
+    let selector = items.join(" >> internal:control=enter-frame >> ");
+    ensure!(selector.len() <= 64 << 10, "generated selector too large");
+    Ok(selector)
 }
 
 fn matcher(value: &Value, exact: bool) -> Result<String> {

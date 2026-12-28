@@ -234,6 +234,14 @@ pub(super) fn apply(command: &mut Value, selector: &str, first: bool) -> Result<
     Ok(())
 }
 
+// Only return selector steps to the interpreter. In particular, a
+// peer cannot use its optional locatorCode to inject script source.
+pub(in crate::browser) fn read_portable(selector: &str) -> Result<Value> {
+    ensure!(selector.len() <= 64 << 10, "generated selector too large");
+    let (frames, target) = parse(selector, 0)?;
+    Ok(json!({"frames":frames,"target":target}))
+}
+
 fn parse(mut input: &str, depth: usize) -> Result<(Vec<Value>, Vec<Value>)> {
     ensure!(depth <= 16, "nested selector too deep");
     let mut frames = vec![];
