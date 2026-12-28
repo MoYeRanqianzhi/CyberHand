@@ -685,7 +685,9 @@ export default defineConfig({
 
 设置 `use.connectOptions` 会让 `browser`、`context`、`page` 夹具使用已有的 Playwright 服务端。先在宿主的浏览器预设中配置 `wsEndpoint` 和需要的 `wsHeaders`，在测试配置里用 `use: {preset: "peer", connectOptions: {timeout: 10000}}` 引用它。也可在 `connectOptions` 传入相同的 `wsEndpoint`。测试文件不能自行授予连接权限或覆盖握手头。地址不匹配或连接失败时用例会报错。
 
-`use.contextOptions` 可传入 `recordHar` 等上下文设置。直接设置的 `use.viewport`、`use.locale` 等同名选项优先。使用 `use.reuseContext: true` 可让同一 Worker 的用例通过复用接口申请上下文。兼容的配置可从空白页开始，旧句柄失效。CyberHand 本机为每次申请分配新的存储分区，只有支持按连接隔离的服务端才会复用底层上下文。开启录像时，每个用例使用独立上下文。
+`use.contextOptions` 可传入 `recordHar` 等上下文设置。直接设置的 `use.viewport`、`use.locale` 等同名选项优先。测试中手动调用 `browser.newContext()`、`browser.newPage()` 和 `playwright.request.newContext()` 也会继承当前用例中适用的设置。单次调用的显式参数优先。
+
+使用 `use.reuseContext: true` 可让同一 Worker 的用例通过复用接口申请上下文。兼容的配置可从空白页开始，旧句柄失效。CyberHand 本机为每次申请分配新的存储分区，只有支持按连接隔离的服务端才会复用底层上下文。开启录像时，每个用例使用独立上下文。
 
 在配置中用 `webServer` 管理本地服务。顶层服务在全局准备之前启动，项目服务在准备之后启动、在清理回调之前停止。项目选择包含依赖和清理项目。可以传一个对象或数组。单个对象只指定 `port` 时，默认 `baseURL` 为 `http://localhost:<port>`，显式的 `use.baseURL` 优先。
 

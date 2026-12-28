@@ -2,7 +2,7 @@
 // carry a debugger socket or any authority over a sibling's browser.
 // Capture the ID returned by the first operation on a session or a tab
 // so later selections cannot silently redirect an existing handle.
-function __browserAPI(host,delay=__chDelay) {
+function __browserAPI(host,delay=__chDelay,defaults={}) {
     const errors={TimeoutError:class TimeoutError extends Error {
         constructor(message){super(message);this.name="TimeoutError"}
     }}
@@ -1190,10 +1190,16 @@ function __browserAPI(host,delay=__chDelay) {
             return page
         }
         async function createContext(opts,reuse) {
+            // Tests also open contexts directly from the worker browser.
+            // Capture the effective settings now. A later case may change
+            // the defaults while an existing handle is still in scope.
+            opts={...defaults.context,...opts}
             const {recordHar,name,...settings}=opts
             const key=name || autoName("context")
             const row=await send("context-new",{name:key,options:__chClientOptions(settings),reuse})
             nativeContexts.set(row.result,key)
+            if(defaults.actionTimeout && opts.timeout===undefined)opts.timeout=defaults.actionTimeout
+            if(defaults.navigationTimeout && opts.navigationTimeout===undefined)opts.navigationTimeout=defaults.navigationTimeout
             const ctx=context(key,opts)
             try{
                 // Restored pages have fresh identities and already exist
@@ -1239,7 +1245,7 @@ function __browserAPI(host,delay=__chDelay) {
             },async detach(){await send("detach")},
             // This factory follows the bound endpoint. The top-level
             // request factory always creates an independent local jar.
-            request:__chRequestFactory(host,options=>send("api-new",{options,scoped:true})),
+            request:__chRequestFactory(host,options=>send("api-new",{options,scoped:true}),defaults),
             newContext:(opts={})=>createContext(opts,false),
             newContextForReuse:(opts={})=>createContext(opts,true),
             _newContextForReuse:(opts={})=>createContext(opts,true),
@@ -1272,9 +1278,11 @@ function __browserAPI(host,delay=__chDelay) {
             return channel
         }
         function launch(options={}){
+            options={...defaults.launch,...options}
             return session(options.session || autoName("launch")).open({...options,browser:launchChannel(options)})
         }
         async function launchServer(options={}){
+            options={...defaults.launch,...options}
             const name=options.session || autoName("server")
             const row=await host({...options,browser:launchChannel(options),session:name,action:"launch-server"})
             const target={session:name,browserId:row.browserId}
@@ -1318,6 +1326,7 @@ function __browserAPI(host,delay=__chDelay) {
             },
             async launchPersistentContext(userDataDir,options={}){
                 if(typeof userDataDir!=="string")throw new TypeError("Expected a profile name or empty string")
+                options={...defaults.context,...options}
                 const {recordHar,recordVideo,...settings}=options
                 const instance=await launch({...settings,profileKey:userDataDir,options:{recordVideo}})
                 const ctx=instance.context(undefined,options)
@@ -1330,7 +1339,7 @@ function __browserAPI(host,delay=__chDelay) {
     }
     const engines={chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit")}
     const browser=session()
-    return {browser,page:browser.page(),request:__chRequestFactory(host),...engines,expect:__chExpect(delay,host),selectors,devices,errors}
+    return {browser,page:browser.page(),request:__chRequestFactory(host,undefined,defaults),...engines,expect:__chExpect(delay,host),selectors,devices,errors}
 }
 
 // Registrations are private to the live page object in this interpreter.

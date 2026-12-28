@@ -1,7 +1,7 @@
 // Test declarations are collected without opening a browser. The host
 // schedules groups of case IDs. Replaying the same declarations in a
 // fresh interpreter gives each worker its own lexical and fixture state.
-function __chSuite(api) {
+function __chSuite(api,browserDefaults) {
     const signal=command=>{
         try{return tools.testRunner(command)}
         catch(error){throw new Error(error.error??String(error))}
@@ -203,7 +203,7 @@ function __chSuite(api) {
             for(let i=0;i<cases.length;i+=32)signal({event:"collect",cases:cases.slice(i,i+32).map(metadata)})
             return cases.length
         }
-        const worker=__chFixtures(api,signal)
+        const worker=__chFixtures(api,signal,browserDefaults)
         const selected=args.ids.map(id=>cases[id])
         for(let index=0;index<selected.length;index++){
             const item=selected[index]
@@ -227,6 +227,7 @@ function __chSuite(api) {
                 // case in this same file. Honor reporter decisions before
                 // any auto fixtures or hooks run for this case.
                 if(info.expectedStatus==="skipped")throw skip
+                scope.prepare()
                 for(const suite of item.groups)if(["skip","fixme"].includes(suite.kind))modify(suite.kind)
                 if(item.kind && item.kind!=="only")modify(item.kind)
                 for(const suite of item.groups){

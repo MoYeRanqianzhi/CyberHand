@@ -805,6 +805,45 @@ test('context-only option',async({page,headless,baseURL,serviceWorkers})=>{
         assert any(e["request"]["url"]==origin+"/recorded" for e in entries),entries
         print("Nested context options and per-test HAR output passed.")
 
+        # A manually created page or request client should see the
+        # current test's options even if no page fixture is requested.
+        write("manual/playwright.config.js","export default "+json.dumps({"workers":1,"use":{
+            "preset":"chromium","contextOptions":{"baseURL":origin,"viewport":{"width":650,"height":300}},
+            "extraHTTPHeaders":{"X-Project":"outer"},"testIdAttribute":"tid"}}))
+        write("manual/defaults.spec.js","""import {test,expect} from '@playwright/test'
+// The first runnable test supplies the pool used by beforeAll.
+test.beforeAll(async({browser})=>{
+    const p=await browser.newPage()
+    try{await p.goto('/setup');expect(await p.evaluate(()=>innerWidth)).toBe(702)}
+    finally{await p.close()}
+})
+test.describe('overrides',()=>{
+    test.use({viewport:{width:702,height:320},extraHTTPHeaders:{'X-Project':'inner'}})
+    test('active',async({browser,playwright})=>{
+        const ctx=await browser.newContext()
+        const request=await playwright.request.newContext()
+        try{
+            const p=await ctx.newPage()
+            await p.goto('/inner')
+            expect(await p.evaluate(()=>innerWidth)).toBe(702)
+            await p.setContent('<button tid="ok">OK</button>')
+            await expect(p.getByTestId('ok')).toHaveCount(1)
+            expect((await (await request.get('/api')).json()).header).toBe('inner')
+        }finally{await ctx.close();await request.dispose()}
+    })
+})
+test('restored',async({browser,playwright})=>{
+    const p=await browser.newPage({viewport:{width:551,height:320}})
+    const request=await playwright.request.newContext()
+    try{
+        await p.goto('/outer')
+        expect(await p.evaluate(()=>innerWidth)).toBe(551)
+        expect((await (await request.get('/api')).json()).header).toBe('outer')
+    }finally{await p.close();await request.dispose()}
+})""")
+        assert run("manual")["expected"]==2
+        print("Manual context, page and request defaults, overrides and restoration passed.")
+
     write("chunks/playwright.config.js", "export default " + json.dumps({
         "workers": 3, "projects": [{"name": key, "use": {"browserName": key, "preset": key}}
                                    for key in presets]}))

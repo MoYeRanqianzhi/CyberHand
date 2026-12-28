@@ -22,7 +22,7 @@ const SUITE: &str = concat!(
     "\n",
     include_str!("cli/testing/fixtures.js"),
 );
-const SUITE_PRELUDE: &str = "const process={env:args.env??{}};const __chTestAPI=__chSuite({browser,request,chromium,firefox,webkit,expect,selectors,devices,errors});const {test,mergeTests,mergeExpects,defineConfig,console}=__chTestAPI;";
+const SUITE_PRELUDE: &str = "const process={env:args.env??{}};const __chTestAPI=__chSuite({browser,request,chromium,firefox,webkit,expect,selectors,devices,errors},__chBrowserDefaults);const {test,mergeTests,mergeExpects,defineConfig,console}=__chTestAPI;";
 const LOCATOR_TEXT: &str = cyberhand_computer_use::browser::Locator::JAVASCRIPT_FORMATTER;
 const ARIA_MATCHER: &str = cyberhand_computer_use::browser::AriaOptions::JAVASCRIPT_MATCHER;
 const BROWSER: &str = concat!(
@@ -46,7 +46,7 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/websocket.js"),
 );
-const PRELUDE: &str = "const {Blob,File,FormData,multipart:__chMultipart}=__chFormTypes();const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices,errors}=__browserAPI(tools.browser);const {AbortController,AbortSignal,setTimeout,clearTimeout}=__chAbortTypes();";
+const PRELUDE: &str = "const {Blob,File,FormData,multipart:__chMultipart}=__chFormTypes();const __chBrowserDefaults={};const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices,errors}=__browserAPI(tools.browser,__chDelay,__chBrowserDefaults);const {AbortController,AbortSignal,setTimeout,clearTimeout}=__chAbortTypes();";
 
 /// Workflow identity is captured in Rust closures, never read from JS
 /// arguments. A retained method cannot reopen a finished group.

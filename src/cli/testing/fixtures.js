@@ -1,7 +1,7 @@
 // Fixture descriptors keep their identity across tests. Each invocation
 // has its own test cache and reads only the worker fixtures it needs.
 // A suspended use() holds the fixture's lexical state until teardown.
-function __chFixtures(api,signal){
+function __chFixtures(api,signal,browserDefaults){
     const workers=new Map(),cleanup=[],params=new Map(),layers=new Map()
     const system={}
     const optionNames=["acceptDownloads","baseURL","bypassCSP","clientCertificates","colorScheme","contrast",
@@ -143,6 +143,30 @@ function __chFixtures(api,signal){
             return map
         }
         const primary=registrations(item.definitions)
+        // Test-scoped defaults also apply to manual newContext calls.
+        // Filter the independent HTTP client's settings to avoid passing
+        // it page-only options or artifact paths. A new case replaces
+        // each layer instead of leaving fields from a previous case.
+        function install(context,values){
+            browserDefaults.context=context
+            browserDefaults.request=read(requestOptions,context)
+            browserDefaults.actionTimeout=values.actionTimeout
+            browserDefaults.navigationTimeout=values.navigationTimeout
+            api.selectors.setTestIdAttribute(values.testIdAttribute??defaults.testIdAttribute)
+        }
+        async function combined(map,get,fields){
+            const context=await get("contextOptions")
+            if(!context || typeof context!=="object" || Array.isArray(context))
+                throw new TypeError("Expected contextOptions object")
+            const settings={...context}
+            // Only explicit options or fixture overrides should replace
+            // the host preset. A fixture's implicit value is a fallback.
+            for(const key of fields)if(options[key]!==undefined || !map.get(key).entry.builtin){
+                const value=await get(key)
+                if(value!==undefined)settings[key]=value
+            }
+            return settings
+        }
         async function build(record,map,workerOnly,chain){
             const {name,entry,worker}=record
             if(workerOnly&&!worker)throw new Error("Test fixture "+name+" cannot be used in worker scope")
@@ -208,15 +232,7 @@ function __chFixtures(api,signal){
                     return browser
                 }
                 if(name==="context"||name==="request"){
-                    const contextOptions=await get("contextOptions")
-                    if(!contextOptions || typeof contextOptions!=="object" || Array.isArray(contextOptions))
-                        throw new TypeError("Expected contextOptions object")
-                    // Pass through context-only settings such as recordHar
-                    // without sending them to the independent HTTP client.
-                    // Implicit fixture defaults must not override a preset.
-                    const fields=name==="request"?requestOptions:optionNames
-                    const explicit=fields.filter(k=>options[k]!==undefined || !map.get(k).entry.builtin)
-                    const settings={...contextOptions,...read(explicit,await resolve(explicit))}
+                    const settings=await combined(map,get,name==="request"?requestOptions:optionNames)
                     if(name==="request"){
                         const client=await api.request.newContext(read(requestOptions,settings))
                         dispose.push(()=>client.dispose())
@@ -261,7 +277,6 @@ function __chFixtures(api,signal){
                     const timeout=await get("actionTimeout"),navigation=await get("navigationTimeout")
                     if(timeout)context.setDefaultTimeout(timeout)
                     if(navigation)context.setDefaultNavigationTimeout(navigation)
-                    api.selectors.setTestIdAttribute(await get("testIdAttribute"))
                     return context
                 }
                 if(name==="page"){
@@ -286,7 +301,23 @@ function __chFixtures(api,signal){
             // Reading a suspended case must never start an unused page
             // fixture or replace a failed setup with a fresh browser.
             page:()=>tests.get(primary.get("page").entry),
+            // A modifier may use a browser before the automatic
+            // fixtures run. Replace the previous case's defaults first,
+            // without starting any test-scoped dependencies.
+            prepare(){
+                browserDefaults.launch={...options.launchOptions,...read(["headless","channel"],options)}
+                install({...options.contextOptions,...read(optionNames,options)},options)
+            },
             async auto(workerOnly=false){
+                const get=name=>build(primary.get(name),primary,workerOnly,[])
+                if(workerOnly){
+                    browserDefaults.launch={...await get("launchOptions"),headless:await get("headless"),channel:await get("channel")}
+                }else{
+                    install(await combined(primary,get,optionNames),{
+                        actionTimeout:await get("actionTimeout"),navigationTimeout:await get("navigationTimeout"),
+                        testIdAttribute:await get("testIdAttribute")
+                    })
+                }
                 for(const record of primary.values())if(record.entry.options.auto && (!workerOnly||record.worker))
                     await build(record,primary,workerOnly,[])
             },

@@ -323,9 +323,9 @@ function __chClientOptions(options){
     })}
 }
 
-function __chRequestFactory(host,open){
+function __chRequestFactory(host,open,defaults={}){
     return {async newContext(options={}){
-        options=__chClientOptions(options)
+        options=__chClientOptions({...defaults.request,...options})
         const requestContext=(await (open?open(options):host({action:"api-new",options}))).result
         const command=async(action,data)=>(await host({action,...data,requestContext})).result
         return __chRequestContext(command)
