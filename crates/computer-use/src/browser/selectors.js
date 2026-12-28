@@ -5,18 +5,32 @@
 function (steps, operation, options, ...refs) {
   const tidy = value => String(value ?? "").replace(/[\u200b\u00ad]/g,"").replace(/\s+/g," ").trim()
   const unique = items => Array.from(new Set(items))
-  const all = root => {
-    const nodes = []
-    function walk(node) {
-      for (const child of node.children ?? []) {
-        nodes.push(child)
-        walk(child)
-        if (child.shadowRoot) walk(child.shadowRoot)
-      }
+  // A single selector visits the ordinary tree before nested shadow
+  // trees. A union interleaves matches at their host's DOM position.
+  // Walk iteratively so a deep page cannot exhaust the caller's stack.
+  function all(root,light=false,selector="*") {
+    const nodes=[],trees=[root]
+    while(trees.length){
+      const tree=trees.pop()
+      const children=tree.querySelectorAll(selector)
+      for(const node of children)nodes.push(node)
+      if(light)continue
+      const hosts=selector==="*"?children:tree.querySelectorAll("*")
+      for(let i=hosts.length-1;i>=0;i--)if(hosts[i].shadowRoot)trees.push(hosts[i].shadowRoot)
+      if(tree.shadowRoot)trees.push(tree.shadowRoot)
     }
-    walk(root)
-    if (root.shadowRoot) walk(root.shadowRoot)
     return nodes
+  }
+  function union(nodes){
+    const wanted=new Set(nodes),result=[],pending=[document]
+    while(pending.length && wanted.size){
+      const node=pending.pop()
+      if(wanted.delete(node))result.push(node)
+      if(node.shadowRoot)pending.push(node.shadowRoot)
+      for(let i=node.children.length-1;i>=0;i--)pending.push(node.children[i])
+    }
+    // Custom engines may also return elements outside the live tree.
+    return result.concat(Array.from(wanted))
   }
   const label = node => {
     const ids = node.getAttribute("aria-labelledby")
@@ -52,16 +66,51 @@ function (steps, operation, options, ...refs) {
     return node.validity?.valid===false || (invalid && invalid!=="false") ?
         referenced(node,"aria-errormessage") : ""
   }
-  function elementText(node) {
-    if(["SCRIPT","STYLE","NOSCRIPT","HEAD","TITLE"].includes(node.tagName))return ""
-    if(node.localName==="input" && ["button","submit"].includes(node.type))return node.value
-    let value=""
-    for(const child of node.childNodes) {
-      if(child.nodeType===3)value+=child.nodeValue
-      if(child.nodeType===1)value+=elementText(child)
+  // Cache only for this resolution. Page changes between retries must
+  // affect both the text of a container and its smallest matching child.
+  // An immediate text run can cross comments, but not another element.
+  const textNodes=new Map()
+  function textInfo(node) {
+    const cached=textNodes.get(node)
+    if(cached)return cached
+    const item={full:"",runs:[],skip:["SCRIPT","STYLE","NOSCRIPT","HEAD"].includes(node.tagName) ||
+      (node.nodeType===1 && document.head?.contains(node))}
+    textNodes.set(node,item)
+    if(item.skip)return item
+    if(node.localName==="input" && ["button","submit","reset"].includes(node.type)){
+      item.full=node.value
+      item.runs.push(node.value)
+      return item
     }
-    if(node.shadowRoot)value+=elementText(node.shadowRoot)
-    return value
+    let buffer=""
+    const finish=()=>{if(buffer)item.runs.push(buffer);buffer=""}
+    for(const child of node.childNodes){
+      if(child.nodeType===3){
+        item.full+=child.nodeValue
+        buffer+=child.nodeValue
+      }else if(child.nodeType===1){
+        finish()
+        item.full+=textInfo(child).full
+      }
+    }
+    finish()
+    if(node.shadowRoot)item.full+=textInfo(node.shadowRoot).full
+    return item
+  }
+  const elementText=node=>textInfo(node).full
+  function textPredicate(wanted,exact,immediate=false,container=false) {
+    const regex=wanted?.regex!==undefined?new RegExp(wanted.regex,wanted.flags||""):null
+    const value=regex?null:exact?tidy(wanted):tidy(wanted).toLowerCase()
+    const fits=el=>{
+      const item=textInfo(el)
+      if(item.skip)return false
+      if(regex){regex.lastIndex=0;return regex.test(item.full)}
+      if(immediate)return item.runs.length?item.runs.some(part=>tidy(part)===value):value===""
+      const full=tidy(item.full)
+      return exact?full===value:full.toLowerCase().includes(value)
+    }
+    return el=>fits(el) && (container || immediate ||
+      (!Array.from(el.children).some(fits) && !(el.shadowRoot && fits(el.shadowRoot))))
   }
   const roles = {button:"button",textarea:"textbox",img:"img",nav:"navigation",main:"main",article:"article",
     summary:"button",select:"combobox",option:"option",ul:"list",ol:"list",li:"listitem",table:"table",tr:"row",
@@ -124,6 +173,223 @@ function (steps, operation, options, ...refs) {
     }
     return true
   }
+  // Keep native CSS matching for ordinary compound selectors. Split
+  // only at the outer grammar level. Delimiters in attributes, escaped
+  // identifiers, strings and functional pseudo-classes remain literal.
+  function cssEnd(s,start) {
+    const pairs={"(":")","[":"]","'":"'","\"":"\""}
+    const stack=[pairs[s[start]]]
+    for(let i=start+1;i<s.length;i++){
+      const c=s[i],end=stack.at(-1)
+      if(c==="\\"){i++;continue}
+      if(c===end){
+        stack.pop()
+        if(!stack.length)return i+1
+      }else if(end!=="'" && end!=='"' && pairs[c])stack.push(pairs[c])
+    }
+    throw Error("Unclosed CSS expression")
+  }
+  // CSS hex escapes can consume a space. It terminates the escape
+  // without starting a descendant combinator (e.g. CSS.escape("123")).
+  function escapeEnd(s,slash) {
+    let i=slash+1
+    while(i<s.length && i<=slash+6 && /[0-9a-f]/i.test(s[i]))i++
+    if(i===slash+1)return i+1
+    return /[\n\r\t\f ]/.test(s[i])?i+1:i
+  }
+  function cssSource(s) {
+    if(!s.includes("/*"))return s
+    let out="",start=0
+    for(let i=0;i<s.length;i++){
+      if(s[i]==="\\"){i=escapeEnd(s,i)-1;continue}
+      if(s[i]==="'"||s[i]==='"'){i=cssEnd(s,i)-1;continue}
+      if(s[i]!=="/"||s[i+1]!=="*")continue
+      out+=s.slice(start,i)
+      const end=s.indexOf("*/",i+2)
+      if(end<0)return out
+      start=end+2
+      i=start-1
+    }
+    return out+s.slice(start)
+  }
+  function cssParts(s,chain=false) {
+    const parts=[]
+    let start=0
+    const push=i=>{
+      const value=s.slice(start,i).trim()
+      if(value)parts.push(value)
+      else if(!chain)throw Error("Expected CSS selector or argument")
+    }
+    for(let i=0;i<s.length;i++){
+      const c=s[i]
+      if(c==="\\"){i=escapeEnd(s,i)-1;continue}
+      if(c==="["||c==="("||c==="'"||c==='"'){i=cssEnd(s,i)-1;continue}
+      if(chain?/[>~+\s]/.test(c):c===","){
+        push(i)
+        if(chain && !/\s/.test(c))parts.push(c)
+        start=i+1
+      }
+    }
+    push(s.length)
+    return parts
+  }
+  function cssString(raw) {
+    const quote=raw?.[0]
+    if(!raw || (quote!=='"' && quote!=="'") || cssEnd(raw,0)!==raw.length)
+      throw Error("Expected a quoted CSS text argument")
+    return raw.slice(1,-1).replace(/\\([0-9a-f]{1,6}\s?|.)/gi,(_,escape)=>{
+      if(!/^[0-9a-f]/i.test(escape))return escape
+      const code=parseInt(escape,16)
+      return String.fromCodePoint(code>0 && code<=0x10ffff?code:0xfffd)
+    })
+  }
+  // Score a candidate by the gap in the requested direction, plus
+  // any overhang outside the anchor on the other axis. A near query
+  // measures the horizontal and vertical gaps between rectangles.
+  function distance(name,a,b) {
+    const x=Math.max(0,a.left-b.right,b.left-a.right)
+    const y=Math.max(0,a.top-b.bottom,b.top-a.bottom)
+    if(name==="near")return x+y
+    const horizontal=name==="right-of"||name==="left-of"
+    const gap=name==="right-of"?a.left-b.right:name==="left-of"?b.left-a.right:
+      name==="below"?a.top-b.bottom:b.top-a.bottom
+    if(gap<0)return Infinity
+    return gap+(horizontal?Math.max(0,b.top-a.top)+Math.max(0,a.bottom-b.bottom):
+        Math.max(0,b.left-a.left)+Math.max(0,a.right-b.right))
+  }
+  function css(root,source,light=false,depth=0,scope=root.nodeType===9?root.documentElement:root) {
+    if(depth>32)throw Error("Nested CSS selector too deep")
+    const scores=new Map(),hits=new Set()
+    const custom=/^:(scope|visible|light|has-text|text-is|text-matches|text|has|is|where|not|nth-match|near|below|above|left-of|right-of)(?![\w-])/i
+    function test(name,body,area) {
+      const nested=(selector,local=light)=>css(area,selector,local,depth+1,scope)
+      if(name==="scope" && body===undefined)return el=>el===scope
+      if(name==="visible" && body===undefined)return visible
+      if(!body)throw Error("Expected arguments for :"+name)
+      if(name==="has")return el=>css(el,body,light,depth+1).length>0
+      if(["is","where","not","light"].includes(name)){
+        const nodes=new Set(nested(body,light || name==="light"))
+        const check=el=>nodes.has(el)!==(name==="not")
+        // A bare :is() or :where() takes its candidate list directly
+        // from the nested selector, including an explicit :scope.
+        if(name!=="not")check.candidates=nodes
+        return check
+      }
+      const args=cssParts(body)
+      if(name==="text-matches"){
+        if(args.length!==1 && args.length!==2)throw Error("Expected text pattern and optional flags")
+        return textPredicate({regex:cssString(args[0]),flags:args.length===2?cssString(args[1]):""})
+      }
+      if(["text","text-is","has-text"].includes(name)){
+        if(args.length!==1)throw Error("Expected one text argument")
+        return textPredicate(cssString(args[0]),name==="text-is",name==="text-is",name==="has-text")
+      }
+      if(name==="nth-match"){
+        const index=Number(args.pop())
+        if(!Number.isInteger(index)||index<1||!args.length)throw Error("Expected a selector and a positive index")
+        const target=nested(args.join(","))[index-1]
+        return el=>el===target
+      }
+      if(!["above","below","left-of","right-of","near"].includes(name))throw Error("Invalid CSS pseudo-class")
+      let limit=name==="near"?50:Infinity
+      if(args.length>1 && /^\d+(\.\d+)?$/.test(args.at(-1)))limit=Number(args.pop())
+      const anchors=nested(args.join(",")).map(node=>[node,node.getBoundingClientRect()])
+      return el=>{
+        const rect=el.getBoundingClientRect()
+        let best=Infinity
+        for(const [node,box] of anchors)if(node!==el)best=Math.min(best,distance(name,rect,box))
+        if(!Number.isFinite(best)||best>limit)return false
+        scores.set(el,best)
+        return true
+      }
+    }
+    function compound(token) {
+      const predicates=[]
+      let base="",scoped=false
+      for(let i=0;i<token.length;){
+        const c=token[i]
+        if(c==="["||c==="("||c==="\\"){
+          const end=c==="\\"?escapeEnd(token,i):cssEnd(token,i)
+          base+=token.slice(i,end)
+          i=end
+          continue
+        }
+        const special=c===":" && custom.exec(token.slice(i))
+        if(!special){base+=c;i++;continue}
+        const name=special[1].toLowerCase()
+        i+=special[0].length
+        let body
+        if(token[i]==="("){
+          const end=cssEnd(token,i)
+          body=token.slice(i+1,end-1).trim()
+          i=end
+        }
+        if(name==="scope")scoped=true
+        predicates.push({name,body})
+      }
+      // Invalid CSS must fail even if the query scope has no children.
+      if(base)document.documentElement.matches(base)
+      return {scoped,prepare(area){
+        const checks=predicates.map(p=>test(p.name,p.body,area))
+        if(!base)this.candidates=checks[0]?.candidates
+        this.match=el=>(!base||el.matches(base))&&checks.every(check=>check(el))
+      }}
+    }
+    const branches=cssParts(source)
+    if(!branches.length)throw Error("Expected CSS selector")
+    for(const branch of branches){
+      const tokens=cssParts(branch,true)
+      const sequence=[]
+      let op
+      for(const token of tokens){
+        if(/[+~>]/.test(token) && token.length===1){
+          if(op)throw Error("Unexpected CSS combinator")
+          if(!sequence.length)sequence.push(compound(":scope"))
+          op=token
+        }else{
+          sequence.push({...compound(token),op})
+          op=undefined
+        }
+      }
+      if(op || !sequence.length || sequence.length>256)throw Error("Invalid CSS selector chain")
+      // Traverse ancestors right to left. A root element is outside
+      // its own search results unless :scope was explicitly requested.
+      // Memoize intermediate matches for sibling and descendant chains.
+      const cache=sequence.map(()=>new WeakMap())
+      function accepts(el,index) {
+        if(!el)return false
+        const step=sequence[index]
+        if(el===area && !step.scoped && !step.candidates?.has(el))return false
+        const memo=cache[index]
+        if(memo.has(el))return memo.get(el)
+        let ok=step.match(el)
+        if(ok && index){
+          ok=false
+          const sibling=step.op==="+"||step.op==="~"
+          for(let next=el;next;){
+            next=sibling?next.previousElementSibling:light?next.parentElement:parent(next)
+            if(!next)break
+            if(accepts(next,index-1)){ok=true;break}
+            if(next===area || step.op==="+" || step.op===">")break
+          }
+        }
+        memo.set(el,ok)
+        return ok
+      }
+      const outside=sequence.some(step=>step.scoped)
+      // A sibling of :scope lives in the parent's search area. Use
+      // that area for nested predicates on siblings while preserving
+      // the identity of :scope. A :has() establishes its own scope.
+      const area=outside && root===scope?(root.parentNode||root):root
+      for(const step of sequence)step.prepare(area)
+      const candidates=sequence.at(-1).candidates || all(area,light)
+      if(outside && Array.isArray(candidates) && !candidates.includes(scope))candidates.unshift(scope)
+      for(const el of candidates)if(accepts(el,sequence.length-1))hits.add(el)
+    }
+    const result=branches.length===1?Array.from(hits):union(hits)
+    if(scores.size)result.sort((a,b)=>(scores.get(a)||0)-(scores.get(b)||0))
+    return result
+  }
   function query(root,step) {
     const {by,value:v,options:opt={}}=step
     if(by==="custom"){
@@ -141,27 +407,24 @@ function (steps, operation, options, ...refs) {
       return []
     }
     if (by==="xpath") {
-      const result=document.evaluate(v,root,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null)
+      // Absolute-looking XPath below an element is relative to that
+      // element. It cannot jump back to the document root.
+      const expr=root.nodeType!==9 && v.startsWith("/")?"."+v:v
+      const result=document.evaluate(expr,root,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null)
       return Array.from({length:result.snapshotLength},(_,i)=>result.snapshotItem(i)).filter(n=>n.nodeType===1)
     }
     if (by==="css") {
-      const roots=[root]
-      const output=[]
-      for (const scope of roots) {
-        output.push(...scope.querySelectorAll(v))
-        if (opt.light) continue
-        if (scope.shadowRoot) roots.push(scope.shadowRoot)
-        for (const node of scope.querySelectorAll("*")) if (node.shadowRoot) roots.push(node.shadowRoot)
-      }
-      return output
+      // Let the native engine handle simple selectors. Combinators
+      // can cross open shadow roots and need scoped ancestor matching.
+      if(/[\s>+~,:]/.test(v))return css(root,cssSource(v),!!opt.light)
+      return all(root,opt.light,v)
     }
-    const elements=all(root)
+    const elements=all(root,opt.light)
     switch (by) {
       case "role": return elements.filter(el=>matchesRole(el,v,opt))
       case "text": {
-        const contains=el=>!["SCRIPT","STYLE","NOSCRIPT","HEAD","TITLE"].includes(el.tagName)&&
-          match(el.tagName==="INPUT"&&["button","submit"].includes(el.type)?el.value:el.textContent,v,opt.exact)
-        return elements.filter(el=>contains(el)&&!Array.from(el.children).some(contains))
+        if(root.nodeType===1)elements.unshift(root)
+        return elements.filter(textPredicate(v,opt.exact,opt.immediate))
       }
       case "label": return elements.filter(el=>(el.labels?.length || el.hasAttribute("aria-labelledby") || el.hasAttribute("aria-label")) && match(label(el),v,opt.exact))
       case "testId": {
@@ -181,12 +444,12 @@ function (steps, operation, options, ...refs) {
         case "nth": selected=[selected.at(v)].filter(Boolean); break
         case "filter": selected=selected.filter(el=>
           (v.visible===undefined || v.visible===visible(el)) &&
-          (v.hasText===undefined || match(el.textContent,v.hasText,false)) &&
-          (v.hasNotText===undefined || !match(el.textContent,v.hasNotText,false)) &&
+          (v.hasText===undefined || match(elementText(el),v.hasText,false)) &&
+          (v.hasNotText===undefined || !match(elementText(el),v.hasNotText,false)) &&
           (!v.has || resolve(v.has,el).length) && (!v.hasNot || !resolve(v.hasNot,el).length))
           break
         case "and": {const other=new Set(resolve(v,root)); selected=selected.filter(el=>other.has(el));break}
-        case "or": selected=unique(selected.concat(resolve(v,root))).sort((a,b)=>a.compareDocumentPosition(b)&2?1:-1);break
+        case "or": selected=union(selected.concat(resolve(v,root)));break
         default: selected=unique(selected.flatMap(el=>query(el,step)))
       }
     }

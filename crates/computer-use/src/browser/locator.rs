@@ -96,11 +96,8 @@ impl Locator {
         if REF.is_match(selector) {
             return Ok(Self(vec![json!({"by":"ref","value":selector})]));
         }
-        let xpath = selector.strip_prefix("xpath=").or_else(|| {
-            (selector.starts_with("//") || selector.starts_with("..")).then_some(selector)
-        });
-        if let Some(xpath) = xpath {
-            return Ok(Self(vec![json!({"by":"xpath","value":xpath})]));
+        if selector.trim_start_matches('(').starts_with("//") || selector.starts_with("..") {
+            return Ok(Self(vec![json!({"by":"xpath","value":selector})]));
         }
         Ok(Self::css(selector))
     }

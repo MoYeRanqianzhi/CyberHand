@@ -100,6 +100,13 @@ pub(super) fn attach(options: &Value, out: &mut Value) -> Result<()> {
 }
 
 fn boundary(input: &str, delimiter: &str) -> usize {
+    // In an unquoted text body a quote is data, for example the
+    // apostrophe in "text=What's new >> button".
+    let literal = delimiter == ">>"
+        && input.split_once('=').is_some_and(|(engine, body)| {
+            matches!(engine.trim().trim_start_matches('*'), "text" | "text:light")
+                && !body.trim_start().starts_with(['"', '\'', '\u{60}', '/'])
+        });
     let mut quoted = None;
     let mut escape = false;
     let mut previous = None;
@@ -125,8 +132,8 @@ fn boundary(input: &str, delimiter: &str) -> usize {
             if c == q && !class {
                 quoted = None
             }
-        } else if matches!(c, '"' | '\'' | '\u{60}')
-            || c == '/' && previous == Some('=') && !input[i..].starts_with("//")
+        } else if !literal && matches!(c, '"' | '\'' | '\u{60}')
+            || !literal && c == '/' && previous == Some('=') && !input[i..].starts_with("//")
         {
             quoted = Some(c)
         } else if input[i..].starts_with(delimiter) {
@@ -163,6 +170,40 @@ fn matcher(raw: &str) -> Result<(Value, bool)> {
         return Ok((json!(raw[1..raw.len() - 1].replace("\\'", "'")), true));
     }
     Ok((json!(raw), false))
+}
+
+fn quoted_text(s: &str) -> bool {
+    s.len() >= 2 && s.starts_with(['"', '\'']) && s.as_bytes().first() == s.as_bytes().last()
+}
+
+// Legacy quoted selectors match a direct run of text. Backslashes
+// quote the following character, without JSON or JavaScript escapes.
+fn legacy_text(body: &str, light: bool) -> Result<Value> {
+    let immediate = quoted_text(body);
+    let value = if immediate {
+        let mut chars = body[1..body.len() - 1].chars();
+        let mut text = String::new();
+        while let Some(c) = chars.next() {
+            text.push(if c == '\\' {
+                chars.next().unwrap_or(c)
+            } else {
+                c
+            });
+        }
+        json!(text)
+    } else if body.starts_with('/') {
+        matcher(body)?.0
+    } else {
+        json!(body)
+    };
+    let mut step = json!({"by":"text","value":value});
+    if immediate {
+        step["options"] = json!({"exact":true,"immediate":true});
+    }
+    if light {
+        step["options"]["light"] = json!(true);
+    }
+    Ok(step)
 }
 
 fn role(s: &str) -> Result<Value> {
@@ -258,6 +299,7 @@ fn parse(mut input: &str, depth: usize) -> Result<(Vec<Value>, Vec<Value>)> {
     ensure!(depth <= 16, "nested selector too deep");
     let mut frames = vec![];
     let mut steps = vec![];
+    let mut capture = None;
     while !input.is_empty() {
         let end = boundary(input, ">>");
         let part = input[..end].trim();
@@ -266,11 +308,31 @@ fn parse(mut input: &str, depth: usize) -> Result<(Vec<Value>, Vec<Value>)> {
             steps.len() < 128 && frames.len() < 32,
             "too many locator steps"
         );
-        let (engine, body) = part.split_once('=').unwrap_or(("", part));
+        // Only an explicit engine prefix may select an intermediate
+        // match. A leading CSS universal selector remains ordinary CSS.
+        let part = if let Some(candidate) = part.strip_prefix('*')
+            && candidate
+                .split_once('=')
+                .is_some_and(|(name, _)| identifier(name))
+        {
+            ensure!(capture.is_none(), "choose one selector to capture");
+            capture = Some(steps.len() + 1);
+            candidate
+        } else {
+            part
+        };
+        let (engine, body) = part
+            .split_once('=')
+            .map_or(("", part), |(k, v)| (k.trim(), v));
+        let (engine, body) = if quoted_text(part) {
+            ("text", part)
+        } else {
+            (engine, body)
+        };
         let step = match engine {
             "internal:control" => {
                 ensure!(
-                    body == "enter-frame" && !steps.is_empty(),
+                    body == "enter-frame" && !steps.is_empty() && capture.is_none(),
                     "invalid frame entry"
                 );
                 frames.push(Value::Array(std::mem::take(&mut steps)));
@@ -280,7 +342,9 @@ fn parse(mut input: &str, depth: usize) -> Result<(Vec<Value>, Vec<Value>)> {
             "nth" => json!({"by":"nth","value":body.parse::<i32>()?}),
             "visible" => json!({"by":"filter","value":{"visible":body.parse::<bool>()?}}),
             "internal:role" | "role" => role(body)?,
-            "internal:text" | "text" | "internal:label" => {
+            "text" | "text:light" => legacy_text(body, engine.ends_with(":light"))?,
+            "xpath" | "xpath:light" => json!({"by":"xpath","value":body}),
+            "internal:text" | "internal:label" => {
                 let (value, exact) = matcher(body)?;
                 json!({"by":if engine=="internal:label"{"label"}else{"text"},"value":value,"options":{"exact":exact}})
             }
@@ -329,11 +393,13 @@ fn parse(mut input: &str, depth: usize) -> Result<(Vec<Value>, Vec<Value>)> {
                 }
             }
             "css" => json!({"by":"css","value":body}),
-            "id" | "data-test" | "data-test-id" | "data-testid" => {
-                json!({"by":"testId","value":body,"options":{"attribute":engine,"exact":true}})
+            "id" | "data-test" | "data-test-id" | "data-testid" | "id:light"
+            | "data-test:light" | "data-test-id:light" | "data-testid:light" => {
+                let key = engine.trim_end_matches(":light");
+                json!({"by":"testId","value":body,"options":{"attribute":key,"exact":true,"light":key!=engine}})
             }
             "css:light" => json!({"by":"css","value":body,"options":{"light":true}}),
-            name if identifier(name) && !matches!(name, "xpath" | "aria-ref") => {
+            name if identifier(name) && name != "aria-ref" => {
                 json!({"by":"custom","engine":name,"value":body})
             }
             _ => {
@@ -349,6 +415,14 @@ fn parse(mut input: &str, depth: usize) -> Result<(Vec<Value>, Vec<Value>)> {
         steps.push(step);
     }
     ensure!(!steps.is_empty(), "empty selector");
+    ensure!(
+        capture.is_none() || !steps.iter().any(|s| s["by"] == "nth"),
+        "cannot combine nth with an intermediate selector capture"
+    );
+    if let Some(at) = capture.filter(|&at| at < steps.len()) {
+        let suffix = steps.split_off(at);
+        steps.push(json!({"by":"filter","value":{"has":suffix}}));
+    }
     Ok((frames, steps))
 }
 

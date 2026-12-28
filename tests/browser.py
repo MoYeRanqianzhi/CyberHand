@@ -2806,6 +2806,37 @@ def check_selector_engines(cli, root):
             return Array.from(ctx.getImageData(5,5,1,1).data)
         },captured.toBase64())
         expect(rgb).toEqual([255,0,255,255])
+        // A nested CSS predicate sees the current scope. Text in a
+        // shadow tree participates in containers and text filters, but
+        // a quoted legacy matcher sees only contiguous direct text.
+        await p.setContent('<main><article><button>Order <i>one</i></button></article>'+
+            '<article id="123"><button hidden>Order two</button></article><aside></aside><strong id="later">extra</strong>'+
+            '<footer data-x="a ( > , )">More<!-- split --> info</footer></main>'+
+            '<style>.box{position:absolute;top:20px;width:20px;height:20px}</style>'+
+            '<div id="base" class="box" style="left:20px"></div>'+
+            '<div id="far" class="box" style="left:120px"></div>'+
+            '<div id="near" class="box" style="left:50px"></div>')
+        await p.evaluate(()=>document.querySelector("aside").attachShadow({mode:"open"}).innerHTML='<strong id="first">nested</strong>')
+        const ids=selector=>p.locator(selector).evaluateAll(nodes=>nodes.map(n=>n.id))
+        expect(await ids("#\\31 23/* a , b */:has(button)")).toEqual(["123"])
+        expect(await ids("article >> :scope + :is(article)")).toEqual(["123"])
+        expect(await ids("strong:visible")).toEqual(["later","first"])
+        expect(await ids("#later, #first")).toEqual(["first","later"])
+        expect(await ids("aside > strong:text-is('nested')")).toEqual(["first"])
+        expect(await ids(":light(aside strong)")).toEqual([])
+        expect(await ids(".box:right-of(#base)")).toEqual(["near","far"])
+        expect(await ids(".box:near(#base, 15)")).toEqual(["near"])
+        await expect(p.locator('article:has(> button:visible) + :is(article, aside)')).toHaveText("Order two")
+        await expect(p.locator('article >> :scope > button >> xpath=//i')).toHaveText("one")
+        await expect(p.locator('article >> xpath=//button')).toHaveCount(2)
+        await expect(p.locator('*css=article >> :text("one")')).toHaveText("Order one")
+        await expect(p.locator(':nth-match(button, 2)')).toHaveText("Order two")
+        await expect(p.locator('button:text-matches("^order .ne$", "i")')).toHaveCount(1)
+        await expect(p.locator('aside:has-text("NESTED")').filter({hasText:/nested/})).toHaveCount(1)
+        await expect(p.locator('footer[data-x="a ( > , )"]:text-is("More info")')).toHaveCount(1)
+        await expect(p.locator('text="Order"')).toHaveText("Order one")
+        await expect(p.locator('"Order one"')).toHaveCount(0)
+        await expect(p.getByText("Order one",{exact:true})).toHaveCount(1)
         await p.goto("/next")
         await p.setContent("<button>Again</button>")
         const final=await p.locator("counter=button").textContent({timeout:500})

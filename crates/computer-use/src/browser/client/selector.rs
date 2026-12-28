@@ -552,6 +552,32 @@ pub(super) fn path(
                 format!("{}={value}", text(step, "engine")?)
             }
             "nth" => format!("nth={}", value.as_i64().context("expected locator index")?),
+            "text" if opts["immediate"] == true || opts["light"] == true => {
+                let engine = if opts["light"] == true {
+                    "text:light"
+                } else {
+                    "text"
+                };
+                let arg = if value.is_object() {
+                    matcher(value, false)?
+                } else if exact {
+                    let body = text(step, "value")?
+                        .replace('\\', "\\\\")
+                        .replace('"', "\\\"");
+                    format!("\"{body}\"")
+                } else {
+                    text(step, "value")?.to_owned()
+                };
+                format!("{engine}={arg}")
+            }
+            "testId" if opts["light"] == true => {
+                let attr = text(opts, "attribute")?;
+                ensure!(
+                    matches!(attr, "id" | "data-test" | "data-test-id" | "data-testid"),
+                    "invalid light selector"
+                );
+                format!("{attr}:light={}", text(step, "value")?)
+            }
             "label" | "text" => format!("internal:{by}={}", matcher(value, exact)?),
             "title" | "altText" | "placeholder" | "testId" => {
                 let key = match by {
