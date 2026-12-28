@@ -39,6 +39,12 @@ Windows `4608da8` 至 `34bc58b` 补了控制台辅助、私有录制面板、远
 
 `4a79adb` 增加按连接选择独立请求的 `browser.request.newContext()`。对照版本的官方浏览器服务端设置了 `denyLaunch`，禁止 `Playwright.newRequest`。保留拒绝结果，不能改成本机请求。全局 `request.newContext()` 始终使用本机。两种服务端在 Windows 的 Chromium 上核对过，见 `tests/browser.py` 的 `check_independent_requests`。远程句柄不得延长宿主连接生命。
 
+Windows 上 `d50adad` 至 `5dbe294` 核对三引擎两种服务端的定位器断言、内存截图差异、TS 路径别名、Git 改动筛选、分片和项目依赖。WebKit 初次截图在这台 Windows 机器上曾耗时 2.77 至 4.91 秒，仍需区分启动和重复调用。Git 比较走静态链接的 libgit2，无需外置 Git。
+
+`1d0f935` 至 `c2567cd` 完成直接 CLI 的绑定查找、搜索结果上下文、扩展断开、受控实例和托管资料清理、指南和浏览器安装。Windows 空 PATH 已核对两种扩展、本地 ZIP 安装的三个引擎、目录边界、资料锁和清理预览。尚未实测实际强停和资料删除、联网下载和 APT 安装。Linux Debian 13 隔离环境的 Release 构建和依赖预览通过。普通运行不隐式安装浏览器。
+
+`564ecb6` 和 `e18d7f8` 增加报告器配置、JSON 套件、JUnit 附件、GitHub 批注和双向 blob 分片合并。在 Windows 上用 Playwright 1.67.0-alpha-2026-12-17 读取 CyberHand 两片，并反向读取官方生成的 ZIP，检查了计数、嵌套步骤和附件内容。合并不会加载归档中的脚本或打开其声明的本地路径。自动回归在 `tests/browser_test.py`。
+
 ## 后续核验
 
 逐项比对固定版本的脚本、CLI、MCP 和测试契约。继续核对反向原生断言、人工接管、输入释放、WebKit 外部接入、Trace Viewer、HAR 及测试运行器中的配置、报告器、过滤、调试和 UI。工具数量和通道方法名不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
