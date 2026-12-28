@@ -4,7 +4,8 @@
 /.worktrees/
 /.cache/
 /.venv/
-/release/*-4K.mp4
+# Keep locally rendered MP4 files out of the production sources.
+/release/**/*.mp4
 /release/CyberHand-BGM.wav
 /release/first-cut/
 __pycache__/

@@ -1,8 +1,8 @@
 # CyberHand · 一笔山河
 
-[![青绿山水之间，一叶红帆驶过。CyberHand，让 AI 自如操作电脑。](release/Cover.jpg)](release/CyberHand.mp4?raw=true)
+![青绿山水之间，一叶红帆驶过。CyberHand，让 AI 自如操作电脑。](release/Cover.jpg)
 
-[观看或下载 1080p 成片](release/CyberHand.mp4?raw=true) · [4K 封面](release/Cover.jpg) · 60 秒 · 60 fps · 立体声
+[4K 封面](release/Cover.jpg) · 60 秒 · 60 fps · 立体声
 
 「画一幅青绿山水，添一叶红帆」
 
