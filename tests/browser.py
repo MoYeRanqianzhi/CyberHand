@@ -4937,6 +4937,48 @@ def check_cdp(cli, root, origin):
     print("CDP discovery, profile, detach, preset restrictions and concurrent controller contexts passed.")
 
 
+def check_channel_coverage(peer,engine):
+    """A script cannot stop a persistent collector or strand its own."""
+    if engine!="chromium":
+        for kind in ("js","css"):
+            assert "Chromium" in peer("coverage-start",kind,fail=True)["error"]
+        return
+    peer("coverage-start","js")
+    peer("run-code","async p=>p.coverage.stopJSCoverage()",fail=True)
+    peer("coverage-start","js",fail=True)
+    peer("eval",r'eval("window.cliSample=1\n//# sourceURL=cli.js")')
+    scripts=peer("coverage-stop","js")["result"]
+    assert any(s["url"]=="cli.js" for s in scripts)
+    report=peer("run-code",r"""async page=>{
+        const coverage=page.coverage
+        await coverage.startJSCoverage({resetOnNavigation:false,reportAnonymousScripts:true})
+        await coverage.startCSSCoverage()
+        await page.evaluate(()=>{
+            const style=document.createElement("style")
+            style.textContent="body{margin:7px} .absent{margin:9px} /*# sourceURL=sample.css */"
+            document.head.append(style)
+            document.body.offsetHeight
+            eval("function visited(x){if(x)return 9;return 0} visited(1)\n//# sourceURL=sample.js")
+            eval("function anonymousSample(){return 8} anonymousSample()")
+        })
+        const scripts=await coverage.stopJSCoverage()
+        await page.evaluate(()=>{document.body.className="later"})
+        const styles=await coverage.stopCSSCoverage()
+        const sample=scripts.find(r=>r.url==="sample.js")
+        const fn=sample?.functions.find(f=>f.functionName==="visited")
+        const css=styles.find(r=>r.url==="sample.css")
+        return [!!sample?.scriptId,!!sample?.source?.includes("visited(1)"),fn?.isBlockCoverage,
+                fn?.ranges.map(r=>r.count),scripts.some(s=>!s.url && s.source?.includes("function anonymousSample()")),
+                css?.ranges.map(r=>css.text.slice(r.start,r.end))]
+    }""")["result"]
+    assert report==[True,True,True,[1,0],True,["body{margin:7px}"]],report
+    peer("run-code",r"""async p=>{await p.coverage.startJSCoverage();await p.coverage.startCSSCoverage()}""")
+    for kind in ("js","css"):
+        peer("coverage-start",kind)
+        peer("coverage-stop",kind)
+    print("Playwright coverage counts, CSS ranges and run isolation passed.")
+
+
 def check_channel_requests(cli):
     """Cookies live at the browser endpoint. Bodies belong to this run."""
     result=cli("run-code","""async p=>{
@@ -5385,6 +5427,7 @@ def check_clients(cli,root,origin,config):
         assert page["tab"]!=second["tab"] and peer("eval","innerWidth")["result"]==690
         peer("title","--tab="+page["tab"],fail=True)
         check_channel_callbacks(peer)
+        check_channel_coverage(peer,engine)
         check_dialog_events(peer)
         check_channel_routes(peer)
         check_channel_requests(peer)
@@ -5466,6 +5509,7 @@ def check_clients(cli,root,origin,config):
                 peer("context-new","same")
                 remote_page=peer("tab-new",origin+"/first","--isolated-context=same")
                 check_channel_callbacks(peer)
+                check_channel_coverage(peer,engine)
                 check_dialog_events(peer)
                 check_channel_routes(peer)
                 check_channel_requests(peer)

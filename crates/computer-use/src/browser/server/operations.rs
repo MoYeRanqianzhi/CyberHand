@@ -146,6 +146,16 @@ fn page_action(method: &str, p: &Value, out: &mut Value) -> Result<String> {
         "emulateMedia"=>{copy(p,out,"media colorScheme reducedMotion forcedColors contrast");"emulate-media"}
         "bringToFront"=>"bring-to-front",
         "runBeforeUnload"=>"run-before-unload",
+        "startJSCoverage"|"stopJSCoverage"|"startCSSCoverage"|"stopCSSCoverage"=>{
+            // Only the declared collector options cross the channel.
+            // The run identity comes from this connection's grant.
+            out["kind"]=json!(if method.ends_with("JSCoverage"){"js"}else{"css"});
+            if method.starts_with("start"){
+                copy(p,out,"resetOnNavigation");
+                if method=="startJSCoverage"{copy(p,out,"reportAnonymousScripts")}
+                "coverage-start"
+            }else{"coverage-stop"}
+        }
         "reload" | "goBack" | "goForward" => {
             out["response"]=json!(true);
             match method {"goBack"=>"go-back","goForward"=>"go-forward",_=>"reload"}

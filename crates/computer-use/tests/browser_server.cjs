@@ -418,6 +418,12 @@ async function sharedRoutes(first){
         const next=await connect()
         const sibling=next.contexts()[0].pages().find(p=>p.url()===page.url())
         assert(sibling)
+        if(engine==='chromium'){
+            await page.coverage.startJSCoverage()
+            await sibling.coverage.startCSSCoverage()
+            await assert.rejects(sibling.coverage.stopJSCoverage(),/another operation/)
+            await assert.rejects(page.coverage.stopCSSCoverage(),/another operation/)
+        }
         // Exposing a tab grants neither another connection's
         // recording handle nor its action captions and overlays.
         const overlays=()=>sibling.evaluate(()=>document.querySelectorAll('html>div[aria-hidden]').length)
@@ -471,6 +477,12 @@ async function sharedRoutes(first){
         assert.deepEqual(start,['left','right:first'])
         await first.close()
         assert.equal(await sibling.evaluate(()=>window.leftClosed),1001)
+        if(engine==='chromium'){
+            // Only the disconnected owner's collector is retired.
+            await sibling.coverage.startJSCoverage()
+            await sibling.coverage.stopJSCoverage()
+            await sibling.coverage.stopCSSCoverage()
+        }
         assert.equal(await overlays(),baseline)
         const replacement=await sibling.screencast.start({onFrame:()=>{}})
         await replacement.dispose()
@@ -556,6 +568,43 @@ async function uploads(page){
     assert(await child.element().ownerFrame()===page.frames()[1],'chooser frame mismatch')
     await child.setFiles({name:'sample.txt',mimeType:'text/plain',buffer:Buffer.from('subframe')})
     assert.equal(await child.element().evaluate(e=>e.files[0].text()),'subframe')
+}
+
+// The official client validates the returned entry shape. The two
+// collectors on one tab have independent recording lifetimes.
+async function coverage(context){
+    if(engine!=='chromium')return
+    const page=await context.newPage()
+    try{
+        await page.setContent('<body>Coverage</body>')
+        const coverage=page.coverage
+        await coverage.startJSCoverage({resetOnNavigation:false,reportAnonymousScripts:true})
+        await coverage.startCSSCoverage()
+        await page.evaluate(()=>{
+            const style=document.createElement("style")
+            style.textContent="body{margin:7px} .absent{margin:9px} /*# sourceURL=sample.css */"
+            document.head.append(style)
+            document.body.offsetHeight
+            eval("function visited(x){if(x)return 9;return 0} visited(1)\n//# sourceURL=sample.js")
+            eval("function anonymousSample(){return 8} anonymousSample()")
+        })
+        const scripts=await coverage.stopJSCoverage()
+        await page.evaluate(()=>{document.body.className="later"})
+        const styles=await coverage.stopCSSCoverage()
+        const sample=scripts.find(r=>r.url==="sample.js")
+        const fn=sample?.functions.find(f=>f.functionName==="visited")
+        const css=styles.find(r=>r.url==="sample.css")
+        const report=[!!sample?.scriptId,!!sample?.source?.includes("visited(1)"),fn?.isBlockCoverage,
+                fn?.ranges.map(r=>r.count),scripts.some(s=>!s.url && s.source?.includes("function anonymousSample()")),
+                css?.ranges.map(r=>css.text.slice(r.start,r.end))]
+        assert.deepEqual(report,[true,true,true,[1,0],true,["body{margin:7px}"]])
+        await coverage.startJSCoverage()
+        await assert.rejects(coverage.startJSCoverage(),/already started/)
+        await coverage.stopJSCoverage()
+        await assert.rejects(coverage.stopJSCoverage(),/not running/)
+    }finally{
+        await page.close()
+    }
 }
 
 // A successful command only requests unload. The dialog and any
@@ -1204,6 +1253,7 @@ async function test(){
     const left = await first.newContext({viewport:{width:620,height:420},locale:'en-US'})
     const right = await second.newContext()
     await api(left,right)
+    await coverage(left)
     await unload(left)
     await webmcp(left)
     await downloads(left)

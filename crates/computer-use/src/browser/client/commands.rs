@@ -334,6 +334,9 @@ impl PlaywrightBrowser {
             "realms" => self.rpc.state(|s| s.realms(&tab))?,
             "webmcp-list" | "webmcp-call" => Box::pin(self.webmcp(&tab, action, &p, limit)).await?,
             "har-save" => Box::pin(self.save_har(&tab, &p, limit)).await?,
+            "coverage-start" | "coverage-stop" => {
+                Box::pin(self.coverage(&tab, action, &p, limit)).await?
+            }
             name if name.starts_with("video-") => {
                 Box::pin(self.cast_command(&tab, name, &p, limit)).await?
             }

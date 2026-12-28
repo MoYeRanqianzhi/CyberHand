@@ -253,6 +253,8 @@ impl PlaywrightBrowser {
                         | "unroute-websocket"
                         | "socket-action"
                         | "socket-answer"
+                        | "coverage-start"
+                        | "coverage-stop"
                         | "video-start"
                         | "video-stop"
                         | "video-drain"
@@ -547,6 +549,13 @@ impl PlaywrightBrowser {
         let actions = self.rpc.state(|s| {
             let mut out = s.release_routes(run);
             out.extend(s.release_casts(run));
+            s.collectors.retain(|(page, stop), owner| {
+                if owner.is_some_and(ending) {
+                    out.push((page.clone(), *stop, json!({})));
+                    return false;
+                }
+                true
+            });
             for group in s.engines.values_mut() {
                 group.release(run, &mut out);
             }

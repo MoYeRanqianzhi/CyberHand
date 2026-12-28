@@ -363,6 +363,7 @@ impl Page<'_> {
     /// Start independent JS or CSS coverage on this tab. The initial
     /// document and subsequent navigations are included.
     pub async fn start_coverage(&self, kind: CoverageKind, options: CoverageOptions) -> Result<()> {
+        ensure!(!self.browser.inspector(), "coverage requires Chromium");
         ensure!(self.frame.is_none(), "coverage requires a page");
         let id = Uuid::new_v4();
         self.mutate_coverage(kind, |slot| {

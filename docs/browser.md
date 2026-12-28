@@ -758,6 +758,8 @@ CLI 用 `clock-install [时间]`、`clock-pause-at 时间`、`clock-run-for 毫�
 
 ### JavaScript 和 CSS 覆盖率
 
+本地 Chromium、通过 Playwright 连接的 Chromium 和连接 CyberHand 的官方客户端均可使用。每个页面可以同时采集一份 JS 和一份 CSS 覆盖率。一个脚本不能停止 CLI 或另一个控制者在同一页面启动的采集。远程采集的源码、执行次数和区间由服务端提供。
+
 在同一标签中启动和停止采集。Chromium 可以同时采集两种报告。需要跨命令定位标签时，每次都带上 `--browser-id=实例UUID --tab=标签ID`。
 
 ```sh

@@ -900,6 +900,8 @@ impl Channel {
                 self.navigation_response(scope, &result)?
             }
             "requests" => self.page_requests(scope, &result)?,
+            "startJSCoverage" | "startCSSCoverage" => Value::Null,
+            "stopJSCoverage" | "stopCSSCoverage" => json!({"entries":result}),
             "rawRequestHeaders" | "rawResponseHeaders" | "securityDetails" | "serverAddr"
             | "httpVersion" | "sizes" | "body" => result,
             "evaluateExpression" | "evalOnSelector" | "evalOnSelectorAll" | "jsonValue" => {

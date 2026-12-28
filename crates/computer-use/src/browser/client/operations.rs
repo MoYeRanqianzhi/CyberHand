@@ -79,6 +79,78 @@ impl PlaywrightBrowser {
         let _ = tokio::time::timeout(Duration::from_secs(3), cleanup).await;
     }
 
+    // A server only sees a single Page channel. Keep separate local
+    // ownership for scripts and for long-lived CLI collectors. Starts
+    // and stops are serialized with tab changes by the command owner.
+    pub(super) async fn coverage(
+        &self,
+        tab: &str,
+        action: &str,
+        p: &Value,
+        limit: Duration,
+    ) -> Result<Value> {
+        ensure!(!self.engine.inspector(), "coverage requires Chromium");
+        let owner = p.get("_script").map(|_| run_id(p)).transpose()?;
+        let (start, stop, opts) = match text(p, "kind")? {
+            "js" => (
+                "startJSCoverage",
+                "stopJSCoverage",
+                "resetOnNavigation reportAnonymousScripts",
+            ),
+            "css" => ("startCSSCoverage", "stopCSSCoverage", "resetOnNavigation"),
+            _ => bail!("expected js or css coverage"),
+        };
+        let starting = action == "coverage-start";
+        let page = self.rpc.state(|s| -> Result<String> {
+            let (page, frame) = s.destination(tab, p)?;
+            ensure!(s.main(&page)? == frame, "coverage requires a page");
+            let key = (page.clone(), stop);
+            if starting {
+                ensure!(
+                    !s.collectors.contains_key(&key),
+                    "coverage already started on this page"
+                );
+            } else {
+                let active = s
+                    .collectors
+                    .get(&key)
+                    .context("coverage is not running on this page")?;
+                ensure!(*active == owner, "coverage is in use by another operation");
+            }
+            Ok(page)
+        })?;
+        let mut cleanup = self.rpc.reserve_release().await?;
+        cleanup.arm(tab.to_owned(), "Page", stop, json!({}));
+        let key = (page.clone(), stop);
+        if starting {
+            let result = self.rpc.call(&page, start, fields(p, opts), limit).await;
+            // A rejection did not transfer a collector to this client.
+            // A cancelled or unanswered request may have reached the
+            // renderer and retains the reserved cleanup command.
+            if let Err(error) = result {
+                if !error.is::<tokio::time::error::Elapsed>() {
+                    cleanup.disarm()
+                }
+                return Err(error);
+            }
+            self.rpc.state(|s| -> Result<()> {
+                ensure!(s.guid(tab, "Page")? == page, "coverage target closed");
+                s.collectors.insert(key, owner);
+                Ok(())
+            })?;
+            cleanup.disarm();
+            return Ok(Value::Null);
+        }
+        self.rpc.state(|s| s.collectors.remove(&key));
+        let mut result = self.rpc.call(&page, stop, json!({}), limit).await?;
+        cleanup.disarm();
+        ensure!(
+            result["entries"].is_array(),
+            "invalid Playwright coverage report"
+        );
+        Ok(result["entries"].take())
+    }
+
     // evalOnSelectorAll on a Playwright peer forces even content-script
     // selectors into the main world. Resolve those collections in their
     // declared world and adopt the elements for the page callback. Keep

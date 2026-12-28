@@ -32,6 +32,9 @@ pub(super) struct State {
     pub callbacks: super::callbacks::Callbacks,
     pub tools: crate::browser::webmcp::Catalog,
     pub tool_listeners: HashMap<String, HashSet<Uuid>>,
+    // A page and stop method identify the independently active CSS
+    // and JS collectors. An absent owner is a persistent CLI session.
+    pub collectors: HashMap<(String, &'static str), Option<Uuid>>,
     pub routes: HashMap<String, crate::browser::route::Routes>,
     pub recordings: super::recording::Recordings,
     pub movies: super::video::Movies,
@@ -306,6 +309,7 @@ impl State {
                 self.movies.forget(&o.kind, &o.id);
                 if o.kind == "Page" {
                     self.tool_listeners.remove(&id);
+                    self.collectors.retain(|(page, _), _| page != &id);
                     self.close_cast(&o.id);
                     self.choosers.remove(&id);
                 }
@@ -450,6 +454,7 @@ impl State {
                 }
                 if method == "close" {
                     self.invalidate_views(guid);
+                    self.collectors.retain(|(page, _), _| page != guid);
                     self.objects.get_mut(guid).unwrap().retired = true
                 }
             }
