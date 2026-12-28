@@ -1154,6 +1154,44 @@ export function hook(name:string) {
     if not presets:
         return
     write("settings/browser.json", json.dumps({"presets": presets}))
+
+    write("gallery/playwright.config.json", json.dumps({
+        "workers":3,"use":{"baseURL":origin+"/gallery"},
+        "projects":[{"name":name,"use":{"browserName":name,"preset":name}} for name in presets]}))
+    write("gallery/stories.spec.ts", """import {test,expect} from '@playwright/test'
+test('component gallery',async({mount,page,baseURL})=>{
+    let navigations=0
+    await page.route('**/gallery',async route=>{
+        navigations++
+        await route.fulfill({contentType:'text/html',body:
+            '<button>outside</button><div id="root"></div><script>'+
+            'const root=document.querySelector("#root");let count=0;'+
+            'window.mount=async({story,props})=>{'+
+            'const title=props?.title??story;const button=document.createElement("button");'+
+            'button.textContent=title+":"+count;button.onclick=async()=>{'+
+            'button.textContent=await props.click(++count)};root.replaceChildren(button)};'+
+            'window.unmount=async()=>{root.replaceChildren()}</script>'})
+    })
+    let clicks=0
+    const first=await mount('Buttons/Test',{title:'one',click:n=>{clicks=n;return 'clicked'}})
+    expect(page.url()).toBe(baseURL)
+    const button=first.getByRole('button')
+    await expect(button).toHaveText('one:0')
+    await button.click()
+    await expect(button).toHaveText('clicked')
+    expect(clicks).toBe(1)
+    await first.update({title:'two'})
+    await expect(button).toHaveText('two:1')
+    expect(navigations).toBe(1)
+    await first.unmount()
+    await expect(first).toBeEmpty()
+    const next=await mount('Fresh')
+    await expect(next).toHaveText('Fresh:0')
+    expect(navigations).toBe(2)
+})""")
+    assert run("gallery")["expected"] == len(presets)
+    print("Story fixtures, prop callbacks, updates, unmount and fresh navigation passed for",list(presets))
+
     if "chromium" in presets:
         def browser(*args):
             result=subprocess.run([exe,"browser","-s","fixturehost",*args],cwd=root,env=env,

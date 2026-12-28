@@ -122,7 +122,7 @@ function __chFixtures(api,signal,browserDefaults){
                     throw new Error("Cannot change fixture scope for "+name)
                 map.set(name,{name,entry,previous,worker:scope===undefined?(previous?.worker??worker):scope==="worker"})
             }
-            for(const name of [...optionNames,...workerOptions,...Object.keys(defaults),"playwright","browser","context","request","page"]){
+            for(const name of [...optionNames,...workerOptions,...Object.keys(defaults),"playwright","browser","context","request","page","mount"]){
                 if(map.has(name))continue
                 system[name]??={options:{option:true},builtin:true}
                 add(name,system[name],workerOptions.includes(name)||name==="browser"||name==="playwright")
@@ -278,6 +278,25 @@ function __chFixtures(api,signal,browserDefaults){
                     if(timeout)context.setDefaultTimeout(timeout)
                     if(navigation)context.setDefaultNavigationTimeout(navigation)
                     return context
+                }
+                if(name==="mount"){
+                    // The project owns the gallery and its rendering framework.
+                    // A new story starts in a fresh document. Updates stay in
+                    // that document so the gallery can retain component state.
+                    const gallery=await get("baseURL"),page=await get("page")
+                    return async(story,props)=>{
+                        if(!gallery)throw new Error("mount() requires baseURL to point to a component gallery")
+                        await page.goto(gallery)
+                        const render=next=>page.evaluate(async params=>{
+                            if(typeof window.mount!=="function")throw new Error("Gallery page is missing window.mount()")
+                            await window.mount(params)
+                        },{story,props:next},{exposeFunctions:true})
+                        await render(props)
+                        const root=page.locator("#root")
+                        root.update=render
+                        root.unmount=()=>page.evaluate(async()=>{await window.unmount?.()})
+                        return root
+                    }
                 }
                 if(name==="page"){
                     const context=await get("context")
