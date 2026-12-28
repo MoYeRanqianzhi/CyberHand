@@ -1,0 +1,203 @@
+//! Defaults chosen by the MCP host. They apply to each transport peer
+//! without changing the page or widening its filesystem permissions.
+use anyhow::{Result, ensure};
+use regex::Regex;
+use serde_json::{Value, json};
+use std::borrow::Cow;
+
+#[derive(Clone, Copy, Default, clap::ValueEnum, PartialEq)]
+enum Snapshots {
+    #[default]
+    Full,
+    None,
+}
+
+#[derive(Clone, Copy, Default, clap::ValueEnum, PartialEq)]
+pub(super) enum Images {
+    #[default]
+    Allow,
+    Omit,
+    Only,
+}
+
+#[derive(Default, clap::Args)]
+pub(super) struct Settings {
+    /// Include accessibility snapshots after actions. Explicit snapshots remain available.
+    #[arg(long, requires = "browser", value_enum)]
+    snapshot_mode: Option<Snapshots>,
+    /// Include CSS-pixel bounds in browser snapshots unless the call opts out.
+    #[arg(long, requires = "browser")]
+    snapshot_boxes: bool,
+    /// Send browser captures with metadata, without pixels, or as images alone.
+    #[arg(long, requires = "browser", value_enum)]
+    image_responses: Option<Images>,
+    /// Minimum severity for the browser console tool.
+    #[arg(long, requires="browser", value_parser=["debug","info","warning","error"])]
+    console_level: Option<String>,
+    /// Default attribute for getByTestId and generated browser locators.
+    #[arg(long, requires="browser", value_parser=attribute)]
+    pub(super) test_id_attribute: Option<String>,
+    /// Default browser action timeout in milliseconds.
+    #[arg(long,requires="browser",value_parser=clap::value_parser!(u64).range(1..=300000))]
+    timeout_action: Option<u64>,
+    /// Default browser navigation timeout in milliseconds.
+    #[arg(long,requires="browser",value_parser=clap::value_parser!(u64).range(1..=300000))]
+    timeout_navigation: Option<u64>,
+    /// Wait this many milliseconds before observing the effects of an action.
+    #[arg(long,requires="browser",value_parser=clap::value_parser!(u64).range(0..=300000))]
+    pub(super) timeout_settle: Option<u64>,
+    /// Comma-separated query and fragment names to mask in text responses and observation files.
+    #[arg(long, requires="browser", value_name="NAMES",value_parser=redaction)]
+    redact_url_params: Option<Regex>,
+}
+
+fn attribute(name: &str) -> Result<String> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 256
+            && !name
+                .contains(|c: char| c.is_whitespace() || c.is_control() || "\"'<>/=,".contains(c)),
+        "expected a single HTML test ID attribute"
+    );
+    Ok(name.to_owned())
+}
+
+fn redaction(list: &str) -> Result<Regex> {
+    ensure!(list.len() <= 4096, "too many URL parameter names");
+    let names = list
+        .split(',')
+        .map(|item| {
+            let name = item.trim();
+            ensure!(
+                !name.is_empty()
+                    && !name.contains(|c: char| c.is_whitespace()
+                        || c.is_control()
+                        || "?&#=".contains(c)),
+                "expected comma-separated URL parameter names"
+            );
+            Ok(regex::escape(name))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Keep the delimiter and the name. A match may be embedded in a
+    // diagnostic or in a fragment with its own query, not just a URL.
+    Ok(Regex::new(&format!(
+        r#"([?&#](?:{})=)[^&#\s"\\]*"#,
+        names.join("|")
+    ))?)
+}
+
+impl Settings {
+    pub(super) fn automatic(&self) -> bool {
+        self.snapshot_mode.unwrap_or_default() == Snapshots::Full
+    }
+    pub(super) fn images(&self) -> Images {
+        self.image_responses.unwrap_or_default()
+    }
+
+    pub(super) fn command(&self, action: &str, p: &mut Value) {
+        if p.get("timeout").is_none() {
+            let limit = match action {
+                "open" | "goto" | "tab-new" | "reload" | "go-back" | "go-forward"
+                | "wait-for-url" | "set-content" => self.timeout_navigation.or(self.timeout_action),
+                "wait-for-timeout" | "resume-operation" | "abandon-operation" => None,
+                _ if action.starts_with("api-") => None,
+                _ => self.timeout_action,
+            };
+            if let Some(limit) = limit {
+                p["timeout"] = json!(limit);
+            }
+        }
+        if self.snapshot_boxes
+            && matches!(
+                action,
+                "snapshot" | "find" | "aria-snapshot" | "aria-snapshot-json"
+            )
+            && p.get("boxes").is_none()
+        {
+            p["boxes"] = json!(true);
+        }
+        if action == "console"
+            && p.get("level").is_none()
+            && let Some(level) = &self.console_level
+        {
+            p["level"] = json!(level);
+        }
+        if let Some(attribute) = &self.test_id_attribute {
+            if matches!(
+                action,
+                "generate-locator"
+                    | "normalize-locator"
+                    | "recording-start"
+                    | "pick-locator"
+                    | "expose-console-api"
+            ) && p.get("attribute").is_none()
+            {
+                p["attribute"] = json!(attribute);
+            }
+            // A structured script locator has already captured its
+            // attribute at creation. Only interpret short tool selectors.
+            for key in ["target", "to"] {
+                if let Some(value) = p[key].as_str().and_then(|s| s.strip_prefix("data-testid=")) {
+                    p[key] =
+                        json!([{"by":"testId","value":value,"options":{"attribute":attribute}}]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn text<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        match &self.redact_url_params {
+            Some(pattern) => pattern.replace_all(text, "$1<redacted>"),
+            None => Cow::Borrowed(text),
+        }
+    }
+
+    // Raw downloads, traces, HAR and storage exports must remain usable
+    // as data. Textual browser observations get the same filtering as
+    // the inline result before publication to an authorized workspace.
+    pub(super) fn filter_file(&self, action: &str) -> bool {
+        self.redact_url_params.is_some()
+            && matches!(
+                action,
+                "snapshot"
+                    | "aria-snapshot"
+                    | "aria-snapshot-json"
+                    | "find"
+                    | "console"
+                    | "requests"
+                    | "request"
+                    | "request-headers"
+                    | "response-headers"
+                    | "page-errors"
+                    | "websockets"
+                    | "recording-stop"
+            )
+    }
+
+    pub(super) fn filter(&self, value: &mut Value) {
+        if self.redact_url_params.is_none() {
+            return;
+        }
+        match value {
+            Value::String(text) => {
+                if let Cow::Owned(filtered) = self.text(text) {
+                    *text = filtered;
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| self.filter(v)),
+            Value::Object(object) => {
+                // URL-indexed results can carry sensitive data in keys
+                // too. Only rebuild a map if one of its keys changed.
+                if object.keys().any(|k| matches!(self.text(k), Cow::Owned(_))) {
+                    for (name, mut v) in std::mem::take(object) {
+                        self.filter(&mut v);
+                        object.insert(self.text(&name).into_owned(), v);
+                    }
+                } else {
+                    object.values_mut().for_each(|v| self.filter(v));
+                }
+            }
+            _ => {}
+        }
+    }
+}

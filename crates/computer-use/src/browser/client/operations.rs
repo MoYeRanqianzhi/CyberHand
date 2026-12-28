@@ -692,7 +692,9 @@ impl PlaywrightBrowser {
             }
             "console" | "page-errors" => {
                 page_op = true;
-                match (action, p["clear"] == true) {
+                // The transport exposes separate read and clear calls.
+                // A tool requesting both needs the pre-clear messages.
+                match (action, p["clear"] == true && p["onlyMessages"] == true) {
                     ("console", true) => "clearConsoleMessages",
                     ("console", false) => "consoleMessages",
                     (_, true) => "clearPageErrors",
@@ -831,11 +833,26 @@ impl PlaywrightBrowser {
             "console" | "page-errors" => {
                 let console = action == "console";
                 let items = &result[if console { "messages" } else { "errors" }];
+                if p["clear"] == true && !method.starts_with("clear") {
+                    let clear = if console {
+                        "clearConsoleMessages"
+                    } else {
+                        "clearPageErrors"
+                    };
+                    self.call(page, clear, json!({}), limit).await?;
+                }
+                let min = crate::browser::network::level(p["level"].as_str().unwrap_or("info"));
                 Value::Array(
                     items
                         .as_array()
                         .into_iter()
                         .flatten()
+                        .filter(|row| {
+                            !console
+                                || crate::browser::network::level(
+                                    row["type"].as_str().unwrap_or_default(),
+                                ) >= min
+                        })
                         .map(|row| {
                             super::network::notice(
                                 if console { "console" } else { "pageError" },

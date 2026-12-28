@@ -9,7 +9,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{io::Read, path::PathBuf};
+use std::{io::Read, path::PathBuf, rc::Rc, time::Duration};
+mod settings;
+use settings::{Images, Settings};
 
 #[derive(Default, clap::Args)]
 pub(crate) struct Options {
@@ -34,6 +36,8 @@ pub(crate) struct Options {
     /// Print a private annotation link to host stderr instead of opening a window.
     #[arg(long, requires = "browser")]
     browser_review_stdio: bool,
+    #[command(flatten)]
+    settings: Settings,
 }
 
 // One definition drives both discovery and the closed input boundary.
@@ -1021,6 +1025,7 @@ pub(crate) struct Gateway {
     // Direct mouse down/up calls span tool invocations. Keep a stable
     // owner for that input, distinct from any paused fixture script.
     direct_input: uuid::Uuid,
+    settings: Rc<Settings>,
     review_stdio: bool,
     pool: Pool,
     home: PathBuf,
@@ -1046,6 +1051,7 @@ impl Gateway {
             fixture: None,
             run: Default::default(),
             direct_input: uuid::Uuid::new_v4(),
+            settings: Rc::new(options.settings),
             home,
             root,
             preset: options.browser_preset,
@@ -1146,6 +1152,7 @@ impl Gateway {
             .as_str()
             .context("expected browser action")?
             .to_owned();
+        self.settings.command(&action, &mut p);
         if cyberhand_computer_use::browser::uses_input(&action) {
             p["_script"] = json!(self.run.get().unwrap_or(self.direct_input).to_string());
         }
@@ -1206,9 +1213,14 @@ impl Gateway {
                     .await?;
             }
         }
+        let filter = |row: &mut Value| self.settings.filter(row);
+        let filter = self
+            .settings
+            .filter_file(&action)
+            .then_some(&filter as &dyn Fn(&mut Value));
         Box::pin(
             self.pool
-                .workspace_call(&self.home, owner, self.root.as_deref(), p),
+                .workspace_response(&self.home, owner, self.root.as_deref(), p, filter),
         )
         .await
     }
@@ -1247,6 +1259,16 @@ impl Gateway {
         let code = if wrapped {
             format!(
                 "const initial=await browser.info();return await ({code}\n)(browser.page(initial.selected),args)"
+            )
+        } else {
+            code
+        };
+        // Keep application declarations in their own lexical block. The
+        // one-line initializer cannot move breakpoints onto a later line.
+        let code = if let Some(attribute) = &self.settings.test_id_attribute {
+            format!(
+                "selectors.setTestIdAttribute({});{{{code}\n}}",
+                json!(attribute)
             )
         } else {
             code
@@ -1394,6 +1416,14 @@ impl Gateway {
         );
         let mut row = self.command(owner, p).await?;
         if auto && row["dialog"].is_null() && row["tab"].is_string() {
+            // Allow work scheduled by the page to settle without holding
+            // its session lock. Cancellation drops the timer immediately.
+            if let Some(ms) = self.settings.timeout_settle.filter(|ms| *ms != 0) {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            if !self.settings.automatic() {
+                return Ok(row);
+            }
             let snapshot = json!({"action":"snapshot","session":super::session_name(&row)?,"browserId":row["browserId"],"tab":row["tab"],"limit":300,"timeout":4000});
             // A successful click must not look like a failed click merely
             // because a subsequent observation raced another navigation.
@@ -1416,9 +1446,16 @@ impl Gateway {
                     data.as_str().unwrap().len() <= 44 << 20,
                     "image too large, request a smaller screenshot"
                 );
-                blocks.push(json!({"type":"image","mimeType":row["result"]["mime"],"data":data}));
+                if self.settings.images() != Images::Omit {
+                    blocks
+                        .push(json!({"type":"image","mimeType":row["result"]["mime"],"data":data}));
+                }
+                if self.settings.images() == Images::Only {
+                    return Ok(json!({"isError":false,"content":blocks}));
+                }
                 row["result"].as_object_mut().unwrap().remove("base64");
             }
+            self.settings.filter(&mut row);
             let text = row.to_string();
             ensure!(
                 text.len() <= 8 << 20,
@@ -1429,7 +1466,9 @@ impl Gateway {
         });
         match result {
             Ok(out) => out,
-            Err(e) => json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]}),
+            Err(e) => {
+                json!({"isError":true,"content":[{"type":"text","text":self.settings.text(&e.to_string())}]})
+            }
         }
     }
 }

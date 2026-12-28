@@ -416,6 +416,19 @@ impl Pool {
         root: Option<&Path>,
         p: Value,
     ) -> Result<Value> {
+        Box::pin(self.workspace_response(home, owner, root, p, None)).await
+    }
+
+    // A transport may filter text destined for an observation file.
+    // Never rewrite the operation, its targets, or the renderer state.
+    async fn workspace_response(
+        &self,
+        home: &Path,
+        owner: &Controller,
+        root: Option<&Path>,
+        p: Value,
+        filter: Option<&dyn Fn(&mut Value)>,
+    ) -> Result<Value> {
         let action = p["action"]
             .as_str()
             .context("expected browser action")?
@@ -450,6 +463,9 @@ impl Pool {
             && let Some(path) =
                 agent::browser::video_output(root, FileAccess::Workspace, out, &action, &answer)?
         {
+            if let Some(filter) = filter {
+                filter(&mut answer["result"]);
+            }
             command::publish(&mut answer, &path, &action, scripted, resources.as_deref())?;
         }
         Ok(answer)

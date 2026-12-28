@@ -143,7 +143,7 @@ struct Entry {
     bytes: usize,
 }
 
-fn level(kind: &str) -> u8 {
+pub(super) fn level(kind: &str) -> u8 {
     match kind {
         "debug" | "trace" => 0,
         "warning" | "warn" => 2,

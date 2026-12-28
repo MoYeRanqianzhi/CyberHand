@@ -124,6 +124,50 @@ def exercise(binary, root, origin, *options, testing=False):
         assert {"browser_navigate", "browser_click", "browser_run_code_unsafe",
                 "browser_route", "browser_network_request", "browser_tabs",
                 "browser_generate_locator", "browser_webmcp_call", "browser_devices"} <= names
+        if "--image-responses" in options:
+            mode=options[options.index("--image-responses")+1]
+            url=origin+"/first?code=sample-value&keep=ok#ticket=fragment-value"
+            nav=browser("navigate",url=url)
+            if mode=="only":
+                assert any(node.get("box") for node in nav["snapshot"]["nodes"])
+            else:
+                assert "snapshot" not in nav
+                assert "?code=<redacted>&keep=ok#ticket=<redacted>" in str(nav),nav
+                assert any(node.get("box") for node in browser("snapshot")["result"]["nodes"])
+                assert not any(node.get("box") for node in browser("snapshot",boxes=False)["result"]["nodes"])
+                # The original URL is visible to the page. Only outgoing
+                # observations, including text saved to a file, are masked.
+                data=browser("evaluate",function="""()=> {
+                    document.querySelector('button').setAttribute('data-qa','accept')
+                    console.info('unrelated-message')
+                    console.warn('included-message')
+                    return {url:location.href,unchanged:location.search.includes('sample-value')}
+                }""")
+                assert data["result"]["unchanged"] and "sample-value" not in str(data)
+                assert "fragment-value" not in str(data) and "&keep=ok" in str(data)
+                log=str(browser("console_messages"))
+                assert "included-message" in log and "unrelated-message" not in log,log
+                assert "unrelated-message" in str(browser("console_messages",level="info"))
+                browser("click",target="data-testid=accept")
+                assert browser("run",code='return await page.getByTestId("accept").count()')["result"]==1
+                before=time.monotonic()
+                browser("click",target="#absent",fail=True)
+                assert time.monotonic()-before < 4
+                browser("network_requests",static=True,filename="observed.json")
+                saved=(root/"workspace"/"observed.json").read_text(encoding="utf-8")
+                assert "sample-value" not in saved and "code=<redacted>&keep=ok" in saved,saved[:240]
+            send("tools/call",{"name":"browser_take_screenshot","arguments":{},
+                               "_meta":{"threadId":"a"}},6)
+            image=read(6)["result"]
+            assert not image["isError"] and len(image["content"])==1,str(image)[:200]
+            item=image["content"][0]
+            if mode=="only":
+                assert item["type"]=="image" and base64.b64decode(item["data"]).startswith(b"\x89PNG")
+            else:
+                assert item["type"]=="text" and "base64" not in item["text"]
+            browser("close")
+            print("MCP response settings passed in image mode",mode)
+            return
         if "--device" in options or "--mobile" in options:
             assert len(browser("devices")["result"])==207
             device="Pixel 10" if "--mobile" in options else "iPhone 15"
@@ -171,6 +215,10 @@ def exercise(binary, root, origin, *options, testing=False):
         browser("context_new",session="guest",name="task",options={"viewport":{"width":711,"height":422}})
         target=browser("tabs",session="guest",action="new",isolatedContext="task",url="/first")
         assert browser("evaluate",session="guest",tab=target["tab"],function="()=>innerWidth")["result"]==711
+        browser("evaluate",session="guest",function="()=>{console.log('ordinary');console.warn('caution')}")
+        warnings=browser("console_messages",session="guest",level="warning",clear=True)["result"]
+        assert "caution" in str(warnings) and "ordinary" not in str(warnings),warnings
+        assert not browser("console_messages",session="guest")["result"]
         browser("context_close","b",session="guest",name="task",fail=True)
         browser("context_close",session="guest",name="task",release=True,fail=True)
         browser("context_close",session="guest",name="task")
@@ -673,6 +721,11 @@ if __name__ == "__main__":
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
+                exercise(executable,root,url,*args,"--image-responses","only","--snapshot-boxes")
+                exercise(executable,root,url,*args,"--image-responses","omit","--snapshot-mode","none",
+                         "--browser-root",str(root/"workspace"),"--redact-url-params","code,ticket",
+                         "--console-level","warning","--test-id-attribute","data-qa","--snapshot-boxes",
+                         "--timeout-action","800","--timeout-navigation","8000","--timeout-settle","20")
                 exercise(executable, root, url, *args, "--mobile")
                 exercise(executable, root, url, *args, "--device", "iPhone 15", "--viewport-size", "390x655")
                 exercise(executable, root, url, *args)

@@ -1440,6 +1440,21 @@ ch mcp --browser --browser-preset reader
 ch mcp --browser --browser-preset reader --browser-root ./artifacts
 ```
 
+可以在启动时控制模型收到的信息量。
+
+| 启动选项 | 行为 |
+| --- | --- |
+| `--snapshot-mode none` | 关闭操作后的自动快照。默认 `full`，两种模式都可调用 `browser_snapshot` |
+| `--snapshot-boxes` | 快照附带视口内 CSS 像素坐标。单次调用可传 `boxes: false` |
+| `--image-responses only` | 有图时只返回图片。`omit` 只返回文字，默认 `allow` 同时返回两者。只影响浏览器工具 |
+| `--console-level warning` | 读取警告和错误。可选 `debug`、`info`、`warning`、`error`，单次调用的 `level` 优先 |
+| `--test-id-attribute data-qa` | 为脚本的 `getByTestId`、生成的定位器和工具里的 `data-testid=值` 指定属性 |
+| `--timeout-action 5000 --timeout-navigation 60000` | 设置常规操作和导航的默认超时，单位为毫秒，单次调用的 `timeout` 优先 |
+| `--timeout-settle 100` | 需要观察操作结果时，给页面额外留出指定毫秒数。默认不额外等待 |
+| `--redact-url-params code,ticket` | 遮盖文字回复和保存的快照、网络列表、控制台记录中的同名查询与片段参数 |
+
+遮盖仅影响输出。网页、脚本仍然能读取原始 URL，截图、下载、HAR、追踪、登录态等文件可能包含原始数据。
+
 需要本机 HTTP 客户端时，在 `ch mcp --browser` 或 `ch run-test-mcp-server` 后加 `--port 0` 自动分配端口，也可指定端口和回环地址 `--host 127.0.0.1`。启动时的一行 JSON 包含 Streamable HTTP 的 `url` 和旧客户端的 `sse` 地址。地址包含私有随机路径，请只交给受信任的客户端。HTTP 不开放桌面工具。
 
 每次初始化分配独立的 MCP 会话。HTTP 后续请求带上响应的 `Mcp-Session-Id`。发 DELETE 可关闭该会话，空闲 30 分钟也会回收。旧版 SSE 订阅断开时回收。会话之间可用相同的浏览器名和线程名。按 Ctrl+C 或把私有地址末尾的 `/mcp` 替换成 `/close` 后发送 POST，可停止整个服务并释放临时资源。
