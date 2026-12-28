@@ -56,10 +56,8 @@ impl Drop for Control {
 
 impl Instance {
     fn release_control(&mut self) {
-        if let Some(c) = self.control.take()
-            && let Ok(page) = self.browser.native().and_then(|b| b.page(Some(&c.tab)))
-        {
-            page.release_input();
+        if let Some(c) = self.control.take() {
+            self.browser.release_input(&c.tab);
         }
     }
 
@@ -194,13 +192,16 @@ impl Panels {
                 pinned_id = Some(instance.browser.id().to_owned());
             }
             if annotate {
-                let page = instance.browser.native()?.page(p["tab"].as_str())?;
-                let frame = timeout(Duration::from_secs(8), Box::pin(page.review_frame(true)))
-                    .await
-                    .context("review capture timed out")??;
-                let label = json!({"session":name,"controller":instance.label,"browserId":instance.browser.id(),"tab":page.id(),"url":page.url().await?});
+                let tab = p["tab"].as_str().unwrap_or(instance.browser.selected());
+                let frame = timeout(
+                    Duration::from_secs(8),
+                    Box::pin(instance.browser.review_frame(tab, true)),
+                )
+                .await
+                .context("review capture timed out")??;
+                let label = json!({"session":name,"controller":instance.label,"browserId":instance.browser.id(),"tab":tab,"url":instance.browser.url(tab).await?});
                 ensure!(
-                    page.document_id()? == frame.document,
+                    instance.browser.document_id(tab)? == frame.document,
                     "document changed during review capture"
                 );
                 frozen = Some(Frozen {
@@ -325,7 +326,7 @@ impl Frozen {
             self.label["browserId"] == live.browser.id() && live.browser.connected(),
             "reviewed browser was replaced"
         );
-        live.browser.native()?.page(self.label["tab"].as_str())?;
+        live.browser.check_tab(field(&self.label, "tab")?)?;
         Ok(())
     }
     async fn render(&self, p: &Value) -> Result<Value> {
@@ -672,11 +673,14 @@ impl Site {
             self.pool.reap().await;
             return Ok(json!({"closed":true}));
         }
-        let page = entry.browser.native()?.page(Some(tab))?;
+        entry.browser.check_tab(tab)?;
         if action == "frame" {
-            let frame = timeout(Duration::from_secs(3), Box::pin(page.review_frame(false)))
-                .await
-                .context("preview timed out")??;
+            let frame = timeout(
+                Duration::from_secs(3),
+                Box::pin(entry.browser.review_frame(tab, false)),
+            )
+            .await
+            .context("preview timed out")??;
             if owned && p["active"] == true {
                 let until = Instant::now() + HANDOFF;
                 entry.control.as_mut().unwrap().until = until;
@@ -704,7 +708,7 @@ impl Site {
             return entry.debugger.control(action, &args);
         }
         ensure!(
-            field(p, "document")? == page.document_id()?,
+            field(p, "document")? == entry.browser.document_id(tab)?,
             "document changed. Wait for the new preview"
         );
         if action == "take" {
@@ -715,12 +719,11 @@ impl Site {
                 if entry.browser.is_bound() {
                     entry.stop_binding().await?;
                 }
-                let page = entry.browser.native()?.page(Some(tab))?;
                 ensure!(
-                    field(p, "document")? == page.document_id()?,
+                    field(p, "document")? == entry.browser.document_id(tab)?,
                     "document changed during handoff"
                 );
-                page.release_input();
+                entry.browser.release_input(tab);
                 let until = Instant::now() + HANDOFF;
                 entry.debugger.manual(true);
                 entry.control = Some(Control {
@@ -740,7 +743,7 @@ impl Site {
         // caller's object to the general automation or scripting entry.
         match action {
             "goto" | "go-back" | "go-forward" | "reload" => {
-                page.release_input();
+                entry.browser.release_input(tab);
                 let mut nav =
                     json!({"action":action,"tab":tab,"timeout":8000,"waitUntil":"commit"});
                 if action == "goto" {
@@ -753,26 +756,42 @@ impl Site {
                 }
                 Box::pin(entry.browser.execute(nav)).await?;
             }
-            "press" => page.press(field(p, "key")?).await?,
-            "keydown" | "keyup" => page.key(field(p, "key")?, action == "keydown").await?,
-            "insert" => page.insert_text(field(p, "text")?).await?,
+            "press" | "keydown" | "keyup" => {
+                entry
+                    .browser
+                    .execute(json!({"action":action,"tab":tab,"key":field(p,"key")?}))
+                    .await?;
+            }
+            "insert" => {
+                entry
+                    .browser
+                    .execute(json!({"action":"insert-text","tab":tab,"text":field(p,"text")?}))
+                    .await?;
+            }
             "mousemove" | "mousedown" | "mouseup" | "mousewheel" => {
                 let number = |k: &str| {
                     p[k].as_f64()
                         .filter(|v| v.abs() <= 100_000.)
                         .context("invalid pointer coordinate")
                 };
-                page.move_to(number("x")?, number("y")?, 1).await?;
+                entry.browser.execute(json!({"action":"mousemove","tab":tab,"x":number("x")?,"y":number("y")?,"steps":1})).await?;
+                // A hover can itself navigate. A click prepared against the
+                // previous preview must not land in the new document.
+                ensure!(
+                    field(p, "document")? == entry.browser.document_id(tab)?,
+                    "document changed during pointer move"
+                );
                 if action == "mousewheel" {
-                    page.wheel(number("dx")?, number("dy")?).await?;
+                    entry.browser.execute(json!({"action":"mousewheel","tab":tab,"dx":number("dx")?,"dy":number("dy")?})).await?;
                 }
                 if matches!(action, "mousedown" | "mouseup") {
-                    page.mouse_button(
-                        field(p, "button")?,
-                        action == "mousedown",
-                        p["count"].as_u64().unwrap_or(1).clamp(1, 3) as u32,
-                    )
-                    .await?;
+                    entry
+                        .browser
+                        .execute(
+                            json!({"action":action,"tab":tab,"button":field(p,"button")?,
+                        "clickCount":p["count"].as_u64().unwrap_or(1).clamp(1,3)}),
+                        )
+                        .await?;
                 }
             }
             _ => bail!("unsupported review action"),

@@ -35,6 +35,31 @@ enum Work {
         id: String,
         guid: String,
     },
+    Release {
+        tab: String,
+        method: &'static str,
+        params: Value,
+    },
+    Flush(oneshot::Sender<()>),
+}
+
+// Each held input reserves its own release before the down command
+// goes out. Cleanup is synchronous even if a caller drops the Future.
+pub(super) struct Release {
+    permit: Option<mpsc::OwnedPermit<Work>>,
+    action: Option<Work>,
+}
+impl Release {
+    pub fn disarm(&mut self) {
+        self.action = None;
+    }
+}
+impl Drop for Release {
+    fn drop(&mut self) {
+        if let (Some(permit), Some(action)) = (self.permit.take(), self.action.take()) {
+            permit.send(action);
+        }
+    }
 }
 
 // Reserve cleanup capacity before borrowing the element. This keeps
@@ -193,6 +218,36 @@ impl Rpc {
             handle: None,
         })
     }
+    pub async fn release_input(
+        &self,
+        tab: String,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Release> {
+        let permit = self
+            .commands
+            .clone()
+            .reserve_owned()
+            .await
+            .map_err(|_| self.error())?;
+        Ok(Release {
+            permit: Some(permit),
+            action: Some(Work::Release {
+                tab,
+                method,
+                params,
+            }),
+        })
+    }
+    pub async fn flush(&self) {
+        let (done, wait) = oneshot::channel();
+        let _ = timeout(Duration::from_secs(1), async {
+            if self.commands.send(Work::Flush(done)).await.is_ok() {
+                let _ = wait.await;
+            }
+        })
+        .await;
+    }
     pub async fn disconnected(&self) {
         self.commands.closed().await
     }
@@ -275,6 +330,14 @@ async fn drive(
             work=rx.recv()=>{
                 let message=match work{
                     None=>break,
+                    Some(Work::Flush(done))=>{
+                        let _=done.send(());
+                        continue;
+                    }
+                    Some(Work::Release{tab,method,params})=>{
+                        let Ok(guid)=state.lock().unwrap().guid(&tab,"Page").map(String::from) else{continue};
+                        json!({"id":Uuid::new_v4().simple().to_string(),"guid":guid,"method":method,"params":params,"metadata":{}})
+                    }
                     Some(Work::Cancel{id,guid})=>{
                         if pending.remove(&id).is_none(){continue}
                         json!({"method":"__abort__","guid":guid,"params":{"id":id,"reason":"operation cancelled"}})

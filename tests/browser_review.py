@@ -83,8 +83,9 @@ def check(binary, root, origin):
             time.sleep(.07)
         raise AssertionError((expression,ui("eval","document.body.innerText"),ui("page-errors")))
 
-    def annotation(*options):
-        proc=start("show","--annotate","--no-open",*options)
+    def annotation(*options,session=None):
+        selection=["-s",session] if session else []
+        proc=start(*selection,"show","--annotate","--no-open",*options)
         url=proc.stderr.readline().decode().strip()
         assert url,proc.stdout.read()
         return proc,Review(url)
@@ -136,6 +137,41 @@ def check(binary, root, origin):
         live("take",409)
         tab["document"]=live("frame")["document"]
         print("Only the selected controller, browser, document and viewer can send input.")
+
+        # A remote session must enforce the same lease and document
+        # identity, while a sibling client can keep using its own page.
+        endpoint=cli("-s","server","launch-server","--preset=reader")["result"]["endpoint"]
+        def remote(*args,fail=False):
+            return cli("-s","relay",*args,fail=fail)
+        guest=remote("connect",endpoint)
+        remote("context-new","demo")
+        current=remote("tab-new",origin+"/remote","--isolated-context=demo")
+        target={"session":"relay","browserId":guest["browserId"],"tab":current["tab"]}
+        def inspect(action,status=200,**options):
+            return review.call(action,status,**{**target,**options})
+        image=inspect("frame")
+        assert base64.b64decode(image["base64"]).startswith(b"\xff\xd8")
+        target["document"]=image["document"]
+        remote("eval","window.keys=[];onkeyup=e=>keys.push(e.key);true")
+        inspect("take")
+        inspect("mousedown",x=30,y=16,button="left")
+        inspect("mouseup",x=30,y=16,button="left")
+        inspect("insert",text="remote")
+        inspect("keydown",key="Shift")
+        remote("title",fail=True)
+        assert cli("title")["result"]=="Local only"
+        inspect("release")
+        assert remote("eval","[document.querySelector('input').value,keys]")["result"]==["remote",["Shift"]]
+        remote("goto",origin+"/next")
+        inspect("take",409)
+        proc,frozen=annotation("--filename=remote.png",session="relay")
+        assert frozen.call("list")["tab"]==current["tab"]
+        frozen.call("submit",annotations=[],notes="remote")
+        feedback=result(proc)["result"]
+        assert any(n.get("name")=="Message" for n in feedback["snapshot"]["nodes"])
+        remote("close")
+        cli("-s","server","server-close")
+        print("Remote review, input release, navigation revocation and frozen annotations passed.")
 
         script=start("run-code","async page=>{await page.pause();return await page.title()}")
         for _ in range(100):

@@ -92,6 +92,42 @@ impl Session {
         }
         Ok(())
     }
+    pub fn release_input(&self, tab: &str) {
+        match self {
+            Self::Native(b) => {
+                if let Ok(page) = b.page(Some(tab)) {
+                    page.release_input()
+                }
+            }
+            Self::Playwright(b) => {
+                if let Ok(page) = b.page(Some(tab)) {
+                    page.release_input()
+                }
+            }
+        }
+    }
+    pub fn document_id(&self, tab: &str) -> Result<String> {
+        match self {
+            Self::Native(b) => b.page(Some(tab))?.document_id(),
+            Self::Playwright(b) => b.page(Some(tab))?.document_id(),
+        }
+    }
+    pub async fn url(&self, tab: &str) -> Result<String> {
+        match self {
+            Self::Native(b) => b.page(Some(tab))?.url().await,
+            Self::Playwright(b) => Ok(b.page(Some(tab))?.info()?.url),
+        }
+    }
+    pub async fn review_frame(
+        &self,
+        tab: &str,
+        annotate: bool,
+    ) -> Result<cyberhand_computer_use::browser::ReviewFrame> {
+        match self {
+            Self::Native(b) => Box::pin(b.page(Some(tab))?.review_frame(annotate)).await,
+            Self::Playwright(b) => Box::pin(b.page(Some(tab))?.review_frame(annotate)).await,
+        }
+    }
     pub async fn execute(&mut self, request: Value) -> Result<Value> {
         match self {
             Self::Native(b) => Box::pin(b.execute(request)).await,

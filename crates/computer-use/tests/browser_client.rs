@@ -257,6 +257,54 @@ async fn commands(browser: &mut cyberhand_computer_use::browser::PlaywrightBrows
         .context("missing button reference")?;
     let locator = Locator::parse(name)?;
     assert_eq!(browser.page(None)?.count(&locator).await?, 1);
+    let page = browser.page(None)?;
+    let document = page.document_id()?;
+    let preview = page.review_frame(false).await?;
+    assert_eq!(preview.document, document);
+    assert!(preview.base64.starts_with("/9j/"));
+    let frozen = page.review_frame(true).await?;
+    assert_eq!(frozen.document, document);
+    assert!(frozen.base64.starts_with("iVBOR"));
+    let snapshot = frozen.snapshot.unwrap();
+    assert!(snapshot.nodes.iter().any(|n| n.name == "Send"));
+    assert!(snapshot.nodes.iter().all(|n| n.reference.is_none()));
+    page.evaluate("window.released=[];onkeyup=e=>released.push(e.key);onmouseup=e=>released.push(e.button);true").await?;
+    let other = uuid::Uuid::new_v4();
+    browser
+        .execute(json!({"action":"keydown","key":"Shift","_script":owner}))
+        .await?;
+    browser
+        .execute(json!({"action":"mousedown","button":"left","_script":other.to_string()}))
+        .await?;
+    assert!(
+        browser
+            .execute(json!({"action":"keyup","key":"Shift","_script":other.to_string()}))
+            .await
+            .is_err()
+    );
+    browser.release(Some(other)).await;
+    let check = |length| {
+        format!(
+            "new Promise(done=>{{const next=()=>released.length>={length}?done(released):setTimeout(next,10);next()}})"
+        )
+    };
+    assert_eq!(
+        timeout(
+            Duration::from_secs(3),
+            browser.page(None)?.evaluate(&check(1))
+        )
+        .await??,
+        json!([0])
+    );
+    browser.release(None).await;
+    assert_eq!(
+        timeout(
+            Duration::from_secs(3),
+            browser.page(None)?.evaluate(&check(2))
+        )
+        .await??,
+        json!([0, "Shift"])
+    );
     let query = json!({"action":"find","query":"/^send$/i","regex":true,"context":0,"interactive":true,"boxes":true});
     let tree = browser.execute(query.clone()).await?;
     let found = &tree["result"]["nodes"];
@@ -292,6 +340,7 @@ async fn commands(browser: &mut cyberhand_computer_use::browser::PlaywrightBrows
     browser.execute(json!({"action":"snapshot"})).await?;
     assert!(browser.execute(read).await.is_err());
     assert!(browser.page(None)?.count(&locator).await.is_err());
+    assert_ne!(browser.page(None)?.document_id()?, document);
     Ok(())
 }
 

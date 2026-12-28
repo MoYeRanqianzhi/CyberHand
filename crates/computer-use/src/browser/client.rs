@@ -2,6 +2,7 @@
 //! endpoint. The remote browser owns contexts, pages and evaluation
 //! worlds. A connection never opens a second native debugger transport.
 mod commands;
+mod input;
 mod network;
 mod operations;
 mod selector;
@@ -49,6 +50,7 @@ impl Default for ConnectOptions {
 /// two connections share pages. Dropping it disconnects only this client.
 pub struct PlaywrightBrowser {
     rpc: Rpc,
+    input: std::sync::Mutex<Vec<input::Held>>,
     id: String,
     root: String,
     engine: Engine,
@@ -125,6 +127,7 @@ impl Browser {
             });
             let connection = PlaywrightBrowser {
                 rpc,
+                input: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 root,
                 version,
@@ -171,6 +174,8 @@ impl PlaywrightBrowser {
     }
     /// Disconnect without sending a browser-wide shutdown command.
     pub async fn close(self) -> Result<()> {
+        self.release_input();
+        self.rpc.flush().await;
         self.rpc.close().await;
         Ok(())
     }

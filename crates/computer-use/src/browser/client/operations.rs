@@ -100,6 +100,7 @@ impl PlaywrightBrowser {
     // Disposing handles also drops the server's references to remote
     // objects. A run can finish after navigation has already reaped them.
     pub async fn release(&self, run: Option<Uuid>) {
+        self.release_owned_input(run);
         use futures_util::{StreamExt, stream};
         let ids = self.rpc.state(|s| {
             s.objects
@@ -211,8 +212,14 @@ impl PlaywrightBrowser {
                 args = json!({"waitTimeout":p["ms"]});
                 "waitForTimeout"
             }
-            "click" | "dblclick" | "tap" | "press" | "type" | "keydown" | "keyup"
-            | "insert-text" | "mousemove" | "mousedown" | "mouseup" | "mousewheel"
+            "keydown" | "keyup" | "mousedown" | "mouseup" => {
+                if has_target {
+                    self.call(&receiver, "focus", args, limit).await?;
+                }
+                return self.input_event(page, action, p, limit).await;
+            }
+            "click" | "dblclick" | "tap" | "press" | "type" | "insert-text" | "mousemove"
+            | "mousewheel"
                 if !has_target =>
             {
                 page_op = true;
@@ -226,12 +233,8 @@ impl PlaywrightBrowser {
                     "tap" => "touchscreenTap",
                     "press" => "keyboardPress",
                     "type" => "keyboardType",
-                    "keydown" => "keyboardDown",
-                    "keyup" => "keyboardUp",
                     "insert-text" => "keyboardInsertText",
                     "mousemove" => "mouseMove",
-                    "mousedown" => "mouseDown",
-                    "mouseup" => "mouseUp",
                     _ => {
                         args = json!({"deltaX":p["dx"],"deltaY":p["dy"]});
                         "mouseWheel"

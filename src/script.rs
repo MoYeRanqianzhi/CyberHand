@@ -245,7 +245,9 @@ impl Budget {
                         args["action"].as_str(),
                         Some(
                             "keydown"
+                                | "keyup"
                                 | "mousedown"
+                                | "mouseup"
                                 | "route-answer"
                                 | "binding-answer"
                                 | "expose-binding"

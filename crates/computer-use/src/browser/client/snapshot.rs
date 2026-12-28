@@ -1,7 +1,7 @@
 //! Playwright's short ARIA references can repeat across pages and document
 //! loads. Issue local aliases and resolve them only in the originating
 //! frame and selector path, including references in nested locators.
-use super::{PlaywrightBrowser, state::State};
+use super::{PlaywrightBrowser, PlaywrightPage, state::State};
 use crate::browser::{
     SnapshotOptions,
     actions::text,
@@ -260,5 +260,71 @@ impl PlaywrightBrowser {
         } else {
             Ok(tree)
         }
+    }
+}
+
+impl PlaywrightPage<'_> {
+    /// Identity of the top document as last committed on this connection.
+    pub fn document_id(&self) -> Result<String> {
+        self.browser.rpc.state(|s| {
+            let page = s.guid(&self.id, "Page")?;
+            s.frame(s.main(page)?)?
+                .loader_id
+                .context("no document for this page")
+        })
+    }
+
+    /// Capture a CSS-pixel preview or frozen annotation. A diagnostic
+    /// tree does not replace the current diff base or grant references.
+    pub async fn review_frame(&self, annotate: bool) -> Result<crate::browser::ReviewFrame> {
+        let document = self.document_id()?;
+        let page = self
+            .browser
+            .rpc
+            .state(|s| s.guid(&self.id, "Page").map(String::from))?;
+        let frame = self.frame()?;
+        let limit = Duration::from_secs(8);
+        let options = if annotate {
+            json!({"scale":"css","type":"png","mask":[]})
+        } else {
+            json!({"scale":"css","type":"jpeg","quality":68,"mask":[]})
+        };
+        let (mut image, snapshot) = tokio::try_join!(
+            self.browser.rpc.call(&page, "screenshot", options, limit),
+            async {
+                if !annotate {
+                    return Ok(None);
+                }
+                let result = self
+                    .browser
+                    .rpc
+                    .call(&frame, "ariaSnapshotJSON", json!({"boxes":true}), limit)
+                    .await?;
+                let tree = &result["snapshot"];
+                ensure!(tree.is_array(), "missing remote accessibility tree");
+                let options = SnapshotOptions {
+                    boxes: true,
+                    ..Default::default()
+                };
+                let (mut rows, truncated) = flatten(tree, &options)?;
+                for row in &mut rows {
+                    row.reference = None;
+                }
+                Ok(Some(options.finish(rows, truncated, None)))
+            }
+        )?;
+        ensure!(
+            self.document_id()? == document,
+            "document changed during review capture"
+        );
+        let Value::String(base64) = image["binary"].take() else {
+            anyhow::bail!("missing review image")
+        };
+        Ok(crate::browser::ReviewFrame {
+            document,
+            base64,
+            snapshot,
+            mime: if annotate { "image/png" } else { "image/jpeg" }.into(),
+        })
     }
 }
