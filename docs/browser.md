@@ -1444,6 +1444,7 @@ ch mcp --browser --browser-preset reader --browser-root ./artifacts
 
 | 启动选项 | 行为 |
 | --- | --- |
+| `--codegen python` | 返回可复用的操作片段。可选 `typescript`、`python`、`java`、`csharp`、`none` |
 | `--snapshot-mode none` | 关闭操作后的自动快照。默认 `full`，两种模式都可调用 `browser_snapshot` |
 | `--snapshot-boxes` | 快照附带视口内 CSS 像素坐标。单次调用可传 `boxes: false` |
 | `--image-responses only` | 有图时只返回图片。`omit` 只返回文字，默认 `allow` 同时返回两者。只影响浏览器工具 |
@@ -1454,6 +1455,10 @@ ch mcp --browser --browser-preset reader --browser-root ./artifacts
 | `--redact-url-params code,ticket` | 遮盖文字回复和保存的快照、网络列表、控制台记录中的同名查询与片段参数 |
 
 遮盖仅影响输出。网页、脚本仍然能读取原始 URL，截图、下载、HAR、追踪、登录态等文件可能包含原始数据。
+
+打开代码生成时，导航、点击、填写、选择、等待、断言等工具可在文字回复里返回 `code` 和 `codeLanguage`。例如 `--codegen python` 会把按钮引用转成 `page.get_by_role("button", name="Submit").click()`。启动参数优先于 `PLAYWRIGHT_MCP_CODEGEN` 和 `PW_LANG_NAME`，默认使用 TypeScript。选择 `none` 可跳过额外的定位和生成步骤。只返回图片时没有代码。无法生成稳定定位器或没有可用片段时，仍返回操作本身的结果。
+
+片段用于已有 `page` 的测试。Python 使用同步接口，使用断言时需引入对应语言的断言库。自定义测试属性也应在回放环境配置。识别为密码、验证码等的字段用 `CYBERHAND_INPUT_1` 等环境变量占位，数字对应表单内从 1 开始的字段顺序。带登录信息或敏感参数的地址可能用 `CYBERHAND_URL` 代替。这些是回放时要提供的输入，服务不会替模型读取这些环境变量。会话日志跳过生成的代码。普通文本、页面内容和脚本仍可能含有隐私数据，分享前请检查。
 
 如果宿主希望自动保留截图、PDF、视频、追踪和下载，可指定独立的输出目录。
 

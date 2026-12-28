@@ -1,6 +1,10 @@
 // This runs in an isolated world. Do not expose recorder state to the
 // document or consume synthetic events dispatched by application scripts.
-(key,semantics,attribute="data-testid",inspect=false)=>{
+(key,{sensitive,...query},attribute,inspect=false)=>{
+    // The plain recorder only needs input classification. A channel
+    // feed additionally requests semantic node metadata for each event.
+    const semantics=attribute===undefined?null:query
+    attribute??="data-testid"
     const report=globalThis[key]
     if(!report || report.dispose)return
     const stop=new AbortController()
@@ -139,9 +143,7 @@
             if(!el.isContentEditable && el.localName!=="input" && el.localName!=="textarea")return
             // Sensitive form values never leave the document, even as
             // intermediate input events while the user is still typing.
-            const hint=[el.autocomplete,el.id,el.name,el.getAttribute("aria-label")].join(" ")
-            const secret=el.type==="password" || /pass(word|code)?|token|cc-|one-time|secret|otp|cvc|cvv|密码|验证码/i.test(hint)
-            if(secret)emit(el,"secret")
+            if(sensitive(el))emit(el,"secret")
             else emit(el,"fill",el.isContentEditable?el.innerText:el.value)
         }
     }

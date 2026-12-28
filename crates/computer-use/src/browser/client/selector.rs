@@ -233,18 +233,23 @@ impl super::PlaywrightBrowser {
         limit: Duration,
     ) -> Result<Value> {
         let mut locator = crate::browser::server::read_portable(selector)?;
-        let Some(attr) = p["attribute"]
-            .as_str()
-            .filter(|name| *name != "data-testid")
-        else {
+        let attr = p["attribute"].as_str().unwrap_or("data-testid");
+        let classify = p["_classifyInput"] == true;
+        if attr == "data-testid" && !classify {
             return Ok(locator);
-        };
+        }
         let main = self.rpc.state(|s| s.main(page).map(String::from))?;
         let mut prefix = String::new();
+        let operation = if classify {
+            "describe-locator"
+        } else {
+            "generate-locator"
+        };
         let expression = format!(
-            "(el,attribute)=>({})(null,'generate-locator',{{attribute}},[el])",
+            "(el,attribute)=>({})(null,'{operation}',{{attribute}},[el])",
             include_str!("../selectors.js")
         );
+        let mut sensitive = true;
         let mut frames = locator["frames"].take();
         for steps in frames
             .as_array_mut()
@@ -256,7 +261,16 @@ impl super::PlaywrightBrowser {
             let args = json!({"selector":prefix,"strict":true,"expression":expression,"isFunction":true,
                 "arg":{"value":{"s":attr},"handles":[]}});
             let result = self.rpc.call(&main, "evalOnSelector", args, limit).await?;
-            let data = super::plain(&super::serialized::decode(&result["value"], 0)?)?;
+            let mut data = super::plain(&super::serialized::decode(&result["value"], 0)?)?;
+            if classify {
+                // The last step is the target itself. Never treat an
+                // absent classification as permission to echo input.
+                sensitive = data["sensitive"] != false;
+                data = data
+                    .get_mut("steps")
+                    .context("expected locator description")?
+                    .take();
+            }
             // A compromised page can alter main-world builtins. Accept
             // only the normalizer's finite set of portable step kinds,
             // with no document references or custom selector factories.
@@ -287,6 +301,9 @@ impl super::PlaywrightBrowser {
             prefix.push_str(" >> internal:control=enter-frame >> ");
         }
         locator["frames"] = frames;
+        if classify {
+            locator["sensitive"] = json!(sensitive);
+        }
         Ok(locator)
     }
 

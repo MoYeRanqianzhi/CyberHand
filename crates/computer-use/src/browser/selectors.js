@@ -24,6 +24,11 @@ function (steps, operation, options, ...refs) {
     const named = node.getAttribute("aria-label")
     if (named) return tidy(named)
     if (node.labels?.length) return tidy(Array.from(node.labels,l=>l.innerText || l.textContent).join(" "))
+    // A select's options and a textarea's initial value are contents,
+    // not their accessible names. Using them would make a locator
+    // depend on changing form data and fail in another binding.
+    if (node.localName==="select" || node.localName==="textarea")
+      return tidy(node.title || node.placeholder)
     if (node.alt) return tidy(node.alt)
     if (node.localName === "input" && ["button","submit","reset"].includes(node.type)) return node.value
     return tidy(node.innerText || node.textContent || node.title || node.placeholder)
@@ -221,6 +226,7 @@ function (steps, operation, options, ...refs) {
     if(!["iframe","frame"].includes(element)){
       for(const [by,value] of [["label",name],["placeholder",el.getAttribute("placeholder")],
           ["altText",el.getAttribute("alt")],["title",el.getAttribute("title")],["text",tidy(el.textContent)]]){
+        if(by==="text" && ["select","textarea"].includes(element))continue
         const candidate=named(by,value)
         if(candidate)return candidate
       }
@@ -253,7 +259,15 @@ function (steps, operation, options, ...refs) {
     return path
   }
   // Inspector snapshots and locator checks use the same computed names.
-  if (operation==="semantics") return {label,role,visible,disabled,tidy}
+  // Classification needs no form value. In particular a label can
+  // direct input to a password field in a different part of the tree.
+  function sensitive(el) {
+    const field=el.control||el
+    const hint=[field.autocomplete,field.id,field.name,field.getAttribute("aria-label"),
+      field.getAttribute("placeholder"),label(field)].join(" ")
+    return field.type==="password" || /pass(word|code)?|token|cc-|one-time|secret|otp|cvc|cvv|密码|验证码/i.test(hint)
+  }
+  if (operation==="semantics") return {label,role,visible,disabled,tidy,sensitive}
   if (operation==="normalizer") return normalized
   // A channel peer can resolve a locator and supply the resulting
   // nodes directly. Apply the same atomic reads on both transports.
@@ -462,6 +476,7 @@ function (steps, operation, options, ...refs) {
       return el.dispatchEvent(new C(options.type,init))
     }
     case "generate-locator": return normalized(el)
+    case "describe-locator": return {steps:normalized(el),sensitive:sensitive(el)}
   }
   if (!options.force && !visible(el)) return {retry:"Element is not visible"}
   if (!options.force && !["hover","scroll","drop","drag"].includes(operation) && disabled(el))

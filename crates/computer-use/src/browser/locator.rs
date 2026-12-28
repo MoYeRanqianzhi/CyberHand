@@ -167,6 +167,17 @@ impl Page<'_> {
     /// The test ID setting accepts the same comma-separated attribute
     /// names as selectors.setTestIdAttribute in a script.
     pub async fn normalize(&self, locator: &Locator, attribute: &str) -> Result<NormalizedLocator> {
+        Ok(self.describe_locator(locator, attribute, false).await?.0)
+    }
+
+    // Capture the selector and field classification on the same node.
+    // Re-querying after input could encounter a replacement document.
+    pub(super) async fn describe_locator(
+        &self,
+        locator: &Locator,
+        attribute: &str,
+        input: bool,
+    ) -> Result<(NormalizedLocator, bool)> {
         let mut page = self.clone();
         if page.frame.is_none()
             && let Some(reference) = locator
@@ -177,7 +188,15 @@ impl Page<'_> {
             page = page.frame_by_id(&reference.frame).await?;
         }
         let result = page
-            .resolve(locator, "generate-locator", &json!({"attribute":attribute}))
+            .resolve(
+                locator,
+                if input {
+                    "describe-locator"
+                } else {
+                    "generate-locator"
+                },
+                &json!({"attribute":attribute}),
+            )
             .await;
         let steps = if let Some(name) = locator.leading_reference() {
             result.with_context(|| format!("No element matching aria-ref={name}"))?
@@ -185,8 +204,13 @@ impl Page<'_> {
             result?
         };
         ensure!(steps.get("retry").is_none(), "No element matching locator");
-        page.portable_locator(Locator::from_value(&steps)?, attribute)
-            .await
+        let sensitive = steps["sensitive"] != false;
+        let steps = if input { &steps["steps"] } else { &steps };
+        Ok((
+            page.portable_locator(Locator::from_value(steps)?, attribute)
+                .await?,
+            sensitive,
+        ))
     }
 
     /// Resolve each frame owner in its own parent document. The native

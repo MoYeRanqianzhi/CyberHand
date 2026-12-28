@@ -351,6 +351,7 @@ impl Output {
                 name.as_str(),
                 "type"
                     | "fill_form"
+                    | "verify_value"
                     | "run"
                     | "run_code_unsafe"
                     | "evaluate"
@@ -358,6 +359,12 @@ impl Output {
                     | "set_http_credentials"
             ) {
                 args = json!("<redacted>");
+            }
+            // Generated code can repeat form values or page JavaScript.
+            // It is only for the immediate recipient of the response.
+            if let Some(row) = result.as_object_mut() {
+                row.remove("code");
+                row.remove("codeLanguage");
             }
             scrub(&mut args);
             scrub(&mut result);
@@ -531,7 +538,14 @@ impl Gateway {
         Ok(())
     }
 
-    pub(super) async fn observed(&self, owner: &Controller, name: &str, p: Value) -> Result<Value> {
+    pub(super) async fn observed(
+        &self,
+        owner: &Controller,
+        name: &str,
+        p: Value,
+    ) -> Result<(Value, Option<super::codegen::Snippet>)> {
+        let p = super::parse(name, p)?;
+        let snippet = Box::pin(self.generate(owner, name, &p)).await;
         let mut row = self.execute(owner, name, p).await?;
         if !matches!(
             name,
@@ -548,6 +562,7 @@ impl Gateway {
             // A failed secondary export must not invite a second click.
             row["downloadWarning"] = json!(error.to_string());
         }
-        self.output.artifact(owner, name, row).await
+        let row = self.output.artifact(owner, name, row).await?;
+        Ok((row, snippet))
     }
 }

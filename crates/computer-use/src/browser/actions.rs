@@ -559,13 +559,19 @@ impl Page<'_> {
             }
             "cancel-pick-locator" => self.cancel_pick_locator()?,
             "normalize-locator" => {
-                return Ok(json!(
-                    self.normalize(
+                let input = p["_classifyInput"] == true;
+                let (locator, sensitive) = self
+                    .describe_locator(
                         &target(p)?,
-                        p["attribute"].as_str().unwrap_or("data-testid")
+                        p["attribute"].as_str().unwrap_or("data-testid"),
+                        input,
                     )
-                    .await?
-                ));
+                    .await?;
+                let mut value = json!(locator);
+                if input {
+                    value["sensitive"] = json!(sensitive);
+                }
+                return Ok(value);
             }
             "url" => return Ok(json!(self.url().await?)),
             "content" => {

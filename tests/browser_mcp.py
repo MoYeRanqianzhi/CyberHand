@@ -124,6 +124,49 @@ def exercise(binary, root, origin, *options, testing=False):
         assert {"browser_navigate", "browser_click", "browser_run_code_unsafe",
                 "browser_route", "browser_network_request", "browser_tabs",
                 "browser_generate_locator", "browser_webmcp_call", "browser_devices"} <= names
+        if "--codegen" in options:
+            language=options[options.index("--codegen")+1]
+            nav=browser("navigate",url=origin+"/recorder")
+            if language=="none":
+                assert "code" not in nav and "codeLanguage" not in nav
+                assert "code" not in browser("click", target="button")
+                browser("close")
+                return
+            assert nav["codeLanguage"]==language and origin in nav["code"],nav
+            button=next(node["ref"] for node in nav["snapshot"]["nodes"] if node.get("name")=="Submit")
+            # The target must be resolved before the page can remove
+            # it, and strings containing quotes must remain plain data.
+            click=browser("click",target=button)["code"]
+            expected={
+                "typescript":"await page.getByRole('button', { name: 'Submit' }).click();",
+                "python":'page.get_by_role("button", name="Submit").click()',
+                "java":'page.getByRole(AriaRole.BUTTON, new Page.GetByRoleOptions().setName("Submit")).click();',
+                "csharp":'await page.GetByRole(AriaRole.Button, new() { Name = "Submit" }).ClickAsync();'
+            }
+            assert click==expected[language],click
+            text="quote: '\\\" ; throw Error('unexpected') //"
+            field="input[aria-label]"
+            fill=browser("type",target=field,text=text,submit=True)["code"]
+            verify=browser("verify_value",target=field,type="textbox",value=text)["code"]
+            select=browser("select_option",target="#choice",values=["B"])["code"]
+            assert "Enter" in fill and "A B" not in select
+            code="\n".join([nav["code"],click,fill,verify,select])
+            if language=="typescript":
+                replay=browser("run",code=code+"""
+                    return await page.evaluate(()=>[window.count,document.querySelector('#choice').value])
+                """)
+                assert replay["result"]==[1,"B"],replay
+            if language=="python":
+                compile(code,"<mcp>","exec")
+            for op,params in [("type",dict(text="sensitive-sample")),
+                              ("verify_value",dict(type="textbox",value="sensitive-sample"))]:
+                receipt=browser(op,target="#secret",**params)
+                assert "sensitive-sample" not in str(receipt) and "CYBERHAND_INPUT_1" in receipt["code"],receipt
+            browser("evaluate",function="()=>document.querySelector('button').onclick=e=>e.target.remove()")
+            assert browser("click",target="button")["code"]==click
+            browser("close")
+            print("MCP code generation passed in",language)
+            return
         if "--output-dir" in options:
             base=root/"workspace"
             directory=base/"automatic"
@@ -166,7 +209,7 @@ def exercise(binary, root, origin, *options, testing=False):
             assert named.exists() and peer.exists() and fresh.exists()
             logs=[log.read_text(encoding="utf-8") for log in directory.glob("session-*/session.md")]
             assert len(logs)==2 and all("browser_navigate" in log for log in logs),logs
-            assert all("private-example" not in log for log in logs)
+            assert all("private-example" not in log and "codeLanguage" not in log for log in logs)
             assert sum("browser_evaluate" in log for log in logs)==1
             browser("close")
             browser("close","b")
@@ -769,6 +812,8 @@ if __name__ == "__main__":
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
+                for language in ["typescript","python","java","csharp","none"]:
+                    exercise(executable,root,url,*args,"--codegen",language)
                 exercise(executable,root,url,*args,"--output-dir",str(root/"workspace"/"automatic"),
                          "--output-max-size","100","--save-session","--image-responses","omit",
                          "--file-paths","relative","--browser-root",str(root/"workspace"),

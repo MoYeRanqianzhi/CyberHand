@@ -87,6 +87,9 @@ fn redaction(list: &str) -> Result<Regex> {
 }
 
 impl Settings {
+    pub(super) fn redacts(&self) -> bool {
+        self.redact_url_params.is_some()
+    }
     pub(super) fn automatic(&self) -> bool {
         self.snapshot_mode.unwrap_or_default() == Snapshots::Full
     }

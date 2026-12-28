@@ -10,6 +10,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf, rc::Rc, time::Duration};
+mod codegen;
 mod output;
 mod settings;
 use settings::{Images, Settings};
@@ -37,6 +38,9 @@ pub(crate) struct Options {
     /// Print a private annotation link to host stderr instead of opening a window.
     #[arg(long, requires = "browser")]
     browser_review_stdio: bool,
+    /// Include reusable action code in browser results. Defaults to TypeScript.
+    #[arg(long, requires = "browser", value_enum)]
+    codegen: Option<codegen::Language>,
     #[command(flatten)]
     settings: Settings,
     #[command(flatten)]
@@ -1028,6 +1032,7 @@ pub(crate) struct Gateway {
     // Direct mouse down/up calls span tool invocations. Keep a stable
     // owner for that input, distinct from any paused fixture script.
     direct_input: uuid::Uuid,
+    language: codegen::Language,
     settings: Rc<Settings>,
     output: Rc<output::Output>,
     review_stdio: bool,
@@ -1055,6 +1060,11 @@ impl Gateway {
             fixture: None,
             run: Default::default(),
             direct_input: uuid::Uuid::new_v4(),
+            language: if options.browser {
+                codegen::Language::configured(options.codegen)?
+            } else {
+                codegen::Language::None
+            },
             settings: Rc::new(options.settings),
             output: Rc::new(output::Output::new(&home, root.as_deref(), options.output)?),
             home,
@@ -1234,7 +1244,17 @@ impl Gateway {
     // Normalize before a click or navigation invalidates a snapshot
     // reference. A failed observation must not suppress the actual action.
     pub async fn locator(&self, owner: &Controller, args: &Value) -> Result<Value> {
-        let mut p = json!({"action":"normalize-locator","target":args["target"],"timeout":750});
+        self.describe(owner, args, &args["target"], false).await
+    }
+
+    async fn describe(
+        &self,
+        owner: &Controller,
+        args: &Value,
+        target: &Value,
+        input: bool,
+    ) -> Result<Value> {
+        let mut p = json!({"action":"normalize-locator","target":target,"timeout":750,"_classifyInput":input});
         for key in ["session", "browserId", "tab"] {
             if let Some(value) = args.get(key) {
                 p[key] = value.clone()
@@ -1326,8 +1346,7 @@ impl Gateway {
         }
     }
 
-    async fn execute(&self, owner: &Controller, name: &str, p: Value) -> Result<Value> {
-        let mut p = parse(name, p)?;
+    async fn execute(&self, owner: &Controller, name: &str, mut p: Value) -> Result<Value> {
         if name == "annotate" {
             ensure!(
                 self.fixture.is_none(),
@@ -1382,13 +1401,17 @@ impl Gateway {
             let value = p["value"].as_str().unwrap().to_owned();
             let checked = matches!(p["type"].as_str(), Some("checkbox" | "radio"));
             p["action"] = json!(if checked { "checked" } else { "input-value" });
-            let row = self.command(owner, p).await?;
+            let mut row = self.command(owner, p).await?;
             let expected = if checked {
                 json!(value.parse::<bool>()?)
             } else {
                 json!(value)
             };
             ensure!(row["result"] == expected, "field value did not match");
+            // Verification must not echo the contents of a password field.
+            if !checked {
+                row["result"] = json!(true);
+            }
             return Ok(row);
         }
         if name == "verify_list_visible" {
@@ -1443,38 +1466,38 @@ impl Gateway {
 
     pub async fn content(&self, owner: &Controller, name: &str, p: Value) -> Value {
         let log = self.output.save_session.then(|| p.clone());
-        let result = Box::pin(self.observed(owner, name, p))
-            .await
-            .and_then(|mut row| {
-                super::redact_fixtures(&mut row["result"]);
-                let mut blocks = Vec::new();
-                if matches!(name, "take_screenshot" | "annotate")
-                    && row["result"]["base64"].is_string()
-                {
-                    let data = row["result"]["base64"].take();
-                    ensure!(
-                        data.as_str().unwrap().len() <= 44 << 20,
-                        "image too large, request a smaller screenshot"
-                    );
-                    if self.settings.images() != Images::Omit {
-                        blocks.push(
-                            json!({"type":"image","mimeType":row["result"]["mime"],"data":data}),
-                        );
-                    }
-                    if self.settings.images() == Images::Only {
-                        return Ok(json!({"isError":false,"content":blocks}));
-                    }
-                    row["result"].as_object_mut().unwrap().remove("base64");
-                }
-                self.settings.filter(&mut row);
-                let text = row.to_string();
+        let observed = Box::pin(self.observed(owner, name, p)).await;
+        let result = observed.and_then(|(mut row, snippet)| {
+            super::redact_fixtures(&mut row["result"]);
+            let mut blocks = Vec::new();
+            if matches!(name, "take_screenshot" | "annotate") && row["result"]["base64"].is_string()
+            {
+                let data = row["result"]["base64"].take();
                 ensure!(
-                    text.len() <= 8 << 20,
-                    "large browser response. Filter results or provide a filename"
+                    data.as_str().unwrap().len() <= 44 << 20,
+                    "image too large, request a smaller screenshot"
                 );
-                blocks.push(json!({"type":"text","text":text}));
-                Ok(json!({"isError":false,"content":blocks}))
-            });
+                if self.settings.images() != Images::Omit {
+                    blocks
+                        .push(json!({"type":"image","mimeType":row["result"]["mime"],"data":data}));
+                }
+                if self.settings.images() == Images::Only {
+                    return Ok(json!({"isError":false,"content":blocks}));
+                }
+                row["result"].as_object_mut().unwrap().remove("base64");
+            }
+            self.settings.filter(&mut row);
+            if let Some(snippet) = snippet {
+                snippet.attach(&mut row);
+            }
+            let text = row.to_string();
+            ensure!(
+                text.len() <= 8 << 20,
+                "large browser response. Filter results or provide a filename"
+            );
+            blocks.push(json!({"type":"text","text":text}));
+            Ok(json!({"isError":false,"content":blocks}))
+        });
         let reply = match result {
             Ok(out) => out,
             Err(e) => {

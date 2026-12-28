@@ -111,19 +111,13 @@ impl Recording {
         let options = self
             .feed
             .as_ref()
-            .map(|f| {
-                format!(
-                    ",({})([], 'semantics', {{}}),{},{}",
-                    include_str!("selectors.js"),
-                    json!(f.attribute),
-                    f.inspect
-                )
-            })
+            .map(|f| format!(",{},{}", json!(f.attribute), f.inspect))
             .unwrap_or_default();
         format!(
-            "({})({}{options})",
+            "({})({},({})([], 'semantics', {{}}){options})",
             include_str!("recorder.js"),
-            json!(self.key)
+            json!(self.key),
+            include_str!("selectors.js"),
         )
     }
     pub fn cleanup(&self, target: &Target, effects: &mut Vec<Effect>) {
