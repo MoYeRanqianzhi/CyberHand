@@ -88,6 +88,7 @@ function __chSuite(api) {
             }
         }
         const start=Date.now()
+        row.startTime=start
         info.steps.push(row)
         stepPath=path
         const deadline=options.timeout>0

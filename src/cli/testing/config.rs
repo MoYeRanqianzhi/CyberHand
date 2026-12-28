@@ -21,7 +21,7 @@ pub(super) struct Options {
     pub workers: usize,
     pub output: PathBuf,
     pub last_run: PathBuf,
-    pub reporters: Vec<String>,
+    pub reporters: Vec<Reporter>,
     pub shard: Option<(usize, usize)>,
     pub seed: Option<u64>,
     pub max_failures: usize,
@@ -145,40 +145,65 @@ fn settings(args: &Args, config: &Value) -> Result<Vec<Value>> {
     }
 }
 
-fn reporters(args: &Args, config: &Value) -> Result<Vec<String>> {
-    let mut names = args.reporter.clone();
-    if names.is_empty() {
-        match config.get("reporter") {
-            None => {}
-            Some(Value::String(name)) => names.push(name.clone()),
-            Some(Value::Array(rows)) => {
-                for row in rows {
-                    names.push(
-                        row.as_str()
-                            .or_else(|| row[0].as_str())
-                            .context("invalid reporter")?
-                            .to_owned(),
-                    )
-                }
-            }
+/// A reporter can occur more than once with different destinations.
+/// Preserve its options instead of folding entries by name.
+pub(super) struct Reporter {
+    pub name: String,
+    pub settings: Value,
+}
+
+fn reporters(args: &Args, config: &Value) -> Result<Vec<Reporter>> {
+    let mut specs = Vec::new();
+    if !args.reporter.is_empty() {
+        specs.extend(args.reporter.iter().cloned().map(Value::String));
+    } else if let Some(value) = config.get("reporter") {
+        match value {
+            Value::String(_) => specs.push(value.clone()),
+            Value::Array(items) => specs.extend(items.iter().cloned()),
             _ => bail!("invalid reporter configuration"),
         }
     }
-    for name in &args.add_reporter {
-        if !names.contains(name) {
-            names.push(name.clone())
-        }
-    }
-    for name in &names {
-        ensure!(
-            matches!(
-                name.as_str(),
-                "json" | "html" | "junit" | "dot" | "list" | "line" | "failures" | "null"
-            ),
-            "unsupported reporter {name}"
-        )
-    }
-    Ok(names)
+    specs.extend(args.add_reporter.iter().cloned().map(Value::String));
+    ensure!(specs.len() <= 32, "too many reporters");
+    specs
+        .into_iter()
+        .map(|spec| {
+            let (name, settings) = if let Some(items) = spec.as_array() {
+                ensure!((1..=2).contains(&items.len()), "use [reporter, options]");
+                (
+                    &items[0],
+                    items.get(1).cloned().unwrap_or_else(|| json!({})),
+                )
+            } else {
+                (&spec, json!({}))
+            };
+            let name = name.as_str().context("invalid reporter name")?.to_owned();
+            ensure!(settings.is_object(), "expected options for reporter {name}");
+            ensure!(
+                matches!(
+                    name.as_str(),
+                    "json"
+                        | "html"
+                        | "junit"
+                        | "dot"
+                        | "list"
+                        | "line"
+                        | "failures"
+                        | "github"
+                        | "null"
+                ),
+                "unsupported reporter {name}"
+            );
+            for key in ["outputFile", "outputDir", "outputFolder", "fileName"] {
+                if let Some(value) = settings.get(key) {
+                    relative(Path::new(
+                        value.as_str().context("expected a relative report path")?,
+                    ))?;
+                }
+            }
+            Ok(Reporter { name, settings })
+        })
+        .collect()
 }
 
 // Resolve every declared hook before the first one can acquire resources.
@@ -471,6 +496,12 @@ impl Options {
         config["forbidOnly"] = json!(forbid_only);
         config["failOnFlakyTests"] = json!(fail_flaky);
         config["quiet"] = json!(quiet);
+        config["reporter"] = Value::Array(
+            reporters
+                .iter()
+                .map(|v| json!([v.name, v.settings]))
+                .collect(),
+        );
         Ok(Self {
             home,
             root,

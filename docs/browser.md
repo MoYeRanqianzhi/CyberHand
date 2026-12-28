@@ -558,6 +558,8 @@ ch test --only-changed --list
 ch test --only-changed=main
 ```
 
+报告器可在配置中使用 `reporter: [["html", {outputFolder: "site", title: "Checkout"}], ["json", {outputFile: "data/run.json"}], ["junit", {outputFile: "data/run.xml", includeProjectInTestName: true}]]`。输出路径相对于配置根目录，目标文件须为新文件。JSON 同时提供 `tests`、按项目和用例组织的 `suites` 以及 `stats`。JUnit 输出包含附件路径。选择 `github` 时向标准错误写入带文件和行号的工作流批注。
+
 在 Git 工作区内，`--only-changed` 选择相对 `HEAD` 有变化的用例文件，以及直接或间接导入变动模块的用例文件。比较包括已暂存、未暂存和未被忽略的新文件。也可以指定本地提交、分支或标签。命令只读取本地仓库，无需另装 Git。没有受影响的用例时返回成功。通过筛选的项目仍会运行需要的准备和清理项目，除非指定 `--no-deps`。
 
 自动收集用例时，默认读取各级 `.gitignore`。显式设置 `testDir` 后默认不应用忽略规则。可在全局配置或各项目中设置 `respectGitIgnore` 切换。

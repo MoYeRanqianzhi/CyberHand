@@ -292,7 +292,7 @@ fn escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn markup(out: &Value, html: bool) -> String {
+fn markup(out: &Value, html: bool, settings: &Value) -> String {
     let mut text = if html {
         String::from(
             "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>CyberHand tests</title><style>body{max-width:70rem;margin:3rem auto;padding:0 1rem;font:1rem system-ui;color:#192a3d}details{border-top:1px solid #cad5df;padding:1em 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere}b{display:inline-block;min-width:7em}.unexpected{color:#aa2211}.expected{color:#146649}</style><h1>CyberHand tests</h1>",
@@ -301,6 +301,8 @@ fn markup(out: &Value, html: bool) -> String {
         String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     };
     if html {
+        let title = escape(settings["title"].as_str().unwrap_or("CyberHand tests"));
+        text = text.replace("CyberHand tests", &title);
         text.push_str(&format!(
             "<p>{} tests · {} expected · {} failed · {} flaky · {} skipped · {} ms</p>",
             out["total"],
@@ -311,7 +313,12 @@ fn markup(out: &Value, html: bool) -> String {
             out["duration"]
         ))
     } else {
-        text.push_str(&format!("<testsuite name=\"CyberHand\" tests=\"{}\" errors=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{}\">\n",out["tests"].as_array().unwrap().len()+out["errors"].as_array().unwrap().len(),out["errors"].as_array().unwrap().len(),out["unexpected"],out["skipped"],out["duration"].as_f64().unwrap_or(0.)/1000.))
+        let suite = escape(settings["suiteName"].as_str().unwrap_or("CyberHand"));
+        let id = settings["suiteId"]
+            .as_str()
+            .map(|v| format!(" id=\"{}\"", escape(v)))
+            .unwrap_or_default();
+        text.push_str(&format!("<testsuite name=\"{suite}\"{id} tests=\"{}\" errors=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{}\">\n",out["tests"].as_array().unwrap().len()+out["errors"].as_array().unwrap().len(),out["errors"].as_array().unwrap().len(),out["unexpected"],out["skipped"],out["duration"].as_f64().unwrap_or(0.)/1000.))
     }
     for error in out["errors"].as_array().unwrap() {
         let message = escape(&error.to_string());
@@ -336,6 +343,12 @@ fn markup(out: &Value, html: bool) -> String {
                 .join(" › "),
         );
         let project = escape(test["project"].as_str().unwrap());
+        let title = if !html && settings["includeProjectInTestName"] == true && !project.is_empty()
+        {
+            format!("[{project}] {title}")
+        } else {
+            title
+        };
         let attempts = test["results"].as_array().unwrap();
         let seconds = attempts
             .iter()
@@ -361,11 +374,184 @@ fn markup(out: &Value, html: bool) -> String {
             } else if status == "skipped" {
                 text.push_str("<skipped/>")
             }
+            let mut logs = String::new();
+            for attempt in attempts {
+                for item in attempt["stdout"].as_array().into_iter().flatten() {
+                    if let Some(value) = item["text"].as_str() {
+                        logs.push_str(value);
+                    }
+                }
+                for file in attempt["attachments"].as_array().into_iter().flatten() {
+                    if let Some(path) = file["path"].as_str() {
+                        logs.push_str(&format!("\n[[ATTACHMENT|{path}]]\n"));
+                    }
+                }
+            }
+            if !logs.is_empty() {
+                text.push_str(&format!("<system-out>{}</system-out>", escape(&logs)))
+            }
             text.push_str("</testcase>\n");
         }
     }
     text.push_str(if html { "</html>" } else { "</testsuite>\n" });
     text
+}
+
+/// Wall time is needed for correlating traces from different shards.
+/// Durations and timeout decisions always use the monotonic clock.
+pub(super) fn start_time(elapsed: Duration) -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(elapsed)
+        .as_millis() as u64
+}
+
+fn timestamp(millis: &Value) -> Result<String> {
+    let nanos = i128::from(millis.as_u64().context("missing test timestamp")?) * 1_000_000;
+    Ok(time::OffsetDateTime::from_unix_timestamp_nanos(nanos)?
+        .format(&time::format_description::well_known::Rfc3339)?)
+}
+
+// Reports may leave the working directory. Export only scheduling and
+// identity fields, never launch arguments, request headers or login data.
+pub(super) fn public_config(options: &Options) -> Value {
+    let config = &options.config;
+    json!({"rootDir":options.root,"configFile":config["configFile"],"workers":options.workers,
+        "version":env!("CARGO_PKG_VERSION"),"metadata":config["metadata"].as_object().cloned().unwrap_or_default(),
+        "failOnFlakyTests":options.fail_flaky,"forbidOnly":options.forbid_only,"maxFailures":options.max_failures,
+        "globalTimeout":options.global_timeout,"quiet":options.quiet,"shard":options.shard.map(|(n,total)|json!({"current":n,"total":total})),
+        "projects":options.projects.iter().map(|p|json!({"id":p.name,"name":p.name,"testDir":p.directory,
+            "outputDir":options.root.join(&options.output),"repeatEach":p.repeat,"retries":p.retries,
+            "timeout":p.timeout,"metadata":p.settings["metadata"].as_object().cloned().unwrap_or_default()})).collect::<Vec<_>>()})
+}
+
+/// JSON consumers commonly group the same spec across projects and
+/// repetitions. Also retain the flat receipts used by CLI consumers.
+fn json_report(options: &Options, out: &Value) -> Result<Vec<u8>> {
+    let mut data = out.clone();
+    data["config"] = public_config(options);
+    data["stats"] = json!({"startTime":timestamp(&out["startTime"])?,"duration":out["duration"],
+        "expected":out["expected"],"unexpected":out["unexpected"],"skipped":out["skipped"],"flaky":out["flaky"]});
+    let mut suites = Vec::<Value>::new();
+    for test in out["tests"].as_array().unwrap() {
+        let path = test["titlePath"].as_array().unwrap();
+        let file = &path[0];
+        let mut level = &mut suites;
+        for (depth, title) in path[..path.len() - 1].iter().enumerate() {
+            let index=level.iter().position(|s|s["title"]==*title).unwrap_or_else(||{
+                level.push(json!({"file":file,"title":title,"line":if depth==0{0}else{test["line"].as_u64().unwrap_or(0)},
+                    "column":0,"specs":[],"suites":[]}));
+                level.len()-1
+            });
+            let suite = &mut level[index];
+            if depth + 2 < path.len() {
+                level = suite["suites"].as_array_mut().unwrap();
+                continue;
+            }
+            let specs = suite["specs"].as_array_mut().unwrap();
+            let pos=specs.iter().position(|s|s["title"]==test["title"] && s["line"]==test["line"] && s["column"]==test["column"])
+                .unwrap_or_else(||{
+                    specs.push(json!({"title":test["title"],"id":test["testId"],"file":file,
+                        "line":test["line"],"column":test["column"],"ok":true,"tags":test["tags"],"tests":[]}));
+                    specs.len()-1
+                });
+            let spec = &mut specs[pos];
+            if test["outcome"] == "unexpected" {
+                spec["ok"] = json!(false)
+            }
+            let mut attempts = test["results"].as_array().unwrap().clone();
+            for row in &mut attempts {
+                row["startTime"] = json!(timestamp(
+                    row.get("startTime").unwrap_or(&out["startTime"])
+                )?);
+                row["error"] = row["errors"][0].clone();
+                for name in ["stdout", "stderr", "errors", "attachments", "steps"] {
+                    if !row[name].is_array() {
+                        row[name] = json!([])
+                    }
+                }
+            }
+            let expected = attempts
+                .last()
+                .and_then(|r| r["expectedStatus"].as_str())
+                .unwrap_or("passed");
+            spec["tests"].as_array_mut().unwrap().push(json!({"timeout":test["timeout"],"annotations":test["annotations"],
+                "expectedStatus":expected,"projectName":test["project"],"projectId":test["project"],"status":test["outcome"],"results":attempts}));
+            break;
+        }
+    }
+    data["suites"] = Value::Array(suites);
+    Ok(serde_json::to_vec_pretty(&data)?)
+}
+
+fn github(out: &Value) {
+    // A newline or a percent escape in an error must not be interpreted
+    // by the runner as a second workflow command.
+    let escape = |v: &str| {
+        v.replace('%', "%25")
+            .replace('\r', "%0D")
+            .replace('\n', "%0A")
+    };
+    for error in out["errors"].as_array().unwrap() {
+        eprintln!("::error::{}", escape(&error.to_string()));
+    }
+    for test in out["tests"].as_array().unwrap() {
+        let level = match test["outcome"].as_str() {
+            Some("unexpected") => "error",
+            Some("flaky") => "warning",
+            _ => continue,
+        };
+        let file = escape(test["file"].as_str().unwrap_or_default())
+            .replace(':', "%3A")
+            .replace(',', "%2C");
+        let message = test["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|row| row["errors"][0]["message"].as_str())
+            .unwrap_or("unexpected test result");
+        eprintln!(
+            "::{level} file={file},line={},col={}::{}",
+            test["line"].as_u64().unwrap_or(1),
+            test["column"].as_u64().unwrap_or(1),
+            escape(message)
+        );
+    }
+}
+
+pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> Result<()> {
+    for (index, reporter) in options.reporters.iter().enumerate() {
+        let name = reporter.name.as_str();
+        let settings = &reporter.settings;
+        let (file, bytes) = match name {
+            "html" => ("index.html", markup(out, true, settings).into_bytes()),
+            "junit" => ("junit.xml", markup(out, false, settings).into_bytes()),
+            "json" => ("report.json", json_report(options, out)?),
+            "github" => {
+                github(out);
+                continue;
+            }
+            _ => continue,
+        };
+        let dir = settings["outputFolder"]
+            .as_str()
+            .or_else(|| settings["outputDir"].as_str())
+            .map(Path::new)
+            .unwrap_or(base);
+        let dest = settings["outputFile"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join(settings["fileName"].as_str().unwrap_or(file)));
+        let key = if out["reports"].get(name).is_none() {
+            name.to_owned()
+        } else {
+            format!("{name}-{}", index + 1)
+        };
+        out["reports"][key] = json!(publish(&options.root, &dest, &bytes)?);
+    }
+    Ok(())
 }
 
 fn save_index(options: &Options, failed: &[&Value], status: &str) -> Result<()> {
@@ -419,18 +605,10 @@ pub(super) fn finish(options: &Options, results: Results, elapsed: Duration) -> 
     save_index(options, &failed, status)?;
     let mut out = json!({"status":if ok{"ok"}else{"error"},"result":status,"total":tests.len(),"expected":expected,
         "unexpected":unexpected,"skipped":skipped,"flaky":flaky,"timedOut":results.timed_out,"errors":results.errors,"duration":elapsed.as_millis(),
-        "workers":options.workers,"seed":options.seed,"tests":tests,"reports":{}});
+        "startTime":start_time(elapsed),"workers":options.workers,"seed":options.seed,"tests":tests,"reports":{}});
     if !revisions.is_null() {
         out["sourceUpdates"] = revisions
     }
-    for reporter in &options.reporters {
-        let (name, bytes) = match reporter.as_str() {
-            "html" => ("index.html", markup(&out, true).into_bytes()),
-            "junit" => ("junit.xml", markup(&out, false).into_bytes()),
-            "json" => ("report.json", serde_json::to_vec_pretty(&out)?),
-            _ => continue,
-        };
-        out["reports"][reporter] = json!(publish(&options.root, &results.base.join(name), &bytes)?);
-    }
+    write_reports(options, &results.base, &mut out)?;
     Ok(out)
 }

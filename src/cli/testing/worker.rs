@@ -119,7 +119,9 @@ impl Worker<'_> {
     }
     fn finish(&mut self, mut row: Value) -> Result<()> {
         let active = self.current.take().context("no active test")?;
-        row["duration"] = json!(active.start.elapsed().as_millis());
+        let elapsed = active.start.elapsed();
+        row["duration"] = json!(elapsed.as_millis());
+        row["startTime"] = json!(super::report::start_time(elapsed));
         if active.review {
             row["snapshotReview"] = json!(true)
         }
@@ -449,7 +451,8 @@ fn progress(options: &Options, tests: &[Value]) {
         return;
     }
     for reporter in &options.reporters {
-        if !matches!(reporter.as_str(), "dot" | "line" | "list" | "failures") {
+        let reporter = reporter.name.as_str();
+        if !matches!(reporter, "dot" | "line" | "list" | "failures") {
             continue;
         }
         for test in tests {
@@ -545,7 +548,7 @@ pub(super) async fn run(
         });
         results.insert(index, output);
     }
-    if !options.quiet && options.reporters.iter().any(|v| v == "dot") {
+    if !options.quiet && options.reporters.iter().any(|v| v.name == "dot") {
         eprintln!()
     }
     drop(running);

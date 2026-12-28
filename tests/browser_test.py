@@ -54,6 +54,31 @@ def check(exe, root, server):
         assert (result.returncode != 0) == fail == (data.get("status") == "error"), (args, data)
         return data
 
+    write("reports/playwright.config.ts", """
+        export default {projects:[{name:"team"}],reporter:[
+            ["html",{outputFolder:"site",title:"A < B"}],
+            ["json",{outputFile:"data/run.json"}],
+            ["junit",{outputFile:"data/run.xml",suiteName:"Custom & suite",includeProjectInTestName:true}]
+        ]}
+    """)
+    write("reports/results.spec.ts", """
+        import {test} from '@playwright/test'
+        test.describe("sample",()=>test("item",async ({},info)=>{
+            await info.attach("evidence",{body:"saved"})
+        }))
+    """)
+    r = run("reports")
+    assert "A &lt; B" in (root/"reports/site/index.html").read_text(encoding="utf-8")
+    parsed=json.loads((root/"reports/data/run.json").read_bytes())
+    assert parsed["stats"]["expected"] == 1 and parsed["stats"]["startTime"].endswith("Z")
+    spec=parsed["suites"][0]["suites"][0]["specs"][0]
+    assert spec["title"]=="item" and spec["tests"][0]["projectName"]=="team"
+    assert spec["tests"][0]["results"][0]["startTime"].endswith("Z")
+    xml=ElementTree.parse(root/"reports/data/run.xml").getroot()
+    assert xml.get("name")=="Custom & suite" and xml.find("testcase").get("name").startswith("[team]")
+    assert "ATTACHMENT" in xml.findtext("testcase/system-out")
+    print("Configured JSON, HTML and JUnit paths, timestamps and suites passed.")
+
     write("fixtures/playwright.config.ts", """
         import {defineConfig} from '@playwright/test'
         export default defineConfig({testDir: './tests', workers:2, use:{fruit:'fig'},
