@@ -161,7 +161,7 @@ const TOOLS: &[Spec] = &[
         "start_tracing",
         "Start a trace of actions in this browser context",
         "",
-        "name title screenshots snapshots ariaSnapshots screenSnapshots live",
+        "name title screenshots snapshots ariaSnapshots screenSnapshots live coverage",
     ),
     (
         "stop_tracing",
@@ -636,6 +636,7 @@ fn property(key: &str) -> Value {
         | "discard"
         | "ariaSnapshots"
         | "screenSnapshots"
+        | "coverage"
         | "step"
         | "reportAnonymousScripts"
         | "resetOnNavigation" => json!({"type":"boolean"}),

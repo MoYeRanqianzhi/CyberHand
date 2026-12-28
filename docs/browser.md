@@ -49,7 +49,7 @@ ch browser -s kit title
 ch browser -s kit close
 ```
 
-两个引擎使用独立管道，支持启动、导航、上下文、标签、页面求值、定位和输入、截图、弹窗、文件选择与下载。可以监听 HTTP 请求、响应和 WebSocket 数据帧，也可以用 `page.route()` 修改、拦截或模拟请求。响应正文保存在浏览器缓存中，缓存淘汰或渲染进程退出后可能无法读取。读取失败不会重新发送请求。扩展、CDP 接入、虚拟认证器和代码覆盖率需要 Chromium。支持相应实验接口的 Firefox 和 Chromium 还可启用 [WebMCP](#webmcp)。不同引擎的自动持久目录独立，手动指定的资料目录必须与浏览器兼容，且同时只能由一个控制者打开。
+两个引擎使用独立管道，支持启动、导航、上下文、标签、页面求值、定位和输入、截图、弹窗、文件选择与下载。可以监听 HTTP 请求、响应和 WebSocket 数据帧，也可以用 `page.route()` 修改、拦截或模拟请求。响应正文保存在浏览器缓存中，缓存淘汰或渲染进程退出后可能无法读取。读取失败不会重新发送请求。扩展、CDP 接入、虚拟认证器和原生 JS/CSS 覆盖率需要 Chromium。应用插桩覆盖率可在三个引擎中使用。支持相应实验接口的 Firefox 和 Chromium 还可启用 [WebMCP](#webmcp)。不同引擎的自动持久目录独立，手动指定的资料目录必须与浏览器兼容，且同时只能由一个控制者打开。
 
 Chromium 快照读取浏览器的原生无障碍树。Firefox 和 WebKit 的管道没有对应的完整树接口，CyberHand 在隔离环境中按 DOM、ARIA 和开放的 Shadow DOM 计算角色、名称和状态。因此文本分组、隐式角色和辅助技术实际读出的名称可能不同。两条路径的引用都绑定原节点，替换同名按钮后需要重新获取引用。
 
@@ -950,6 +950,12 @@ return count
 只需要固定日期时，用 `setFixedTime(time)`，日常定时器仍可运行。用 `setSystemTime(time)` 修改日期，不触发额外回调。`status()` 查看时间和暂停状态，未设置时返回 `null`。`reset()` 丢弃模拟定时器并恢复原生时间。上下文中的设置可以跨脚本复用。用 `context.clock` 可在创建第一个页面之前设置。
 
 CLI 用 `clock-install [时间]`、`clock-pause-at 时间`、`clock-run-for 毫秒`、`clock-fast-forward 分:秒`、`clock-set-fixed-time 时间`、`clock-set-system-time 时间`、`clock-resume`、`clock-status` 和 `clock-reset`。绝对时间可用 Unix 毫秒、日期或带时区的 ISO 时间。MCP 的 `browser_clock` 接收 `operation` 为脚本方法名，按需传 `time` 或 `ticks`。对已打开的标签建议在断开前主动重置，扩展一旦撤销授权便不能继续清理页面。
+
+### 应用插桩覆盖率
+
+应用构建时使用 Istanbul 插桩并提供 `window.__coverage__`，再执行 `ch browser tracing-start --coverage`。脚本用 `context.tracing.start({coverage:true})`，MCP 用 `browser_start_tracing` 的 `coverage` 选项。也接受 Playwright 脚本的 `_coverage`。页面没有提供插桩数据时，追踪包不含覆盖率文件。
+
+每个保留的 ZIP 中，`trace.coverage` 按源文件记录语句、函数和分支命中数。分段开始前已发生的命中不计入当前段。采集不会清零页面计数，也不在站点存储中留下记录。每次操作结束、页面离开和停止追踪时采集，渲染进程突然退出可能丢失最后一次采集后的计数。Rust 可用 `IstanbulCoverage::merge` 合并多个条目。文件名来自页面，只用作报告中的标签。
 
 ### JavaScript 和 CSS 覆盖率
 

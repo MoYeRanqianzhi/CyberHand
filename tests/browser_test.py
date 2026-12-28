@@ -609,6 +609,36 @@ export function hook(name:string) {
     if not presets:
         return
     write("settings/browser.json", json.dumps({"presets": presets}))
+    write("chunks/playwright.config.js", "export default " + json.dumps({
+        "workers": 3, "projects": [{"name": key, "use": {"browserName": key, "preset": key}}
+                                   for key in presets]}))
+    write("chunks/delta.spec.ts", """import {test,expect} from '@playwright/test'
+test('per-document deltas', async ({context,page,browserName},info) => {
+    const instrument = n => {
+        window.__coverage__={'app.js':{path:'app.js',s:{0:n,1:0},f:{},b:{},
+            statementMap:{0:{start:{line:1}},1:{start:{line:2}}},fnMap:{},branchMap:{}}}
+    }
+    await page.evaluate(instrument,10)
+    await context.tracing.start({_coverage:true})
+    await page.evaluate(()=>window.__coverage__['app.js'].s[0]+=3)
+    await page.evaluate(()=>window.__coverage__['app.js'].s[0]+=4)
+    const other=await context.newPage()
+    await other.evaluate(instrument,5)
+    await other.close()
+    await context.tracing.stopChunk({path:info.outputPath(browserName+'-1.zip')})
+    await page.evaluate(()=>window.__coverage__['app.js'].s[0]+=100)
+    await context.tracing.startChunk()
+    await page.evaluate(()=>window.__coverage__['app.js'].s[0]++)
+    await context.tracing.stop({path:info.outputPath(browserName+'-2.zip')})
+    expect(await page.evaluate(()=>window.__coverage__['app.js'].s[0])).toBe(118)
+})""")
+    run("chunks")
+    for engine in presets:
+        for part, hits in [(1, 12), (2, 1)]:
+            with ZipFile(next((root / "chunks").rglob(f"{engine}-{part}.zip"))) as chunk:
+                assert json.loads(chunk.read("trace.coverage"))["app.js"]["s"] == {"0": hits, "1": 0}
+    print("Istanbul chunk boundaries and closed page counters passed for", list(presets))
+
     write("pages/playwright.config.js", """import {defineConfig} from '@playwright/test'
 export default defineConfig({
     workers:3,

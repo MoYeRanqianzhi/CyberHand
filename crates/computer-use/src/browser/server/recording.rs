@@ -54,6 +54,7 @@ fn trace_command(method: &str, p: &Value) -> Result<Value> {
         "tracingStart" => {
             out["snapshots"] = json!({"dom":p["snapshotDom"]==true,"aria":p["snapshotAria"]==true,"screen":p["snapshotScreen"]==true});
             out["screenshots"] = json!(p["screencast"] == true);
+            out["coverage"] = json!(p["coverage"] == true);
             "tracing-start"
         }
         "tracingStartChunk" => {

@@ -75,7 +75,7 @@ Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              event-cursor  events --after=N  wait-for-event EVENT [--after=N]
              recording-start  recording-read  recording-stop [FILE]
              show-recorder [--options=JSON]  close-recorder  [--isolated-context=NAME]
-             tracing-start [--name=PREFIX] [--title=NAME] [--live] [--aria-snapshots]
+             tracing-start [--name=PREFIX] [--title=NAME] [--live] [--aria-snapshots] [--coverage]
              tracing-start-chunk [TITLE] [--name=PREFIX]  tracing-stop-chunk [FILE | --discard]
              tracing-stop [FILE | --discard]
              tracing-group NAME  tracing-group-end
@@ -448,6 +448,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "discard"
                     | "ariaSnapshots"
                     | "screenSnapshots"
+                    | "coverage"
                     | "screenshots"
                     | "sources"
                     | "cursor"

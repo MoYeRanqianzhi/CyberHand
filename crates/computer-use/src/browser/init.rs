@@ -31,10 +31,29 @@ pub(super) struct Registration {
     // The opt-in console helper also applies to already loaded frames.
     // Ordinary startup scripts first execute on the next navigation.
     console: bool,
+    // The instrumented page can only push data to this trace chunk.
+    coverage: Option<String>,
     installed: HashMap<String, String>,
 }
 
 impl Registration {
+    pub(super) fn for_coverage(context: String, owner: Option<Uuid>, id: Uuid) -> Self {
+        let key = super::trace::coverage::key(id);
+        Self {
+            id,
+            context,
+            owner,
+            tab: None,
+            source: format!("({})({})", include_str!("trace/coverage.js"), json!(key)),
+            coverage: Some(key),
+            console: false,
+            clock: None,
+            recording: None,
+            binding: None,
+            installed: HashMap::new(),
+        }
+    }
+
     pub(super) fn for_recorder(context: String, run: Uuid, recorder: Recording) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -44,6 +63,7 @@ impl Registration {
             source: recorder.source(),
             console: false,
             recording: Some(recorder),
+            coverage: None,
             binding: None,
             clock: None,
             installed: HashMap::new(),
@@ -58,6 +78,7 @@ impl Registration {
             source: model.source(),
             console: false,
             clock: Some(model),
+            coverage: None,
             binding: None,
             recording: None,
             installed: HashMap::new(),
@@ -77,7 +98,8 @@ impl Registration {
             .binding
             .as_ref()
             .map(Binding::params)
-            .or_else(|| self.recording.as_ref().map(Recording::params))?;
+            .or_else(|| self.recording.as_ref().map(Recording::params))
+            .or_else(|| self.coverage.as_ref().map(|key| json!({"name":key})))?;
         if self.document() && engine.inspector() {
             params["document"] = json!(true);
         }
@@ -90,7 +112,7 @@ impl Registration {
             && self.tab.as_deref().is_none_or(|tab| tab == owner)
     }
     fn params(&self, engine: super::Engine) -> Value {
-        if self.clock.is_some() || self.console {
+        if self.clock.is_some() || self.console || self.coverage.is_some() {
             // A new page can already have a live about:blank document
             // when its session is first announced.
             json!({"source":self.source,"runImmediately":true})
@@ -124,6 +146,7 @@ impl State {
                     && r.tab.is_none()
                     && r.binding.is_none()
                     && r.recording.is_none()
+                    && r.coverage.is_none()
             })
             .map(|r| {
                 let source = format!(
@@ -214,6 +237,7 @@ impl State {
             && script.tab.is_none()
             && script.binding.is_none()
             && script.recording.is_none()
+            && script.coverage.is_none()
         {
             effects.push(self.firefox_popups(&script.context));
         }
@@ -227,6 +251,25 @@ impl State {
                     .is_some_and(|owner| script.applies(target, &owner))
                 {
                     binding.cleanup(self, &target.session, &mut effects);
+                }
+            }
+        }
+        if let Some(key) = &script.coverage {
+            for target in self.targets.iter().filter(|t| script.applies(t, "")) {
+                effects.push((
+                    target.session.clone(),
+                    "Runtime.removeBinding",
+                    json!({"name":key}),
+                ));
+                for world in target.worlds.values() {
+                    effects.push((
+                        target.session.clone(),
+                        "Runtime.evaluate",
+                        json!({
+                            "expression":format!("globalThis[{}]?.dispose?.()", json!(key)),
+                            "contextId":world,"returnByValue":true
+                        }),
+                    ));
                 }
             }
         }
@@ -431,6 +474,7 @@ impl Browser {
                         && r.tab == target
                         && r.recording.is_some() == recording
                         && r.clock.is_none()
+                        && r.coverage.is_none()
                         && r.owner
                             .is_none_or(|owner| super::callbacks::run_id(p).ok() == Some(owner))
                         && r.binding
@@ -524,6 +568,7 @@ impl Browser {
             tab: target,
             source,
             console,
+            coverage: None,
             binding,
             clock: None,
             recording,
@@ -606,7 +651,8 @@ impl Browser {
             let early = (s.engine == super::Engine::Firefox
                 && wide
                 && script.binding.is_none()
-                && script.recording.is_none())
+                && script.recording.is_none()
+                && script.coverage.is_none())
             .then(|| script.context.clone());
             if script.clock.is_some() {
                 s.scripts.insert(0, script);
@@ -674,6 +720,7 @@ fn storage_documents_are_not_live_script_destinations() {
         tab: None,
         source: String::new(),
         console: false,
+        coverage: None,
         binding: None,
         clock: None,
         recording: None,

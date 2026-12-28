@@ -2,6 +2,7 @@
 //! suspended callbacks share it through the browser's event pump. A
 //! never-reused chunk ID prevents a late reply from entering a new trace.
 pub(super) mod api;
+pub(super) mod coverage;
 mod directory;
 mod disk;
 mod dom;
@@ -54,6 +55,7 @@ struct Options {
     screen: bool,
     screenshots: bool,
     sources: bool,
+    coverage: bool,
 }
 
 struct Chunk {
@@ -65,6 +67,7 @@ struct Chunk {
     groups: Vec<String>,
     resources: BTreeMap<String, Arc<[u8]>>,
     network: Vec<Arc<[u8]>>,
+    coverage: Vec<String>,
     used: usize,
     actions: usize,
     truncated: bool,
@@ -118,6 +121,7 @@ impl Chunk {
             groups: Vec::new(),
             resources: BTreeMap::new(),
             network: Vec::new(),
+            coverage: Vec::new(),
             used: 0,
             actions: 0,
             truncated: false,
@@ -214,11 +218,15 @@ impl Chunk {
             self.end(&id, None)
         }
     }
-    fn pack(self) -> Result<Value> {
+    fn pack(mut self) -> Result<Value> {
+        let coverage = self.coverage_bytes()?;
         let network = self.network.concat();
         let mut archive = Archive::default();
         archive.add("trace.trace", &self.trace)?;
         archive.add("trace.network", &network)?;
+        if let Some(data) = coverage {
+            archive.add("trace.coverage", &data)?;
+        }
         for (name, bytes) in self.resources {
             archive.add(&name, &bytes)?
         }
@@ -249,6 +257,7 @@ pub(super) struct Action {
     id: String,
     chunk: Uuid,
     options: Options,
+    leaving: bool,
     ended: bool,
 }
 impl Action {
@@ -275,6 +284,9 @@ impl Action {
             return;
         }
         let opts = self.options;
+        if opts.coverage && (phase == "after" || self.leaving) {
+            coverage::collect(&self.wire, &self.context, self.chunk, Some(&self.tab)).await;
+        }
         if !(opts.dom || opts.aria || opts.screen || opts.screenshots) {
             return;
         }
@@ -487,6 +499,16 @@ impl Browser {
                 id,
                 chunk: c.id,
                 options: trace.options,
+                leaving: matches!(
+                    action,
+                    "tab-close"
+                        | "goto"
+                        | "run-before-unload"
+                        | "go-back"
+                        | "go-forward"
+                        | "reload"
+                        | "set-content"
+                ),
                 ended: false,
             })
         })
@@ -498,7 +520,8 @@ impl Browser {
         let starting = matches!(action, "tracing-start" | "tracing-start-chunk");
         // Do all path validation and exclusive creates outside the pump.
         // A replaced or stopped recording cannot adopt these files.
-        let previous = if action == "tracing-start-chunk" {
+        let stopping = matches!(action, "tracing-stop" | "tracing-stop-chunk");
+        let previous = if action == "tracing-start-chunk" || stopping {
             Some(
                 self.wire
                     .state(|s| {
@@ -507,6 +530,8 @@ impl Browser {
                                 Arc::downgrade(&trace.journal),
                                 trace.chunk.as_ref().map(|c| c.id),
                                 trace.disk.clone(),
+                                trace.options.coverage,
+                                trace.owner,
                             )
                         })
                     })
@@ -515,6 +540,23 @@ impl Browser {
         } else {
             None
         };
+        let retiring = previous
+            .as_ref()
+            .and_then(|(_, id, _, enabled, _)| id.filter(|_| *enabled));
+        if let Some(id) = retiring
+            && stopping
+            && p["discard"] != true
+        {
+            // Authorize before evaluating in a shared renderer. The same
+            // chunk and owner are verified again at the state transition.
+            if self.guest {
+                ensure!(
+                    previous.as_ref().and_then(|v| v.4) == Some(super::callbacks::run_id(p)?),
+                    "trace belongs to another controller"
+                );
+            }
+            coverage::collect(&self.wire, &context, id, None).await;
+        }
         let prepared = if starting {
             let root = self
                 .artifacts
@@ -526,7 +568,7 @@ impl Browser {
         } else {
             None
         };
-        let (chunk, output) = self.wire.state(|s| -> Result<_> {
+        let (chunk, output, install) = self.wire.state(|s| -> Result<_> {
             let viewport = s
                 .targets
                 .iter()
@@ -540,8 +582,9 @@ impl Browser {
                 );
                 let trace = Trace::start(p, s.sequence, viewport, s.engine.family(), prepared)?;
                 let output = trace.disk.clone();
+                let install = trace.coverage_registration(&context);
                 s.traces.insert(context.clone(), trace);
-                return Ok((None, output));
+                return Ok((None, output, install));
             }
             let trace = s
                 .traces
@@ -556,22 +599,38 @@ impl Browser {
                     "trace belongs to another controller"
                 );
             }
-            if let Some((previous, id, _)) = previous {
+            if let Some((previous, id, ..)) = previous {
                 ensure!(
                     previous.ptr_eq(&Arc::downgrade(&trace.journal))
                         && id == trace.chunk.as_ref().map(|c| c.id),
-                    "trace changed during file creation"
+                    "trace changed during chunk transition"
                 );
             }
             let result = trace
                 .change(p, viewport, s.engine.family(), prepared)?
                 .map(|c| (c, network::Snapshot::new(&trace.journal)));
             let output = trace.disk.clone();
+            let install = if starting {
+                trace.coverage_registration(&context)
+            } else {
+                None
+            };
             if action == "tracing-stop" {
                 s.traces.remove(&context);
             }
-            Ok((result, output))
+            Ok((result, output, install))
         })?;
+        let mut installation = coverage::Installing {
+            browser: self,
+            context: &context,
+            id: install.as_ref().map(|script| script.id),
+            script: install,
+        };
+        if let Some(id) = retiring {
+            self.wire
+                .release_all(self.wire.state(|s| s.remove_script(id)));
+        }
+        installation.install().await?;
         let chunk = if let Some((mut chunk, network)) = chunk {
             if p["discard"] != true || output.is_some() {
                 network.collect(&self.wire, &mut chunk).await;
@@ -597,6 +656,7 @@ impl Browser {
             });
             return Err(error);
         }
+        installation.id = None;
         finish(p, chunk, output).await
     }
 
@@ -612,6 +672,12 @@ impl Browser {
         });
         let mut result = Ok(());
         for mut trace in traces {
+            if trace.options.coverage
+                && let Some(c) = &trace.chunk
+            {
+                self.wire
+                    .release_all(self.wire.state(|s| s.remove_script(c.id)));
+            }
             if let Some(disk) = trace.disk {
                 if let Some(c) = trace.chunk.as_mut() {
                     c.close_groups();
@@ -647,6 +713,13 @@ async fn finish(p: &Value, chunk: Option<Chunk>, output: Option<disk::Recording>
 // Browser and API traces share grouping, chunk boundaries, source
 // capture and archive format. Only a browser can supply page snapshots.
 impl Trace {
+    fn coverage_registration(&self, context: &str) -> Option<super::init::Registration> {
+        let chunk = self.chunk.as_ref()?;
+        self.options.coverage.then(|| {
+            super::init::Registration::for_coverage(context.to_owned(), self.owner, chunk.id)
+        })
+    }
+
     fn start(
         p: &Value,
         sequence: u64,
@@ -662,6 +735,7 @@ impl Trace {
             aria: snapshots["aria"] == true || p["ariaSnapshots"] == true,
             screen: snapshots["screen"] == true || p["screenSnapshots"] == true,
             sources: p["sources"] == true,
+            coverage: !family.is_empty() && (p["coverage"] == true || p["_coverage"] == true),
         };
         let title = label().unwrap_or("CyberHand");
         ensure!(title.len() <= 4096, "trace title too long");

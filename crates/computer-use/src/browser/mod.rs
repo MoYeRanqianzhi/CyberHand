@@ -102,6 +102,7 @@ pub use snapshot::{Snapshot, SnapshotOptions};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::timeout;
 pub use trace::api::ApiTracing;
+pub use trace::coverage::{IstanbulCoverage, IstanbulFileCoverage};
 pub use upload::file_content_type;
 use url::Url;
 use uuid::Uuid;

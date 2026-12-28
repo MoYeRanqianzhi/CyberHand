@@ -304,7 +304,8 @@ impl PlaywrightBrowser {
             let options = json!({"snapshotDom":snapshots==true||snapshots["dom"]==true,
                 "snapshotAria":snapshots["aria"]==true||p["ariaSnapshots"]==true,
                 "snapshotScreen":snapshots["screen"]==true||p["screenSnapshots"]==true,
-                "screencast":p["screenshots"]==true,"live":p["live"]==true});
+                "screencast":p["screenshots"]==true,"live":p["live"]==true,
+                "coverage":p["coverage"]==true||p["_coverage"]==true});
             self.trace_rpc(&trace, "tracingStart", options, limit)
                 .await?;
             let source = if p["sources"] == true {

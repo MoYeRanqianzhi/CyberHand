@@ -197,6 +197,14 @@ impl State {
                 self.record_action(session, p);
                 return effects;
             }
+            "Runtime.bindingCalled"
+                if p["name"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("__ch_coverage_")) =>
+            {
+                self.coverage_event(session, p);
+                return effects;
+            }
             "Runtime.bindingCalled" => return self.binding_called(session, p),
             "Browser.downloadWillBegin" | "Browser.downloadProgress" => {
                 return self.download_event(method, p);
