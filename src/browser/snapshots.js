@@ -24,7 +24,10 @@ function __chSnapshots(host,delay){
         const update=opts.updateSnapshots??"missing"
         if(!["missing","none"].includes(update))throw new TypeError("updateSnapshots must be missing or none")
         // An invalid option does not consume the next generated name.
-        if(name===undefined)name=(opts.autoName??"snapshot")+"-"+(++index)+extension
+        if(name===undefined){
+            name=(opts.autoName??"snapshot")+"-"+(++index)+extension
+            if(opts._owner)opts._owner._snapshotIndex=index
+        }
         if(!name || typeof name!=="string")throw new TypeError("Expected a snapshot name")
         if(opts.snapshotDir)name=opts.snapshotDir+"/"+name
         const request={name,update,suffix:opts.suffix,comparator,tolerance:{threshold,maxDiffPixels,maxDiffPixelRatio}}
@@ -53,7 +56,7 @@ function __chSnapshots(host,delay){
     }
     return function attach(actual,result,verify,negated,settings,retry){
         const defaults=key=>({snapshotDir:settings.snapshotDir,updateSnapshots:settings.updateSnapshots,
-            suffix:settings._case?.snapshotSuffix,autoName:settings._case?._snapshotName,...settings[key]})
+            suffix:settings._case?.snapshotSuffix,autoName:settings._case?._snapshotName,_owner:settings._case,...settings[key]})
         if(settings._case?.project.ignoreSnapshots){
             result.toMatchSnapshot=()=>{}
             if(!(actual instanceof Promise)&&actual?._run){
@@ -83,7 +86,8 @@ function __chSnapshots(host,delay){
         }
         if(actual instanceof Promise || !actual?._run)return
         result.toHaveScreenshot=async(name,extra)=>{
-            const {opts,request}=options(name,extra,defaults("toHaveScreenshot"),".png")
+            const defaultsForShot=defaults("toHaveScreenshot")
+            const {opts,request}=options(name,extra,defaultsForShot,defaultsForShot.type==="webp"?".webp":".png")
             if(!/\.(png|webp)$/i.test(request.name))throw new Error("Expected a .png or .webp screenshot name")
             const timeout=opts.timeout??settings.timeout
             if(!Number.isFinite(timeout)||timeout<0)throw new TypeError("Expected a non-negative screenshot timeout")

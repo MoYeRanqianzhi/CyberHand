@@ -193,11 +193,7 @@ impl Worker<'_> {
         let options = self.run.options;
         if p["action"] == "compare-snapshot" {
             let name = p["name"].as_str().context("expected a snapshot name")?;
-            p["name"] = json!(
-                current
-                    .paths
-                    .snapshot_path(Path::new(name), p["suffix"].as_str().unwrap_or(""))?
-            );
+            p["name"] = json!(current.paths.snapshot_path(Path::new(name), &p)?);
             let path = p["name"].clone();
             let result =
                 crate::agent::browser::test_snapshot(&options.root, p, options.update_snapshots)

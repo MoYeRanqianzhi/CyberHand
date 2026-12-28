@@ -21,7 +21,6 @@ use std::{
 pub(super) struct Group {
     pub project: usize,
     pub name: String,
-    pub file: PathBuf,
     pub relative: String,
     pub code: Rc<source::Program>,
     pub repeat: usize,
@@ -435,7 +434,6 @@ pub(super) async fn plan(args: &Args, options: &Options) -> Result<Vec<Group>> {
                         plan.push(Group {
                             project: index,
                             name: project.name.clone(),
-                            file: path.clone(),
                             relative: relative.clone(),
                             code: code.clone(),
                             repeat,

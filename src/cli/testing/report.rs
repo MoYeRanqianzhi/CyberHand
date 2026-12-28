@@ -74,7 +74,11 @@ pub(super) struct Paths {
     pub automatic: String,
     pub output: PathBuf,
     pub snapshot: PathBuf,
-    pub project: String,
+    project: String,
+    test_dir: PathBuf,
+    snapshot_dir: PathBuf,
+    file: String,
+    templates: [String; 3],
 }
 
 impl Paths {
@@ -92,53 +96,136 @@ impl Paths {
             retry
         ));
         let project = &options.projects[group.project];
-        let snapshot = if let Some(dir) = project.settings["snapshotDir"].as_str() {
-            relative(Path::new(dir))?.join(format!("{}-snapshots", group.relative))
+        let row = &project.settings;
+        let test_dir = project.directory.strip_prefix(&options.root)?.to_owned();
+        let snapshot_dir = if let Some(dir) = row["snapshotDir"].as_str() {
+            relative(Path::new(dir))?.to_owned()
         } else {
-            PathBuf::from(format!(
-                "{}-snapshots",
-                utf8(group.file.strip_prefix(&options.root)?)?
-            ))
+            test_dir.clone()
         };
+        let snapshot = snapshot_dir.join(format!("{}-snapshots", group.relative));
+        // Per-matcher templates take precedence over the project-wide
+        // template. The ARIA default shares trees across projects.
+        let template = |key: &str, default: &str| -> Result<String> {
+            let value = row["expect"][key]
+                .get("pathTemplate")
+                .or_else(|| row.get("snapshotPathTemplate"));
+            let value = value.map_or(Ok(default), |v| {
+                v.as_str().context("expected a snapshot path template")
+            })?;
+            ensure!(
+                !value.is_empty() && value.len() <= 4096,
+                "invalid snapshot path template"
+            );
+            Ok(value.to_owned())
+        };
+        let common = "{snapshotDir}/{testFileDir}/{testFileName}-snapshots/{arg}{-projectName}{-snapshotSuffix}{ext}";
+        let aria =
+            "{snapshotDir}/{testFileDir}/{testFileName}-snapshots/{arg}{-snapshotSuffix}{ext}";
         Ok(Self {
             automatic: slug(&case.path().join("-")),
             output,
             snapshot,
             project: slug(&group.name),
+            test_dir,
+            snapshot_dir,
+            file: group.relative.clone(),
+            templates: [
+                template("toMatchSnapshot", common)?,
+                template("toHaveScreenshot", common)?,
+                template("toMatchAriaSnapshot", aria)?,
+            ],
         })
     }
-    pub fn snapshot_path(&self, name: &Path, suffix: &str) -> Result<PathBuf> {
-        let mut name = relative(name)?.to_owned();
-        let file = name
-            .file_name()
-            .context("expected a snapshot name")?
-            .to_string_lossy();
-        // Keep compound ARIA extensions intact. The validator and
-        // external editors use .aria.yml to distinguish tree snapshots.
-        let (mut title, ext) = if let Some(stem) = file.strip_suffix(".aria.yml") {
-            (stem.to_owned(), ".aria.yml".to_owned())
-        } else {
-            (
-                name.file_stem().unwrap().to_string_lossy().into_owned(),
-                name.extension()
-                    .map_or(String::new(), |v| format!(".{}", v.to_string_lossy())),
-            )
+
+    /// Expand exactly once. A name containing literal braces must not
+    /// inject a second template. Optional separators belong to a token
+    /// only when its value is present. Validate the final path as well
+    /// as the argument so neither can escape the configuration root.
+    pub fn snapshot_path(&self, name: &Path, p: &Value) -> Result<PathBuf> {
+        let kind = match p["kind"].as_str().unwrap_or("snapshot") {
+            "snapshot" | "text" | "bytes" => 0,
+            "screenshot" => 1,
+            "aria" => 2,
+            _ => anyhow::bail!("unknown snapshot kind"),
         };
-        for label in [&self.project, &slug(suffix)] {
-            if !label.is_empty() {
-                title.push('-');
-                title.push_str(label)
+        let name = utf8(relative(name)?)?;
+        let path = Path::new(name);
+        ensure!(path.file_name().is_some(), "expected a snapshot name");
+        let extension = if name.ends_with(".aria.yml") {
+            ".aria.yml".to_owned()
+        } else {
+            path.extension()
+                .map_or(String::new(), |ext| format!(".{}", ext.to_string_lossy()))
+        };
+        let arg = &name[..name.len() - extension.len()];
+        let file = Path::new(&self.file);
+        let suffix = slug(p["suffix"].as_str().unwrap_or(""));
+        let platform = match std::env::consts::OS {
+            "windows" => "win32",
+            "macos" => "darwin",
+            other => other,
+        };
+        let directory = |dir: &Path| {
+            if dir.as_os_str().is_empty() {
+                ".".to_owned()
+            } else {
+                dir.to_string_lossy().into_owned()
             }
+        };
+        let test_dir = directory(&self.test_dir);
+        let snapshot_dir = directory(&self.snapshot_dir);
+        let file_dir = file.parent().and_then(Path::to_str).unwrap_or("");
+        let file_name = file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid test file")?;
+        let file_base = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("invalid test file")?;
+        static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\{(.?)(testDir|snapshotDir|snapshotSuffix|testFileDir|platform|projectName|testName|testFileBaseName|testFileName|testFilePath|arg|ext)\}").unwrap()
+        });
+        let template = &self.templates[kind];
+        let mut path = String::new();
+        let mut offset = 0;
+        for token in TOKEN.captures_iter(template) {
+            let span = token.get(0).unwrap();
+            path.push_str(&template[offset..span.start()]);
+            let value: &str = match &token[2] {
+                "testDir" => &test_dir,
+                "snapshotDir" => &snapshot_dir,
+                "snapshotSuffix" => &suffix,
+                "testFileDir" => file_dir,
+                "platform" => platform,
+                "projectName" => &self.project,
+                "testName" => &self.automatic,
+                "testFileBaseName" => file_base,
+                "testFileName" => file_name,
+                "testFilePath" => &self.file,
+                "arg" => arg,
+                "ext" => &extension,
+                _ => unreachable!(),
+            };
+            if !value.is_empty() {
+                path.push_str(&token[1]);
+                path.push_str(value);
+            }
+            ensure!(path.len() <= 32768, "snapshot path too long");
+            offset = span.end();
         }
-        name.set_file_name(format!("{title}{ext}"));
-        Ok(self.snapshot.join(name))
+        path.push_str(&template[offset..]);
+        let path = relative(Path::new(&path))?;
+        ensure!(path.file_name().is_some(), "missing snapshot file name");
+        Ok(path
+            .components()
+            .filter(|p| *p != std::path::Component::CurDir)
+            .collect())
     }
     pub fn handle(&self, root: &Path, p: &Value) -> Result<Value> {
         if p["event"] == "snapshotPath" {
-            return Ok(json!(root.join(self.snapshot_path(
-                &components(p)?,
-                p["suffix"].as_str().unwrap_or("")
-            )?)));
+            return Ok(json!(root.join(self.snapshot_path(&components(p)?, p)?)));
         }
         if p["event"] == "outputPath" {
             let path = self.output.join(components(p)?);

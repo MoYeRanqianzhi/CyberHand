@@ -226,6 +226,26 @@ test('suffix',({},info)=>{
         assert not (root / ".last-run.json").exists()
     print("Test-specific baselines, compound extensions and output boundaries passed.")
 
+    write("templates/playwright.config.json", json.dumps({
+        "testDir": "spec", "snapshotDir": "saved", "projects": [{"name": "wide screen"}],
+        "snapshotPathTemplate": "{snapshotDir}{/projectName}/{testFilePath}/{arg}{-snapshotSuffix}{ext}",
+        "expect": {"toHaveScreenshot": {"pathTemplate": "{testDir}/shots/{testName}/{testFileBaseName}-{arg}{ext}"},
+                   "toMatchAriaSnapshot": {"pathTemplate": "trees/{testFileDir}/{arg}{ext}"}}}))
+    write("templates/spec/group/a.spec.js", r"""test('named case',({},info)=>{
+    const short=path=>path.replaceAll('\\','/')
+    expect(short(info.snapshotPath())).toMatch(/saved\/wide-screen\/group\/a.spec.js\/named-case-1.txt$/)
+    expect('ok').toMatchSnapshot()
+    expect(short(info.snapshotPath({kind:'screenshot'}))).toMatch(/spec\/shots\/named-case\/a.spec-named-case-2.png$/)
+    expect(short(info.snapshotPath('tree.aria.yml',{kind:'aria'}))).toMatch(/trees\/group\/tree.aria.yml$/)
+    info.snapshotSuffix='night'
+    expect('label').toMatchSnapshot(['forms','label.txt'])
+})""")
+    assert run("templates", "-u")["expected"] == 1
+    saved = root / "templates/saved/wide-screen/group/a.spec.js"
+    assert (saved / "named-case-1.txt").read_text() == "ok"
+    assert (saved / "forms/label-night.txt").read_text() == "label"
+    print("Project and matcher templates and anonymous snapshot previews passed.")
+
     write("updates/values.spec.js", """test('values',()=>{
     expect('new').toMatchSnapshot('value.txt')
     expect('').toMatchSnapshot('empty.txt')
@@ -351,6 +371,24 @@ test('fresh',async({browser,context,page})=>{
             assert "trace.trace" in archive.namelist()
         assert files["video"].read_bytes().startswith(b"\x1aE\xdf\xa3")
     print("Shared browser, isolated context, automatic trace, screenshot and video passed for", list(presets))
+    if "chromium" in presets:
+        write("images/playwright.config.json", json.dumps({
+            "use": {"preset": "chromium", "viewport": {"width": 320, "height": 240}},
+            "expect": {"timeout": 1000, "toHaveScreenshot": {"pathTemplate": "shots/{arg}{ext}"},
+                       "toMatchAriaSnapshot": {"pathTemplate": "trees/{arg}{ext}"}}}))
+        for name in ["Before", "After"]:
+            write("images/shot.spec.js", """test('image',async({page})=>{
+                await page.setContent('<button>""" + name + """</button>')
+                await expect(page).toHaveScreenshot('frame.png')
+                await expect(page.getByRole('button')).toMatchAriaSnapshot({name:'btn.aria.yml'})
+            })""")
+            r = run("images", "-u")
+            assert len(r["tests"][0]["results"][0]["snapshots"]) == 2, r
+            assert name in (root / "images/trees/btn.aria.yml").read_text()
+            assert (root / "images/shots/frame.png").read_bytes().startswith(b"\x89PNG")
+        assert run("images", "--update-snapshots=none")["expected"] == 1
+        print("Stable screenshot and ARIA baseline updates passed.")
+
 
 
 if __name__ == "__main__":

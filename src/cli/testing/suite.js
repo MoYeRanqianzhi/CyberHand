@@ -172,7 +172,16 @@ function __chSuite(api) {
         info.outputPath=(...parts)=>signal({event:"outputPath",parts})
         info.snapshotPath=(...parts)=>{
             const options=typeof parts.at(-1)==="object"?parts.pop():{}
-            return signal({event:"snapshotPath",parts,suffix:info.snapshotSuffix,kind:options.kind})
+            // Preview the next anonymous matcher without consuming its
+            // counter. The host applies the same templates to both paths.
+            const kind=options.kind??"snapshot"
+            if(!["snapshot","screenshot","aria"].includes(kind))throw Error("Unknown snapshot kind")
+            if(!parts.length){
+                const image=info.project.expect?.toHaveScreenshot?.type==="webp"?".webp":".png"
+                const ext=kind==="aria"?".aria.yml":kind==="screenshot"?image:".txt"
+                parts.push(info._snapshotName+"-"+((info._snapshotIndex??0)+1)+ext)
+            }
+            return signal({event:"snapshotPath",parts,suffix:info.snapshotSuffix,kind})
         }
         info._record=e=>{
             if(e===skip){if(!info.errors.length)info.status="skipped";return}

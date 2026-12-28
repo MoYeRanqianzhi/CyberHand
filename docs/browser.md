@@ -557,6 +557,8 @@ export default async function setup(config) {
 
 可以在配置、用例和夹具中用静态 `import`、`export` 复用项目文件。例如在 `fixtures.ts` 中导出 `export const test = base.extend(...)`，在 `tests/form.spec.ts` 中用 `import { test } from '../fixtures'`。支持默认导出、别名、命名空间和重导出，也能从 `./fixtures.js` 解析到 `fixtures.ts`。同一解释器内多次导入只执行一次，重试会重新初始化。路径必须留在配置目录内，不得经过链接、包目录或仓库内部目录。每个入口的模块图最多 128 个文件，源码合计和连接后的程序各限 128 KiB。
 
+配置 `snapshotPathTemplate` 可以指定文件布局。比如 `{snapshotDir}{/projectName}/{testFilePath}/{arg}{-snapshotSuffix}{ext}` 会按项目和测试文件归档。也可在 `expect.toHaveScreenshot.pathTemplate` 和 `expect.toMatchAriaSnapshot.pathTemplate` 中单独配置。模板支持 `testDir`、`snapshotDir`、`testFileDir`、`testFilePath`、`testFileName`、`testFileBaseName`、`testName`、`platform`、`projectName`、`snapshotSuffix`、`arg` 和 `ext`。占位符中的前置分隔符只随非空值输出。用 `info.snapshotPath('cart.png', { kind: 'screenshot' })` 核对路径，省略文件名可以预览下一个自动编号。
+
 用 `ch test -u` 接受缺少或不匹配的文件快照。等价于 `--update-snapshots=changed`。也可在配置里设置 `updateSnapshots`。命令行优先。
 
 | 模式 | 缺少基准 | 已有基准 |
