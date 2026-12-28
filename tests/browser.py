@@ -3703,6 +3703,27 @@ def check_before_unload(cli):
     assert r==["beforeunload",True,False,"Save","beforeunload",False,"",
                ["close",True],["pageclose",True],True,True,True,"listener",True,True,True,True],r
     print("Unload dismissal, deferred acceptance, close identity and blank-page close passed.")
+    # A live page in another context must never inherit the selected
+    # tab's keyboard or mouse after a native, direct or context close.
+    selection=cli("run-code",r"""async page=>{
+        const browser=page.context().browser()
+        const other=await browser.newContext()
+        try{
+            const answer=[]
+            for(const mode of ["direct","unload","context"]){
+                const p=await other.newPage()
+                if(mode==="context")await other.close()
+                else await p.close({runBeforeUnload:mode==="unload"})
+                const info=await browser.info()
+                let safe=false
+                try{await browser.action("title")}catch{safe=true}
+                answer.push([mode,!info.selected,safe,info.tabs.length>0])
+                await page.bringToFront()
+            }
+            return answer
+        }finally{await other.close()}
+    }""")["result"]
+    assert selection==[[mode,True,True,True] for mode in ("direct","unload","context")],selection
 
 
 def check_dialog_isolation(cli, tab):

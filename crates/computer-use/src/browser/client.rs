@@ -208,8 +208,14 @@ impl PlaywrightBrowser {
         self.rpc.close().await;
         result
     }
+    /// A page can be closed by a different client. Its replacement
+    /// must never receive input intended for the original selection.
     pub fn selected(&self) -> &str {
-        &self.selected
+        if self.selected.is_empty() || self.rpc.state(|s| s.guid(&self.selected, "Page").is_ok()) {
+            &self.selected
+        } else {
+            ""
+        }
     }
     pub fn tabs(&self) -> Vec<Tab> {
         if !self.connected() {
@@ -322,13 +328,8 @@ impl PlaywrightBrowser {
         self.finish_movies(None, Some(id)).await
     }
     fn refresh_selection(&mut self) {
-        if self.page(None).is_err() {
-            self.selected = self
-                .tabs()
-                .into_iter()
-                .next()
-                .map(|tab| tab.id)
-                .unwrap_or_default()
+        if self.selected().is_empty() {
+            self.selected.clear()
         }
     }
     pub fn event_cursor(&self) -> u64 {

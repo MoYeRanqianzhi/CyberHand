@@ -364,8 +364,20 @@ impl Browser {
     pub fn product(&self) -> &str {
         &self.product
     }
+    /// An external close or revoked grant leaves no input target.
+    /// The next page must be selected explicitly by its stable ID.
     pub fn selected(&self) -> &str {
-        &self.selected
+        if self.selected.is_empty()
+            || self.wire.state(|s| {
+                s.targets
+                    .iter()
+                    .any(|t| t.info.id == self.selected && self.visible_context(s, &t.info.context))
+            })
+        {
+            &self.selected
+        } else {
+            ""
+        }
     }
     pub fn connected(&self) -> bool {
         self.wire.state(|s| s.disconnected.is_none())

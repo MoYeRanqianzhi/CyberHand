@@ -183,8 +183,15 @@ impl Browser {
                 self.event_command(&tab, &action, &request).await?
             }
             "info" | "tab-list" => {
+                let tabs = self.refresh_tabs().await;
+                if !tabs.iter().any(|t| t.id == self.selected) {
+                    self.selected.clear();
+                    if selected.is_none() {
+                        tab.clear()
+                    }
+                }
                 json!({"product":self.product,"engine":self.engine().family(),"userAgent":self.user_agent(),
-                "extension":self.extension,"tabs":self.refresh_tabs().await,
+                "extension":self.extension,"tabs":tabs,
                 "selected":self.selected,"contexts":self.contexts})
             }
             "grant-permissions" | "clear-permissions" => {
