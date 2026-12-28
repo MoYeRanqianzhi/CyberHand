@@ -505,6 +505,24 @@ impl Pool {
         mut p: Value,
         upload: Option<tempfile::TempDir>,
     ) -> Result<Value> {
+        let defaults = self
+            .3
+            .as_deref()
+            .filter(|_| matches!(p["action"].as_str(), Some("open" | "launch-server")));
+        let remote = defaults
+            .and_then(|settings| settings.remote.as_ref())
+            .filter(|_| p["action"] == "open" && p.get("preset").is_none());
+        // Opening with an initial URL must navigate only after the
+        // correct remote page and its initialization scripts are ready.
+        let mut navigation = None;
+        if let Some(target) = remote {
+            if let Some(url) = p.as_object_mut().unwrap().remove("url") {
+                navigation = Some(
+                    json!({"action":"goto","url":url,"timeout":p["timeout"],"waitUntil":p["waitUntil"]}),
+                );
+            }
+            target.prepare(&mut p)?;
+        }
         let action = p["action"]
             .as_str()
             .context("expected browser action")?
@@ -629,10 +647,6 @@ impl Pool {
                     || self.3.as_ref().is_none_or(|d| d.origin_policy.is_none()),
                 "HTTP origin filtering requires a locally launched browser"
             );
-            let defaults = self
-                .3
-                .as_deref()
-                .filter(|_| matches!(action.as_str(), "open" | "launch-server"));
             let profile = profile::Profile::configured(home, owner, &name, &p, access, defaults)?;
             // The browser's native profile lock is authoritative, including
             // when another controller runs in a different OS process.
@@ -650,7 +664,7 @@ impl Pool {
             }
             let label = format!("{} · {name}", owner.label);
             let attached = matches!(action.as_str(), "attach" | "connect");
-            let (browser, binding) = if action == "connect" {
+            let (mut browser, binding) = if action == "connect" {
                 ensure!(
                     profile.launch.profile.is_none(),
                     "a Playwright connection cannot select a local user data directory"
@@ -659,7 +673,7 @@ impl Pool {
                 (Session::Playwright(Box::new(client)), None)
             } else {
                 let mut browser = if action == "attach" {
-                    Box::pin(connection::attach(&profile, &label, &p, access)).await?
+                    Box::pin(connection::attach(&profile, &label, remote, &p, access)).await?
                 } else {
                     #[cfg(windows)]
                     let _reservation = profile.reserve_launch()?;
@@ -709,6 +723,13 @@ impl Pool {
                 };
                 (Session::Native(Box::new(browser)), binding)
             };
+            if let Some(target) = remote
+                && let Err(error) =
+                    Box::pin(target.initialize(&mut browser, &profile, navigation)).await
+            {
+                let _ = browser.close().await;
+                return Err(error);
+            }
             let debugger = debug::Debugger::default();
             let browser_has_page = !browser.selected().is_empty();
             *state = Some(Instance {

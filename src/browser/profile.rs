@@ -16,6 +16,7 @@ use std::{
 // a named preset replaces the file, including any private state in it.
 #[derive(Default)]
 pub(super) struct Defaults {
+    pub remote: Option<super::connection::Remote>,
     pub file: Option<Value>,
     pub overrides: Value,
     pub scripts: std::rc::Rc<[String]>,
@@ -36,7 +37,7 @@ pub(super) struct Profile {
     pub idle_timeout: u64,
     pub name: Option<String>,
     context: Value,
-    scripts: std::rc::Rc<[String]>,
+    pub scripts: std::rc::Rc<[String]>,
 }
 
 // Apply a device as one independent set of defaults. A new device
@@ -243,6 +244,12 @@ impl Profile {
                 )
             }
         }
+        let disable_webmcp = host.is_some_and(|settings| settings.disable_webmcp);
+        // A remote host's profile path, state and launch overrides only
+        // apply to its own target. Keep global restrictions across presets.
+        let host = host.filter(|settings| {
+            settings.remote.is_none() || matches!(p["action"].as_str(), Some("attach" | "connect"))
+        });
         let mut preset_data;
         let defaults = if let Some(preset) = p.get("preset") {
             ensure!(p.get("configuration").is_none(), "choose preset or config");
@@ -370,7 +377,8 @@ impl Profile {
             Some(path)
         } else if key.is_some()
             || option("persistent") == Some(&json!(true))
-            || isolated == Some(false)
+            || (isolated == Some(false)
+                && !matches!(p["action"].as_str(), Some("attach" | "connect")))
         {
             ensure!(
                 direct || p.get("isolated").is_none(),
@@ -526,7 +534,7 @@ impl Profile {
         };
         // Apply the host decision after merging all launch sources.
         // Implicit opens can inherit engine-specific feature switches.
-        if host.is_some_and(|settings| settings.disable_webmcp) {
+        if disable_webmcp {
             launch.webmcp = false;
             launch.firefox_user_prefs.remove("dom.modelcontext.enabled");
             launch
@@ -667,7 +675,9 @@ impl Profile {
                 .map(|v| v.as_bool().context("isLocal must be a boolean"))
                 .transpose()?,
             slow_mo: std::time::Duration::from_secs_f64(slow_mo / 1000.0),
-            connection: if matches!(p["action"].as_str(), Some("attach" | "connect")) {
+            connection: if let Some(remote) = host.and_then(|settings| settings.remote.as_ref()) {
+                remote.connection.clone()
+            } else if matches!(p["action"].as_str(), Some("attach" | "connect")) {
                 super::connection::Connection::configured(defaults, p["action"] == "connect")?
             } else {
                 Default::default()

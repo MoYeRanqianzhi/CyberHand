@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf, rc::Rc, time::Duration};
 mod codegen;
 mod output;
+mod remote;
 mod settings;
 mod startup;
 use settings::{Images, Settings};

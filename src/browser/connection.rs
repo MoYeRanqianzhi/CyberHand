@@ -10,6 +10,99 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
+// A default remote connection is a host grant, never a set of fields
+// supplied by a browser script. Keep connection options out of responses
+// and do not forward them to a different named preset.
+pub(super) struct Remote {
+    pub connection: Connection,
+    pub mode: Transport,
+    pub timeout: Option<u64>,
+}
+
+pub(super) enum Transport {
+    Playwright {
+        isolated: bool,
+    },
+    Cdp,
+    Extension {
+        kind: Extension,
+        directory: Option<String>,
+        approval: Approval,
+    },
+}
+
+impl Remote {
+    // A dedicated server usually has no contexts. Create an unnamed
+    // private context so subsequent page and context calls agree on
+    // their default destination. Existing shared contexts stay intact.
+    pub async fn initialize(
+        &self,
+        browser: &mut super::Session,
+        profile: &Profile,
+        navigation: Option<Value>,
+    ) -> Result<()> {
+        if let super::Session::Playwright(client) = browser {
+            if client.contexts().is_empty() {
+                client
+                    .new_default_context(&profile.context_options())
+                    .await?;
+            } else {
+                ensure!(
+                    !matches!(self.mode, Transport::Playwright { isolated: true }),
+                    "isolated connections require a server without shared contexts"
+                );
+            }
+        }
+        if browser.selected().is_empty() {
+            browser.execute(json!({"action":"tab-new"})).await?;
+        }
+        for code in profile.scripts.iter() {
+            browser
+                .execute(json!({"action":"add-init-script","contextWide":true,"code":code}))
+                .await?;
+        }
+        if let Some(mut p) = navigation {
+            profile.resolve_url(&mut p)?;
+            browser.execute(p).await?;
+        }
+        Ok(())
+    }
+
+    pub fn prepare(&self, p: &mut Value) -> Result<()> {
+        for key in [
+            "headers",
+            "cdp",
+            "endpoint",
+            "endpointURL",
+            "wsEndpoint",
+            "wsHeaders",
+            "extension",
+            "profileKey",
+            "binding",
+            "profileDirName",
+        ] {
+            ensure!(
+                p.get(key).is_none(),
+                "cannot override a host connection with {key}"
+            );
+        }
+        if let Some(ms) = self.timeout {
+            p["timeout"] = json!(ms);
+        } else {
+            // An action or navigation deadline is not a handshake timeout.
+            p.as_object_mut().unwrap().remove("timeout");
+        }
+        if matches!(self.mode, Transport::Playwright { .. }) {
+            p["action"] = json!("connect");
+        } else {
+            p["action"] = json!("attach");
+            // Never reconfigure an existing profile as a new browser.
+            p["noDefaults"] = json!(true);
+        }
+        Ok(())
+    }
+}
+
 /// Only trusted configuration supplies endpoints and handshake headers.
 /// Do not include these fields in session descriptions or debug output.
 #[derive(Clone, Default)]
@@ -20,6 +113,20 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    // With no debugger address, these names are invitation options.
+    // Never send an arbitrary HTTP header to the extension page.
+    pub(super) fn invitation(headers: BTreeMap<String, String>) -> Result<Self> {
+        ensure!(
+            headers
+                .keys()
+                .all(|k| k.starts_with("x-playwright-extension-")),
+            "only extension options can accompany an invitation"
+        );
+        Ok(Self {
+            headers,
+            ..Default::default()
+        })
+    }
     pub(super) fn configured(settings: &Value, playwright: bool) -> Result<Self> {
         let field = |name: &str| settings.get(name).or_else(|| settings["browser"].get(name));
         // A debugger and a Playwright server speak different protocols.
@@ -272,6 +379,7 @@ async fn debugging_address(root: PathBuf) -> Result<String> {
 pub(super) async fn attach(
     profile: &Profile,
     label: &str,
+    remote: Option<&Remote>,
     p: &Value,
     access: Access,
 ) -> Result<Browser> {
@@ -280,9 +388,24 @@ pub(super) async fn attach(
 
     let mut extension: Extension =
         serde_json::from_value(p.get("extension").cloned().unwrap_or(json!("cyberhand")))?;
+    let granted = match remote.map(|r| &r.mode) {
+        Some(Transport::Extension {
+            kind,
+            directory,
+            approval,
+        }) => {
+            extension = *kind;
+            Some((directory, approval))
+        }
+        _ => None,
+    };
     let mut executable = profile.launch.executable.clone();
     let mut data = profile.launch.profile.clone();
-    let mut directory = p["profileDirName"].as_str().unwrap_or("Default").to_owned();
+    let mut directory = granted
+        .and_then(|(dir, _)| dir.as_deref())
+        .or_else(|| p["profileDirName"].as_str())
+        .unwrap_or("Default")
+        .to_owned();
     let mut limit = p["timeout"]
         .as_u64()
         .unwrap_or(
@@ -302,7 +425,7 @@ pub(super) async fn attach(
     let timeout = Duration::from_millis(limit);
     if engine == Engine::WebKit {
         ensure!(
-            trusted && p.get("extension").is_none(),
+            trusted && p.get("extension").is_none() && granted.is_none(),
             "use a Web Inspector endpoint supplied by the host"
         );
         let endpoint = endpoint.context("WebKit requires a Web Inspector endpoint")?;
@@ -370,7 +493,7 @@ pub(super) async fn attach(
                 };
                 return Browser::connect_over_cdp(&url, options).await;
             }
-            if p.get("extension").is_none() {
+            if p.get("extension").is_none() && granted.is_none() {
                 extension = Extension::Playwright
             }
             let path = location.path().strip_prefix('/').unwrap_or(location.path());
@@ -412,6 +535,10 @@ pub(super) async fn attach(
         close_tabs_on_disconnect: access == Access::Direct && p["closeTabsOnDisconnect"] == true,
         resume_group: access == Access::Direct && p["resumeSession"] == true,
     };
+    if let Some((_, approval)) = granted {
+        options = approval.clone();
+        options.name = label.into();
+    }
     for (name, value) in headers {
         match name
             .to_ascii_lowercase()
@@ -421,7 +548,10 @@ pub(super) async fn attach(
             Some("tab-group-color") => options.color = Some(value),
             Some("background") => options.background = value.parse()?,
             Some("client-name" | "tab-group-title") => options.name = format!("{label} · {value}"),
-            Some("close-tabs-on-disconnect") if access == Access::Direct => {
+            Some("resume-session") if access == Access::Direct || granted.is_some() => {
+                options.resume_group = value.parse()?
+            }
+            Some("close-tabs-on-disconnect") if access == Access::Direct || granted.is_some() => {
                 options.close_tabs_on_disconnect = value.parse()?
             }
             _ => bail!("unsupported extension option. The browser must approve sharing tabs"),

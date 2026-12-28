@@ -330,7 +330,14 @@ impl PlaywrightBrowser {
     /// Open an isolated browser context. A name belongs to this
     /// connection. It never grants access to a similarly named profile.
     pub async fn new_context(&mut self, name: &str) -> Result<String> {
-        self.create_context(name, json!({}), false).await
+        self.create_context(Some(name), json!({}), false).await
+    }
+
+    /// Create a private default context on a server that published none.
+    /// Calls to `new_page(None)` then address this partition. A connection
+    /// with a shared or named context must keep its existing selection.
+    pub async fn new_default_context(&mut self, options: &Value) -> Result<String> {
+        self.configured_context(None, options, false).await
     }
     // Some endpoints keep one reusable context for the whole browser,
     // even when ordinary contexts are connection-local. A reset there
@@ -346,14 +353,20 @@ impl PlaywrightBrowser {
 
     async fn create_context(
         &mut self,
-        name: &str,
+        name: Option<&str>,
         mut params: Value,
         reuse: bool,
     ) -> Result<String> {
-        ensure!(
-            !name.is_empty() && name.len() <= 128 && !self.contexts().contains_key(name),
-            "invalid or duplicate browser context name"
-        );
+        let name = if let Some(name) = name {
+            ensure!(
+                !name.is_empty() && name.len() <= 128 && !self.contexts().contains_key(name),
+                "invalid or duplicate browser context name"
+            );
+            name
+        } else {
+            ensure!(self.contexts().is_empty(), "browser already has a context");
+            ""
+        };
         let isolated = reuse && self.isolated_reuse();
         let engines = if isolated {
             self.rpc
@@ -429,8 +442,8 @@ impl PlaywrightBrowser {
         self.finish_movies(Some(&id), None).await
     }
     /// An explicit new name requests a private context, just as on
-    /// native connections. Omission can only address a published default
-    /// context and never falls back to a different controller's tab.
+    /// native connections. Omission can only address the default context
+    /// of this connection and never falls back to a different controller's tab.
     pub async fn new_page(&mut self, context: Option<&str>) -> Result<String> {
         self.open_page(context, &Value::Null).await
     }
@@ -438,7 +451,7 @@ impl PlaywrightBrowser {
         if let Some(name) = context.filter(|name| !name.is_empty())
             && !self.contexts.contains_key(name)
         {
-            self.configured_context(name, options, false).await?;
+            self.configured_context(Some(name), options, false).await?;
         }
         let guid = self.context(context.unwrap_or_default())?;
         let result = self.rpc.call(&guid, "newPage", json!({}), DEFAULT).await?;

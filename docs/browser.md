@@ -1454,6 +1454,20 @@ ch mcp --browser --config ./checks/browser.jsonc --init-script ./checks/seed.js
 - `--executable-path`、`--headless`、`--headed`、`--proxy-server`、`--proxy-bypass` 控制本地启动。`--idle-timeout` 以毫秒计，0 关闭空闲回收。
 - `--user-agent`、`--grant-permissions geolocation`、`--block-service-workers` 和 `--storage-state FILE` 设置上下文。服务启动时读取状态文件，每个新上下文只导入一次，打开标签不会恢复已经退出的登录。`--init-script FILE` 可指定多个文件，在新文档的网页脚本前执行。配置文件中的等效字段为 `browser.initScript` 数组。
 
+要让首次导航、快照或 `browser_open` 连接指定的浏览器，可在启动服务时选择一种连接方式。连接失败会直接报错。工具如需另开本地浏览器，可用 `browser_open` 显式选择宿主提供的命名预设。
+
+```sh
+ch mcp --browser --endpoint ws://127.0.0.1:9000/path --isolated
+ch mcp --browser --cdp-endpoint http://127.0.0.1:9222 --cdp-timeout 15000
+ch mcp --browser msedge --extension --session-name invoices --session-color blue
+ch mcp --browser chrome --extension cyberhand --background --profile-dir-name "Profile 1"
+```
+
+- `--endpoint` 连接 Playwright 浏览器服务。配置中的 `browser.remoteEndpoint` 可为地址或含 `endpoint`、`headers`、`slowMo` 和 `timeout` 的对象。无上下文的服务会为每条连接新建私有默认上下文。已有上下文的服务会暴露共享页面，指定 `--isolated` 时拒绝这类连接。显式工具 `browser_connect` 仍由调用者自行创建上下文。
+- `--cdp-endpoint` 可接 Chromium 调试地址、`remote-debugging://chrome` 或 `extension://chrome/Default`。选择 `--browser webkit` 可指定 Web Inspector 地址。用 `--cdp-header "Name: value"` 设置握手头，可重复。对应字段为 `browser.cdpEndpoint`、`browser.cdpHeaders` 和 `browser.cdpTimeout`。命令行替换地址后不会转发配置文件中的握手头。连接已有浏览器不会重置其默认配置，另一个连接可能看到相同页面和存储。
+- `--extension` 默认使用 Playwright 扩展。用 `--extension cyberhand` 选择 CyberHand 扩展。用户在浏览器中确认授权。可用 `--background`、`--no-tab-group`、`--session-color` 和 `--profile-dir-name` 设置分组和前后台行为。`--resume-session` 请求扩展恢复指定名称的分组，是否可用取决于扩展的授权方式。`--close-tabs-on-disconnect` 会请求在断开时关闭已共享的标签，包括手动选择的标签。默认保留这些标签。
+- 调试地址和扩展不支持 `--isolated`。外接浏览器不支持服务级来源过滤。服务端地址、握手头和资料路径只在宿主配置中提供，勿放进模型输入。
+
 可对本地启动的浏览器和脚本 HTTP 客户端指定来源规则。例如只允许测试站及本机任意端口，排除一个子域名。
 
 ```sh

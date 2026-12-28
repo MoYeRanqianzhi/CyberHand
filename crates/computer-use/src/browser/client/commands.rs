@@ -192,7 +192,7 @@ impl PlaywrightBrowser {
     /// isolation, including when two callers use the same name.
     pub async fn new_context_for_reuse(&mut self, name: &str, options: &Value) -> Result<String> {
         let (lease, restore) = self.reuse.checkout(name, options)?;
-        let id = self.configured_context(name, options, true).await?;
+        let id = self.configured_context(Some(name), options, true).await?;
         if restore && !self.isolated_reuse() {
             let selected = self.selected.clone();
             if let Err(e) = Box::pin(self.new_page(Some(name))).await {
@@ -248,7 +248,7 @@ impl PlaywrightBrowser {
     // identical regardless of which command opens the context.
     pub(super) async fn configured_context(
         &mut self,
-        name: &str,
+        name: Option<&str>,
         options: &Value,
         reuse: bool,
     ) -> Result<String> {
@@ -259,7 +259,7 @@ impl PlaywrightBrowser {
             .video_directory(&id, &options["recordVideo"]["dir"])
             .await
         {
-            let _ = self.close_context(name).await;
+            let _ = self.close_context(name.unwrap_or_default()).await;
             return Err(error);
         }
         Ok(id)
@@ -499,7 +499,10 @@ impl PlaywrightBrowser {
                     let options = p.get("options").cloned().unwrap_or_else(|| json!({}));
                     json!(Box::pin(self.new_context_for_reuse(name, &options)).await?)
                 } else {
-                    json!(self.configured_context(name, &p["options"], false).await?)
+                    json!(
+                        self.configured_context(Some(name), &p["options"], false)
+                            .await?
+                    )
                 }
             }
             "context-close" => {

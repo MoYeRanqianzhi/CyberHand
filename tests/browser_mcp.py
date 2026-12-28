@@ -183,6 +183,54 @@ def exercise(binary, root, origin, *options, testing=False):
         assert {"browser_navigate", "browser_click", "browser_run_code_unsafe",
                 "browser_route", "browser_network_request", "browser_tabs",
                 "browser_generate_locator", "browser_webmcp_call", "browser_devices"} <= names
+        if "remote-publisher" in options:
+            # Only the host fixture knows the endpoint. An empty server
+            # must give each MCP conversation a separate default context.
+            remote=browser("launch_server")["result"]["endpoint"]
+            try:
+                exercise(binary,root,origin,"--browser","--endpoint",remote,"--isolated")
+                (root/"remote.js").write_text("window.fromHost=91")
+                (root/"remote.json").write_text(json.dumps({"browser":{
+                    "remoteEndpoint":{"endpoint":remote,"timeout":8000,"slowMo":1,
+                                      "headers":{"X-Test-Client":"client-only"}},
+                    "contextOptions":{"baseURL":origin,"viewport":{"width":611,"height":480}},
+                    "initScript":["remote.js"]}}))
+                exercise(binary,root,origin,"--browser","--config","remote.json")
+            finally:
+                browser("server_close")
+            browser("open",preset="source",url=origin+"/published")
+            try:
+                exercise(binary,root,origin,"--browser","--cdp-endpoint","remote-debugging://chromium",
+                         "--user-data-dir",str(root/"cdp"),"--cdp-timeout","8000",
+                         "--cdp-header","X-Test: header:with:colons","X-Case: second")
+                assert browser("evaluate",function="()=>document.title")["result"]=="Still attached"
+            finally:
+                browser("close")
+            print("MCP remote startup, private contexts and debugger detach passed.")
+            return
+        if "--endpoint" in options or "remote.json" in options:
+            configured="remote.json" in options
+            first=browser("navigate",url="/first" if configured else origin+"/first")
+            assert first["tab"]
+            if configured:
+                assert browser("evaluate",function="()=>[innerWidth,window.fromHost]")["result"]==[611,91]
+            browser("evaluate",function="()=>localStorage.setItem('only','first')")
+            second=browser("open","b",url=origin+"/second")
+            assert second["transport"]=="playwright" and first["browserId"]!=second["browserId"]
+            assert browser("evaluate","b",function="()=>[location.pathname,localStorage.getItem('only')]")["result"]==["/second",None]
+            info=browser("sessions")
+            assert info["sessions"][0]["transport"]=="playwright" and "client-only" not in str(info)
+            browser("close")
+            browser("tabs","b",action="new",url=origin+"/third")
+            assert browser("evaluate","b",function="()=>location.pathname")["result"]=="/third"
+            browser("close","b")
+            return
+        if "--cdp-endpoint" in options:
+            assert browser("evaluate",function="()=>location.pathname")["result"]=="/published"
+            assert browser("sessions")["sessions"][0]["attached"]
+            browser("evaluate",function="()=>document.title='Still attached'")
+            browser("close")
+            return
         if "--allowed-origins" in options:
             other=origin.replace("127.0.0.1","localhost")
             first=len(Page.visits)
@@ -930,6 +978,7 @@ if __name__ == "__main__":
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
+                exercise(executable,root,url,*args,"--session-name","remote-publisher")
                 exercise(executable,root,url,*args,"--caps=core")
                 exercise(executable,root,url,*args,"--caps=vision,testing","--no-webmcp")
                 (root/"groups.json").write_text(json.dumps({"capabilities":["pdf","network"],

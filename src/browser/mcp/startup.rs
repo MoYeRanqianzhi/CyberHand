@@ -9,6 +9,8 @@ use std::{io::Read, path::PathBuf, rc::Rc};
 
 #[derive(Default, clap::Args)]
 pub(super) struct Startup {
+    #[command(flatten)]
+    destination: super::remote::Destination,
     /// Read browser and MCP defaults from a host JSON or JSONC file.
     #[arg(
         long,
@@ -161,13 +163,7 @@ impl Options {
             }
             // A restrictive host policy cannot be silently treated as
             // an ordinary browser preference by a different transport.
-            for key in [
-                "/browser/cdpEndpoint",
-                "/browser/remoteEndpoint",
-                "/browser/initPage",
-                "/secrets",
-                "/server",
-            ] {
+            for key in ["/browser/initPage", "/secrets", "/server"] {
                 ensure!(
                     file.pointer(key).is_none(),
                     "unsupported MCP configuration {key}"
@@ -214,6 +210,21 @@ impl Options {
             p["proxy"] =
                 json!({"server":url,"bypass":launch.proxy_bypass.as_deref().unwrap_or("")});
         }
+        defaults.remote = launch.destination.resolve(
+            defaults.file.as_ref().unwrap_or(&Value::Null),
+            p,
+            launch.session_name.is_some(),
+        )?;
+        if defaults.remote.is_some() {
+            ensure!(
+                self.browser_preset.is_none(),
+                "choose either a default browser connection or a browser preset"
+            );
+            ensure!(
+                launch.allowed_origins.is_empty() && launch.blocked_origins.is_empty(),
+                "HTTP origin filtering requires a locally launched browser"
+            );
+        }
         if !p.is_null() {
             command::resolve_files(&std::env::current_dir()?, p)?;
         }
@@ -224,6 +235,7 @@ impl Options {
             )?);
         }
         if defaults.file.is_none()
+            && defaults.remote.is_none()
             && p.is_null()
             && defaults.scripts.is_empty()
             && !defaults.disable_webmcp
