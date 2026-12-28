@@ -28,7 +28,7 @@ async fn reply(peer: &mut Peer) -> Result<Value> {
     })
     .await?
 }
-async fn new_page(url: &str) -> Result<(Peer, String)> {
+async fn new_page(url: &str) -> Result<(Peer, String, String, String)> {
     let (mut peer, _) = connect_async(url).await?;
     send(
         &mut peer,
@@ -57,7 +57,76 @@ async fn new_page(url: &str) -> Result<(Peer, String)> {
         }
     };
     reply(&mut peer).await?;
-    Ok((peer, frame))
+    Ok((peer, browser, context, frame))
+}
+
+#[tokio::test]
+#[ignore = "needs an installed Chromium browser"]
+async fn uploads_are_complete_and_owned_by_one_context() -> Result<()> {
+    let mut owner = Browser::launch(Launch {
+        executable: std::env::var_os("CH_TEST_BROWSER").map(Into::into),
+        ..Default::default()
+    })
+    .await?;
+    let url = owner.bind_isolated(ServerOptions::default()).await?;
+    let ((mut first, browser, context, frame), (mut other, _, _, foreign)) =
+        tokio::try_join!(new_page(&url), new_page(&url))?;
+    send(&mut first, &browser, "newContext", json!({})).await?;
+    let sibling = reply(&mut first).await?["context"]["guid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Close the context containing the target frame last.
+    for ctx in [&sibling, &context] {
+        send(
+            &mut first,
+            ctx,
+            "createTempFiles",
+            json!({"items":[{"name":"one.bin"}]}),
+        )
+        .await?;
+        let streams = reply(&mut first).await?["writableStreams"].take();
+        let stream = streams[0]["guid"].as_str().unwrap();
+        let upload = json!({"selector":"input","streams":streams});
+        // Validation happens before selector resolution. Neither a
+        // stale capability nor a partial write should reach the page.
+        send(&mut first, &frame, "setInputFiles", upload.clone()).await?;
+        let error = reply(&mut first).await.unwrap_err().to_string();
+        assert!(
+            error.contains(if ctx == &context {
+                "not finished"
+            } else {
+                "another context"
+            }),
+            "{error}"
+        );
+        send(&mut other, &foreign, "setInputFiles", upload.clone()).await?;
+        assert!(
+            reply(&mut other)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unknown upload")
+        );
+        send(&mut first, stream, "write", json!({"binary":"AQID"})).await?;
+        reply(&mut first).await?;
+        send(&mut first, stream, "close", json!({})).await?;
+        reply(&mut first).await?;
+        send(&mut first, stream, "write", json!({"binary":"BA=="})).await?;
+        assert!(
+            reply(&mut first)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("upload closed")
+        );
+        send(&mut first, ctx, "close", json!({})).await?;
+        reply(&mut first).await?;
+        send(&mut first, stream, "close", json!({})).await?;
+        assert!(reply(&mut first).await.is_err());
+    }
+    drop((first, other));
+    owner.close().await
 }
 
 #[tokio::test]
@@ -69,7 +138,8 @@ async fn private_peers_never_publish_targets_to_siblings_or_host() -> Result<()>
     })
     .await?;
     let url = owner.bind_isolated(ServerOptions::default()).await?;
-    let ((mut first, a), (mut second, b)) = tokio::try_join!(new_page(&url), new_page(&url))?;
+    let ((mut first, _, _, a), (mut second, _, _, b)) =
+        tokio::try_join!(new_page(&url), new_page(&url))?;
     assert_eq!(owner.server_activity().unwrap().0, 2);
     assert_eq!(owner.tabs().len(), 1);
     let hidden = owner.wire.state(|s| {

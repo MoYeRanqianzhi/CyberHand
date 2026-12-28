@@ -4,7 +4,6 @@
 use super::{PlaywrightBrowser, commands::fields, plain, selector, serialized, state::State};
 use crate::browser::{actions::text, callbacks::run_id, route};
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::time::Duration;
 use uuid::Uuid;
@@ -60,40 +59,6 @@ impl State {
             json!({"id":object.id,"element":object.kind=="ElementHandle","type":kind,"preview":preview.strip_prefix("JSHandle:")}),
         )
     }
-}
-
-async fn files(p: &Value) -> Result<Value> {
-    let mut result = vec![];
-    let mut remaining = 10usize << 20;
-    for item in p["payloads"].as_array().into_iter().flatten() {
-        let bytes = text(item, "base64")?;
-        remaining = remaining
-            .checked_sub(STANDARD.decode(bytes)?.len())
-            .context("Playwright file payload too large")?;
-        result.push(json!({"name":text(item,"name")?,"mimeType":item["mimeType"].as_str().unwrap_or("application/octet-stream"),"buffer":bytes}));
-    }
-    // File paths arrive only after host authorization. Never send the
-    // path itself to a remote server, even for a loopback endpoint.
-    for path in p["files"].as_array().into_iter().flatten() {
-        use tokio::io::AsyncReadExt;
-        let path = std::path::Path::new(path.as_str().context("invalid upload path")?);
-        let input = tokio::fs::File::open(path).await?;
-        ensure!(input.metadata().await?.is_file(), "upload requires a file");
-        let mut bytes = Vec::new();
-        input
-            .take(remaining as u64 + 1)
-            .read_to_end(&mut bytes)
-            .await?;
-        remaining = remaining
-            .checked_sub(bytes.len())
-            .context("Playwright file payload too large")?;
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("invalid upload name")?;
-        result.push(json!({"name":name,"mimeType":crate::browser::file_content_type(path),"buffer":STANDARD.encode(bytes)}))
-    }
-    Ok(Value::Array(result))
 }
 
 impl PlaywrightBrowser {
@@ -297,11 +262,8 @@ impl PlaywrightBrowser {
                 "selectOption"
             }
             "drop" | "upload" => {
-                args["payloads"] = files(p).await?;
+                Box::pin(self.files(page, p, &mut args, limit)).await?;
                 if action == "drop" {
-                    if let Some(data) = p.get("data") {
-                        args["data"] = data.clone()
-                    };
                     "drop"
                 } else {
                     "setInputFiles"

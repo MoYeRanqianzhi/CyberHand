@@ -9,7 +9,64 @@ use serde_json::{Value, json};
 use std::{path::Path, time::UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 
+// Dropping the Rust operation must also detach its event listener in
+// a still-live document. The object group is released after this guard.
+struct DirectoryWait<'a, 'b>(&'a Page<'b>, String);
+impl Drop for DirectoryWait<'_, '_> {
+    fn drop(&mut self) {
+        self.0.browser.wire.release(
+            &self.0.session,
+            "Runtime.callFunctionOn",
+            json!({"objectId":self.1,"functionDeclaration":"function(){this.cancel()}"}),
+        );
+    }
+}
+
 impl Page<'_> {
+    // The browser recursively enumerates a webkitdirectory in the
+    // background. Acknowledgement of the protocol command alone does
+    // not mean that the element's FileList is ready for inspection.
+    pub(super) async fn upload_directory(&self, backend: &Value, paths: &[Value]) -> Result<()> {
+        let group = Group {
+            page: self,
+            name: uuid::Uuid::new_v4().to_string(),
+        };
+        let world = self.world(false).await?;
+        let node = self
+            .call(
+                "DOM.resolveNode",
+                json!({"backendNodeId":backend,
+            "executionContextId":world,"objectGroup":group.name}),
+            )
+            .await?;
+        let watcher=self.call("Runtime.callFunctionOn",json!({
+            "objectId":text(&node["object"],"objectId")?,"objectGroup":group.name,
+            "functionDeclaration":r#"function(){
+                if(!this.webkitdirectory)throw Error("File input does not accept a directory")
+                const controller=new AbortController()
+                const ready=new Promise(resolve=>{
+                    const done=()=>resolve(true)
+                    for(const type of ["input","cancel"])this.addEventListener(type,done,{signal:controller.signal})
+                    controller.signal.addEventListener("abort",()=>resolve(false),{once:true})
+                })
+                return {ready,cancel:()=>controller.abort()}
+            }"#
+        })).await?;
+        let wait = DirectoryWait(self, text(&watcher["result"], "objectId")?.into());
+        self.call(
+            "DOM.setFileInputFiles",
+            json!({"backendNodeId":backend,"files":paths}),
+        )
+        .await?;
+        let ready=self.call("Runtime.callFunctionOn",json!({"objectId":wait.1,
+            "functionDeclaration":"function(){return this.ready}","awaitPromise":true,"returnByValue":true})).await?;
+        ensure!(
+            super::value(ready)? == true,
+            "directory input was cancelled"
+        );
+        Ok(())
+    }
+
     pub(super) async fn remote_files(
         &self,
         world: i64,

@@ -235,25 +235,6 @@ fn locator_action(method: &str, p: &Value, out: &mut Value) -> Result<&'static s
             out["values"] = json!(values);
             "select"
         }
-        "setInputFiles" | "drop" => {
-            ensure!(
-                ["localPaths", "localDirectory", "directoryStream", "streams"]
-                    .iter()
-                    .all(|name| p.get(name).is_none()),
-                "a remote upload requires file payloads"
-            );
-            let mut files = vec![];
-            for file in p["payloads"].as_array().into_iter().flatten() {
-                files.push(json!({"name":text(file,"name")?,"mimeType":file["mimeType"].as_str().unwrap_or("application/octet-stream"),"base64":text(file,"buffer")?}))
-            }
-            out["payloads"] = json!(files);
-            if method == "drop" {
-                copy(p, out, "data");
-                "drop"
-            } else {
-                "upload"
-            }
-        }
         "dragAndDrop" => {
             selector::apply(out, text(p, "source")?, false)?;
             let mut target = json!({});
@@ -494,6 +475,11 @@ pub(super) fn prepare(
             out["arg"] = json!(["value", spec]);
             out["remote"] = json!(true);
             "handle-eval"
+        }
+        ("Frame" | "ElementHandle", "setInputFiles" | "drop") => {
+            peer.upload_args(object, method, p, &mut out)?;
+            copy(p, &mut out, "position");
+            if method == "drop" { "drop" } else { "upload" }
         }
         ("Frame" | "ElementHandle", _) => locator_action(method, p, &mut out)?,
         _ => bail!("unsupported {} method {method}", object.kind),

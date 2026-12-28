@@ -14,6 +14,7 @@ mod snapshot;
 mod socket;
 mod state;
 mod transport;
+mod upload;
 
 use super::{
     Browser, BrowserEvent, Engine, Frame, Locator, Tab, actions::text, observe::Query,

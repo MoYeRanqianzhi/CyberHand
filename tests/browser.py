@@ -417,6 +417,54 @@ def check_download_stream(cli, root, tab):
     print("Independent download streams, end of data, file publishing and deletion passed.")
 
 
+def check_upload_stream(cli,root,tab):
+    """No workspace or host path crosses the channel in either direction."""
+    work=root/("uploads-"+tab)
+    nested=work/"samples"/"nested"
+    nested.mkdir(parents=True)
+    (nested/"file.bin").write_bytes(b"second")
+    (work/"samples"/"file.bin").write_bytes(b"first")
+    (work/"empty.bin").write_bytes(b"")
+    large=work/"large.dat"
+    with large.open("wb") as dest:
+        dest.write(b"start")
+        dest.seek((11<<20)-3)
+        dest.write(b"end")
+    os.utime(large,(1700000000,1700000000))
+    code=r"""async page=>{
+        const ctx=await browser.newContext()
+        const p=await ctx.newPage()
+        await p.setContent('<input type=file multiple id=input><input type=file webkitdirectory id=dir><div>Zone</div>')
+        await p.locator("#input").setInputFiles(["large.dat","empty.bin"])
+        const first=await p.locator("#input").evaluate(async input=>{
+            const [large,empty]=input.files
+            return [large.name,large.size,large.lastModified,await large.slice(0,5).text(),
+                    await large.slice(-3).text(),empty.name,empty.size]
+        })
+        await p.locator("#dir").setInputFiles("samples")
+        const names=await p.locator("#dir").evaluate(async input=>
+            await Promise.all([...input.files].map(async f=>[f.webkitRelativePath,await f.text()])))
+        let blocked=0
+        try{await p.locator("#dir").setInputFiles("large.dat")}catch{blocked++}
+        try{await p.locator("#input").setInputFiles("samples")}catch{blocked++}
+        try{await p.locator("#dir").setInputFiles(["samples","empty.bin"])}catch{blocked++}
+        await p.evaluate(()=>{
+            document.ondragover=e=>e.preventDefault()
+            document.ondrop=e=>window.dropped=[e.dataTransfer.getData("text/plain"),e.dataTransfer.files[0]]
+        })
+        await p.locator("div").drop({files:"samples/file.bin",data:{"text/plain":"entry"}})
+        const drop=await p.evaluate(async()=>[dropped[0],dropped[1].name,await dropped[1].text()])
+        await ctx.close()
+        return [first,names,blocked,drop]
+    }"""
+    first,names,blocked,drop=cli("run-code",code,"--browser-root="+work.name)["result"]
+    assert first==["large.dat",11<<20,1700000000000,"start","end","empty.bin",0],first
+    assert sorted(names)==[["samples/file.bin","first"],["samples/nested/file.bin","second"]],names
+    assert blocked==3 and drop==["entry","file.bin","first"],(blocked,drop)
+    cli("tab-select",tab)
+    print("Large and empty uploads, directory hierarchy, timestamps, validation and file drops passed.")
+
+
 def check_file_events(cli, root, tab):
     """Use browser-side data transfers and preserve the chooser identity."""
     site=root/"drops"
@@ -4837,6 +4885,7 @@ def check_clients(cli,root,origin,config):
         check_workers(peer)
         check_socket_routes(peer)
         check_download_stream(peer,root,second["tab"])
+        check_upload_stream(peer,root,second["tab"])
         peer("close")
         run('await ENGINE.connect({preset:"remote",headers:{foo:"bar"}})',fail=True)
         run('await ENGINE.connect({preset:"remote",wsEndpoint:"ws://127.0.0.1:1/other"})',fail=True)
@@ -4909,6 +4958,7 @@ def check_clients(cli,root,origin,config):
                 check_workers(peer)
                 check_socket_routes(peer)
                 check_download_stream(peer,root,remote_page["tab"])
+                check_upload_stream(peer,root,remote_page["tab"])
                 peer("close")
             finally:
                 source.stdin.close()
@@ -5047,6 +5097,7 @@ def check(folder, binary, server, engine=None):
             check_workers(cli)
             check_socket_routes(cli)
             check_download_stream(cli, root, a["tab"])
+            check_upload_stream(cli, root, a["tab"])
             check_network(cli, origin, a["tab"])
             check_route_files(cli, root)
             check_har_replay(cli, origin, a["tab"], root)
@@ -5141,6 +5192,7 @@ def check(folder, binary, server, engine=None):
         check_scoped_locators(cli, a["tab"])
         check_file_events(cli, root, a["tab"])
         check_download_stream(cli, root, a["tab"])
+        check_upload_stream(cli, root, a["tab"])
         check_database_state(cli, a["tab"])
         check_browser_root(cli, root, a["tab"])
         assert cli("eval", "window.first")["result"] == [877, None]

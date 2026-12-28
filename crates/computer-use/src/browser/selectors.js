@@ -378,6 +378,8 @@ function (steps, operation, options, ...refs) {
     case "file-input": {
       const input=el.control??el
       if(input.localName!=="input"||input.type!=="file")throw Error("Expected a file input")
+      if(options.directory&&!input.webkitdirectory)throw Error("File input does not accept a directory")
+      if(!options.directory&&input.webkitdirectory)throw Error("Directory input requires a directory")
       if(options.count>1&&!input.multiple&&!input.webkitdirectory)
         throw Error("File input does not allow multiple files")
       return input

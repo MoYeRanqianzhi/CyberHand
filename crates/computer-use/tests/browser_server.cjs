@@ -479,6 +479,31 @@ async function downloads(context){
     await item.delete()
     await assert.rejects(item.createReadStream())
 }
+async function uploads(page){
+    const fs=require('node:fs/promises'),path=require('node:path')
+    const folder=path.join(process.env.CH_PEER_DIR,'files')
+    const first=path.join(folder,'one.bin')
+    const second=path.join(folder,'deep','one.bin')
+    await fs.mkdir(path.dirname(second),{recursive:true})
+    await fs.writeFile(first,Buffer.from([1,2,255]))
+    await fs.writeFile(second,Buffer.alloc(600000,7))
+    await fs.utimes(first,1700000000,1700000000)
+    await page.setContent('<input type=file multiple id=a><input type=file webkitdirectory id=d><div>Drop</div>')
+    await page.setInputFiles('#a',[first,second])
+    assert.deepEqual(await page.locator('#a').evaluate(async e=>{
+        const [a,b]=e.files
+        return [a.name,a.lastModified,Array.from(new Uint8Array(await a.arrayBuffer())),b.name,b.size]
+    }),['one.bin',1700000000000,[1,2,255],'one.bin',600000])
+    await page.setInputFiles('#d',folder)
+    const paths=await page.locator('#d').evaluate(e=>Array.from(e.files,f=>f.webkitRelativePath).sort())
+    assert.deepEqual(paths,['files/deep/one.bin','files/one.bin'])
+    await page.evaluate(()=>{
+        document.ondragover=e=>e.preventDefault()
+        document.ondrop=e=>window.received=[e.dataTransfer.getData('text/plain'),e.dataTransfer.files[0].size]
+    })
+    await page.locator('div').drop({files:second,data:{'text/plain':'example'}})
+    assert.deepEqual(await page.evaluate(()=>received),['example',600000])
+}
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -545,6 +570,7 @@ async function test(){
     assert.equal(await a.evaluate(()=>prompt('Hi')),'accepted')
     await network(a,b)
     await bindings(a,b)
+    await uploads(a)
     await left.addCookies([{name:'owner',value:'left',url:'https://example.test'}])
     assert.equal((await left.cookies())[0].value,'left')
     assert.deepEqual(await right.cookies(),[])

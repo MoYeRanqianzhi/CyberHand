@@ -41,6 +41,7 @@ enum Work {
         method: &'static str,
         params: Value,
     },
+    Writers(Vec<String>),
     Flush(oneshot::Sender<()>),
 }
 
@@ -52,6 +53,15 @@ pub(super) struct Release {
     action: Option<Work>,
 }
 impl Release {
+    pub fn writers(&mut self, mut ids: Vec<String>) {
+        ids.reverse();
+        self.action = Some(Work::Writers(ids));
+    }
+    pub fn writer_closed(&mut self) {
+        if let Some(Work::Writers(ids)) = &mut self.action {
+            ids.pop();
+        }
+    }
     pub fn arm(&mut self, id: String, kind: &'static str, method: &'static str, params: Value) {
         self.action = Some(Work::Release {
             id,
@@ -345,6 +355,16 @@ async fn drive(
                     Some(Work::Release{id,kind,method,params})=>{
                         let Ok(guid)=state.lock().unwrap().guid(&id,kind).map(String::from) else{continue};
                         json!({"id":Uuid::new_v4().simple().to_string(),"guid":guid,"method":method,"params":params,"metadata":{}})
+                    }
+                    Some(Work::Writers(ids))=>{
+                        timeout(Duration::from_secs(5),async{
+                            for id in ids{
+                                let Ok(guid)=state.lock().unwrap().guid(&id,"WritableStream").map(String::from) else{continue};
+                                stream.send(json!({"id":Uuid::new_v4().simple().to_string(),"guid":guid,"method":"close","params":{},"metadata":{}})).await?;
+                            }
+                            stream.flush().await
+                        }).await??;
+                        continue
                     }
                     Some(Work::Cancel{id,guid})=>{
                         if pending.remove(&id).is_none(){continue}

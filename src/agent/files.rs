@@ -294,6 +294,74 @@ pub(crate) fn browser_input(
     Ok((path, file))
 }
 
+/// A file input can retain its files after the script finishes. Snapshot
+/// every entry through the ordinary workspace checks before publishing
+/// the directory. The browser never walks a mutable workspace tree.
+pub(super) fn browser_upload(
+    root: &Path,
+    access: FileAccess,
+    name: &str,
+    parent: &Path,
+    directory: bool,
+    remaining: &mut u64,
+) -> Result<PathBuf> {
+    let root = workspace(root)?;
+    let source = resolve(&root, access, &[], name, false)?;
+    ensure!(
+        !parent.canonicalize()?.starts_with(&source),
+        "upload contains its own staging directory"
+    );
+    let target = parent.join(source.file_name().context("missing upload name")?);
+    ensure!(
+        !source.is_dir() || directory,
+        "pass one directory or individual files"
+    );
+    let mut work = vec![(source.clone(), target.clone(), 0)];
+    let mut entries = 0;
+    let mut count = 0;
+    while let Some((path, dest, depth)) = work.pop() {
+        let actual = resolve(
+            &root,
+            access,
+            &[],
+            path.to_str().context("invalid upload path")?,
+            false,
+        )?;
+        ensure!(
+            actual == path && actual.starts_with(&source),
+            "upload entry changed or links outside its directory"
+        );
+        let metadata = actual.symlink_metadata()?;
+        if metadata.is_dir() {
+            ensure!(depth < 64, "upload directory too deep");
+            fs::create_dir(&dest)?;
+            for item in fs::read_dir(&actual)? {
+                let item = item?;
+                entries += 1;
+                ensure!(entries <= 1024, "too many directory entries");
+                let kind = item.file_type()?;
+                ensure!(
+                    kind.is_file() || kind.is_dir(),
+                    "expected regular files and directories"
+                );
+                work.push((item.path(), dest.join(item.file_name()), depth + 1));
+            }
+        } else {
+            count += 1;
+            ensure!(count <= 256, "too many uploaded files");
+            let file = open_regular(&actual, access)?;
+            let modified = file.metadata()?.modified()?;
+            let mut out = fs::File::create_new(&dest)?;
+            let size = std::io::copy(&mut file.take(*remaining + 1), &mut out)?;
+            *remaining = remaining
+                .checked_sub(size)
+                .context("upload exceeds 64 MiB")?;
+            out.set_modified(modified)?;
+        }
+    }
+    Ok(target)
+}
+
 pub(super) fn browser_output(root: &Path, access: FileAccess, name: &str) -> Result<PathBuf> {
     destination(resolve(&workspace(root)?, access, &[], name, true)?)
 }
@@ -838,6 +906,45 @@ mod tests {
             assert_eq!(data["next_offset"], text.len());
         }
         assert_eq!(text, source);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_upload_checks_each_open_file_and_shares_the_byte_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("workspace");
+        let outside = dir.path().join("other");
+        fs::create_dir_all(root.join("files/deep"))?;
+        fs::write(&outside, "other")?;
+        fs::hard_link(&outside, root.join("files/deep/link"))?;
+        let snapshot = |name, mut remaining| {
+            let stage = tempfile::tempdir()?;
+            let path = browser_upload(
+                &root,
+                FileAccess::Workspace,
+                name,
+                stage.path(),
+                true,
+                &mut remaining,
+            )?;
+            Ok::<_, anyhow::Error>((stage, path, remaining))
+        };
+        assert!(snapshot("files", 100).is_err());
+        #[cfg(unix)]
+        {
+            fs::create_dir(root.join("links"))?;
+            std::os::unix::fs::symlink(&outside, root.join("links/file"))?;
+            assert!(snapshot("links", 100).is_err());
+        }
+        fs::create_dir_all(root.join("batch/sub"))?;
+        fs::write(root.join("batch/sub/name"), "first")?;
+        fs::write(root.join("batch/name"), "last")?;
+        assert!(snapshot("batch", 8).is_err());
+        let (_stage, path, remaining) = snapshot("batch", 9)?;
+        fs::write(root.join("batch/sub/name"), "changed")?;
+        assert_eq!(remaining, 0);
+        assert_eq!(fs::read(path.join("sub/name"))?, b"first");
+        assert_eq!(fs::read(path.join("name"))?, b"last");
         Ok(())
     }
 

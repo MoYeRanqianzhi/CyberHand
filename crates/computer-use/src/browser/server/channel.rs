@@ -41,6 +41,7 @@ pub(super) struct Channel {
     subscriptions: HashSet<(String, String)>,
     pub(super) requests: api::Store,
     pub(super) streams: super::artifact::Streams,
+    pub(super) uploads: HashMap<String, super::upload::Upload>,
     pub(super) traffic: network::Traffic,
     pub(super) socket_rules: HashMap<String, socket::Rule>,
     pub(super) cursor: u64,
@@ -76,6 +77,7 @@ impl Channel {
             subscriptions: HashSet::new(),
             requests: api::Store::default(),
             streams: Default::default(),
+            uploads: HashMap::new(),
             traffic: network::Traffic::default(),
             socket_rules: HashMap::new(),
             cursor,
@@ -225,6 +227,9 @@ impl Channel {
     }
     fn reply(&mut self, id: Value, result: Result<Value>) {
         self.outgoing.push(match result {
+            // A void write/close has no result field. The official
+            // WritableStream forwards a truthy value as a stream error.
+            Ok(Value::Null) => json!({"id":id}),
             Ok(value) => json!({"id":id,"result":value}),
             Err(error) => {
                 let message = format!("{error:#}");
@@ -276,6 +281,9 @@ impl Channel {
         self.socket_rules.remove(guid);
         if let Some(object) = self.objects.remove(guid) {
             match object.kind {
+                "WritableStream" => {
+                    self.uploads.remove(guid);
+                }
                 "Stream" => {
                     self.streams.remove(guid);
                 }
@@ -538,6 +546,8 @@ impl Channel {
             ("APIRequestContext", _) => return self.api_command(guid, &object, method, params),
             ("Artifact", _) => return self.artifact_command(&object, method),
             ("Stream", _) => return self.stream_command(guid, method, params),
+            ("BrowserContext", "createTempFiles") => self.temp_files(guid, scope, params)?,
+            ("WritableStream", _) => return self.writable(guid, method, params),
             ("Request" | "Response", _) => return self.network_command(&object, method),
             ("BindingCall", _) => return self.answer_binding(&object, method, params),
             ("Route", _) => return self.answer_route(&object, method, params),
@@ -678,6 +688,7 @@ impl Channel {
             return Ok(result);
         }
         Ok(match method {
+            "write" | "close" if object.kind == "WritableStream" => Value::Null,
             "read" if object.kind == "Stream" => result,
             "goto" | "reload" | "goBack" | "goForward" | "response" => {
                 self.navigation_response(scope, &result)?

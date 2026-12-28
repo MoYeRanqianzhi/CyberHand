@@ -16,6 +16,7 @@ mod socket;
 #[cfg(test)]
 mod tests;
 mod transport;
+mod upload;
 pub(super) use transport::Pipe;
 
 use super::{Browser, Launch};

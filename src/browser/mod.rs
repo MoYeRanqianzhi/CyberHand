@@ -769,11 +769,25 @@ impl Pool {
         } else {
             None
         };
-        if let Some(files) = upload {
+        // A native File can be read lazily by the page. Remote
+        // uploads instead read the entire snapshot into the peer's
+        // private storage during the command and need no local lease.
+        let mut upload = upload;
+        if matches!(entry.browser, Session::Native(_))
+            && let Some(files) = upload.take()
+        {
             ensure!(
                 entry.uploads.len() < 64,
                 "file transfer limit for this browser reached"
             );
+            #[cfg(windows)]
+            if entry
+                .browser
+                .native()
+                .is_ok_and(|b| b.engine() == Engine::WebKit)
+            {
+                stabilize_webkit_upload(&files)?;
+            }
             entry.uploads.push(files);
         }
         let mut stop = entry.registration.as_ref().map(|reg| reg.stopped.clone());
@@ -824,6 +838,34 @@ impl Pool {
         result["controller"] = json!(entry.label);
         Ok(result)
     }
+}
+
+// WinCairo can disagree with itself by a full second when validating
+// the modification time of a sliced Blob. Shift exact boundaries by
+// one millisecond on private snapshots only. Never touch user files.
+#[cfg(windows)]
+fn stabilize_webkit_upload(folder: &tempfile::TempDir) -> Result<()> {
+    let mut dirs = vec![folder.path().to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+                continue;
+            }
+            ensure!(kind.is_file(), "invalid upload entry");
+            let time = entry.metadata()?.modified()?;
+            if time
+                .duration_since(std::time::UNIX_EPOCH)
+                .is_ok_and(|t| t.subsec_nanos() == 0)
+            {
+                let file = std::fs::OpenOptions::new().write(true).open(entry.path())?;
+                file.set_modified(time + Duration::from_millis(1))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Instance {

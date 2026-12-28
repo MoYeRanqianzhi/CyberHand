@@ -281,6 +281,13 @@ impl Page<'_> {
                 .context("file payloads exceed 16 MiB of Base64")?;
         }
         let count = paths.len() + payloads.len();
+        let directory = paths
+            .iter()
+            .any(|p| std::path::Path::new(p.as_str().unwrap()).is_dir());
+        ensure!(
+            !directory || (!drop && paths.len() == 1),
+            "pass one directory or individual files"
+        );
         let (node, point) = if drop {
             ensure!(
                 p.get("data").is_none()
@@ -310,7 +317,7 @@ impl Page<'_> {
                 .query(
                     target,
                     "file-input",
-                    json!({"count":count,"timeout":p["timeout"]}),
+                    json!({"count":count,"directory":directory,"timeout":p["timeout"]}),
                 )
                 .await?;
             (input, Value::Null)
@@ -332,7 +339,9 @@ impl Page<'_> {
         // Clearing must also remove File objects created in the renderer.
         // A native empty path list can leave those objects untouched.
         let local = self.browser.is_local();
-        if !drop && !paths.is_empty() && local {
+        if directory && local {
+            Box::pin(self.upload_directory(backend, paths)).await?;
+        } else if !drop && !paths.is_empty() && local {
             self.call(
                 "DOM.setFileInputFiles",
                 json!({"backendNodeId":backend,"files":paths}),

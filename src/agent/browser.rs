@@ -248,17 +248,18 @@ pub(crate) fn prepare(
         ensure!(paths.len() <= 64, "upload at most 64 files per action");
         let folder = tempfile::tempdir()?;
         let mut remaining = 64 << 20;
+        let directory = action == "upload" && paths.len() == 1;
         for (index, path) in paths.iter_mut().enumerate() {
-            let (source, input) =
-                files::browser_input(root, access, path.as_str().context("expected file name")?)?;
             let dir = folder.path().join(index.to_string());
             fs::create_dir(&dir)?;
-            let dest = dir.join(source.file_name().context("missing file name")?);
-            let mut out = fs::File::create_new(&dest)?;
-            let count = std::io::copy(&mut input.take(remaining + 1), &mut out)?;
-            ensure!(count <= remaining, "upload exceeds 64 MiB");
-            remaining -= count;
-            *path = json!(dest);
+            *path = json!(files::browser_upload(
+                root,
+                access,
+                path.as_str().context("expected file name")?,
+                &dir,
+                directory,
+                &mut remaining
+            )?);
         }
         transfer = Some(folder);
     }
