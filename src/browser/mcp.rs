@@ -35,6 +35,9 @@ pub(crate) struct Options {
     /// Permit browser files only within this existing directory.
     #[arg(long, requires = "browser", value_name = "DIRECTORY")]
     browser_root: Option<PathBuf>,
+    /// Ignore MCP client workspace roots and use the host's directory.
+    #[arg(long, requires = "browser")]
+    ignore_roots: bool,
     /// Grant full host file access and file: navigation in locally launched browsers.
     #[arg(long, requires = "browser", conflicts_with = "browser_root")]
     allow_unrestricted_file_access: bool,
@@ -1164,6 +1167,7 @@ pub(crate) struct Gateway {
     home: PathBuf,
     root: Option<PathBuf>,
     files: FileAccess,
+    ignore_roots: bool,
     preset: Option<String>,
     device: Option<String>,
     mobile: bool,
@@ -1223,12 +1227,57 @@ impl Gateway {
             home,
             root,
             files,
+            ignore_roots: options.ignore_roots,
             preset: options.browser_preset,
             device: options.device,
             mobile: options.mobile,
             viewport: options.viewport_size,
         })
     }
+    pub fn requests_roots(&self) -> bool {
+        !self.ignore_roots && self.root.is_some()
+    }
+
+    // The first usable client root is a working directory, never a
+    // source of permissions. Resolve it once per connection. A peer's
+    // directory cannot move an upload, script or capture outside the
+    // host grant, nor redirect a host-supplied init module or output dir.
+    pub fn select_root(&mut self, roots: &Value) {
+        let Some(host) = self.root.as_deref() else {
+            return;
+        };
+        let Some(entries) = roots.as_array() else {
+            return;
+        };
+        let candidate = entries.iter().take(64).find_map(|entry| {
+            let url = reqwest::Url::parse(entry["uri"].as_str()?).ok()?;
+            if url.scheme() != "file" || url.host().is_some() {
+                return None;
+            }
+            let dir = url.to_file_path().ok()?;
+            // A UNC path can point at a network share even when its
+            // URL had an empty authority. Reject it before querying disk.
+            #[cfg(windows)]
+            if !matches!(dir.components().next(), Some(std::path::Component::Prefix(p))
+                if matches!(p.kind(), std::path::Prefix::Disk(_)))
+            {
+                return None;
+            }
+            if !dir.is_absolute() || dir.parent().is_none() {
+                return None;
+            }
+            let dir = dir.canonicalize().ok()?;
+            if self.files == FileAccess::Workspace && !dir.starts_with(host) {
+                return None;
+            }
+            dir.is_dir().then_some(dir)
+        });
+        if let Some(root) = candidate {
+            self.output = Rc::new(self.output.for_root(&root));
+            self.root = Some(root);
+        }
+    }
+
     // Only a host-selected shared default slot can span connections.
     // All other names, input IDs and file ledgers are transport-local.
     pub fn peer(&self) -> Self {

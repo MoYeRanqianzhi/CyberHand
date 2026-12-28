@@ -23,6 +23,39 @@ def mcp_environment(root, registry):
     return dict(clean,PATH="",CYBERHAND_HOME=str(root),PWTEST_SERVER_REGISTRY=str(root/registry))
 
 
+def check_streamed_roots(connection,server,token,root):
+    """The tool and roots response use different HTTP connections."""
+    folder=root/"workspace"/"request"
+    folder.mkdir()
+    headers={"Content-Type":"application/json","Mcp-Session-Id":token,
+             "Accept":"application/json, text/event-stream"}
+    connection.request("POST",server.path,json.dumps({
+        "id":5,"jsonrpc":"2.0","method":"tools/call","params":{"name":"browser_evaluate",
+            "arguments":{"function":"()=>42","filename":"answer.txt"},"_meta":{"threadId":"same"}}}),headers)
+    reply=connection.getresponse()
+    assert reply.getheader("Content-Type")=="text/event-stream"
+    def event():
+        assert reply.readline().strip()==b"event: message"
+        body=json.loads(reply.readline().removeprefix(b"data: "))
+        assert not reply.readline().strip()
+        return body
+    request=event()
+    assert request["method"]=="roots/list"
+    other=http.client.HTTPConnection(server.hostname,server.port,timeout=8)
+    try:
+        other.request("POST",server.path,json.dumps({"jsonrpc":"2.0","id":request["id"],
+            "result":{"roots":[{"uri":folder.as_uri()}]}}),headers)
+        ack=other.getresponse()
+        assert ack.status==202
+        ack.read()
+    finally:
+        other.close()
+    result=event()
+    assert result["id"]==5 and not result["result"]["isError"],result
+    assert (folder/"answer.txt").read_text().strip()=="42"
+    assert not reply.read()
+
+
 def check_shared_http(connection,server,post,first,root,origin):
     """Two HTTP clients share pages, while their selections stay independent."""
     def join():
@@ -87,14 +120,16 @@ def check_http(binary, root, origin):
         "sharedBrowserContext":True,"browser":{"bind":True,"launchOptions":{
             "executablePath":os.environ["CH_TEST_BROWSER"]}}}))
     env=mcp_environment(root,"http-discovery")
-    with subprocess.Popen([binary,"mcp","--browser","--config",str(config)],
+    with subprocess.Popen([binary,"mcp","--browser","--config",str(config),"--browser-root","workspace"],
                           stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,cwd=root) as process:
         server=urlsplit(json.loads(process.stdout.readline())["url"])
         connection=http.client.HTTPConnection(server.hostname,server.port,timeout=8)
-        def post(host, origin=None, *, session=None, ready=False):
+        def post(host, origin=None, *, session=None, ready=False, roots=False):
             fields={"Host":host,"Content-Type":"application/json"}
             message=dict(id=1,jsonrpc="2.0",method="initialize",
                          params=dict(protocolVersion="2025-11-25",clientInfo=dict(name="fixture")))
+            if roots:
+                message["params"]["capabilities"]={"roots":{}}
             if session:
                 fields["Mcp-Session-Id"]=session
                 if ready:
@@ -110,7 +145,7 @@ def check_http(binary, root, origin):
             assert post("other.test")[0]==403
             assert post("preview.test:8444")[0]==403
             assert post("preview.test:8443","http://other.test")[0]==403
-            status,session,_=post("PREVIEW.TEST:8443","http://preview.test:8443")
+            status,session,_=post("PREVIEW.TEST:8443","http://preview.test:8443",roots=True)
             assert status==200 and session
             assert post("preview.test:8443",session=session,ready=True)[0]==202
             status,_,body=post("preview.test:8443",session=session)
@@ -118,6 +153,7 @@ def check_http(binary, root, origin):
             names={t["name"] for t in json.loads(body)["result"]["tools"]}
             assert "browser_snapshot" in names and not {"browser_route","screenshot"} & names
             assert post("localhost:"+str(server.port))[0]==200
+            check_streamed_roots(connection,server,session,root)
             check_shared_http(connection,server,post,session,root,origin)
         finally:
             connection.close()
@@ -287,6 +323,7 @@ def exercise(binary, root, origin, *options, testing=False, environment=None):
             return json.loads(result["content"][0]["text"])
 
         send("initialize", dict(clientInfo=dict(name="local-host"),
+                                capabilities={"roots":{}} if "client-root" in options else {},
                                 protocolVersion="2025-11-25"), 1)
         assert "result" in read(1)
         send("notifications/initialized", {})
@@ -379,6 +416,27 @@ def exercise(binary, root, origin, *options, testing=False, environment=None):
             log=next((root/"form-output").glob("session-*/session.md")).read_text(encoding="utf8")
             assert "<secret>ALIAS</secret>" in log and "Alex Example" not in log and "demo-value" not in log
             print("MCP local form aliases, code, files, errors and session log masking passed.")
+            return
+        if "client-root" in options:
+            folder=root/"workspace"
+            send("tools/call",{"name":"browser_evaluate","arguments":{
+                "function":"()=>17","filename":"sample.txt"},"_meta":{"threadId":"a"}},7)
+            if "--ignore-roots" not in options:
+                query=json.loads(process.stdout.readline())
+                assert query["method"]=="roots/list"
+                send("ping",{},9)
+                assert read(9)["result"]=={}
+                folder=folder/"client path"
+                response={"jsonrpc":"2.0","id":query["id"],"result":{"roots":[
+                    {"uri":root.as_uri()},{"uri":folder.as_uri()}]}}
+                process.stdin.write(json.dumps(response).encode()+b"\n")
+                process.stdin.flush()
+            result=read(7)["result"]
+            assert not result["isError"],result
+            assert (folder/"sample.txt").read_text().strip()=="17"
+            browser("take_screenshot",filename=str(root/"outside.png"),fail=True)
+            browser("close")
+            print("Scoped MCP client workspace passed.",folder.name)
             return
         if "files.js" in options:
             full="--allow-unrestricted-file-access" in options
@@ -1265,10 +1323,14 @@ if __name__ == "__main__":
                              "INIT_SCRIPT":"ready.js","VIEWPORT_SIZE":"600x440","USER_AGENT":"Scoped host",
                              "CODEGEN":"python","SNAPSHOT_BOXES":"false","WEBMCP":"0","CAPS":"core"
                          })
+                args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
                 check_http(executable,root,url)
+                (root/"workspace"/"client path").mkdir()
+                for extra in [[],["--ignore-roots"]]:
+                    exercise(executable,root,url,*args,"--session-name","client-root",
+                             "--browser-root","workspace",*extra)
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)
-                args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
                 (root/"samples.env").write_text("# local fixture\nDISPLAY='Alex Example+'\n")
                 (root/"forms.json").write_text(json.dumps({
                     "browser":{"launchOptions":{"executablePath":os.environ["CH_TEST_BROWSER"]}},

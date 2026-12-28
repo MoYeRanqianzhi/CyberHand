@@ -28,7 +28,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot},
+    sync::mpsc,
     time::timeout,
 };
 use uuid::Uuid;
@@ -210,6 +210,10 @@ impl Listener {
             "event: endpoint\ndata: {}sse?sessionId={id}\n\n",
             self.prefix
         ));
+        Ok(Self::event_stream(first, rx))
+    }
+
+    fn event_stream(first: Bytes, rx: mpsc::Receiver<Value>) -> Reply {
         let frames = stream::unfold((Some(first), rx), |(first, mut rx)| async move {
             let bytes = match first {
                 Some(data) => data,
@@ -217,11 +221,11 @@ impl Listener {
             };
             Some((Ok::<_, Infallible>(Frame::data(bytes)), (None, rx)))
         });
-        Ok(reply(
+        reply(
             StatusCode::OK,
             "text/event-stream",
             StreamBody::new(frames).boxed_unsync(),
-        ))
+        )
     }
 
     async fn request(&self, request: Request<Incoming>, stop: &Cell<bool>) -> Result<Reply> {
@@ -292,6 +296,12 @@ impl Listener {
         if !mime.eq_ignore_ascii_case("application/json") {
             return Ok(empty(StatusCode::UNSUPPORTED_MEDIA_TYPE));
         }
+        let accepts_stream = headers
+            .get_all(header::ACCEPT)
+            .iter()
+            .filter_map(|h| h.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
         let raw = timeout(
             Duration::from_secs(10),
             Limited::new(request.into_body(), MAX_REQUEST).collect(),
@@ -315,11 +325,13 @@ impl Listener {
         };
         // A notification drops its response channel immediately. Cancelled
         // calls also have no JSON-RPC reply, but the POST still completes.
-        let (tx, rx) = oneshot::channel();
+        // A tool response may consist of one roots request followed by
+        // the final answer. Ordinary requests still receive plain JSON.
+        let (tx, mut rx) = mpsc::channel(2);
         let output = if let Some(events) = &peer.events {
             Output::Events(events.clone())
         } else {
-            Output::Response(tx)
+            Output::Response(tx, accepts_stream)
         };
         if peer.input.try_send((data, output)).is_err() {
             return Ok(empty(StatusCode::TOO_MANY_REQUESTS));
@@ -327,9 +339,13 @@ impl Listener {
         if sse {
             return Ok(empty(StatusCode::ACCEPTED));
         }
-        let Ok(message) = rx.await else {
+        let Some(message) = rx.recv().await else {
             return Ok(empty(StatusCode::ACCEPTED));
         };
+        if message.get("method").is_some() {
+            let first = Bytes::from(format!("event: message\ndata: {message}\n\n"));
+            return Ok(Self::event_stream(first, rx));
+        }
         let bytes = Bytes::from(serde_json::to_vec(&message)?);
         let mut out = reply(
             StatusCode::OK,

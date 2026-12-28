@@ -170,7 +170,7 @@ impl Transport {
 // callers can complete out of order without routing by a peer-chosen ID.
 enum Output {
     Stdio,
-    Response(tokio::sync::oneshot::Sender<Value>),
+    Response(tokio::sync::mpsc::Sender<Value>, bool),
     Events(tokio::sync::mpsc::Sender<Value>),
 }
 
@@ -184,8 +184,8 @@ impl Output {
                 out.write_all(b"\n")?;
                 out.flush()?;
             }
-            Self::Response(tx) => {
-                let _ = tx.send(message);
+            Self::Response(tx, _) => {
+                let _ = tx.try_send(message);
             }
             Self::Events(tx) => tx
                 .try_send(message)
@@ -193,6 +193,25 @@ impl Output {
         }
         Ok(())
     }
+    // Streamable HTTP can carry a server request on the tool's response
+    // stream only when the client accepts SSE. JSON-only callers get the
+    // ordinary host workspace with no extra round trip.
+    fn roots(&self) -> Result<Roots> {
+        let id = json!(uuid::Uuid::new_v4().to_string());
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"roots/list","params":{}});
+        match self {
+            Self::Response(_, false) => return Ok(Roots::Off),
+            Self::Response(tx, true) | Self::Events(tx) => tx
+                .try_send(request)
+                .map_err(|_| anyhow::anyhow!("MCP response stream closed or full"))?,
+            Self::Stdio => Self::Stdio.send(request)?,
+        }
+        Ok(Roots::Pending {
+            id,
+            until: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        })
+    }
+
     fn error(self, id: Value, code: i32, message: &str) -> Result<()> {
         self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
     }
@@ -340,8 +359,24 @@ fn work(
     Ok(Work::Desktop(Box::new(request(client, params, no_cursor)?)))
 }
 
+// A single roots exchange gates the first stateful browser call. The
+// dispatcher remains live for cancellation, ping and unrelated work.
+// Ignore late responses so an active script's directory cannot change.
+#[derive(Default)]
+enum Roots {
+    #[default]
+    Off,
+    Offered,
+    Pending {
+        id: Value,
+        until: tokio::time::Instant,
+    },
+    Received(Value),
+}
+
 #[derive(Default)]
 struct Server {
+    roots: Roots,
     no_cursor: bool,
     browser: Option<String>,
     testing: bool,
@@ -360,6 +395,25 @@ impl Server {
         let Ok(mut message) = serde_json::from_slice::<Value>(line) else {
             return output.error(Value::Null, -32700, "Invalid JSON");
         };
+        if message["jsonrpc"] == "2.0"
+            && message.get("method").is_none()
+            && message.get("id").is_some()
+            && (message.get("result").is_some() || message.get("error").is_some())
+        {
+            if let Roots::Pending { id, .. } = &self.roots
+                && message["id"] == *id
+            {
+                self.roots = if message.get("error").is_none() {
+                    message
+                        .pointer_mut("/result/roots")
+                        .map(|value| Roots::Received(value.take()))
+                        .unwrap_or_default()
+                } else {
+                    Roots::Off
+                };
+            }
+            return Ok(());
+        }
         if message["jsonrpc"] != "2.0" || !message["method"].is_string() {
             return output.error(Value::Null, -32600, "Invalid JSON-RPC request");
         }
@@ -415,6 +469,9 @@ impl Server {
             } else {
                 CURRENT
             };
+            if !params["capabilities"]["roots"].is_object() {
+                self.roots = Roots::Off;
+            }
             self.client = Some(client.into());
             return output.reply(
                 id,
@@ -505,6 +562,12 @@ impl Server {
                     self.testing,
                 ) {
                     Ok(request) => {
+                        if !stateless
+                            && matches!(request, Work::Browser { .. })
+                            && matches!(self.roots, Roots::Offered)
+                        {
+                            self.roots = output.roots()?;
+                        }
                         self.queue.push_back(Call {
                             id,
                             stateless,
@@ -602,7 +665,13 @@ async fn drive(
     gateway: &web::Gateway,
     tests: Option<&tests_mcp::Service>,
 ) -> Result<()> {
+    let mut peer = gateway.clone();
     let mut server = Server {
+        roots: if browser && gateway.requests_roots() {
+            Roots::Offered
+        } else {
+            Roots::Off
+        },
         no_cursor,
         browser: (browser || tests.is_some()).then(|| uuid::Uuid::new_v4().to_string()),
         testing: tests.is_some(),
@@ -613,7 +682,19 @@ async fn drive(
     let mut active = Vec::<Active>::new();
     let mut futures = FuturesUnordered::new();
     loop {
+        if let Roots::Received(roots) = &server.roots {
+            peer.select_root(roots);
+            server.roots = Roots::Off;
+        }
+        let deadline = match server.roots {
+            Roots::Pending { until, .. } => Some(until),
+            _ => None,
+        };
         while let Some(index) = server.queue.iter().position(|call| {
+            if deadline.is_some() && !call.stateless && matches!(call.request, Work::Browser { .. })
+            {
+                return false;
+            }
             call.request.debugger()
                 || !active
                     .iter()
@@ -625,7 +706,13 @@ async fn drive(
                 cancel: call.cancel.clone(),
                 owner: call.request.owner().cloned(),
             });
-            futures.push(Box::pin(execute(call, computer.as_ref(), gateway, tests)));
+            let selected = if call.stateless { gateway } else { &peer };
+            futures.push(Box::pin(execute(
+                call,
+                computer.as_ref(),
+                selected.clone(),
+                tests,
+            )));
         }
         tokio::select! {
             line = input.read(active.is_empty()) => {
@@ -650,6 +737,9 @@ async fn drive(
                 }
                 if browser && current.owner.is_some() { gateway.reap().await; }
             }
+            _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                server.roots = Roots::Off;
+            }
             _ = gateway.expire(), if browser => gateway.reap().await,
         }
     }
@@ -658,7 +748,7 @@ async fn drive(
 async fn execute(
     call: Call,
     computer: Option<&Computer>,
-    gateway: &web::Gateway,
+    gateway: web::Gateway,
     tests: Option<&tests_mcp::Service>,
 ) -> (Value, Value, Output) {
     let mut answer = match call.request {
@@ -674,7 +764,6 @@ async fn execute(
         Work::Browser { owner, name, args } => {
             // The browser pool is shared. Cancellation only consumes
             // the identity assigned to this invocation's interpreter.
-            let gateway = gateway.clone();
             let result = tokio::select! {
                 biased;
                 _ = call.cancel.cancelled() => None,

@@ -163,6 +163,7 @@ impl Options {
             let base = std::path::absolute(path)?;
             let base = base.parent().context("expected a configuration file")?;
             self.settings.configure(&file)?;
+            self.ignore_roots |= setting::<bool>(&file, "/ignoreRoots")?.unwrap_or(false);
             self.allow_unrestricted_file_access |=
                 setting::<bool>(&file, "/allowUnrestrictedFileAccess")?.unwrap_or(false)
                     && self.browser_root.is_none();

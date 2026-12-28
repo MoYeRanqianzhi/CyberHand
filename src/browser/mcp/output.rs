@@ -185,6 +185,15 @@ impl Output {
         }
     }
 
+    // Only the base for displaying relative paths comes from a client.
+    // Automatic writes always use the directory selected by the host.
+    pub(super) fn for_root(&self, root: &Path) -> Self {
+        Self {
+            relative: self.relative.as_ref().map(|_| root.to_owned()),
+            ..self.peer()
+        }
+    }
+
     fn ledger(&self, owner: &Controller) -> Result<Arc<Mutex<Ledger>>> {
         let mut entries = self.ledgers.lock().unwrap();
         ensure!(

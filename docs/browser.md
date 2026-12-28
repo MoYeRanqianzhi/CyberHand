@@ -1550,6 +1550,8 @@ ch mcp --browser --browser-root ./workspace --output-dir ./workspace/output --fi
 
 服务默认不开放本地文件传输。`--browser-root` 必须指向已存在的目录，用于上传、读取脚本和保存文件。`browser_run_code_unsafe` 使用内置解释器，授权它就意味着允许脚本操作真实网页。
 
+已开放文件访问且客户端声明支持工作区时，服务在首次浏览器调用期间发送一次 `roots/list`。使用第一个符合授权范围的本地目录作为该连接的工作区，其他连接不受影响。工作区模式下所有文件操作限定在选中的目录内。未收到可用目录、等待超过 5 秒或 HTTP 客户端只接受 JSON 响应时，保留宿主目录。用 `--ignore-roots` 或 `ignoreRoots: true` 跳过协商。客户端不能通过工作区设置开启文件访问或改动初始化模块和自动输出的位置。
+
 只有当客户端和脚本都可信时，才可用 `--allow-unrestricted-file-access` 或配置项 `allowUnrestrictedFileAccess` 允许读取工作区外的文件、创建输出文件并在本地启动的浏览器内打开 `file:` 地址。相对路径默认从服务的工作目录解析。显式指定 `--browser-root` 时忽略环境和文件中的全盘授权，命令行不能同时给出两项。
 
 单独使用 CLI 时，可以在 `ch browser open` 加 `--allow-file-navigation` 打开本机文件页面。Rust 应用使用 `Launch::allow_file_navigation`。该授权仅用于本次启动的浏览器，不改变脚本上传或保存文件的范围。外接、远程浏览器不接受这项授权。
