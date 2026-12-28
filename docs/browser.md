@@ -298,7 +298,7 @@ try {
 
 ### 连接 Playwright 服务器
 
-宿主在 `browser.jsonc` 的 `presets` 下配置命名预设，例如给 `lab` 设置 `browserName`、`wsEndpoint` 和 `contextOptions`。需要握手请求头时在同一预设使用 `wsHeaders`。每个新建的上下文独立应用这些默认设置。借用已打开的上下文会保留其原有设置和页面。
+宿主在 `browser.jsonc` 的 `presets` 下配置命名预设，例如给 `lab` 设置 `browserName`、`wsEndpoint` 和 `contextOptions`。需要握手请求头时在同一预设使用 `wsHeaders`。每个新建的上下文独立应用这些默认设置。可以直接用 `tab-new URL --isolated-context=review` 创建首个页面，之后在同一连接中再次指定这个名称会复用该上下文。借用已打开的上下文会保留其原有设置和页面。
 
 ```sh
 ch browser -s guest connect --preset=lab
@@ -725,7 +725,9 @@ Harness 的浏览器在浮窗里管理。用 `/tasks` 选择「审阅」，或�
 
 ### 录制和回放
 
-在需要演示的标签上执行 `recording-start`，操作页面后用 `recording-read` 检查步骤。用 `recording-stop` 获取页面函数，或指定一个新文件保存。录制会忽略网页合成的点击，浏览器接收的自动化输入也会被录入。脚本中的 `page.recording.start()`、`read()`、`stop()` 也使用这一机制，脚本启动的录制最迟在该次运行结束时释放。
+在需要演示的标签上执行 `recording-start`，操作页面后用 `recording-read` 检查步骤。用 `recording-stop` 获取页面函数，或指定一个新文件保存。录制会忽略网页合成的点击，浏览器接收的自动化输入也会被录入。脚本中的 `page.recording.start()`、`read()`、`stop()` 也使用这一机制，脚本启动的录制只允许本次运行读取或停止，退出时自动释放。命令行启动的录制可以跨命令使用，脚本中的操作会被录入，但脚本不能结束这次录制。
+
+连接远程 Playwright 服务端后，同一上下文中的多个标签可以分别开始和结束录制。最后一个标签停止时才会解除上下文订阅。回放函数由 Rust 根据结构化动作和定位器生成，忽略服务端附带的代码。对端没有明确标记为非敏感的填充值都需要在回放时传入，包括官方服务端录制的普通文本。遇到无法转换的操作时，只保留此前的步骤，并返回 `truncated: true`。
 
 连接 CyberHand 服务端的 Playwright 客户端可通过 `BrowserContext` 的 `startRecording` 和 `stopRecording` 通道订阅整个上下文。`recorderEvent` 区分新增动作、更新动作和弹窗、下载、对话框信号。每次订阅单独合并连续输入和双击，包含随后新开的页面，停止或断开一个订阅不影响其他订阅。敏感输入和本地文件用 `inputs` 占位，录制事件不会附带这些值。
 

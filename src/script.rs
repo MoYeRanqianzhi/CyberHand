@@ -259,6 +259,8 @@ impl Budget {
                                 | "socket-answer"
                                 | "socket-action"
                                 | "recording-start"
+                                | "recording-read"
+                                | "recording-stop"
                                 | "pick-locator"
                                 | "cancel-pick-locator"
                                 | "coverage-start"

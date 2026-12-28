@@ -9,6 +9,7 @@ mod commands;
 mod input;
 mod network;
 mod operations;
+mod recorder;
 mod recording;
 mod routing;
 mod screencast;
@@ -308,7 +309,18 @@ impl PlaywrightBrowser {
         self.refresh_selection();
         self.finish_movies(Some(&id), None).await
     }
+    /// An explicit new name requests a private context, just as on
+    /// native connections. Omission can only address a published default
+    /// context and never falls back to a different controller's tab.
     pub async fn new_page(&mut self, context: Option<&str>) -> Result<String> {
+        self.open_page(context, &Value::Null).await
+    }
+    async fn open_page(&mut self, context: Option<&str>, options: &Value) -> Result<String> {
+        if let Some(name) = context.filter(|name| !name.is_empty())
+            && !self.contexts.contains_key(name)
+        {
+            self.configured_context(name, options).await?;
+        }
         let guid = self.context(context.unwrap_or_default())?;
         let result = self.rpc.call(&guid, "newPage", json!({}), DEFAULT).await?;
         let id = self.rpc.state(|s| -> Result<_> {

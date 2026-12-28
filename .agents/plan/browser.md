@@ -33,6 +33,8 @@ Linux 隔离 Xvfb 上的 Release CLI、MCP、审阅、`tests/harness.py` 已通�
 
 `ffd02b2` 至 `0a24164` 反向接入官方服务端和 CyberHand 服务端，使用 `crates/computer-use/tests/browser_client.rs`。Windows 三引擎验证了独立上下文、输入取消、真实 HTTP 响应和事件顺序、嵌套框架、句柄、快照差异和跨页面失效。脚本和 CLI 入口的实测见 `tests/browser.py` 中的 `check_clients`，Harness 的双宿主停止隔离在 `src/browser/host.rs`。命名预设的 `wsEndpoint`、`wsHeaders` 只能由宿主授权。同次运行发布的临时地址还需校验所属控制者和运行 ID。
 
+Windows 三引擎已经验证了 Playwright 通道服务端的录制、单步调试和连接隔离，双向 Chromium CDP、性能追踪和 JS/CSS 覆盖率也已接入。客户端按上下文订阅输入，按标签和运行管理录制，远程首次创建命名上下文继承预设。官方服务端不提供填充值敏感标志，回放须传入所有未标记的文本。见 `tests/browser.py` 的 `check_channel_inputs` 和 `crates/computer-use/tests/browser_server.rs`。
+
 ## 后续核验
 
-逐项比对固定版本的脚本、CLI、MCP 和测试契约。优先验证反向连接的人工接管、输入释放、回调、路由、下载、录制、追踪、断言和 API 请求。继续核对 HTTP 客户端、WebKit 接入、Trace Viewer 内容、HAR 分段和测试运行器。工具数量不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
+逐项比对固定版本的脚本、CLI、MCP 和测试契约。反向连接的回调、路由、下载、录制、追踪、断言和 API 请求已有互通测试。继续核对人工接管、输入释放、录制器界面、控制台 API 和调试器远端事件。继续核对 HTTP 客户端、WebKit 接入、Trace Viewer 内容、HAR 分段和测试运行器。工具数量不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。

@@ -185,6 +185,25 @@ impl State {
 }
 
 impl PlaywrightBrowser {
+    // Context creation is also implicit on the first tab opened
+    // under a new name. Keep viewport, storage and local video output
+    // identical regardless of which command opens the context.
+    pub(super) async fn configured_context(
+        &mut self,
+        name: &str,
+        options: &Value,
+    ) -> Result<String> {
+        let id = self.create_context(name, context_options(options)?).await?;
+        if let Err(error) = self
+            .video_directory(&id, &options["recordVideo"]["dir"])
+            .await
+        {
+            let _ = self.close_context(name).await;
+            return Err(error);
+        }
+        Ok(id)
+    }
+
     /// Return the connection-local name for the context containing a tab.
     pub fn context_name(&self, tab: &str) -> Option<&str> {
         let ctx = self.page(Some(tab)).ok()?.info().ok()?.context;
@@ -337,6 +356,9 @@ impl PlaywrightBrowser {
             "realms" => self.rpc.state(|s| s.realms(&tab))?,
             "webmcp-list" | "webmcp-call" => Box::pin(self.webmcp(&tab, action, &p, limit)).await?,
             "har-save" => Box::pin(self.save_har(&tab, &p, limit)).await?,
+            "recording-start" | "recording-read" | "recording-stop" => {
+                Box::pin(self.input_recording(&tab, action, &p, limit)).await?
+            }
             "coverage-start" | "coverage-stop" => {
                 Box::pin(self.coverage(&tab, action, &p, limit)).await?
             }
@@ -374,17 +396,7 @@ impl PlaywrightBrowser {
             "event-cursor" | "events" | "wait-for-event" => self.events(&tab, action, &p).await?,
             "context-new" => {
                 let name = text(&p, "name")?;
-                let id = self
-                    .create_context(name, context_options(&p["options"])?)
-                    .await?;
-                if let Err(error) = self
-                    .video_directory(&id, &p["options"]["recordVideo"]["dir"])
-                    .await
-                {
-                    let _ = self.close_context(name).await;
-                    return Err(error);
-                }
-                json!(id)
+                json!(self.configured_context(name, &p["options"]).await?)
             }
             "context-close" => {
                 self.close_context(text(&p, "name")?).await?;
@@ -392,7 +404,7 @@ impl PlaywrightBrowser {
                 Value::Null
             }
             "tab-new" => {
-                tab = self.new_page(p["context"].as_str()).await?;
+                tab = self.open_page(p["context"].as_str(), &p["options"]).await?;
                 if let Some(url) = p["url"].as_str()
                     && let Err(e) = self.page(Some(&tab))?.goto(url).await
                 {

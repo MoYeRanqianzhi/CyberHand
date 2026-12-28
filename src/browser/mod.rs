@@ -919,6 +919,9 @@ impl Instance {
                 let profile = self.contexts.get(&name).unwrap_or(&self.profile);
                 profile.resolve_url(&mut p)?;
                 if matches!(self.browser, Session::Playwright(_)) {
+                    // A previously unseen explicit name creates an isolated
+                    // context. Pass the same validated preset as context-new.
+                    p["options"] = profile.context_options();
                     return Box::pin(self.browser.execute(p)).await;
                 }
                 let url = p.as_object_mut().unwrap().remove("url");

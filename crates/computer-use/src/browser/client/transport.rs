@@ -40,9 +40,9 @@ impl Allocation {
         let Ok(parent) = state.guid(&self.owner, self.kind) else {
             return;
         };
-        if self.dispose == "stopTracing" {
+        if matches!(self.dispose, "stopTracing" | "stopRecording") {
             self.cleanup
-                .arm(self.owner.clone(), "Browser", "stopTracing", json!({}));
+                .arm(self.owner.clone(), self.kind, self.dispose, json!({}));
         } else if self.dispose == "delete" {
             if let Ok(artifact) = state.target(response, "artifact", "Artifact")
                 && artifact.parent == parent
@@ -371,6 +371,7 @@ impl Rpc {
                 "registerLocatorHandler" => Some(("Page", "unregisterLocatorHandler")),
                 "newCDPSession" => Some(("BrowserContext", "detach")),
                 "newBrowserCDPSession" => Some(("Browser", "detach")),
+                "startRecording" => Some(("BrowserContext", "stopRecording")),
                 "startTracing" => Some(("Browser", "stopTracing")),
                 "stopTracing" => Some(("Browser", "delete")),
                 _ => None,
@@ -690,6 +691,57 @@ mod tests {
             }
         }
         rpc.close().await;
+        Ok(())
+    }
+
+    // The protocol assigns no recorder handle. A successful start
+    // arriving after cancellation still owns a context subscription,
+    // but a reused GUID must never stop the new context's subscription.
+    #[tokio::test]
+    async fn cancelled_input_recording_stops_only_its_original_context() -> Result<()> {
+        for reuse in [false, true] {
+            let (client, server) = duplex(8192);
+            let rpc = Rpc::start(Pipe::new(client));
+            let mut peer = Pipe::new(server);
+            let create = json!({"guid":"","method":"__create__","params":{"type":"BrowserContext","guid":"ctx","initializer":{}}});
+            rpc.state(|s| s.event(create.clone()))?;
+            let task = tokio::spawn({
+                let rpc = rpc.clone();
+                async move {
+                    rpc.call("ctx", "startRecording", json!({}), Duration::ZERO)
+                        .await
+                }
+            });
+            let start = peer.receive().await?.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            if reuse {
+                peer.send(json!({"guid":"ctx","method":"__dispose__"}))
+                    .await?;
+                peer.send(create).await?;
+            }
+            peer.send(json!({"id":start["id"]})).await?;
+            peer.flush().await?;
+            if !reuse {
+                let stop = timeout(Duration::from_secs(2), peer.receive())
+                    .await??
+                    .unwrap();
+                assert_eq!(stop["method"], "stopRecording");
+                assert_eq!(stop["guid"], "ctx");
+            }
+            let check = async {
+                let msg = peer.receive().await?.unwrap();
+                assert_eq!(msg["method"], "title");
+                peer.send(json!({"id":msg["id"],"result":{"value":"ok"}}))
+                    .await?;
+                peer.flush().await
+            };
+            tokio::try_join!(
+                check,
+                rpc.call("frame", "title", json!({}), Duration::from_secs(2))
+            )?;
+            rpc.close().await;
+        }
         Ok(())
     }
 

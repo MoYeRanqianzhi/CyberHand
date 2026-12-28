@@ -5423,6 +5423,47 @@ def check_channel_locators(peer):
     print("Remote picker, frame owners, normalized selectors and per-run test IDs passed.")
 
 
+def check_channel_inputs(peer, tab, origin, *, official=False):
+    """One context subscription feeds separate tab histories and owners."""
+    peer("tab-select",tab)
+    peer("goto","/recorder")
+    peer("recording-start")
+    peer("run-code","async page=>page.recording.stop()",fail=True)
+    peer("run-code",'async page=>{await page.locator("#secret").fill("private-value")}')
+    saved=peer("recording-stop")["result"]
+    assert saved["inputs"]==["secret1"] and "private-value" not in saved["code"],saved
+    peer("run-code",'async page=>{await page.recording.start();throw new Error("interrupted")}',fail=True)
+    peer("recording-read",fail=True)
+    first,second=peer("run-code",r"""async page=>{
+        const other=await page.context().newPage("/first")
+        await page.recording.start()
+        await other.recording.start()
+        await page.getByLabel("Message").pressSequentially("abc")
+        await other.getByLabel("Message").pressSequentially("xyz")
+        await page.getByRole("button").click()
+        const first=await page.recording.stop()
+        await other.getByRole("button").click()
+        const second=await other.recording.stop()
+        await other.close()
+        await page.bringToFront()
+        return [first,second]
+    }""")["result"]
+    for row,path in [(first,"/recorder"),(second,"/first")]:
+        assert not row["truncated"] and row["actions"]==3,row
+        assert origin+path in row["code"] and row["code"].count(".click(")==1,row
+        assert row["inputs"]==(["secret1"] if official else []),row
+    assert "xyz" not in first["code"] and "abc" not in second["code"]
+    peer("tab-new","/clean","--isolated-context=replay")
+    peer("run-code",first["code"],'--arg={"secret1":"replacement"}')
+    replay=peer("run-code",'''async page=>[await page.getByLabel("Message").inputValue(),
+        await page.evaluate(()=>window.count),page.viewportSize().width]''')["result"]
+    assert replay==["replacement" if official else "abc",1,690],replay
+    peer("context-close","replay")
+    peer("tab-select",tab)
+    peer("goto","/first")
+    print("Remote tab recordings, scoped cancellation and isolated replay passed.")
+
+
 def check_channel_recordings(peer, folder, tab):
     """Exchange bytes only. Each peer has an independent output directory."""
     folder.mkdir()
@@ -5516,6 +5557,7 @@ def check_clients(cli,root,origin,config):
         check_channel_locators(peer)
         check_web_assertions(peer)
         check_selector_engines(peer,root)
+        check_channel_inputs(peer,second["tab"],origin)
         check_channel_recordings(peer,root/"ch-recordings",second["tab"])
         peer("close")
         run('await ENGINE.connect({preset:"remote",headers:{foo:"bar"}})',fail=True)
@@ -5601,6 +5643,7 @@ def check_clients(cli,root,origin,config):
                 check_channel_locators(peer)
                 check_web_assertions(peer)
                 check_selector_engines(peer,root)
+                check_channel_inputs(peer,remote_page["tab"],origin,official=True)
                 check_channel_recordings(peer,root/"pw-recordings",remote_page["tab"])
                 peer("close")
             finally:

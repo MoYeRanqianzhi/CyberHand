@@ -372,6 +372,13 @@ impl Browser {
             .as_str()
             .is_some_and(|v| v.starts_with("recording-"));
         ensure!(!recording || !wide, "record one tab at a time");
+        // A CLI recording can span separate commands. In-script
+        // recordings belong to that interpreter, even in a shared tab.
+        let recorder_run = if recording && p.get("_script").is_some() {
+            Some(super::callbacks::run_id(p)?)
+        } else {
+            None
+        };
         if p["action"] == "recording-read"
             || p["action"] == "recording-stop"
             || p["action"] == "remove-init-script"
@@ -384,7 +391,9 @@ impl Browser {
                         s.scripts
                             .iter()
                             .filter(|r| r.tab == target)
-                            .find_map(|r| r.recording.as_ref().map(|rec| rec.key.clone()))
+                            .filter_map(|r| r.recording.as_ref())
+                            .find(|rec| rec.run == recorder_run)
+                            .map(|rec| rec.key.clone())
                     })
                     .ok_or_else(|| anyhow::anyhow!("this tab is not recording"))?;
                 self.wire
@@ -398,10 +407,10 @@ impl Browser {
             let (id, output) = if recording {
                 self.wire
                     .state(|s| {
-                        s.scripts
-                            .iter()
-                            .filter(|r| r.tab == target)
-                            .find_map(|r| r.recording.as_ref().map(|rec| (r.id, rec.output())))
+                        s.scripts.iter().filter(|r| r.tab == target).find_map(|r| {
+                            let rec = r.recording.as_ref()?;
+                            (rec.run == recorder_run).then(|| (r.id, rec.output()))
+                        })
                     })
                     .ok_or_else(|| anyhow::anyhow!("this tab is not recording"))?
             } else {
@@ -436,7 +445,7 @@ impl Browser {
         let recording = if recording {
             Some(Recording::new(
                 &self.page(Some(tab))?.attached(|t| t.info.url.clone())?,
-                super::callbacks::run_id(p).ok(),
+                recorder_run,
             ))
         } else {
             None

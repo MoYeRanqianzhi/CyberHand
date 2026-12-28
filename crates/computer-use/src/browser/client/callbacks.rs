@@ -414,6 +414,9 @@ impl PlaywrightBrowser {
                         | "cdp-tracing-start"
                         | "cdp-tracing-stop"
                         | "cdp-tracing-read"
+                        | "recording-start"
+                        | "recording-read"
+                        | "recording-stop"
                         | "coverage-start"
                         | "coverage-stop"
                         | "video-start"
@@ -728,6 +731,7 @@ impl PlaywrightBrowser {
         let actions = self.rpc.state(|s| {
             let mut out = s.release_routes(run);
             out.extend(s.release_casts(run));
+            s.recorder.release(run, &mut out);
             s.collectors.retain(|(page, stop), owner| {
                 if owner.is_some_and(ending) {
                     out.push((page.clone(), *stop, json!({})));

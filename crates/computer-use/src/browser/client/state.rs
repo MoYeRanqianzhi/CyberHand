@@ -37,6 +37,7 @@ pub(super) struct State {
     // and JS collectors. An absent owner is a persistent CLI session.
     pub collectors: HashMap<(String, &'static str), Option<Uuid>>,
     pub routes: HashMap<String, crate::browser::route::Routes>,
+    pub recorder: super::recorder::Store,
     pub recordings: super::recording::Recordings,
     pub movies: super::video::Movies,
     pub casts: super::screencast::Casts,
@@ -309,6 +310,7 @@ impl State {
                 self.callbacks.disposed(&id, &o);
                 self.movies.forget(&o.kind, &o.id);
                 if o.kind == "Page" {
+                    self.close_recorder(&id);
                     self.tool_listeners.remove(&id);
                     self.collectors.retain(|(page, _), _| page != &id);
                     self.close_cast(&o.id);
@@ -318,6 +320,7 @@ impl State {
                     self.cdp.close(&o.id);
                 }
                 if o.kind == "BrowserContext" {
+                    self.recorder.close_context(&id);
                     self.cdp.forget_context(&o.id);
                     self.engines.remove(&id);
                 }
@@ -407,6 +410,7 @@ impl State {
             ("Page" | "Worker", "webSocket") | ("WebSocket", _) => {
                 self.socket_event(guid, method, &p)?
             }
+            ("BrowserContext", "recorderEvent") => self.recorder.event(guid, &p),
             ("BrowserContext", "dialog" | "dialogClosed") => self.prompt(guid, method, &p)?,
             ("BrowserContext" | "Page", "bindingCall") => self.binding(guid, &p)?,
             ("BrowserContext" | "Page", "route") => self.intercept(guid, &p)?,
@@ -462,6 +466,7 @@ impl State {
                 }
                 if method == "close" {
                     self.invalidate_views(guid);
+                    self.close_recorder(guid);
                     self.collectors.retain(|(page, _), _| page != guid);
                     self.objects.get_mut(guid).unwrap().retired = true
                 }
@@ -560,6 +565,9 @@ impl State {
                     "frame metadata too large"
                 );
                 frame.init["name"] = json!(name);
+                if frame.init.get("parentFrame").is_none_or(Value::is_null) {
+                    self.recorder.navigate(&page, url);
+                }
                 frame.init["url"] = json!(url);
                 self.bytes -= frame.bytes;
                 frame.bytes = frame.init.to_string().len();

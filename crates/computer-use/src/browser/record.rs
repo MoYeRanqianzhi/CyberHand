@@ -251,6 +251,23 @@ impl Recording {
         });
     }
 
+    /// Convert a structured Playwright action into this recorder's
+    /// restricted replay format. The peer's code, file names, handles and
+    /// expression strings are never evaluated or used as host paths.
+    pub(super) fn remote(&mut self, data: &Value) {
+        if self.truncated {
+            return;
+        }
+        if let Some(step) = remote_step(data) {
+            self.append(step);
+        } else {
+            // Keep a usable prefix when a peer sends an unsupported
+            // action. Continuing across a missing step can target the
+            // wrong document or submit a partially filled form.
+            self.truncated = true;
+        }
+    }
+
     pub fn output(&self) -> Value {
         let mut inputs = Vec::new();
         let mut lines = Vec::new();
@@ -283,6 +300,108 @@ impl Recording {
         let code = format!("async ({params}) => {{\n    {}\n}}", lines.join("\n    "));
         json!({"code":code,"actions":self.steps.len(),"inputs":inputs,"truncated":self.truncated})
     }
+}
+
+fn replayable(parts: &Value) -> bool {
+    let Some(steps) = parts.as_array() else {
+        return false;
+    };
+    !steps.is_empty()
+        && steps.iter().all(|s| match s["by"].as_str() {
+            Some(
+                "css" | "xpath" | "text" | "label" | "testId" | "placeholder" | "altText" | "title"
+                | "nth" | "role",
+            ) => true,
+            Some("and" | "or" | "within") => replayable(&s["value"]),
+            Some("filter") => ["has", "hasNot"]
+                .iter()
+                .all(|key| s["value"].get(*key).is_none_or(replayable)),
+            _ => false,
+        })
+}
+
+fn remote_step(data: &Value) -> Option<Step> {
+    let selector = data["selector"].as_str()?;
+    let locator = super::server::read_portable(selector).ok()?;
+    let mut target = String::from("page");
+    for frame in locator["frames"].as_array()? {
+        target.push_str(&format!(".frameLocator({frame})"));
+    }
+    // Combinators and has/hasNot carry their own selectors. A custom
+    // selector anywhere in the tree would depend on a foreign factory.
+    if !locator["frames"]
+        .as_array()?
+        .iter()
+        .chain([&locator["target"]])
+        .all(replayable)
+    {
+        return None;
+    }
+    target.push_str(&format!(".locator({})", locator["target"]));
+    let flags = data["modifiers"].as_u64().unwrap_or_default();
+    if flags > 15 {
+        return None;
+    }
+    let modifiers = ["Alt", "Control", "Meta", "Shift"]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, k)| (flags & (1 << i) != 0).then_some(k))
+        .collect::<Vec<_>>();
+    let (action, argument) = match data["name"].as_str()? {
+        "click" => {
+            let mut args = json!({});
+            match data["button"].as_str().unwrap_or("left") {
+                "left" => {}
+                "middle" | "right" => args["button"] = data["button"].clone(),
+                _ => return None,
+            }
+            if !modifiers.is_empty() {
+                args["modifiers"] = json!(modifiers);
+            }
+            if let Some(point) = data.get("position") {
+                args["position"] = json!({"x":point["x"].as_f64()?,"y":point["y"].as_f64()?});
+            }
+            let action = match data["clickCount"].as_u64().unwrap_or(1) {
+                1 => "click",
+                2 => "dblclick",
+                n @ 3..=64 => {
+                    args["clickCount"] = json!(n);
+                    "click"
+                }
+                _ => return None,
+            };
+            (
+                action,
+                if args.as_object()?.is_empty() {
+                    String::new()
+                } else {
+                    args.to_string()
+                },
+            )
+        }
+        "check" => ("check", String::new()),
+        "uncheck" => ("uncheck", String::new()),
+        // Some recorders send cleartext for every control and do not
+        // identify password or token inputs. Unclassified values always
+        // require substitution before replay, including intermediate edits.
+        "fill" if data["sensitive"] == false => ("fill", json!(data["text"].as_str()?).to_string()),
+        "fill" => ("secret", String::new()),
+        "setInputFiles" => ("files", String::new()),
+        "select" if data["options"].as_array()?.iter().all(Value::is_string) => {
+            ("selectOption", data["options"].to_string())
+        }
+        "press" => {
+            let mut keys = modifiers;
+            keys.push(data["key"].as_str()?);
+            ("press", json!(keys.join("+")).to_string())
+        }
+        _ => return None,
+    };
+    Some(Step {
+        target,
+        action,
+        argument,
+    })
 }
 
 // The sibling index comes from the tab's frame tree, never from a page-
@@ -362,5 +481,40 @@ impl State {
                 recorder.record(&frames, &frame, payload)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_actions_use_only_typed_arguments_and_mask_unclassified_fields() {
+        let mut capture = Recording::new("", None);
+        capture.remote(
+            &json!({"name":"fill","selector":"internal:role=textbox","text":"never export"}),
+        );
+        capture.remote(
+            &json!({"name":"fill","selector":"internal:role=textbox","text":"no export either"}),
+        );
+        capture.remote(&json!({"name":"click","selector":"iframe >> nth=1 >> internal:control=enter-frame >> internal:role=button[name=\"A\"i]","button":"right","clickCount":2,"code":"untrustedSource()"}));
+        capture.remote(&json!({"name":"setInputFiles","selector":"input","files":["privatePath"]}));
+        let result = capture.output();
+        assert_eq!(result["actions"], 3);
+        assert_eq!(result["truncated"], false);
+        assert_eq!(result["inputs"], json!(["secret1", "files2"]));
+        let code = result["code"].as_str().unwrap();
+        assert!(code.contains(".frameLocator(") && code.contains(".dblclick("));
+        for value in ["export", "untrustedSource", "privatePath"] {
+            assert!(!code.contains(value));
+        }
+        assert!(
+            remote_step(
+                &json!({"name":"click","selector":r#"span >> internal:has="foreign=button""#})
+            )
+            .is_none()
+        );
+        capture.remote(&json!({"name":"evaluate","selector":"input","code":"untrustedSource()"}));
+        assert_eq!(capture.output()["truncated"], true);
     }
 }
