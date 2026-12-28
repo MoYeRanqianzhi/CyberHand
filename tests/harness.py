@@ -759,8 +759,27 @@ def exercise_pipeline(control, pending, pid):
         before_mib=before["rss_mib"], after_mib=after["rss_mib"])
 
 
+def command_navigation(pid, seconds, press):
+    """Alternate the first two rows without scrolling, at a fixed input rate."""
+    for rate in (30, 60):
+        count = seconds * rate
+        before = resources(pid)
+        start = time.perf_counter()
+        for i in range(count):
+            press("down" if i % 2 == 0 else "up")
+            # Pace from the same origin. Count delivered key presses,
+            # not displayed frames, since slow renderers can coalesce.
+            delay = start + (i + 1) / rate - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+        elapsed = time.perf_counter() - start
+        after = resources(pid)
+        log(navigation_keys=count, keys_per_second=rate, elapsed_ms=round(elapsed * 1000, 3),
+            cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3), rss_mib=after["rss_mib"])
+
+
 def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, expect_reuse,
-             cold_commands):
+             cold_commands, navigation):
     root = Path(env["CYBERHAND_HOME"])
     settings = root / "app.jsonc"
     # No enabled flag means no connections, even across a restart.
@@ -1285,6 +1304,32 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
             start=before, end=resources(proc.pid))
         if expect_reuse:
             assert not changed, "filtering recreated the picker"
+        if navigation:
+            gesture("press", "/")
+            current = until(lambda: desk.commands(proc.pid, 432), "missing navigation picker")
+            left, top, width, scale = desk.editor()
+
+            def selection():
+                # Exclude both the animated editor and the scrollbar.
+                # A real capture should change and return to the exact
+                # same JPEG after navigating back to the original row.
+                region = (left + width // 2 - round(160 * scale), top - round(361 * scale),
+                          round(320 * scale), round(68 * scale))
+                result = send("--no-cursor", "screenshot", "--region", *map(str, region), "--base64")
+                assert result["status"] == "ok"
+                return result["jpeg_base64"]
+
+            time.sleep(.1)
+            first_row = selection()
+            gesture("press", "down")
+            until(lambda: selection() != first_row, "selection never moved")
+            gesture("press", "up")
+            until(lambda: selection() == first_row, "selection left stale pixels")
+            command_navigation(proc.pid, navigation, lambda key: gesture("press", key))
+            until(lambda: selection() == first_row, "selection drifted during repeats")
+            assert current == desk.commands(proc.pid, 432) and desk.foreground() == editor
+            gesture("press", "esc")
+            until(lambda: not desk.commands(proc.pid, 432), "navigation picker stayed open")
     second = switch("/new")
     assert second != first, "no fresh pinned session"
     if isinstance(desk, Xvfb):
@@ -2341,6 +2386,8 @@ def main():
                         help="require a stable picker window ID while filtering on Xvfb")
     parser.add_argument("--cold-commands", action="store_true",
                         help="only measure fresh Xvfb launches and the first slash in each")
+    parser.add_argument("--navigation", type=int, default=0,
+                        help="seconds per command navigation rate on Xvfb")
     parser.add_argument("--virtual-mic", action="store_true",
                         help="exercise a private PulseAudio source named cyberhand_test_mic on Xvfb")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -2349,6 +2396,8 @@ def main():
     args = parser.parse_args()
     if args.expect_reuse and not args.xvfb:
         parser.error("--expect-reuse requires --xvfb")
+    if args.navigation < 0 or (args.navigation and (not args.xvfb or args.cold_commands)):
+        parser.error("--navigation requires non-negative seconds and a regular --xvfb run")
     if args.cold_commands and (not args.xvfb or args.expect_reuse or args.virtual_mic):
         parser.error("--cold-commands requires --xvfb without --expect-reuse or --virtual-mic")
     if not __debug__ or args.samples < 1 or not math.isfinite(args.idle) or args.idle < 0:
@@ -2382,7 +2431,7 @@ def main():
             with service(cli, driver), connection(cli, driver) as send, ExitStack() as cleanup:
                 exercise(args.app.resolve(strict=True), env, server, desk, send,
                          args.samples, args.idle, cleanup, args.virtual_mic, args.expect_reuse,
-                         args.cold_commands)
+                         args.cold_commands, args.navigation)
         finally:
             server.shutdown()
             worker.join()

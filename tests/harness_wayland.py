@@ -17,11 +17,12 @@ import uuid
 
 from PIL import Image, ImageChops
 from benchmark import log, observe_idle
+from harness import command_navigation
 from resident import connection, service
 from wayland import desktop, wait_for
 
 
-def exercise(cli, app, env, seconds):
+def exercise(cli, app, env, seconds, navigation):
     profile = Path(env["CYBERHAND_HOME"])
     profile.mkdir()
     models = {"providers": {"local": {"base_url": "http://127.0.0.1:9/v1",
@@ -87,6 +88,9 @@ def exercise(cli, app, env, seconds):
             wait_for(lambda: selection() > 2000, proc)
             request("press", "up")
             wait_for(lambda: selection() < 100, proc)
+            if navigation:
+                command_navigation(proc.pid, navigation, lambda key: request("press", key))
+                wait_for(lambda: selection() < 100, proc)
             for token in ("n", "e"):
                 request("press", token)
             three = expect(168)
@@ -119,16 +123,17 @@ def main():
     parser.add_argument("cli", type=Path)
     parser.add_argument("app", type=Path)
     parser.add_argument("--idle", type=float, default=0, help="measure seconds per visible state")
+    parser.add_argument("--navigation", type=int, default=0, help="seconds per navigation rate")
     args = parser.parse_args()
-    if not __debug__ or args.idle < 0 or not math.isfinite(args.idle):
-        parser.error("enable assertions and supply a non-negative idle interval")
+    if not __debug__ or args.idle < 0 or not math.isfinite(args.idle) or args.navigation < 0:
+        parser.error("enable assertions and supply non-negative measurement intervals")
     with tempfile.TemporaryDirectory(prefix="cyberhand-inline-") as tmp:
         root = Path(tmp)
         cli = shutil.copy2(args.cli.resolve(strict=True), root / "cyberhand")
         app = shutil.copy2(args.app.resolve(strict=True), root / "cyberhand-harness")
         with desktop(root) as (env, _, split):
             split()
-            exercise(cli, app, env, args.idle)
+            exercise(cli, app, env, args.idle, args.navigation)
 
 
 if __name__ == "__main__":
