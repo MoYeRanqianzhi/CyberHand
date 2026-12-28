@@ -324,8 +324,36 @@ impl Preview {
         }
     }
 
-    fn update(&mut self) {
+    // Both input lines invalidate queued paste results, pointer previews
+    // and the current command selection. Schedule the paint now. Winit
+    // delivers it after this event, once the actions have been refreshed.
+    fn invalidate_edit(&mut self) {
         self.refresh = true;
+        self.tooltip.aim(None);
+        self.frame.hovered = None;
+        self.changed = Instant::now();
+        self.window.request_redraw();
+    }
+
+    // A Ctrl+/ edit changes only the separate footer. Keep the parked
+    // draft, attachments, recorder and platform caret untouched. A mode
+    // change or an empty editor can transfer ownership of the command
+    // back to the main line, which still needs a full update.
+    fn update_edit(&mut self) {
+        if self.picker.line.is_some()
+            && (!self.input.inline_commands() || !self.input.empty())
+            && self.input.native() == self.compact
+            && !self.files_changed
+            && self.frame.hovered.is_none()
+        {
+            self.invalidate_edit();
+        } else {
+            self.update();
+        }
+    }
+
+    fn update(&mut self) {
+        self.invalidate_edit();
         if self
             .picker
             .line
@@ -342,9 +370,6 @@ impl Preview {
             self.microphone_notice();
         }
         self.files_changed = false;
-        self.tooltip.aim(None);
-        self.frame.hovered = None;
-        self.changed = Instant::now();
         // The next paint resizes the surface and shapes its new line
         // together. Never upload the wide draft to the compact surface.
         if self.input.native() == self.compact {
@@ -352,7 +377,6 @@ impl Preview {
             self.thumbnails.sync(&mut self.frame.cards);
             self.ime_location();
         }
-        self.window.request_redraw();
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>, scale: f32) -> Result<()> {
@@ -582,7 +606,6 @@ impl Preview {
                 // it. A menu choice alone only fills in the command name.
                 if text.is_empty() {
                     self.set_query(&format!("/{} ", controls::LIVE_COMMAND));
-                    self.update();
                     return;
                 }
             } else if self.picker.line.is_some() {
@@ -595,7 +618,6 @@ impl Preview {
             self.request = Some(cmd);
         } else if let Some(text) = self.panel.completion() {
             self.set_query(&text);
-            self.update();
         }
     }
 
@@ -888,7 +910,7 @@ impl Preview {
             // for the old editor. The voice strip has its own byte offsets.
             WindowEvent::Ime(event) if self.picker.line.is_some() => {
                 if self.picker.line.as_mut().unwrap().ime(event) {
-                    self.update();
+                    self.update_edit();
                 }
             }
             WindowEvent::Ime(event) if !self.input.native() => {
@@ -954,7 +976,6 @@ impl Preview {
                             self.choose();
                         } else if let Some(text) = self.panel.completion() {
                             self.set_query(&text);
-                            self.update();
                         }
                         return Ok(());
                     }
@@ -984,14 +1005,14 @@ impl Preview {
                                 matches!(key.logical_key.as_ref(), Key::Character("x" | "X")),
                             )
                         {
-                            self.update();
+                            self.update_edit();
                         }
                         return Ok(());
                     }
                     _ if self.picker.line.is_some() => {
                         let line = self.picker.line.as_mut().unwrap();
                         if line.edit_key(&key, self.modifiers) {
-                            self.update();
+                            self.update_edit();
                         }
                         return Ok(());
                     }
@@ -2897,7 +2918,7 @@ impl ApplicationHandler<Event> for App {
                             Ok(clipboard::Clip::Files(paths)) => v.input.attach_files(paths),
                             Err(_) => false,
                         };
-                        v.update();
+                        v.update_edit();
                         if pasted {
                             v.sync_picker(&self.controls, false);
                         } else {

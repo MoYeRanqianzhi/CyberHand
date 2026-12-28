@@ -258,6 +258,7 @@ impl Preview {
         } else {
             self.input.set_command(text);
         }
+        self.update_edit();
     }
 
     // A restored draft or an asynchronous edit can arrive between
