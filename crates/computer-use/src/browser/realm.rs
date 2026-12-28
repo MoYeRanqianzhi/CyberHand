@@ -230,7 +230,7 @@ impl Browser {
             let Some(t) = s
                 .targets
                 .iter()
-                .find(|t| t.info.id == tab && t.info.kind == "page" && !t.storage_document)
+                .find(|t| t.info.id == tab && t.info.kind == "page" && !t.storage_document && self.visible_context(s,&t.info.context))
             else {
                 return Value::Null;
             };

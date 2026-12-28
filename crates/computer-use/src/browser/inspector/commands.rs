@@ -96,6 +96,11 @@ impl Client {
             .await?;
         } else {
             self.proxy(sid, "Dialog.enable", json!({})).await?;
+            // Give each automated page a focused document even when a
+            // sibling was created last. This does not foreground an OS
+            // window or direct keyboard input at the user's desktop.
+            self.proxy(sid, "Emulation.setActiveAndFocused", json!({"active":true}))
+                .await?;
             let target = self.page(sid, |p| Ok(p.target.clone()))?;
             self.webkit_target(sid, &target, false).await?;
         }

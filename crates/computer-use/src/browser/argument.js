@@ -13,7 +13,14 @@
             case "number":return Number(v[1])
             case "regexp":return new RegExp(v[1],v[2])
             case "error":return Object.assign(new Error(v[2]),{name:v[1],stack:v[3]})
-            case "bytes":return Uint8Array.from(v[1])
+            case "callback":return (...args)=>globalThis[v[1]](...args)
+            case "bytes":{
+                const bytes=Uint8Array.from(v[1])
+                // The type is data, never a property path or source.
+                const types={i8:Int8Array,ui8:Uint8Array,ui8c:Uint8ClampedArray,i16:Int16Array,ui16:Uint16Array,i32:Int32Array,ui32:Uint32Array,f16:globalThis.Float16Array,f32:Float32Array,f64:Float64Array,bi64:BigInt64Array,bui64:BigUint64Array}
+                const Type=Object.hasOwn(types,v[2])?types[v[2]]:Uint8Array
+                return new Type(bytes.buffer)
+            }
             case "list":case "object":{
                 const result=v[0]==="list"?[]:{}
                 seen.push(result)

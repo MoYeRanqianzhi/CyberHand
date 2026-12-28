@@ -193,18 +193,8 @@ impl ScriptCommands {
             );
             let checks = (p["_locatorChecks"] == true && p["force"] != true)
                 .then(|| Arc::new(LocatorChecks::default()));
-            let mut view = Browser {
-                wire: browser.wire.clone(),
-                id: browser.id.clone(),
-                product: browser.product.clone(),
-                selected: browser.selected.clone(),
-                contexts: browser.contexts.clone(),
-                extension: browser.extension,
-                locator_checks: checks.clone(),
-                process: None,
-                download_dirs: browser.download_dirs.clone(),
-                artifacts: browser.artifacts.clone(),
-            };
+            let mut view = browser.view();
+            view.locator_checks = checks.clone();
             Pending {
                 run,
                 cdp: action == "cdp-send",

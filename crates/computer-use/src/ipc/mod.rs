@@ -61,6 +61,20 @@ fn key(home: &Path, scope: &str, channel: &str) -> String {
 pub struct LocalListener(native::Listener);
 
 impl LocalListener {
+    // A browser client expects a native pipe path. Give it only the
+    // endpoint, retaining the same server ACL and peer authentication.
+    #[cfg(windows)]
+    pub(crate) fn pipe_address(&self) -> &str {
+        self.0.address()
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn accept_pipe(
+        &mut self,
+    ) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        self.0.accept().await
+    }
+
     /// Bind one named channel for this home, login and desktop. Use a
     /// nonempty application name. An existing listener is never replaced.
     pub fn bind(home: &Path, channel: &str) -> Result<Self> {

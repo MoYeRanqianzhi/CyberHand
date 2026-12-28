@@ -1,0 +1,691 @@
+//! A channel owns a capability table. Native target IDs, context names
+//! and script identities never come from the client's command parameters.
+//! Only control-plane changes mutate the owner's view. Page operations run
+//! concurrently, so a dialog, route or a second promise can unblock them.
+use super::{operations, serialized};
+use crate::browser::{Browser, ScriptCommands, Tab, actions::text, wire::Transport};
+use anyhow::{Context, Result, ensure};
+use futures_util::{
+    StreamExt,
+    future::{AbortHandle, Abortable, BoxFuture},
+    stream::FuturesUnordered,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+use tokio::{sync::watch, time::timeout};
+use uuid::Uuid;
+
+#[derive(Clone, Default)]
+pub(super) struct Scope {
+    pub context: String,
+    pub tab: String,
+    pub frame: Option<String>,
+    pub worker: Option<String>,
+}
+#[derive(Clone)]
+pub(super) struct Object {
+    pub kind: &'static str,
+    pub parent: String,
+    pub scope: Scope,
+    pub data: Value,
+}
+
+pub(super) struct Channel {
+    pub browser: Browser,
+    pub run: Uuid,
+    pub objects: HashMap<String, Object>,
+    pub(super) private: HashSet<String>,
+    subscriptions: HashSet<(String, String)>,
+    pub(super) cursor: u64,
+    outgoing: Vec<Value>,
+    closing: bool,
+}
+
+pub(super) fn reference(guid: &str) -> Value {
+    json!({"guid":guid})
+}
+
+struct Done {
+    id: Value,
+    guid: String,
+    method: String,
+    result: Result<Value>,
+}
+type Pending = FuturesUnordered<BoxFuture<'static, Done>>;
+
+impl Channel {
+    pub async fn serve(
+        browser: Browser,
+        mut stream: impl Transport,
+        mut shutdown: watch::Receiver<()>,
+    ) -> Result<()> {
+        let cursor = browser.event_cursor();
+        let mut peer = Self {
+            browser,
+            run: Uuid::new_v4(),
+            objects: HashMap::new(),
+            private: HashSet::new(),
+            subscriptions: HashSet::new(),
+            cursor,
+            outgoing: Vec::new(),
+            closing: false,
+        };
+        let result = tokio::select! {
+            _=shutdown.changed()=>Ok(()),
+            result=Box::pin(peer.interact(&mut stream))=>result,
+        };
+        // Drop all pending futures before releasing this peer's renderer
+        // objects. A connection never performs global wire cleanup.
+        let _ = timeout(Duration::from_millis(300), stream.close()).await;
+        ScriptCommands::default().release(&peer.browser, Some(peer.run));
+        for name in std::mem::take(&mut peer.private) {
+            if let Some(id) = peer.browser.contexts.get(&name).cloned() {
+                let closed = timeout(
+                    Duration::from_secs(3),
+                    Box::pin(peer.browser.close_context(&name)),
+                )
+                .await;
+                if !matches!(closed, Ok(Ok(()))) {
+                    peer.browser.wire.release(
+                        "",
+                        "Target.disposeBrowserContext",
+                        json!({"browserContextId":id}),
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    async fn interact(&mut self, stream: &mut impl Transport) -> Result<()> {
+        let wire = self.browser.wire.clone();
+        let mut active: HashMap<Value, AbortHandle> = HashMap::new();
+        let mut pending = Pending::new();
+        loop {
+            self.events()?;
+            self.flush(stream).await?;
+            if self.closing {
+                return Ok(());
+            }
+            let cursor = self.cursor;
+            tokio::select! {
+                _=wire.wait(|s|s.journal.advanced(cursor).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
+                Some(done)=pending.next(),if !pending.is_empty()=>{
+                    active.remove(&done.id);
+                    self.events()?;
+                    let value=done.result.and_then(|result|self.complete(&done.guid,&done.method,result));
+                    self.reply(done.id,value);
+                },
+                incoming=async{
+                    if self.objects.is_empty(){timeout(Duration::from_secs(5),stream.receive()).await?}else{stream.receive().await}
+                }=>{
+                    let Some(request)=incoming? else{return Ok(())};
+                    let method=text(&request,"method")?;
+                    if method=="__waitInfo__"{continue}
+                    if method=="__abort__"{
+                        if let Some(handle)=active.get(&request["params"]["id"]){
+                            handle.abort()
+                        }
+                        continue
+                    }
+                    // Recent clients prefix command numbers with a random
+                    // connection ID. Preserve both representations exactly.
+                    let id=request["id"].clone();
+                    ensure!((id.as_u64().is_some_and(|i|i>0)||id.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&!active.contains_key(&id),"invalid channel command id");
+                    let guid=text(&request,"guid")?;
+                    let mut params=request.get("params").cloned().unwrap_or_else(||json!({}));
+                    ensure!(params.is_object(),"expected channel parameters");
+                    if let Some(ms)=request["metadata"]["timeout"].as_f64(){
+                        params["timeout"]=json!(if ms>0.{ms.ceil().clamp(1.,300000.) as u64}else{300000});
+                    }
+                    if active.len()>=64 || self.objects.len()>8192 {
+                        self.reply(id,Err(anyhow::anyhow!("browser connection has too many pending operations or objects")));
+                        continue
+                    }
+                    match Box::pin(self.request(guid,method,&params)).await {
+                        Ok(Command::Reply(value))=>self.reply(id,Ok(value)),
+                        Err(error)=>self.reply(id,Err(error)),
+                        Ok(Command::Work(work))=>{
+                            let (handle,registration)=AbortHandle::new_pair();
+                            active.insert(id.clone(),handle);
+                            let guid=guid.to_owned();
+                            let method=method.to_owned();
+                            pending.push(Box::pin(async move{
+                                let result=Abortable::new(work,registration).await.unwrap_or_else(|_|Err(anyhow::anyhow!("operation aborted")));
+                                Done{id,guid,method,result}
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn flush(&mut self, stream: &mut impl Transport) -> Result<()> {
+        if self.outgoing.is_empty() {
+            return Ok(());
+        }
+        timeout(Duration::from_secs(10), async {
+            for message in self.outgoing.drain(..) {
+                stream.send(message).await?
+            }
+            stream.flush().await
+        })
+        .await?
+    }
+    fn reply(&mut self, id: Value, result: Result<Value>) {
+        self.outgoing.push(match result {
+            Ok(value) => json!({"id":id,"result":value}),
+            Err(error) => {
+                let message = format!("{error:#}");
+                let name = if message.contains("timed out") {
+                    "TimeoutError"
+                } else if message == "operation aborted" {
+                    "AbortError"
+                } else {
+                    "Error"
+                };
+                json!({"id":id,"error":{"error":{"name":name,"message":message}}})
+            }
+        });
+    }
+    pub fn emit(&mut self, guid: &str, method: &str, params: Value) {
+        self.outgoing
+            .push(json!({"guid":guid,"method":method,"params":params}));
+    }
+    pub fn create(
+        &mut self,
+        parent: &str,
+        kind: &'static str,
+        scope: &Scope,
+        initializer: Value,
+        data: Value,
+    ) -> String {
+        let guid = format!("{kind}@{}", Uuid::new_v4().simple());
+        self.emit(
+            parent,
+            "__create__",
+            json!({"type":kind,"guid":guid,"initializer":initializer}),
+        );
+        self.objects.insert(
+            guid.clone(),
+            Object {
+                kind,
+                parent: parent.into(),
+                scope: scope.clone(),
+                data,
+            },
+        );
+        guid
+    }
+    fn adopt(&mut self, parent: &str, child: &str) {
+        self.objects.get_mut(child).unwrap().parent = parent.into();
+        self.emit(parent, "__adopt__", reference(child));
+    }
+    fn forget(&mut self, guid: &str) {
+        self.objects.remove(guid);
+        self.subscriptions.retain(|(id, _)| id != guid);
+        let children: Vec<_> = self
+            .objects
+            .iter()
+            .filter(|(_, o)| o.parent == guid)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for child in children {
+            self.forget(&child)
+        }
+    }
+    pub fn dispose(&mut self, guid: &str) {
+        self.emit(guid, "__dispose__", json!({}));
+        self.forget(guid);
+    }
+    pub fn find(&self, kind: &str, filter: impl Fn(&Object) -> bool) -> Option<String> {
+        self.objects
+            .iter()
+            .find(|(_, o)| o.kind == kind && filter(o))
+            .map(|(id, _)| id.clone())
+    }
+    pub fn context(&self, name: &str) -> Result<String> {
+        self.find("BrowserContext", |o| o.scope.context == name)
+            .context("context is closed")
+    }
+    pub fn page(&self, tab: &str) -> Result<String> {
+        self.find("Page", |o| o.scope.tab == tab)
+            .context("page is closed")
+    }
+    pub fn frame(&self, scope: &Scope) -> Result<String> {
+        self.find("Frame", |o| {
+            o.scope.tab == scope.tab && o.scope.frame == scope.frame
+        })
+        .context("frame is detached")
+    }
+    pub fn subscribed(&self, scope: &Scope, event: &str) -> bool {
+        self.subscriptions.iter().any(|(id, e)| {
+            e == event
+                && self.objects.get(id).is_some_and(|o| {
+                    o.scope.context == scope.context
+                        && (o.scope.tab.is_empty() || o.scope.tab == scope.tab)
+                })
+        })
+    }
+
+    fn initialize(&mut self) -> Result<Value> {
+        ensure!(self.objects.is_empty(), "connection is already initialized");
+        let root = Scope::default();
+        let mut init = json!({});
+        for name in ["chromium", "firefox", "webkit"] {
+            let guid = self.create(
+                "",
+                "BrowserType",
+                &root,
+                json!({"name":name,"executablePath":""}),
+                Value::Null,
+            );
+            init[name] = reference(&guid)
+        }
+        for (key, kind) in [("android", "Android"), ("electron", "Electron")] {
+            init[key] = reference(&self.create("", kind, &root, json!({}), Value::Null))
+        }
+        let family = self.browser.engine().family();
+        let version = self
+            .browser
+            .product()
+            .split_once('/')
+            .map_or(self.browser.product(), |(_, v)| v);
+        let browser=self.create("","Browser",&root,json!({"name":family,"browserName":family,"version":version,"userAgent":self.browser.user_agent()}),Value::Null);
+        init["preLaunchedBrowser"] = reference(&browser);
+        let playwright = self.create("", "Playwright", &root, init, Value::Null);
+        for name in self.browser.contexts.keys().cloned().collect::<Vec<_>>() {
+            self.publish_context(&browser, &name, json!({}));
+        }
+        for tab in self.browser.tabs() {
+            self.publish_page(&tab)?;
+        }
+        Ok(json!({"playwright":reference(&playwright)}))
+    }
+
+    fn publish_context(&mut self, parent: &str, name: &str, options: Value) -> String {
+        let scope = Scope {
+            context: name.into(),
+            ..Default::default()
+        };
+        let trace = self.create(parent, "Tracing", &scope, json!({}), Value::Null);
+        let debug = self.create(parent, "Debugger", &scope, json!({}), Value::Null);
+        let api = self.create(
+            parent,
+            "APIRequestContext",
+            &scope,
+            json!({"tracing":reference(&trace)}),
+            Value::Null,
+        );
+        let init = json!({"debugger":reference(&debug),"requestContext":reference(&api),"tracing":reference(&trace),"options":options});
+        let guid = self.create(parent, "BrowserContext", &scope, init, options);
+        for child in [trace, debug, api] {
+            self.adopt(&guid, &child)
+        }
+        self.emit(parent, "context", json!({"context":reference(&guid)}));
+        guid
+    }
+    pub(super) fn publish_page(&mut self, tab: &Tab) -> Result<String> {
+        if let Ok(guid) = self.page(&tab.id) {
+            return Ok(guid);
+        }
+        let name = self
+            .browser
+            .contexts
+            .iter()
+            .find(|(_, id)| **id == tab.context)
+            .context("tab outside allowed contexts")?
+            .0
+            .clone();
+        let ctx = self.context(&name)?;
+        let scope = Scope {
+            context: name,
+            tab: tab.id.clone(),
+            ..Default::default()
+        };
+        let page = self.browser.page(Some(&tab.id))?;
+        let frames = page.frames();
+        let (loaded, ready, viewport) =
+            page.attached(|t| (t.loaded, t.ready, t.settings.viewport.clone()))?;
+        let mut states = vec!["commit"];
+        if ready {
+            states.push("domcontentloaded")
+        }
+        if loaded {
+            states.push("load")
+        }
+        let main = self.create(
+            &ctx,
+            "Frame",
+            &scope,
+            json!({"url":tab.url,"name":"","loadStates":states}),
+            json!({"url":tab.url,"states":states}),
+        );
+        let mut init = json!({"mainFrame":reference(&main),"isClosed":false});
+        if viewport["width"].is_number() {
+            init["viewportSize"] = json!({"width":viewport["width"],"height":viewport["height"]})
+        }
+        if let Some(opener) = tab.opener.as_ref().and_then(|id| self.page(id).ok()) {
+            init["opener"] = reference(&opener)
+        }
+        let guid = self.create(&ctx, "Page", &scope, init, Value::Null);
+        self.adopt(&guid, &main);
+        self.emit(&ctx, "page", json!({"page":reference(&guid)}));
+        for frame in frames.iter().filter(|f| f.parent_id.is_some()) {
+            self.publish_frame(
+                &guid,
+                &scope,
+                &frame.id,
+                frame.parent_id.as_deref(),
+                &frame.url,
+                &frame.name,
+            )?;
+        }
+        Ok(guid)
+    }
+
+    async fn new_context(&mut self, parent: &str, params: &Value) -> Result<Value> {
+        ensure!(
+            self.private.len() < 32,
+            "too many contexts on this connection"
+        );
+        let name = Uuid::new_v4().to_string();
+        let proxy = params
+            .get("proxy")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        // Never use an output directory or a state file chosen by a
+        // remote peer. Artifacts are streamed back over the same channel.
+        let mut options = params.clone();
+        let map = options.as_object_mut().unwrap();
+        for field in ["proxy", "storageState", "timeout"] {
+            map.remove(field);
+        }
+        if let Some(video) = map.get_mut("recordVideo") {
+            video
+                .as_object_mut()
+                .context("expected recording options")?
+                .remove("dir");
+        }
+        if options.get("viewport").is_none() && options["noDefaultViewport"] != true {
+            options["viewport"] = json!({"width":1280,"height":720});
+        }
+        let mut settings = options.clone();
+        if let Some(state) = params.get("storageState") {
+            ensure!(state.is_object(), "expected storage state data");
+            settings["storageState"] = state.clone();
+        }
+        if let Some(headers) = params.get("extraHTTPHeaders") {
+            settings["extraHTTPHeaders"] = operations::headers(headers)?;
+        }
+        Box::pin(self.browser.new_context_with_proxy(&name, proxy)).await?;
+        self.private.insert(name.clone());
+        if let Err(e) = Box::pin(self.browser.configure_context(Some(&name), &settings, true)).await
+        {
+            if Box::pin(self.browser.close_context(&name)).await.is_ok() {
+                self.private.remove(&name);
+            }
+            return Err(e);
+        }
+        let ctx = self.publish_context(parent, &name, options);
+        Ok(json!({"context":reference(&ctx)}))
+    }
+    fn close_pages(&mut self, name: &str) {
+        let pages: Vec<_> = self
+            .objects
+            .iter()
+            .filter(|(_, o)| o.kind == "Page" && o.scope.context == name)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for page in pages {
+            self.emit(&page, "close", json!({}));
+            self.dispose(&page)
+        }
+    }
+    async fn request(&mut self, guid: &str, method: &str, params: &Value) -> Result<Command> {
+        if guid.is_empty() && method == "initialize" {
+            return Ok(Command::Reply(self.initialize()?));
+        }
+        let object = self
+            .objects
+            .get(guid)
+            .context("object is closed or belongs to another connection")?
+            .clone();
+        let scope = &object.scope;
+        let result = match (object.kind, method) {
+            ("Browser", "close") => {
+                self.emit(guid, "close", json!({}));
+                self.closing = true;
+                json!({})
+            }
+            ("Browser", "newContext" | "newContextForReuse") => {
+                Box::pin(self.new_context(guid, params)).await?
+            }
+            ("APIRequestContext","dispose")=>{
+                self.dispose(guid);
+                json!({})
+            }
+            ("BrowserContext", "newPage") => {
+                ensure!(
+                    self.browser.tabs().len() < 128,
+                    "too many pages on this connection"
+                );
+                let name = (!scope.context.is_empty()).then_some(scope.context.as_str());
+                let id = Box::pin(self.browser.new_page(name)).await?;
+                let tab = self
+                    .browser
+                    .tabs()
+                    .into_iter()
+                    .find(|t| t.id == id)
+                    .context("new tab closed")?;
+                let page = self.publish_page(&tab)?;
+                json!({"page":reference(&page)})
+            }
+            ("BrowserContext", "close") => {
+                ensure!(
+                    self.private.contains(&scope.context),
+                    "only the owner can close a published context"
+                );
+                Box::pin(self.browser.close_context(&scope.context)).await?;
+                self.private.remove(&scope.context);
+                self.close_pages(&scope.context);
+                self.emit(guid, "close", json!({}));
+                self.dispose(guid);
+                json!({})
+            }
+            ("Page", "close") => {
+                Box::pin(self.browser.close_page(&scope.tab)).await?;
+                self.emit(guid, "close", json!({}));
+                self.dispose(guid);
+                json!({})
+            }
+            ("BrowserContext" | "Page", "updateSubscription") => {
+                let event = text(params, "event")?;
+                ensure!(
+                    event.len() <= 64 && self.subscriptions.len() < 8192,
+                    "invalid subscription"
+                );
+                let key = (guid.to_owned(), event.into());
+                if params["enabled"] == true {
+                    self.subscriptions.insert(key);
+                } else {
+                    self.subscriptions.remove(&key);
+                }
+                json!({})
+            }
+            ("BrowserContext", "setTestIdAttributeName") => {
+                self.objects.get_mut(guid).unwrap().data["testIdAttributeName"] =
+                    params["testIdAttributeName"].clone();
+                json!({})
+            }
+            ("BrowserContext", "registerSelectorEngine") => {
+                let list = self
+                    .objects
+                    .get_mut(guid)
+                    .unwrap()
+                    .data
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("selectorEngines")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .context("selector engines")?;
+                ensure!(list.len() < 128, "too many selector engines");
+                list.push(params["selectorEngine"].clone());
+                json!({})
+            }
+            ("ElementHandle", "ownerFrame") => json!({"frame":reference(&self.frame(scope)?)}),
+            _ => {
+                let work = operations::prepare(self, &object, method, params)?;
+                return Ok(Command::Work(work));
+            }
+        };
+        Ok(Command::Reply(result))
+    }
+
+    fn handle(&mut self, scope: &Scope, row: &Value) -> Result<Value> {
+        let id = text(row, "id")?;
+        let (kind, preview) = if row["element"] == true {
+            ("ElementHandle", "JSHandle@node".to_owned())
+        } else if !row["preview"].is_null() {
+            ("JSHandle", format!("JSHandle:{}", row["preview"]))
+        } else {
+            (
+                "JSHandle",
+                format!("JSHandle@{}", row["type"].as_str().unwrap_or("object")),
+            )
+        };
+        let parent = if let Some(worker) = &scope.worker {
+            self.find("Worker", |o| o.scope.worker.as_ref() == Some(worker))
+                .context("worker closed")?
+        } else {
+            self.frame(scope)?
+        };
+        Ok(reference(&self.create(
+            &parent,
+            kind,
+            scope,
+            json!({"preview":preview}),
+            json!({"id":id}),
+        )))
+    }
+    fn complete(&mut self, guid: &str, method: &str, mut result: Value) -> Result<Value> {
+        // The native close event normally disposes the dialog before
+        // the acknowledgement to its accept/dismiss returns.
+        if matches!(method, "accept" | "dismiss") {
+            return Ok(json!({}));
+        }
+        let object = self
+            .objects
+            .get(guid)
+            .context("object closed during command")?
+            .clone();
+        let scope = &object.scope;
+        Ok(match method {
+            "evaluateExpression" | "evalOnSelector" | "evalOnSelectorAll" | "jsonValue" => {
+                json!({"value":serialized::encode(&result)?})
+            }
+            "evaluateExpressionHandle" | "getProperty" | "waitForFunction" => {
+                json!({"handle":self.handle(scope,&result)?})
+            }
+            "frameElement" | "addScriptTag" | "addStyleTag" | "querySelector"
+            | "waitForSelector"
+                if !result.is_null() =>
+            {
+                json!({"element":self.handle(scope,&result)?})
+            }
+            "querySelectorAll" => {
+                let mut elements = vec![];
+                for row in result.as_array().context("expected elements")? {
+                    elements.push(self.handle(scope, row)?)
+                }
+                json!({"elements":elements})
+            }
+            "getPropertyList" => {
+                let mut props = vec![];
+                for row in result.as_array().context("expected properties")? {
+                    props.push(json!({"name":row[0],"value":self.handle(scope,&row[1])?}))
+                }
+                json!({"properties":props})
+            }
+            "dispose" => {
+                self.dispose(guid);
+                json!({})
+            }
+            "contentFrame" => {
+                let frame = Scope {
+                    frame: result.as_str().map(String::from),
+                    ..scope.clone()
+                };
+                if frame.frame.is_some() {
+                    json!({"frame":reference(&self.frame(&frame)?)})
+                } else {
+                    json!({})
+                }
+            }
+            "addInitScript" => {
+                let id = self.create(guid, "Disposable", scope, json!({}), result);
+                json!({"disposable":reference(&id)})
+            }
+            "screenshot" => json!({"binary":result["base64"].take()}),
+            "pdf" => json!({"pdf":result["base64"].take()}),
+            "credentialsCreate" => json!({"credential":result}),
+            "credentialsGet" => json!({"credentials":result}),
+            "consoleMessages" => {
+                json!({"messages":result.as_array().context("expected messages")?.iter().map(|d|super::events::console(guid,d)).collect::<Vec<_>>()})
+            }
+            "pageErrors" => {
+                json!({"errors":result.as_array().context("expected errors")?.iter().map(|d|super::events::error(guid,d)["error"].take()).collect::<Vec<_>>()})
+            }
+            "webStorageItems" => json!({"items":result}),
+            "webStorageGetItem" if !result.is_null() => json!({"value":result}),
+            "ariaSnapshot" | "ariaSnapshotJSON" => json!({"snapshot":result}),
+            "storageState" => {
+                normalize_cookies(&mut result["cookies"])?;
+                result
+            }
+            "cookies" => {
+                normalize_cookies(&mut result)?;
+                json!({"cookies":result})
+            }
+            "selectOption" => json!({"values":result}),
+            "title" | "content" | "isChecked" | "isDisabled" | "isEnabled" | "isHidden"
+            | "isVisible" | "isEditable" | "queryCount" | "getAttribute" | "textContent"
+            | "innerHTML" | "innerText" | "inputValue" | "boundingBox"
+                if !result.is_null() =>
+            {
+                json!({"value":result})
+            }
+            _ => json!({}),
+        })
+    }
+}
+
+enum Command {
+    Reply(Value),
+    Work(BoxFuture<'static, Result<Value>>),
+}
+
+// Chromium leaves an unspecified SameSite out and represents partition
+// keys as objects. Both cookie responses use the channel's stricter
+// shape, including state exported without a live page.
+fn normalize_cookies(cookies: &mut Value) -> Result<()> {
+    for cookie in cookies.as_array_mut().context("expected cookie array")? {
+        if cookie["sameSite"].is_null() {
+            cookie["sameSite"] = json!("Lax")
+        }
+        if cookie["partitionKey"].is_object() {
+            let mut partition = cookie["partitionKey"].take();
+            cookie["partitionKey"] = partition["topLevelSite"].take();
+            if let Some(cross) = partition.get("hasCrossSiteAncestor") {
+                cookie["_crHasCrossSiteAncestor"] = cross.clone()
+            }
+        }
+    }
+    Ok(())
+}

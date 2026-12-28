@@ -46,6 +46,7 @@ mod realm;
 mod record;
 mod request;
 mod route;
+mod server;
 mod session;
 mod settings;
 mod snapshot;
@@ -84,6 +85,7 @@ pub use proxy::Proxy;
 pub use realm::Frame;
 pub use request::{ApiRequestContext, ApiResponse};
 use serde_json::{Value, json};
+pub use server::{BrowserServer, ServerOptions};
 pub use session::{CdpEvent, CdpSession, ChromiumTrace, ChromiumTracingOptions};
 pub use settings::{
     OriginEntry, OriginFile, OriginStorage, StorageOptions, StorageState, WebStorage,
@@ -133,9 +135,63 @@ pub struct Browser {
     locator_checks: Option<std::sync::Arc<callbacks::LocatorChecks>>,
     download_dirs: BTreeMap<String, std::sync::Arc<download::Directory>>,
     artifacts: ArtifactDirectories,
+    // Only the owner holds the listening socket. Continuations and
+    // connected clients may borrow the wire but never inherit a server.
+    server: Option<server::Listener>,
+    guest: bool,
+}
+
+// The native allocation already exists while settings are installed.
+// Keep a cancellation guard until the identity is visible to its owner.
+// A cancelled launch on a borrowed wire cannot rely on disconnecting
+// the whole browser to release its private context or blank page.
+struct Opening {
+    wire: Wire,
+    id: String,
+    context: bool,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if self.id.is_empty() {
+            return;
+        }
+        if self.context {
+            self.wire.state(|s| {
+                s.defaults.remove(&self.id);
+            });
+            self.wire.release(
+                "",
+                "Target.disposeBrowserContext",
+                json!({"browserContextId":self.id}),
+            );
+        } else {
+            self.wire
+                .release("", "Target.closeTarget", json!({"targetId":self.id}));
+        }
+    }
 }
 
 impl Browser {
+    // A borrowed view can issue page commands but cannot close the
+    // process, publish the server again or change the owner's selection.
+    fn view(&self) -> Self {
+        Self {
+            wire: self.wire.clone(),
+            process: None,
+            id: self.id.clone(),
+            selected: self.selected.clone(),
+            contexts: self.contexts.clone(),
+            product: self.product.clone(),
+            extension: self.extension,
+            locator_checks: None,
+            download_dirs: self.download_dirs.clone(),
+            artifacts: self.artifacts.clone(),
+            server: None,
+            guest: self.guest,
+        }
+    }
+
     pub async fn launch(options: Launch) -> Result<Self> {
         let browser = Box::pin(Self::launch_ready(&options)).await?;
         if let Some(proxy) = options.proxy {
@@ -157,7 +213,7 @@ impl Browser {
         // once, only while we own the untouched startup blank. Errors,
         // partially initialized documents and user operations never retry.
         if options.browser == Engine::Firefox && browser.selected.is_empty() {
-            let (id, _) = browser.attach_blank(None).await?;
+            let (id, mut opening) = browser.attach_blank(None).await?;
             let first_signal = browser.wire.wait(|s| {
                 s.targets
                     .iter()
@@ -172,6 +228,7 @@ impl Browser {
             match timeout(Duration::from_secs(3), first_signal).await {
                 Ok(signal) => {
                     signal?;
+                    opening.id.clear();
                     browser.selected = id;
                 }
                 Err(_) => {
@@ -268,6 +325,8 @@ impl Browser {
             locator_checks: None,
             download_dirs: BTreeMap::new(),
             artifacts: ArtifactDirectories::default(),
+            server: None,
+            guest: false,
         })
     }
 
@@ -319,13 +378,28 @@ impl Browser {
         }
     }
 
+    // A server's private contexts are allocated on the same native
+    // transport. Filter before producing either a list or a page
+    // handle, even if a different caller has learned the stable ID.
+    fn visible_context(&self, state: &events::State, context: &str) -> bool {
+        if self.guest {
+            self.contexts.values().any(|id| id == context)
+        } else {
+            !state.guest_contexts.contains(context)
+        }
+    }
+
     /// Last known tab metadata. For a live document title, use
     /// [Self::refresh_tabs] or [Page::title].
     pub fn tabs(&self) -> Vec<Tab> {
         self.wire.state(|s| {
             s.targets
                 .iter()
-                .filter(|t| t.info.kind == "page" && !t.storage_document)
+                .filter(|t| {
+                    t.info.kind == "page"
+                        && !t.storage_document
+                        && self.visible_context(s, &t.info.context)
+                })
                 .map(|t| t.info.clone())
                 .collect()
         })
@@ -368,7 +442,7 @@ impl Browser {
     /// the next input to a different page, even after an index is reused.
     pub fn page(&self, id: Option<&str>) -> Result<Page<'_>> {
         let id = id.unwrap_or(&self.selected);
-        self.wire.state(|s| s.targets.iter().find(|t|t.info.id==id && t.info.kind=="page")
+        self.wire.state(|s| s.targets.iter().find(|t|t.info.id==id && t.info.kind=="page" && self.visible_context(s,&t.info.context))
             .map(|t| Page { browser:self, run:None,engines:None,session:t.session.clone(), id:t.info.id.clone(),
                 frame:None,top:t.session.clone(),offset:[0.,0.] }))
             .context("tab is closed, revoked or belongs to another browser. List tabs and select a live ID")
@@ -417,25 +491,20 @@ impl Browser {
             .as_str()
             .context("no new browser context")?
             .to_owned();
-        let initialize = async {
-            if let Some(proxy) = proxy {
-                self.install_proxy(&id, proxy).await?;
-            }
-            self.init_downloads(&id).await
+        let mut opening = Opening {
+            wire: self.wire.clone(),
+            id,
+            context: true,
         };
-        if let Err(e) = Box::pin(initialize).await {
-            self.wire.state(|s| {
-                s.defaults.remove(&id);
-            });
-            self.wire.release(
-                "",
-                "Target.disposeBrowserContext",
-                json!({"browserContextId":id}),
-            );
-            return Err(e);
+        if let Some(proxy) = proxy {
+            Box::pin(self.install_proxy(&opening.id, proxy)).await?;
         }
+        Box::pin(self.init_downloads(&opening.id)).await?;
+        let id = std::mem::take(&mut opening.id);
         self.wire.state(|s| {
-            if s.cdp_default.is_some() {
+            if self.guest {
+                s.guest_contexts.insert(id.clone());
+            } else if s.cdp_default.is_some() {
                 s.cdp_contexts.insert(id.clone());
             }
         });
@@ -456,6 +525,7 @@ impl Browser {
             .await?;
         self.wire.state(|s| {
             s.cdp_contexts.remove(id);
+            s.guest_contexts.remove(id);
             s.forget_downloads(id);
             s.defaults.remove(id);
             s.credentials.remove(id);
@@ -474,8 +544,12 @@ impl Browser {
         videos.and(traces)
     }
 
-    async fn attach_blank(&mut self, context: Option<&str>) -> Result<(String, String)> {
+    async fn attach_blank(&mut self, context: Option<&str>) -> Result<(String, Opening)> {
         let mut params = json!({"url":"about:blank"});
+        ensure!(
+            !self.guest || context.is_some() || self.contexts.contains_key(""),
+            "private connections require a context"
+        );
         if let Some(name) = context {
             if !self.contexts.contains_key(name) {
                 self.new_context(name).await?;
@@ -484,6 +558,11 @@ impl Browser {
         }
         let result = self.wire.call("", "Target.createTarget", params).await?;
         let native = result["targetId"].as_str().context("no new page")?;
+        let opening = Opening {
+            wire: self.wire.clone(),
+            id: native.into(),
+            context: false,
+        };
         let id = timeout(
             Duration::from_secs(10),
             self.wire.wait(|s| {
@@ -495,20 +574,14 @@ impl Browser {
         )
         .await
         .context("new page did not attach")??;
-        Ok((id, native.to_owned()))
+        Ok((id, opening))
     }
 
     pub async fn new_page(&mut self, context: Option<&str>) -> Result<String> {
-        let (id, native) = self.attach_blank(context).await?;
-        let result = match self.wait_initialized(&id).await {
-            Ok(()) => Box::pin(self.page(Some(&id))?.seed_pending_session()).await,
-            Err(error) => Err(error),
-        };
-        if let Err(e) = result {
-            self.wire
-                .release("", "Target.closeTarget", json!({"targetId":native}));
-            return Err(e);
-        }
+        let (id, mut opening) = self.attach_blank(context).await?;
+        self.wait_initialized(&id).await?;
+        Box::pin(self.page(Some(&id))?.seed_pending_session()).await?;
+        opening.id.clear();
         self.selected = id.clone();
         Ok(id)
     }
@@ -602,6 +675,7 @@ impl Browser {
     /// Gracefully drain a launched browser so it can flush persistent
     /// profile data. Closing an attached instance only disconnects.
     pub async fn close(mut self) -> Result<()> {
+        self.unbind().await?;
         Box::pin(self.video_before_close(None, None)).await;
         let videos = Box::pin(self.video_after_close(None, None)).await;
         let traces = Box::pin(self.finish_traces(None)).await;

@@ -192,6 +192,10 @@ pub(super) struct Listener {
 }
 
 impl Listener {
+    pub(super) fn address(&self) -> &str {
+        &self.address
+    }
+
     fn create(identity: &Identity, address: &str, first: bool) -> Result<NamedPipeServer> {
         let acl: Vec<_> = format!("D:P(A;;GA;;;{})\0", identity.sid)
             .encode_utf16()

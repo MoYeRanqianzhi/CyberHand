@@ -1,0 +1,179 @@
+//! A Playwright channel endpoint is an explicit grant of browser control.
+//! Launch grants new, isolated contexts. Binding an existing browser also
+//! publishes its current contexts. Neither gives a peer the process handle,
+//! host filesystem or another peer's private contexts.
+mod channel;
+mod events;
+mod operations;
+mod selector;
+mod serialized;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+use super::{Browser, Launch};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::Duration;
+use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use uuid::Uuid;
+
+/// By default a launched server uses a random loopback WebSocket. A bound
+/// browser uses a local pipe unless a host, port or WebSocket path is given.
+/// The endpoint grants full control of the published pages. Keep it private.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct ServerOptions {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub ws_path: Option<String>,
+    /// Descriptive labels held by the owner. No directory is opened and
+    /// no endpoint is written to a system-wide discovery registry.
+    pub workspace_dir: Option<String>,
+    pub metadata: Option<Value>,
+}
+
+/// Owns the browser process and the isolated endpoint. Closing a client
+/// connection never consumes this owner. Dropping the owner retires both.
+pub struct BrowserServer {
+    browser: Browser,
+    endpoint: String,
+}
+
+impl BrowserServer {
+    /// Launch a separate process. Each client starts with no contexts.
+    pub async fn launch(options: Launch, server: ServerOptions) -> Result<Self> {
+        let mut browser = Box::pin(Browser::launch(options)).await?;
+        let endpoint = browser.listen(String::new(), server, false).await?;
+        Ok(Self { browser, endpoint })
+    }
+    pub fn ws_endpoint(&self) -> &str {
+        &self.endpoint
+    }
+    pub fn process_id(&self) -> Option<u32> {
+        self.browser.process_id()
+    }
+    pub fn connected(&self) -> bool {
+        self.browser.connected() && self.browser.is_bound()
+    }
+    /// Resolves on process exit or loss of the native transport.
+    pub async fn wait_closed(&self) {
+        let _ = self.browser.wire.wait::<()>(|_| None).await;
+    }
+    pub async fn close(self) -> Result<()> {
+        self.browser.close().await
+    }
+    pub async fn kill(self) -> Result<()> {
+        self.browser.kill_owned().await
+    }
+}
+
+pub(super) struct Listener {
+    title: String,
+    options: ServerOptions,
+    stop: watch::Sender<()>,
+    task: JoinHandle<Result<()>>,
+}
+
+impl Browser {
+    /// Return only an owned child ID. Attached user browsers have none.
+    pub fn process_id(&self) -> Option<u32> {
+        self.process.as_ref()?.leader.id()
+    }
+    /// Immediately retire an owned child, waiting for process termination.
+    /// A browser attached via CDP or an extension is never eligible.
+    pub async fn kill_owned(mut self) -> Result<()> {
+        self.unbind().await?;
+        let process = self
+            .process
+            .as_mut()
+            .context("this connection does not own a browser process")?;
+        timeout(Duration::from_secs(10), process.leader.kill())
+            .await
+            .context("browser did not exit")?
+    }
+    /// Share the current profile and named contexts over a local endpoint.
+    /// New contexts opened by a client remain private to that connection.
+    /// The title is for identification, never a path or an access token.
+    pub async fn bind(&mut self, title: &str, options: ServerOptions) -> Result<String> {
+        ensure!(
+            !title.trim().is_empty() && title.len() <= 512,
+            "provide a browser server title"
+        );
+        self.listen(title.into(), options, true).await
+    }
+    /// Publish only new isolated contexts, leaving existing pages private.
+    pub async fn bind_isolated(&mut self, options: ServerOptions) -> Result<String> {
+        ensure!(
+            self.owned(),
+            "an isolated server requires a launched browser"
+        );
+        self.listen(String::new(), options, false).await
+    }
+    /// Return owner-supplied labels without exposing the endpoint.
+    pub fn server_info(&self) -> Option<(&str, &ServerOptions)> {
+        self.server
+            .as_ref()
+            .filter(|s| !s.task.is_finished())
+            .map(|s| (s.title.as_str(), &s.options))
+    }
+    pub fn is_bound(&self) -> bool {
+        self.server_info().is_some()
+    }
+    async fn listen(
+        &mut self,
+        title: String,
+        options: ServerOptions,
+        shared: bool,
+    ) -> Result<String> {
+        ensure!(
+            self.server.is_none() && !self.guest && self.connected(),
+            "browser is already bound or disconnected"
+        );
+        ensure!(
+            options
+                .metadata
+                .as_ref()
+                .is_none_or(|v| v.is_object() && v.to_string().len() <= 64 * 1024),
+            "expected server metadata object up to 64 KiB"
+        );
+        let (socket, endpoint) = transport::Socket::open(&options, shared).await?;
+        let mut template = self.view();
+        template.guest = true;
+        if shared {
+            if let Ok(id) = self.context_id(None) {
+                template.contexts.insert(String::new(), id);
+            }
+        } else {
+            template.selected.clear();
+            template.contexts.clear();
+            template.download_dirs.clear();
+        }
+        let (stop, shutdown) = watch::channel(());
+        let task = tokio::spawn(socket.serve(template, shutdown));
+        self.server = Some(Listener {
+            title,
+            options,
+            stop,
+            task,
+        });
+        Ok(endpoint)
+    }
+    /// Disconnect clients and stop accepting new ones. Does not close
+    /// any pre-existing browser, context or page.
+    pub async fn unbind(&mut self) -> Result<()> {
+        if let Some(mut server) = self.server.take() {
+            server.stop.send_replace(());
+            (&mut server.task)
+                .await
+                .context("browser listener stopped unexpectedly")??;
+        }
+        Ok(())
+    }
+    fn peer(&self) -> Self {
+        let mut view = self.view();
+        view.id = Uuid::new_v4().to_string();
+        view
+    }
+}

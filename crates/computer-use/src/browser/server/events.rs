@@ -1,0 +1,217 @@
+//! Translate event records only after establishing the destination's
+//! object identity. Receipts and spontaneous events can race, so opening
+//! and closing a page is idempotent on the connection's object table.
+use super::channel::{Channel, Scope, reference};
+use crate::browser::BrowserEvent;
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+
+impl Channel {
+    pub(super) fn events(&mut self) -> Result<()> {
+        let batch = self.browser.wire.state(|s| {
+            s.journal
+                .channel_events(self.cursor, &self.browser.contexts)
+        })?;
+        self.cursor = batch.cursor;
+        if !self.objects.is_empty() {
+            for event in batch.events {
+                ensure!(
+                    self.objects.len() <= 8192,
+                    "browser client exceeded the object limit"
+                );
+                self.event(event)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn publish_frame(
+        &mut self,
+        page: &str,
+        scope: &Scope,
+        id: &str,
+        parent: Option<&str>,
+        url: &str,
+        name: &str,
+    ) -> Result<String> {
+        let child = Scope {
+            frame: Some(id.to_owned()),
+            ..scope.clone()
+        };
+        if let Ok(guid) = self.frame(&child) {
+            return Ok(guid);
+        }
+        let parent = parent
+            .and_then(|id| {
+                self.frame(&Scope {
+                    frame: Some(id.into()),
+                    ..scope.clone()
+                })
+                .ok()
+            })
+            .unwrap_or(self.frame(scope)?);
+        let init =
+            json!({"url":url,"name":name,"parentFrame":reference(&parent),"loadStates":["commit"]});
+        let guid = self.create(
+            page,
+            "Frame",
+            &child,
+            init,
+            json!({"url":url,"states":["commit"]}),
+        );
+        self.emit(page, "frameAttached", json!({"frame":reference(&guid)}));
+        Ok(guid)
+    }
+    fn lifecycle(&mut self, frame: &str, state: &str) {
+        if let Some(states) = self
+            .objects
+            .get_mut(frame)
+            .and_then(|o| o.data["states"].as_array_mut())
+            && !states.iter().any(|v| v == state)
+        {
+            states.push(json!(state));
+            self.emit(frame, "loadstate", json!({"add":state}));
+        }
+    }
+    fn navigation(&mut self, page: &str, scope: &Scope, data: &Value) -> Result<()> {
+        let id = data["id"].as_str().unwrap_or_default();
+        let url = data["url"].as_str().unwrap_or_default();
+        let name = data["name"].as_str().unwrap_or_default();
+        let parent = data["parentId"].as_str();
+        let frame = if parent.is_some() {
+            self.publish_frame(page, scope, id, parent, url, name)?
+        } else {
+            self.frame(&Scope {
+                frame: Some(id.into()),
+                ..scope.clone()
+            })
+            .or_else(|_| self.frame(scope))?
+        };
+        let mut nav = json!({"url":url,"name":name});
+        if data.get("loaderId").is_some() || parent.is_some() {
+            nav["newDocument"] = json!({});
+            let old = self.objects.get_mut(&frame).unwrap().data["states"].take();
+            for state in old.as_array().into_iter().flatten() {
+                self.emit(&frame, "loadstate", json!({"remove":state}))
+            }
+            self.objects.get_mut(&frame).unwrap().data["states"] = json!([]);
+        }
+        self.objects.get_mut(&frame).unwrap().data["url"] = json!(url);
+        self.emit(&frame, "navigated", nav);
+        self.lifecycle(&frame, "commit");
+        Ok(())
+    }
+    fn event(&mut self, event: BrowserEvent) -> Result<()> {
+        let tab = &event.tab;
+        if event.event == "page" {
+            if let Some(info) = self.browser.tabs().iter().find(|t| t.id == *tab) {
+                self.publish_page(info)?;
+            }
+            return Ok(());
+        }
+        let Ok(page) = self.page(tab) else {
+            return Ok(());
+        };
+        let scope = self.objects[&page].scope.clone();
+        let context = self.context(&scope.context)?;
+        let d = &event.data;
+        match event.event.as_str() {
+            "close" => {
+                self.emit(&page, "close", json!({}));
+                self.dispose(&page);
+            }
+            "crash" => self.emit(&page, "crash", json!({})),
+            "framenavigated" => self.navigation(&page, &scope, d)?,
+            "frameattached" => {
+                if let Some(id) = d["frameId"].as_str() {
+                    self.publish_frame(&page, &scope, id, d["parentFrameId"].as_str(), "", "")?;
+                }
+            }
+            "framedetached" => {
+                if let Some(id) = d["frameId"].as_str()
+                    && let Ok(frame) = self.frame(&Scope {
+                        frame: Some(id.into()),
+                        ..scope.clone()
+                    })
+                {
+                    self.emit(&page, "frameDetached", json!({"frame":reference(&frame)}));
+                    self.dispose(&frame);
+                }
+            }
+            "load" | "domcontentloaded" => {
+                let frame = self.frame(&scope)?;
+                self.lifecycle(&frame, "domcontentloaded");
+                if event.event == "load" {
+                    self.lifecycle(&frame, "load")
+                }
+            }
+            "dialog" => {
+                if self.subscribed(&scope, "dialog") {
+                    let init = json!({"type":d["type"],"message":d["message"],"defaultValue":d["defaultPrompt"].as_str().unwrap_or_default(),"page":reference(&page)});
+                    let dialog = self.create(&page, "Dialog", &scope, init, d.clone());
+                    self.emit(&context, "dialog", json!({"dialog":reference(&dialog)}))
+                } else if self.private.contains(&scope.context)
+                    && let Ok(p) = self.browser.page(Some(tab))
+                    && p.attached(|t| t.dialog.as_ref() == Some(d))
+                        .unwrap_or(false)
+                {
+                    self.browser.wire.release(
+                        &p.session,
+                        "Page.handleJavaScriptDialog",
+                        json!({"accept":d["type"]=="beforeunload"}),
+                    );
+                }
+            }
+            "dialogclosed" => {
+                if let Some(dialog) = self.find("Dialog", |o| {
+                    o.scope.tab == *tab && o.data["identifier"] == d["identifier"]
+                }) {
+                    self.emit(
+                        &context,
+                        "dialogClosed",
+                        json!({"dialog":reference(&dialog)}),
+                    );
+                    self.dispose(&dialog);
+                }
+            }
+            "console" if self.subscribed(&scope, "console") => {
+                self.emit(&context, "console", console(&page, d))
+            }
+            "pageerror" => self.emit(&context, "pageError", error(&page, d)),
+            "worker" => {
+                let worker = Scope {
+                    worker: d["id"].as_str().map(String::from),
+                    ..scope
+                };
+                let guid = self.create(
+                    &page,
+                    "Worker",
+                    &worker,
+                    json!({"url":d["url"]}),
+                    Value::Null,
+                );
+                self.emit(&page, "worker", json!({"worker":reference(&guid)}))
+            }
+            "workerclosed" => {
+                if let Some(guid) =
+                    self.find("Worker", |o| o.scope.worker.as_deref() == d["id"].as_str())
+                {
+                    self.emit(&guid, "close", json!({}));
+                    self.dispose(&guid)
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn console(page: &str, d: &Value) -> Value {
+    json!({"page":reference(page),"args":[],"type":d["type"].as_str().unwrap_or("log"),
+        "text":d["text"].as_str().unwrap_or_default(),"timestamp":d["timestamp"].as_f64().unwrap_or_default(),
+        "location":{"url":d["url"].as_str().unwrap_or_default(),"lineNumber":d["lineNumber"].as_u64().unwrap_or_default(),"columnNumber":d["columnNumber"].as_u64().unwrap_or_default()}})
+}
+pub(super) fn error(page: &str, d: &Value) -> Value {
+    let message = d["text"].as_str().unwrap_or("Error");
+    json!({"page":reference(page),"error":{"error":{"name":"Error","message":message,"stack":message}},
+        "location":{"url":d["url"].as_str().unwrap_or_default(),"line":d["lineNumber"].as_u64().unwrap_or_default(),"column":d["columnNumber"].as_u64().unwrap_or_default()}})
+}

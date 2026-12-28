@@ -367,6 +367,84 @@ impl Settings {
 }
 
 impl Browser {
+    /// Apply context defaults before opening a document, using the
+    /// same settings for local, embedded and connected browsers. Set
+    /// initialize only on first use to avoid restoring state over a
+    /// live sign-in. The caller owns any recording directories.
+    pub async fn configure_context(
+        &mut self,
+        name: Option<&str>,
+        ctx: &Value,
+        initialize: bool,
+    ) -> Result<()> {
+        ensure!(ctx.is_object(), "expected context settings");
+        let mut operations = Vec::new();
+        if initialize && let Some(state) = ctx.get("storageState") {
+            operations.push(json!({"action":"state-load","state":state,"merge":true}));
+        }
+        if initialize && let Some(permissions) = ctx.get("permissions") {
+            operations.push(json!({"action":"grant-permissions","permissions":permissions}));
+        }
+        if let Some(view) = ctx.get("viewport").filter(|v| !v.is_null()) {
+            operations.push(json!({"action":"resize","width":view["width"],"height":view["height"],"deviceScaleFactor":ctx["deviceScaleFactor"],
+                "isMobile":ctx["isMobile"],"hasTouch":ctx["hasTouch"],"screen":ctx["screen"]}));
+        } else if let Some(touch) = ctx.get("hasTouch") {
+            operations.push(json!({"action":"set-touch","hasTouch":touch}));
+        }
+        if ["colorScheme", "contrast", "reducedMotion", "forcedColors"]
+            .iter()
+            .any(|key| ctx.get(key).is_some())
+        {
+            operations.push(json!({"action":"emulate-media","colorScheme":ctx["colorScheme"],"contrast":ctx["contrast"],
+                "reducedMotion":ctx["reducedMotion"],"forcedColors":ctx["forcedColors"]}));
+        }
+        for (field, action, name) in [
+            ("locale", "set-locale", "locale"),
+            ("timezoneId", "set-timezone", "timezoneId"),
+            ("extraHTTPHeaders", "set-headers", "headers"),
+            ("httpCredentials", "set-http-credentials", "credentials"),
+            ("userAgent", "set-user-agent", "userAgent"),
+            ("javaScriptEnabled", "javascript", "enabled"),
+            ("bypassCSP", "bypass-csp", "enabled"),
+        ] {
+            if let Some(value) = ctx.get(field) {
+                operations.push(json!({"action":action,(name):value}));
+            }
+        }
+        if let Some(geo) = ctx.get("geolocation").filter(|v| !v.is_null()) {
+            operations.push(json!({"action":"set-geolocation","latitude":geo["latitude"],"longitude":geo["longitude"],"accuracy":geo["accuracy"]}));
+        }
+        if ctx["offline"] == true {
+            operations.push(json!({"action":"network-state-set","state":"offline"}));
+        }
+        for mut op in operations {
+            if self.owned() || name.is_some() {
+                op["contextWide"] = json!(true);
+            }
+            if let Some(key) = name {
+                op["context"] = json!(key)
+            }
+            Box::pin(self.execute(op)).await?;
+        }
+        if let Some(value) = ctx.get("recordVideo").filter(|v| !v.is_null()) {
+            let mut video: super::VideoOptions = serde_json::from_value(value.clone())?;
+            if video.size.is_none()
+                && let (Some(w), Some(h)) = (
+                    ctx["viewport"]["width"].as_u64(),
+                    ctx["viewport"]["height"].as_u64(),
+                )
+            {
+                let scale = (800. / w.max(h) as f64).min(1.);
+                video.size = Some(super::VideoSize {
+                    width: (w as f64 * scale).round() as u32,
+                    height: (h as f64 * scale).round() as u32,
+                })
+            }
+            Box::pin(self.record_video(name, video)).await?;
+        }
+        Ok(())
+    }
+
     /// Resolve a context name to its current native identity. Opening
     /// a new context with a reused name creates a different identity.
     /// Pair this with the browser ID when indexing external state.
@@ -383,6 +461,13 @@ impl Browser {
                     .cloned()
                     .context("unknown browser context");
             }
+            if self.guest {
+                return self
+                    .contexts
+                    .get("")
+                    .cloned()
+                    .context("private connections have no default profile");
+            }
             return self
                 .wire
                 .state(|s| {
@@ -391,6 +476,7 @@ impl Browser {
                             .iter()
                             .find(|t| {
                                 t.info.kind == "page"
+                                    && self.visible_context(s, &t.info.context)
                                     && !self.contexts.values().any(|id| id == &t.info.context)
                             })
                             .map(|t| t.info.context.clone())

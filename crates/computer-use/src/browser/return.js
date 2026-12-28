@@ -12,7 +12,11 @@ value=>{
         if(v instanceof URL)return ["url",v.href]
         if(v instanceof RegExp)return ["regexp",v.source,v.flags]
         if(v instanceof Error)return ["error",v.name,v.message,v.stack]
-        if(ArrayBuffer.isView(v))return ["bytes",Array.from(new Uint8Array(v.buffer,v.byteOffset,v.byteLength))]
+        if(ArrayBuffer.isView(v)){
+            const types={Int8Array:"i8",Uint8Array:"ui8",Uint8ClampedArray:"ui8c",Int16Array:"i16",Uint16Array:"ui16",Int32Array:"i32",Uint32Array:"ui32",Float16Array:"f16",Float32Array:"f32",Float64Array:"f64",BigInt64Array:"bi64",BigUint64Array:"bui64"}
+            const type=v.constructor.name
+            return ["bytes",Array.from(new Uint8Array(v.buffer,v.byteOffset,v.byteLength)),Object.hasOwn(types,type)?types[type]:"ui8"]
+        }
         if(v instanceof ArrayBuffer)return ["bytes",Array.from(new Uint8Array(v))]
         if(seen.has(v))return ["link",seen.get(v)]
         seen.set(v,seen.size)

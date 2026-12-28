@@ -41,6 +41,48 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    // A remote connection consumes one ordered stream across its own
+    // contexts. Filter by the context recorded at event time, including
+    // for tabs that closed before the subscriber woke up.
+    pub(super) fn channel_events(
+        &self,
+        after: u64,
+        contexts: &std::collections::BTreeMap<String, String>,
+    ) -> Result<EventBatch> {
+        ensure!(
+            after >= self.floor && after <= self.next,
+            "browser client fell behind the event stream"
+        );
+        let mut events = Vec::new();
+        let mut bytes = 0;
+        let mut cursor = after;
+        for row in self
+            .rows
+            .range(self.rows.partition_point(|r| r.entry.cursor <= after)..)
+        {
+            if contexts.values().any(|id| id == &row.context) {
+                if events.len() >= 128 || bytes + row.bytes > 1 << 20 {
+                    return Ok(EventBatch {
+                        cursor,
+                        events,
+                        more: true,
+                    });
+                }
+                bytes += row.bytes;
+                events.push(row.entry.clone());
+            }
+            cursor = row.entry.cursor;
+        }
+        Ok(EventBatch {
+            cursor: self.next,
+            events,
+            more: false,
+        })
+    }
+    pub(super) fn advanced(&self, cursor: u64) -> bool {
+        self.next > cursor
+    }
+
     pub fn push(&mut self, tab: &Tab, event: &str, mut data: Value) {
         let mut bytes = data.to_string().len();
         if bytes > 256 << 10 {
@@ -209,7 +251,9 @@ impl State {
                 "filechooser",
                 json!({"multiple":p["mode"]=="selectMultiple","frameId":p["frameId"],"chooserId":self.sequence}),
             ),
-            "Page.frameAttached" => ("frameattached", p.clone()),
+            // Juggler also reports the initial top frame here. It is
+            // already represented by the page's original main frame.
+            "Page.frameAttached" if p["parentFrameId"].is_string() => ("frameattached", p.clone()),
             "Page.frameDetached" if p["reason"] != "swap" => ("framedetached", p.clone()),
             "Page.frameNavigated" => ("framenavigated", p["frame"].clone()),
             "Page.navigatedWithinDocument" => {
@@ -225,11 +269,12 @@ impl State {
         self.journal.push(owner, name, data)
     }
 
-    fn batch(&self, tab: &str, query: &Query<'_>) -> Result<EventBatch> {
-        let current = self
-            .targets
-            .iter()
-            .find(|t| t.info.id == tab && !t.storage_document);
+    fn batch(&self, browser: &Browser, tab: &str, query: &Query<'_>) -> Result<EventBatch> {
+        let current = self.targets.iter().find(|t| {
+            t.info.id == tab
+                && !t.storage_document
+                && browser.visible_context(self, &t.info.context)
+        });
         let log = &self.journal;
         ensure!(
             query.after >= log.floor && query.after <= log.next,
@@ -243,6 +288,10 @@ impl State {
         let offset = log.rows.partition_point(|r| r.entry.cursor <= query.after);
         for row in log.rows.range(offset..) {
             let e = &row.entry;
+            if !browser.visible_context(self, &row.context) {
+                cursor = e.cursor;
+                continue;
+            }
             if e.tab == tab && e.event == "close" {
                 closed = true
             }
@@ -309,7 +358,7 @@ impl Browser {
                 if s.journal.next == query.after && s.targets.iter().any(|t| t.info.id == tab) {
                     return None;
                 }
-                let batch = s.batch(tab, &query);
+                let batch = s.batch(self, tab, &query);
                 if batch.as_ref().is_ok_and(|b| b.events.is_empty()) {
                     None
                 } else {
@@ -320,7 +369,7 @@ impl Browser {
                 return answer?;
             }
         }
-        self.wire.state(|s| s.batch(tab, &query))
+        self.wire.state(|s| s.batch(self, tab, &query))
     }
 
     pub(super) async fn event_command(&self, tab: &str, action: &str, p: &Value) -> Result<Value> {

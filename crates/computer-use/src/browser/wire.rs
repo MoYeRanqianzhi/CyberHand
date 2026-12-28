@@ -103,22 +103,44 @@ fn protocol_message(session: &str, method: &str, params: Value) -> Value {
     command
 }
 
-// Close the narrow race between the reader sending an attachment and
-// the waiting future accepting it. Closing the receiver first makes the
-// reader responsible for replies still in flight.
-struct AttachmentReply<'a> {
-    wire: &'a Wire,
-    rx: oneshot::Receiver<Result<Value>>,
+// Creating a native resource has two owners in succession. If a future
+// is dropped before the protocol returns the identity, the reader must
+// return it. After delivery the receiver itself owns that obligation.
+#[derive(Clone, Copy)]
+struct Allocation {
+    field: &'static str,
+    release: &'static str,
 }
 
-impl Drop for AttachmentReply<'_> {
+impl Allocation {
+    fn for_method(method: &str) -> Option<Self> {
+        let (field, release) = match method {
+            "Target.attachToBrowserTarget" => ("sessionId", "Target.detachFromTarget"),
+            "Target.createBrowserContext" => ("browserContextId", "Target.disposeBrowserContext"),
+            "Target.createTarget" => ("targetId", "Target.closeTarget"),
+            _ => return None,
+        };
+        Some(Self { field, release })
+    }
+    fn params(self, result: &Value) -> Option<Value> {
+        let id = result[self.field].as_str()?;
+        Some(json!({(self.field):id}))
+    }
+}
+
+struct AllocationReply<'a> {
+    wire: &'a Wire,
+    rx: oneshot::Receiver<Result<Value>>,
+    allocation: Allocation,
+}
+
+impl Drop for AllocationReply<'_> {
     fn drop(&mut self) {
         self.rx.close();
         if let Ok(Ok(value)) = self.rx.try_recv()
-            && let Some(sid) = value["sessionId"].as_str()
+            && let Some(params) = self.allocation.params(&value)
         {
-            self.wire
-                .release("", "Target.detachFromTarget", json!({"sessionId":sid}));
+            self.wire.release("", self.allocation.release, params);
         }
     }
 }
@@ -251,8 +273,12 @@ impl Wire {
             .send(Work::One((command, Some(reply), script)))
             .await
             .map_err(|_| self.disconnected())?;
-        if method == "Target.attachToBrowserTarget" {
-            let mut pending = AttachmentReply { wire: self, rx };
+        if let Some(allocation) = Allocation::for_method(method) {
+            let mut pending = AllocationReply {
+                wire: self,
+                rx,
+                allocation,
+            };
             (&mut pending.rx).await
         } else {
             rx.await
@@ -315,9 +341,9 @@ async fn pump(
 ) -> Result<()> {
     let mut sequence = 0u64;
     let mut pending = HashMap::<u64, Response>::new();
-    // A cancelled attach may receive its first native handle after
-    // the caller has gone. The reader is then its only possible owner.
-    let mut attaching_clients = std::collections::HashSet::<u64>::new();
+    // Keep the cleanup descriptor even when an abandoned response
+    // channel is pruned under load.
+    let mut allocations = HashMap::<u64, Allocation>::new();
     let mut scripts = HashMap::<u64, (String, Uuid)>::new();
     let mut sources = HashMap::<u64, super::coverage::Source>::new();
     let mut bodies = HashMap::<u64, super::network::har::ReadBody>::new();
@@ -388,13 +414,13 @@ async fn pump(
                         } else {
                             Ok(data["result"].take())
                         };
-                        let attachment=attaching_clients.remove(&id);
+                        let allocation=allocations.remove(&id);
                         if let Err(Ok(unclaimed)) = reply.send(value)
-                            && attachment && unclaimed["sessionId"].is_string() {
-                            commands.push((message("","Target.detachFromTarget",json!({"sessionId":unclaimed["sessionId"]})),None,None));
+                            && let Some(a)=allocation && let Some(params)=a.params(&unclaimed) {
+                            commands.push((message("",a.release,params),None,None));
                         }
-                    }else if attaching_clients.remove(&id) && data["result"]["sessionId"].is_string(){
-                        commands.push((message("","Target.detachFromTarget",json!({"sessionId":data["result"]["sessionId"]})),None,None));
+                    }else if let Some(a)=allocations.remove(&id) && let Some(params)=a.params(&data["result"]){
+                        commands.push((message("",a.release,params),None,None));
                     }
                 } else {
                     let mut shared=state.lock().unwrap();
@@ -466,8 +492,13 @@ async fn pump(
                         continue;
                     }
                 }
-                if command["method"] == "Target.attachToBrowserTarget" {
-                    attaching_clients.insert(sequence);
+                if let Some(a) = command["method"].as_str().and_then(Allocation::for_method) {
+                    if allocations.len() >= 128 {
+                        let _ = reply
+                            .send(Err(anyhow::anyhow!("too many pending browser allocations")));
+                        continue;
+                    }
+                    allocations.insert(sequence, a);
                 }
                 pending.insert(sequence, reply);
             }
@@ -498,41 +529,50 @@ mod tests {
         let wire =
             Wire::websocket(WebSocketStream::from_raw_socket(client, Role::Client, None).await);
         let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
-        for accepted in [false, true] {
-            // Poll once to queue the operation, then deliberately leave
-            // the receiver unpolled while its answer crosses the wire.
-            let mut opening = Box::pin(wire.call("", "Target.attachToBrowserTarget", json!({})));
-            assert!(futures_util::poll!(&mut opening).is_pending());
-            let command = peer.receive().await?.unwrap();
-            assert_eq!(command["method"], "Target.attachToBrowserTarget");
-            let mut pending = Some(opening);
-            if !accepted {
-                drop(pending.take());
-            }
-            let sid = Uuid::new_v4().to_string();
-            Transport::send(
-                &mut peer,
-                json!({"id":command["id"],"result":{"sessionId":sid}}),
-            )
-            .await?;
-            if accepted {
-                // A subsequent event acts as a barrier after the reply.
-                Transport::send(&mut peer, json!({"method":"Browser.barrier","params":{}})).await?;
-            }
-            Transport::flush(&mut peer).await?;
-            if accepted {
-                timeout(
-                    Duration::from_secs(2),
-                    wire.wait(|s| (s.sequence != 0).then_some(())),
+        for method in [
+            "Target.attachToBrowserTarget",
+            "Target.createBrowserContext",
+            "Target.createTarget",
+        ] {
+            let allocation = Allocation::for_method(method).unwrap();
+            for accepted in [false, true] {
+                // Poll once to queue the operation, then deliberately leave
+                // the receiver unpolled while its answer crosses the wire.
+                let mut opening = Box::pin(wire.call("", method, json!({})));
+                assert!(futures_util::poll!(&mut opening).is_pending());
+                let command = peer.receive().await?.unwrap();
+                assert_eq!(command["method"], method);
+                let mut pending = Some(opening);
+                if !accepted {
+                    drop(pending.take());
+                }
+                let sid = Uuid::new_v4().to_string();
+                let before = wire.state(|s| s.sequence);
+                Transport::send(
+                    &mut peer,
+                    json!({"id":command["id"],"result":{(allocation.field):sid}}),
                 )
-                .await??;
-                drop(pending.take());
+                .await?;
+                if accepted {
+                    // A subsequent event acts as a barrier after the reply.
+                    Transport::send(&mut peer, json!({"method":"Browser.barrier","params":{}}))
+                        .await?;
+                }
+                Transport::flush(&mut peer).await?;
+                if accepted {
+                    timeout(
+                        Duration::from_secs(2),
+                        wire.wait(|s| (s.sequence != before).then_some(())),
+                    )
+                    .await??;
+                    drop(pending.take());
+                }
+                let cleanup = timeout(Duration::from_secs(2), peer.receive())
+                    .await??
+                    .unwrap();
+                assert_eq!(cleanup["method"], allocation.release);
+                assert_eq!(cleanup["params"][allocation.field], sid);
             }
-            let cleanup = timeout(Duration::from_secs(2), peer.receive())
-                .await??
-                .unwrap();
-            assert_eq!(cleanup["method"], "Target.detachFromTarget");
-            assert_eq!(cleanup["params"]["sessionId"], sid);
         }
         Ok(())
     }

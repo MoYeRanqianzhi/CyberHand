@@ -574,73 +574,9 @@ impl Profile {
         name: Option<&str>,
         initialize: bool,
     ) -> Result<()> {
-        let ctx = &self.context;
-        let mut operations = Vec::new();
-        if initialize && let Some(state) = ctx.get("storageState") {
-            operations.push(json!({"action":"state-load","state":state,"merge":true}));
-        }
-        if initialize && let Some(permissions) = ctx.get("permissions") {
-            operations.push(json!({"action":"grant-permissions","permissions":permissions}));
-        }
-        if let Some(view) = ctx.get("viewport").filter(|v| !v.is_null()) {
-            operations.push(json!({"action":"resize","width":view["width"],"height":view["height"],"deviceScaleFactor":ctx["deviceScaleFactor"],
-                "isMobile":ctx["isMobile"],"hasTouch":ctx["hasTouch"],"screen":ctx["screen"]}));
-        } else if let Some(touch) = ctx.get("hasTouch") {
-            operations.push(json!({"action":"set-touch","hasTouch":touch}));
-        }
-        if ["colorScheme", "contrast", "reducedMotion", "forcedColors"]
-            .iter()
-            .any(|key| ctx.get(key).is_some())
-        {
-            operations.push(json!({"action":"emulate-media","colorScheme":ctx["colorScheme"],"contrast":ctx["contrast"],
-                "reducedMotion":ctx["reducedMotion"],"forcedColors":ctx["forcedColors"]}));
-        }
-        for (field, action, name) in [
-            ("locale", "set-locale", "locale"),
-            ("timezoneId", "set-timezone", "timezoneId"),
-            ("extraHTTPHeaders", "set-headers", "headers"),
-            ("httpCredentials", "set-http-credentials", "credentials"),
-            ("userAgent", "set-user-agent", "userAgent"),
-            ("javaScriptEnabled", "javascript", "enabled"),
-            ("bypassCSP", "bypass-csp", "enabled"),
-        ] {
-            if let Some(value) = ctx.get(field) {
-                operations.push(json!({"action":action,(name):value}));
-            }
-        }
-        if let Some(geo) = ctx.get("geolocation").filter(|v| !v.is_null()) {
-            operations.push(json!({"action":"set-geolocation","latitude":geo["latitude"],"longitude":geo["longitude"],"accuracy":geo["accuracy"]}));
-        }
-        if ctx["offline"] == true {
-            operations.push(json!({"action":"network-state-set","state":"offline"}));
-        }
-        for mut op in operations {
-            if browser.owned() || name.is_some() {
-                op["contextWide"] = json!(true);
-            }
-            if let Some(key) = name {
-                op["context"] = json!(key)
-            }
-            Box::pin(browser.execute(op)).await?;
-        }
-        if let Some(value) = ctx.get("recordVideo").filter(|v| !v.is_null()) {
-            let mut video: cyberhand_computer_use::browser::VideoOptions =
-                serde_json::from_value(value.clone())?;
-            if video.size.is_none()
-                && let (Some(w), Some(h)) = (
-                    ctx["viewport"]["width"].as_u64(),
-                    ctx["viewport"]["height"].as_u64(),
-                )
-            {
-                let scale = (800. / w.max(h) as f64).min(1.);
-                video.size = Some(cyberhand_computer_use::browser::VideoSize {
-                    width: (w as f64 * scale).round() as u32,
-                    height: (h as f64 * scale).round() as u32,
-                })
-            }
-            Box::pin(browser.record_video(name, video)).await?;
-        }
-        Ok(())
+        browser
+            .configure_context(name, &self.context, initialize)
+            .await
     }
 
     // Download policy needs a visible target. Permission grants have

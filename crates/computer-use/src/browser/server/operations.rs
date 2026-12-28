@@ -1,0 +1,507 @@
+//! Only allow explicitly mapped channel methods. Copy individual option
+//! fields, never a peer's entire parameter object, into a native operation.
+//! In particular a page cannot nominate another tab, a host path, a raw
+//! protocol method or the run that owns a suspended callback.
+use super::{
+    channel::{Channel, Object},
+    selector, serialized,
+};
+use crate::browser::{actions::text, route};
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::future::BoxFuture;
+use serde_json::{Value, json};
+
+pub(super) fn headers(input: &Value) -> Result<Value> {
+    let mut object = json!({});
+    for pair in route::headers(input)? {
+        object[text(&pair, "name")?] = pair["value"].clone();
+    }
+    Ok(object)
+}
+
+fn copy(p: &Value, out: &mut Value, keys: &str) {
+    for key in keys.split_ascii_whitespace() {
+        if let Some(value) = p.get(key) {
+            out[key] = value.clone()
+        }
+    }
+}
+
+fn context_action(method: &str, p: &Value, out: &mut Value) -> Result<&'static str> {
+    Ok(match method {
+        "cookies" => {
+            copy(p, out, "urls");
+            "cookie-list"
+        }
+        "addCookies" => {
+            copy(p, out, "cookies");
+            "cookie-add"
+        }
+        "clearCookies" => {
+            for field in ["name", "domain", "path"] {
+                if let Some(pattern) = p.get(format!("{field}RegexSource")) {
+                    out[field] = json!({"regex":pattern,"flags":p[format!("{field}RegexFlags")].as_str().unwrap_or_default()})
+                } else {
+                    copy(p, out, field)
+                }
+            }
+            "cookie-clear"
+        }
+        "storageState" => {
+            copy(p, out, "indexedDB opfs credentials");
+            "state-save"
+        }
+        "setStorageState" => {
+            out["state"] = p["storageState"].clone();
+            "state-load"
+        }
+        "setOffline" => {
+            out["state"] = json!(if p["offline"] == true {
+                "offline"
+            } else {
+                "online"
+            });
+            "network-state-set"
+        }
+        "setGeolocation" if p["geolocation"].is_null() => "clear-geolocation",
+        "setGeolocation" => {
+            copy(&p["geolocation"], out, "latitude longitude accuracy");
+            "set-geolocation"
+        }
+        "setHTTPCredentials" => {
+            out["credentials"] = p["httpCredentials"].clone();
+            "set-http-credentials"
+        }
+        "setUserAgent" => {
+            copy(p, out, "userAgent");
+            "set-user-agent"
+        }
+        "grantPermissions" => {
+            copy(p, out, "permissions origin");
+            "grant-permissions"
+        }
+        "clearPermissions" => "clear-permissions",
+        "credentialsInstall" => "credentials-install",
+        "credentialsCreate" => {
+            copy(p, out, "rpId");
+            out["options"] = json!({});
+            copy(
+                p,
+                &mut out["options"],
+                "id userHandle privateKey publicKey signCount",
+            );
+            "credentials-create"
+        }
+        "credentialsGet" => {
+            copy(p, out, "id rpId");
+            "credentials-get"
+        }
+        "credentialsDelete" => {
+            copy(p, out, "id");
+            "credentials-delete"
+        }
+        other if other.starts_with("clock") => {
+            for key in ["time", "ticks"] {
+                if let Some(v) = p
+                    .get(format!("{key}String"))
+                    .or_else(|| p.get(format!("{key}Number")))
+                {
+                    out[key] = v.clone()
+                }
+            }
+            match other {
+                "clockInstall" => "clock-install",
+                "clockSetFixedTime" => "clock-set-fixed-time",
+                "clockSetSystemTime" => "clock-set-system-time",
+                "clockPauseAt" => "clock-pause-at",
+                "clockRunFor" => "clock-run-for",
+                "clockFastForward" => "clock-fast-forward",
+                "clockResume" => "clock-resume",
+                _ => bail!("unknown clock method"),
+            }
+        }
+        _ => bail!("unsupported browser context method {method}"),
+    })
+}
+
+fn page_action(method: &str, p: &Value, out: &mut Value) -> Result<String> {
+    copy(
+        p,
+        out,
+        "waitUntil button clickCount key text delay steps x y",
+    );
+    Ok(match method{
+        "keyboardDown"=>"keydown",
+        "keyboardUp"=>"keyup",
+        "keyboardPress"=>"press",
+        "keyboardType"=>"type",
+        "keyboardInsertText"=>"insert-text",
+        "mouseMove"=>"mousemove",
+        "mouseDown"=>"mousedown",
+        "mouseUp"=>"mouseup",
+        "mouseClick"=>"click",
+        "mouseWheel"=>{out["dx"]=p["deltaX"].clone();out["dy"]=p["deltaY"].clone();"mousewheel"}
+        "touchscreenTap"=>"tap",
+        "setViewportSize"=>{copy(&p["viewportSize"],out,"width height");"resize"}
+        "emulateMedia"=>{copy(p,out,"media colorScheme reducedMotion forcedColors contrast");"emulate-media"}
+        "bringToFront"=>"bring-to-front",
+        "reload"=>"reload","goBack"=>"go-back","goForward"=>"go-forward",
+        "requestGC"=>"request-gc",
+        "hideHighlight"=>"hide-highlight",
+        "consoleMessages"|"pageErrors"|"clearConsoleMessages"|"clearPageErrors"=>{
+            out["all"]=json!(true);out["onlyMessages"]=json!(!method.ends_with("Errors"));out["level"]=json!("debug");out["clear"]=json!(method.starts_with("clear"));
+            if method.ends_with("Errors"){"page-errors"}else{"console"}
+        }
+        "pdf"=>{
+            copy(p,out,"scale displayHeaderFooter headerTemplate footerTemplate printBackground landscape pageRanges format width height preferCSSPageSize margin tagged outline omitBackground");
+            "pdf"
+        }
+        "webStorageItems"|"webStorageGetItem"|"webStorageSetItem"|"webStorageRemoveItem"|"webStorageClear"=>{
+            let kind=text(p,"kind")?;
+            ensure!(matches!(kind,"session"|"local"),"invalid storage kind");
+            if let Some(key)=p.get("name"){out["key"]=key.clone()}
+            copy(p,out,"value");
+            let action=match method{"webStorageItems"=>"list","webStorageGetItem"=>"get","webStorageSetItem"=>"set","webStorageRemoveItem"=>"delete",_=>"clear"};
+            return Ok(format!("{kind}storage-{action}"))
+        }
+        _=>bail!("unsupported page method {method}"),
+    }.into())
+}
+
+fn locator_action(method: &str, p: &Value, out: &mut Value) -> Result<&'static str> {
+    copy(
+        p,
+        out,
+        "position modifiers force trial delay button clickCount noWaitAfter waitUntil steps",
+    );
+    Ok(match method {
+        "goto" => {
+            copy(p, out, "url referer");
+            out["response"] = json!(true);
+            "goto"
+        }
+        "setContent" => {
+            copy(p, out, "html");
+            "set-content"
+        }
+        "title" => "title",
+        "content" => "content",
+        "ariaSnapshot" | "ariaSnapshotJSON" => {
+            copy(p, out, "mode depth boxes");
+            if method == "ariaSnapshot" {
+                "aria-snapshot"
+            } else {
+                "aria-snapshot-json"
+            }
+        }
+        "click" => "click",
+        "dblclick" => "dblclick",
+        "hover" => "hover",
+        "check" => "check",
+        "uncheck" => "uncheck",
+        "tap" => "tap",
+        "press" => {
+            copy(p, out, "key");
+            "press"
+        }
+        "type" => {
+            copy(p, out, "text");
+            "type"
+        }
+        "focus" => "focus",
+        "blur" => "blur",
+        "fill" => {
+            out["text"] = p["value"].clone();
+            "fill"
+        }
+        "selectText" => "select-text",
+        "scrollIntoViewIfNeeded" => "scroll",
+        "selectOption" => {
+            ensure!(p.get("elements").is_none(), "expected option values");
+            let mut values = vec![];
+            for option in p["options"].as_array().into_iter().flatten() {
+                values.push(option.get("valueOrLabel").unwrap_or(option).clone())
+            }
+            out["values"] = json!(values);
+            "select"
+        }
+        "setInputFiles" | "drop" => {
+            ensure!(
+                ["localPaths", "localDirectory", "directoryStream", "streams"]
+                    .iter()
+                    .all(|name| p.get(name).is_none()),
+                "a remote upload requires file payloads"
+            );
+            let mut files = vec![];
+            for file in p["payloads"].as_array().into_iter().flatten() {
+                files.push(json!({"name":text(file,"name")?,"mimeType":file["mimeType"].as_str().unwrap_or("application/octet-stream"),"base64":text(file,"buffer")?}))
+            }
+            out["payloads"] = json!(files);
+            if method == "drop" {
+                copy(p, out, "data");
+                "drop"
+            } else {
+                "upload"
+            }
+        }
+        "dragAndDrop" => {
+            selector::apply(out, text(p, "source")?, false)?;
+            let mut target = json!({});
+            selector::apply(&mut target, text(p, "target")?, false)?;
+            ensure!(
+                target["frames"] == out["frames"],
+                "cross-frame drag is unavailable"
+            );
+            out["to"] = target["target"].take();
+            copy(p, out, "sourcePosition targetPosition");
+            "drag"
+        }
+        "inputValue" => "input-value",
+        "innerHTML" => "inner-html",
+        "innerText" => "inner-text",
+        "textContent" => "text-content",
+        "getAttribute" => {
+            copy(p, out, "name");
+            "attribute"
+        }
+        "querySelector" => {
+            out["optional"] = json!(true);
+            "handle-node"
+        }
+        "querySelectorAll" => "handle-nodes",
+        "queryCount" => "count",
+        "isVisible" => "visible",
+        "isHidden" => "hidden",
+        "isEnabled" => "enabled",
+        "isDisabled" => "disabled",
+        "isChecked" => "checked",
+        "isEditable" => "editable",
+        "boundingBox" => "bounding-box",
+        "contentFrame" => "content-frame",
+        "highlight" => "highlight",
+        "hideHighlight" => "hide-highlight",
+        "waitForSelector" | "waitForElementState" => {
+            copy(p, out, "state");
+            "wait-for"
+        }
+        "waitForTimeout" => {
+            out["ms"] = p["waitTimeout"].clone();
+            "wait-for-timeout"
+        }
+        _ => bail!("unsupported locator method {method}"),
+    })
+}
+
+fn argument(peer: &Channel, source: &Object, p: &Value, out: &mut Value) -> Result<()> {
+    let mut handles = Vec::new();
+    for reference in p["handles"]
+        .as_array()
+        .context("expected evaluation handles")?
+    {
+        let object = peer
+            .objects
+            .get(text(reference, "guid")?)
+            .context("unknown evaluation handle")?;
+        ensure!(
+            matches!(object.kind, "JSHandle" | "ElementHandle")
+                && object.scope.tab == source.scope.tab
+                && object.scope.frame == source.scope.frame
+                && object.scope.worker == source.scope.worker,
+            "handle belongs to another execution context"
+        );
+        handles.push(text(&object.data, "id")?)
+    }
+    out["arg"] = serialized::decode(&p["value"], handles.len())?;
+    out["handles"] = json!(handles);
+    Ok(())
+}
+
+pub(super) fn prepare(
+    peer: &Channel,
+    object: &Object,
+    method: &str,
+    p: &Value,
+) -> Result<BoxFuture<'static, Result<Value>>> {
+    let scope = &object.scope;
+    let mut out = json!({"_script":peer.run.to_string(),"context":scope.context});
+    copy(p, &mut out, "timeout");
+    if scope.tab.is_empty() {
+        out["contextWide"] = json!(true)
+    } else {
+        peer.browser.page(Some(&scope.tab))?;
+        out["tab"] = json!(scope.tab);
+    }
+    if let Some(id) = &scope.frame {
+        out["frameId"] = json!(id)
+    }
+    if let Some(id) = &scope.worker {
+        out["worker"] = json!(id)
+    }
+    let is_handle = matches!(object.kind, "JSHandle" | "ElementHandle");
+    let evaluation = matches!(
+        method,
+        "evaluateExpression"
+            | "evaluateExpressionHandle"
+            | "evalOnSelector"
+            | "evalOnSelectorAll"
+            | "waitForFunction"
+            | "getProperty"
+            | "jsonValue"
+            | "getPropertyList"
+            | "dispose"
+    );
+    if is_handle {
+        if evaluation && !matches!(method, "evalOnSelector" | "evalOnSelectorAll") {
+            out["handle"] = object.data["id"].clone()
+        } else {
+            ensure!(object.kind == "ElementHandle", "expected an element handle");
+            out["target"] = json!([{"by":"handle","value":object.data["id"]}]);
+        }
+    }
+    if matches!(object.kind, "Frame" | "ElementHandle")
+        && let Some(s) = p.get("selector")
+    {
+        let many = matches!(
+            method,
+            "queryCount"
+                | "querySelectorAll"
+                | "evalOnSelectorAll"
+                | "ariaSnapshot"
+                | "ariaSnapshotJSON"
+                | "highlight"
+                | "hideHighlight"
+        );
+        selector::apply(
+            &mut out,
+            s.as_str().context("invalid selector")?,
+            !many && p["strict"] != true,
+        )?;
+    }
+    let action = match (object.kind, method) {
+        ("BrowserContext" | "Page", "addInitScript") => {
+            out["code"] = p["source"].clone();
+            "add-init-script"
+        }
+        ("Disposable", "dispose") => {
+            out["identifier"] = object.data["identifier"].clone();
+            "remove-init-script"
+        }
+        ("BrowserContext" | "Page", "setExtraHTTPHeaders") => {
+            out["headers"] = headers(&p["headers"])?;
+            "set-headers"
+        }
+        ("BrowserContext", _) => context_action(method, p, &mut out)?,
+        ("Page" | "ElementHandle", "screenshot") => {
+            copy(
+                p,
+                &mut out,
+                "type quality fullPage clip omitBackground animations caret scale style maskColor",
+            );
+            let mut masks = Vec::new();
+            for mask in p["mask"].as_array().into_iter().flatten() {
+                let frame = peer
+                    .objects
+                    .get(text(&mask["frame"], "guid")?)
+                    .context("unknown mask frame")?;
+                ensure!(
+                    frame.kind == "Frame" && frame.scope.tab == scope.tab,
+                    "mask belongs to another page"
+                );
+                let mut m = json!({"frameId":frame.scope.frame});
+                selector::apply(&mut m, text(mask, "selector")?, false)?;
+                masks.push(m);
+            }
+            out["mask"] = json!(masks);
+            "screenshot"
+        }
+        ("Page", _) => {
+            out["action"] = json!(page_action(method, p, &mut out)?);
+            ""
+        }
+        ("Dialog", "accept" | "dismiss") => {
+            out["identifier"] = object.data["identifier"].clone();
+            if let Some(prompt) = p.get("promptText") {
+                out["text"] = prompt.clone()
+            }
+            if method == "accept" {
+                "dialog-accept"
+            } else {
+                "dialog-dismiss"
+            }
+        }
+        ("ElementHandle" | "JSHandle", "dispose") => "handle-dispose",
+        ("ElementHandle" | "JSHandle", "getPropertyList") => "handle-properties",
+        ("ElementHandle" | "JSHandle", "getProperty" | "jsonValue") => {
+            out["remote"] = json!(method == "getProperty");
+            out["code"] = json!("(obj,key)=>key===undefined?obj:obj[key]");
+            out["arg"] = if method == "getProperty" {
+                json!(["value", text(p, "name")?])
+            } else {
+                json!(["undefined"])
+            };
+            "handle-eval"
+        }
+        (
+            "Frame" | "ElementHandle" | "JSHandle" | "Worker",
+            "evaluateExpression"
+            | "evaluateExpressionHandle"
+            | "evalOnSelector"
+            | "evalOnSelectorAll"
+            | "waitForFunction",
+        ) => {
+            argument(peer, object, &p["arg"], &mut out)?;
+            out["code"] = p["expression"].clone();
+            out["expression"] = json!(p["isFunction"] == false);
+            out["remote"] = json!(method == "evaluateExpressionHandle");
+            out["all"] = json!(method == "evalOnSelectorAll");
+            if method == "waitForFunction" {
+                if let Some(interval) = p.get("pollingInterval") {
+                    out["polling"] = interval.clone()
+                }
+                "handle-wait"
+            } else {
+                "handle-eval"
+            }
+        }
+        ("Frame" | "ElementHandle", "dispatchEvent") => {
+            argument(peer, object, &p["eventInit"], &mut out)?;
+            let event = json!(text(p, "type")?);
+            out["code"] = json!(format!(
+                "(el,init)=>{{const t={event};const C=/^(click|dblclick|mouse|contextmenu)/.test(t)?MouseEvent:/^key/.test(t)?KeyboardEvent:/^pointer/.test(t)?PointerEvent:Event;el.dispatchEvent(new C(t,{{bubbles:true,cancelable:true,composed:true,...init}}))}}"
+            ));
+            "handle-eval"
+        }
+        ("Frame", "addScriptTag" | "addStyleTag") => {
+            let mut spec = json!({"script":method=="addScriptTag"});
+            copy(p, &mut spec, "type content url");
+            out["code"] = json!(
+                "async p=>{const el=document.createElement(p.script?'script':p.url?'link':'style');if(p.type)el.type=p.type;if(p.url){if(p.script)el.src=p.url;else{el.href=p.url;el.rel='stylesheet'}}else el.textContent=p.content;const ready=p.url?new Promise((ok,no)=>{el.onload=ok;el.onerror=()=>no(Error('resource failed'))}):null;document.head.append(el);await ready;return el}"
+            );
+            out["arg"] = json!(["value", spec]);
+            out["remote"] = json!(true);
+            "handle-eval"
+        }
+        ("Frame" | "ElementHandle", _) => locator_action(method, p, &mut out)?,
+        _ => bail!("unsupported {} method {method}", object.kind),
+    };
+    if !action.is_empty() {
+        out["action"] = json!(action)
+    }
+    let waiting = method == "waitForSelector";
+    let get_element = method == "waitForSelector"
+        && p["omitReturnValue"] != true
+        && !matches!(p["state"].as_str(), Some("hidden" | "detached"));
+    let mut browser = peer.browser.view();
+    Ok(Box::pin(async move {
+        if get_element {
+            Box::pin(browser.execute(out.clone())).await?;
+            out["action"] = json!("handle-node")
+        }
+        let result = Box::pin(browser.execute(out)).await?;
+        Ok(if waiting && !get_element {
+            Value::Null
+        } else {
+            result["result"].clone()
+        })
+    }))
+}

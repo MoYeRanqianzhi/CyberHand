@@ -78,6 +78,7 @@ pub(super) struct State {
     pub local_files: bool,
     pub default_downloads: bool,
     pub cdp_contexts: std::collections::HashSet<String>,
+    pub guest_contexts: std::collections::HashSet<String>,
     pub sessions: super::session::Sessions,
     pub owned: bool,
     pub slow_mo: std::time::Duration,
@@ -137,7 +138,13 @@ impl State {
                 .as_str()
                 .or_else(|| self.find(session).map(|t| t.info.context.as_str()))
                 .unwrap_or_default();
-            if context != default && !self.cdp_contexts.contains(context) {
+            // A server's guests use this same native socket. Accept
+            // their events for dispatch without granting the owner's
+            // script CDP sessions visibility into those targets.
+            if context != default
+                && !self.cdp_contexts.contains(context)
+                && !self.guest_contexts.contains(context)
+            {
                 self.sessions.foreign_target();
                 // Detach before installing domains, running scripts or
                 // writing target metadata to any listener's history.

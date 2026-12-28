@@ -195,6 +195,21 @@ pub(super) enum Leader {
 }
 
 impl Leader {
+    pub(super) fn id(&self) -> Option<u32> {
+        match self {
+            Self::Standard { child, .. } => child.id(),
+            #[cfg(windows)]
+            Self::Native { process, .. } => {
+                use std::os::windows::io::AsRawHandle;
+                // SAFETY: the owned process handle outlives this query.
+                let id = unsafe {
+                    windows_sys::Win32::System::Threading::GetProcessId(process.as_raw_handle())
+                };
+                (id != 0).then_some(id)
+            }
+        }
+    }
+
     pub(super) fn spawn(cmd: &mut Command) -> Result<Self> {
         #[cfg(windows)]
         crate::windows_job::prepare(cmd);
@@ -208,6 +223,33 @@ impl Leader {
                 .context("tracking browser process tree")?,
             child: Box::new(child),
         })
+    }
+
+    // Only an owning server can request an immediate exit. Always act
+    // on the original process handle so PID recycling is irrelevant.
+    pub(super) async fn kill(&mut self) -> Result<()> {
+        match self {
+            Self::Standard { child, .. } => child.start_kill()?,
+            #[cfg(windows)]
+            Self::Native { process, .. } => {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::System::Threading::{
+                    TerminateProcess, WaitForSingleObject,
+                };
+                // SAFETY: this is the live, exclusively owned child handle.
+                unsafe {
+                    if TerminateProcess(process.as_raw_handle(), 1) == 0 {
+                        let error = std::io::Error::last_os_error();
+                        if WaitForSingleObject(process.as_raw_handle(), 0)
+                            != windows_sys::Win32::Foundation::WAIT_OBJECT_0
+                        {
+                            return Err(error.into());
+                        }
+                    }
+                }
+            }
+        }
+        self.wait().await
     }
 
     pub(super) async fn wait(&mut self) -> Result<()> {
