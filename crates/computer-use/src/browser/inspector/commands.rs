@@ -26,6 +26,21 @@ pub(super) fn firefox_preferences(options: &super::Launch) -> Vec<Value> {
         .collect()
 }
 
+// Inputs arrive with the same mask as the Chromium transport. Juggler
+// orders the bits Alt, Control, Shift, Meta. The WebKit port uses Shift,
+// Control, Alt, Meta for both keyboard and pointer events.
+fn input_modifiers(p: &Value, firefox: bool) -> Value {
+    let modifiers = p["modifiers"].as_u64().unwrap_or_default();
+    let bits = if firefox { [1, 2, 8, 4] } else { [4, 2, 8, 1] };
+    json!(
+        bits.into_iter()
+            .enumerate()
+            .filter(|(n, _)| modifiers & (1 << n) != 0)
+            .map(|(_, v)| v)
+            .sum::<u32>()
+    )
+}
+
 impl Client {
     async fn enable(&self) -> Result<Value> {
         if !self.firefox {
@@ -552,12 +567,35 @@ impl Client {
                 if ff {
                     let mut params = fields(p, &["key", "code", "location", "text"]);
                     params["keyCode"] = p["windowsVirtualKeyCode"].clone();
+                    // Juggler commits text different from the key as an
+                    // IME composition. Enter already inserts its newline.
+                    if p["key"] == "Enter" {
+                        params["text"] = json!("");
+                    }
+                    if let Some(code) = p["code"].as_str().and_then(|s|s.strip_prefix("AudioVolume")) {
+                        params["code"] = json!(format!("Volume{code}"));
+                        params["keyCode"] = json!(p["windowsVirtualKeyCode"].as_u64().context("missing volume key code")? + 8);
+                    }
                     params["repeat"] = json!(p["autoRepeat"] == true);
                     params["type"] = json!(if p["type"] == "keyUp" { "keyup" } else { "keydown" });
                     self.render(sid, "Page.dispatchKeyEvent", params).await
                 } else {
                     let mut params = p.clone();
                     params.as_object_mut().unwrap().remove("location");
+                    params["modifiers"] = input_modifiers(p, false);
+                    // WebKit derives the DOM location for modifiers
+                    // from the left or right Windows virtual key code.
+                    if let Some(key) = match p["code"].as_str() {
+                        Some("ShiftLeft") => Some(160),
+                        Some("ShiftRight") => Some(161),
+                        Some("ControlLeft") => Some(162),
+                        Some("ControlRight") => Some(163),
+                        Some("AltLeft") => Some(164),
+                        Some("AltRight") => Some(165),
+                        _ => None,
+                    } {
+                        params["windowsVirtualKeyCode"] = json!(key);
+                    }
                     if params["type"] == "rawKeyDown" {
                         params["type"] = json!("keyDown")
                     }
@@ -616,17 +654,7 @@ impl Client {
     async fn pointer(&self, sid: &str, method: &str, p: &Value) -> Result<Value> {
         let mut params = p.clone();
         let ff = self.firefox;
-        let modifiers = p["modifiers"].as_u64().unwrap_or_default();
-        // Juggler uses Alt, Control, Shift, Meta bits. WebKit uses
-        // Shift, Control, Alt, Meta in that order.
-        let bits = if ff { [1, 2, 8, 4] } else { [4, 2, 8, 1] };
-        params["modifiers"] = json!(
-            bits.into_iter()
-                .enumerate()
-                .filter(|(n, _)| modifiers & (1 << n) != 0)
-                .map(|(_, v)| v)
-                .sum::<u32>()
-        );
+        params["modifiers"] = input_modifiers(p, ff);
         for axis in ["x", "y"] {
             params[axis] = json!(
                 p[axis]

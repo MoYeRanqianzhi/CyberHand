@@ -114,8 +114,12 @@ def check(binary, root, origin):
         run("keydown","Control")
         assert run("run-code","async page=>await page.title()")=="Local only"
         assert run("eval","ups")==["Shift"]
-        run("keyup","Control")
+        run("keyup","ControlLeft")
         assert run("eval","ups")==["Shift","Control"]
+        # The matching physical key was released under an alias. A fresh
+        # script can now take the tab without a second Control keyup.
+        run("run-code",'async page=>await page.keyboard.press("F2")')
+        assert run("eval","ups")==["Shift","Control","F2"]
 
         # Wait for the page itself to observe the first down. A fixed
         # sleep can take control before a slow test machine starts input.

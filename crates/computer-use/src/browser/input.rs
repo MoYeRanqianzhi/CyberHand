@@ -45,12 +45,22 @@ fn button_mask(button: &str) -> Result<u8> {
     }
 }
 
-fn key_data(input: &str, down: bool, modifiers: u8) -> Result<Value> {
+// One keyboard description drives both the renderer event and the
+// connection's record of held physical keys. A named code and its
+// printable aliases can begin and end the very same press.
+struct Key {
+    key: String,
+    code: String,
+    location: u8,
+    vk: i32,
+}
+
+fn describe_key(input: &str, modifiers: u8) -> Result<Key> {
     let input = match input {
         "ControlOrMeta" | "Ctrl" => "Control",
         "Esc" => "Escape",
         "Space" => " ",
-        "Return" => "Enter",
+        "Return" | "\r" | "\n" => "Enter",
         v => v,
     };
     let mut key = input.to_owned();
@@ -81,12 +91,19 @@ fn key_data(input: &str, down: bool, modifiers: u8) -> Result<Value> {
         "NumLock" => 144,
         "ScrollLock" => 145,
         "PrintScreen" => 44,
+        "AudioVolumeMute" => 173,
+        "AudioVolumeDown" => 174,
+        "AudioVolumeUp" => 175,
+        "MediaTrackNext" => 176,
+        "MediaTrackPrevious" => 177,
+        "MediaPlayPause" => 179,
+        "AltGraph" => 225,
         value if modifier(value) != 0 => {
             location = if input.ends_with("Right") { 2 } else { 1 };
             let (base, vk) = match modifier(value) {
                 1 => ("Alt", 18),
                 2 => ("Control", 17),
-                4 => ("Meta", 91),
+                4 => ("Meta", if location == 2 { 92 } else { 91 }),
                 _ => ("Shift", 16),
             };
             key = base.to_string();
@@ -98,68 +115,129 @@ fn key_data(input: &str, down: bool, modifiers: u8) -> Result<Value> {
             ensure!((1..=24).contains(&n), "invalid function key");
             111 + n
         }
-        "NumpadEnter" => {
+        // The numeric keypad starts in navigation mode. Shift selects
+        // the numeric face, including the decimal point. The physical
+        // code and keypad location stay the same in both modes.
+        pad if pad.starts_with("Numpad") => {
             location = 3;
-            key = "Enter".into();
-            13
-        }
-        num if num.starts_with("Numpad")
-            && num.len() == 7
-            && num.as_bytes()[6].is_ascii_digit() =>
-        {
-            location = 3;
-            key = num[6..].to_owned();
-            96 + i32::from(num.as_bytes()[6] - b'0')
+            let (face, value) = match &pad[6..] {
+                "Enter" => ("Enter", 13),
+                "Multiply" => ("*", 106),
+                "Add" => ("+", 107),
+                "Subtract" => ("-", 109),
+                "Divide" => ("/", 111),
+                "Decimal" if modifiers & 8 != 0 => (".", 110),
+                "Decimal" => ("Delete", 46),
+                n if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() => {
+                    let i = n.as_bytes()[0] - b'0';
+                    if modifiers & 8 != 0 {
+                        (n, 96 + i32::from(i))
+                    } else {
+                        [
+                            ("Insert", 45),
+                            ("End", 35),
+                            ("ArrowDown", 40),
+                            ("PageDown", 34),
+                            ("ArrowLeft", 37),
+                            ("Clear", 12),
+                            ("ArrowRight", 39),
+                            ("Home", 36),
+                            ("ArrowUp", 38),
+                            ("PageUp", 33),
+                        ][i as usize]
+                    }
+                }
+                _ => bail!("Unknown key: {input:?}"),
+            };
+            key = face.to_owned();
+            value
         }
         _ => {
-            let raw = input
+            // A literal names the resulting character, even while Shift
+            // is pressed. A physical code names the key before applying
+            // modifiers. They still refer to the same held key.
+            let shifted = modifiers & 8 != 0;
+            let literal = input.len() == 1 && input.as_bytes()[0].is_ascii_graphic();
+            let letter = input
                 .strip_prefix("Key")
-                .or_else(|| input.strip_prefix("Digit"))
-                .unwrap_or(input);
-            ensure!(raw.chars().count() == 1, "unknown key {input}");
-            let c = raw.chars().next().unwrap();
-            key = raw.to_string();
-            if c.is_ascii_alphabetic() {
-                code = format!("Key{}", c.to_ascii_uppercase());
-                if modifiers & 8 != 0 {
-                    key.make_ascii_uppercase();
-                } else if raw != input {
-                    key.make_ascii_lowercase();
+                .filter(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_uppercase());
+            const SYMBOLS: &str = ")!@#$%^&*(";
+            let digit = input
+                .strip_prefix("Digit")
+                .filter(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit());
+            let punctuation = [
+                ("-_", "Minus", 189),
+                ("=+", "Equal", 187),
+                ("[{", "BracketLeft", 219),
+                ("]}", "BracketRight", 221),
+                ("\\|", "Backslash", 220),
+                (";:", "Semicolon", 186),
+                ("'\"", "Quote", 222),
+                (",<", "Comma", 188),
+                (".>", "Period", 190),
+                ("/?", "Slash", 191),
+                ("\x60~", "Backquote", 192),
+            ];
+            if letter.is_some() || (literal && input.as_bytes()[0].is_ascii_alphabetic()) {
+                let c = letter.unwrap_or(input).as_bytes()[0].to_ascii_uppercase();
+                code = format!("Key{}", char::from(c));
+                if !literal {
+                    key = char::from(if shifted { c } else { c.to_ascii_lowercase() }).to_string();
                 }
-                c.to_ascii_uppercase() as i32
-            } else if c.is_ascii_digit() {
-                code = format!("Digit{c}");
-                if modifiers & 8 != 0 {
-                    key = String::from(b")!@#$%^&*("[(c as u8 - b'0') as usize] as char);
-                }
-                c as i32
-            } else {
-                let pairs = [
-                    ("-_", "Minus", 189),
-                    ("=+", "Equal", 187),
-                    ("[{", "BracketLeft", 219),
-                    ("]}", "BracketRight", 221),
-                    ("\\|", "Backslash", 220),
-                    (";:", "Semicolon", 186),
-                    ("'\"", "Quote", 222),
-                    (",<", "Comma", 188),
-                    (".>", "Period", 190),
-                    ("/?", "Slash", 191),
-                    ("\x60~", "Backquote", 192),
-                ];
-                if let Some((pair, name, vk)) = pairs.iter().find(|(p, _, _)| p.contains(c)) {
-                    code = (*name).into();
-                    if modifiers & 8 != 0 {
-                        key = pair[1..].into();
-                    }
-                    *vk
+                i32::from(c)
+            } else if digit.is_some()
+                || (literal && (input.as_bytes()[0].is_ascii_digit() || SYMBOLS.contains(input)))
+            {
+                let n = if literal && let Some(position) = SYMBOLS.find(input) {
+                    position as u8
                 } else {
-                    code.clear();
-                    0
+                    digit.unwrap_or(input).as_bytes()[0] - b'0'
+                };
+                code = format!("Digit{n}");
+                if !literal {
+                    key = char::from(if shifted {
+                        SYMBOLS.as_bytes()[n as usize]
+                    } else {
+                        b'0' + n
+                    })
+                    .to_string();
                 }
+                48 + i32::from(n)
+            } else if let Some((pair, name, vk)) = punctuation
+                .into_iter()
+                .find(|(pair, name, _)| input == *name || (literal && pair.contains(input)))
+            {
+                code = name.into();
+                if !literal {
+                    key = char::from(pair.as_bytes()[usize::from(shifted)]).to_string();
+                }
+                vk
+            } else {
+                bail!("Unknown key: {input:?}")
             }
         }
     };
+    Ok(Key {
+        key,
+        code,
+        location,
+        vk,
+    })
+}
+
+// A peer can support keys unknown to this layout. Send the original
+// argument unchanged and use its name for tracking in that case.
+pub(super) fn physical_key(input: &str) -> String {
+    describe_key(input, 0).map_or_else(|_| input.to_owned(), |key| key.code)
+}
+
+fn key_data(input: &str, down: bool, modifiers: u8) -> Result<Value> {
+    let Key {
+        key,
+        code,
+        location,
+        vk,
+    } = describe_key(input, modifiers)?;
     let mut params = json!({"key":key,"code":code,"location":location,"modifiers":modifiers,
         "windowsVirtualKeyCode":vk,"isKeypad":location==3});
     let text = if key == "Enter" {
@@ -533,11 +611,7 @@ impl Page<'_> {
         let up = key_data(key, false, old)?;
         // Aliases such as Shift and ShiftLeft refer to one physical key.
         // Releasing just the left Shift leaves a held right Shift active.
-        let code = up["code"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(key)
-            .to_owned();
+        let code = up["code"].as_str().unwrap().to_owned();
         let (repeating, remaining, total) = self.input(|i| {
             let held = i.keys.iter().any(|(k, _)| k == &code);
             let rest = i
@@ -624,7 +698,7 @@ impl Page<'_> {
         ensure!(delay <= 60_000, "typing delay exceeds 60000 ms");
         for c in text.chars() {
             match c {
-                '\n' => self.press("Enter").await?,
+                '\n' | '\r' => self.press("Enter").await?,
                 '\t' => self.press("Tab").await?,
                 c if c.is_ascii_graphic() || c == ' ' => self.press(&c.to_string()).await?,
                 c => self.insert_text(&c.to_string()).await?,

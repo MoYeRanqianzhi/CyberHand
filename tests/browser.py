@@ -1410,6 +1410,34 @@ def check_socket_events(cli):
     print("WebSocket identity, text, binary frames and close passed.")
 
 
+def check_keyboard(cli):
+    """Compare physical codes, literal characters and the actual form value."""
+    observed=cli("run-code",r"""async page=>{
+        await page.evaluate(()=>{
+            const box=document.createElement("textarea")
+            document.body.appendChild(box)
+            box.focus()
+            window.events=[]
+            for(const type of ["keydown","keyup"])box.addEventListener(type,e=>{
+                if(e.key!=="Shift")events.push([type,e.key,e.code,e.location,e.shiftKey])
+            })
+        })
+        for(const key of ["Shift+1","Shift+Digit1","Shift+Minus","Shift+Numpad1",
+                           "Shift+NumpadDecimal","NumpadSubtract","\r","MediaTrackNext"]){
+            await page.keyboard.press(key)
+        }
+        await page.keyboard.type("文")
+        const result=await page.evaluate(()=>[document.querySelector("textarea").value,events])
+        await page.goto("/first")
+        return result
+    }""")["result"]
+    keys=[("1","Digit1",0,True),("!","Digit1",0,True),("_","Minus",0,True),
+          ("1","Numpad1",3,True),(".","NumpadDecimal",3,True),
+          ("-","NumpadSubtract",3,False),("Enter","Enter",0,False),
+          ("MediaTrackNext","MediaTrackNext",0,False)]
+    assert observed==["1!_1.-\n文",[[edge,*key] for key in keys for edge in ("keydown","keyup")]],observed
+
+
 def check_targeted_input(cli):
     """Start with a cross-origin child that has received no earlier gestures."""
     focus = cli("run-code", r"""async page=>{
@@ -1434,7 +1462,8 @@ def check_targeted_input(cli):
         return result
     }""")["result"]
     assert focus==["parent","child123",True,True,"parent",""],focus
-    print("Verified cross-origin input and refusal to type after redirected focus.")
+    check_keyboard(cli)
+    print("Verified cross-origin input, keyboard events and refusal to type after redirected focus.")
 
 
 def check_inspector(cli, root, tab):

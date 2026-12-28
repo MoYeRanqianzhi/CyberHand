@@ -44,6 +44,18 @@ struct Held {
     release: Release,
 }
 
+impl Input {
+    // A chord or modified drag ends with its modifiers. Removing in
+    // reverse order drops release guards in the order sent on the wire.
+    fn release(&mut self, matches: impl Fn(&Held) -> bool) {
+        for index in (0..self.held.len()).rev() {
+            if matches(&self.held[index]) {
+                self.held.remove(index);
+            }
+        }
+    }
+}
+
 impl PlaywrightBrowser {
     pub(super) fn reserve_input(&self, tab: &str, p: &Value) -> Result<Sequence> {
         let run = p.get("_script").map(|_| run_id(p)).transpose()?;
@@ -65,15 +77,14 @@ impl PlaywrightBrowser {
 
     /// Release every key and button held by this browser connection.
     pub fn release_input(&self) {
-        self.input.lock().unwrap().held.clear()
+        self.input.lock().unwrap().release(|_| true)
     }
 
     pub(super) fn release_owned_input(&self, run: Option<Uuid>) {
         self.input
             .lock()
             .unwrap()
-            .held
-            .retain(|held| held.owner.is_none() || run.is_some_and(|id| held.owner != Some(id)))
+            .release(|held| held.owner.is_some() && run.is_none_or(|id| held.owner == Some(id)))
     }
 
     pub(super) async fn input_event(
@@ -104,6 +115,11 @@ impl PlaywrightBrowser {
                 json!({"button":key,"clickCount":p["clickCount"].as_u64().unwrap_or(1)}),
             )
         };
+        let key = if keyboard {
+            crate::browser::input::physical_key(key)
+        } else {
+            key.to_owned()
+        };
         let same = |item: &Held| item.tab == tab && item.keyboard == keyboard && item.key == key;
         let repeat = {
             let held = &mut self.input.lock().unwrap().held;
@@ -130,12 +146,12 @@ impl PlaywrightBrowser {
             held.push(Held {
                 tab,
                 owner,
-                key: key.into(),
+                key,
                 keyboard,
                 release,
             });
         } else if !down && let Some(i) = held.iter().position(same) {
-            held.swap_remove(i).release.disarm()
+            held.remove(i).release.disarm()
         }
         Ok(Value::Null)
     }
@@ -147,7 +163,6 @@ impl PlaywrightPage<'_> {
             .input
             .lock()
             .unwrap()
-            .held
-            .retain(|item| item.tab != self.id)
+            .release(|item| item.tab == self.id)
     }
 }

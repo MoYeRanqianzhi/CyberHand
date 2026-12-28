@@ -829,6 +829,12 @@ return size
 
 读取器也提供异步的 `read(字节数)`，最大片段 256 KiB，读完返回 `null`。CLI 使用 `download-read ID --offset=0 --length=4096`，MCP 使用 `browser_download_read`。两者都返回 Base64 片段和标明是否到达末尾的 `end`。
 
+### 键盘输入
+
+`page.keyboard.press("Shift+1")` 指定字符 `1`，`page.keyboard.press("Shift+Digit1")` 按美式键盘的物理键，输入 `!`。左右修饰键可以分开按住，`Shift` 与 `ShiftLeft` 对应同一个键。小键盘默认用于导航，例如 `Numpad1` 是 End，`Shift+Numpad1` 才输入数字。
+
+如果需要逐字触发按键事件，用 `locator.pressSequentially(text)`。键盘布局以外的字符会作为文本插入。只需要插入文字时，用 `page.keyboard.insertText(text)`，不会逐个模拟按键。
+
 ### 关闭前确认
 
 对 `context.newPage()` 打开的标签，`page.close()` 直接关闭，`page.close({runBeforeUnload:true})` 请求浏览器执行离开检查。页面需要先有真实交互才能触发确认框。没有对话框监听器时，脚本自动同意离开。若要保留未保存的内容，可以像下面这样拒绝离开。
