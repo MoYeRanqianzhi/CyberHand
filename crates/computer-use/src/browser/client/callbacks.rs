@@ -22,6 +22,8 @@ pub(super) struct Pending {
     frame: Option<Uuid>,
     prompt: Option<(String, u64)>,
     cooperative: bool,
+    // Only a callback handoff may have work awaiting a script reply.
+    yielded: bool,
     future: Pin<Box<dyn Future<Output = Result<Value>> + Send>>,
 }
 
@@ -275,8 +277,11 @@ impl PlaywrightBrowser {
                 pending.remove(&id).unwrap()
             };
             if action == "abandon-operation" {
+                let yielded = work.yielded;
                 drop(work);
-                self.release(Some(run)).await;
+                if !yielded {
+                    self.release(Some(run)).await;
+                }
                 return Ok(json!({"browserId":self.id,"result":null}));
             }
             if let Some(id) = work.frame.take() {
@@ -317,6 +322,7 @@ impl PlaywrightBrowser {
                 frame: None,
                 prompt,
                 cooperative: p["_cooperative"] == true,
+                yielded: false,
                 future: Box::pin(async move { view.dispatch(p).await }),
             }
         };
@@ -335,6 +341,7 @@ impl PlaywrightBrowser {
         };
         let key = Uuid::new_v4();
         let mut out = json!({"browserId":self.id,"continuation":key.to_string()});
+        work.yielded = task.is_none();
         if let Some(task) = task {
             if task["kind"] == "dialog" {
                 work.cooperative = true;

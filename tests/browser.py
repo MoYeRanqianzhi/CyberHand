@@ -2381,6 +2381,64 @@ def check_web_assertions(cli):
     assert result==[True,True],result
     print("Web assertions, description filters, clip ratios, strictness and retry on missing elements passed.")
 
+    # A predicate is re-evaluated in each new document. Suspending an
+    # unresolved promise must let another promise abort it without
+    # disposing a handle that belongs to the same script.
+    waits=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage()
+        try{
+            await p.setContent('<button hidden>off</button><button>on</button><div id="state">initial</div><iframe srcdoc="<b>old</b>"></iframe>')
+            const buttons=p.locator("button"),live=buttons.visible()
+            const result=[await live.textContent()]
+            await p.evaluate(()=>document.querySelectorAll("button").forEach(el=>el.hidden=!el.hidden))
+            result.push(await live.textContent())
+            const value=await p.evaluateHandle(()=>({text:"ok"}))
+            const state=p.locator("#state")
+            const done=await state.waitForFunction(async(el,want)=>{
+                await Promise.resolve()
+                if(el.textContent===want.text)return el
+                el.outerHTML='<div id=state>ok</div>'
+                return false
+            },value,{timeout:3500})
+            result.push(done===undefined,await state.textContent(),await value.evaluate(o=>o.text))
+            await value.dispose()
+            const sub=p.frameLocator("iframe").locator("b")
+            await sub.waitForFunction(el=>{
+                if(el.textContent==="new")return true
+                const frame=parent.document.createElement("iframe")
+                frame.srcdoc="<b>new</b>"
+                parent.setTimeout(()=>parent.document.querySelector("iframe").replaceWith(frame),0)
+                return false
+            },undefined,{timeout:4500})
+            result.push(await sub.textContent())
+            const reject=async(fn,re)=>{
+                try{await fn();return "no error"}catch(e){return re.test(String(e))||String(e)}
+            }
+            result.push(await reject(()=>buttons.waitForFunction(()=>true,null,{timeout:1500}),/strict/i))
+            result.push(await reject(()=>state.waitForFunction(async()=>{throw Error("rejected condition")},null,{timeout:1500}),/rejected condition/))
+            result.push(await reject(()=>state.waitForFunction(()=>0,null,{timeout:200}),/timed out|timeout/i))
+            const retained=await p.evaluateHandle(()=>({id:19}))
+            const controller=new AbortController()
+            const reason=new Error("end wait")
+            const active=state.waitForFunction(()=>new Promise(()=>{}),null,{signal:controller.signal,timeout:5000})
+                .then(()=>false,e=>[e.name,e.cause===reason])
+            await p.waitForTimeout(70)
+            controller.abort(reason)
+            result.push(await active,await state.count(),await retained.evaluate(o=>o.id))
+            await retained.dispose()
+            const concurrent=state.waitForFunction(el=>el.hasAttribute("data-done"),null,{timeout:4000})
+            await state.evaluate(el=>el.setAttribute("data-done",""))
+            await concurrent
+            result.push(await state.getAttribute("data-done"))
+            return result
+        }finally{
+            await p.close()
+            await page.bringToFront()
+        }
+    }""")["result"]
+    assert waits==["on","off",True,"ok","ok","new",True,True,True,["AbortError",True],1,19,""],waits
+    print("Live visibility filters, locator predicates, replacement frames and scoped abort passed.")
+
 
 def check_locator_handlers(cli):
     """Retry only before dispatch and isolate each handler from its caller."""

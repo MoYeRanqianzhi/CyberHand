@@ -896,6 +896,7 @@ impl Channel {
             "evaluateExpression" | "evalOnSelector" | "evalOnSelectorAll" | "jsonValue" => {
                 json!({"value":serialized::encode(&result)?})
             }
+            "waitForFunction" if result.is_null() => json!({}),
             "evaluateExpressionHandle" | "getProperty" | "waitForFunction" => {
                 json!({"handle":self.handle(scope,&result)?})
             }

@@ -615,6 +615,21 @@ async function assertions(page){
     await test(child,'to.be.hidden')
     await page.locator('iframe').evaluate(el=>el.style.visibility='visible')
     await test(child,'to.be.visible')
+    // The locator overload returns void. Replace the node while the
+    // first probe runs, and then resolve the same selector in the frame.
+    assert.equal(await child.visible().waitForFunction(async(el,expected)=>{
+        if(el.dataset.status===expected)return {done:true}
+        el.outerHTML='<button data-status="ready">Frame</button>'
+        return false
+    },'ready',{timeout:3000}),undefined)
+    await assert.rejects(child.waitForFunction(()=>{throw Error('predicate rejected')},null,{timeout:1500}),/predicate rejected/)
+    const stop=new AbortController()
+    const waiting=child.waitForFunction(()=>new Promise(()=>{}),null,{timeout:5000,signal:stop.signal})
+    const cancelled=assert.rejects(waiting,/abort|stop predicate/i)
+    await page.title()
+    stop.abort('stop predicate')
+    await cancelled
+    assert.equal(await child.textContent(),'Frame')
     const absent=page.locator('#missing')
     await test(absent,'to.be.hidden',{timeout:1})
     await test(absent,'to.be.detached')

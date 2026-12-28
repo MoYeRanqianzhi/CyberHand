@@ -216,7 +216,17 @@ impl Page<'_> {
 
     pub(super) async fn handle(&self, action: &str, p: &Value) -> Result<Value> {
         let run = self.run.context("handles require a running script")?;
-        let group = run.to_string();
+        // A locator predicate returns no handle. Release the node and
+        // any result object immediately, even after a rejected promise or
+        // cancellation. Page waits still transfer their successful handle.
+        let probe = action == "handle-wait" && p.get("target").is_some();
+        let local = probe.then(|| super::locator::Group {
+            page: self,
+            name: Uuid::new_v4().to_string(),
+        });
+        let group = local
+            .as_ref()
+            .map_or_else(|| run.to_string(), |g| g.name.clone());
         if action == "handle-dispose" {
             let id = Uuid::parse_str(text(p, "handle")?)?;
             let entry = self.browser.wire.state(|s| {
@@ -351,7 +361,15 @@ impl Page<'_> {
                 }
                 "rest.slice(refs),"
             } else {
-                let node = self.query(&locator, "node", p.clone()).await?;
+                let node = if probe {
+                    let node = self.resolve(&locator, "node", &json!({})).await?;
+                    if node.get("retry").is_some() {
+                        return Ok(json!(false));
+                    }
+                    node
+                } else {
+                    self.query(&locator, "node", p.clone()).await?
+                };
                 let object = self
                     .resolve_backend(&node["backendNodeId"], world, &group)
                     .await?;
@@ -440,7 +458,7 @@ impl Page<'_> {
             let data = &response["result"];
             if action == "handle-wait" {
                 let v = &data["value"];
-                if data["type"] == "undefined"
+                let pending = data["type"] == "undefined"
                     || data["subtype"] == "null"
                     || v == false
                     || v == ""
@@ -448,8 +466,11 @@ impl Page<'_> {
                     || matches!(
                         data["unserializableValue"].as_str(),
                         Some("NaN" | "-0" | "0n")
-                    )
-                {
+                    );
+                if probe {
+                    return Ok(json!(!pending));
+                }
+                if pending {
                     tokio::time::sleep(std::time::Duration::from_millis(
                         p["polling"].as_u64().unwrap_or(16).clamp(1, 60000),
                     ))

@@ -619,6 +619,17 @@ await page.locator("#drop-zone").drop({files: note, data: {"text/plain": "备注
 
 要在页面更新后重新定位同一类控件，可用 `const save = await page.getByRef(ref).normalize()`。它会在当前文档中验证候选定位器，优先使用唯一的测试 ID、角色和可见名称，并保留进入子框架的步骤。用 `save.toString()` 查看定位代码，用 `await save.click()` 重新查找并操作。直接使用 `getByRef(ref)` 仍然只指向原节点。
 
+用 `locator.visible()` 保留每次查询时可见的元素。等待自定义条件时，可传入同步或异步函数。下面的等待在按钮被网页替换后仍会查找新按钮。条件函数在页面内执行，额外数据通过第二个参数传入。
+
+```js
+const menu = page.getByRole("button", {name: "菜单"}).visible()
+await menu.click()
+await menu.waitForFunction((button, state) =>
+    button.getAttribute("aria-expanded") === state, "true", {timeout: 3000})
+```
+
+`locator.waitForFunction()` 成功时返回 `undefined`，条件抛错时立即失败。需要取回返回值的句柄时可用 `page.waitForFunction()`。传入 `{signal: controller.signal}` 后，同一脚本里的 `controller.abort(reason)` 只取消这次等待。
+
 要逐行取表格的第二列，在 `nth(1)` 之后调用 `within()`。每个父元素都会单独计算一次子查询。组合定位器、`filter({has})` 和 `filter({hasNot})` 要在同一页的同一框架内使用。
 
 ```js

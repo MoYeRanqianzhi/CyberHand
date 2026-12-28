@@ -106,7 +106,39 @@ impl Browser {
         result
     }
 
-    async fn dispatch(&mut self, mut request: Value) -> Result<Value> {
+    async fn dispatch(&mut self, request: Value) -> Result<Value> {
+        if request["action"] != "handle-wait" || request.get("target").is_none() {
+            return Box::pin(self.dispatch_once(request)).await;
+        }
+        // A locator predicate is a wait on a selector, not a particular
+        // node. Resolve its frame chain and execution world afresh on
+        // every attempt, with a single budget for all renderer calls.
+        timeout(duration(&request), async {
+            loop {
+                match Box::pin(self.dispatch_once(request.clone())).await {
+                    Ok(mut row) if row["result"] == true => {
+                        row["result"] = Value::Null;
+                        return Ok(row);
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.root_cause().to_string().as_str(),
+                            "Cannot find context with specified id"
+                                | "Execution context was destroyed."
+                                | "frame has no active document"
+                                | "Document changed during lookup"
+                        ) => {}
+                    Err(error) => return Err(error),
+                }
+                sleep(Duration::from_millis(16)).await;
+            }
+        })
+        .await
+        .context("locator.waitForFunction timed out")?
+    }
+
+    async fn dispatch_once(&mut self, mut request: Value) -> Result<Value> {
         let action = text(&request, "action")?.to_owned();
         let realms = request["_realms"] == true;
         let selected = request
@@ -259,7 +291,7 @@ impl Browser {
                     // An immediate presence probe must not auto-wait for a
                     // frame that has already been removed by its handler.
                     let absent = match action.as_str() {
-                        "visible" | "attached" => Some(json!(false)),
+                        "visible" | "attached" | "handle-wait" => Some(json!(false)),
                         "hidden" | "detached" => Some(json!(true)),
                         "count" => Some(json!(0)),
                         "aria-snapshot-json" if request["_expect"] == true => Some(Value::Null),

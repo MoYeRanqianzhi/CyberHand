@@ -599,6 +599,9 @@ impl PlaywrightBrowser {
             "handle-eval" if p["remote"] != true => serialized::decode(&result["value"], 0)?,
             "eval" | "texts" | "assertion-value" | "all" | "outer-html" | "hovered" | "focused"
             | "attached" | "detached" => plain(&serialized::decode(&result["value"], 0)?)?,
+            // The selector overload returns void. Only frame-level
+            // waitForFunction transfers a remote handle to the script.
+            "handle-wait" if has_target => Value::Null,
             "handle-eval" | "handle-wait" | "handle-node" | "handle-frame-owner" => {
                 self.rpc.state(|s| {
                     s.publish(

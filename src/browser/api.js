@@ -6,6 +6,13 @@ function __browserAPI(host,delay=__chDelay) {
     const errors={TimeoutError:class TimeoutError extends Error {
         constructor(message){super(message);this.name="TimeoutError"}
     }}
+    function checkSignal(signal) {
+        if(!signal?.aborted)return
+        const error=new Error("The operation was aborted")
+        error.name="AbortError"
+        error.cause=signal.reason
+        throw error
+    }
     const list = value => Array.isArray(value) ? value : [value]
     // Only the paths branch requests access to host files. An empty
     // array clears the input and requires no workspace authorization.
@@ -164,10 +171,10 @@ function __browserAPI(host,delay=__chDelay) {
         async function send(action, params = {}, overlays, signal) {
             const options = {...params, action, _realms:true}
             withEngines(options)
-            if(action==="handle-eval" || action==="handle-wait")options._cooperative=true
+            if(action==="handle-eval" || action==="handle-wait" || signal)options._cooperative=true
             if(action.startsWith("handle-"))usedHandles=true
             if(usedHandles)options._handles=true
-            if(handlers.size || options._dialogs || action==="cdp-send")options._callbacks=true
+            if(handlers.size || options._dialogs || action==="cdp-send" || signal)options._callbacks=true
             if(cdp.active() && !action.startsWith("cdp-"))options._cdp=true
             if (name !== undefined) options.session = name
             if (id && !["open","attach","connect"].includes(action)) options.browserId = id
@@ -189,9 +196,11 @@ function __browserAPI(host,delay=__chDelay) {
                     if(row.browserId)id=row.browserId
                     const resume={continuation:row.continuation,browserId:id}
                     if(name!==undefined)resume.session=name
-                    if(signal?.aborted){
+                    // A callback may serve an unrelated request in this
+                    // run. Answer it before abandoning a timer handoff.
+                    if(signal?.aborted && !row.callback){
                         await host({...resume,action:"abandon-operation"})
-                        signal.throwIfAborted()
+                        checkSignal(signal)
                     }
                     if(cdp.active()){
                         try{await cdp.drain()}catch(error){
@@ -226,7 +235,13 @@ function __browserAPI(host,delay=__chDelay) {
                     row=await host({...resume,action:"resume-operation"})
                 }
             }
-            catch (error) { throw new Error(error.error || error.message || String(error)) }
+            catch (error) {
+                checkSignal(signal)
+                const message=error.error || error.message || String(error)
+                if(action==="handle-wait" && /timed out|timeout .* exceeded|deadline has elapsed/i.test(message))
+                    throw new errors.TimeoutError(message)
+                throw new Error(message)
+            }
             if (row.browserId) id = row.browserId
             if (row.baseURL)baseURL=row.baseURL
             if (action === "close" || action === "detach") {
@@ -569,6 +584,9 @@ function __browserAPI(host,delay=__chDelay) {
                 if (state.closed && action!=="events") throw new Error("Page was closed")
                 if(frame?.detached)throw new Error("Frame detached")
                 const p={...params,frames}
+                const signal=p.signal
+                delete p.signal
+                checkSignal(signal)
                 // Suspending an operation preserves the browser's
                 // original call stack while JavaScript answers a prompt.
                 if(["handle-eval","handle-wait","eval","goto","reload","go-back","go-forward","click","dblclick",
@@ -581,7 +599,9 @@ function __browserAPI(host,delay=__chDelay) {
                 const nav=["goto","reload","go-back","go-forward","wait-for-url"].includes(action)
                 const limit=(nav ? state.navigationTimeout ?? opts.navigationTimeout : undefined) ?? state.timeout ?? opts.timeout
                 if (limit !== undefined && p.timeout===undefined) p.timeout=limit
-                const row=await send(action,p,state.overlays)
+                // The signal is local to this interpreter. Only a pending
+                // native operation can be abandoned, never its siblings.
+                const row=await send(action,p,state.overlays,signal)
                 if (!state.tab && row.tab && action!=="tab-close") {
                     state.tab=row.tab
                     state.ctx=row.browserInfo?.context??state.ctx
@@ -690,6 +710,7 @@ function __browserAPI(host,delay=__chDelay) {
                     ...lookup(target), _steps:target, _run:op, _frameScope:frameScope,
                     page:()=>state.page, first:()=>locator.nth(0), last:()=>locator.nth(-1),
                     nth:i=>nested({by:"nth",value:i}), filter:opts=>nested(filter(opts)),
+                    visible:()=>nested(filter({visible:true})),
                     and:other=>nested({by:"and",value:steps(other)}),
                     or:other=>nested({by:"or",value:steps(other)}),
                     within:parent=>loc(steps(parent).concat([{by:"within",value:target}])),

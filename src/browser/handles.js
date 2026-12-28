@@ -128,7 +128,7 @@ function __chHandles() {
         async function evaluate(fn,arg,opts={},options={}){
             if(!options || typeof options!=="object" || Array.isArray(options))throw new TypeError("Expected evaluation options")
             const callbacks=options.exposeFunctions?new Map():undefined
-            const data={...opts,...pack(arg,callbacks),code:typeof fn==="function"?fn.toString():String(fn),expression:typeof fn!=="function"}
+            const data={...opts,signal:options.signal??opts.signal,...pack(arg,callbacks),code:typeof fn==="function"?fn.toString():String(fn),expression:typeof fn!=="function"}
             if(callbacks?.size){
                 if(!register || data.expression)throw new TypeError("Passing callbacks requires a page function")
                 data.evaluationBindings=[]
@@ -139,6 +139,7 @@ function __chHandles() {
                 }
             }
             const result=await run(opts.wait?"handle-wait":"handle-eval",data)
+            if(opts.wait && opts.target)return
             return opts.remote||opts.wait?handle(result):decode(result)
         }
         function selectors(owner,query){
@@ -168,6 +169,7 @@ function __chHandles() {
             locator.evaluate=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target},opts)
             locator.evaluateHandle=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,remote:true},opts)
             locator.evaluateAll=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,all:true},opts)
+            locator.waitForFunction=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,wait:true},opts)
         }
     }
     // The inverse direction of evaluate uses the same value graph.

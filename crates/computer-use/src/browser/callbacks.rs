@@ -43,6 +43,8 @@ struct Pending {
     // Aborting one raw protocol call cannot retire sibling sessions,
     // routes or locators owned by the same script.
     cdp: bool,
+    // A timer handoff has no unanswered callback to unwind.
+    yielded: bool,
     // Only prompts that opened during this action on its own page
     // can interrupt it. A pre-existing prompt may belong to the user.
     dialogs: Option<(String, u64)>,
@@ -142,11 +144,12 @@ impl ScriptCommands {
                 // A locator check and a cancelled CDP call have no
                 // outstanding route to answer. Drop only that operation
                 // and keep sibling actions, bindings and handles alive.
-                if !work.checking && !work.cdp {
+                if !work.checking && !work.cdp && !work.yielded {
                     self.release(browser, Some(run));
                 }
                 return Ok(json!({"browserId":browser.id,"result":null}));
             }
+            work.yielded = false;
             if work.checking {
                 let checks = work.checks.as_ref().unwrap();
                 if p["_locatorChecks"] != true {
@@ -159,18 +162,15 @@ impl ScriptCommands {
         } else {
             // Only page operations can be suspended. Context and target
             // ownership always stays with the real browser.
-            // An evaluation can be waiting for a page timer that only
-            // a later call from the same interpreter can advance.
+            // A sibling promise may resolve a predicate, advance the
+            // page clock or abort an evaluation. Yield even when the
+            // renderer has no event to report and its clock is real.
             // Picking waits on trusted page input. A sibling promise
             // must still be able to cancel it, close the page or select.
             let cooperative = action == "pick-locator"
                 || p["_cdp"] == true
                 || action == "cdp-send"
-                || p["_cooperative"] == true
-                    && matches!(action, "handle-eval" | "handle-wait")
-                    && browser
-                        .wire
-                        .state(|s| s.scripts.iter().any(|r| r.clock.is_some()));
+                || p["_cooperative"] == true;
             if (p["_callbacks"] != true && !cooperative)
                 || matches!(
                     action,
@@ -217,6 +217,7 @@ impl ScriptCommands {
             Pending {
                 run,
                 cdp: action == "cdp-send",
+                yielded: false,
                 dialogs: (p["_dialogs"] == true).then(|| {
                     (
                         p["tab"].as_str().unwrap_or(&browser.selected).to_owned(),
@@ -295,6 +296,7 @@ impl ScriptCommands {
                 Ok(json!({"browserId":browser.id,"locatorCheck":true,"continuation":key.to_string()}))
             }
             _=tokio::time::sleep(work.yield_after.unwrap_or_default()), if work.yield_after.is_some()=>{
+                work.yielded=true;
                 let key=Uuid::new_v4();
                 self.pending.insert(key,work);
                 Ok(json!({"browserId":browser.id,"continuation":key.to_string()}))
