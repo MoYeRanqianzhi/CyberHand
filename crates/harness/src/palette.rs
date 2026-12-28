@@ -4,7 +4,7 @@
 use crate::{
     Preview,
     controls::{Command, Controls, Item, LIVE_COMMAND},
-    input::{Line, Task},
+    input::{Line, MenuLabels, Task},
     settings::Setting,
     tooltip::{Contents, Popup},
 };
@@ -81,7 +81,6 @@ struct Ink {
     first: usize,
     labels: Contents,
     scale: f32,
-    width: f32,
     pixel: u32,
     body: f32,
 }
@@ -123,6 +122,7 @@ pub struct Panel {
     pub(super) title: String,
     pub(super) caption: Caption,
     width: f32,
+    scale: f32,
     fixed_height: bool,
     rows: Vec<Item>,
     selected: usize,
@@ -141,6 +141,7 @@ pub struct Panel {
     // The currently uploaded viewport, separate from the two-screen
     // scroll cache. Only filtered lists retain this extra mask.
     uploaded: Vec<u8>,
+    labels: MenuLabels,
     pub expires: Option<Instant>,
     pointed: Option<usize>,
     last_pointer: Option<[i32; 2]>,
@@ -477,6 +478,7 @@ impl Panel {
     /// query. Several edits before one paint still own just one surface.
     pub fn filter(&mut self, mut next: Self) {
         debug_assert!(next.source.is_some());
+        next.labels = std::mem::take(&mut self.labels);
         next.popup = self.popup.take();
         next.pending = next.popup.is_some();
         if next.pending {
@@ -630,8 +632,8 @@ impl Panel {
     }
 
     fn retarget(&mut self) {
-        if let Some(ink) = &self.ink {
-            self.pointed = self.last_pointer.and_then(|at| self.hit(at, ink.scale));
+        if self.scale > 0. {
+            self.pointed = self.last_pointer.and_then(|at| self.hit(at, self.scale));
         }
     }
 
@@ -739,10 +741,10 @@ impl Panel {
     }
 
     fn gutter(&self, [x, y]: [i32; 2], scale: f32) -> bool {
-        self.ink.as_ref().is_some_and(|ink| {
-            x as f32 / scale >= ink.width - 18.
-                && (0. ..self.body()).contains(&(y as f32 / scale - self.caption.top()))
-        })
+        self.rows.len() > self.visible()
+            && self.width > 0.
+            && x as f32 / scale >= self.width - 18.
+            && (0. ..self.body()).contains(&(y as f32 / scale - self.caption.top()))
     }
 
     fn click(&mut self, pressed: bool, scale: f32) -> bool {
@@ -946,7 +948,22 @@ impl Panel {
         -(self.caption.top() + (self.selected as f32 + 0.5) * ROW - self.offset).max(0.5)
     }
 
-    fn raster(&self, line: &mut Line, scale: f32, width: f32) -> Ink {
+    fn labels(&mut self, line: &mut Line, rows: std::ops::Range<usize>) -> Contents {
+        let min_rows = if self.fixed_height { self.visible() } else { 0 };
+        let height = Caption::height(rows.len().max(min_rows));
+        let mut contents = line.command_list(
+            self.scale,
+            [self.width, height],
+            &self.title,
+            &self.rows[rows],
+            self.caption,
+            self.source.as_ref().map(|_| &mut self.labels),
+        );
+        contents.info[1] = self.highlight();
+        contents
+    }
+
+    fn raster(&mut self, line: &mut Line) -> Ink {
         let first = ((self.offset / ROW).floor() as usize)
             .saturating_sub(self.visible() / 2)
             .min(self.rows.len().saturating_sub(2 * self.visible()));
@@ -954,32 +971,29 @@ impl Panel {
         Ink {
             first,
             body: self.body(),
-            labels: line.command_list(
-                scale,
-                width,
-                &self.title,
-                &self.rows[first..end],
-                self.caption,
-                if self.fixed_height { self.visible() } else { 0 },
-            ),
-            scale,
-            width,
-            pixel: (self.offset * scale).round() as u32,
+            labels: self.labels(line, first..end),
+            scale: self.scale,
+            pixel: (self.offset * self.scale).round() as u32,
         }
     }
 
     pub fn contents(&mut self, line: &mut Line, scale: f32, width: f32) -> Contents {
         self.width = width;
+        self.scale = scale;
+        self.ink = None;
         self.header_pressed = false;
         self.pointed = None;
         self.last_pointer = None;
         self.pressed = None;
         self.grab = None;
-        let mut ink = self.raster(line, scale, width);
-        ink.labels.info[1] = self.highlight();
-        if self.rows.len() <= self.visible() {
-            return ink.labels;
+        // Most typed filters never scroll. Draw just the visible rows
+        // directly into the first upload and allocate the larger scroll
+        // mask only on demand. Gutter hit testing uses the layout above
+        // and stays available before the first wheel event.
+        if self.offset == 0. {
+            return self.labels(line, 0..self.visible().min(self.rows.len()));
         }
+        let ink = self.raster(line);
         // Preserve both edges of the mask so neither headings nor editable
         // footers scroll with the cached viewport of candidate labels.
         let (top, _, body) = ink.body();
@@ -1004,27 +1018,27 @@ impl Panel {
 
     pub fn redraw(&mut self, line: &mut Line) -> Result<()> {
         self.advance(Instant::now());
-        if let Some(ink) = &self.ink {
-            let pixel = (self.offset * ink.scale).round() as u32;
-            if pixel != ink.pixel {
+        let pixel = (self.offset * self.scale).round() as u32;
+        if pixel != self.ink.as_ref().map_or(0, |ink| ink.pixel) {
+            if self.ink.as_ref().is_none_or(|ink| {
                 let start = ink.first as f32 * ROW;
-                if self.offset < start || self.offset > start + self.body() {
-                    self.ink = Some(self.raster(line, ink.scale, ink.width));
-                }
-                let ink = self.ink.as_mut().unwrap();
-                ink.pixel = pixel;
-                let (top, height, body) = ink.body();
-                // The body will differ from the last filtered viewport.
-                // Invalidate its comparison instead of copying a second
-                // CPU image on every frame of the glide.
-                self.uploaded.clear();
-                self.popup.as_ref().unwrap().canvas.renderer.update_ink(
-                    [0, top],
-                    ink.labels.width,
-                    height,
-                    body,
-                );
+                self.offset < start || self.offset > start + self.body()
+            }) {
+                self.ink = Some(self.raster(line));
             }
+            let ink = self.ink.as_mut().unwrap();
+            ink.pixel = pixel;
+            let (top, height, body) = ink.body();
+            // The body will differ from the last filtered viewport.
+            // Invalidate its comparison instead of copying a second
+            // CPU image on every frame of the glide.
+            self.uploaded.clear();
+            self.popup.as_ref().unwrap().canvas.renderer.update_ink(
+                [0, top],
+                ink.labels.width,
+                height,
+                body,
+            );
         }
         let center = self.highlight();
         let [thumb, half] = self.thumb();
@@ -1741,6 +1755,39 @@ mod tests {
             assert_eq!(input.recording(), State::Paused);
             if voice == Voice::Native {
                 assert_eq!(input.voice_seconds(), Some(7));
+            }
+        }
+    }
+
+    #[test]
+    fn cached_command_labels_match_fresh_layout_after_filter_scale_and_width_changes() {
+        let mut line = Line::new(936, 1.5);
+        let mut controls = Controls::default();
+        let mut panel = Panel::default();
+        for (scale, width, chinese) in [(1.5, 470., false), (1.25, 360., true), (1., 470., true)] {
+            controls.chinese = chinese;
+            for query in ["", "n", "ne", "new", "neww", "n", ""] {
+                let make = || {
+                    let mut next = Panel::query(&controls, Task::Idle, query);
+                    if let Some(first) = next.rows.first_mut() {
+                        first.checked = Some(query.is_empty());
+                    }
+                    next
+                };
+                panel.filter(make());
+                let cached = panel.contents(&mut line, scale, width);
+                assert!(panel.ink.is_none(), "initial display built a scroll atlas");
+                let mut reference = make();
+                reference.source = None;
+                let fresh = reference.contents(&mut line, scale, width);
+                assert!(cached.mask == fresh.mask, "{scale} /{query}");
+                if panel.rows.len() > VISIBLE {
+                    assert!(panel.gutter([((width - 5.) * scale) as i32, 100], scale));
+                    let atlas = panel.raster(&mut line);
+                    let (y, _, body) = atlas.body();
+                    let start = (y * cached.width) as usize;
+                    assert!(cached.mask[start..start + body.len()] == *body);
+                }
             }
         }
     }

@@ -1221,6 +1221,42 @@ struct Label {
     width: f32,
 }
 
+/// A filter can move the same hint or command to a different row. Keep
+/// its shaped run, independent of position, within this one picker. At
+/// most two viewports of short names and hints plus a few headers stay
+/// resident. Long user instructions and multi-line text bypass the cache.
+#[derive(Default)]
+pub(super) struct MenuLabels(VecDeque<Rc<Buffer>>);
+
+impl MenuLabels {
+    const LIMIT: usize = 48;
+
+    fn get(
+        &mut self,
+        text: &str,
+        metrics: Metrics,
+        width: f32,
+        align: Align,
+    ) -> Option<Rc<Buffer>> {
+        let i = self.0.iter().position(|b| {
+            b.metrics() == metrics
+                && b.size().0 == Some(width)
+                && b.lines[0].align() == Some(align)
+                && b.lines[0].text() == text
+        })?;
+        let run = self.0.remove(i)?;
+        self.0.push_front(run.clone());
+        Some(run)
+    }
+
+    fn remember(&mut self, run: &Rc<Buffer>) {
+        if run.lines.len() == 1 && run.lines[0].text().len() <= 512 {
+            self.0.truncate(Self::LIMIT - 1);
+            self.0.push_front(run.clone());
+        }
+    }
+}
+
 // The editor already owns the shaped buffer and attachment labels.
 // These are the remaining inputs needed to reuse their rasterization.
 // Keep the displayed string, including IME replacement and attachment
@@ -1694,14 +1730,14 @@ impl Line {
     pub fn command_list(
         &mut self,
         scale: f32,
-        width: f32,
+        [width, height]: [f32; 2],
         title: &str,
         rows: &[crate::controls::Item],
         caption: crate::palette::Caption,
-        min_rows: usize,
+        mut labels: Option<&mut MenuLabels>,
     ) -> crate::tooltip::Contents {
         use crate::palette::{BACK_END, Caption, ROW, TOP};
-        let height = (Caption::height(rows.len().max(min_rows)) * scale).round() as u32;
+        let height = (height * scale).round() as u32;
         // Snap the footer from the physical bottom edge. Rounding the
         // changing list height first avoids a one-pixel bob at fractional DPI.
         let title_y = match caption {
@@ -1710,13 +1746,21 @@ impl Line {
         };
         let mut lines = Vec::new();
         let mut add = |text: &str, x: f32, y: f32, size: f32, max: f32, align: Align| {
-            let mut b = Buffer::new(&mut self.fonts, Metrics::new(size * scale, ROW * scale));
+            let metrics = Metrics::new(size * scale, ROW * scale);
+            let limit = (max * scale).max(1.);
+            if let Some(cache) = labels.as_deref_mut()
+                && let Some(run) = cache.get(text, metrics, limit, align)
+            {
+                lines.push((run, x, y));
+                return;
+            }
+            let mut b = Buffer::new(&mut self.fonts, metrics);
             b.set_wrap(&mut self.fonts, Wrap::None);
             b.set_ellipsize(
                 &mut self.fonts,
                 Ellipsize::End(EllipsizeHeightLimit::Lines(1)),
             );
-            b.set_size(&mut self.fonts, Some((max * scale).max(1.)), None);
+            b.set_size(&mut self.fonts, Some(limit), None);
             b.set_text(
                 &mut self.fonts,
                 text,
@@ -1725,6 +1769,10 @@ impl Line {
                 Some(align),
             );
             b.shape_until_scroll(&mut self.fonts, true);
+            let b = Rc::new(b);
+            if let Some(cache) = labels.as_deref_mut() {
+                cache.remember(&b);
+            }
             lines.push((b, x, y));
         };
         if let Caption::Submenu = caption {
@@ -2209,6 +2257,35 @@ mod tests {
                     "scale={scale}, shift={shift}, rise={rise}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn command_cache_is_bounded_and_never_keeps_long_query_arguments() {
+        let mut line = Line::new(624, 1.);
+        let mut labels = MenuLabels::default();
+        for i in 0..MenuLabels::LIMIT + 3 {
+            line.command_list(
+                1.,
+                [400., 54.],
+                &format!("command {i}"),
+                &[],
+                crate::palette::Caption::Heading,
+                Some(&mut labels),
+            );
+        }
+        assert_eq!(labels.0.len(), MenuLabels::LIMIT);
+        let latest = labels.0.front().unwrap().clone();
+        for title in [latest.lines[0].text(), &"x".repeat(4096)] {
+            line.command_list(
+                1.,
+                [400., 54.],
+                title,
+                &[],
+                crate::palette::Caption::Heading,
+                Some(&mut labels),
+            );
+            assert!(Rc::ptr_eq(&latest, labels.0.front().unwrap()));
         }
     }
 
