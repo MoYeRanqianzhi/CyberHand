@@ -5678,6 +5678,34 @@ def check_channel_recordings(peer, folder, tab):
     check_channel_movies(guest,folder,tab)
 
 
+def check_channel_assertions(peer):
+    """A failed remote condition carries evidence. Aborting one wait leaves the page usable."""
+    receipt=peer("run-code",r"""async page=>{
+        const p=await page.context().newPage()
+        try{
+            await p.setContent('<input type=checkbox checked><p>Hello</p><iframe srcdoc="<span>inner</span>"></iframe>')
+            const x=p.locator("p")
+            await expect(x).toHaveText("Hello",{timeout:1})
+            await expect(p.getByRole("checkbox")).toBeChecked()
+            await expect(p.frameLocator("iframe").locator("span")).toHaveText("inner")
+            const controller=new AbortController()
+            const reason=Error("interrupted")
+            const pending=expect(x).toHaveText("never",{timeout:0,signal:controller.signal}).then(()=>false,e=>[e.name,e.cause===reason])
+            await p.waitForTimeout(80)
+            controller.abort(reason)
+            const aborted=await pending
+            await expect(x).toBeVisible({timeout:0})
+            let invalid=false
+            try{await expect(p.locator("css=div[")).not.toBeVisible({timeout:100})}catch(e){invalid=true}
+            try{await expect(x).toHaveText("Missing",{timeout:120})}
+            catch(e){return {row:e.matcherResult,aborted,invalid}}
+        }finally{await p.close();await page.bringToFront()}
+    }""")["result"]
+    assert receipt["row"]["timedOut"] and receipt["row"]["actual"]=="Hello",receipt
+    assert receipt["row"]["log"] and "Hello" in receipt["row"]["ariaSnapshot"],receipt
+    assert receipt["invalid"] and receipt["aborted"]==["AbortError", True],receipt
+
+
 def check_clients(cli,root,origin,config):
     """Connect through the same service as local sessions, without a driver."""
     engine=config["browser"]["browserName"]
@@ -5736,6 +5764,7 @@ def check_clients(cli,root,origin,config):
         check_webmcp(peer,engine)
         check_channel_locators(peer)
         check_web_assertions(peer)
+        check_channel_assertions(peer)
         check_selector_engines(peer,root)
         check_channel_inputs(peer,second["tab"],origin)
         check_channel_recordings(peer,root/"ch-recordings",second["tab"])
@@ -5824,6 +5853,7 @@ def check_clients(cli,root,origin,config):
                 check_webmcp(peer,engine)
                 check_channel_locators(peer)
                 check_web_assertions(peer)
+                check_channel_assertions(peer)
                 check_selector_engines(peer,root)
                 check_channel_inputs(peer,remote_page["tab"],origin,official=True)
                 check_channel_recordings(peer,root/"pw-recordings",remote_page["tab"])

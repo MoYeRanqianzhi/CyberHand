@@ -298,6 +298,10 @@ impl PlaywrightBrowser {
         {
             return Box::pin(self.choose_files(page, action, p, limit)).await;
         }
+        if action == "expect" {
+            let selector = self.target(frame, p)?;
+            return Ok(json!(self.expect_frame(frame, selector, p, limit).await?));
+        }
         // The assertion deadline controls retries. A one-millisecond
         // assertion still needs one actual observation, including the
         // round trip to the renderer. Keep a bound on an unresponsive

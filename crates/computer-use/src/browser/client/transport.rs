@@ -24,6 +24,7 @@ use uuid::Uuid;
 // or sit unread in the oneshot at the time of cancellation. Carry a
 // reserved release with the result until the caller actually takes it.
 struct Reply {
+    assertion: bool,
     tx: oneshot::Sender<Result<(Value, Option<Box<Allocation>>)>>,
     allocation: Option<Box<Allocation>>,
 }
@@ -402,6 +403,7 @@ impl Rpc {
         params: Value,
         limit: Duration,
     ) -> Result<Value> {
+        let assertion = matches!(method, "expect" | "expectScreenshot");
         let operation = async {
             // These registration methods return the only identifier
             // capable of releasing the new resource. Let the reader
@@ -446,7 +448,11 @@ impl Rpc {
             } else {
                 None
             };
-            let reply = Reply { tx, allocation };
+            let reply = Reply {
+                tx,
+                allocation,
+                assertion,
+            };
             let id = Uuid::new_v4().simple().to_string();
             let mut metadata = json!({"timeout":limit.as_millis().min(u32::MAX as u128)});
             if let Some(site) = &self.site {
@@ -479,7 +485,14 @@ impl Rpc {
         if limit.is_zero() {
             operation.await
         } else {
-            timeout(limit, operation)
+            // The target owns the assertion deadline. Give its last
+            // observation and diagnostic reply time to cross the wire.
+            let wire_limit = if assertion {
+                limit.saturating_add(Duration::from_secs(3))
+            } else {
+                limit
+            };
+            timeout(wire_limit, operation)
                 .await
                 .with_context(|| format!("Playwright {method} timed out"))?
         }
@@ -573,8 +586,20 @@ async fn drive(
                     }
                     // A cancelled request can race with its final response.
                     let Some(reply)=pending.remove(id) else {continue};
-                    let result=if let Some(error)=message.get("error"){
+                    let result=if reply.assertion && message["errorDetails"].is_object(){
+                        // A negative assertion is evaluated by the peer.
+                        // A condition failure must never turn a broken
+                        // connection or an unknown method into success.
+                        let mut row=json!({"passed":false});
+                        row["details"]=message["errorDetails"].take();
+                        row["log"]=message["log"].take();
+                        Ok(row)
+                    }else if let Some(error)=message.get("error"){
                         Err(anyhow::anyhow!("{}",error["error"]["message"].as_str().unwrap_or("Playwright request failed")))
+                    }else if reply.assertion{
+                        let mut row=json!({"passed":true});
+                        row["result"]=message["result"].take();
+                        Ok(row)
                     }else{Ok(message.get_mut("result").map(Value::take).unwrap_or_else(||json!({})))};
                     reply.send(state,result);
                 }else if message["method"].is_string(){

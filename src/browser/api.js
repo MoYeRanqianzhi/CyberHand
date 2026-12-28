@@ -787,6 +787,30 @@ function __browserAPI(host,delay=__chDelay) {
                 }
                 return await op("screenshot",options)
             }
+            // Wire assertions can carry graph values but never an
+            // element from an unrelated page or interpreter.
+            function channelAssertions(op,target){
+                return {
+                    _canExpect:()=>channel && target?.[0]?.by!=="handle" && !state.overlays.active(),
+                    async _wireExpect(params){
+                        if("expectedValue" in params){
+                            const data=attachHandles.pack(params.expectedValue)
+                            if(data.handles.length)throw Error("Expected a property value without live handles")
+                            // A peer's deep comparison may recurse forever
+                            // on graph links. Compare those in this VM,
+                            // where equality tracks the active object pairs.
+                            const linked=row=>row[0]==="link" ||
+                                (row[0]==="object" || row[0]==="list") && row[1].some(([,child])=>linked(child))
+                            if(linked(data.arg))return null
+                            params.expectedValue=data.arg
+                            params._encoded=true
+                        }
+                        const result=await op("expect",params)
+                        if(result.received!=null)result.received=attachHandles.decode(result.received)
+                        return result
+                    }
+                }
+            }
             function portableLocator({frames,target}){
                 let scope=state.page
                 for(const owner of frames)scope=scope.locator(owner).contentFrame()
@@ -796,7 +820,7 @@ function __browserAPI(host,delay=__chDelay) {
                 const op=(action,params)=>run(action,{...params,target})
                 const nested=step=>loc(target.concat([step]))
                 const locator={
-                    ...lookup(target), _steps:target, _run:op, _frameScope:frameScope,
+                    ...lookup(target), ...channelAssertions(op,target), _steps:target, _run:op, _frameScope:frameScope,
                     page:()=>state.page, first:()=>locator.nth(0), last:()=>locator.nth(-1),
                     nth:i=>nested({by:"nth",value:i}), filter:opts=>nested(filter(opts)),
                     visible:()=>nested(filter({visible:true})),
@@ -855,7 +879,7 @@ function __browserAPI(host,delay=__chDelay) {
                 }
             }
             const page={
-                ...lookup([]), _run:run, context:()=>state.owner??context(state.ctx), id:()=>state.tab,
+                ...lookup([]), ...channelAssertions(run), _run:run, context:()=>state.owner??context(state.ctx), id:()=>state.tab,
                 addLocatorHandler:state.overlays.add,removeLocatorHandler:state.overlays.remove,
                 _baseURL:()=>context(state.ctx)._options.baseURL??baseURL,
                 localStorage:storage("localstorage"),sessionStorage:storage("sessionstorage"),

@@ -155,7 +155,10 @@ function __chExpect(delay,host) {
                 },{...options.toPass,...opts},0)
             }
             snapshots(actual,result,verify,negated,options,retry)
-            if(!(actual instanceof Promise) && actual?._run)__chWebAssertions(actual,result,verify,negated,same,options,retry)
+            if(!(actual instanceof Promise) && actual?._run){
+                __chWebAssertions(actual,result,verify,negated,same,options,retry)
+                if(actual._canExpect?.())__chChannelAssertions(actual,result,verify,negated,options)
+            }
             for(const [name,matcher] of Object.entries(custom)){
                 result[name]=(...args)=>{
                     const check=row=>{
@@ -219,6 +222,95 @@ function __chExpect(delay,host) {
         })
     }
     return create({},{})
+}
+
+// Standard browser conditions can wait at the endpoint. Keep arbitrary
+// predicates, custom retry intervals and local overlay handlers in this
+// interpreter. They may await other tools or affect the next observation.
+function __chChannelAssertions(actual,result,verify,negated,settings){
+    const states={
+        toBeVisible:["visible","hidden"],toBeHidden:["hidden","visible"],
+        toBeAttached:["attached","detached"],toBeEnabled:["enabled","disabled"],
+        toBeDisabled:["disabled","enabled"],toBeEditable:["editable","readonly"],
+        toBeFocused:["focused"],toBeEmpty:["empty"]
+    }
+    const reads={
+        toHaveTitle:"title",toHaveURL:"url",toHaveValue:"value",toHaveValues:"values",
+        toHaveAccessibleName:"accessible.name",toHaveAccessibleDescription:"accessible.description",
+        toHaveAccessibleErrorMessage:"accessible.error.message",toHaveRole:"role",toHaveId:"id",
+        toHaveText:"text",toContainText:"text",toHaveClass:"class",toContainClass:"class"
+    }
+    const terms=(input,opts,normalizeWhiteSpace=false,matchSubstring=false)=>
+        (Array.isArray(input)?input:[input]).map(entry=>{
+            const text={normalizeWhiteSpace,matchSubstring,ignoreCase:opts.ignoreCase}
+            if(entry instanceof RegExp)return {...text,regexSource:entry.source,regexFlags:entry.flags}
+            if(typeof entry!=="string")throw new TypeError("Expected a string or regular expression")
+            return {...text,string:entry}
+        })
+    const install=(name,make)=>{
+        const local=result[name]
+        result[name]=async(...args)=>{
+            if(!actual._canExpect())return local(...args)
+            const query=make(...args)
+            if(!query || query[1]?.intervals)return local(...args)
+            const [expression,opts={},data={}]=query
+            const timeout=opts.timeout??settings.timeout
+            if(!Number.isFinite(timeout)||timeout<0)throw new TypeError("Expected a non-negative timeout")
+            const row=await actual._wireExpect({expression,...data,isNot:negated,timeout,signal:opts.signal,_expect:true})
+            if(!row)return local(...args)
+            if(row.passed)return
+            const details=row.message??("expect"+(negated?".not":"")+"."+name+" failed"+
+                (row.timedOut?" after "+timeout+"ms":""))
+            try{verify(negated,name,()=>details)}
+            catch(error){
+                Object.assign(error.matcherResult,{actual:row.received,ariaSnapshot:row.ariaSnapshot,
+                    timedOut:row.timedOut,log:row.log})
+                throw error
+            }
+        }
+    }
+    for(const [name,[on,off]] of Object.entries(states)){
+        install(name,(opts={})=>{
+            if(opts[on]===false && !off)return
+            return ["to.be."+(opts[on]===false?off:on),opts]
+        })
+    }
+    install("toBeChecked",(opts={})=>{
+        if(opts.indeterminate && opts.checked!==undefined)throw new TypeError("Choose checked or indeterminate")
+        return ["to.be.checked",opts,{expectedValue:{checked:opts.checked,indeterminate:opts.indeterminate}}]
+    })
+    install("toBeInViewport",(opts={})=>{
+        const ratio=opts.ratio??0
+        if(!Number.isFinite(ratio)||ratio<0||ratio>1)throw new TypeError("Expected ratio from 0 to 1")
+        return ["to.be.in.viewport",opts,{expectedNumber:ratio}]
+    })
+    install("toHaveCount",(expectedNumber,opts)=>["to.have.count",opts,{expectedNumber}])
+    install("toHaveAttribute",(expressionArg,value,opts={})=>{
+        if(value!==null && typeof value==="object" && !(value instanceof RegExp)){
+            opts=value
+            value=undefined
+        }
+        if(value===undefined)return ["to.have.attribute",opts,{expressionArg}]
+        return ["to.have.attribute.value",opts,{expressionArg,expectedText:terms(value,opts)}]
+    })
+    install("toHaveCSS",(expressionArg,value,opts={})=>
+        ["to.have.css",opts,{expressionArg,pseudo:opts.pseudo?.replace(/^::?/,""),expectedText:terms(value,opts)}])
+    install("toHaveJSProperty",(expressionArg,expectedValue,opts)=>
+        ["to.have.property",opts,{expressionArg,expectedValue}])
+    for(const [name,property] of Object.entries(reads)){
+        install(name,(input,opts={})=>{
+            if(property==="url"){
+                if(typeof input==="function")return
+                const base=actual._baseURL()
+                if(typeof input==="string" && base)input=new URL(input,base).href
+            }
+            const array=Array.isArray(input) && property!=="values"
+            const contain=name==="toContainClass" || name==="toContainText" && array
+            const expression=(contain?"to.contain.":"to.have.")+property+(array?".array":"")
+            const normalized=property==="text"||property==="title"||property.startsWith("accessible.")
+            return [expression,opts,{expectedText:terms(input,opts,normalized,name==="toContainText"),useInnerText:opts.useInnerText}]
+        })
+    }
 }
 
 // String text assertions collapse layout whitespace. Regular expressions
