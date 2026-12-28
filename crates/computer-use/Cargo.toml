@@ -18,8 +18,8 @@ dirs = "6"
 flate2 = "1"
 futures-util = { version = "0.3", features = ["sink"] }
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "ring", "webpki-tokio"] }
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12", "ring", "webpki-tokio"] }
 hyper-util = { version = "0.1.22", features = ["client-legacy", "tokio"] }
 image-webp = "0.2.4"
 libaom-sys = { version = "0.18.1", default-features = false, features = ["av1_encoder"] }

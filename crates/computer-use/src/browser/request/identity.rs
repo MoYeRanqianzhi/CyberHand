@@ -121,7 +121,7 @@ impl Certificates {
             let mut cfg = builder
                 .with_client_auth_cert(chain, key)
                 .context("invalid or mismatched client certificate and private key")?;
-            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            cfg.alpn_protocols = super::connection::destination_protocols();
             configs.insert(name, Arc::new(cfg));
         }
         Ok(Self((!configs.is_empty()).then(|| Arc::new(configs))))

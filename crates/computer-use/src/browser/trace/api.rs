@@ -278,6 +278,18 @@ impl Exchange<'_> {
         };
         let fields = response.headers();
         let status = response.status();
+        // Only the response reveals what ALPN selected for this hop.
+        // HTTP/2 transmits lowercase field names on all streams.
+        if response.version() == hyper::Version::HTTP_2 {
+            row["request"]["httpVersion"] = json!("HTTP/2.0");
+            if let Some(fields) = row["request"]["headers"].as_array_mut() {
+                for field in fields {
+                    if let Value::String(name) = &mut field["name"] {
+                        name.make_ascii_lowercase();
+                    }
+                }
+            }
+        }
         let res = &mut row["response"];
         res["status"] = json!(status.as_u16());
         res["statusText"] = json!(reason);

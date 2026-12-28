@@ -133,6 +133,7 @@ impl Service<Uri> for Route {
 pub(in crate::browser) struct Connector {
     pub(super) identities: super::identity::Certificates,
     tls: Arc<rustls::ClientConfig>,
+    proxy_tls: Option<Arc<rustls::ClientConfig>>,
     proxy: Option<Arc<Proxy>>,
     pub(super) names: Arc<super::headers::Spellings>,
 }
@@ -146,18 +147,34 @@ pub(super) fn tls_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustl
         .with_safe_default_protocol_versions()
         .expect("supported TLS versions")
 }
+pub(super) fn destination_protocols() -> Vec<Vec<u8>> {
+    vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+}
+
 impl Connector {
     pub(super) fn new() -> Self {
         let mut config = tls_builder().with_webpki_roots().with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.alpn_protocols = destination_protocols();
         Self {
             tls: Arc::new(config),
+            proxy_tls: None,
             identities: Default::default(),
             proxy: None,
             names: Default::default(),
         }
     }
     pub(super) fn with_proxy(mut self, proxy: Option<Arc<Proxy>>) -> Self {
+        // CONNECT uses an HTTP/1.1 request line even when the service
+        // inside the tunnel negotiates HTTP/2. Keep proxy ALPN and
+        // resumptions independent from every destination.
+        self.proxy_tls = proxy
+            .as_ref()
+            .filter(|p| p.server.starts_with("https://"))
+            .map(|_| {
+                let mut tls = tls_builder().with_webpki_roots().with_no_client_auth();
+                tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+                Arc::new(tls)
+            });
         self.proxy = proxy;
         self
     }
@@ -212,6 +229,7 @@ impl Clone for HeaderNames {
 
 struct HttpIo {
     socket: TokioIo<MaybeHttpsStream<MaybeHttpsStream<Socket>>>,
+    http2: bool,
     incoming: super::headers::Incoming,
     outgoing: super::headers::Outgoing,
     meta: Arc<ConnectedAt>,
@@ -225,7 +243,9 @@ impl tokio::io::AsyncRead for HttpIo {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         std::task::ready!(Pin::new(&mut self.socket).poll_read(cx, buf))?;
-        if let Some(names) = self.incoming.observe(&buf.filled()[before..]) {
+        if !self.http2
+            && let Some(names) = self.incoming.observe(&buf.filled()[before..])
+        {
             *self.meta.names.lock().unwrap() = names.into();
         }
         Poll::Ready(Ok(()))
@@ -238,6 +258,11 @@ impl tokio::io::AsyncWrite for HttpIo {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        // Header casing only applies to text framing. The peer and
+        // Hyper own the entire binary HTTP/2 stream including HPACK.
+        if this.http2 {
+            return Pin::new(&mut this.socket).poll_write(cx, buf);
+        }
         this.incoming.begin();
         let data = this.outgoing.bytes(buf)?;
         let n = std::task::ready!(Pin::new(&mut this.socket).poll_write(cx, data))?;
@@ -267,7 +292,7 @@ impl Service<Uri> for Connector {
         let route = Route {
             dial: Dial(phases.clone()),
             proxy: self.proxy.clone(),
-            tls: self.tls.clone(),
+            tls: self.proxy_tls.clone().unwrap_or_else(|| self.tls.clone()),
         };
         let tls = self
             .identities
@@ -292,6 +317,7 @@ impl Service<Uri> for Connector {
             });
             Ok(Stream {
                 socket: TokioIo::new(HttpIo {
+                    http2: socket.connected().is_negotiated_h2(),
                     socket: TokioIo::new(socket),
                     incoming: Default::default(),
                     outgoing: super::headers::Outgoing::new(names),
@@ -514,9 +540,7 @@ mod tests {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        client
-            .alpn_protocols
-            .clone_from(&Connector::new().tls.alpn_protocols);
+        client.alpn_protocols = vec![b"http/1.1".to_vec()];
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -597,7 +621,8 @@ mod tests {
         });
         let mut api = super::super::ApiRequestContext::new(json!({})).unwrap();
         api.client = super::super::Transport::new(Connector {
-            tls: Arc::new(client),
+            tls: Arc::new(client.clone()),
+            proxy_tls: tunnel.then(|| Arc::new(client)),
             identities,
             proxy: tunnel.then(|| {
                 Arc::new(
