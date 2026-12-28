@@ -139,10 +139,25 @@ impl Settings {
             }
             // A structured script locator has already captured its
             // attribute at creation. Only interpret short tool selectors.
-            for key in ["target", "to"] {
-                if let Some(value) = p[key].as_str().and_then(|s| s.strip_prefix("data-testid=")) {
-                    p[key] =
+            let rewrite = |target: &mut Value| {
+                if let Some(value) = target.as_str().and_then(|s| s.strip_prefix("data-testid=")) {
+                    *target =
                         json!([{"by":"testId","value":value,"options":{"attribute":attribute}}]);
+                }
+            };
+            for key in ["target", "to"] {
+                if let Some(target) = p.get_mut(key) {
+                    rewrite(target)
+                }
+            }
+            if action == "fill-form"
+                && let Some(fields) = p["fields"].as_array_mut()
+            {
+                for target in fields
+                    .iter_mut()
+                    .filter_map(|field| field.get_mut("target"))
+                {
+                    rewrite(target)
                 }
             }
         }

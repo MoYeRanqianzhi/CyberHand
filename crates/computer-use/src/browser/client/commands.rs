@@ -401,6 +401,11 @@ impl PlaywrightBrowser {
         p.as_object_mut()
             .context("expected a command")?
             .remove("_isolatedSelector");
+        if p["action"] == "wait-for"
+            && let Some(text) = p["text"].as_str()
+        {
+            p["target"] = json!(crate::browser::Locator::text(text, false));
+        }
         let action = text(&p, "action")?;
         let _input = crate::browser::actions::uses_input(action)
             .then(|| self.reserve_input(&tab, &p))
@@ -589,6 +594,14 @@ impl PlaywrightBrowser {
                     } else if matches!(action, "wait-for-load-state" | "wait-for-url") {
                         self.wait_load(&frame, &p, limit).await?;
                         Value::Null
+                    } else if action == "fill-form"
+                        || (p["submit"] == true
+                            && matches!(
+                                action,
+                                "fill" | "type" | "insert-text" | "press" | "clear"
+                            ))
+                    {
+                        Box::pin(self.form_input(&page, &frame, action, &p, limit)).await?
                     } else {
                         Box::pin(self.operation(&page, &frame, action, &p, limit)).await?
                     }
@@ -596,6 +609,49 @@ impl PlaywrightBrowser {
             }
         };
         Ok(self.reply(&tab, result, p["_realms"] == true))
+    }
+
+    // Keep one input reservation and a shared deadline across the
+    // sequence. A new dispatch could select a different tab between
+    // filling a control and pressing Enter on the focused element.
+    async fn form_input(
+        &self,
+        page: &str,
+        frame: &str,
+        action: &str,
+        p: &Value,
+        limit: Duration,
+    ) -> Result<Value> {
+        let start = tokio::time::Instant::now();
+        let remaining = || {
+            if limit.is_zero() {
+                return Ok(Duration::ZERO);
+            }
+            limit
+                .checked_sub(start.elapsed())
+                .filter(|d| !d.is_zero())
+                .context("form input timed out")
+        };
+        if action == "fill-form" {
+            for (i, (action, mut field)) in crate::browser::actions::form_actions(p)?
+                .into_iter()
+                .enumerate()
+            {
+                for key in ["frame", "frames", "_script"] {
+                    if let Some(value) = p.get(key) {
+                        field[key] = value.clone()
+                    }
+                }
+                Box::pin(self.operation(page, frame, action, &field, remaining()?))
+                    .await
+                    .with_context(|| format!("form field {i} failed"))?;
+            }
+            return Ok(Value::Null);
+        }
+        let result = Box::pin(self.operation(page, frame, action, p, limit)).await?;
+        self.call(page, "keyboardPress", json!({"key":"Enter"}), remaining()?)
+            .await?;
+        Ok(result)
     }
 
     async fn wait_load(&self, frame: &str, p: &Value, limit: Duration) -> Result<()> {

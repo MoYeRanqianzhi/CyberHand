@@ -70,6 +70,41 @@ test('fails',async ({page})=>{
     print("Test MCP seed, project boundaries, generation, cancellation and failure inspection passed.")
 
 
+def check_form(browser, session, attribute="data-testid"):
+    """One submission and one mixed form through either transport."""
+    def issue(op, **args):
+        return browser(op,session=session,**args)
+    issue("evaluate", function="""()=>{
+        const f=document.createElement('section')
+        f.id='delivery'
+        f.innerHTML='<input id=street aria-label=Street><input type=checkbox id=same>'+
+          '<select id=area><option>A</option><option>B</option></select><input id=qty type=range>'
+        f.querySelector('input').setAttribute('ATTRIBUTE','street')
+        window.entered=0
+        f.onkeydown=e=>{if(e.key==='Enter')window.entered++}
+        document.body.append(f)
+    }""".replace("ATTRIBUTE",attribute))
+    issue("type",target="#street",text="West",submit=True)
+    issue("verify_text_visible",text="Submit")
+    issue("wait_for",text="Submit",textGone="No such item",time=.001)
+    fields=[dict(type="textbox",target="data-testid=street",value="North"),
+            dict(type="checkbox",target="#same",value="true"),
+            dict(type="combobox",target="#area",value="B"),
+            dict(type="slider",target="#qty",value="30")]
+    # Malformed trailing input must fail before changing the first field.
+    issue("fill_form",fields=[*fields,dict(type="invalid",target="#street",value="bad")],fail=True)
+    issue("verify_value",target="#street",type="textbox",value="West")
+    receipt=issue("fill_form",fields=fields)
+    assert "North" in receipt["code"] and len(receipt["code"].splitlines())==4,receipt
+    actual=issue("evaluate",function="""()=>{
+        const f=document.querySelector('#delivery')
+        const state=[window.entered,...Array.from(f.children,n=>n.type==='checkbox'?n.checked:n.value)]
+        f.remove()
+        return state
+    }""")["result"]
+    assert actual==[1,"North",True,"B","30"],actual
+
+
 def exercise(binary, root, origin, *options, testing=False):
     env = dict(os.environ, PATH="", CYBERHAND_HOME=str(root))
     command = "run-test-mcp-server" if testing else "mcp"
@@ -239,6 +274,7 @@ def exercise(binary, root, origin, *options, testing=False):
                 log=str(browser("console_messages"))
                 assert "included-message" in log and "unrelated-message" not in log,log
                 assert "unrelated-message" in str(browser("console_messages",level="info"))
+                check_form(browser,"default","data-qa")
                 browser("click",target="data-testid=accept")
                 assert browser("run",code='return await page.getByTestId("accept").count()')["result"]==1
                 before=time.monotonic()
@@ -306,6 +342,7 @@ def exercise(binary, root, origin, *options, testing=False):
         browser("context_new",session="guest",name="task",options={"viewport":{"width":711,"height":422}})
         target=browser("tabs",session="guest",action="new",isolatedContext="task",url="/first")
         assert browser("evaluate",session="guest",tab=target["tab"],function="()=>innerWidth")["result"]==711
+        check_form(browser,"guest")
         browser("evaluate",session="guest",function="()=>{console.log('ordinary');console.warn('caution')}")
         warnings=browser("console_messages",session="guest",level="warning",clear=True)["result"]
         assert "caution" in str(warnings) and "ordinary" not in str(warnings),warnings

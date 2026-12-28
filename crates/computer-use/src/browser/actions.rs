@@ -37,6 +37,46 @@ pub(super) fn target(p: &Value) -> Result<Locator> {
             .context("expected target selector or snapshot ref")?,
     )
 }
+// Both transports execute a form as one input sequence. Validate the
+// complete set of instructions before touching the first control. Build
+// a fresh action for each field so nested data cannot change the page,
+// run identity, or access policy of its enclosing command.
+pub(super) fn form_actions(p: &Value) -> Result<Vec<(&'static str, Value)>> {
+    let fields = p["fields"].as_array().context("expected a fields array")?;
+    ensure!(fields.len() <= 256, "at most 256 fields");
+    let mut actions = Vec::with_capacity(fields.len());
+    for (index, field) in fields.iter().enumerate() {
+        let locator =
+            target(field).with_context(|| format!("invalid target for form field {index}"))?;
+        let value = field
+            .get("value")
+            .with_context(|| format!("missing value for form field {index}"))?;
+        let mut params = json!({"target":locator});
+        let action = match field["type"].as_str().unwrap_or("textbox") {
+            "text" | "textbox" | "slider" => {
+                params["text"] = if field["type"] == "slider" && value.is_number() {
+                    json!(value.to_string())
+                } else {
+                    json!(text(field, "value")?)
+                };
+                "fill"
+            }
+            "checkbox" | "radio" => match (value.as_bool(), value.as_str()) {
+                (Some(true), _) | (_, Some("true")) => "check",
+                (Some(false), _) | (_, Some("false")) => "uncheck",
+                _ => bail!("expected a boolean for form field {index}"),
+            },
+            "combobox" | "select" => {
+                params["values"] = value.clone();
+                "select"
+            }
+            _ => bail!("unsupported field type at index {index}"),
+        };
+        actions.push((action, params));
+    }
+    Ok(actions)
+}
+
 pub(super) fn duration(p: &Value) -> Duration {
     Duration::from_millis(p["timeout"].as_u64().unwrap_or(30_000).min(300_000))
 }
@@ -850,19 +890,10 @@ impl Page<'_> {
                 .await?
             }
             "fill-form" => {
-                let fields = p["fields"].as_array().context("expected a fields array")?;
-                ensure!(fields.len() <= 256, "at most 256 fields");
-                for (i, field) in fields.iter().enumerate() {
-                    let locator = target(field)?;
-                    let value = &field["value"];
-                    let result=match field["type"].as_str().unwrap_or("textbox") {
-                        "textbox"|"text"=>self.fill(&locator,text(field,"value")?).await,
-                        "checkbox"|"radio"=>self.gesture(Some(&locator),if value==false || value=="false" {"uncheck"}else{"check"},field,None).await,
-                        "combobox"|"select"=>self.query(&locator,"select",json!({"values":value})).await.map(|_|()),
-                        "slider"=>self.evaluate_on(Some(&locator),"(el,v)=>{el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}))}",value.clone()).await.map(|_|()),
-                        _=>bail!("unsupported field type at index {i}")
-                    };
-                    result.with_context(|| format!("form field {i} failed"))?;
+                for (i, (action, mut field)) in form_actions(p)?.into_iter().enumerate() {
+                    Box::pin(self.perform(action, &mut field, None))
+                        .await
+                        .with_context(|| format!("form field {i} failed"))?;
                 }
             }
             "press" | "keydown" | "keyup" | "type" | "insert-text" => {
