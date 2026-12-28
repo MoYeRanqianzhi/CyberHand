@@ -123,6 +123,73 @@ struct Budget {
     calls: AtomicUsize,
     pending: AtomicUsize,
     workflows: AtomicUsize,
+    transfers: AtomicUsize,
+}
+
+// A large request body or in-memory fixture can cross the browser
+// boundary without raising the limit for scripts, selectors, endpoints
+// or other tools. Leave room for the host envelope in a 16 MiB IPC frame.
+const BROWSER_BYTES: usize = 12 << 20;
+const IN_FLIGHT_BYTES: usize = 24 << 20;
+
+fn browser_data(args: &mut Value) -> bool {
+    let (nested, fields): (bool, &[&str]) = match args["action"].as_str() {
+        Some("api-fetch") => (
+            true,
+            &["data", "dataBase64", "jsonData", "form", "multipart"],
+        ),
+        Some("api-new" | "context-new") => (true, &["clientCertificates", "storageState"]),
+        Some("open") => (false, &["clientCertificates", "storageState"]),
+        Some("route-answer") => (
+            true,
+            &["body", "bodyBase64", "json", "postData", "postDataBase64"],
+        ),
+        Some("upload" | "drop") => (false, &["payloads"]),
+        Some("expect-screenshot") => (false, &["expected"]),
+        Some("set-content") => (false, &["html"]),
+        Some("add-script" | "add-style") => (false, &["content"]),
+        Some("state-load") => (false, &["state"]),
+        Some("route-from-har") => (false, &["har"]),
+        _ => return false,
+    };
+    // Measure the remaining metadata with the same JSON escaping as the
+    // wire. Restore in place to preserve property order in the body.
+    let mut saved = Vec::new();
+    for field in fields {
+        let group = if nested {
+            &mut args["options"]
+        } else {
+            &mut *args
+        };
+        if let Some(value) = group.get_mut(field) {
+            saved.push((field, value.take()));
+        }
+    }
+    let fits = !saved.is_empty() && args.to_string().len() <= SOURCE_BYTES;
+    for (field, value) in saved {
+        let group = if nested {
+            &mut args["options"]
+        } else {
+            &mut *args
+        };
+        group[*field] = value;
+    }
+    fits
+}
+
+// A permit spans queueing, the host operation and its reply. Dropping
+// a workflow or interrupting the interpreter also frees the reservation.
+struct Transfer {
+    budget: Arc<Budget>,
+    bytes: usize,
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.budget
+            .transfers
+            .fetch_sub(self.bytes, Ordering::Release);
+    }
 }
 
 impl Budget {
@@ -236,6 +303,7 @@ impl Budget {
             // until the host answers. Only one such payload can be in
             // flight, so larger image bytes cannot fill the tool queue.
             let snapshot = name == "browser" && args["action"] == "compare-snapshot";
+            let mut transfer = None;
             if snapshot {
                 let mut bytes = 0;
                 for (key, v) in args.as_object().unwrap() {
@@ -252,8 +320,29 @@ impl Budget {
                 if bytes > SOURCE_BYTES {
                     return fail("snapshot options exceed 128 KiB");
                 }
-            } else if args.to_string().len() > SOURCE_BYTES {
-                return fail("arguments exceed 128 KiB");
+            } else {
+                let bytes = args.to_string().len();
+                if bytes > SOURCE_BYTES {
+                    if name != "browser" || !browser_data(&mut args) {
+                        return fail("arguments exceed 128 KiB");
+                    }
+                    if bytes > BROWSER_BYTES {
+                        return fail("browser data exceeds 12 MiB");
+                    }
+                    if budget
+                        .transfers
+                        .try_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
+                            (used + bytes <= IN_FLIGHT_BYTES).then_some(used + bytes)
+                        })
+                        .is_err()
+                    {
+                        return fail("browser transfers exceed 24 MiB. Await earlier calls first.");
+                    }
+                    transfer = Some(Transfer {
+                        budget: budget.clone(),
+                        bytes,
+                    });
+                }
             }
             if name == "browser" {
                 // A callback is scoped to this interpreter, including
@@ -354,6 +443,7 @@ impl Budget {
             }
             let reply = async move {
                 let receipt = rx.await.map_err(|_| HostValue::Interrupt)?;
+                drop(transfer);
                 if control {
                     return Ok(HostValue::Bool(abandoned));
                 }
@@ -771,6 +861,34 @@ mod tests {
                         Ok(call.args)
                     };
                     let _ = call.reply.send(value);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_browser_data_can_use_the_transfer_budget() -> Result<()> {
+        let mut script = Script::new(r#"
+            const data = "m".repeat(200000)
+            const post = value => tools.browser({action:"api-fetch",url:"https://test.invalid",options:{data:value}})
+            const n = await post(data)
+            try {
+                await tools.browser({action:"api-fetch",url:data,options:{data}})
+            } catch (err) {
+                if (String(err).includes("128 KiB")) return [n,await post(data)]
+            }
+            throw Error("large URL admitted")
+        "#.into(), json!({}), vec!["browser"])?;
+        loop {
+            match script.next().await {
+                Event::Done(value) => {
+                    assert_eq!(value?, json!([200000, 200000]));
+                    return Ok(());
+                }
+                Event::Call(call) => {
+                    assert_eq!(call.args["url"], "https://test.invalid");
+                    let n = call.args["options"]["data"].as_str().unwrap().len();
+                    let _ = call.reply.send(Ok(json!(n)));
                 }
             }
         }
