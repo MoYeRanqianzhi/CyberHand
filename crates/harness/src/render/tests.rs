@@ -29,6 +29,20 @@ fn wallpaper(x: f32, y: f32) -> [u8; 4] {
 }
 
 #[test]
+fn popup_storage_keeps_the_software_sampler_variant_across_growth() {
+    // The full and filtered picker may each be the first size seen.
+    assert_eq!(panel_axis(32, 432, 8192), 512);
+    assert_eq!(panel_axis(32, 92, 8192), 128);
+    assert_eq!(panel_axis(128, 432, 8192), 512);
+    // Fractional DPI often keeps both axes non-power-of-two already.
+    assert_eq!(panel_axis(48, 648, 8192), 648);
+    assert_eq!(panel_axis(440, 470, 8192), 470);
+    assert_eq!(panel_axis(440, 512, 8192), 513);
+    assert_eq!(panel_axis(440, 512, 512), 512);
+    assert_eq!(panel_axis(32, 432, 500), 432);
+}
+
+#[test]
 #[ignore = "requires a GPU adapter"]
 fn partial_editor_writes_match_fresh_rasters_after_backspace_and_batched_edits() -> Result<()> {
     #[cfg(target_os = "linux")]
@@ -178,7 +192,23 @@ fn filtered_live_menu_matches_new_material_and_ink_at_every_height() -> Result<(
         };
         let full = query("");
         let bounds = PhysicalSize::new(full.width, full.height);
+        // Exercise both allocations on Linux even when the test adapter
+        // is a hardware GPU. The visible mask and the comparison below
+        // must not depend on any padding in the retained texture.
+        #[cfg(target_os = "linux")]
+        let mut parent = {
+            let mut source = parent;
+            source.gpu.software_gl = true;
+            source
+        };
         let mut retained = parent.detail(bounds, &full.mask, None, None);
+        #[cfg(target_os = "linux")]
+        {
+            if scale == 1. {
+                assert_eq!(retained.text.height(), 512);
+            }
+            parent.gpu.software_gl = false;
+        }
         let mut previous = full.mask;
         let mut target =
             offscreen::Offscreen::new(&gpu.device, full.width, 2 * full.height, format);

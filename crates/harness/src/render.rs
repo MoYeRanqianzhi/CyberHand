@@ -74,6 +74,8 @@ pub struct Graphics {
     device: Device,
     queue: Queue,
     pipeline: RenderPipeline,
+    #[cfg(target_os = "linux")]
+    software_gl: bool,
     lost: Arc<AtomicBool>,
 }
 
@@ -467,13 +469,14 @@ impl Canvas {
     pub fn resize_panel(&mut self, size: PhysicalSize<u32>, scale: f32) -> Result<()> {
         let r = &mut self.renderer;
         if size.height > r.text.height() {
+            let allocation = r.panel_ink_extent(size);
             (r.text, r.bindings) = Renderer::inputs(
                 &r.gpu.device,
                 &r.gpu.pipeline,
                 &r.uniforms,
                 &r.backdrop,
                 &r.photos,
-                [size.width, size.height],
+                allocation,
             );
         }
         r.ink_size = size;
@@ -825,6 +828,11 @@ impl Graphics {
             })
             .await?;
         let pipeline = Self::pipeline(&device, format, glass_stages(&device));
+        #[cfg(target_os = "linux")]
+        let software_gl = {
+            let info = adapter.get_info();
+            info.backend == Backend::Gl && info.device_type == DeviceType::Cpu
+        };
         // Sleep and display reconfiguration can invalidate an idle device.
         // Do not bind its pipeline to the next window after a loss.
         let lost = Arc::new(AtomicBool::new(false));
@@ -837,6 +845,8 @@ impl Graphics {
             device,
             queue,
             pipeline,
+            #[cfg(target_os = "linux")]
+            software_gl,
             lost,
         })
     }
@@ -872,6 +882,19 @@ impl Graphics {
             cache: None,
         })
     }
+}
+
+// Keep an exact axis whenever it already matches. A menu initially
+// opened on a filtered row can later grow, so apply the same rule to
+// replacements. Never request an extent beyond the adapter's limit.
+#[cfg(any(test, target_os = "linux"))]
+fn panel_axis(previous: u32, needed: u32, limit: u32) -> u32 {
+    let padded = match (previous.is_power_of_two(), needed.is_power_of_two()) {
+        (true, false) => needed.checked_next_power_of_two().unwrap_or(needed),
+        (false, true) => needed.saturating_add(1).max(3),
+        _ => needed,
+    };
+    if padded <= limit { padded } else { needed }
 }
 
 impl Renderer {
@@ -918,6 +941,24 @@ impl Renderer {
         renderer
     }
 
+    // Mesa llvmpipe specializes a draw for power-of-two texture axes.
+    // Switching from a 32-row editor mask to a 432-row menu incurred a
+    // second half-second first submission even with one shared pipeline.
+    // Match the existing allocation class on software GL only. Popup
+    // shaders load ink by integer pixel coordinates, so unused storage
+    // never changes filtering, layout, sampling or the amount uploaded.
+    fn panel_ink_extent(&self, size: PhysicalSize<u32>) -> [u32; 2] {
+        #[cfg(target_os = "linux")]
+        if self.gpu.software_gl {
+            let limit = self.gpu.device.limits().max_texture_dimension_2d;
+            return [
+                panel_axis(self.text.width(), size.width, limit),
+                panel_axis(self.text.height(), size.height, limit),
+            ];
+        }
+        [size.width, size.height]
+    }
+
     pub(crate) fn detail(
         &self,
         size: PhysicalSize<u32>,
@@ -958,7 +999,7 @@ impl Renderer {
             &self.uniforms,
             &backdrop,
             &photos,
-            [size.width, size.height],
+            self.panel_ink_extent(size),
         );
         self.gpu.queue.write_texture(
             text.as_image_copy(),
@@ -967,7 +1008,11 @@ impl Renderer {
                 bytes_per_row: Some(size.width),
                 ..Default::default()
             },
-            text.size(),
+            Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
         );
         Self {
             gpu: self.gpu.clone(),
