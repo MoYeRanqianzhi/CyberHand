@@ -234,7 +234,10 @@ impl Budget {
                     args["_source"] = json!(budget.browser_source);
                 }
                 if args["action"].as_str().is_some_and(|v| {
-                    v.starts_with("api-") || v.starts_with("handle-") || v.starts_with("cdp-")
+                    v.starts_with("api-")
+                        || v.starts_with("handle-")
+                        || v.starts_with("cdp-")
+                        || v.starts_with("tracing-")
                 }) || args["apiTracing"] == true
                     || args["_handles"] == true
                     || args["_callbacks"] == true
@@ -259,7 +262,6 @@ impl Budget {
                                 | "cancel-pick-locator"
                                 | "coverage-start"
                                 | "coverage-stop"
-                                | "tracing-start"
                                 | "har-start"
                                 | "har-stop"
                                 | "video-start"

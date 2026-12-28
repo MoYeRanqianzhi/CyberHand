@@ -21,6 +21,24 @@ use std::{
 use tokio::time::timeout;
 use uuid::Uuid;
 
+pub(super) fn source_name(file: &str) -> String {
+    // The viewer indexes source by the SHA-1 of the stack
+    // filename, not the file contents. The original spelling
+    // stays in the stack and never becomes a filesystem path.
+    let hash = sha1::Sha1::digest(file.as_bytes());
+    let base = file.rsplit(['/', '\\']).next().unwrap_or_default();
+    let ext = base
+        .rfind('.')
+        .filter(|&i| i > 0)
+        .map(|i| &base[i..])
+        .unwrap_or_default();
+    if ext.len() <= 24 && ext.bytes().skip(1).all(|c| c.is_ascii_alphanumeric()) {
+        format!("src/{hash:x}{ext}")
+    } else {
+        format!("resources/src@{hash:x}.txt")
+    }
+}
+
 const LIMIT: usize = 48 << 20;
 fn now() -> u64 {
     SystemTime::now()
@@ -187,22 +205,7 @@ impl Chunk {
     }
     fn source(&mut self, (file, code): &(String, String)) {
         if self.reserve(code.len()) {
-            // The viewer indexes source by the SHA-1 of the stack
-            // filename, not the file contents. The original spelling
-            // stays in the stack and never becomes a filesystem path.
-            let hash = sha1::Sha1::digest(file.as_bytes());
-            let base = file.rsplit(['/', '\\']).next().unwrap_or_default();
-            let ext = base
-                .rfind('.')
-                .filter(|&i| i > 0)
-                .map(|i| &base[i..])
-                .unwrap_or_default();
-            let name = if ext.len() <= 24 && ext.bytes().skip(1).all(|c| c.is_ascii_alphanumeric())
-            {
-                format!("src/{hash:x}{ext}")
-            } else {
-                format!("resources/src@{hash:x}.txt")
-            };
+            let name = source_name(file);
             self.resources.insert(name, code.as_bytes().into());
         }
     }

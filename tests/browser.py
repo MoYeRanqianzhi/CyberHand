@@ -3102,6 +3102,7 @@ def check_har_attachments(cli, tab, root):
     with zipfile.ZipFile(folder/"saved.har.zip") as z:
         entries=json.loads(z.read("har.har"))["log"]["entries"]
         assert entries and "time" not in entries[0]
+        assert z.read(entries[-1]["response"]["content"]["_file"])==bytes(range(256))
     print("Popup HAR, binary request, external deduplication, cancelled scripts and archive reuse passed.")
 
 
@@ -4907,6 +4908,40 @@ def check_channel_callbacks(cli):
     print("Connected browser callbacks, nested actions, graphs and initialization passed.")
 
 
+def check_channel_recordings(peer, folder, tab):
+    """Exchange bytes only. Each peer has an independent output directory."""
+    folder.mkdir()
+    def guest(*args, **kwargs):
+        return peer(*args, cwd=folder, **kwargs)
+    guest("tab-select",tab)
+    guest("goto","/first")
+    check_har_recording(guest,tab,folder)
+    check_har_update(guest,tab,folder)
+    check_har_attachments(guest,tab,folder)
+    check_trace_network(guest,folder,tab)
+    guest("run-code",r"""async page=>{
+        const trace=page.context().tracing
+        await trace.start({title:"First",snapshots:true,screenshots:true,sources:true})
+        await trace.group("visit")
+        await page.goto("/first")
+        await trace.groupEnd()
+        await page.waitForTimeout(200)
+        await trace.stopChunk({path:"first.zip"})
+        await trace.startChunk({title:"Second"})
+        await page.goto("/other")
+        await page.waitForTimeout(200)
+        await trace.stop({path:"second.zip"})
+    }""","--browser-root=trace-data")
+    for name in ["first","second"]:
+        with zipfile.ZipFile(folder/"trace-data"/(name+".zip")) as z:
+            assert z.testzip() is None
+            events=[json.loads(line) for line in z.read("trace.trace").splitlines()]
+            kinds={e["type"] for e in events}
+            assert {"frame-snapshot","screencast-frame"}<=kinds,kinds
+            assert (b'"visit"' in z.read("trace.trace"))==(name=="first")
+    print("Channel HAR and trace chunks with screenshots and DOM snapshots passed.")
+
+
 def check_clients(cli,root,origin,config):
     """Connect through the same service as local sessions, without a driver."""
     engine=config["browser"]["browserName"]
@@ -4958,6 +4993,7 @@ def check_clients(cli,root,origin,config):
         check_file_events(peer,root,second["tab"])
         check_web_assertions(peer)
         check_selector_engines(peer,root)
+        check_channel_recordings(peer,root/"ch-recordings",second["tab"])
         peer("close")
         run('await ENGINE.connect({preset:"remote",headers:{foo:"bar"}})',fail=True)
         run('await ENGINE.connect({preset:"remote",wsEndpoint:"ws://127.0.0.1:1/other"})',fail=True)
@@ -5019,7 +5055,9 @@ def check_clients(cli,root,origin,config):
             try:
                 endpoint=source.stdout.readline().strip()
                 assert endpoint.startswith("ws://127.0.0.1:")
-                peer("connect",endpoint,"--browser="+engine)
+                remote["browser"]["wsEndpoint"]=endpoint
+                catalog.write_text(json.dumps({"presets":{"local":local,"remote":remote}}))
+                peer("connect","--preset=remote")
                 peer("context-new","same")
                 remote_page=peer("tab-new",origin+"/first","--isolated-context=same")
                 check_channel_callbacks(peer)
@@ -5034,6 +5072,7 @@ def check_clients(cli,root,origin,config):
                 check_file_events(peer,root,remote_page["tab"],official=True)
                 check_web_assertions(peer)
                 check_selector_engines(peer,root)
+                check_channel_recordings(peer,root/"pw-recordings",remote_page["tab"])
                 peer("close")
             finally:
                 source.stdin.close()
@@ -5124,10 +5163,10 @@ def check(folder, binary, server, engine=None):
     }
     (root / "browser.json").write_text(json.dumps(config), encoding="utf-8")
 
-    def start(*args, owner="alpha", entry="browser"):
+    def start(*args, owner="alpha", entry="browser", cwd=root):
         env = dict(os.environ, CYBERHAND_HOME=str(root / "home"),
                    CYBERHAND_BROWSER_CONTROLLER=owner, PATH="")
-        return subprocess.Popen([executable, entry, *args], env=env, cwd=root,
+        return subprocess.Popen([executable, entry, *args], env=env, cwd=cwd,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def cli(*args, fail=False, **kw):

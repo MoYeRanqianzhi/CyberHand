@@ -312,6 +312,15 @@ impl PlaywrightBrowser {
                     "selected":self.selected,"tabs":self.tabs(),"contexts":self.contexts(),"transport":"playwright"})
             }
             "realms" => self.rpc.state(|s| s.realms(&tab))?,
+            "har-save" => Box::pin(self.save_har(&tab, &p, limit)).await?,
+            "har-start"
+            | "har-stop"
+            | "tracing-start"
+            | "tracing-stop"
+            | "tracing-start-chunk"
+            | "tracing-stop-chunk"
+            | "tracing-group"
+            | "tracing-group-end" => Box::pin(self.recording(&tab, action, &p, limit)).await?,
             "downloads" | "download" | "download-save" | "download-path" | "download-read"
             | "download-delete" | "download-cancel" => {
                 Box::pin(self.download(&tab, action, &p, limit)).await?

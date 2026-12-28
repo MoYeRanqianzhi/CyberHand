@@ -15,6 +15,7 @@ pub(super) struct Transfer {
     response: Option<String>,
     next: Option<u64>,
     finished: bool,
+    cleared: bool,
     failure: Option<String>,
     end: Option<f64>,
 }
@@ -101,6 +102,7 @@ impl State {
             row["frameId"] = json!(frame.id)
         }
         if let Some(encoded) = req["postData"].as_str() {
+            row["hasPostData"] = json!(true);
             row["requestBodyBase64"] = json!(encoded);
             if let Ok(text) = String::from_utf8(STANDARD.decode(encoded)?) {
                 row["requestBody"] = json!(text)
@@ -115,6 +117,7 @@ impl State {
             row["time"] =
                 json!(res.init["timing"]["startTime"].as_f64().unwrap_or_default() / 1000.);
             row["responseHeaders"] = headers(&res.init["headers"]);
+            row["mime"] = json!(crate::browser::network::mime(&row["responseHeaders"]));
         }
         Ok(row)
     }
@@ -186,31 +189,82 @@ impl PlaywrightBrowser {
         limit: Duration,
     ) -> Result<Value> {
         if action == "requests" {
+            let filter = p["filter"]
+                .as_str()
+                .map(|re| regex::RegexBuilder::new(re).size_limit(1 << 20).build())
+                .transpose()?;
             return self.rpc.state(|s| {
+                let page = s.guid(tab, "Page")?;
+                let first = if p["all"] == true {
+                    0
+                } else {
+                    s.objects[page].navigation
+                };
                 let mut items = s
                     .transfers
                     .iter()
                     .rev()
-                    .filter(|(_, v)| v.tab == tab)
-                    .take(p["limit"].as_u64().unwrap_or(100).min(512) as usize)
+                    .filter(|(id, v)| {
+                        v.tab == tab
+                            && !v.cleared
+                            && **id >= first
+                            && **id > p["since"].as_u64().unwrap_or(0)
+                            && (p["static"] == true
+                                || v.failure.is_some()
+                                || v.response
+                                    .as_ref()
+                                    .and_then(|g| s.objects.get(g))
+                                    .and_then(|r| r.init["status"].as_u64())
+                                    .is_some_and(|n| n >= 400)
+                                || !matches!(
+                                    s.objects
+                                        .get(&v.request)
+                                        .and_then(|r| r.init["resourceType"].as_str()),
+                                    Some(
+                                        "image"
+                                            | "font"
+                                            | "script"
+                                            | "stylesheet"
+                                            | "media"
+                                            | "manifest"
+                                    )
+                                ))
+                            && filter.as_ref().is_none_or(|re| {
+                                s.objects
+                                    .get(&v.request)
+                                    .and_then(|r| r.init["url"].as_str())
+                                    .is_some_and(|url| re.is_match(url))
+                            })
+                    })
+                    .take(p["limit"].as_u64().unwrap_or(512).min(512) as usize)
                     .map(|(id, _)| s.metadata(*id))
                     .collect::<Result<Vec<_>>>()?;
                 items.reverse();
+                if p["clear"] == true {
+                    for item in s.transfers.values_mut().filter(|v| v.tab == tab) {
+                        item.cleared = true;
+                    }
+                }
                 Ok(Value::Array(items))
             });
         }
         let index = if p["document"] == true {
-            let Some(id) = self.rpc.state(|s| {
-                s.transfers
+            let Some(id) = self.rpc.state(|s| -> Result<_> {
+                let (_, frame) = s.destination(tab, p)?;
+                let frame = s.frame(&frame)?;
+                let loader = p["loaderId"].as_str().or(frame.loader_id.as_deref());
+                Ok(s.transfers
                     .iter()
                     .rev()
                     .find(|(_, item)| {
                         item.tab == tab
+                            && !item.cleared
                             && item.loader.is_some()
-                            && item.loader.as_deref() == p["loaderId"].as_str()
+                            && item.loader.as_deref() == loader
                     })
-                    .map(|(id, _)| *id)
-            }) else {
+                    .map(|(id, _)| *id))
+            })?
+            else {
                 return Ok(Value::Null);
             };
             id
@@ -220,6 +274,7 @@ impl PlaywrightBrowser {
         let until = p["until"].as_str().unwrap_or_default();
         let wait = self.rpc.wait(|s| {
             let item = s.transfers.get(&index).context("expired request")?;
+            ensure!(!item.cleared, "request was cleared");
             ensure!(item.tab == tab, "request belongs to another tab");
             if !item.finished
                 && (until == "finished" || (until == "response" && item.response.is_none()))

@@ -106,8 +106,9 @@ impl PlaywrightBrowser {
     pub(super) async fn copy_artifact(
         &self,
         id: &str,
-        destination: &mut tokio::fs::File,
+        destination: &mut (impl tokio::io::AsyncWrite + Unpin),
         limit: Duration,
+        max_bytes: u64,
     ) -> Result<u64> {
         let mut release = self.rpc.reserve_release().await?;
         let guid = self
@@ -143,8 +144,9 @@ impl PlaywrightBrowser {
             let bytes = STANDARD.decode(encoded)?;
             written += bytes.len() as u64;
             ensure!(
-                bytes.len() <= CHUNK && written <= 512 << 20,
-                "artifact exceeds download limit"
+                bytes.len() <= CHUNK && written <= max_bytes,
+                "artifact exceeds {} MiB",
+                max_bytes >> 20
             );
             destination.write_all(&bytes).await?;
         }
@@ -174,7 +176,9 @@ impl PlaywrightBrowser {
             fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
         }
         let mut output = tokio::fs::File::create_new(directory.path().join(id)).await?;
-        let size = self.copy_artifact(id, &mut output, limit).await?;
+        let size = self
+            .copy_artifact(id, &mut output, limit, 512 << 20)
+            .await?;
         Ok(Finished {
             state: "completed".into(),
             size,

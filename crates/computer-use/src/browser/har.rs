@@ -50,6 +50,12 @@ pub fn read_har(
                 continue;
             };
             let name = name.as_str().context("expected HAR resource name")?;
+            // Playwright leaves the required HAR postData.text field
+            // empty when the bytes are stored in an attachment. A real
+            // inline body alongside a file would still be ambiguous.
+            if path == "/request/postData" && obj.get("text").is_some_and(|v| v == "") {
+                obj.remove("text");
+            }
             ensure!(
                 !obj.contains_key("_sha1") && !obj.contains_key("text"),
                 "ambiguous HAR content"

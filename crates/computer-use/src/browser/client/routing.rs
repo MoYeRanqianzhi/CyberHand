@@ -87,7 +87,12 @@ impl State {
         let input = json!({"requestId":route.id,"networkId":req.id,"isFallback":true,
             "resourceType":if data["isNavigationRequest"]==true{json!("Document")}else{data["resourceType"].clone()},
             "request":request});
-        if let Some(effect) = self.policy(&page).handle("", "Fetch.requestPaused", &input) {
+        let rules = self.policy(&page);
+        let effect = rules.handle("", "Fetch.requestPaused", &input);
+        let hits = rules.take_hits();
+        let records = self.har_hits(hits)?;
+        self.effects.extend(records);
+        if let Some(effect) = effect {
             self.effects.push(self.route_reply(effect)?);
         }
         Ok(())
@@ -138,16 +143,21 @@ impl PlaywrightBrowser {
         if action == "route-answer" {
             let run = run_id(p)?;
             let ticket = Uuid::parse_str(text(p, "ticket")?)?;
-            let reply = self.rpc.state(|s| -> Result<_> {
+            let replies = self.rpc.state(|s| -> Result<_> {
                 let rules = s
                     .routes
                     .values_mut()
                     .find(|r| r.owns(ticket, run))
                     .context("request expired or belongs to another script")?;
                 let (_, effect) = rules.answer("", p)?;
-                effect.map(|e| s.route_reply(e)).transpose()
+                let hits = rules.take_hits();
+                let mut effects = s.har_hits(hits)?;
+                if let Some(e) = effect {
+                    effects.push(s.route_reply(e)?)
+                }
+                Ok(effects)
             })?;
-            if let Some((guid, method, args)) = reply {
+            for (guid, method, args) in replies {
                 self.rpc.call(&guid, method, args, limit).await?;
             }
             return Ok(Value::Null);

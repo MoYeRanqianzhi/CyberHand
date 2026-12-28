@@ -281,7 +281,7 @@ impl Capture {
         {
             return Ok(false);
         }
-        let Some(mut row) = r.har_metadata()? else {
+        let Some(mut row) = super::har_metadata(&r.data)? else {
             return Ok(false);
         };
         if self.options.content != HarContent::Omit {
@@ -335,6 +335,35 @@ impl Capture {
 }
 
 impl Recordings {
+    // Channel peers report which request hit a route before sending
+    // the actual continuation. Associate its final overrides with that
+    // hop while the renderer is still paused.
+    pub fn continued(&mut self, session: &str, network: &Value, args: &Value) {
+        let Some(native) = network.as_str() else {
+            return;
+        };
+        if !self.active()
+            || !["url", "headers", "postData", "method"]
+                .iter()
+                .any(|k| args.get(k).is_some())
+        {
+            return;
+        }
+        let size = args.to_string().len();
+        for c in self.captures.values_mut() {
+            if let Some(index) = c
+                .reached
+                .iter()
+                .position(|h| h.session == session && h.native == native && h.edits.is_null())
+                && c.reserve(size)
+            {
+                let hit = &mut c.reached[index];
+                hit.bytes += size;
+                hit.edits = args.clone();
+            }
+        }
+    }
+
     pub fn reached(&mut self, id: Uuid, session: &str, native: String, edits: Value) {
         let Some(c) = self.captures.get_mut(&id) else {
             return;

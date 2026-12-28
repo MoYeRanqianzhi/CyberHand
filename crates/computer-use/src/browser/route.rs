@@ -1100,6 +1100,12 @@ impl Routes {
         }
     }
 
+    // Remote requests use local object IDs instead of protocol network
+    // IDs. Transfer the hits before sending the matching continuation.
+    pub(super) fn take_hits(&mut self) -> Vec<(Uuid, String, Value)> {
+        std::mem::take(&mut self.observed)
+    }
+
     fn dispatch(&mut self, session: &str, p: &Value, before: usize) -> Option<Effect> {
         let id = p["requestId"].as_str().unwrap_or_default();
         // A HAR update is a pass-through route. A higher-priority
@@ -1394,6 +1400,9 @@ impl super::Browser {
                 t.routes.record_hits(&t.session, &mut s.hars);
                 if let Some((_, "Fetch.fulfillRequest", args)) = &effect {
                     s.traffic.synthetic(&t.session, &network, &args["body"]);
+                }
+                if let Some((_, "Fetch.continueRequest", args)) = &effect {
+                    s.hars.continued(&t.session, &network, args);
                 }
                 Ok((effect, (!t.routes.active()).then(|| t.session.clone())))
             })?;

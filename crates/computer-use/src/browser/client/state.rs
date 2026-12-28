@@ -17,6 +17,9 @@ pub(super) struct Object {
     pub owner: Option<Uuid>,
     children: HashSet<String>,
     pub order: u64,
+    // First request in the current top-level navigation. Same-document
+    // history updates leave this boundary intact.
+    pub navigation: u64,
     bytes: usize,
     retired: bool,
     loader: Option<String>,
@@ -28,6 +31,7 @@ pub(super) struct State {
     pub journal: Journal,
     pub callbacks: super::callbacks::Callbacks,
     pub routes: HashMap<String, crate::browser::route::Routes>,
+    pub recordings: super::recording::Recordings,
     pub sockets: super::socket::Sockets,
     pub choosers: HashMap<String, super::upload::Chooser>,
     pub engines: HashMap<String, super::selector::Engines>,
@@ -253,6 +257,7 @@ impl State {
                 owner: None,
                 children: HashSet::new(),
                 order: self.sequence,
+                navigation: 0,
                 bytes,
                 retired: false,
                 loader,
@@ -304,6 +309,9 @@ impl State {
                 }
                 if o.kind == "Artifact" {
                     self.downloads.remove(&o.id);
+                }
+                if o.kind == "Tracing" {
+                    self.recordings.forget(&o.id);
                 }
                 if matches!(
                     o.kind.as_str(),
@@ -493,6 +501,10 @@ impl State {
                     self.expire_engines(guid);
                     self.invalidate_views(&page);
                     if self.main(&page).ok() == Some(guid) {
+                        let start = self
+                            .target(&p["newDocument"], "request", "Request")
+                            .map_or(self.sequence + 1, |request| request.order);
+                        self.objects.get_mut(&page).unwrap().navigation = start;
                         self.expire_chooser(&page, None);
                         self.retire_document(&page);
                     } else {

@@ -1031,7 +1031,7 @@ pub(super) fn pairs(headers: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn mime(headers: &Value) -> &str {
+pub(super) fn mime(headers: &Value) -> &str {
     headers
         .as_object()
         .into_iter()
@@ -1041,51 +1041,50 @@ fn mime(headers: &Value) -> &str {
         .unwrap_or("application/octet-stream")
 }
 
-impl Request {
-    fn har_metadata(&self) -> Result<Option<Value>> {
-        let d = &self.data;
-        let url = d["url"].as_str().unwrap_or_default();
-        let Ok(parsed) = url::Url::parse(url) else {
-            return Ok(None);
-        };
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Ok(None);
-        }
-        let date = time::OffsetDateTime::from_unix_timestamp_nanos(
-            (d["time"].as_f64().unwrap_or(0.) * 1e9) as i128,
-        )?
-        .format(&time::format_description::well_known::Rfc3339)?;
-        let query = parsed
-            .query_pairs()
-            .map(|(k, v)| json!({"name":k,"value":v}))
-            .collect::<Vec<_>>();
-        let version = match d["protocol"].as_str().unwrap_or("HTTP/1.1") {
-            "h2" => "HTTP/2.0".into(),
-            "h3" => "HTTP/3.0".into(),
-            other => other.to_ascii_uppercase(),
-        };
-        let request = json!({"method":d["method"],"url":url,"httpVersion":version,"cookies":[],
+// Both channel peers and native event pumps normalize to the same
+// request fields. Keep timing, redirect and cookie conversion together.
+pub(super) fn har_metadata(d: &Value) -> Result<Option<Value>> {
+    let url = d["url"].as_str().unwrap_or_default();
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Ok(None);
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Ok(None);
+    }
+    let date = time::OffsetDateTime::from_unix_timestamp_nanos(
+        (d["time"].as_f64().unwrap_or(0.) * 1e9) as i128,
+    )?
+    .format(&time::format_description::well_known::Rfc3339)?;
+    let query = parsed
+        .query_pairs()
+        .map(|(k, v)| json!({"name":k,"value":v}))
+        .collect::<Vec<_>>();
+    let version = match d["protocol"].as_str().unwrap_or("HTTP/1.1") {
+        "h2" => "HTTP/2.0".into(),
+        "h3" => "HTTP/3.0".into(),
+        other => other.to_ascii_uppercase(),
+    };
+    let request = json!({"method":d["method"],"url":url,"httpVersion":version,"cookies":[],
                 "headers":pairs(&d["requestHeaders"]),"queryString":query,"headersSize":-1,"bodySize":0});
-        let content = json!({"mimeType":d["mime"].as_str().unwrap_or(""),"size":0});
-        let redirect = d["responseHeaders"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-            .and_then(|(_, v)| v.as_str())
-            .unwrap_or_default();
-        let duration = d["duration"].as_f64().unwrap_or(0.).max(0.);
-        let mut entry = json!({"startedDateTime":date,"time":duration,"request":request,
+    let content = json!({"mimeType":d["mime"].as_str().unwrap_or(""),"size":0});
+    let redirect = d["responseHeaders"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+        .and_then(|(_, v)| v.as_str())
+        .unwrap_or_default();
+    let duration = d["duration"].as_f64().unwrap_or(0.).max(0.);
+    let mut entry = json!({"startedDateTime":date,"time":duration,"request":request,
                 "response":{"status":d["status"].as_u64().unwrap_or(0),"statusText":d["statusText"].as_str().unwrap_or(""),
                     "httpVersion":version,"cookies":[],"headers":pairs(&d["responseHeaders"]),"content":content,"redirectURL":redirect,
                     "headersSize":-1,"bodySize":d["bytes"].as_u64().unwrap_or(0)},
                 "cache":{},"timings":{"send":0,"wait":duration,"receive":0},"_resourceType":d["resourceType"]});
-        super::har::details(&mut entry, d);
-        if let Some(failure) = d["failure"].as_str() {
-            entry["response"]["_failureText"] = json!(failure);
-        }
-        Ok(Some(entry))
+    super::har::details(&mut entry, d);
+    if let Some(failure) = d["failure"].as_str() {
+        entry["response"]["_failureText"] = json!(failure);
     }
+    Ok(Some(entry))
 }
 
 impl Traffic {
@@ -1124,7 +1123,7 @@ impl Traffic {
             .rev()
             .find(|r| r.end == sequence && r.session == t.session && r.native == native)
             && trace.accepts_network(r.start)
-            && let Ok(Some(mut entry)) = r.har_metadata()
+            && let Ok(Some(mut entry)) = har_metadata(&r.data)
         {
             if let Some(body) = r.data["requestBodyBase64"].as_str() {
                 har::entity(&mut entry, body, true, mime(&r.data["requestHeaders"]));
@@ -1172,7 +1171,7 @@ impl Page<'_> {
             {
                 continue;
             }
-            let Some(mut entry) = r.har_metadata()? else {
+            let Some(mut entry) = har_metadata(&r.data)? else {
                 continue;
             };
             let d = &r.data;
