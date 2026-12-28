@@ -156,6 +156,9 @@ pub(crate) struct Pool(
     Rc<RefCell<Entries>>,
     host::Directory,
     Rc<RefCell<request::Store>>,
+    // These settings never travel in a command. Only the embedding
+    // host can grant access to a launch path, profile or initial state.
+    Option<Rc<profile::Defaults>>,
 );
 
 fn session_name(p: &Value) -> Result<&str> {
@@ -191,6 +194,14 @@ impl Instance {
 }
 
 impl Pool {
+    fn with_defaults(defaults: Option<Rc<profile::Defaults>>) -> Self {
+        Self(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            defaults,
+        )
+    }
     pub async fn release_all(&self, owner: &Controller) {
         self.release_sessions(owner, None).await
     }
@@ -610,7 +621,11 @@ impl Pool {
                 state.is_none(),
                 "session {name} already open. Choose another name or close it first"
             );
-            let profile = profile::Profile::parse(home, owner, &name, &p, access)?;
+            let defaults = self
+                .3
+                .as_deref()
+                .filter(|_| matches!(action.as_str(), "open" | "launch-server"));
+            let profile = profile::Profile::configured(home, owner, &name, &p, access, defaults)?;
             // The browser's native profile lock is authoritative, including
             // when another controller runs in a different OS process.
             if !matches!(action.as_str(), "attach" | "connect")

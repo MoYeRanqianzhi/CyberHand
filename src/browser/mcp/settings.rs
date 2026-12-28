@@ -5,14 +5,16 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
-#[derive(Clone, Copy, Default, clap::ValueEnum, PartialEq)]
+#[derive(Clone, Copy, Default, clap::ValueEnum, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum Snapshots {
     #[default]
     Full,
     None,
 }
 
-#[derive(Clone, Copy, Default, clap::ValueEnum, PartialEq)]
+#[derive(Clone, Copy, Default, clap::ValueEnum, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(super) enum Images {
     #[default]
     Allow,
@@ -87,6 +89,47 @@ fn redaction(list: &str) -> Result<Regex> {
 }
 
 impl Settings {
+    pub(super) fn configure(&mut self, file: &Value) -> Result<()> {
+        use super::startup::setting;
+        self.snapshot_mode = self.snapshot_mode.or(setting(file, "/snapshot/mode")?);
+        self.snapshot_boxes |= setting::<bool>(file, "/snapshot/boxes")?.unwrap_or_default();
+        self.image_responses = self.image_responses.or(setting(file, "/imageResponses")?);
+        if self.console_level.is_none() {
+            self.console_level = setting(file, "/console/level")?;
+            ensure!(
+                matches!(
+                    self.console_level.as_deref(),
+                    None | Some("debug" | "info" | "warning" | "error")
+                ),
+                "invalid console level"
+            );
+        }
+        if self.test_id_attribute.is_none()
+            && let Some(name) = setting::<String>(file, "/testIdAttribute")?
+        {
+            self.test_id_attribute = Some(attribute(&name)?);
+        }
+        if self.redact_url_params.is_none()
+            && let Some(names) = setting::<Vec<String>>(file, "/redactUrlParams")?
+            && !names.is_empty()
+        {
+            self.redact_url_params = Some(redaction(&names.join(","))?);
+        }
+        for (limit, key, min) in [
+            (&mut self.timeout_action, "/timeouts/action", 1),
+            (&mut self.timeout_navigation, "/timeouts/navigation", 1),
+            (&mut self.timeout_settle, "/timeouts/settle", 0),
+        ] {
+            if limit.is_none() {
+                *limit = setting(file, key)?;
+            }
+            ensure!(
+                limit.is_none_or(|n| (min..=300000).contains(&n)),
+                "invalid time limit for {key}"
+            );
+        }
+        Ok(())
+    }
     pub(super) fn redacts(&self) -> bool {
         self.redact_url_params.is_some()
     }

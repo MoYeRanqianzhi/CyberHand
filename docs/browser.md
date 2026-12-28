@@ -1440,6 +1440,18 @@ ch mcp --browser --browser-preset reader
 ch mcp --browser --browser-preset reader --browser-root ./artifacts
 ```
 
+可在 `--browser` 后指定默认引擎或通道，例如 `chromium`、`chrome`、`msedge`、`firefox` 或 `webkit`。不指定时沿用预设或 Chromium。以下参数由启动服务的人提供，工具不能自行指定可执行文件或资料路径。
+
+```sh
+ch mcp --browser chromium --session-name checks --isolated --headless --idle-timeout 600000
+ch mcp --browser --config ./checks/browser.jsonc --init-script ./checks/seed.js
+```
+
+- `--config` 读取 JSON 或 JSONC，和 `--browser-preset` 二选一。支持 `browser.browserName`、`launchOptions` 和 `contextOptions` 等浏览器设置，以及 `sessionName`、`snapshot`、`timeouts`、`console.level`、`codegen` 和输出选项。文件中的相对路径以配置文件所在目录为准，命令行路径以当前工作目录为准。显式启动参数覆盖文件默认值。工具主动选用命名预设时，使用对应预设的浏览器配置。
+- `--session-name` 只设置每个对话中的默认会话名，同名会话仍归各自的对话所有。新启动的浏览器默认使用临时资料。`--isolated` 要求临时资料，`--user-data-dir` 明确指定可复用目录。持久目录只供一个实例占用，多个使用者如果先后打开同一路径会读到之前保存的状态。
+- `--executable-path`、`--headless`、`--headed`、`--proxy-server`、`--proxy-bypass` 控制本地启动。`--idle-timeout` 以毫秒计，0 关闭空闲回收。
+- `--user-agent`、`--grant-permissions geolocation`、`--block-service-workers` 和 `--storage-state FILE` 设置上下文。服务启动时读取状态文件，每个新上下文只导入一次，打开标签不会恢复已经退出的登录。`--init-script FILE` 可指定多个文件，在新文档的网页脚本前执行。配置文件中的等效字段为 `browser.initScript` 数组。
+
 可以在启动时控制模型收到的信息量。
 
 | 启动选项 | 行为 |

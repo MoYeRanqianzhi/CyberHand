@@ -16,7 +16,8 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Clone, Copy, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum Paths {
     Relative,
     Absolute,
@@ -36,6 +37,23 @@ pub(super) struct OutputOptions {
     /// Record tool calls and results in a private Markdown log. It may contain sensitive page data.
     #[arg(long, requires = "browser")]
     save_session: bool,
+}
+
+impl OutputOptions {
+    pub(super) fn configure(&mut self, file: &Value, base: &Path) -> Result<()> {
+        use super::startup::setting;
+        if self.output_dir.is_none() {
+            self.output_dir = setting::<PathBuf>(file, "/outputDir")?.map(|p| base.join(p));
+        }
+        self.output_max_size = self.output_max_size.or(setting(file, "/outputMaxSize")?);
+        ensure!(
+            self.output_max_size != Some(0),
+            "expected a positive output byte limit"
+        );
+        self.file_paths = self.file_paths.or(setting(file, "/filePaths")?);
+        self.save_session |= setting::<bool>(file, "/saveSession")?.unwrap_or_default();
+        Ok(())
+    }
 }
 
 // Keep an independent ledger per conversation, even when several
@@ -544,7 +562,12 @@ impl Gateway {
         name: &str,
         p: Value,
     ) -> Result<(Value, Option<super::codegen::Snippet>)> {
-        let p = super::parse(name, p)?;
+        let mut p = super::parse(name, p)?;
+        if p.get("session").is_none()
+            && let Some(session) = &self.session
+        {
+            p["session"] = json!(session);
+        }
         let snippet = Box::pin(self.generate(owner, name, &p)).await;
         let mut row = self.execute(owner, name, p).await?;
         if !matches!(

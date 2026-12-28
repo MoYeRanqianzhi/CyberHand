@@ -159,6 +159,30 @@ def exercise(binary, root, origin, *options, testing=False):
         assert {"browser_navigate", "browser_click", "browser_run_code_unsafe",
                 "browser_route", "browser_network_request", "browser_tabs",
                 "browser_generate_locator", "browser_webmcp_call", "browser_devices"} <= names
+        if "--config" in options and not testing:
+            nav=browser("navigate",url=origin+"/first")
+            assert nav["session"]=="actual" and "snapshot" not in nav and nav["codeLanguage"]=="python",nav
+            config=browser("get_config")["result"]
+            assert config["idleTimeout"]==34000 and not config["headed"] and not config["persistent"],config
+            assert config["serviceWorkers"]=="block" and "seed-value" not in str(config),config
+            state=browser("evaluate",function="""async()=>[window.early,window.seed,innerWidth,
+                navigator.userAgent,localStorage.getItem('sample'),
+                (await navigator.permissions.query({name:'geolocation'})).state]""")["result"]
+            assert state==[1,1,681,"CustomUA/2","seed-value","granted"],state
+            assert browser("run",code="return await page.evaluate(()=>window.seed)")["result"]==1
+            browser("evaluate",function="()=>localStorage.setItem('sample','changed')")
+            browser("tabs",action="new",url=origin+"/next")
+            assert browser("evaluate",function="()=>[window.seed,localStorage.getItem('sample')]")["result"]==[1,"changed"]
+            # A separate conversation inherits the host files, not the live profile.
+            other=browser("navigate","two",url=origin+"/second")
+            assert nav["browserId"]!=other["browserId"] and nav["session"]==other["session"]
+            assert browser("evaluate","two",function="()=>localStorage.getItem('sample')")["result"]=="seed-value"
+            browser("open",session="forged",executablePath="fake.exe",fail=True)
+            browser("run",code="return await browser.open({session:'bad',configuration:{executablePath:'fake.exe'}})",fail=True)
+            browser("close")
+            browser("close","two")
+            print("Host launch configuration, initialization and independent browser state passed.")
+            return
         if "--codegen" in options:
             language=options[options.index("--codegen")+1]
             nav=browser("navigate",url=origin+"/recorder")
@@ -849,6 +873,19 @@ if __name__ == "__main__":
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
+                directory=root/"launch"
+                directory.mkdir()
+                (directory/"a.js").write_text("window.seed=(window.seed||0)+1")
+                (directory/"state.json").write_text(json.dumps({"cookies":[],"origins":[{"origin":url,"localStorage":[{"name":"sample","value":"seed-value"}]}]}))
+                (directory/"options.jsonc").write_text("// Host defaults\n"+json.dumps({
+                    "browser":{"browserName":"chromium","launchOptions":{"executablePath":os.environ["CH_TEST_BROWSER"],"headless":False},
+                               "contextOptions":{"userAgent":"FromFile","storageState":"state.json","viewport":{"width":681,"height":491}},
+                               "initScript":["a.js"]},"snapshot":{"mode":"none"},"codegen":"python",
+                    "sessionName":"from-file","timeouts":{"idle":45000}
+                }))
+                exercise(executable,root,url,"--browser","chromium","--config","launch/options.jsonc",
+                         "--headless","--grant-permissions","geolocation","--isolated","--user-agent","CustomUA/2","--block-service-workers",
+                         "--session-name","actual","--idle-timeout","34000")
                 for language in ["typescript","python","java","csharp","none"]:
                     exercise(executable,root,url,*args,"--codegen",language)
                 exercise(executable,root,url,*args,"--output-dir",str(root/"workspace"/"automatic"),

@@ -177,7 +177,7 @@ pub(crate) fn read_archive(
     })
 }
 
-fn configuration(path: &str) -> Result<Value> {
+pub(super) fn configuration(path: &str) -> Result<Value> {
     let mut bytes = read(path)?;
     crate::config::strip_jsonc(&mut bytes)?;
     let mut value: Value = serde_json::from_slice(&bytes)?;

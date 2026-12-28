@@ -519,7 +519,7 @@ pub(super) async fn serve(
     options: web::Options,
     transport: Transport,
 ) -> Result<()> {
-    let enabled = options.browser;
+    let enabled = options.browser.is_some();
     let gateway = web::Gateway::new(home.clone(), options)?;
     if let Some(address) = transport.address()? {
         ensure!(

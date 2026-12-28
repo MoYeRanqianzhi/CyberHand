@@ -72,7 +72,7 @@ Use the returned session UUID to select a desktop task explicitly."
         #[command(flatten)]
         transport: mcp::Transport,
         #[command(flatten)]
-        web: crate::browser::mcp::Options,
+        web: Box<crate::browser::mcp::Options>,
         /// Return pixels without displaying a cursor, if user policy permits.
         #[arg(long)]
         no_cursor: bool,
@@ -342,7 +342,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             no_cursor,
             web,
             transport,
-        } => Box::pin(mcp::serve(home, no_cursor, web, transport)).await,
+        } => Box::pin(mcp::serve(home, no_cursor, *web, transport)).await,
         Cli::RunTestMcpServer { flags, transport } => {
             Box::pin(mcp::serve_tests(home, flags, transport)).await
         }

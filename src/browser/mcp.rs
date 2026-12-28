@@ -13,13 +13,16 @@ use std::{io::Read, path::PathBuf, rc::Rc, time::Duration};
 mod codegen;
 mod output;
 mod settings;
+mod startup;
 use settings::{Images, Settings};
 
 #[derive(Default, clap::Args)]
 pub(crate) struct Options {
-    /// Enable native browser tools including web interaction and scripts.
-    #[arg(long)]
-    pub browser: bool,
+    /// Enable browser tools, optionally selecting a default engine or channel.
+    #[arg(long,num_args=0..=1,value_name="ENGINE",value_parser=["chromium","chrome","msedge","edge","firefox","webkit"])]
+    pub browser: Option<Option<String>>,
+    #[command(flatten)]
+    startup: startup::Startup,
     /// Permit browser files only within this existing directory.
     #[arg(long, requires = "browser", value_name = "DIRECTORY")]
     browser_root: Option<PathBuf>,
@@ -1043,10 +1046,13 @@ pub(crate) struct Gateway {
     device: Option<String>,
     mobile: bool,
     viewport: Option<Value>,
+    engine: Option<String>,
+    session: Option<String>,
 }
 
 impl Gateway {
-    pub fn new(home: PathBuf, options: Options) -> Result<Self> {
+    pub fn new(home: PathBuf, mut options: Options) -> Result<Self> {
+        let launch = options.load()?;
         let root = super::workspace(options.browser_root)?;
         if let Some(device) = &options.device {
             ensure!(
@@ -1056,11 +1062,13 @@ impl Gateway {
         }
         Ok(Self {
             review_stdio: options.browser_review_stdio,
-            pool: Pool::default(),
+            pool: Pool::with_defaults(launch),
+            engine: options.browser.clone().flatten(),
+            session: options.startup.session_name,
             fixture: None,
             run: Default::default(),
             direct_input: uuid::Uuid::new_v4(),
-            language: if options.browser {
+            language: if options.browser.is_some() {
                 codegen::Language::configured(options.codegen)?
             } else {
                 codegen::Language::None
@@ -1079,7 +1087,7 @@ impl Gateway {
     // names and conversation IDs cannot refer to another peer's pool.
     pub fn peer(&self) -> Self {
         Self {
-            pool: Pool::default(),
+            pool: Pool::with_defaults(self.pool.3.clone()),
             output: Rc::new(self.output.peer()),
             ..self.clone()
         }
@@ -1142,6 +1150,11 @@ impl Gateway {
     // Explicit opens and the first implicit navigation use the same
     // defaults. A per-session device never changes another controller.
     fn defaults(&self, p: &mut Value) {
+        if p.get("browser").is_none()
+            && let Some(engine) = &self.engine
+        {
+            p["browser"] = json!(engine);
+        }
         if p.get("viewport").is_none()
             && let Some(size) = &self.viewport
         {

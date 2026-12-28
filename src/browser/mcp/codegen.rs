@@ -6,7 +6,8 @@ use clap::ValueEnum;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-#[derive(Clone, Copy, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(super) enum Language {
     Typescript,
     Python,

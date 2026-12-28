@@ -11,6 +11,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// A host can supply a default configuration and explicit overrides
+// without letting a tool manufacture a configuration object. Selecting
+// a named preset replaces the file, including any private state in it.
+#[derive(Default)]
+pub(super) struct Defaults {
+    pub file: Option<Value>,
+    pub overrides: Value,
+    pub scripts: std::rc::Rc<[String]>,
+}
+
 #[derive(Clone)]
 pub(super) struct Profile {
     pub launch: Launch,
@@ -24,6 +34,7 @@ pub(super) struct Profile {
     pub idle_timeout: u64,
     pub name: Option<String>,
     context: Value,
+    scripts: std::rc::Rc<[String]>,
 }
 
 // Apply a device as one independent set of defaults. A new device
@@ -196,6 +207,16 @@ impl Profile {
         p: &Value,
         access: Access,
     ) -> Result<Self> {
+        Self::configured(home, owner, name, p, access, None)
+    }
+    pub fn configured(
+        home: &Path,
+        owner: &Controller,
+        name: &str,
+        p: &Value,
+        access: Access,
+        host: Option<&Defaults>,
+    ) -> Result<Self> {
         let direct = access == Access::Direct;
         if !direct {
             for key in [
@@ -238,8 +259,23 @@ impl Profile {
             ensure!(preset_data.is_object(), "invalid browser preset");
             super::command::resolve_files(home, &mut preset_data)?;
             &preset_data
+        } else if let Some(file) = host.and_then(|h| h.file.as_ref()) {
+            file
         } else {
             &p["configuration"]
+        };
+        let mut merged;
+        let defaults = if let Some(overrides) = host
+            .and_then(|h| h.overrides.as_object())
+            .filter(|o| !o.is_empty())
+        {
+            merged = defaults.clone();
+            for (k, v) in overrides {
+                merged[k] = v.clone();
+            }
+            &merged
+        } else {
+            defaults
         };
         ensure!(
             defaults.is_null() || defaults.is_object(),
@@ -603,6 +639,7 @@ impl Profile {
             .unwrap_or_default();
         let profile = Self {
             launch,
+            scripts: host.map(|h| h.scripts.clone()).unwrap_or_default(),
             #[cfg(windows)]
             managed: configured_dir.is_none(),
             // An inline parameter or nested context option cannot grant
@@ -781,7 +818,19 @@ impl Profile {
     ) -> Result<()> {
         browser
             .configure_context(name, &self.context, initialize)
-            .await
+            .await?;
+        if initialize {
+            // Register once per context, before the first navigation.
+            // Re-registering for each tab would duplicate event handlers.
+            for source in self.scripts.iter() {
+                let mut p = json!({"action":"add-init-script","contextWide":true,"code":source});
+                if let Some(context) = name {
+                    p["context"] = json!(context)
+                }
+                Box::pin(browser.execute(p)).await?;
+            }
+        }
+        Ok(())
     }
 }
 
