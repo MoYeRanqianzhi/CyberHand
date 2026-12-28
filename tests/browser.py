@@ -2547,6 +2547,28 @@ def check_web_assertions(cli):
         await check(p.getByRole("button",{includeHidden:true})).toHaveCount(7)
         await check(p.locator("#zero")).toBeHidden()
         await check(p.locator("#hidden")).toBeVisible()
+        await p.setContent('<style>#order:before{content:"Buy "}#order:after{content:"!"}</style>'+
+            '<label for=full>First</label><label for=full>Last</label><input id=full placeholder=Fallback>'+
+            '<button id=order aria-describedby="info">Today<img alt=" Now"><span hidden>Later</span></button>'+
+            '<span id=info hidden>See <i aria-label="cart">basket</i></span>'+
+            '<button aria-labelledby="one two two" aria-label=Ignored>Own</button><span hidden id=one>One</span><span id=two>Two</span>'+
+            '<button aria-labelledby="self two" id=self>Before</button><fieldset><legend>Contact</legend></fieldset>'+
+            '<table><caption>Sales</caption><tr><td>East</td><td>20</td></tr></table>'+
+            '<div role=button id=action><span slot=action>Item</span></div><input type=file>')
+        await p.locator("#action").evaluate(el=>{el.attachShadow({mode:"open"}).innerHTML="<span>Choose</span><slot name=action></slot>"})
+        await check(p.getByRole("textbox",{name:"First Last",exact:true})).toHaveId("full")
+        for(const label of ["First","Last"])await check(p.getByLabel(label,{exact:true})).toHaveId("full")
+        await check(p.getByLabel("First Last")).toHaveCount(0)
+        await check(p.getByLabel("One")).toHaveText("Own")
+        await check(p.getByLabel("Ignored")).toHaveCount(0)
+        await check(p.getByRole("button",{name:"Buy Today Now !",description:"See cart",exact:true})).toHaveId("order")
+        await check(p.getByRole("button",{name:"Later",includeHidden:true})).toHaveId("order")
+        await check(p.getByRole("button",{name:"One Two",exact:true})).toHaveText("Own")
+        await check(p.getByRole("button",{name:"Before Two",exact:true})).toHaveId("self")
+        await check(p.getByRole("button",{name:"Choose Item",exact:true})).toHaveId("action")
+        await check(p.getByRole("button",{name:"Choose File",exact:true})).toHaveCount(1)
+        for(const [role,name] of [["group","Contact"],["table","Sales"],["row","East 20"]])
+            await check(p.getByRole(role,{name,exact:true})).toHaveCount(1)
         await ctx.close()
         await page.bringToFront()
         return [missing,strict]
@@ -2928,6 +2950,18 @@ def check_aria_snapshots(cli):
         }
         await p.evaluate(()=>setTimeout(()=>document.body.insertAdjacentHTML("beforeend","<article><h2>Ready</h2></article>"),90))
         await check(p.locator("article")).toMatchAriaSnapshot('- heading "Ready"')
+        await p.setContent('<div role="button" aria-invalid=true>Login <input type=password value="test-password"></div>'+
+            '<div role=button>Verify <input autocomplete=one-time-code value="private-value"></div>'+
+            '<h2>Left<br>Right</h2><figure><figcaption>Diagram</figcaption></figure>')
+        const safe=await p.ariaSnapshot()
+        expect(safe).toContain('button "Login"')
+        expect(safe).toContain('heading "Left Right" [level=2]')
+        expect(safe).toContain('figure "Diagram"')
+        expect(safe).not.toContain("[invalid]")
+        for(const snapshot of [safe,await p.ariaSnapshot({mode:"ai"})]){
+            expect(snapshot).not.toContain("test-password")
+            expect(snapshot).not.toContain("private-value")
+        }
         await p.close()
         await page.bringToFront()
         return invalid

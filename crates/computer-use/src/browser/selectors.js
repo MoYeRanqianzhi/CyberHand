@@ -32,39 +32,131 @@ function (steps, operation, options, ...refs) {
     // Custom engines may also return elements outside the live tree.
     return result.concat(Array.from(wanted))
   }
-  const label = node => {
-    const ids = node.getAttribute("aria-labelledby")
-    if (ids) return tidy(ids.split(/\s+/).map(id=>node.getRootNode().getElementById(id)?.textContent).join(" "))
-    const named = node.getAttribute("aria-label")
-    if (named) return tidy(named)
-    if (node.labels?.length) return tidy(Array.from(node.labels,l=>l.innerText || l.textContent).join(" "))
-    // A select's options and a textarea's initial value are contents,
-    // not their accessible names. Using them would make a locator
-    // depend on changing form data and fail in another binding.
-    if (node.localName==="select" || node.localName==="textarea")
-      return tidy(node.title || node.placeholder)
-    if (node.alt) return tidy(node.alt)
-    if (node.localName === "input" && ["button","submit","reset"].includes(node.type)) return node.value
-    return tidy(node.innerText || node.textContent || node.title || node.placeholder)
+  // A referenced label can contribute its text even if its own role
+  // prohibits a name. At the query root those roles always have an
+  // empty name. Other roles such as listitem require an explicit name.
+  const namedByContent=new Set(["button","link","heading","option","menuitem","menuitemcheckbox","menuitemradio",
+    "checkbox","radio","switch","tab","treeitem","columnheader","rowheader","cell","gridcell","row","tooltip"])
+  const unnamed=new Set(("caption code definition deletion emphasis generic insertion mark none paragraph "+
+    "presentation strong subscript superscript term time").split(" "))
+  function pseudo(node,where){
+    const style=getComputedStyle(node,where)
+    if(style.display==="none"||style.visibility!=="visible")return ""
+    const content=style.content
+    if(!content || !content.startsWith('"'))return ""
+    const s=content.slice(1,-1).replace(/\\([0-9a-f]{1,6})\s?|\\(.)/gi,(_,hex,other)=>
+        hex?String.fromCodePoint(Math.min(0x10ffff,parseInt(hex,16))):other)
+    return style.display.startsWith("inline")?s:" "+s+" "
   }
-  // ID references resolve in the element's own tree, including in a
-  // shadow root. Hidden referenced text still participates in a label.
-  function referenced(node,attribute) {
-    const ids=node.getAttribute(attribute)?.trim()
-    if(!ids)return ""
-    return tidy(unique(ids.split(/\s+/)).map(id=>{
-      const target=node.getRootNode().getElementById(id)
-      return target?.getAttribute("aria-label") || target?.textContent
-    }).join(" "))
+  // Slotted nodes replace fallback content. The same node can also be
+  // owned or referenced explicitly, so each traversal tracks identity.
+  function children(node){
+    const assigned=node.localName==="slot" && node.assignedNodes({flatten:true})
+    const items=assigned?.length?assigned:(node.shadowRoot||node).childNodes
+    const owned=idRefs(node,"aria-owns")
+    return owned.length?[...items,...owned]:items
   }
-  function description(node) {
-    return referenced(node,"aria-describedby") || tidy(node.getAttribute("aria-description")) ||
-        (node.title!==label(node)?tidy(node.title):"")
+  function alternative(root,includeHidden,reference=false){
+    const seen=new Set()
+    // Hidden ID targets supply their complete subtree. A visible
+    // target still excludes individually hidden descendants.
+    const source=(node,depth,viaId)=>read(node,depth,true,viaId,includeHidden || !exposed(node))
+    function read(node,depth,fromLabel,viaId,hidden){
+      if(seen.has(node))return ""
+      if(depth>256 || seen.size>=65536)throw Error("Accessible name is too large. Narrow the locator")
+      const tag=node.localName,kind=computedRole(node)
+      if(["script","style","head","noscript","template"].includes(tag) || !hidden && !exposed(node))return ""
+      // Allow a labelledby list to include its own element once. Ignore
+      // further labelledby edges inside the referenced subtree.
+      if(!viaId){
+        const ids=idRefs(node,"aria-labelledby")
+        if(ids.length){
+          const text=ids.map(el=>source(el,depth+1,true)).join(" ")
+          if(tidy(text))return text
+        }
+      }
+      seen.add(node)
+      // Only controls embedded in another name supply a live value.
+      // Never include passwords or other classified private inputs.
+      if(node!==root && !fromLabel){
+        if(kind==="textbox" || kind==="searchbox"){
+          if(sensitive(node))return ""
+          return tag==="input" || tag==="textarea"?node.value:node.textContent
+        }
+        if(kind==="listbox" || kind==="combobox"){
+          const selected=tag==="select"?Array.from(node.selectedOptions):Array.from(node.querySelectorAll('[role=option][aria-selected=true]'))
+          if(selected.length)return selected.map(el=>source(el,depth+1,viaId)).join(" ")
+          if(tag==="input")return sensitive(node)?"":node.value
+        }
+        if(["slider","spinbutton","scrollbar","progressbar","meter"].includes(kind))
+          return sensitive(node)?"":node.getAttribute("aria-valuetext") || node.getAttribute("aria-valuenow") || node.value || ""
+      }
+      const author=node.getAttribute("aria-label")
+      if(tidy(author))return author
+      const title=node.getAttribute("title")||""
+      if(tag==="input" && ["button","submit","reset"].includes(node.type))
+        return node.value || (node.type==="submit"?"Submit":node.type==="reset"?"Reset":title)
+      if(node.labels?.length){
+        // Marking the control visited before following its labels keeps
+        // a wrapping label from inserting the control's own value.
+        const labels=Array.from(node.labels,el=>source(el,depth+1,viaId)).join(" ")
+        if(tidy(labels))return labels
+      }
+      if(tag==="input" && node.type==="image")return node.alt || title || "Submit"
+      if(tag==="input" && node.type==="file")return "Choose File"
+      if(tag==="input" || tag==="textarea" || tag==="select")return title || node.placeholder || ""
+      if(tag==="img" || tag==="area")return node.alt || title
+      if(tag==="option" || tag==="optgroup")return node.label || title
+      const nativeSource=tag==="fieldset"?"legend":tag==="table"?"caption":tag==="figure"?"figcaption":
+        node instanceof SVGElement?"title":null
+      if(nativeSource){
+        const direct=Array.from(node.children).find(child=>child.localName===nativeSource)
+        if(direct)return source(direct,depth+1,viaId)
+        if(tag==="table" && node.getAttribute("summary"))return node.getAttribute("summary")
+      }
+      if(fromLabel || node!==root || namedByContent.has(kind)){
+        let result=pseudo(node,"::before")
+        for(const child of children(node)){
+          if(child.nodeType===3)result+=child.data
+          if(child.nodeType!==1)continue
+          const part=read(child,depth+1,false,viaId,hidden)
+          if(child.localName==="br"){result+=" ";continue}
+          // Even empty block boxes separate adjacent inline runs.
+          // Keep that boundary when the child contributes no text.
+          const display=getComputedStyle(child).display
+          result+=display==="inline"?part:" "+part+" "
+        }
+        result+=pseudo(node,"::after")
+        if(tidy(result))return result
+      }
+      return title
+    }
+    return tidy(reference?source(root,0,true):read(root,0,false,false,includeHidden))
+  }
+  function label(node,includeHidden=false){
+    return unnamed.has(computedRole(node))?"":alternative(node,includeHidden)
+  }
+  function referenced(node,attribute,includeHidden){
+    return tidy(idRefs(node,attribute).map(el=>alternative(el,includeHidden,true)).join(" "))
+  }
+  function description(node,includeHidden=false) {
+    if(node.hasAttribute("aria-describedby"))return referenced(node,"aria-describedby",includeHidden)
+    return tidy(node.getAttribute("aria-description") ?? node.getAttribute("title"))
   }
   function errorMessage(node) {
     const invalid=node.getAttribute("aria-invalid")?.toLowerCase()
     return node.validity?.valid===false || (invalid && invalid!=="false") ?
-        referenced(node,"aria-errormessage") : ""
+        referenced(node,"aria-errormessage",false) : ""
+  }
+  // getByLabel matches each label's DOM text separately. The combined
+  // accessible name also considers generated content and embedded
+  // controls, so it is not an interchangeable query.
+  function matchesLabel(node,value,exact){
+    const refs=idRefs(node,"aria-labelledby")
+    if(refs.length)return refs.some(el=>match(elementText(el),value,exact))
+    const author=node.getAttribute("aria-label")
+    if(tidy(author))return match(author,value,exact)
+    return !!node.labels?.length && Array.from(node.labels).some(el=>match(elementText(el),value,exact))
   }
   // Cache only for this resolution. Page changes between retries must
   // affect both the text of a container and its smallest matching child.
@@ -238,14 +330,16 @@ function (steps, operation, options, ...refs) {
   // options in a collapsed select). Hidden or unslotted ancestors also
   // apply across a shadow boundary. A child can independently override
   // visibility:hidden, but not display:none or aria-hidden.
-  const hiddenBranches=new WeakMap()
+  // The recorder retains semantics across events. Never retain
+  // a visibility decision across a DOM change in that mode.
+  const hiddenBranches=operation==="semantics"?null:new WeakMap()
   function suppressed(el){
-    if(hiddenBranches.has(el))return hiddenBranches.get(el)
+    if(hiddenBranches?.has(el))return hiddenBranches.get(el)
     const p=composedParent(el)
     const hidden=el.getAttribute("aria-hidden")?.toLowerCase()==="true" ||
         !!el.parentElement?.shadowRoot && !el.assignedSlot || getComputedStyle(el).display==="none" ||
         !!p && suppressed(p)
-    hiddenBranches.set(el,hidden)
+    hiddenBranches?.set(el,hidden)
     return hidden
   }
   function exposed(el){
@@ -283,20 +377,37 @@ function (steps, operation, options, ...refs) {
     const {x,y,width,height}=el.getBoundingClientRect()
     return {x,y,width,height}
   }
+  // ARIA states only apply to specific roles. A native state takes
+  // precedence over a conflicting ARIA attribute on the same control.
+  const stateRoles={
+    level:"heading listitem row treeitem",
+    checked:"checkbox menuitemcheckbox menuitemradio option radio switch treeitem",
+    pressed:"button",
+    selected:"columnheader gridcell option row rowheader tab treeitem",
+    expanded:"application button checkbox columnheader combobox gridcell link listbox menuitem menuitemcheckbox menuitemradio row rowheader switch tab treeitem",
+    required:"checkbox columnheader combobox gridcell listbox radiogroup rowheader searchbox spinbutton switch textbox tree treegrid",
+    invalid:"application checkbox columnheader combobox gridcell listbox radiogroup rowheader searchbox slider spinbutton switch textbox tree"
+  }
+  for(const key of Object.keys(stateRoles))stateRoles[key]=new Set(stateRoles[key].split(" "))
+  function ariaState(node,key){
+    if(key==="disabled")return disabled(node)
+    if(key==="level")return level(node)
+    if(key==="checked" && node.localName==="input" && ["checkbox","radio"].includes(node.type))
+      return node.indeterminate?"mixed":node.checked
+    if(key==="selected" && node.localName==="option")return node.selected
+    const value=node.getAttribute("aria-"+key)?.toLowerCase()
+    if(key==="expanded" && value!=="true" && value!=="false")return
+    if(key==="required" && node.required)return true
+    if(key==="invalid")return ["spelling","grammar"].includes(value)?value:!!value && value!=="false"
+    if((key==="checked" || key==="pressed") && value==="mixed")return "mixed"
+    return value==="true"
+  }
   function matchesRole(el,v,opt) {
     if (computedRole(el)!==v || (!opt.includeHidden && !exposed(el))) return false
-    if (opt.name!==undefined && !match(label(el),opt.name,opt.exact)) return false
-    if (opt.description!==undefined && !match(description(el),opt.description,opt.exact)) return false
-    if (opt.level!==undefined && level(el)!==opt.level) return false
-    if (opt.expanded!==undefined && !["true","false"].includes(el.getAttribute("aria-expanded")?.toLowerCase()))return false
-    for (const attr of ["checked","selected","expanded","pressed","disabled","busy","current"]) {
-      if (opt[attr]===undefined) continue
-      const mixed=(attr==="checked" && el.indeterminate) ||
-        (["checked","pressed"].includes(attr) && el.getAttribute("aria-"+attr)?.toLowerCase()==="mixed")
-      const state=mixed?"mixed":attr==="checked"?checked(el):attr==="disabled"?disabled(el):
-        attr==="selected"&&"selected" in el?el.selected:el.getAttribute("aria-"+attr)?.toLowerCase()==="true"
-      if (opt[attr]!==state) return false
-    }
+    if (opt.name!==undefined && !match(label(el,opt.includeHidden),opt.name,opt.exact)) return false
+    if (opt.description!==undefined && !match(description(el,opt.includeHidden),opt.description,opt.exact)) return false
+    for(const attr of ["level","checked","selected","expanded","pressed","disabled","busy","current"])
+      if(opt[attr]!==undefined && opt[attr]!==ariaState(el,attr))return false
     return true
   }
   // Keep native CSS matching for ordinary compound selectors. Split
@@ -547,12 +658,15 @@ function (steps, operation, options, ...refs) {
     }
     const elements=all(root,opt.light)
     switch (by) {
-      case "role": return elements.filter(el=>matchesRole(el,v,opt))
+      case "role":
+        for(const key of ["level","checked","pressed","selected","expanded"])
+          if(opt[key]!==undefined && !stateRoles[key].has(v))throw Error("Role "+v+" does not support "+key)
+        return elements.filter(el=>matchesRole(el,v,opt))
       case "text": {
         if(root.nodeType===1)elements.unshift(root)
         return elements.filter(textPredicate(v,opt.exact,opt.immediate))
       }
-      case "label": return elements.filter(el=>(el.labels?.length || el.hasAttribute("aria-labelledby") || el.hasAttribute("aria-label")) && match(label(el),v,opt.exact))
+      case "label": return elements.filter(el=>matchesLabel(el,v,opt.exact))
       case "testId": {
         const names=(opt.attribute||"data-testid").split(",").map(name=>name.trim())
         return elements.filter(el=>names.some(name=>match(el.getAttribute(name),v,true)))
@@ -653,10 +767,12 @@ function (steps, operation, options, ...refs) {
   function sensitive(el) {
     const field=el.control||el
     const hint=[field.autocomplete,field.id,field.name,field.getAttribute("aria-label"),
-      field.getAttribute("placeholder"),label(field)].join(" ")
+      field.getAttribute("placeholder"),field.getAttribute("title"),
+      idRefs(field,"aria-labelledby").map(el=>el.textContent).join(" "),
+      Array.from(field.labels||[],el=>el.textContent).join(" ")].join(" ")
     return field.type==="password" || /pass(word|code)?|token|cc-|one-time|secret|otp|cvc|cvv|密码|验证码/i.test(hint)
   }
-  if (operation==="semantics") return {label,role,level,visible,disabled,tidy,sensitive}
+  if (operation==="semantics") return {label,role,computedRole,level,visible,exposed,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}
   if (operation==="normalizer") return normalized
   // A channel peer can resolve a locator and supply the resulting
   // nodes directly. Apply the same atomic reads on both transports.
@@ -725,7 +841,7 @@ function (steps, operation, options, ...refs) {
     attribute:node=>node.getAttribute(options.name),
     css:node=>getComputedStyle(node,options.pseudo||null).getPropertyValue(options.name),
     "input-value":node=>(node.control||node).value,
-    "accessible-name":label,"accessible-description":description,
+    "accessible-name":node=>label(node),"accessible-description":node=>description(node),
     "accessible-error":errorMessage,role,
     class:node=>node.getAttribute("class")||"",
     text:node=>options.inner?node.innerText:elementText(node),

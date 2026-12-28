@@ -2,7 +2,7 @@
 // command. Walk the composed DOM in the isolated world, using the same
 // role and name calculations as locators. Bound both output and traversal.
 function snapshot(semantics, boxes) {
-  const {label,role,level,visible,disabled,tidy}=semantics
+  const {label,role,level,visible,disabled,tidy,sensitive,children}=semantics
   const table=registry()
   const nodes=[]
   let budget=2<<20, visited=0, truncated=false
@@ -40,12 +40,9 @@ function snapshot(semantics, boxes) {
         const value=node.getAttribute("aria-"+key)
         if(value!==null)states[key]=value==="true"?true:value==="false"?false:value
       }
-      const named=node.hasAttribute("aria-label")||node.hasAttribute("aria-labelledby")||node.labels?.length
-      const name=(root?document.title:named || states.focusable ||
-        ["button","heading","option","link","img","textbox","checkbox","radio","searchbox","tab","switch","menuitem","treeitem"].includes(kind)
-        ?label(node):node.title||"").slice(0,4096)
+      const name=(root?document.title:label(node)).slice(0,4096)
       const row={id:table.id(node),parent,role:kind,name,states}
-      if(node.type!=="password" && ["INPUT","TEXTAREA","SELECT"].includes(node.tagName))row.value=String(node.value).slice(0,4096)
+      if(["INPUT","TEXTAREA","SELECT"].includes(node.tagName) && !sensitive(node))row.value=String(node.value).slice(0,4096)
       if(boxes){
         const {x,y,width,height}=node.getBoundingClientRect()
         row.box=[x,y,width,height]
@@ -54,11 +51,14 @@ function snapshot(semantics, boxes) {
       nodes.push(row)
       budget-=name.length+(row.value?.length||0)+80
     }
+    // A textarea's child text holds its initial value, which can be
+    // stale or sensitive. The value above already reflects live edits.
+    if(node.localName==="textarea")continue
     // Slotted children appear at their rendered position, never twice.
-    const children=node.localName==="slot" ? node.assignedNodes({flatten:true}) : (node.shadowRoot||node).childNodes
-    for(let i=children.length-1;i>=0;i--){
+    const items=children(node)
+    for(let i=items.length-1;i>=0;i--){
       if(stack.length>=65536){truncated=true;break}
-      if(shown || children[i].nodeType!==3)stack.push([children[i],index])
+      if(shown || items[i].nodeType!==3)stack.push([items[i],index])
     }
   }
   return {nodes,truncated}

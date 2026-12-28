@@ -895,6 +895,8 @@ await page.locator("#drop-zone").drop({files: note, data: {"text/plain": "备注
 
 `getByRole()` 按无障碍树中的角色查询。收起的下拉框里的选项和没有尺寸的按钮都可以匹配。`aria-hidden="true"` 的控件即使在屏幕上可见，也要传 `includeHidden: true` 才能按角色找到。找到后执行点击仍会检查实际位置和遮挡。
 
+`getByRole("textbox", {name: "姓 名", exact: true})` 按完整的无障碍名称查询。如果同一个输入框有“姓”和“名”两个标签，`getByLabel("姓")` 和 `getByLabel("名")` 都能找到它。`aria-labelledby` 引用的隐藏文字也能参与命名。按 `description` 筛选时优先使用 `aria-describedby` 指向的内容。CyberHand 在计算名称和生成快照时会跳过密码框和识别为敏感输入的值。这无法遮盖网页在其他位置显示的明文。
+
 用 `locator.visible()` 保留每次查询时可见的元素。等待自定义条件时，可传入同步或异步函数。下面的等待在按钮被网页替换后仍会查找新按钮。条件函数在页面内执行，额外数据通过第二个参数传入。
 
 ```js

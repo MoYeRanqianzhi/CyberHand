@@ -3,19 +3,15 @@
 // came from a custom selector. Console queries operate locally and
 // never publish node IDs to the controller.
 function collectAria(root,opts,semantics) {
-  const {role,label,level,disabled,tidy}=semantics
+  const {computedRole,label,exposed,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}=semantics
   const {ai,boxes,offset}=opts
   const ids=ai?registry():null
   const seen=new Set()
   let budget=2<<20
-  const namedByContent=new Set(["button","link","heading","option","menuitem","menuitemcheckbox","menuitemradio",
-    "checkbox","radio","switch","tab","treeitem","columnheader","rowheader","cell","gridcell","row","tooltip"])
-  const fields=new Set(["textbox","searchbox","spinbutton","combobox","listbox","slider","tree","radiogroup","checkbox","radio","gridcell"])
-  const unprinted=new Set(["none","presentation","generic"])
-  const skip=new Set(["script","style","head","noscript","template","title","meta","link","br","wbr"])
+  const skip=new Set(["script","style","head","noscript","template","title","meta","link","wbr"])
   function excluded(node,style){
     return style.display==="none" || style.visibility==="hidden" || style.visibility==="collapse" ||
-      style.contentVisibility==="hidden" || (!ai && node.getAttribute("aria-hidden")?.toLowerCase()==="true")
+      style.contentVisibility==="hidden" || (!ai && !exposed(node))
   }
   function text(value){
     const s=tidy(value)
@@ -23,41 +19,17 @@ function collectAria(root,opts,semantics) {
     if(budget<0)throw Error("ARIA snapshot exceeds 2 MiB. Narrow the locator")
     return s
   }
-  function pseudo(node,where){
-    const style=getComputedStyle(node,where)
-    if(style.display==="none"||style.visibility!=="visible")return ""
-    const content=style.content
-    if(!content || !content.startsWith('"'))return ""
-    const s=content.slice(1,-1).replace(/\\([0-9a-f]{1,6})\s?|\\(.)/gi,(_,hex,other)=>
-        hex?String.fromCodePoint(Math.min(0x10ffff,parseInt(hex,16))):other)
-    return style.display.startsWith("inline")?s:" "+s+" "
-  }
-  function children(node){
-    if(node.localName==="details" && !node.open)return Array.from(node.children).filter(e=>e.localName==="summary").slice(0,1)
-    const slotted=node.localName==="slot" && node.assignedNodes({flatten:true})
-    const items=slotted?.length?slotted:(node.shadowRoot||node).childNodes
-    const owned=node.getAttribute("aria-owns")
-    if(!owned)return items
-    return [...items,...owned.split(/\s+/).map(id=>node.getRootNode().getElementById(id)).filter(Boolean)]
-  }
   function append(out,value){
     if(typeof value==="string" && typeof out.at(-1)==="string")out[out.length-1]+=value
     else if(value)out.push(value)
   }
   function flags(node,kind,item){
-    const attr=k=>node.getAttribute("aria-"+k)?.toLowerCase()
-    const bool=k=>attr(k)==="true"
     if(disabled(node))item.disabled=true
-    if(fields.has(kind) && (node.required || bool("required")))item.required=true
-    if(kind==="heading" && level(node))item.level=level(node)
-    if(node.indeterminate || attr("checked")==="mixed")item.checked="mixed"
-    else if(node.checked || bool("checked"))item.checked=true
-    if(attr("pressed")==="mixed")item.pressed="mixed"
-    else if(bool("pressed"))item.pressed=true
-    if(node.selected || bool("selected"))item.selected=true
-    if(bool("expanded"))item.expanded=true
-    if(attr("invalid") && attr("invalid")!=="false")
-      item.invalid=["grammar","spelling"].includes(attr("invalid"))?attr("invalid"):true
+    for(const key of Object.keys(stateRoles)){
+      if(!stateRoles[key].has(kind))continue
+      const value=ariaState(node,key)
+      if(value)item[key]=value
+    }
     if((ai || node!==document.body) && node.getRootNode().activeElement===node)item.active=true
     if(kind==="link" && node.hasAttribute("href"))item.url=text(node.getAttribute("href"))
     if(node.placeholder && tidy(node.placeholder)!==item.name)item.placeholder=text(node.placeholder)
@@ -75,20 +47,17 @@ function collectAria(root,opts,semantics) {
     const style=getComputedStyle(node)
     if(excluded(node,style))return
     const tag=node.localName
-    let kind=role(node)
+    if(tag==="br"){append(out," ");return}
+    let kind=computedRole(node)
     if(tag==="iframe" || tag==="frame")kind="iframe"
     const explicit=node.hasAttribute("aria-label") || node.hasAttribute("aria-labelledby") || node.labels?.length
-    if(["region","form"].includes(kind) && !explicit && !node.hasAttribute("role") && !node.title)kind="generic"
-    const block=!style.display.startsWith("inline") && style.display!=="contents"
+    const block=style.display!=="inline"
     const hit=style.cursor==="pointer"
-    const named=explicit || namedByContent.has(kind) || tag==="img" || tag==="input" || tag==="textarea"
-    let name=text(named?label(node):node.title)
-    if(tag==="input" && node.type==="file" && !name)name=node.multiple?"Choose Files":"Choose File"
-    if((tag==="option" || tag==="optgroup") && node.label)name=text(node.label)
-    const item={role:kind}
+    const name=text(label(node))
+    const item={role:kind || "generic"}
     if(name)item.name=name
-    const preserve=ai && kind==="generic" && tag!=="html" && !!node.getClientRects().length
-    const omit=unprinted.has(kind) && !preserve
+    const preserve=ai && !kind && tag!=="html" && !!node.getClientRects().length
+    const omit=(!kind || kind==="none" || kind==="presentation") && !preserve
     const content=[]
     if(!omit){
       budget-=96
@@ -97,11 +66,12 @@ function collectAria(root,opts,semantics) {
       if(ai && hit && !pointer)item.cursor="pointer"
     }
     if(["input","textarea"].includes(tag)){
-      if(!["checkbox","radio","file","button","submit","reset","password","hidden","image"].includes(node.type)
-          && node.value)append(content,node.value)
+      if(!["checkbox","radio","file","button","submit","reset","password","hidden"].includes(node.type)
+          && node.value && !sensitive(node))append(content,node.value)
     }else if(tag!=="option" && kind!=="iframe"){
       append(content,pseudo(node,"::before"))
-      for(const child of children(node))visit(child,content,nesting+1,pointer||hit)
+      const items=tag==="details" && !node.open?Array.from(node.children).filter(el=>el.localName==="summary").slice(0,1):children(node)
+      for(const child of items)visit(child,content,nesting+1,pointer||hit)
       append(content,pseudo(node,"::after"))
     }
     if(omit){
@@ -115,7 +85,7 @@ function collectAria(root,opts,semantics) {
       append(out,parts[0])
       return
     }
-    if(preserve && !parts.length && !name && !item.cursor && !node.hasAttribute("tabindex") && !item.active)return
+    if(item.role==="generic" && !parts.length && !name && !item.cursor && !node.hasAttribute("tabindex") && !item.active)return
     if(parts.length===1 && typeof parts[0]==="string"){
       if(parts[0]!==name)item.text=parts[0]
     }else if(parts.length){
