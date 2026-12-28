@@ -500,7 +500,9 @@ impl Panel {
     /// a press, a scrollbar grab and motion all belong to the previous
     /// query. Several edits before one paint still own just one surface.
     pub fn filter(&mut self, mut next: Self) {
-        debug_assert!(next.source.is_some());
+        // The separate input footer can also be showing an uncommitted
+        // preedit. Its surface is reusable but it has no command source.
+        debug_assert!(next.source.is_some() || matches!(next.caption, Caption::Input));
         next.labels = std::mem::take(&mut self.labels);
         next.popup = self.popup.take();
         next.pending = next.popup.is_some();
