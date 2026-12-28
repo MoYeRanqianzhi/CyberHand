@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::{sync::Notify, time::Instant};
 
-fn deadline(start: Instant, millis: u64) -> Option<Instant> {
+pub(super) fn deadline(start: Instant, millis: u64) -> Option<Instant> {
     (millis != 0).then(|| start + Duration::from_millis(millis))
 }
 
@@ -189,15 +189,7 @@ impl Worker<'_> {
                     .snapshot_path(Path::new(name), p["suffix"].as_str().unwrap_or(""))?
             );
         }
-        let bytes = command::return_contents(&p);
-        let value = pool
-            .workspace_call(&options.home, owner, Some(&options.root), p)
-            .await?;
-        ensure!(
-            command::within_result_limit(&value, bytes),
-            "narrow the result of the browser command"
-        );
-        Ok(value)
+        browser(options, pool, owner, p).await
     }
     async fn drive(&mut self, pool: &Pool, owner: &Controller, mut script: Script) -> Result<()> {
         let mut idle = Instant::now() + Duration::from_secs(30);
@@ -288,6 +280,25 @@ impl Worker<'_> {
         ensure!(!self.rows.is_empty(), "worker returned no results");
         Ok(self.rows)
     }
+}
+
+// Workers and global hooks have the same browser authority. Snapshot
+// names are mapped by the worker before dispatch and unavailable to hooks.
+pub(super) async fn browser(
+    options: &Options,
+    pool: &Pool,
+    owner: &Controller,
+    p: Value,
+) -> Result<Value> {
+    let bytes = command::return_contents(&p);
+    let value = pool
+        .workspace_call(&options.home, owner, Some(&options.root), p)
+        .await?;
+    ensure!(
+        command::within_result_limit(&value, bytes),
+        "narrow the result of the browser command"
+    );
+    Ok(value)
 }
 
 fn outcome(attempts: &[Value]) -> &'static str {
@@ -409,7 +420,12 @@ fn progress(options: &Options, tests: &[Value]) {
     }
 }
 
-pub(super) async fn run(options: &Options, groups: Vec<Group>, start: Instant) -> Result<Results> {
+pub(super) async fn run(
+    options: &Options,
+    groups: Vec<Group>,
+    start: Instant,
+    blocked: bool,
+) -> Result<Results> {
     let run = Run {
         options,
         base: options
@@ -447,7 +463,8 @@ pub(super) async fn run(options: &Options, groups: Vec<Group>, start: Instant) -
             let group = &groups[index];
             let id = group.project;
             let project = &options.projects[id];
-            if run.stopped()
+            if blocked
+                || run.stopped()
                 || !project.teardown && project.dependencies.iter().any(|&dep| failed[dep])
             {
                 failed[id] = true;
@@ -484,5 +501,6 @@ pub(super) async fn run(options: &Options, groups: Vec<Group>, start: Instant) -
         base: run.base,
         tests: results.into_values().flatten().collect(),
         timed_out: run.timed_out.get(),
+        errors: vec![],
     })
 }

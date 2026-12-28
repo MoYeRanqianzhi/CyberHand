@@ -537,6 +537,22 @@ export default defineConfig({
 
 首个参数解构声明所需的夹具。只用 `request` 的测试无需安装浏览器。浏览器由 Worker 共享，`context`、`page` 和独立的 `request` 随用例释放。用 `test.extend()` 定义夹具，`await use(value)` 前面准备资源，后面释放资源。依赖按逆序释放。可在 `beforeAll` 和 `afterAll` 中使用 Worker 夹具。项目可以用 `dependencies` 指定前置项目，用 `teardown` 指定清理项目。
 
+整次运行只需执行一次的操作可以放在 `globalSetup` 和 `globalTeardown`。两者都接受项目内的文件名或有序数组。每个文件默认导出一个接收完整配置的函数。准备函数还可以返回清理函数，保留请求上下文等局部变量。收尾时先逆序执行这些回调，再按配置顺序执行独立清理文件。`--list` 不调用钩子。准备失败会跳过用例，已注册的清理仍会执行。钩子错误见回执的 `errors`。
+
+```ts
+// 在配置里指定 globalSetup: './setup.ts'
+import { request } from 'playwright'
+
+export default async function setup(config) {
+  const api = await request.newContext({ baseURL: config.projects[0].use.baseURL })
+  await api.post('/test/start')
+  return async () => {
+    await api.post('/test/finish')
+    await api.dispose()
+  }
+}
+```
+
 配置目录也是文件操作的授权范围，请只运行可信的项目。脚本可访问网络并操作浏览器。收集时禁止外部操作。内置解释器支持可擦除类型的 TypeScript，识别 `@playwright/test`、`playwright/test`、`playwright` 和 `cyberhand/test` 的内置导入，不提供 Node.js 环境或任意 npm 包。自定义浏览器路径放在宿主预设中。
 
 可以在配置、用例和夹具中用静态 `import`、`export` 复用项目文件。例如在 `fixtures.ts` 中导出 `export const test = base.extend(...)`，在 `tests/form.spec.ts` 中用 `import { test } from '../fixtures'`。支持默认导出、别名、命名空间和重导出，也能从 `./fixtures.js` 解析到 `fixtures.ts`。同一解释器内多次导入只执行一次，重试会重新初始化。路径必须留在配置目录内，不得经过链接、包目录或仓库内部目录。每个入口的模块图最多 128 个文件，源码合计和连接后的程序各限 128 KiB。

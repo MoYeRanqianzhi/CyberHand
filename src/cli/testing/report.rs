@@ -190,6 +190,7 @@ pub(super) struct Results {
     pub tests: Vec<Value>,
     pub base: PathBuf,
     pub timed_out: bool,
+    pub errors: Vec<Value>,
 }
 
 fn escape(text: &str) -> String {
@@ -222,7 +223,18 @@ fn markup(out: &Value, html: bool) -> String {
             out["duration"]
         ))
     } else {
-        text.push_str(&format!("<testsuite name=\"CyberHand\" tests=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{}\">\n",out["total"],out["unexpected"],out["skipped"],out["duration"].as_f64().unwrap_or(0.)/1000.))
+        text.push_str(&format!("<testsuite name=\"CyberHand\" tests=\"{}\" errors=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{}\">\n",out["tests"].as_array().unwrap().len()+out["errors"].as_array().unwrap().len(),out["errors"].as_array().unwrap().len(),out["unexpected"],out["skipped"],out["duration"].as_f64().unwrap_or(0.)/1000.))
+    }
+    for error in out["errors"].as_array().unwrap() {
+        let message = escape(&error.to_string());
+        if html {
+            text.push_str(&format!("<pre class=\"unexpected\">{message}</pre>"));
+        } else {
+            text.push_str(&format!(
+                "<testcase classname=\"global\" name=\"{}\"><error>{message}</error></testcase>\n",
+                escape(error["stage"].as_str().unwrap_or("hook"))
+            ));
+        }
     }
     for test in out["tests"].as_array().unwrap() {
         let status = test["outcome"].as_str().unwrap();
@@ -303,7 +315,10 @@ pub(super) fn finish(options: &Options, results: Results, elapsed: Duration) -> 
         count("flaky"),
         count("skipped"),
     );
-    let ok = unexpected == 0 && (!options.fail_flaky || flaky == 0) && !results.timed_out;
+    let ok = results.errors.is_empty()
+        && unexpected == 0
+        && (!options.fail_flaky || flaky == 0)
+        && !results.timed_out;
     let failed = tests
         .iter()
         .filter(|row| {
@@ -314,7 +329,7 @@ pub(super) fn finish(options: &Options, results: Results, elapsed: Duration) -> 
     let status = if ok { "passed" } else { "failed" };
     save_index(options, &failed, status)?;
     let mut out = json!({"status":if ok{"ok"}else{"error"},"result":status,"total":tests.len(),"expected":expected,
-        "unexpected":unexpected,"skipped":skipped,"flaky":flaky,"timedOut":results.timed_out,"duration":elapsed.as_millis(),
+        "unexpected":unexpected,"skipped":skipped,"flaky":flaky,"timedOut":results.timed_out,"errors":results.errors,"duration":elapsed.as_millis(),
         "workers":options.workers,"seed":options.seed,"tests":tests,"reports":{}});
     for reporter in &options.reporters {
         let (name, bytes) = match reporter.as_str() {

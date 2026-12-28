@@ -22,6 +22,8 @@ class Server(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if hasattr(self.server, "events"):
+            self.server.events.append(self.path)
         self.send_response(200)
         self.send_header("Set-Cookie", "visited=yes; Path=/")
         self.send_header("Content-Type", "application/json")
@@ -247,6 +249,38 @@ test('suffix',({},info)=>{
     r = run("api", "--project=main", fail=True)
     assert (r["unexpected"], r["skipped"], r["expected"]) == (1, 2, 1), r
     print("HTTP-only fixtures, project dependencies, teardown on failure and JSONC passed.")
+
+    server.events = []
+    write("hooks/playwright.config.json", json.dumps({
+        "globalSetup": ["./a", "./b"], "globalTeardown": ["./finish.js", "./close.js"],
+        "globalTimeout": 15000, "use": {"baseURL": origin}}))
+    write("hooks/common.ts", """import {request} from 'playwright'
+export function hook(name:string) {
+    return async config=>{
+        const api=await request.newContext({baseURL:config.projects[0].use.baseURL})
+        await api.get('/'+name)
+        return async()=>{
+            const result=await api.get('/cleanup-'+name)
+            expect((await result.json()).cookie).toBe('visited=yes')
+            await api.dispose()
+        }
+    }
+}""")
+    for name in ["a", "b", "finish", "close"]:
+        write(f"hooks/{name}.ts", f"import {{hook}} from './common'; export default hook('{name}')")
+    write("hooks/suite.spec.js", "test('run',async({request})=>await request.get('/test'))")
+    assert run("hooks", "--list")["total"] == 1 and server.events == []
+    r = run("hooks")
+    assert r["expected"] == 1 and server.events == [
+        "/a", "/b", "/test", "/cleanup-b", "/cleanup-a", "/finish", "/close"], (r, server.events)
+    server.events.clear()
+    write("hooks/b.ts", "export default ()=>{throw Error('setup failed')}")
+    write("hooks/finish.ts", "export default ()=>{throw Error('cleanup failed')}")
+    r = run("hooks", "--reporter=junit", fail=True)
+    assert r["skipped"] == 1 and server.events == ["/a", "/cleanup-a", "/close"], (r, server.events)
+    assert [e["stage"] for e in r["errors"]] == ["globalSetup", "globalTeardown"], r
+    assert len(ElementTree.parse(r["reports"]["junit"]).findall(".//error")) == 2
+    print("Global hooks, retained closures, teardown ordering and failure reports passed.")
 
     presets = {}
     for name, suffix in [("chromium", "BROWSER"), ("firefox", "FIREFOX"), ("webkit", "WEBKIT")]:

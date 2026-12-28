@@ -3,6 +3,7 @@
 //! timeouts and all resources, including during fixture teardown.
 mod config;
 mod discover;
+mod global;
 mod report;
 mod source;
 mod worker;
@@ -187,7 +188,7 @@ impl Args {
             *out = json!({"status":"ok","total":count,"tests":cases,"seed":options.seed});
             return Ok(());
         }
-        let results = worker::run(&options, plan, start).await?;
+        let results = global::run(&options, plan, start).await?;
         *out = report::finish(&options, results, start.elapsed())?;
         Ok(())
     }

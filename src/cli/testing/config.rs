@@ -14,6 +14,8 @@ pub(super) struct Options {
     pub root: PathBuf,
     pub config: Value,
     pub projects: Vec<Project>,
+    pub setup: Vec<PathBuf>,
+    pub teardown: Vec<PathBuf>,
     pub workers: usize,
     pub output: PathBuf,
     pub last_run: PathBuf,
@@ -171,6 +173,29 @@ fn reporters(args: &Args, config: &Value) -> Result<Vec<String>> {
     Ok(names)
 }
 
+// Resolve every declared hook before the first one can acquire resources.
+// FullConfig exposes the first resolved path, even for an ordered list.
+fn hooks(config: &mut Value, root: &Path, name: &str) -> Result<Vec<PathBuf>> {
+    let paths = match &config[name] {
+        Value::Null => return Ok(vec![]),
+        Value::Array(paths) => paths.as_slice(),
+        value => std::slice::from_ref(value),
+    };
+    ensure!(paths.len() <= 16, "too many {name} hooks");
+    let files = paths
+        .iter()
+        .map(|value| {
+            let path = value
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .with_context(|| format!("expected {name} file name"))?;
+            source::resolve(root, root, path)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    config[name] = json!(files.first());
+    Ok(files)
+}
+
 impl Options {
     pub async fn load(args: &Args, home: PathBuf) -> Result<Self> {
         let (root, path) = file(args)?;
@@ -181,12 +206,12 @@ impl Options {
             None => json!({}),
         };
         ensure!(config.is_object(), "expected a test configuration object");
-        for key in ["globalSetup", "globalTeardown", "webServer"] {
-            ensure!(
-                config.get(key).is_none(),
-                "{key} requires a supported test setup project"
-            )
-        }
+        let setup = hooks(&mut config, &root, "globalSetup")?;
+        let teardown = hooks(&mut config, &root, "globalTeardown")?;
+        ensure!(
+            config["webServer"].is_null(),
+            "webServer requires a supported test setup project"
+        );
         let workers = if args.debug {
             1
         } else if let Some(value) = args.workers.as_deref() {
@@ -398,6 +423,8 @@ impl Options {
             root,
             config,
             projects,
+            setup,
+            teardown,
             workers,
             output,
             last_run,
