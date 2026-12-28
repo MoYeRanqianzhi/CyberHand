@@ -115,3 +115,81 @@ function __chDebugger(send,delay,timeout){
     }
     return {api(){observed=true;return api},active,invoke}
 }
+
+// A connected context already has a debugger in the browser process.
+// Use its real action points and statuses. Never install a second local
+// hold around the command which the peer is about to suspend.
+function __chChannelDebugger(wide,delay,timeout){
+    let paused=null,subscribed=false,inspector=false,reading=false
+    let stepping,skipResume=false
+    const running=new Map()
+    const same=(a,b)=>a?.title===b?.title && a?.location?.file===b?.location?.file
+        && a?.location?.line===b?.location?.line && a?.location?.column===b?.location?.column
+    const api={
+        pausedDetails:()=>paused,
+        requestPause:()=>control("requestPause"),
+        resume:()=>control("resume"),
+        next:()=>control("next"),
+        runTo:location=>control("runTo",{location}),
+        _enable:()=>control("enable")
+    }
+    const events=__chEmitter(api,null,null,false,timeout,delay)
+    async function deliver(rows){
+        for(const row of rows){
+            if(row.event==="pausedstatechanged"){
+                if(!row.value && skipResume){
+                    skipResume=false
+                    continue
+                }
+                // A single auto-waiting call can stop before resolution
+                // and again at the input point if tracing is enabled
+                // between the two. Step past only this same live call.
+                // Repeated clicks on a loop's source line have new IDs.
+                if(row.value && stepping){
+                    const call=running.get(stepping)
+                    stepping=undefined
+                    if(call?.actionPoint && same(row.value,call)){
+                        skipResume=true
+                        try{await control("next")}
+                        catch(error){skipResume=false;throw error}
+                        continue
+                    }
+                }
+                paused=row.value??null
+                await events.emit(row.event)
+            }else if(row.event==="apicallsupdated"){
+                for(const item of row.value){
+                    if(item.status==="running" && item.location){
+                        if(running.size>=128)running.delete(running.keys().next().value)
+                        running.set(item.id,item)
+                    }else running.delete(item.id)
+                }
+                await events.emit(row.event,row.value)
+            }
+        }
+    }
+    async function control(method,args={}){
+        subscribed=true
+        if(method==="next" && paused){
+            const matches=[...running.values()].filter(item=>!item.actionPoint && same(paused,item))
+            stepping=matches.length===1?matches[0].id:undefined
+        }
+        await deliver(await wide("debugger-command",{...args,method}))
+    }
+    return {
+        api:()=>api,
+        active:()=>subscribed||inspector,
+        async show(options){
+            await wide("show-recorder",{options})
+            inspector=true
+        },
+        // A cooperative command periodically gives the interpreter a
+        // chance to dispatch events, even while its RPC is still paused.
+        async drain(){
+            if(!subscribed || reading)return
+            reading=true
+            try{await deliver(await wide("debugger-events"))}
+            finally{reading=false}
+        }
+    }
+}

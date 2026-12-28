@@ -831,6 +831,7 @@ impl Pool {
                     .and_then(|tab| entry.browser.context_name(tab));
                 result["browserInfo"] = json!({
                     "context":context,"selected":entry.browser.selected(),
+                    "transport":if matches!(entry.browser,Session::Playwright(_)){"playwright"}else{"native"},
                     "product":entry.browser.product(),"engine":entry.browser.engine().family(),
                     "userAgent":entry.browser.user_agent()
                 });

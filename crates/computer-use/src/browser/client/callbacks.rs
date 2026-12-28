@@ -408,6 +408,8 @@ impl PlaywrightBrowser {
                         | "unroute-websocket"
                         | "socket-action"
                         | "socket-answer"
+                        | "debugger-events"
+                        | "debugger-command"
                         | "cdp-events"
                         | "cdp-new"
                         | "cdp-detach"
@@ -478,8 +480,16 @@ impl PlaywrightBrowser {
             };
             // Page operations borrow only the wire, input and target IDs.
             // Session selection and context creation stay on the host.
+            let mut rpc = self.rpc.clone();
+            if p["_debugger"] == true && p["_site"]["file"].is_string() {
+                rpc.site = Some(if p["_debugInternal"] == true {
+                    Value::Null
+                } else {
+                    super::commands::fields(&p["_site"], "file line column")
+                });
+            }
             let mut view = Self {
-                rpc: self.rpc.clone(),
+                rpc,
                 input: self.input.clone(),
                 pending: Default::default(),
                 id: self.id.clone(),

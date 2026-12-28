@@ -6,6 +6,7 @@ mod artifact;
 mod callbacks;
 mod cdp;
 mod commands;
+mod debugger;
 mod input;
 mod network;
 mod operations;

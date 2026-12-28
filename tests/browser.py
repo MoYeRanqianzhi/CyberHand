@@ -5094,6 +5094,51 @@ def check_channel_requests(cli):
         True,"decoded",302,True,True,{"count":2},"word=a%2Bb",True,[209,"accepted",[0,253,129,65]]],result
     print("Connected API cookie isolation, HTTP bodies, redirect, timeout and route.fetch passed.")
     check_channel_headers(cli)
+    check_channel_debugger(cli)
+
+
+def check_channel_debugger(peer):
+    """A stop yields to nested page reads and preserves the original call site."""
+    code=r"""async (page,line)=>{
+        page.setDefaultTimeout(5000)
+        const dbg=page.context().debugger
+        const button=page.locator("button")
+        await page.setContent('<button onclick="this.textContent=Number(this.textContent)+1">0</button>')
+        const calls=[],rows=[]
+        const wait=()=>dbg.waitForEvent("pausedstatechanged",{timeout:3500})
+        const stop=async fn=>{
+            const changed=wait(), pending=fn()
+            await changed
+            const details=dbg.pausedDetails()
+            rows.push([details.title,details.location,await button.textContent()])
+            return {pending}
+        }
+        await dbg.requestPause()
+        const first=await stop(()=>button.click())
+        dbg.on("apicallsupdated",items=>{for(const item of items)calls.push([item.title,item.status,item.location,item.actionPoint])})
+        await dbg._enable()
+        await Promise.all([wait(),dbg.next(),first.pending])
+        const second=await stop(()=>button.click())
+        await dbg.runTo({file:"run.js",line})
+        await second.pending
+        await page.content()
+        const third=await stop(()=>button.click())
+        await Promise.all([wait(),dbg.resume(),third.pending])
+        const last=await stop(()=>page.pause())
+        await dbg.resume()
+        await last.pending
+        return [rows,await button.textContent(),calls]
+    }"""
+    line=next(i for i,s in enumerate(code.splitlines(),1) if "const third=" in s)
+    r=peer("run-code",code,"--arg="+str(line))["result"]
+    assert r[0][2][1]["line"]==line and all(t[1]["file"]=="run.js" for t in r[0]),r[0]
+    assert any(t[3] for t in r[2] if t[0].startswith("Click")),r[2]
+    assert r[1]=="3" and [t[2] for t in r[0]]==["0","1","2","3"]
+    # Unconsumed steps cannot follow a connection into another script.
+    peer("run-code","async p=>{await p.context().debugger.requestPause()}")
+    assert peer("run-code","async p=>{p.setDefaultTimeout(2000);await p.click('button');return await p.textContent('button')}")["result"]=="4"
+    peer("goto","/first")
+    print("Peer debugger pause, step, run to line, input point and run cleanup passed.")
 
 
 def check_channel_headers(cli):

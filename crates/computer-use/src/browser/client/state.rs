@@ -38,6 +38,7 @@ pub(super) struct State {
     pub collectors: HashMap<(String, &'static str), Option<Uuid>>,
     pub routes: HashMap<String, crate::browser::route::Routes>,
     pub recorder: super::recorder::Store,
+    pub debuggers: HashMap<String, super::debugger::Subscription>,
     pub recordings: super::recording::Recordings,
     pub movies: super::video::Movies,
     pub casts: super::screencast::Casts,
@@ -316,6 +317,9 @@ impl State {
                     self.close_cast(&o.id);
                     self.choosers.remove(&id);
                 }
+                if o.kind == "Debugger" {
+                    self.debuggers.remove(&id);
+                }
                 if o.kind == "CDPSession" {
                     self.cdp.close(&o.id);
                 }
@@ -409,6 +413,11 @@ impl State {
             }
             ("Page" | "Worker", "webSocket") | ("WebSocket", _) => {
                 self.socket_event(guid, method, &p)?
+            }
+            ("Debugger", "apiCallsUpdated" | "pausedStateChanged") => {
+                if let Some(subscription) = self.debuggers.get_mut(guid) {
+                    subscription.push(method, p);
+                }
             }
             ("BrowserContext", "recorderEvent") => self.recorder.event(guid, &p),
             ("BrowserContext", "dialog" | "dialogClosed") => self.prompt(guid, method, &p)?,

@@ -189,6 +189,9 @@ pub(super) struct Rpc {
     data: Arc<Mutex<State>>,
     changed: watch::Receiver<()>,
     stop: watch::Sender<()>,
+    // Set only on the view owned by a suspended script operation.
+    // Concurrent operations must not inherit each other's source line.
+    pub(super) site: Option<Value>,
 }
 
 impl Rpc {
@@ -290,6 +293,7 @@ impl Rpc {
             data,
             changed,
             stop,
+            site: None,
         }
     }
 
@@ -407,8 +411,16 @@ impl Rpc {
             };
             let reply = Reply { tx, allocation };
             let id = Uuid::new_v4().simple().to_string();
-            let message = json!({"id":id,"guid":guid,"method":method,"params":params,
-                "metadata":{"timeout":limit.as_millis().min(u32::MAX as u128)}});
+            let mut metadata = json!({"timeout":limit.as_millis().min(u32::MAX as u128)});
+            if let Some(site) = &self.site {
+                if site.is_null() {
+                    metadata["internal"] = json!(true);
+                } else {
+                    metadata["location"] = site.clone();
+                }
+            }
+            let message =
+                json!({"id":id,"guid":guid,"method":method,"params":params,"metadata":metadata});
             permits.next().unwrap().send(Work::Call {
                 id: id.clone(),
                 message,

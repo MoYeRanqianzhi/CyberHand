@@ -135,6 +135,7 @@ function __browserAPI(host,delay=__chDelay) {
     function session(name) {
         if (sessions.has(name)) return sessions.get(name)
         let id, timeout, navigationTimeout, selected, initial,baseURL, userAgent, product, family, connected=false
+        let channel=false
         const pages = new Map()
         // A delayed context event may refer to a page whose close has
         // already returned. Reuse its handle without resurrecting it.
@@ -173,9 +174,14 @@ function __browserAPI(host,delay=__chDelay) {
             }
             if(dialog._answer)await dialog._answer
         }
-        async function send(action, params = {}, overlays, signal) {
+        async function send(action, params = {}, overlays, signal, debuggerEvents) {
             const options = {...params, action, _realms:true}
             withEngines(options)
+            if(debuggerEvents){
+                options._cooperative=true
+                options._callbacks=true
+                options._debugger=true
+            }
             if(action==="handle-eval" || action==="handle-wait" || action==="pick-locator" || signal)options._cooperative=true
             if(action.startsWith("handle-"))usedHandles=true
             if(usedHandles)options._handles=true
@@ -207,8 +213,11 @@ function __browserAPI(host,delay=__chDelay) {
                         await host({...resume,action:"abandon-operation"})
                         checkSignal(signal)
                     }
-                    if(cdp.active()){
-                        try{await cdp.drain()}catch(error){
+                    if(cdp.active() || debuggerEvents){
+                        try{
+                            if(cdp.active())await cdp.drain()
+                            if(debuggerEvents)await debuggerEvents.drain()
+                        }catch(error){
                             await host({...resume,action:"abandon-operation"})
                             throw error
                         }
@@ -260,6 +269,7 @@ function __browserAPI(host,delay=__chDelay) {
             const refresh=["open","attach","connect","info","tab-list"].includes(action)
             const meta=refresh?row.result:row.browserInfo
             if(meta && action!=="close" && action!=="detach"){
+                if((row.transport??meta.transport)==="playwright")channel=true
                 selected=meta.selected??row.selected
                 userAgent=meta.userAgent
                 product=meta.product??row.product
@@ -566,7 +576,9 @@ function __browserAPI(host,delay=__chDelay) {
             }
             ctx.clock=clock(wide)
             ctx._debug=__chDebugger(send,delay,()=>options.timeout??timeout)
-            Object.defineProperty(ctx,"debugger",{enumerable:true,get:()=>ctx._debug.api()})
+            const remote=()=>ctx._channelDebug??=__chChannelDebugger(wide,delay,()=>options.timeout??timeout)
+            Object.defineProperty(ctx,"debugger",{enumerable:true,get:()=>channel?remote().api():ctx._debug.api()})
+            ctx.showRecorder=ctx._showRecorder=(options={})=>remote().show(options)
             ctx.credentials={
                 async install(){await wide("credentials-install",{})},
                 create:(rpId,options={})=>wide("credentials-create",{rpId,options}),
@@ -648,7 +660,11 @@ function __browserAPI(host,delay=__chDelay) {
                     }
                     return
                 }
-                const row=await send(action,p,state.overlays,signal)
+                const debug=context(state.ctx)._channelDebug
+                const inspector=debug?.active()?debug:undefined
+                let row
+                try{row=await send(action,p,state.overlays,signal,inspector)}
+                finally{if(inspector && !state.closed)await inspector.drain()}
                 if (!state.tab && row.tab && action!=="tab-close") {
                     state.tab=row.tab
                     state.ctx=row.browserInfo?.context??state.ctx
@@ -666,7 +682,12 @@ function __browserAPI(host,delay=__chDelay) {
             }
             let internal=false
             function run(action,params={}) {
-                const debug=context(state.ctx)._debug
+                const ctx=context(state.ctx)
+                if(ctx._channelDebug?.active()){
+                    if(internal)params={...params,_debugInternal:true}
+                    return perform(action==="pause"?"inspector-pause":action,params)
+                }
+                const debug=ctx._debug
                 if(!internal && debug.active(action))
                     return debug.invoke(action,params,state,raw,p=>perform(action,p))
                 return perform(action,params)

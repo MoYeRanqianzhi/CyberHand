@@ -55,6 +55,7 @@ impl PlaywrightBrowser {
     pub async fn release(&self, run: Option<Uuid>) {
         self.release_owned_input(run);
         self.release_callbacks(run).await;
+        Box::pin(self.release_debuggers(run)).await;
         self.release_cdp(run).await;
         self.release_recordings(run).await;
         use futures_util::{StreamExt, stream};

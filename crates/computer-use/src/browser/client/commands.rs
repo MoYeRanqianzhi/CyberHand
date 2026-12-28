@@ -355,6 +355,9 @@ impl PlaywrightBrowser {
                 Box::pin(self.cdp_command(&tab, name, &p, limit)).await?
             }
             "realms" => self.rpc.state(|s| s.realms(&tab))?,
+            "show-recorder" | "inspector-pause" | "debugger-command" | "debugger-events" => {
+                Box::pin(self.debugger(&tab, action, &p, limit)).await?
+            }
             "webmcp-list" | "webmcp-call" => Box::pin(self.webmcp(&tab, action, &p, limit)).await?,
             "har-save" => Box::pin(self.save_har(&tab, &p, limit)).await?,
             "recording-start" | "recording-read" | "recording-stop" => {

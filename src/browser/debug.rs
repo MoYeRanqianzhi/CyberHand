@@ -178,6 +178,8 @@ impl Debugger {
             || matches!(
                 action,
                 "events"
+                    | "debugger-events"
+                    | "debugger-command"
                     | "cdp-events"
                     | "cdp-tracing-read"
                     | "event-cursor"

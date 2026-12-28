@@ -237,6 +237,7 @@ impl Budget {
                     v.starts_with("api-")
                         || v.starts_with("handle-")
                         || v.starts_with("cdp-")
+                        || v.starts_with("debugger-")
                         || v.starts_with("tracing-")
                         || v.starts_with("video-")
                 }) || args["apiTracing"] == true
