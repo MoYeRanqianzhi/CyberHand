@@ -38,7 +38,7 @@ impl State {
         );
         Ok(key.into())
     }
-    fn publish(&mut self, item: &Value, owner: Uuid) -> Result<Value> {
+    pub(super) fn publish(&mut self, item: &Value, owner: Uuid) -> Result<Value> {
         if item.is_null() {
             return Ok(Value::Null);
         }
@@ -98,6 +98,11 @@ impl PlaywrightBrowser {
         p: &Value,
         limit: Duration,
     ) -> Result<Value> {
+        if matches!(action, "handle-chooser" | "cancel-file-chooser")
+            || (action == "upload" && p.get("chooserId").is_some())
+        {
+            return Box::pin(self.choose_files(page, action, p, limit)).await;
+        }
         let mut receiver = frame.to_owned();
         let mut path = self.target(frame, p)?;
         let handle = p["handle"].as_str().or_else(|| {

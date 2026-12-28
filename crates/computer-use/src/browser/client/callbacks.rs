@@ -522,6 +522,17 @@ impl PlaywrightBrowser {
         let actions = self.rpc.state(|s| {
             let mut out = s.release_routes(run);
             out.extend(s.release_sockets(run, None));
+            s.choosers.retain(|page, listener| {
+                if ending(listener.run) {
+                    out.push((
+                        page.clone(),
+                        "updateSubscription",
+                        json!({"event":"fileChooser","enabled":false}),
+                    ));
+                    return false;
+                }
+                true
+            });
             s.callbacks.listeners.retain(|page, owners| {
                 owners.retain(|id| !ending(*id));
                 if owners.is_empty() {

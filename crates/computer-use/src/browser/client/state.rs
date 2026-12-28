@@ -29,6 +29,7 @@ pub(super) struct State {
     pub callbacks: super::callbacks::Callbacks,
     pub routes: HashMap<String, crate::browser::route::Routes>,
     pub sockets: super::socket::Sockets,
+    pub choosers: HashMap<String, super::upload::Chooser>,
     pub downloads: HashMap<String, std::sync::Arc<super::artifact::Item>>,
     // Replies to events without a waiting host task. The reader sends
     // them before consuming the next message or any reused wire GUID.
@@ -286,6 +287,9 @@ impl State {
             self.views.remove(&id);
             if let Some(o) = self.objects.remove(&id) {
                 self.callbacks.disposed(&id, &o);
+                if o.kind == "Page" {
+                    self.choosers.remove(&id);
+                }
                 if o.kind == "Artifact" {
                     self.downloads.remove(&o.id);
                 }
@@ -346,6 +350,7 @@ impl State {
         match (source.kind.as_str(), method) {
             ("Browser", "close") => return Ok(false),
             ("Page", "download") => self.download_event(guid, &p)?,
+            ("Page", "fileChooser") => self.file_chooser(guid, &p)?,
             ("Page" | "Worker", "webSocket") | ("WebSocket", _) => {
                 self.socket_event(guid, method, &p)?
             }
@@ -464,6 +469,7 @@ impl State {
                     }
                     if method == "frameDetached" {
                         self.invalidate_views(guid);
+                        self.expire_chooser(guid, Some(key));
                         self.objects.get_mut(key).unwrap().retired = true
                     }
                 }
@@ -473,7 +479,10 @@ impl State {
                 if p["newDocument"].is_object() {
                     self.invalidate_views(&page);
                     if self.main(&page).ok() == Some(guid) {
+                        self.expire_chooser(&page, None);
                         self.retire_document(&page);
+                    } else {
+                        self.expire_chooser(&page, Some(guid));
                     }
                 }
                 let frame = self.objects.get_mut(guid).unwrap();

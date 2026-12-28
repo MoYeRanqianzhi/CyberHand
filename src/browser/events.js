@@ -9,7 +9,15 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
     // and never require a command on a closed transport.
     const local=name=>!command || name==="error" || (wide && name==="close")
     const active=()=>Array.from(listeners.keys()).some(name=>!local(name))
-    let cursor,dispatching=false
+    let cursor,dispatching=false,choosers=false
+    // On a connected page the peer must intercept the file dialog
+    // before the gesture which opens it. Claim it only for this run.
+    const start=async name=>{
+        const enable=!wide && (name==="filechooser" || listeners.has("filechooser"))
+        const after=await command("event-cursor",enable?{_fileChooser:true,_handles:true}:{})
+        if(enable)choosers=true
+        return after
+    }
     const add=(name,fn,once,first)=>{
         if (typeof fn!=="function") throw new TypeError("Expected an event listener")
         const group=listeners.get(name)||[]
@@ -66,7 +74,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
         }
         if(name==="dialog")waitingForDialog++
         try{
-            let after=await command("event-cursor",{})
+            let after=await start(name)
             for(;;){
                 const waitMs=Math.max(0,Math.min(200,end-Date.now()))
                 const batch=await command("events",{event:name,after,waitMs,contextWide:wide})
@@ -108,8 +116,10 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
         wantsDialog:()=>waitingForDialog>0 || listeners.has("dialog"),
         emit,
         async before() {
-            if(active() && cursor===undefined && !dispatching)
-                cursor=await command("event-cursor",{})
+            if(active() && !dispatching && (cursor===undefined || (!wide && !choosers && listeners.has("filechooser")))){
+                const next=await start()
+                if(cursor===undefined)cursor=next
+            }
         },
         async after() {
             if(!active() || cursor===undefined || dispatching)return

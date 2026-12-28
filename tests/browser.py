@@ -465,9 +465,9 @@ def check_upload_stream(cli,root,tab):
     print("Large and empty uploads, directory hierarchy, timestamps, validation and file drops passed.")
 
 
-def check_file_events(cli, root, tab):
+def check_file_events(cli, root, tab, *, official=False):
     """Use browser-side data transfers and preserve the chooser identity."""
-    site=root/"drops"
+    site=root/("drops-"+tab)
     site.mkdir()
     (site/"real.txt").write_text("from disk",encoding="utf8")
     script=r"""async page=>{
@@ -497,7 +497,7 @@ def check_file_events(cli, root, tab):
         await photo.setInputFiles([])
         const empty=await contents()
         const open=async selector=>{
-            const event=p.waitForEvent("filechooser",{timeout:2000})
+            const event=p.waitForEvent("filechooser",{timeout:8000})
             await p.locator(selector).click()
             return await event
         }
@@ -510,6 +510,7 @@ def check_file_events(cli, root, tab):
         const held=await contents()
         const third=await open("#photo")
         await third.cancel()
+        try{await third.setFiles(payload)}catch{errors++}
         const intact=await contents()
         let zone=p.locator("#zone")
         await zone.drop({files:payload,data:{"text/plain":"item","text/uri-list":"https://example.invalid/"}})
@@ -525,10 +526,18 @@ def check_file_events(cli, root, tab):
         return [added,empty,values,errors,held,intact,memory,log]
     }"""
     result=cli("run-code",script)["result"]
-    base=["abc.bin","application/example","ABC",1234]
+    # Only CyberHand's payload extension carries an arbitrary timestamp.
+    # An official peer assigns one on creation. Cancellation must preserve
+    # both the prior contents and its exact creation time on either peer.
+    if official:
+        assert result[4]==result[5],result
+        assert all(type(t[-1])==int and t[-1]>0 for t in result[0]+result[4]),result
+    times=[result[0][0][-1],result[0][1][-1],result[4][0][-1]] if official else [1234]*3
+    base=["abc.bin","application/example","ABC"]
     log=["photo-input","photo-change"]*3+["photo-cancel","zone-dragenter","zone-dragover","zone-drop",
                                           "reject-dragenter","reject-dragover","reject-dragleave"]
-    assert result==[[base,["empty.bin","application/example","",1234]],[],[True,True,"photo"],5,[base],[base],
+    assert result==[[base+[times[0]],["empty.bin","application/example","",times[1]]],[],[True,True,"photo"],6,
+                    [base+[times[2]]],[base+[times[2]]],
                     ["item","https://example.invalid/",[["abc.bin","ABC"]]],log],result
     disk=cli("run-code",r"""async page=>{
         const ctx=await browser.newContext()
@@ -542,8 +551,26 @@ def check_file_events(cli, root, tab):
         const data=await p.evaluate(async()=>[file.name,await file.text()])
         await ctx.close()
         return data
-    }""","--browser-root=drops")["result"]
+    }""","--browser-root="+site.name)["result"]
     assert disk==["real.txt","from disk"],disk
+    child=cli("run-code",r"""async page=>{
+        const ctx=await browser.newContext()
+        const p=await ctx.newPage()
+        await p.setContent('<iframe name="child" srcdoc="<input id=photo type=file>"></iframe>')
+        const input=p.frameLocator("iframe").locator("#photo")
+        const seen=[]
+        p.once("filechooser",async chooser=>{
+            const element=chooser.element()
+            seen.push(chooser.page()===p,chooser.isMultiple(),await element.getAttribute("id"))
+            await chooser.setFiles("real.txt")
+        })
+        await input.click()
+        await expect.poll(()=>input.evaluate(e=>e.files.length),{timeout:8000}).toBe(1)
+        const files=await input.evaluate(async e=>Promise.all([...e.files].map(f=>f.text())))
+        await ctx.close()
+        return [seen,files]
+    }""","--browser-root="+site.name)["result"]
+    assert child==[[True,False,"photo"],["from disk"]],child
     cli("tab-select",tab)
     print("In-memory uploads, file selection, stale choosers, drop acceptance and scoped paths passed.")
 
@@ -4886,6 +4913,7 @@ def check_clients(cli,root,origin,config):
         check_socket_routes(peer)
         check_download_stream(peer,root,second["tab"])
         check_upload_stream(peer,root,second["tab"])
+        check_file_events(peer,root,second["tab"])
         peer("close")
         run('await ENGINE.connect({preset:"remote",headers:{foo:"bar"}})',fail=True)
         run('await ENGINE.connect({preset:"remote",wsEndpoint:"ws://127.0.0.1:1/other"})',fail=True)
@@ -4959,6 +4987,7 @@ def check_clients(cli,root,origin,config):
                 check_socket_routes(peer)
                 check_download_stream(peer,root,remote_page["tab"])
                 check_upload_stream(peer,root,remote_page["tab"])
+                check_file_events(peer,root,remote_page["tab"],official=True)
                 peer("close")
             finally:
                 source.stdin.close()

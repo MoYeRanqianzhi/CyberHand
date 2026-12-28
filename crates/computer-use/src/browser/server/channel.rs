@@ -147,7 +147,7 @@ impl Channel {
         let mut active: HashMap<Value, AbortHandle> = HashMap::new();
         let mut pending = Pending::new();
         loop {
-            self.events()?;
+            self.events().await?;
             self.bindings().await?;
             self.routes().await?;
             self.flush(stream).await?;
@@ -164,7 +164,7 @@ impl Channel {
                     s.targets.iter().any(|t|t.routes.waiting(self.run))).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
                 Some(done)=pending.next(),if !pending.is_empty()=>{
                     active.remove(&done.id);
-                    self.events()?;
+                    self.events().await?;
                     let value=done.result.and_then(|result|self.complete(&done.guid,&done.method,result));
                     self.reply(done.id,value);
                 },
@@ -638,7 +638,7 @@ impl Channel {
         Ok(Command::Reply(result))
     }
 
-    fn handle(&mut self, scope: &Scope, row: &Value) -> Result<Value> {
+    pub(super) fn handle(&mut self, scope: &Scope, row: &Value) -> Result<Value> {
         let id = text(row, "id")?;
         let (kind, preview) = if row["element"] == true {
             ("ElementHandle", "JSHandle@node".to_owned())

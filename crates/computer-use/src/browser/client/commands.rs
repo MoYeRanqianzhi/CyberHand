@@ -232,7 +232,12 @@ impl PlaywrightBrowser {
             None
         };
         if action == "event-cursor" {
-            return Ok(json!(self.event_cursor()));
+            let cursor = self.event_cursor();
+            if p["_fileChooser"] == true {
+                self.listen_for_files(tab, crate::browser::callbacks::run_id(p)?)
+                    .await?;
+            }
+            return Ok(json!(cursor));
         }
         let one = action == "wait-for-event";
         let query = Query {

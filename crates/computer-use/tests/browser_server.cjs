@@ -505,6 +505,22 @@ async function uploads(page){
     })
     await page.locator('div').drop({files:second,data:{'text/plain':'example'}})
     assert.deepEqual(await page.evaluate(()=>received),['example',600000])
+    const choose=page.waitForEvent('filechooser')
+    await page.locator('#a').click()
+    const prompt=await choose
+    assert(prompt.page()===page,'chooser page mismatch')
+    assert.equal(prompt.isMultiple(),true)
+    assert.equal(await prompt.element().getAttribute('id'),'a')
+    await prompt.setFiles([second])
+    assert.equal(await page.locator('#a').evaluate(e=>e.files[0].size),600000)
+    await page.setContent('<iframe srcdoc="<input id=nested type=file>"></iframe>')
+    const another=page.waitForEvent('filechooser')
+    await page.frameLocator('iframe').locator('#nested').click()
+    const child=await another
+    assert.equal(child.isMultiple(),false)
+    assert(await child.element().ownerFrame()===page.frames()[1],'chooser frame mismatch')
+    await child.setFiles({name:'sample.txt',mimeType:'text/plain',buffer:Buffer.from('subframe')})
+    assert.equal(await child.element().evaluate(e=>e.files[0].text()),'subframe')
 }
 async function test(){
     const first = await connect()

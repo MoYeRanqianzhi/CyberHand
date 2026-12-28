@@ -97,6 +97,48 @@ fn prepare(parent: &Path, item: &Value, nested: bool) -> Result<(PathBuf, Sink)>
 }
 
 impl Channel {
+    // A chooser is tied to a real element in the document that opened
+    // it. The element can be inspected independently of the next dialog,
+    // and a subframe's handle must keep its execution world.
+    pub(super) async fn file_chooser(
+        &mut self,
+        page: &str,
+        mut scope: Scope,
+        data: &Value,
+    ) -> Result<()> {
+        let view = self.browser.page(Some(&scope.tab))?;
+        let mut request = json!({"action":"handle-chooser","tab":scope.tab,
+            "_script":self.run.to_string(),"chooserId":data["chooserId"]});
+        if let Some(native) = data["frameId"].as_str() {
+            let frames = view.frames();
+            let source = frames
+                .iter()
+                .find(|f| f.id == native)
+                .context("chooser frame detached")?;
+            if source.parent_id.is_some() {
+                self.publish_frame(
+                    page,
+                    &scope,
+                    native,
+                    source.parent_id.as_deref(),
+                    &source.url,
+                    &source.name,
+                )?;
+                request["frameId"] = json!(native);
+                scope.frame = Some(native.to_owned());
+            }
+        }
+        let row = Box::pin(self.browser.view().execute(request)).await?;
+        ensure!(row["result"]["element"] == true, "chooser has no element");
+        let element = self.handle(&scope, &row["result"])?;
+        self.emit(
+            page,
+            "fileChooser",
+            json!({"element":element,"isMultiple":data["multiple"]}),
+        );
+        Ok(())
+    }
+
     pub(super) fn temp_files(&mut self, context: &str, scope: &Scope, p: &Value) -> Result<Value> {
         let items = p["items"].as_array().context("missing upload list")?;
         ensure!(

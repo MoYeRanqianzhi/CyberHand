@@ -1,7 +1,7 @@
 //! Upload only authorized bytes. Stream names are relative to the
 //! supplied directory or a single basename, never a local host path.
-use super::{PlaywrightBrowser, commands::fields};
-use crate::browser::actions::text;
+use super::{PlaywrightBrowser, commands::fields, state::State};
+use crate::browser::{actions::text, callbacks::run_id};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -12,6 +12,69 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::io::AsyncReadExt;
+use uuid::Uuid;
+
+// One intercepted file dialog can be answered at a time. An earlier
+// ElementHandle can still be inspected, but cannot answer a new dialog.
+pub(super) struct Chooser {
+    pub run: Uuid,
+    pending: Option<String>,
+}
+
+impl State {
+    pub(super) fn file_chooser(&mut self, page: &str, p: &Value) -> Result<()> {
+        let item = self.target(p, "element", "ElementHandle")?;
+        let frame = self.object(&item.parent, "Frame")?;
+        ensure!(
+            frame.parent == page && item.owner.is_none(),
+            "foreign file chooser element"
+        );
+        let frame_id = frame.id.clone();
+        let id = item.id.clone();
+        let Some(listener) = self.choosers.get_mut(page) else {
+            // Unsubscription may cross a final event on the wire.
+            self.effects
+                .push((text(&p["element"], "guid")?.into(), "dispose", json!({})));
+            return Ok(());
+        };
+        let run = listener.run;
+        listener.pending = Some(id.clone());
+        self.publish(&p["element"], run)?;
+        self.journal.push(
+            &self.tab(page)?,
+            "filechooser",
+            json!({
+                "chooserId":id,"multiple":p["isMultiple"]==true,"frameId":frame_id
+            }),
+        );
+        Ok(())
+    }
+    pub(super) fn expire_chooser(&mut self, page: &str, frame: Option<&str>) {
+        if let Some(id) = self.choosers.get(page).and_then(|c| c.pending.as_deref())
+            && frame.is_none_or(|f| {
+                self.guid(id, "ElementHandle")
+                    .ok()
+                    .is_none_or(|g| self.objects[g].parent == f)
+            })
+        {
+            self.choosers.get_mut(page).unwrap().pending = None;
+        }
+    }
+    fn chooser(&self, page: &str, id: &str, run: Uuid) -> Result<String> {
+        ensure!(
+            self.choosers
+                .get(page)
+                .is_some_and(|c| c.run == run && c.pending.as_deref() == Some(id)),
+            "file chooser was superseded or closed"
+        );
+        let guid = self.guid(id, "ElementHandle")?;
+        ensure!(
+            self.objects[guid].owner == Some(run),
+            "foreign file chooser"
+        );
+        Ok(guid.into())
+    }
+}
 
 fn strings(path: &Path) -> Result<&str> {
     path.to_str().context("invalid upload name")
@@ -112,6 +175,69 @@ impl Batch {
 }
 
 impl PlaywrightBrowser {
+    pub(super) async fn listen_for_files(&self, tab: &str, run: Uuid) -> Result<()> {
+        let start = self.rpc.state(|s| -> Result<_> {
+            let page = s.guid(tab, "Page")?.to_owned();
+            if let Some(c) = s.choosers.get(&page) {
+                ensure!(c.run == run, "another script is handling file choosers");
+                return Ok(None);
+            }
+            s.choosers
+                .insert(page.clone(), Chooser { run, pending: None });
+            Ok(Some(page))
+        })?;
+        if let Some(page) = start {
+            self.rpc
+                .call(
+                    &page,
+                    "updateSubscription",
+                    json!({"event":"fileChooser","enabled":true}),
+                    super::DEFAULT,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn choose_files(
+        &self,
+        page: &str,
+        action: &str,
+        p: &Value,
+        limit: Duration,
+    ) -> Result<Value> {
+        let run = run_id(p)?;
+        let id = text(p, "chooserId")?;
+        let target = || self.rpc.state(|s| s.chooser(page, id, run));
+        let element = target()?;
+        let mut args = json!({});
+        let method = match action {
+            "handle-chooser" => {
+                return self.rpc.state(|s| s.publish(&json!({"guid":element}), run));
+            }
+            "upload" => {
+                self.files(page, p, &mut args, limit).await?;
+                // File transfer can take long enough for another prompt
+                // to replace the original one on the same input.
+                target()?;
+                "setInputFiles"
+            }
+            _ => {
+                args = json!({"type":"cancel","eventInit":{"value":{"o":[]},"handles":[]}});
+                "dispatchEvent"
+            }
+        };
+        self.call(&element, method, args, limit).await?;
+        self.rpc.state(|s| {
+            if let Some(c) = s.choosers.get_mut(page)
+                && c.pending.as_deref() == Some(id)
+            {
+                c.pending = None;
+            }
+        });
+        Ok(Value::Null)
+    }
+
     pub(super) async fn files(
         &self,
         page: &str,

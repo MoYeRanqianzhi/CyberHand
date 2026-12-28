@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
 impl Channel {
-    pub(super) fn events(&mut self) -> Result<()> {
+    pub(super) async fn events(&mut self) -> Result<()> {
         let batch = self.browser.wire.state(|s| {
             s.journal
                 .channel_events(self.cursor, &self.browser.contexts)
@@ -19,7 +19,23 @@ impl Channel {
                     self.objects.len() <= 8192,
                     "browser client exceeded the object limit"
                 );
-                self.event(event)?;
+                if event.event == "filechooser" {
+                    // Publish the element before acknowledging a click.
+                    // Only the current chooser can still be resolved.
+                    // A discarded document must not block its siblings.
+                    if let Ok(page) = self.page(&event.tab) {
+                        let scope = self.objects[&page].scope.clone();
+                        if self.subscribed(&scope, "fileChooser") {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                Box::pin(self.file_chooser(&page, scope, &event.data)),
+                            )
+                            .await;
+                        }
+                    }
+                } else {
+                    self.event(event)?;
+                }
             }
         }
         Ok(())
