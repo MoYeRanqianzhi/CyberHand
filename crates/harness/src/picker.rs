@@ -57,6 +57,16 @@ impl Picker {
             .is_some_and(|line| line.value().starts_with('@'))
     }
 
+    // The line and its caret stay at the facing edge of the editor.
+    // Waiting for a directory must immediately retire every old Path
+    // action. Its empty list and the completed search can still share
+    // the same surface, even when both arrive before the next paint.
+    fn choices(panel: &mut Panel, title: &str, rows: Vec<Item>) {
+        let mut next = Panel::choices(title, rows);
+        next.caption = Caption::Input;
+        panel.filter(next);
+    }
+
     // Refresh the separate command line without consulting the parked
     // draft. Return false when an edit has removed its opening marker.
     fn refresh(&mut self, panel: &mut Panel, controls: &Controls, task: Task) -> bool {
@@ -71,12 +81,10 @@ impl Picker {
             // value() still holds the last committed text. Keeping its
             // rows during preedit lets a click run an old command, even
             // though keyboard confirmation is already suspended.
-            let mut composing = Panel::choices(&self.caption(), vec![]);
-            composing.caption = Caption::Input;
-            panel.filter(composing);
+            Self::choices(panel, &self.caption(), vec![]);
         } else if let Some(query) = value.strip_prefix('@') {
             self.requested = Some(query.to_owned());
-            *panel = Panel::choices(&self.caption(), vec![]);
+            Self::choices(panel, &self.caption(), vec![]);
             self.search();
         } else if let Some(query) = value.strip_prefix('/') {
             let mut next = Panel::query(controls, task, query);
@@ -147,7 +155,7 @@ impl Picker {
                     vec![]
                 }
             };
-            *panel = Panel::choices(&title, rows);
+            Self::choices(panel, &title, rows);
         } else {
             self.search();
         }
@@ -472,6 +480,35 @@ mod tests {
         assert!(panel.accept().is_none());
         assert!(picker.refresh(&mut panel, &controls, Task::Idle));
         assert_eq!(panel.accept(), Some(Command::New));
+    }
+
+    #[test]
+    fn a_pending_file_filter_keeps_the_footer_but_retires_the_old_path() {
+        let mut panel = Panel::default();
+        let old = Command::Path("first".into(), false);
+        Picker::choices(&mut panel, "@f│", vec![Item::new("first", old.clone())]);
+        assert_eq!(panel.accept(), Some(old));
+        assert!(panel.completion().is_none());
+
+        // Pause the scan so this check never depends on filesystem
+        // timing. The line has advanced even if the last frame has not.
+        let mut picker = Picker::default();
+        picker.set("@fi");
+        let (tx, rx) = std::sync::mpsc::channel();
+        picker.worker = Some(thread::spawn(move || ("fi".into(), Ok(rx.recv().unwrap()))));
+        assert!(picker.refresh(&mut panel, &Controls::default(), Task::Idle));
+        assert!(matches!(panel.caption, Caption::Input));
+        assert!(panel.accept().is_none() && panel.completion().is_none());
+
+        let new = Command::Path("file.txt".into(), false);
+        tx.send(vec![Item::new("file.txt", new.clone())]).unwrap();
+        while !picker.worker.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        picker.poll(&mut panel, false);
+        assert!(matches!(panel.caption, Caption::Input));
+        assert_eq!(panel.accept(), Some(new));
+        assert!(panel.completion().is_none());
     }
 
     #[test]

@@ -1347,14 +1347,19 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         desk.check_glass(receiver, send, MARGINS)
         assert control("pin", first)["pinned_session"] == first
         (root / "case sample.txt").write_text("attachment-value-842")
+        (root / "case other.txt").write_text("unselected-file-209")
         gesture("press", "up")
         # Loading the journal and enumerating the directory each complete
         # asynchronously. Verify the resulting message at the model edge.
         time.sleep(.25)
         gesture("press", "up")
         gesture("press", "down")
-        gesture("text", "-reused @case sample")
-        time.sleep(.35)
+        gesture("text", "-reused @case")
+        pair = until(lambda: desk.commands(proc.pid, 126), "missing two file choices")
+        gesture("text", " sample")
+        single = until(lambda: desk.commands(proc.pid, 92), "missing filtered file choice")
+        if expect_reuse:
+            assert pair == single, "file filtering recreated the picker"
         gesture("press", "enter")
         # The thumbnail extends below the bar. Clicking its body selects
         # the file, while the space beside it still belongs to the desktop.
@@ -1374,7 +1379,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         gesture("press", "alt+x")
         request = next_request()
         assert "after-restart-reused" in request.text and "attachment-value-842" in request.text
-        assert "@case sample" not in request.text
+        assert "@case sample" not in request.text and "unselected-file-209" not in request.text
         request.call("shell", command='"$CYBERHAND_HARNESS_EXE" status')
         request = next_request()
         receipt = next(json.loads(m["content"]) for m in reversed(request.payload["messages"])

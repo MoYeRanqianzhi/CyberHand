@@ -496,13 +496,18 @@ impl Panel {
         !self.title.is_empty()
     }
 
+    // A footer also owns an uncommitted composition or a file search.
+    // Those edits share the presentation cache, but have no slash
+    // source and must never acquire command completion or consent.
+    fn editable(&self) -> bool {
+        self.source.is_some() || matches!(self.caption, Caption::Input)
+    }
+
     /// Keep only the presentation across edits. Selection, authorization,
     /// a press, a scrollbar grab and motion all belong to the previous
     /// query. Several edits before one paint still own just one surface.
     pub fn filter(&mut self, mut next: Self) {
-        // The separate input footer can also be showing an uncommitted
-        // preedit. Its surface is reusable but it has no command source.
-        debug_assert!(next.source.is_some() || matches!(next.caption, Caption::Input));
+        debug_assert!(next.editable());
         next.labels = std::mem::take(&mut self.labels);
         next.popup = self.popup.take();
         next.pending = next.popup.is_some();
@@ -976,7 +981,7 @@ impl Panel {
             &self.title,
             &self.rows[rows],
             self.caption,
-            self.source.as_ref().map(|_| &mut self.labels),
+            self.editable().then_some(&mut self.labels),
         );
         contents.info[1] = self.highlight();
         contents
@@ -1112,7 +1117,7 @@ impl Preview {
             return;
         }
         let panel = std::mem::take(&mut self.panel);
-        if (panel.source.is_some() || panel.expires.is_some())
+        if (panel.editable() || panel.expires.is_some())
             && !self.occluded
             && let Some(popup) = panel.popup
             && popup.frame.blend == crate::render::DesktopBlend::Live
@@ -1175,7 +1180,7 @@ impl Preview {
         let spare = self.spare_panel.take();
         let mut reveal = false;
         if p.popup.is_none()
-            && (p.source.is_some() || p.expires.is_some())
+            && (p.editable() || p.expires.is_some())
             && let Some((until, popup)) = spare
             && Instant::now() < until
         {
@@ -1191,7 +1196,7 @@ impl Preview {
             // A shrink only writes the visible prefix. Preserve the
             // untouched tail so backspacing can compare against the
             // same texels when they come back into view.
-            if p.source.is_none() {
+            if !p.editable() {
                 p.uploaded.clear();
             } else if contents.mask.len() < p.uploaded.len() {
                 p.uploaded[..contents.mask.len()].copy_from_slice(&contents.mask);
@@ -1225,7 +1230,7 @@ impl Preview {
             None,
             None,
         )?;
-        if p.source.is_some() {
+        if p.editable() {
             p.uploaded = contents.mask;
         }
         p.present(popup);
