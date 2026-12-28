@@ -159,6 +159,12 @@ fn merge(mut args: Vec<OsString>, read: impl Fn(&str) -> Option<String>) -> Vec<
             None => args.push(format!("--bind={value}").into()),
         }
     }
+    if !has("sandbox")
+        && !has("no-sandbox")
+        && let Some(value) = get("sandbox").as_deref().and_then(enabled)
+    {
+        args.push(if value { "--sandbox" } else { "--no-sandbox" }.into());
+    }
     if !has("headed")
         && !has("headless")
         && let Some(value) = get("headless").as_deref().and_then(enabled)
@@ -218,6 +224,7 @@ mod tests {
                     "PLAYWRIGHT_MCP_USER_AGENT" => "--bind",
                     "PLAYWRIGHT_MCP_WEBMCP" => "false",
                     "PLAYWRIGHT_MCP_HEADLESS" => "false",
+                    "PLAYWRIGHT_MCP_SANDBOX" => "false",
                     _ => return None,
                 }
                 .to_owned(),
@@ -227,6 +234,8 @@ mod tests {
         assert_eq!(parse("ch mcp").len(), 2);
         let original = parse("ch mcp --browser");
         assert!(original.contains(&OsString::from("--browser=webkit")));
+        assert!(original.contains(&OsString::from("--no-sandbox")));
+        assert!(!parse("ch mcp --browser --sandbox").contains(&OsString::from("--no-sandbox")));
         assert!(original.contains(&OsString::from("--cdp-header=X-Demo: only-here")));
         let change =
             parse("ch mcp --browser chromium --cdp-endpoint http://localhost:4002 --headless");

@@ -52,7 +52,7 @@ Server       launch-server [--port=0]  server-status  server-close  server-kill
              bind TITLE [--isolated] [--port=0]  unbind  (keep endpoints private)
 Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  show --kill
              --headed  --persistent  --profile=DIR  --config=FILE  --idle-timeout=MS
-             --service-workers=allow|block  --allow-file-navigation
+             --service-workers=allow|block  --allow-file-navigation  --sandbox | --no-sandbox
              --is-local  --no-defaults  --artifacts-dir=DIR  --downloads-path=DIR  --traces-dir=DIR
              --browser-id=ID rejects a session that has since been replaced
 Pages        goto URL  go-back  go-forward  reload  title  url  content  set-content HTML
@@ -409,6 +409,14 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 .unwrap_or((arg, None));
             let key = option_name(raw);
             let key = match key.as_str() {
+                "sandbox" | "noSandbox" => {
+                    ensure!(
+                        v.is_none() && p.get("chromiumSandbox").is_none(),
+                        "choose --sandbox or --no-sandbox"
+                    );
+                    p["chromiumSandbox"] = json!(key == "sandbox");
+                    continue;
+                }
                 "isolatedContext" => "context",
                 "viewportSize" => "viewport",
                 "indexedDb" => "indexedDB",
@@ -432,6 +440,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "headed"
                     | "webmcp"
                     | "allowFileNavigation"
+                    | "chromiumSandbox"
                     | "persistent"
                     | "headless"
                     | "fullPage"

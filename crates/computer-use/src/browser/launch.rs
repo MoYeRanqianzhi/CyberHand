@@ -266,6 +266,9 @@ pub struct Launch {
     pub executable: Option<PathBuf>,
     pub profile: Option<PathBuf>,
     pub headed: bool,
+    /// Keep Chromium's process sandbox unless a trusted embedding host
+    /// explicitly requests otherwise. Unset preserves the browser default.
+    pub chromium_sandbox: Option<bool>,
     /// Enable the browser's experimental WebMCP API for this launch.
     pub webmcp: bool,
     /// Firefox applies these through Juggler before the first page.
@@ -649,6 +652,11 @@ impl Launch {
             "--disable-default-apps",
             "--disable-popup-blocking",
         ]);
+        // No other launch option, including headless mode, a missing
+        // helper or a failed launch, implicitly disables the sandbox.
+        if self.chromium_sandbox == Some(false) {
+            cmd.arg("--no-sandbox");
+        }
         if !self.headed {
             cmd.arg("--headless=new");
         }

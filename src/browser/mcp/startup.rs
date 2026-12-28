@@ -53,6 +53,12 @@ pub(super) struct Startup {
     /// Show newly launched browser windows.
     #[arg(long, requires = "browser")]
     headed: bool,
+    /// Keep Chromium sandboxing enabled, overriding the host configuration.
+    #[arg(long, requires = "browser", conflicts_with = "no_sandbox")]
+    sandbox: bool,
+    /// Disable Chromium sandboxing. Use only in an isolated test environment.
+    #[arg(long, requires = "browser")]
+    no_sandbox: bool,
     /// Explicitly share the default browser context among MCP connections.
     #[arg(long, requires = "browser")]
     pub(super) shared_browser_context: bool,
@@ -265,6 +271,9 @@ impl Options {
         }
         if launch.headed || launch.headless {
             p["headed"] = json!(launch.headed)
+        }
+        if launch.sandbox || launch.no_sandbox {
+            p["chromiumSandbox"] = json!(launch.sandbox)
         }
         if launch.block_service_workers {
             p["serviceWorkers"] = json!("block")

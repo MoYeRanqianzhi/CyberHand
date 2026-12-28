@@ -1491,6 +1491,8 @@ ch mcp --browser chrome --extension cyberhand --background --profile-dir-name "P
 - `--extension` 默认使用 Playwright 扩展。用 `--extension cyberhand` 选择 CyberHand 扩展。用户在浏览器中确认授权。可用 `--background`、`--no-tab-group`、`--session-color` 和 `--profile-dir-name` 设置分组和前后台行为。配合 `--session-name` 使用 `--resume-session` 时，CyberHand 扩展会在控制端断开后将完整保留的分组标为灰色。下次只有一个同名空闲灰色分组时，点击 `Select previous group` 可勾选上次的标签，核对后仍需点击 `Allow`。有多个同名候选时请逐个选择标签。官方扩展自行决定恢复条件，CyberHand 不代替用户批准连接。`--close-tabs-on-disconnect` 会请求在断开时关闭已共享的标签，包括手动选择的标签。默认保留这些标签。
 - 调试地址和扩展不支持 `--isolated`。外接浏览器不支持服务级来源过滤。服务端地址、握手头和资料路径只在宿主配置中提供，勿放进模型输入。
 
+新启动的 Chromium 默认保留进程沙箱。CLI 的 `browser open` 与 `mcp --browser` 都接受 `--sandbox` 和 `--no-sandbox`，对应配置文件中的 `browser.launchOptions.chromiumSandbox`。MCP 也读取 `PLAYWRIGHT_MCP_SANDBOX`。只有宿主可以设置，脚本不能通过启动参数关闭沙箱。关闭沙箱会降低系统防护，仅适合已有外层隔离的受控测试环境。启动失败不会自动关闭沙箱重试。该选项不影响 Firefox、WebKit 或已有浏览器。
+
 可对本地启动的浏览器和脚本 HTTP 客户端指定来源规则。例如只允许测试站及本机任意端口，排除一个子域名。
 
 ```sh

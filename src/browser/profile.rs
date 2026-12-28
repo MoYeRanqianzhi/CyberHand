@@ -238,6 +238,7 @@ impl Profile {
                 "proxy",
                 "allowClientCertificates",
                 "allowFileNavigation",
+                "chromiumSandbox",
                 "closeTabsOnDisconnect",
                 "resumeSession",
             ] {
@@ -322,6 +323,7 @@ impl Profile {
             "offline",
             "noDefaults",
             "allowFileNavigation",
+            "chromiumSandbox",
             "isLocal",
         ] {
             ensure!(
@@ -504,6 +506,7 @@ impl Profile {
             allow_file_navigation: host.is_some_and(|h| h.allow_file_navigation)
                 || direct && find("allowFileNavigation") == Some(&Value::Bool(true)),
             origin_policy: host.and_then(|h| h.origin_policy.clone()),
+            chromium_sandbox: find("chromiumSandbox").and_then(Value::as_bool),
             firefox_user_prefs: preferences("firefoxUserPrefs")?,
             webkit_settings: preferences("webkitSettings")?,
             artifacts: cyberhand_computer_use::browser::ArtifactDirectories {
@@ -809,6 +812,11 @@ impl Profile {
         // Return only non-secret fields, never arbitrary configuration JSON.
         let mut description = json!({"browser":self.launch.browser,"config":self.name,"headed":self.launch.headed,
             "persistent":self.launch.profile.is_some(),"idleTimeout":self.idle_timeout});
+        if self.launch.browser.family() == "chromium"
+            && let Some(enabled) = self.launch.chromium_sandbox
+        {
+            description["chromiumSandbox"] = json!(enabled);
+        }
         for key in [
             "device",
             "viewport",
@@ -867,6 +875,34 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chromium_sandbox_is_a_launch_setting() -> Result<()> {
+        let owner = Controller::new("cli", "sandbox");
+        let parse = |params: &Value, access| {
+            Profile::parse(Path::new("."), &owner, "browser", params, access)
+        };
+        let mut params = super::super::command::parse(&["open".into(), "--no-sandbox".into()])?;
+        assert_eq!(
+            parse(&params, Access::Direct)?.launch.chromium_sandbox,
+            Some(false)
+        );
+        for access in [Access::HostTool, Access::Tool] {
+            assert!(parse(&params, access).is_err());
+        }
+        params["configuration"] = json!({"browser":{"launchOptions":{"chromiumSandbox":false}}});
+        params["chromiumSandbox"] = json!(true);
+        assert_eq!(
+            parse(&params, Access::Direct)?.launch.chromium_sandbox,
+            Some(true)
+        );
+        params.as_object_mut().unwrap().remove("chromiumSandbox");
+        assert_eq!(
+            parse(&params, Access::Direct)?.launch.chromium_sandbox,
+            Some(false)
+        );
+        Ok(())
+    }
 
     #[test]
     fn preferences_belong_to_the_launching_host() -> Result<()> {

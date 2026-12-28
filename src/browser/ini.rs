@@ -143,6 +143,7 @@ fn insert(root: &mut Value, key: &str, raw: &str) -> Result<()> {
         "bind" if matches!(value.as_str(), "true" | "false") => json!(value == "true"),
         "isolated"
         | "headless"
+        | "allowFileNavigation"
         | "chromiumSandbox"
         | "handleSIGHUP"
         | "handleSIGINT"
