@@ -141,26 +141,28 @@ fn request(client: &str, mut params: Value, no_cursor: bool) -> Result<Request> 
 
 mod http;
 
-#[derive(clap::Args)]
-pub(super) struct Transport {
-    /// Serve Streamable HTTP and legacy SSE on loopback. Zero selects a free port.
-    #[arg(long)]
-    port: Option<u16>,
-    /// Loopback IP address or localhost for the HTTP listener.
-    #[arg(long, requires = "port")]
-    host: Option<String>,
-}
+pub(super) use web::Transport;
+
 impl Transport {
-    pub fn address(&self) -> Result<Option<std::net::SocketAddr>> {
+    fn address(&self) -> Result<Option<(&str, u16)>> {
         let Some(port) = self.port else {
+            ensure!(
+                self.host.is_none() && self.allowed_hosts.is_none(),
+                "HTTP host settings require a port"
+            );
             return Ok(None);
         };
-        let ip: std::net::IpAddr = match self.host.as_deref() {
-            None | Some("localhost") => std::net::Ipv4Addr::LOCALHOST.into(),
-            Some(value) => value.parse().context("expected a loopback address")?,
+        let host = match self.host.as_deref() {
+            None | Some("localhost") => "127.0.0.1",
+            Some(value) => {
+                ensure!(
+                    !value.is_empty() && !value.chars().any(char::is_whitespace),
+                    "expected an HTTP listen address"
+                );
+                value
+            }
         };
-        ensure!(ip.is_loopback(), "MCP only listens on loopback");
-        Ok(Some((ip, port).into()))
+        Ok(Some((host, port)))
     }
 }
 
@@ -529,16 +531,22 @@ pub(super) async fn serve(
     home: PathBuf,
     no_cursor: bool,
     options: web::Options,
-    transport: Transport,
+    mut transport: Transport,
 ) -> Result<()> {
     let enabled = options.browser.is_some();
-    let gateway = web::Gateway::new(home.clone(), options)?;
+    let gateway = web::Gateway::with_transport(home.clone(), options, &mut transport)?;
     if let Some(address) = transport.address()? {
         ensure!(
             enabled,
             "use --browser with --port. Desktop tools require stdio"
         );
-        return Box::pin(http::serve(address, &gateway, None)).await;
+        return Box::pin(http::serve(
+            address,
+            transport.allowed_hosts.as_deref(),
+            &gateway,
+            None,
+        ))
+        .await;
     }
     let computer = Computer::new(home)?;
     let result = drive(
@@ -565,7 +573,13 @@ pub(super) async fn serve_tests(
     let address = transport.address()?;
     let tests = tests_mcp::Service::new(home, flags);
     if let Some(address) = address {
-        return Box::pin(http::serve(address, &gateway, Some(&tests))).await;
+        return Box::pin(http::serve(
+            address,
+            transport.allowed_hosts.as_deref(),
+            &gateway,
+            Some(&tests),
+        ))
+        .await;
     }
     let result = Box::pin(drive(
         Input::Stdio(resident::input()?),

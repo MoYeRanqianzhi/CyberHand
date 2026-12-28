@@ -2,7 +2,7 @@
 //! The random listener path authorizes access to a trusted project. A
 //! separate, server-issued session ID scopes each peer's request queue.
 use super::{Input, Output, VERSIONS, drive, tests_mcp, web};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use cyberhand_computer_use::{desktop::Cancellation, ipc::MAX_REQUEST};
 use futures_util::{
     StreamExt,
@@ -72,8 +72,91 @@ struct Peer {
     events: Option<mpsc::Sender<Value>>,
     closed: Cancellation,
 }
+// A random path identifies the server. The Host and Origin checks
+// independently limit which web origins can send requests to it. A
+// reverse proxy can supply its exact public authority including a port.
+struct Hosts {
+    names: std::collections::BTreeSet<String>,
+    any: bool,
+}
+
+impl Hosts {
+    fn new(bind: &str, local: SocketAddr, allowed: Option<&[String]>) -> Result<Self> {
+        let port = local.port();
+        let mut names = std::collections::BTreeSet::new();
+        let mut any = false;
+        if let Some(allowed) = allowed {
+            ensure!(
+                !allowed.is_empty() && allowed.len() <= 256,
+                "expected 1 to 256 allowed hosts"
+            );
+            for entry in allowed {
+                let text = entry.trim().to_ascii_lowercase();
+                if text == "*" {
+                    any = true;
+                    continue;
+                }
+                let value =
+                    Self::authority(&text).context("expected an allowed host or host:port")?;
+                if value.port().is_none() {
+                    names.insert(format!("{text}:{port}"));
+                }
+                names.insert(text);
+            }
+        } else {
+            names.insert(local.to_string());
+            for host in ["localhost", "127.0.0.1", "[::1]"] {
+                names.insert(format!("{host}:{port}"));
+            }
+            if bind.parse::<std::net::IpAddr>().is_err() {
+                let text = bind.to_ascii_lowercase();
+                ensure!(Self::authority(&text).is_some(), "invalid HTTP listen host");
+                names.insert(format!("{text}:{port}"));
+            }
+        }
+        Ok(Self { names, any })
+    }
+
+    fn authority(value: &str) -> Option<hyper::http::uri::Authority> {
+        if value.len() > 320 || value.contains(['@', ',', '*']) || value.ends_with(':') {
+            return None;
+        }
+        let parsed = value.parse::<hyper::http::uri::Authority>().ok()?;
+        if parsed.host().is_empty() || (parsed.host() != value && parsed.port_u16().is_none()) {
+            return None;
+        }
+        Some(parsed)
+    }
+
+    fn accepts(&self, headers: &hyper::HeaderMap) -> bool {
+        let mut hosts = headers.get_all(header::HOST).iter();
+        let Some(host) = hosts.next().and_then(|h| h.to_str().ok()) else {
+            return false;
+        };
+        if hosts.next().is_some()
+            || Self::authority(host).is_none()
+            || (!self.any && !self.names.contains(&host.to_ascii_lowercase()))
+        {
+            return false;
+        }
+        // A host alias never grants cross-origin access. Do not trust
+        // forwarded headers to identify the origin of a browser request.
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        if let Some(origin) = origins.next() {
+            let Ok(origin) = origin.to_str() else {
+                return false;
+            };
+            return origins.next().is_none()
+                && origin
+                    .strip_prefix("http://")
+                    .is_some_and(|name| name.eq_ignore_ascii_case(host));
+        }
+        true
+    }
+}
+
 struct Listener {
-    host: String,
+    hosts: Hosts,
     prefix: String,
     peers: RefCell<BTreeMap<String, Peer>>,
     queue: mpsc::Sender<(String, Inbox)>,
@@ -147,15 +230,7 @@ impl Listener {
         let Some(path) = request.uri().path().strip_prefix(&self.prefix) else {
             return Ok(forbidden());
         };
-        if request.uri().authority().is_some()
-            || headers
-                .get(header::HOST)
-                .is_none_or(|h| h != self.host.as_str())
-            || headers
-                .get_all(header::ORIGIN)
-                .iter()
-                .any(|s| s != format!("http://{}", self.host).as_str())
-        {
+        if request.uri().authority().is_some() || !self.hosts.accepts(headers) {
             return Ok(forbidden());
         }
         if path == "close" && request.method() == Method::POST {
@@ -294,17 +369,28 @@ impl Listener {
 }
 
 pub(super) async fn serve(
-    address: SocketAddr,
+    address: (&str, u16),
+    allowed: Option<&[String]>,
     gateway: &web::Gateway,
     tests: Option<&tests_mcp::Service>,
 ) -> Result<()> {
     let listener = TcpListener::bind(address).await?;
-    let host = listener.local_addr()?.to_string();
+    let local = listener.local_addr()?;
+    ensure!(
+        tests.is_none() || local.ip().is_loopback(),
+        "test MCP requires a loopback address"
+    );
+    let hosts = Hosts::new(address.0, local, allowed)?;
+    let host = if local.ip().is_unspecified() {
+        format!("localhost:{}", local.port())
+    } else {
+        local.to_string()
+    };
     let prefix = format!("/{}/", Uuid::new_v4().simple());
     let url = format!("http://{host}{prefix}");
     let (queue, mut sessions) = mpsc::channel(MAX_PEERS);
     let server = Listener {
-        host,
+        hosts,
         prefix,
         peers: Default::default(),
         queue,

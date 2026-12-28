@@ -1511,6 +1511,10 @@ ch mcp --browser --browser-root ./workspace --output-dir ./workspace/output --fi
 
 需要本机 HTTP 客户端时，在 `ch mcp --browser` 或 `ch run-test-mcp-server` 后加 `--port 0` 自动分配端口，也可指定端口和回环地址 `--host 127.0.0.1`。启动时的一行 JSON 包含 Streamable HTTP 的 `url` 和旧客户端的 `sse` 地址。地址包含私有随机路径，请只交给受信任的客户端。HTTP 不开放桌面工具。
 
+浏览器服务的配置字段为 `server.port`、`server.host` 和 `server.allowedHosts`。默认仅监听回环地址。显式设置其他监听地址会让网络上的客户端有机会连接，服务本身传输明文。远程使用时建议保留回环监听，在前面配置认证和 TLS。测试 MCP 仅支持回环监听。
+
+`--allowed-hosts localhost,preview.example.org:8080` 指定允许的 HTTP Host。省略端口的名称接受该名称本身及实际监听端口。指定名单会替换默认的回环地址、监听地址和主机名，使用反向代理时应保留需要的本地地址。指定 `*` 会关闭主机名限制。携带 Origin 的请求仍须和实际 HTTP Host 同源。Host 检查不能代替客户端认证。
+
 每次初始化分配独立的 MCP 会话。HTTP 后续请求带上响应的 `Mcp-Session-Id`。发 DELETE 可关闭该会话，空闲 30 分钟也会回收。旧版 SSE 订阅断开时回收。会话之间可用相同的浏览器名和线程名。按 Ctrl+C 或把私有地址末尾的 `/mcp` 替换成 `/close` 后发送 POST，可停止整个服务并释放临时资源。
 
 首次导航可以自动启动浏览器。`browser_sessions` 列出当前对话的浏览器，`browser_tabs` 列出或切换标签，`browser_snapshot` 返回页面结构。跨对话共享同一服务的宿主应在 MCP 请求的 `_meta` 里传不同的 `threadId` 或 `conversationId`。没有可区分的标识时，用独立的 stdio 服务。脚本和工具参数都不能指定其他对话的控制者。

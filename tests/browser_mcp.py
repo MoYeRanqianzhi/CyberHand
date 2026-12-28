@@ -1,5 +1,7 @@
 """Check browser MCP with a private runtime, empty PATH and local HTTP server."""
 import base64
+import http.client
+from urllib.parse import urlsplit
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,53 @@ import zipfile
 from http.server import ThreadingHTTPServer
 from browser import Page
 from browser_review import Review
+
+
+def check_http(binary, root):
+    """Host aliases must not relax origin or per-connection checks."""
+    config=root/"http.json"
+    config.write_text(json.dumps({"server":{"port":0,"host":"127.0.0.1",
+        "allowedHosts":["localhost","127.0.0.1","preview.test:8443"]},"capabilities":["core"]}))
+    env=dict(os.environ,PATH="",CYBERHAND_HOME=str(root))
+    with subprocess.Popen([binary,"mcp","--browser","--config",str(config)],
+                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,cwd=root) as process:
+        server=urlsplit(json.loads(process.stdout.readline())["url"])
+        connection=http.client.HTTPConnection(server.hostname,server.port,timeout=8)
+        def post(host, origin=None, *, session=None, ready=False):
+            fields={"Host":host,"Content-Type":"application/json"}
+            message=dict(id=1,jsonrpc="2.0",method="initialize",
+                         params=dict(protocolVersion="2025-11-25",clientInfo=dict(name="fixture")))
+            if session:
+                fields["Mcp-Session-Id"]=session
+                if ready:
+                    message=dict(jsonrpc="2.0",method="notifications/initialized",params={})
+                else:
+                    message.update(id=2,method="tools/list",params={})
+            if origin:
+                fields["Origin"]=origin
+            connection.request("POST",server.path,json.dumps(message),fields)
+            reply=connection.getresponse()
+            return reply.status,reply.getheader("Mcp-Session-Id"),reply.read()
+        try:
+            assert post("other.test")[0]==403
+            assert post("preview.test:8444")[0]==403
+            assert post("preview.test:8443","http://other.test")[0]==403
+            status,session,_=post("PREVIEW.TEST:8443","http://preview.test:8443")
+            assert status==200 and session
+            assert post("preview.test:8443",session=session,ready=True)[0]==202
+            status,_,body=post("preview.test:8443",session=session)
+            assert status==200
+            names={t["name"] for t in json.loads(body)["result"]["tools"]}
+            assert "browser_snapshot" in names and not {"browser_route","screenshot"} & names
+            assert post("localhost:"+str(server.port))[0]==200
+        finally:
+            connection.close()
+            local=http.client.HTTPConnection(server.hostname,server.port,timeout=8)
+            local.request("POST",server.path.removesuffix("mcp")+"close")
+            assert local.getresponse().status==204
+            local.close()
+        assert process.wait(timeout=8)==0
+    print("MCP HTTP host aliases, origin and capability configuration passed.")
 
 
 def test_tools(root, call, browser, send):
@@ -975,6 +1024,7 @@ if __name__ == "__main__":
                         "shared": {"cdpEndpoint":"remote-debugging://chromium","userDataDir":"cdp"}
                     }}))
                 exercise(executable, root, url)
+                check_http(executable,root)
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]

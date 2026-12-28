@@ -7,6 +7,22 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf, rc::Rc};
 
+// A single shape for command-line and file options lets either source
+// supply the port. Validate combinations only after merging both.
+#[derive(Default, clap::Args, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Transport {
+    /// Serve Streamable HTTP and legacy SSE. Zero selects a free port.
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// HTTP listen address. Defaults to loopback. Protect nonlocal connections with TLS.
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Accepted HTTP Host names or authorities, separated by commas. '*' accepts any host.
+    #[arg(long, value_delimiter=',',num_args=1..,value_name="HOSTS")]
+    pub allowed_hosts: Option<Vec<String>>,
+}
+
 #[derive(Default, clap::Args)]
 pub(super) struct Startup {
     #[command(flatten)]
@@ -114,7 +130,7 @@ fn scripts(paths: Vec<PathBuf>) -> Result<Rc<[String]>> {
 }
 
 impl Options {
-    pub(super) fn load(&mut self) -> Result<Option<Rc<Defaults>>> {
+    pub(super) fn load(&mut self, transport: &mut Transport) -> Result<Option<Rc<Defaults>>> {
         if self.browser.is_none() {
             return Ok(None);
         }
@@ -161,9 +177,14 @@ impl Options {
                 launch.blocked_origins =
                     setting(&file, "/network/blockedOrigins")?.unwrap_or_default()
             }
+            if let Some(server) = setting::<Transport>(&file, "/server")? {
+                transport.port = transport.port.or(server.port);
+                transport.host = transport.host.take().or(server.host);
+                transport.allowed_hosts = transport.allowed_hosts.take().or(server.allowed_hosts);
+            }
             // A restrictive host policy cannot be silently treated as
             // an ordinary browser preference by a different transport.
-            for key in ["/browser/initPage", "/secrets", "/server"] {
+            for key in ["/browser/initPage", "/secrets"] {
                 ensure!(
                     file.pointer(key).is_none(),
                     "unsupported MCP configuration {key}"

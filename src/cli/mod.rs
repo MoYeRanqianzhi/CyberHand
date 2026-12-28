@@ -61,7 +61,7 @@ enum Cli {
     /// Operate a named browser, isolated context or approved extension tab.
     #[command(after_help = crate::browser::command::HELP)]
     Browser(crate::browser::command::Args),
-    /// Serve desktop observations on stdio. Browser control and loopback transport are opt-in.
+    /// Serve desktop observations on stdio. Browser control and HTTP transport are opt-in.
     #[command(
         after_help = "Configure a trusted host to start the executable with args [\"mcp\"].
 The screenshot tool returns JPEG image content to that call. No screenshot

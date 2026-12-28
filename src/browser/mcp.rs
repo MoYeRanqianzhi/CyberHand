@@ -16,6 +16,7 @@ mod remote;
 mod settings;
 mod startup;
 use settings::{Images, Settings};
+pub(crate) use startup::Transport;
 
 #[derive(Default, clap::Args)]
 pub(crate) struct Options {
@@ -1158,8 +1159,16 @@ pub(crate) struct Gateway {
 }
 
 impl Gateway {
-    pub fn new(home: PathBuf, mut options: Options) -> Result<Self> {
-        let launch = options.load()?;
+    pub fn new(home: PathBuf, options: Options) -> Result<Self> {
+        Self::with_transport(home, options, &mut Transport::default())
+    }
+
+    pub fn with_transport(
+        home: PathBuf,
+        mut options: Options,
+        transport: &mut Transport,
+    ) -> Result<Self> {
+        let launch = options.load(transport)?;
         let root = super::workspace(options.browser_root)?;
         if let Some(device) = &options.device {
             ensure!(
