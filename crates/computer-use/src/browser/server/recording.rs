@@ -10,18 +10,18 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 #[derive(Default)]
 pub(super) struct Store {
     hars: HashMap<Uuid, (String, HarRecording)>,
-    pub api: HashMap<String, Arc<Mutex<ApiTracing>>>,
+    pub api: HashMap<String, Arc<RwLock<ApiTracing>>>,
 }
 impl Store {
     pub fn retire_api(&mut self, parent: &str) {
         if self.api.get(parent).is_some_and(|journal| {
-            Arc::strong_count(journal) == 1 && journal.try_lock().is_ok_and(|t| !t.is_active())
+            Arc::strong_count(journal) == 1 && journal.try_read().is_ok_and(|t| !t.is_active())
         }) {
             self.api.remove(parent);
         }
@@ -185,7 +185,7 @@ impl Channel {
         Ok(Command::Work(Box::pin(async move {
             let mut args = args.unwrap_or_default();
             let result = if let Some(trace) = trace {
-                let mut trace = trace.lock().await;
+                let mut trace = trace.write().await;
                 if let Some(options) = options {
                     return Ok(Outcome::Value(
                         json!({"harId":trace.start_har(options)?.to_string()}),

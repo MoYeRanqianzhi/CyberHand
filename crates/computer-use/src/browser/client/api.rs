@@ -137,15 +137,14 @@ impl PlaywrightBrowser {
 impl PlaywrightApiRequestContext {
     /// Send an HTTP request from this connection's independent client.
     pub async fn fetch(&self, url: &str, opts: &Value) -> Result<ApiResponse> {
-        self.fetch_traced(url, opts, &mut ApiTracing::default())
-            .await
+        self.fetch_traced(url, opts, &ApiTracing::default()).await
     }
     /// Record the remote response in a host-owned API trace.
     pub async fn fetch_traced(
         &self,
         url: &str,
         opts: &Value,
-        trace: &mut ApiTracing,
+        trace: &ApiTracing,
     ) -> Result<ApiResponse> {
         ensure!(
             opts.is_null() || opts.is_object(),
@@ -223,7 +222,7 @@ impl PlaywrightBrowser {
         url: &str,
         options: &Value,
     ) -> Result<ApiResponse> {
-        self.fetch_traced(context, url, options, &mut ApiTracing::default())
+        self.fetch_traced(context, url, options, &ApiTracing::default())
             .await
     }
 
@@ -235,7 +234,7 @@ impl PlaywrightBrowser {
         context: Option<&str>,
         url: &str,
         opts: &Value,
-        trace: &mut ApiTracing,
+        trace: &ApiTracing,
     ) -> Result<ApiResponse> {
         self.prepare_fetch(context)?(url, opts, trace).await
     }
@@ -272,7 +271,7 @@ impl Rpc {
         base: Option<&url::Url>,
         url: &str,
         opts: &Value,
-        trace: &mut ApiTracing,
+        trace: &ApiTracing,
     ) -> Result<ApiResponse> {
         let resolved = base.map(|raw| raw.join(url)).transpose()?;
         let (url, method) =

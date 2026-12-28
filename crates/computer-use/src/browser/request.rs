@@ -88,13 +88,13 @@ impl Transport {
 }
 
 /// A single HTTP request bound to a native or Playwright context.
-/// Call with a URL, options and a mutable trace. The returned future is
+/// Call with a URL, options and a shared trace. The returned future is
 /// safe to move between threads, and cancellation releases its resources.
 pub type PreparedFetch = Box<
     dyn for<'a> FnOnce(
             &'a str,
             &'a Value,
-            &'a mut ApiTracing,
+            &'a ApiTracing,
         ) -> futures_util::future::BoxFuture<'a, Result<ApiResponse>>
         + Send,
 >;
@@ -518,7 +518,7 @@ impl ApiRequestContext {
     /// redirects and the response body. An interrupted future owns no
     /// background retry loop.
     pub async fn fetch(&self, url: &str, options: &Value) -> Result<ApiResponse> {
-        self.fetch_traced(url, options, &mut ApiTracing::default())
+        self.fetch_traced(url, options, &ApiTracing::default())
             .await
     }
 
@@ -528,7 +528,7 @@ impl ApiRequestContext {
         &self,
         url: &str,
         options: &Value,
-        tracing: &mut ApiTracing,
+        tracing: &ApiTracing,
     ) -> Result<ApiResponse> {
         self.fetch_with(url, options, None, tracing).await
     }
@@ -538,7 +538,7 @@ impl ApiRequestContext {
         raw: &str,
         options: &Value,
         shared: Option<(&super::wire::Wire, &str)>,
-        tracing: &mut ApiTracing,
+        tracing: &ApiTracing,
     ) -> Result<ApiResponse> {
         let timeout = options
             .get("timeout")
@@ -818,7 +818,7 @@ impl Browser {
         url: &str,
         options: &Value,
     ) -> Result<ApiResponse> {
-        self.fetch_traced(tab, context, url, options, &mut ApiTracing::default())
+        self.fetch_traced(tab, context, url, options, &ApiTracing::default())
             .await
     }
 
@@ -830,7 +830,7 @@ impl Browser {
         context: Option<&str>,
         url: &str,
         options: &Value,
-        tracing: &mut ApiTracing,
+        tracing: &ApiTracing,
     ) -> Result<ApiResponse> {
         self.prepare_fetch(tab, context)?(url, options, tracing).await
     }

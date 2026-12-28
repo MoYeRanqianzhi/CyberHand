@@ -15,6 +15,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper::{HeaderMap, Method, header};
 use regex::Regex;
 use serde_json::{Value, json};
+use std::sync::Mutex;
 use url::Url;
 use uuid::Uuid;
 
@@ -23,6 +24,8 @@ struct Recording {
     options: HarOptions,
     filter: Option<Regex>,
     archive: HarArchive,
+    issued: usize,
+    order: Vec<usize>,
     bytes: usize,
     error: Option<anyhow::Error>,
 }
@@ -33,8 +36,11 @@ struct Recording {
 /// use a private temporary directory unless the host supplies one.
 #[derive(Default)]
 pub struct ApiTracing {
-    trace: Option<Trace>,
-    har: Option<Recording>,
+    // Fetches borrow this recorder concurrently. Only journal updates
+    // acquire a lock, never network waits or the async archive writer.
+    // Starting, rotating and stopping still require exclusive ownership.
+    trace: Option<Mutex<Trace>>,
+    har: Option<Mutex<Recording>>,
     reference: Option<String>,
     directory: Option<std::path::PathBuf>,
 }
@@ -68,26 +74,40 @@ impl ApiTracing {
             .as_object_mut()
             .unwrap()
             .remove("browser");
-        self.har = Some(Recording {
+        self.har = Some(Mutex::new(Recording {
             id,
             options,
             archive,
             filter,
             bytes: 0,
+            issued: 0,
+            order: Vec::new(),
             error: None,
-        });
+        }));
         Ok(id)
     }
     /// Finish only the specified recording. A stale handle cannot close
     /// a later archive in the same context.
     pub fn stop_har(&mut self, id: Uuid) -> Result<HarArchive> {
         ensure!(
-            self.har.as_ref().is_some_and(|h| h.id == id),
+            self.har
+                .as_mut()
+                .is_some_and(|h| h.get_mut().unwrap().id == id),
             "API recording no longer active"
         );
-        let har = self.har.take().unwrap();
+        let mut har = self.har.take().unwrap().into_inner().unwrap();
         if let Some(error) = har.error {
             return Err(error);
+        }
+        // Keep request order even if a later response arrived first.
+        // HAR replay uses the first matching entry for duplicate URLs.
+        if !har.order.is_sorted() {
+            let entries = har.archive.manifest["log"]["entries"]
+                .as_array_mut()
+                .unwrap();
+            let mut ordered: Vec<_> = har.order.into_iter().zip(entries.drain(..)).collect();
+            ordered.sort_unstable_by_key(|(index, _)| *index);
+            entries.extend(ordered.into_iter().map(|(_, entry)| entry));
         }
         Ok(har.archive)
     }
@@ -111,13 +131,18 @@ impl ApiTracing {
                 if let Some(record) = &output {
                     record.writer.sync().await?
                 }
-                self.trace = Some(trace);
+                self.trace = Some(Mutex::new(trace));
                 self.reference
                     .get_or_insert_with(|| format!("request-context@{}", Uuid::new_v4()));
                 super::finish(p, None, output).await
             }
             action => {
-                let trace = self.trace.as_mut().context("start API tracing first")?;
+                let trace = self
+                    .trace
+                    .as_mut()
+                    .context("start API tracing first")?
+                    .get_mut()
+                    .unwrap();
                 let prepared = disk::Prepared::open(p, None, trace.disk.clone()).await?;
                 let chunk = trace.change(p, &Value::Null, "", prepared)?;
                 let output = trace.disk.clone();
@@ -134,16 +159,16 @@ impl ApiTracing {
             }
         }
     }
-    fn chunk(&mut self) -> Option<&mut Chunk> {
-        self.trace.as_mut()?.chunk.as_mut()
+    fn with_chunk<T>(&self, f: impl FnOnce(&mut Chunk) -> Option<T>) -> Option<T> {
+        f(self.trace.as_ref()?.lock().unwrap().chunk.as_mut()?)
     }
     pub(in crate::browser) fn begin(
-        &mut self,
+        &self,
         url: &str,
         opts: &Value,
         location: Option<&Value>,
     ) -> Call<'_> {
-        let action = self.chunk().and_then(|c| {
+        let action = self.with_chunk(|c| {
             if c.truncated || c.actions >= 8192 {
                 c.truncated = true;
                 return None;
@@ -172,7 +197,7 @@ impl ApiTracing {
 }
 
 pub(in crate::browser) struct Call<'a> {
-    tracing: &'a mut ApiTracing,
+    tracing: &'a ApiTracing,
     action: Option<String>,
 }
 impl Drop for Call<'_> {
@@ -184,10 +209,11 @@ impl Drop for Call<'_> {
 }
 impl Call<'_> {
     pub fn end(&mut self, error: Option<String>) {
-        if let Some(id) = self.action.take()
-            && let Some(c) = self.tracing.chunk()
-        {
-            c.end(&id, error)
+        if let Some(id) = self.action.take() {
+            self.tracing.with_chunk(|c| {
+                c.end(&id, error);
+                Some(())
+            });
         }
     }
     pub fn exchange<'a>(
@@ -198,9 +224,19 @@ impl Call<'_> {
         spellings: &Spellings,
         body: &[u8],
     ) -> Exchange<'a> {
-        let trace = self.tracing.trace.as_mut().filter(|t| t.accepts_network(1));
-        let har = self.tracing.har.as_mut().filter(|r| {
-            r.error.is_none() && r.filter.as_ref().is_none_or(|f| f.is_match(url.as_str()))
+        let trace = self
+            .tracing
+            .trace
+            .as_ref()
+            .filter(|t| t.lock().unwrap().accepts_network(1));
+        let har = self.tracing.har.as_ref().and_then(|journal| {
+            let mut r = journal.lock().unwrap();
+            if r.error.is_some() || r.filter.as_ref().is_some_and(|f| !f.is_match(url.as_str())) {
+                return None;
+            }
+            let index = r.issued;
+            r.issued += 1;
+            Some((journal, index))
         });
         let entry = if trace.is_some() || har.is_some() {
             let mut headers = pairs(fields, spellings);
@@ -258,8 +294,8 @@ fn header_value<'a>(fields: &'a HeaderMap, key: &header::HeaderName) -> &'a str 
 }
 
 pub(in crate::browser) struct Exchange<'a> {
-    trace: Option<&'a mut Trace>,
-    har: Option<&'a mut Recording>,
+    trace: Option<&'a Mutex<Trace>>,
+    har: Option<(&'a Mutex<Recording>, usize)>,
     reference: Option<&'a str>,
     entry: Option<Value>,
     pub hop: Hop,
@@ -338,7 +374,8 @@ impl Exchange<'_> {
             response["content"]["size"] = json!(bytes.len());
             response["content"]["compression"] = json!(bytes.len() as i64 - encoded as i64);
         }
-        if let Some(har) = self.har.as_mut() {
+        if let Some((journal, index)) = self.har {
+            let mut har = journal.lock().unwrap();
             let mut entry = if self.trace.is_some() {
                 row.clone()
             } else {
@@ -353,10 +390,12 @@ impl Exchange<'_> {
             }
             if let Err(error) = har.add(entry) {
                 har.error = Some(error)
+            } else {
+                har.order.push(index);
             }
         }
-        if let Some(trace) = self.trace.as_mut()
-            && let Some(c) = trace.chunk.as_mut()
+        if let Some(trace) = self.trace
+            && let Some(c) = trace.lock().unwrap().chunk.as_mut()
         {
             row["_apiRequestRef"] = json!(self.reference);
             if let Some((bytes, _)) = body
@@ -427,6 +466,43 @@ impl Recording {
                 item[key]["headersSize"] = json!(-1);
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_exchanges_keep_start_order_even_when_cancelled() -> Result<()> {
+        let mut recorder = ApiTracing::default();
+        let id = recorder.start_har(HarOptions::default())?;
+        let url = Url::parse("https://example.test/first")?;
+        let later = url.join("/later")?;
+        let fields = HeaderMap::new();
+        let names = Spellings::new();
+        // Keep the first call and its exchange alive while recording
+        // the second. A cancelled transfer still has an archive slot.
+        {
+            let mut first = recorder.begin(url.as_str(), &Value::Null, None);
+            let _pending = first.exchange(&url, &Method::GET, &fields, &names, &[]);
+            let mut next = recorder.begin(later.as_str(), &Value::Null, None);
+            next.exchange(&later, &Method::GET, &fields, &names, &[])
+                .record(None, Some("second finished first"));
+        }
+        let har = recorder.stop_har(id)?;
+        let entries = &har.manifest["log"]["entries"];
+        assert_eq!(entries[0]["request"]["url"], url.as_str());
+        assert_eq!(
+            entries[0]["response"]["_failureText"],
+            "Request interrupted"
+        );
+        assert_eq!(entries[1]["request"]["url"], later.as_str());
+        assert_eq!(
+            entries[1]["response"]["_failureText"],
+            "second finished first"
+        );
         Ok(())
     }
 }

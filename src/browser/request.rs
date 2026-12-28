@@ -9,7 +9,7 @@ use cyberhand_computer_use::browser::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 // A new client stays on the endpoint that allocated it. Reopening
@@ -21,7 +21,7 @@ enum Client {
 
 struct Independent {
     client: Client,
-    tracing: Mutex<ApiTracing>,
+    tracing: RwLock<ApiTracing>,
 }
 
 // A slow fetch must leave the interpreter available to abort the
@@ -53,7 +53,7 @@ pub(super) struct Requests {
     // A browser name can be reopened and a context name can be reused.
     // Retain API traces only under the actual pair of native identities
     // and only for this controller's interpreter invocation.
-    shared: BTreeMap<(String, String), Arc<Mutex<ApiTracing>>>,
+    shared: BTreeMap<(String, String), Arc<RwLock<ApiTracing>>>,
     responses: BTreeMap<Uuid, (Option<Uuid>, ApiResponse)>,
 }
 
@@ -114,7 +114,7 @@ impl Requests {
             handle,
             Arc::new(Independent {
                 client,
-                tracing: Mutex::default(),
+                tracing: RwLock::default(),
             }),
         );
         Ok(json!(handle.to_string()))
@@ -299,12 +299,8 @@ impl Pool {
                             .context("expected request URL")?
                             .to_owned();
                         Ok(Box::pin(async move {
-                            // Only an active recorder needs exclusive use during
-                            // a request. Ordinary fetches share the HTTP pool.
-                            let guard = entry.tracing.lock().await;
-                            let mut active = guard.is_active().then_some(guard);
-                            let mut spare = ApiTracing::default();
-                            let tracing = active.as_deref_mut().unwrap_or(&mut spare);
+                            let guard = entry.tracing.read().await;
+                            let tracing = &*guard;
                             match &entry.client {
                                 Client::Local(c) => c.fetch_traced(&url, &opts, tracing).await,
                                 Client::Remote(c) => c.fetch_traced(&url, &opts, tracing).await,
@@ -317,7 +313,7 @@ impl Pool {
             let client = &entry.client;
             let opts = &p["options"];
             match action {
-                _ if p["apiTracing"] == true => entry.tracing.lock().await.command(p).await?,
+                _ if p["apiTracing"] == true => entry.tracing.write().await.command(p).await?,
                 "api-cookies" => json!(match client {
                     Client::Local(c) => c.cookies(opts)?,
                     Client::Remote(c) => c.cookies(opts).await?,
@@ -426,7 +422,7 @@ impl Pool {
                             .or(dirs.root.as_ref())
                             .map(ApiTracing::with_directory)
                             .unwrap_or_default();
-                        Arc::new(Mutex::new(trace))
+                        Arc::new(RwLock::new(trace))
                     })
                     .clone()
             } else {
@@ -434,7 +430,7 @@ impl Pool {
             }
         };
         if p["apiTracing"] == true {
-            let mut trace = trace.lock().await;
+            let mut trace = trace.write().await;
             let result = trace.command(p).await;
             if !trace.is_active()
                 && let Some(run) = self.2.borrow_mut().get_mut(&key)
@@ -467,8 +463,8 @@ impl Pool {
                         biased;
                         _=stop.wait_for(|v|*v)=>bail!("browser stopped by user"),
                         result=async {
-                            let mut trace=trace.lock().await;
-                            operation(&url,&opts,&mut trace).await
+                            let guard = trace.read().await;
+                            operation(&url, &opts, &guard).await
                         }=>result,
                     }
                 }))

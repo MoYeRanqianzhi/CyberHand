@@ -217,13 +217,13 @@ impl Channel {
                     // Allocate a shared journal only once a tracing
                     // command selected this request context. Ordinary
                     // page requests keep their own independent futures.
-                    let mut local = Default::default();
-                    let mut journal;
+                    let local = Default::default();
+                    let journal;
                     let trace = if let Some(t) = &tracing {
-                        journal = t.lock().await;
-                        &mut *journal
+                        journal = t.read().await;
+                        &*journal
                     } else {
-                        &mut local
+                        &local
                     };
                     let response = if let Some(client) = standalone {
                         client.fetch_traced(&url, &options, trace).await?
