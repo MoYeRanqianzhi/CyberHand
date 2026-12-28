@@ -1301,6 +1301,46 @@ mod tests {
             cursor.push(start.elapsed());
         }
         report("16 KiB draft caret", cursor);
+
+        // Model arguments search identifiers and display names. Include
+        // broad, narrow and empty results over the same public catalog.
+        // Exclude parsing the fixed local configuration and dropping
+        // the last panel from timing, just as for slash matching above.
+        let home = tempfile::tempdir().unwrap();
+        let models: Vec<_> = (0..2048)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("deployment-{i:04}"),
+                    "name": format!("Lab assistant {i:04}"),
+                })
+            })
+            .collect();
+        let catalog = serde_json::json!({"providers": {"local": {
+            "base_url": "http://127.0.0.1:9/v1", "models": models
+        }}});
+        std::fs::write(home.path().join("models.json"), catalog.to_string()).unwrap();
+        let mut profiles = Controls::default();
+        profiles.load(home.path()).unwrap();
+        assert_eq!(profiles.profile_ids().len(), 2048);
+        let mut catalog_queries = vec![];
+        for i in 0..=samples {
+            for query in [
+                "model 1",
+                "model 19",
+                "model 199",
+                "model 1999",
+                "model 19999",
+                "model lab",
+            ] {
+                let start = Instant::now();
+                panel.filter(Panel::query(&profiles, Task::Idle, black_box(query)));
+                black_box(&panel);
+                if i != 0 {
+                    catalog_queries.push(start.elapsed());
+                }
+            }
+        }
+        report("2048 models", catalog_queries);
     }
 
     #[test]
