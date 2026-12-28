@@ -1,10 +1,10 @@
 # 给 AI 一双手
 
-[![一束白光穿过玻璃光标，散成十色光标。给 AI 一双手。](release/cover-zh.jpg)](release/CyberHand-zh-1080p60.mp4?raw=true)
+![一束白光穿过玻璃光标，散成十色光标。给 AI 一双手。](release/cover-zh.jpg)
 
 CyberHand 的发布片，中文和英文各一版，85 秒，1080p60，立体声。
 
-[中文版](release/CyberHand-zh-1080p60.mp4?raw=true)　[English](release/CyberHand-en-1080p60.mp4?raw=true)　[中文封面](release/cover-zh.jpg)　[English cover](release/cover-en.jpg)
+[中文封面](release/cover-zh.jpg)　[English cover](release/cover-en.jpg)
 
 一枚普通光标自己动了起来，改写了眼前的标题，然后变成玻璃。全片讲的就是这枚光标，它是 AI 的手。
 

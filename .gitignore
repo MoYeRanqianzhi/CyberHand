@@ -5,5 +5,7 @@
 /.cache/
 /.venv/
 /node_modules/
+# Keep locally rendered MP4 files out of the production sources.
+/release/**/*.mp4
 /release/*-4k60.*
 __pycache__/
