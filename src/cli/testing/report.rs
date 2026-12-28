@@ -240,6 +240,86 @@ impl Paths {
             .filter(|p| *p != std::path::Component::CurDir)
             .collect())
     }
+    /// Keep failure context as ordinary artifact data. Markdown readers
+    /// must not interpret page content, stack text or test names as HTML,
+    /// links or new headings. Indented blocks also tolerate code fences.
+    pub fn error_context(
+        &self,
+        root: &Path,
+        group: &Group,
+        case: &Case,
+        errors: &[Value],
+        page: Option<&str>,
+    ) -> Result<Value> {
+        use std::fmt::Write as _;
+        fn block(doc: &mut String, text: &str) {
+            for line in text.split(['\r', '\n']) {
+                doc.push_str("    ");
+                doc.extend(line.chars().filter(|c| !c.is_control() || *c == '\t'));
+                doc.push('\n');
+            }
+            doc.push('\n');
+        }
+        let mut doc = String::from("# Test info\n\n");
+        let test = group.describe(case);
+        block(
+            &mut doc,
+            &format!(
+                "{}\n{}:{}:{}",
+                case.path().join(" > "),
+                group.relative,
+                test["line"],
+                test["column"]
+            ),
+        );
+        doc.push_str("# Error details\n\n");
+        for error in errors {
+            let mut issue = error;
+            while let Some(message) = issue["message"].as_str() {
+                block(&mut doc, message);
+                if let Some(snapshot) = issue["errorContext"].as_str() {
+                    block(&mut doc, snapshot)
+                }
+                let Some(cause) = issue.get("cause") else {
+                    break;
+                };
+                issue = cause;
+            }
+        }
+        if let Some(page) = page.filter(|s| !s.is_empty()) {
+            doc.push_str("# Page snapshot\n\n");
+            block(&mut doc, page);
+        }
+        // Stack frames are user-controlled. Resolve only into the exact
+        // bytes linked for this worker, never a filename from an error.
+        if let Some((source, line)) = errors.iter().rev().find_map(|error| {
+            let loc = &error["location"];
+            let file = loc["file"].as_str()?;
+            let source = group.code.sources.iter().find(|s| s.file == file)?;
+            let line = usize::try_from(loc["line"].as_u64()?).ok()?;
+            (line > 0 && line <= source.text.lines().count()).then_some((source, line))
+        }) {
+            doc.push_str("# Test source\n\n");
+            let name = Path::new(&source.file).strip_prefix(root)?;
+            block(&mut doc, &format!("{}:{line}", name.display()));
+            let mut excerpt = String::new();
+            for (i, row) in source
+                .text
+                .lines()
+                .enumerate()
+                .skip(line.saturating_sub(5))
+                .take(9)
+            {
+                let marker = if i + 1 == line { ">" } else { " " };
+                let text = &row[..row.floor_char_boundary(1024.min(row.len()))];
+                writeln!(excerpt, "{marker} {:4} | {text}", i + 1)?;
+            }
+            block(&mut doc, &excerpt);
+        }
+        let path = publish(root, &self.output.join("error-context.md"), doc.as_bytes())?;
+        Ok(json!({"name":"error-context","contentType":"text/markdown","path":path}))
+    }
+
     pub fn handle(&self, root: &Path, p: &Value) -> Result<Value> {
         if p["event"] == "snapshotPath" {
             return Ok(json!(root.join(self.snapshot_path(&components(p)?, p)?)));

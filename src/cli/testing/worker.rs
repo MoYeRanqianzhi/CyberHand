@@ -194,6 +194,30 @@ impl Worker<'_> {
                 self.group.code.map_error(error);
             }
         }
+        let snapshot = row.as_object_mut().unwrap().remove("_pageSnapshot");
+        if let Some(errors) = row["errors"].as_array().filter(|items| !items.is_empty()) {
+            let case = &self.cases[self.rows.len()];
+            match active.paths.error_context(
+                &self.run.options.root,
+                self.group,
+                case,
+                errors,
+                snapshot.as_ref().and_then(Value::as_str),
+            ) {
+                Ok(attachment) => {
+                    if row.get("attachments").is_none() {
+                        row["attachments"] = json!([]);
+                    }
+                    row["attachments"]
+                        .as_array_mut()
+                        .context("invalid test attachments")?
+                        .push(attachment);
+                }
+                // An occupied or unwritable output path cannot replace
+                // the original failure or change its retry eligibility.
+                Err(error) => row["errorContextFailure"] = json!(error.to_string()),
+            }
+        }
         if let Some(ui) = &self.run.options.ui {
             ui.artifacts(&self.cases[self.rows.len()].key, &active.paths.output, &row);
         }

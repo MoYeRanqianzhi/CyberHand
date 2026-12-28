@@ -124,6 +124,7 @@ impl Log {
                             Some("image/jpeg") => "jpg",
                             Some("video/webm") => "webm",
                             Some("text/plain") => "txt",
+                            Some("text/markdown") => "md",
                             _ => "dat",
                         };
                         format!("resources/{}.{ext}", Uuid::new_v4().simple())

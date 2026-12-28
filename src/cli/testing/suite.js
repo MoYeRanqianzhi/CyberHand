@@ -304,6 +304,17 @@ function __chSuite(api,browserDefaults) {
             }
             for(const suite of entered.reverse())await hooks(suite,"afterEach",true)
             try{api.expect._finish(true)}catch(e){info._record(e)}
+            // Prefer the receiver at the time of a failed assertion.
+            // Otherwise ask the existing page for a bounded fallback
+            // before teardown. Never start a fixture just for a report.
+            let pageSnapshot
+            if(info.errors.length && !info.errors.some(e=>e.errorContext)){
+                try{
+                    const page=await scope.page()
+                    if(page && !page.isClosed())
+                        pageSnapshot=(await page.ariaSnapshot({timeout:300,_expect:true})).slice(0,8192)
+                }catch{}
+            }
             await scope.close()
             const unexpected=()=>info.status!=="skipped" && info.status!==info.expectedStatus
             const next=selected[index+1]
@@ -316,7 +327,7 @@ function __chSuite(api,browserDefaults) {
             info._elapsed()
             const {status,expectedStatus,errors,steps,attachments,annotations}=info
             current=undefined
-            signal({event:"end",status,expectedStatus,errors:reportErrors(errors),steps,attachments,annotations})
+            signal({event:"end",status,expectedStatus,errors:reportErrors(errors),steps,attachments,annotations,_pageSnapshot:pageSnapshot})
             if(unexpected())break
         }
         return null

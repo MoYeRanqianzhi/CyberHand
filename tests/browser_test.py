@@ -792,7 +792,9 @@ test('retry',({},info)=>{if(!info.retry)throw Error('once')})
         data=run("preserve")
         assert data["expected"]==4 and data["flaky"]==2,data
         with ZipFile(data["reports"]["blob"]) as archive:
-            bodies=[archive.read(f) for f in archive.namelist() if f.startswith("resources/")]
+            bodies=[archive.read(f) for f in archive.namelist() if f.endswith(".txt")]
+            contexts=[archive.read(f) for f in archive.namelist() if f.endswith(".md")]
+            assert len(contexts)==4 and all(b"# Error details" in text for text in contexts)
             assert len(bodies)==8 and b"retry-0" in bodies and b"good-0" in bodies,bodies
         for test_case in data["tests"]:
             for attempt in test_case["results"]:
@@ -1225,7 +1227,24 @@ test('immediate',async({page},info)=>{
         assert failures[2]["cause"]["message"]=="inner" and "cause" not in failures[2]["cause"]
         loc=failures[2]["location"]
         assert Path(loc["file"]).name=="detail.ts" and loc["line"]==3,loc
+        context=next(item for item in row["attachments"] if item["name"]=="error-context")
+        assert context["contentType"]=="text/markdown"
+        text=Path(context["path"]).read_text(encoding="utf-8")
+        assert "first value" in text and "replacement" not in text and "omitted" not in text,text
+        assert "detail.ts:3" in text and "const outer" in text and "inner" in text,text
+        assert "_pageSnapshot" not in row
+    with ZipFile(result["reports"]["blob"]) as archive:
+        assert any(b"# Error details" in archive.read(name) for name in archive.namelist()
+                   if name.startswith("resources/"))
     print("Immediate soft errors, receiver snapshots and mapped error causes passed for",list(presets))
+    write("context/playwright.config.json",json.dumps({"use":{"preset":next(iter(presets))}}))
+    write("context/manual.spec.ts","""test('failed',async({page})=>{
+    await page.setContent('<h1>content for diagnostics</h1>')
+    throw Error('a failure')
+})""")
+    other=run("context",fail=True)["tests"][0]["results"][0]
+    assert "content for diagnostics" in Path(other["attachments"][0]["path"]).read_text(encoding="utf-8")
+    print("Failure attachments, scoped source excerpts and page fallback passed.")
 
     if "chromium" in presets:
         def browser(*args):
