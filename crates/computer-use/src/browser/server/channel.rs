@@ -45,6 +45,7 @@ pub(super) struct Channel {
     pub(super) streams: super::artifact::Streams,
     pub(super) archives: super::artifact::Archives,
     pub(super) movies: HashMap<String, crate::browser::RecordedVideo>,
+    pub(super) frames: super::screencast::Frames,
     pub(super) recordings: super::recording::Store,
     pub(super) uploads: HashMap<String, super::upload::Upload>,
     pub(super) traffic: network::Traffic,
@@ -93,6 +94,7 @@ impl Channel {
             streams: Default::default(),
             archives: Default::default(),
             movies: Default::default(),
+            frames: Default::default(),
             recordings: Default::default(),
             uploads: HashMap::new(),
             traffic: network::Traffic::default(),
@@ -204,6 +206,7 @@ impl Channel {
             self.events().await?;
             self.bindings().await?;
             self.routes().await?;
+            self.frame_events()?;
             self.flush(stream).await?;
             if self.closing {
                 return Ok(());
@@ -215,7 +218,7 @@ impl Channel {
                     self.revoke(&visible.borrow_and_update());
                 },
                 _=wire.wait(|s|(s.journal.advanced(cursor) || s.calls.waiting(self.run) ||
-                    s.targets.iter().any(|t|t.routes.waiting(self.run))).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
+                    s.targets.iter().any(|t|t.routes.waiting(self.run)||t.frame_waiting(self.run))).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
                 Some(done)=pending.next(),if !pending.is_empty()=>{
                     self.finish_command(done,&mut active).await?;
                 },
@@ -352,6 +355,7 @@ impl Channel {
         self.socket_rules.remove(guid);
         if let Some(object) = self.objects.remove(guid) {
             match object.kind {
+                "Page" => self.frames.forget(guid),
                 "WritableStream" => {
                     self.uploads.remove(guid);
                 }
@@ -526,15 +530,7 @@ impl Channel {
             && let Some(movie) = self.browser.recorded_video(&scope.tab)
         {
             let parent = self.objects[&ctx].parent.clone();
-            let key = self.create(
-                &parent,
-                "Artifact",
-                &scope,
-                json!({"absolutePath":""}),
-                Value::Null,
-            );
-            self.movies.insert(key.clone(), movie);
-            init["video"] = reference(&key);
+            init["video"] = self.publish_movie(&parent, &scope, movie, false);
         }
         if viewport["width"].is_number() {
             init["viewportSize"] = json!({"width":viewport["width"],"height":viewport["height"]})
@@ -686,6 +682,13 @@ impl Channel {
                 Value::Null
             }
             ("Frame", "expect") => return super::expect::prepare(self, &object, params),
+            ("Page", "screencastStart" | "screencastStop") => {
+                return self.cast(&object, method == "screencastStart", params);
+            }
+            ("Page", "screencastFrameAck") => {
+                self.acknowledge(guid, params)?;
+                json!({})
+            }
             ("Playwright", "newRequest") => self.new_request(guid, params)?,
             ("APIRequestContext", _) => return self.api_command(guid, &object, method, params),
             ("Artifact", _) => return self.artifact_command(guid, &object, method),
@@ -831,13 +834,34 @@ impl Channel {
             self.recordings.retire_api(&object.parent);
         }
         let mut result = match outcome {
-            Outcome::Stream(file) => return self.publish_stream(guid, scope, file),
+            Outcome::Stream(file) => {
+                let value = self.publish_stream(guid, scope, file)?;
+                // The official screencast API owns a single save and
+                // drops its artifact after this stream. A context video
+                // or a general-purpose reader can be reopened later.
+                if method == "saveAsStream" && object.data["explicit"] == true {
+                    let stream = text(&value["stream"], "guid")?;
+                    self.objects.get_mut(stream).unwrap().data = json!({"singleSave":true});
+                }
+                return Ok(value);
+            }
             Outcome::Archive(data) => return self.publish_archive(guid, scope, data),
+            Outcome::Movie(movie) => {
+                let parent = self.objects[&object.parent].parent.clone();
+                return Ok(json!({"artifact":self.publish_movie(&parent,scope,movie,true)}));
+            }
             Outcome::Value(result) => result,
             Outcome::Fetched(response) => return self.requests.publish(guid, *response),
         };
         if object.kind == "Tracing" {
             return Ok(result);
+        }
+        if object.kind == "Stream"
+            && method == "read"
+            && result["binary"] == ""
+            && object.data["singleSave"] == true
+        {
+            self.objects.get_mut(guid).unwrap().data["complete"] = json!(true);
         }
         if object.kind == "Artifact" {
             if method == "delete" {
@@ -847,6 +871,7 @@ impl Channel {
         }
         Ok(match method {
             "expect" if object.kind == "Frame" => Value::Null,
+            "screencastShowOverlay" => json!({"id":result}),
             "write" | "close" if object.kind == "WritableStream" => Value::Null,
             "read" if object.kind == "Stream" => result,
             "goto" | "reload" | "goBack" | "goForward" | "response" => {
@@ -942,6 +967,7 @@ impl Channel {
 
 pub(super) enum Outcome {
     Value(Value),
+    Movie(crate::browser::RecordedVideo),
     Archive(Vec<u8>),
     Stream(std::fs::File),
     Fetched(Box<api::Fetched>),

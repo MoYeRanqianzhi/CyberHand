@@ -64,6 +64,10 @@ enum Event {
     Finish(u64),
 }
 pub(super) struct Video {
+    // The transition guard is tied to this generation. A cancelled
+    // start or stop cannot take a replacement recording on the same tab.
+    id: Uuid,
+    changing: bool,
     owner: Option<Uuid>,
     config: Config,
     start: Instant,
@@ -74,20 +78,17 @@ pub(super) struct Video {
     dropped: u64,
     encoder: Option<(SyncSender<Event>, oneshot::Receiver<Result<Encoded>>)>,
     stream: Option<Stream>,
+    // Explicit channel recordings are delivered through an Artifact
+    // even if the client started reading it before the page closed.
+    output: Option<context::Writer>,
 }
 
 // The callback has its own single-frame mailbox. A slow script never
 // delays network interception or accumulates stale images.
 struct Stream {
-    id: Uuid,
     latest: Option<Value>,
     busy: bool,
     viewport: [u64; 2],
-}
-
-pub(super) struct Decorations {
-    owner: Option<Uuid>,
-    style: Value,
 }
 
 impl Config {
@@ -171,7 +172,6 @@ impl Video {
     }
     fn new(config: Config, owner: Option<Uuid>, p: &Value, viewport: &Value) -> Result<Self> {
         let stream = (p["onFrame"] == true).then(|| Stream {
-            id: Uuid::new_v4(),
             latest: None,
             busy: false,
             viewport: [
@@ -185,9 +185,12 @@ impl Video {
         );
         let encode = stream.is_none() || p["framesOnly"] != true;
         Ok(Self {
+            id: Uuid::new_v4(),
+            changing: false,
             owner,
             stream,
             encoder: encode.then(|| Self::encoder(config)).transpose()?,
+            output: None,
             start: Instant::now(),
             last: None,
             deferred: None,
@@ -224,7 +227,7 @@ impl Video {
                         * 1000.
                 });
             s.latest = Some(
-                json!({"handler":s.id.to_string(),"base64":image,"timestamp":stamp,
+                json!({"handler":self.id.to_string(),"base64":image,"timestamp":stamp,
                 "viewportWidth":meta["deviceWidth"].as_f64().unwrap_or(s.viewport[0] as f64).round() as u64,
                 "viewportHeight":meta["deviceHeight"].as_f64().unwrap_or(s.viewport[1] as f64).round() as u64}),
             );
@@ -273,15 +276,35 @@ impl Video {
         .await?;
         let mut value = done.await.context("video encoder exited unexpectedly")??;
         value.metadata["droppedFrames"] = json!(self.dropped);
+        if let Some(writer) = self.output {
+            writer.finish(value).await?;
+            return Ok(None);
+        }
         Ok(Some(value))
     }
 }
 
 impl Target {
+    pub fn finish_cast(&mut self) {
+        if self.video.as_ref().is_some_and(|v| v.output.is_some())
+            && let Some(video) = self.video.take()
+        {
+            // A renderer can close its own window. Finalize using the
+            // last accepted frame without retaining a detached target.
+            tokio::spawn(async move {
+                let _ = video.finish(None).await;
+            });
+        }
+    }
+
+    pub fn owns_cast(&self, run: Uuid) -> bool {
+        self.video.as_ref().is_some_and(|v| v.owner == Some(run))
+    }
+
     pub fn frame_waiting(&self, run: Uuid) -> bool {
         self.video
             .as_ref()
-            .filter(|v| v.owner == Some(run))
+            .filter(|v| !v.changing && v.owner == Some(run))
             .and_then(|v| v.stream.as_ref())
             .is_some_and(|s| !s.busy && s.latest.is_some())
     }
@@ -289,18 +312,19 @@ impl Target {
         if !self.frame_waiting(run) {
             return None;
         }
-        let s = self.video.as_mut()?.stream.as_mut()?;
+        let video = self.video.as_mut()?;
+        let s = video.stream.as_mut()?;
         let mut data = s.latest.take()?;
         data["tab"] = json!(self.info.id);
         s.busy = true;
-        Some((s.id, data))
+        Some((video.id, data))
     }
     pub fn frame_done(&mut self, id: Uuid) {
         if let Some(s) = self
             .video
             .as_mut()
+            .filter(|v| v.id == id)
             .and_then(|v| v.stream.as_mut())
-            .filter(|s| s.id == id)
         {
             s.busy = false
         }
@@ -318,9 +342,7 @@ impl Target {
                 effects.push((self.session.clone(), "Page.stopScreencast", json!({})));
             }
         }
-        if self.decorations.as_ref().is_some_and(|d| release(d.owner)) {
-            self.decorations = None
-        }
+        self.decorations.retain(|owner, _| !release(*owner));
         self.overlay_worlds.retain(|id,world|{
             if !release(Some(*id)){return true}
             effects.push((self.session.clone(),"Runtime.callFunctionOn",json!({
@@ -332,91 +354,123 @@ impl Target {
     }
 }
 
-// If the command is cancelled between installation and acknowledgement,
-// retire the exact screencast it installed, even if Chrome replies later.
-struct Starting<'a> {
+// A cancelled transition retires only its own native stream. An
+// automatic context recording can continue using the same source.
+struct Transition<'a> {
     wire: &'a Wire,
     session: &'a str,
+    id: Uuid,
     armed: bool,
 }
-impl Drop for Starting<'_> {
+impl Drop for Transition<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            let shared = self.wire.state(|s| {
-                if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
+        if self.armed
+            && self.wire.state(|s| {
+                if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session)
+                    && t.video.as_ref().is_some_and(|v| v.id == self.id)
+                {
                     t.video = None;
-                    return t.auto_video;
+                    return !t.auto_video;
                 }
                 false
-            });
-            if !shared {
-                self.wire
-                    .release(self.session, "Page.stopScreencast", json!({}))
-            }
+            })
+        {
+            self.wire
+                .release(self.session, "Page.stopScreencast", json!({}))
         }
     }
 }
 
 impl Page<'_> {
+    pub(super) async fn channel_cast(&self, p: &Value) -> Result<Option<RecordedVideo>> {
+        let writer = if p["record"] == true {
+            Some(context::Writer::private(p["format"] == "mp4").await?)
+        } else {
+            None
+        };
+        let movie = writer.as_ref().map(|writer| writer.0.clone());
+        self.video_start(p, writer).await?;
+        Ok(movie)
+    }
+
+    async fn video_start(&self, p: &Value, writer: Option<context::Writer>) -> Result<Value> {
+        ensure!(
+            self.attached(|t| t.video.is_none())?,
+            "this tab is already recording video"
+        );
+        let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+        let config = Config::parse(
+            p,
+            &metrics["cssLayoutViewport"],
+            self.browser.extension.is_some(),
+        )?;
+        let mut video = Video::new(config, self.run, p, &metrics["cssLayoutViewport"])?;
+        let id = video.id;
+        video.changing = true;
+        video.output = writer;
+        let handler = video.stream.as_ref().map(|_| id.to_string());
+        let quality = p["quality"].as_u64().unwrap_or(88);
+        ensure!(quality <= 100, "JPEG quality must be between 0 and 100");
+        self.browser.wire.state(|s| -> Result<()> {
+            let t = s
+                .targets
+                .iter_mut()
+                .find(|t| t.session == self.session)
+                .context("tab closed")?;
+            ensure!(t.video.is_none(), "another recording started");
+            t.video = Some(video);
+            Ok(())
+        })?;
+        let mut installing = Transition {
+            id,
+            wire: &self.browser.wire,
+            session: &self.session,
+            armed: true,
+        };
+        if !self.attached(|t| t.auto_video)? {
+            self.call("Page.startScreencast",json!({"format":"jpeg","quality":quality,"maxWidth":config.width,"maxHeight":config.height,"everyNthFrame":1})).await?;
+        }
+        // A blank compositor frame can precede WebKit's first
+        // document paint on Windows. An explicit capture waits
+        // for that paint even if a placeholder arrived already.
+        if (cfg!(windows) && self.browser.engine() == super::Engine::WebKit)
+            || self.attached(|t| t.video.as_ref().is_some_and(|v| v.last.is_none()))?
+        {
+            let image = self
+                .call(
+                    "Page.captureScreenshot",
+                    json!({"format":"jpeg","quality":quality}),
+                )
+                .await?;
+            self.browser.wire.state(|s| {
+                if let Some(t) = s.targets.iter_mut().find(|t| {
+                    t.session == self.session && t.video.as_ref().is_some_and(|v| v.id == id)
+                }) {
+                    t.screencast(&image)
+                }
+            });
+        }
+        self.browser.wire.state(|s| -> Result<()> {
+            let v = s
+                .targets
+                .iter_mut()
+                .find(|t| t.session == self.session)
+                .and_then(|t| t.video.as_mut())
+                .filter(|v| v.id == id)
+                .context("screencast closed during setup")?;
+            v.changing = false;
+            Ok(())
+        })?;
+        installing.armed = false;
+        Ok(
+            json!({"width":config.width,"height":config.height,"fps":config.fps,"mime":config.mime(),"handler":handler}),
+        )
+    }
+
     pub(super) async fn video(&self, p: &Value) -> Result<Value> {
         ensure!(self.frame.is_none(), "record a whole tab");
         match text(p, "action")? {
-            "video-start" => {
-                ensure!(
-                    self.attached(|t| t.video.is_none())?,
-                    "this tab is already recording video"
-                );
-                let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
-                let config = Config::parse(
-                    p,
-                    &metrics["cssLayoutViewport"],
-                    self.browser.extension.is_some(),
-                )?;
-                let video = Video::new(config, self.run, p, &metrics["cssLayoutViewport"])?;
-                let handler = video.stream.as_ref().map(|s| s.id.to_string());
-                let quality = p["quality"].as_u64().unwrap_or(88);
-                ensure!(quality <= 100, "JPEG quality must be between 0 and 100");
-                self.browser.wire.state(|s| -> Result<()> {
-                    let t = s
-                        .targets
-                        .iter_mut()
-                        .find(|t| t.session == self.session)
-                        .context("tab closed")?;
-                    ensure!(t.video.is_none(), "another recording started");
-                    t.video = Some(video);
-                    Ok(())
-                })?;
-                let mut installing = Starting {
-                    wire: &self.browser.wire,
-                    session: &self.session,
-                    armed: true,
-                };
-                if !self.attached(|t| t.auto_video)? {
-                    self.call("Page.startScreencast",json!({"format":"jpeg","quality":quality,"maxWidth":config.width,"maxHeight":config.height,"everyNthFrame":1})).await?;
-                }
-                // A blank compositor frame can precede WebKit's first
-                // document paint on Windows. An explicit capture waits
-                // for that paint even if a placeholder arrived already.
-                if (cfg!(windows) && self.browser.engine() == super::Engine::WebKit)
-                    || self.attached(|t| t.video.as_ref().is_some_and(|v| v.last.is_none()))?
-                {
-                    let image = self
-                        .call(
-                            "Page.captureScreenshot",
-                            json!({"format":"jpeg","quality":quality}),
-                        )
-                        .await?;
-                    self.browser.wire.state(|s| {
-                        if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
-                            t.screencast(&image)
-                        }
-                    });
-                }
-                installing.armed = false;
-                Ok(
-                    json!({"width":config.width,"height":config.height,"fps":config.fps,"mime":config.mime(),"handler":handler}),
-                )
-            }
+            "video-start" => self.video_start(p, None).await,
             "video-drain" => {
                 let run = self.run.context("frame callbacks require a script")?;
                 Ok(self.browser.wire.state(|s| {
@@ -431,11 +485,20 @@ impl Page<'_> {
                 }))
             }
             "video-stop" => {
-                ensure!(
-                    self.attached(|t| t.video.as_ref().is_some_and(|v| v.owner == self.run))?,
-                    "no recording owned by this caller on this tab"
-                );
-                let mut cleanup = Starting {
+                let id = self.browser.wire.state(|s| -> Result<Uuid> {
+                    let v = s
+                        .targets
+                        .iter_mut()
+                        .find(|t| t.session == self.session)
+                        .and_then(|t| t.video.as_mut())
+                        .filter(|v| v.owner == self.run)
+                        .context("no recording owned by this caller on this tab")?;
+                    ensure!(!v.changing, "screencast is already starting or stopping");
+                    v.changing = true;
+                    Ok(v.id)
+                })?;
+                let mut cleanup = Transition {
+                    id,
                     wire: &self.browser.wire,
                     session: &self.session,
                     armed: true,
@@ -459,7 +522,15 @@ impl Page<'_> {
                         .filter(|s| s.len() <= 12 << 20)
                         .map(str::to_owned);
                 }
-                if !self.attached(|t| t.auto_video)? {
+                let shared = self
+                    .attached(|t| {
+                        t.video
+                            .as_ref()
+                            .filter(|v| v.id == id)
+                            .map(|_| t.auto_video)
+                    })?
+                    .context("recording stopped")?;
+                if !shared {
                     self.call("Page.stopScreencast", json!({})).await?;
                 }
                 let video = self
@@ -469,7 +540,7 @@ impl Page<'_> {
                         s.targets
                             .iter_mut()
                             .find(|t| t.session == self.session)
-                            .and_then(|t| t.video.take())
+                            .and_then(|t| t.video.take_if(|v| v.id == id))
                     })
                     .context("recording stopped")?;
                 cleanup.armed = false;
@@ -482,6 +553,12 @@ impl Page<'_> {
             "video-show-actions" | "video-hide-actions" => {
                 let show = p["action"] == "video-show-actions";
                 if show {
+                    if let Some(size) = p.get("fontSize") {
+                        ensure!(
+                            size.as_u64().is_some_and(|v| (1..=512).contains(&v)),
+                            "expected action font size between 1 and 512"
+                        );
+                    }
                     ensure!(
                         matches!(p["cursor"].as_str(), None | Some("pointer" | "none")),
                         "expected pointer or none"
@@ -506,16 +583,20 @@ impl Page<'_> {
                         "invalid action duration"
                     );
                 }
-                let style = json!({"style":p["style"],"cursor":p["cursor"],"duration":p["duration"],"position":p["position"]});
+                let style = json!({"style":p["style"],"cursor":p["cursor"],"duration":p["duration"],"position":p["position"],"fontSize":p["fontSize"]});
                 ensure!(style.to_string().len() <= 8192, "action style too long");
-                self.browser.wire.state(|s| {
+                self.browser.wire.state(|s| -> Result<()> {
                     if let Some(t) = s.targets.iter_mut().find(|t| t.session == self.session) {
-                        t.decorations = show.then_some(Decorations {
-                            owner: self.run,
-                            style,
-                        });
+                        // A temporary preference shadows the host style
+                        // for that run without mutating the shared default.
+                        if show {
+                            t.decorations.insert(self.run, style);
+                        } else {
+                            t.decorations.remove(&self.run);
+                        }
                     }
-                });
+                    Ok(())
+                })?;
                 if !show {
                     self.paint(json!({"kind":"hide"})).await?
                 }
@@ -579,10 +660,17 @@ impl Page<'_> {
     ) -> Result<bool> {
         let options = self.browser.wire.state(|s| {
             let t = s.find(&self.top)?;
-            let style = t.decorations.as_ref().map(|d| d.style.clone());
+            let style = t
+                .decorations
+                .get(&self.run)
+                .or_else(|| t.decorations.get(&None))
+                .cloned();
             let cursor = point.is_some()
                 && (style.as_ref().is_some_and(|v| v["cursor"] != "none")
-                    || style.is_none() && t.video.as_ref().is_some_and(|v| v.config.cursor));
+                    || style.is_none()
+                        && t.video.as_ref().is_some_and(|v| {
+                            v.config.cursor && (v.owner.is_none() || v.owner == self.run)
+                        }));
             if style.is_none() && !cursor {
                 return None;
             }

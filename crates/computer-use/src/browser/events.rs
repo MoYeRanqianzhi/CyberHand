@@ -51,7 +51,7 @@ pub(super) struct Target {
     pub settings: super::settings::Settings,
     pub video: Option<super::video::Video>,
     pub auto_video: bool,
-    pub decorations: Option<super::video::Decorations>,
+    pub decorations: HashMap<Option<Uuid>, Value>,
     pub overlay_worlds: HashMap<Uuid, i64>,
     // A navigation may overtake installation in a cold renderer even
     // when the protocol messages were written in the correct order.
@@ -245,7 +245,7 @@ impl State {
                     settings: Default::default(),
                     video: None,
                     auto_video: false,
-                    decorations: None,
+                    decorations: HashMap::new(),
                     overlay_worlds: HashMap::new(),
                     initializing: 0,
                     initialization_error: None,
@@ -344,7 +344,13 @@ impl State {
                 {
                     self.recordings.finish(&target.info.id);
                 }
-                self.targets.retain(|t| !retired.contains(&t.session));
+                self.targets.retain_mut(|t| {
+                    if retired.contains(&t.session) {
+                        t.finish_cast();
+                        return false;
+                    }
+                    true
+                });
                 for sid in &retired {
                     self.calls.destroyed(sid, None);
                 }

@@ -238,6 +238,7 @@ impl Budget {
                         || v.starts_with("handle-")
                         || v.starts_with("cdp-")
                         || v.starts_with("tracing-")
+                        || v.starts_with("video-")
                 }) || args["apiTracing"] == true
                     || args["_handles"] == true
                     || args["_callbacks"] == true
@@ -264,13 +265,6 @@ impl Budget {
                                 | "coverage-stop"
                                 | "har-start"
                                 | "har-stop"
-                                | "video-start"
-                                | "video-stop"
-                                | "video-show-actions"
-                                | "video-overlay"
-                                | "video-remove-overlay"
-                                | "video-overlays"
-                                | "video-chapter"
                                 | "resume-operation"
                                 | "abandon-operation"
                         )

@@ -434,6 +434,11 @@ impl Launch {
                     "--user-data-dir={}",
                     dir.to_str().context("browser profile must be UTF-8")?
                 ));
+                // Windows WebKit's inspector samples the software backing
+                // store. A fixed header can move the whole view onto a
+                // composited surface, silently freezing its frame stream.
+                #[cfg(windows)]
+                cmd.arg("--disable-accelerated-compositing");
                 if !self.headed {
                     cmd.arg("--headless");
                 }

@@ -418,6 +418,31 @@ async function sharedRoutes(first){
         const next=await connect()
         const sibling=next.contexts()[0].pages().find(p=>p.url()===page.url())
         assert(sibling)
+        // Exposing a tab grants neither another connection's
+        // recording handle nor its action captions and overlays.
+        const overlays=()=>sibling.evaluate(()=>document.querySelectorAll('html>div[aria-hidden]').length)
+        const baseline=await overlays()
+        await page.screencast.showOverlay('<strong>first</strong>')
+        const other=await sibling.screencast.showOverlay('<strong>second</strong>')
+        assert.equal(await overlays(),baseline+2)
+        await other.dispose()
+        assert.equal(await overlays(),baseline+1)
+        await page.screencast.showActions({cursor:'none',duration:10000})
+        await sibling.screencast.hideActions()
+        await page.evaluate(()=>document.body.innerHTML='<button>Test</button>')
+        await page.getByRole('button').click()
+        assert.equal(await overlays(),baseline+2)
+        await page.screencast.hideActions()
+        let observed=0
+        await page.screencast.start({onFrame:()=>observed++})
+        await sibling.screencast.stop()
+        await assert.rejects(sibling.screencast.start({onFrame:()=>{}}),/already recording/)
+        const previous=observed
+        for(const color of ['red','green','blue']){
+            await sibling.evaluate(color=>document.body.style.background=color,color)
+            await sibling.waitForTimeout(150)
+        }
+        assert(observed>previous)
         // Publishing a page does not publish another controller's
         // trace. Only its original owner can export or stop it.
         await page.context().tracing.start()
@@ -446,6 +471,9 @@ async function sharedRoutes(first){
         assert.deepEqual(start,['left','right:first'])
         await first.close()
         assert.equal(await sibling.evaluate(()=>window.leftClosed),1001)
+        assert.equal(await overlays(),baseline)
+        const replacement=await sibling.screencast.start({onFrame:()=>{}})
+        await replacement.dispose()
         assert.equal(await sibling.evaluate(()=>new Promise(resolve=>{
             rightSocket.onmessage=event=>{rightSocket.close();resolve(event.data)}
             rightSocket.send('again')
@@ -776,6 +804,73 @@ async function videos(first,second){
     assert(a.equals(await fs.readFile(file('early.webm'))))
 }
 
+async function screencasts(first){
+    const fs=require('node:fs/promises')
+    const path=require('node:path')
+    const file=name=>path.join(process.env.CH_PEER_DIR,name)
+    const context=await first.newContext({viewport:{width:640,height:480}})
+    const page=await context.newPage()
+    await page.setContent('<title>live</title><button>Paint</button>')
+    const cast=page.screencast
+    const frames=[]
+    let active=0,max=0
+    const overlay=await cast.showOverlay('<b>Note</b>')
+    await cast.hideOverlays()
+    await cast.showOverlays()
+    await overlay.dispose()
+    await cast.showChapter('Demo',{duration:45,description:'Screencast'})
+    const labels=await cast.showActions({duration:300,position:'top',fontSize:21,cursor:'none'})
+    const capture=await cast.start({path:file('live.webm'),size:{width:320,height:240},fps:15,
+        onFrame:async frame=>{
+            max=Math.max(++active,max)
+            frames.push([frame.data[0],frame.data[1],frame.viewportWidth,frame.viewportHeight,frame.timestamp])
+            // An outstanding ack must not block a nested action.
+            if(frames.length===1)assert.equal(await page.title(),'live')
+            await page.waitForTimeout(45)
+            --active
+        }})
+    await page.locator('button').click()
+    for(const color of ['red','green','blue']){
+        await page.evaluate(color=>document.body.style.background=color,color)
+        await page.waitForTimeout(180)
+    }
+    await capture.dispose()
+    await labels.dispose()
+    assert.equal(max,1)
+    assert(frames.length>=2,JSON.stringify(frames))
+    assert(frames.every(([a,b,w,h,ts])=>a===255 && b===216 && w===640 && h===480 && ts>0),JSON.stringify(frames))
+    const bytes=await fs.readFile(file('live.webm'))
+    assert.equal(bytes.readUInt32BE(),0x1a45dfa3)
+    let seen=0
+    const again=await cast.start({onFrame:()=>seen++})
+    await page.evaluate(()=>document.body.style.background='purple')
+    await page.waitForTimeout(260)
+    await again.dispose()
+    assert(seen>0)
+    if(mode!=='official'){
+        const mp4=await cast.start({path:file('live.mp4'),size:{width:320,height:240},fps:12})
+        await page.evaluate(()=>document.body.style.background='blue')
+        await page.waitForTimeout(180)
+        await mp4.dispose()
+        const movie=await fs.readFile(file('live.mp4'))
+        assert.equal(movie.subarray(4,8).toString(),'ftyp')
+        if(engine==='chromium'){
+            const decoded=await page.evaluate(async data=>{
+                const video=document.createElement('video')
+                video.muted=true
+                video.src='data:video/mp4;base64,'+data
+                await new Promise((yes,no)=>{
+                    video.onloadeddata=yes
+                    video.onerror=()=>no(new Error(video.error.message))
+                })
+                return [video.videoWidth,video.videoHeight]
+            },movie.toString('base64'))
+            assert.deepEqual(decoded,[320,240])
+        }
+    }
+    await context.close()
+}
+
 async function recordings(first,second){
     const fs=require('node:fs/promises')
     const path=require('node:path')
@@ -861,6 +956,7 @@ async function test(){
         else {
             await recordings(first,second)
             await videos(first,second)
+            await screencasts(first)
         }
         await first.close()
         await second.close()

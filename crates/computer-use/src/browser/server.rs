@@ -13,6 +13,7 @@ mod operations;
 mod recording;
 mod reuse;
 mod route;
+mod screencast;
 mod selector;
 pub(super) mod serialized;
 mod socket;

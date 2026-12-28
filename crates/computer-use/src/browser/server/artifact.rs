@@ -155,7 +155,17 @@ impl Channel {
         p: &Value,
     ) -> Result<Command> {
         if method == "close" {
+            let completed = self
+                .objects
+                .get(guid)
+                .filter(|o| o.data["complete"] == true)
+                .map(|o| o.parent.clone());
             self.dispose(guid);
+            if let Some(parent) = completed
+                && !self.objects.values().any(|o| o.parent == parent)
+            {
+                self.dispose(&parent);
+            }
             return Ok(Command::Reply(json!({})));
         }
         ensure!(method == "read", "unsupported stream operation");

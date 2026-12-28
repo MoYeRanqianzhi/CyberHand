@@ -2,7 +2,7 @@
 //! selected. The browser process only sees screencast parameters. The host
 //! chooses a directory and the recorder generates a fresh file name for each
 //! page, independently of the URL, the site and its suggested names.
-use super::{Config, Decorations, Encoded, Video};
+use super::{Config, Encoded, Video};
 use crate::browser::{Browser, events::Target};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -47,6 +47,18 @@ struct Folder {
     _temporary: Option<tempfile::TempDir>,
 }
 
+impl Folder {
+    fn temporary() -> Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("cyberhand-video-")
+            .tempdir()?;
+        Ok(Self {
+            root: dir.path().canonicalize()?,
+            _temporary: Some(dir),
+        })
+    }
+}
+
 struct Plan {
     folder: Arc<Folder>,
     config: Config,
@@ -71,7 +83,46 @@ pub struct RecordedVideo {
     state: watch::Sender<Progress>,
 }
 
+// One writer owns completion, while any number of artifact cursors
+// can wait on the reader. Aborting a start or stop must also wake them.
+pub(super) struct Writer(pub RecordedVideo);
+impl Writer {
+    pub async fn private(mp4: bool) -> Result<Self> {
+        let folder = tokio::task::spawn_blocking(Folder::temporary).await??;
+        Ok(Self(RecordedVideo::new(Arc::new(folder), mp4)))
+    }
+
+    pub async fn finish(self, data: Encoded) -> Result<()> {
+        let movie = self.0.clone();
+        let ready = tokio::task::spawn_blocking(move || movie.publish(data)).await??;
+        self.0.state.send_replace(ready);
+        Ok(())
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.0.state.send_if_modified(|state| {
+            if !matches!(state, Progress::Active) {
+                return false;
+            }
+            *state = Progress::Failed("video capture interrupted".into());
+            true
+        });
+    }
+}
+
 impl RecordedVideo {
+    fn new(folder: Arc<Folder>, mp4: bool) -> Self {
+        let ext = if mp4 { "mp4" } else { "webm" };
+        let path = folder.root.join(format!("{}.{ext}", Uuid::new_v4()));
+        Self {
+            folder,
+            path,
+            state: watch::channel(Progress::Active).0,
+        }
+    }
+
     /// The eventual output path. Wait for closure before reading the file.
     pub fn path(&self) -> &Path {
         &self.path
@@ -234,12 +285,7 @@ impl Recordings {
         );
         let config = plan.config;
         let active = Some(Video::new(config, None, &Value::Null, &Value::Null)?);
-        let path = plan.folder.root.join(format!("{}.webm", Uuid::new_v4()));
-        let movie = RecordedVideo {
-            folder: plan.folder.clone(),
-            path,
-            state: watch::channel(Progress::Active).0,
-        };
+        let movie = RecordedVideo::new(plan.folder.clone(), false);
         self.pages.insert(
             t.info.id.clone(),
             Entry {
@@ -251,10 +297,7 @@ impl Recordings {
         );
         t.auto_video = true;
         if let Some(style) = &plan.actions {
-            t.decorations = Some(Decorations {
-                owner: None,
-                style: style.clone(),
-            });
+            t.decorations.insert(None, style.clone());
         }
         Ok(Some(
             json!({"format":"jpeg","quality":88,"maxWidth":config.width,
@@ -355,13 +398,7 @@ impl Browser {
                     _temporary: None,
                 })
             } else {
-                let dir = tempfile::Builder::new()
-                    .prefix("cyberhand-video-")
-                    .tempdir()?;
-                Ok(Folder {
-                    root: dir.path().canonicalize()?,
-                    _temporary: Some(dir),
-                })
+                Folder::temporary()
             }
         })
         .await??;

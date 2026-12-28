@@ -158,6 +158,12 @@ fn page_action(method: &str, p: &Value, out: &mut Value) -> Result<String> {
         }
         "requestGC"=>"request-gc",
         "hideHighlight"=>"hide-highlight",
+        "screencastShowActions"=>{copy(p,out,"duration position cursor fontSize style");"video-show-actions"}
+        "screencastHideActions"=>"video-hide-actions",
+        "screencastShowOverlay"=>{copy(p,out,"html duration");"video-overlay"}
+        "screencastRemoveOverlay"=>{out["identifier"]=json!(text(p,"id")?);"video-remove-overlay"}
+        "screencastChapter"=>{copy(p,out,"title description duration");"video-chapter"}
+        "screencastSetOverlayVisible"=>{copy(p,out,"visible");"video-overlays"}
         "consoleMessages"|"pageErrors"|"clearConsoleMessages"|"clearPageErrors"=>{
             out["all"]=json!(true);out["onlyMessages"]=json!(!method.ends_with("Errors"));out["level"]=json!("debug");out["clear"]=json!(method.starts_with("clear"));
             if method.ends_with("Errors"){"page-errors"}else{"console"}

@@ -148,6 +148,10 @@ impl Launcher {
         };
         let mut cmd = launch::command(&exe)?;
         cmd.args(["--inspector-pipe", "--no-startup-window"]);
+        // Separate profile processes need the same paint source as
+        // the initial view for pages with fixed-position content.
+        #[cfg(windows)]
+        cmd.arg("--disable-accelerated-compositing");
         if !self.headed {
             cmd.arg("--headless");
         }
