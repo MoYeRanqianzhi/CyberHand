@@ -89,7 +89,7 @@ enum Presentation {
     // Wayland presents the menu inside the editor. Other desktops use
     // separate windows and never need a texture-only presentation.
     #[cfg(target_os = "linux")]
-    Inline,
+    Inline(Option<Texture>),
     Native {
         surface: Surface<'static>,
         #[cfg(windows)]
@@ -253,6 +253,13 @@ impl Canvas {
         .into_iter()
         .find(|a| caps.alpha_modes.contains(a))
         .context("a composited desktop with transparent windows is required")?;
+        // A Wayland menu sits on the same surface as the animated bar.
+        // A direct copy can restore its static pixels to each new image.
+        // Keep the two-pass shader path on render-only window systems.
+        #[cfg(target_os = "linux")]
+        if crate::wayland() && caps.usages.contains(TextureUsages::COPY_DST) {
+            config.usage |= TextureUsages::COPY_DST;
+        }
         let gpu = Graphics::get(instance, adapter, config.format, cached).await?;
         let renderer = Renderer::new(gpu, line, bg);
         surface.configure(&renderer.gpu.device, &config);
@@ -310,7 +317,7 @@ impl Canvas {
         let instance = &renderer.gpu.instance;
         let presentation = match &self.presentation {
             #[cfg(target_os = "linux")]
-            Presentation::Inline => unreachable!("only a window can own a panel"),
+            Presentation::Inline(_) => unreachable!("only a window can own a panel"),
             Presentation::Native { config, .. } => {
                 #[cfg(windows)]
                 let surface = if let Some(layers) = &composition {
@@ -358,7 +365,7 @@ impl Canvas {
         self.renderer.resize_text(line);
         match &mut self.presentation {
             #[cfg(target_os = "linux")]
-            Presentation::Inline => unreachable!("inline panels are rebuilt on resize"),
+            Presentation::Inline(_) => unreachable!("inline panels are rebuilt on resize"),
             Presentation::Native {
                 surface,
                 config,
@@ -407,8 +414,16 @@ impl Canvas {
         mask: &[u8],
         photo: Option<&image::RgbaImage>,
     ) -> Self {
+        let layer = match &self.presentation {
+            Presentation::Native { config, .. }
+                if config.usage.contains(TextureUsages::COPY_DST) && size.width <= config.width =>
+            {
+                Some(self.renderer.layer(size))
+            }
+            _ => None,
+        };
         Self {
-            presentation: Presentation::Inline,
+            presentation: Presentation::Inline(layer),
             input: None,
             renderer: self.renderer.detail(size, mask, photo, None),
         }
@@ -455,8 +470,12 @@ impl Canvas {
                 surface.configure(&r.gpu.device, config);
             }
             #[cfg(target_os = "linux")]
-            Presentation::Inline | Presentation::X11(_) => {
-                // An inline menu resizes the parent at presentation.
+            Presentation::Inline(Some(layer)) if size.height > layer.height() => {
+                *layer = r.layer(size);
+            }
+            #[cfg(target_os = "linux")]
+            Presentation::Inline(_) | Presentation::X11(_) => {
+                // An inline menu resizes its parent at presentation.
                 // A sampled menu only reuses a subset of its first frame.
                 let _ = scale;
             }
@@ -497,7 +516,7 @@ impl Canvas {
     fn present(&mut self, state: &Frame, panel: Option<&crate::tooltip::Popup>) -> Result<bool> {
         let (surface, config) = match &mut self.presentation {
             #[cfg(target_os = "linux")]
-            Presentation::Inline => return Ok(false),
+            Presentation::Inline(_) => return Ok(false),
             Presentation::Native {
                 surface,
                 config,
@@ -527,26 +546,24 @@ impl Canvas {
             }
             _ => bail!("lost the desktop graphics surface"),
         };
-        let queue = &self.renderer.gpu.queue;
         if let Some(panel) = panel {
-            let size = panel.canvas.panel_size();
-            let w = size.width.min(config.width);
-            let h = config.height - size.height;
-            // The textures share one uniform buffer. Submit the first
-            // draw before writing the next layer's constants.
-            let editor = self
-                .renderer
-                .encode_area(&frame.texture, state, [0, 0, config.width, h]);
-            queue.submit([editor.finish()]);
-            let menu = panel.canvas.renderer.encode_area(
+            #[cfg(target_os = "linux")]
+            let layer = match &panel.canvas.presentation {
+                Presentation::Inline(layer) => layer.as_ref().map(|t| (t, panel.submitted)),
+                _ => None,
+            };
+            #[cfg(windows)]
+            let layer = None;
+            self.renderer.compose(
                 &frame.texture,
+                state,
+                &panel.canvas.renderer,
                 &panel.frame,
-                [(config.width - w) / 2, h, w, size.height],
+                layer,
             );
-            queue.submit([menu.finish()]);
         } else {
             let encoder = self.renderer.encode(&frame.texture, state);
-            queue.submit([encoder.finish()]);
+            self.renderer.gpu.queue.submit([encoder.finish()]);
         }
         frame.present();
         Ok(true)
@@ -1161,6 +1178,67 @@ impl Renderer {
             bytemuck::cast_slice(&items[..count]),
         );
         count as u32
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn layer(&self, size: PhysicalSize<u32>) -> Texture {
+        self.gpu.device.create_texture(&TextureDescriptor {
+            label: Some("Inline popup"),
+            size: Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+            format: self.gpu.format,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+
+    // The editor and picker share a uniform buffer. Submit any changed
+    // menu first, before overwriting its constants with the editor's.
+    // A stable popup then costs a copy in the editor command buffer, with
+    // no second render pass. Never rely on a swap chain's previous frame.
+    fn compose(
+        &self,
+        target: &Texture,
+        state: &Frame,
+        menu: &Renderer,
+        popup: &Frame,
+        layer: Option<(&Texture, bool)>,
+    ) {
+        let queue = &self.gpu.queue;
+        let size = menu.ink_size;
+        let w = size.width.min(target.width());
+        let h = target.height() - size.height;
+        let x = (target.width() - w) / 2;
+        let layer = layer.filter(|_| w == size.width);
+        if let Some((surface, false)) = layer {
+            let paint = menu.encode(surface, popup);
+            queue.submit([paint.finish()]);
+        }
+        let mut editor = self.encode_area(target, state, [0, 0, target.width(), h]);
+        if let Some((surface, _)) = layer {
+            let mut dest = target.as_image_copy();
+            dest.origin = Origin3d { x, y: h, z: 0 };
+            editor.copy_texture_to_texture(
+                surface.as_image_copy(),
+                dest,
+                Extent3d {
+                    width: w,
+                    height: size.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([editor.finish()]);
+        } else {
+            queue.submit([editor.finish()]);
+            let paint = menu.encode_area(target, popup, [x, h, w, size.height]);
+            queue.submit([paint.finish()]);
+        }
     }
 
     fn encode(&self, target: &Texture, f: &Frame) -> CommandEncoder {

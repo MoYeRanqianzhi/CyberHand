@@ -138,6 +138,74 @@ fn filtered_live_menu_matches_new_material_and_ink_at_every_height() -> Result<(
 
 #[test]
 #[ignore = "requires a GPU adapter"]
+fn cached_inline_panel_matches_direct_draw_over_new_editor_frames() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = instance();
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Bgra8Unorm;
+    let gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    let mut line = Line::new(624, 1.);
+    let mut frame = Frame {
+        scale: 1.,
+        matte: true,
+        ..Default::default()
+    };
+    let mut input = Input::default();
+    input.replace("/");
+    line.layout(&input, &mut frame);
+    let bg = Backdrop {
+        width: 1,
+        height: 1,
+        rgba: vec![0; 4],
+    };
+    let editor = Renderer::new(gpu.clone(), &line, &bg);
+    let controls = crate::controls::Controls::default();
+    let mut panel = crate::palette::Panel::query(&controls, crate::Task::Idle, "");
+    let contents = panel.contents(&mut line, 1., 470.);
+    let bounds = PhysicalSize::new(contents.width, contents.height);
+    let mut menu = editor.detail(bounds, &contents.mask, None, None);
+    let layer = editor.layer(bounds);
+    // Redrawing the editor must not overwrite the popup's constants.
+    // A selection change, shrink and subsequent expansion must invalidate
+    // that image even when the menu's allocation does not change.
+    for token in ["", "new", "ne", ""] {
+        input.set_command(&format!("/{token}"));
+        line.layout(&input, &mut frame);
+        editor.update_text(&line);
+        panel.filter(crate::palette::Panel::query(
+            &controls,
+            crate::Task::Idle,
+            token,
+        ));
+        let next = panel.contents(&mut line, 1., 470.);
+        menu.ink_size = PhysicalSize::new(next.width, next.height);
+        menu.update_ink([0, 0], next.width, next.height, &next.mask);
+        let mut popup = Frame {
+            scale: 1.,
+            matte: true,
+            info: next.info,
+            ..Default::default()
+        };
+        let target = || offscreen::Offscreen::new(&gpu.device, 624, 128 + next.height, format);
+        let mut reference = target();
+        for (i, valid) in [false, true, false, true].into_iter().enumerate() {
+            if i == 2 && token != "new" {
+                popup.info[1] -= crate::palette::ROW;
+            }
+            frame.seconds += 0.4;
+            frame.blink = f32::from(valid);
+            let mut fresh = target();
+            let actual = fresh.composed(&editor, &frame, &menu, &popup, Some((&layer, valid)))?;
+            let expected = reference.composed(&editor, &frame, &menu, &popup, None)?;
+            assert!(actual == expected, "/{token} frame {i}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
 fn cropped_picker_reads_the_correct_end_of_its_sample_and_only_visible_rows() -> Result<()> {
     #[cfg(target_os = "linux")]
     let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());

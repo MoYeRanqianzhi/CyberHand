@@ -22,7 +22,13 @@ impl Offscreen {
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::COPY_SRC
+                | if cfg!(test) {
+                    TextureUsages::COPY_DST
+                } else {
+                    TextureUsages::empty()
+                },
             view_formats: &[],
         });
         let stride = (width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -43,7 +49,7 @@ impl Offscreen {
     pub fn draw(&mut self, renderer: &Renderer, frame: &Frame) -> Result<&mut [u8]> {
         // Submit the render and its copy together. Only one frame is in
         // flight, so slow software devices cannot accumulate pending work.
-        let mut encoder = renderer.encode(&self.target, frame);
+        let encoder = renderer.encode(&self.target, frame);
         // A shrinking X11 picker keeps its original allocation. Copy,
         // map and send only the rows that the window can actually show.
         // Offscreen tests of live composition also inspect the unused
@@ -52,6 +58,32 @@ impl Offscreen {
         if frame.popup() && !frame.live() {
             extent.height = renderer.ink_size.height;
         }
+        self.read(renderer, encoder, extent)
+    }
+
+    #[cfg(test)]
+    pub fn composed(
+        &mut self,
+        editor: &Renderer,
+        frame: &Frame,
+        menu: &Renderer,
+        popup: &Frame,
+        layer: Option<(&Texture, bool)>,
+    ) -> Result<&mut [u8]> {
+        editor.compose(&self.target, frame, menu, popup, layer);
+        let encoder = editor
+            .gpu
+            .device
+            .create_command_encoder(&Default::default());
+        self.read(editor, encoder, self.target.size())
+    }
+
+    fn read(
+        &mut self,
+        renderer: &Renderer,
+        mut encoder: CommandEncoder,
+        extent: Extent3d,
+    ) -> Result<&mut [u8]> {
         encoder.copy_texture_to_buffer(
             self.target.as_image_copy(),
             TexelCopyBufferInfo {

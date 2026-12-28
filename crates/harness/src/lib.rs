@@ -540,7 +540,7 @@ impl Preview {
         )?;
         #[cfg(target_os = "linux")]
         if wayland()
-            && let Some(popup) = &mut self.panel.popup
+            && let Some(popup) = self.panel.popup.as_mut().or(self.tooltip.visible.as_mut())
         {
             popup.submitted = submitted;
         }

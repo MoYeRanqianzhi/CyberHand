@@ -1044,7 +1044,8 @@ impl Panel {
     pub fn redraw(&mut self, line: &mut Line) -> Result<()> {
         self.advance(Instant::now());
         let pixel = (self.offset * self.scale).round() as u32;
-        if pixel != self.ink.as_ref().map_or(0, |ink| ink.pixel) {
+        let scrolled = pixel != self.ink.as_ref().map_or(0, |ink| ink.pixel);
+        if scrolled {
             if self.ink.as_ref().is_none_or(|ink| {
                 let start = ink.first as f32 * ROW;
                 self.offset < start || self.offset > start + self.body()
@@ -1069,12 +1070,21 @@ impl Panel {
         let [thumb, half] = self.thumb();
         let bottom = self.caption.top() + self.body();
         let popup = self.popup.as_mut().unwrap();
+        let before = (popup.frame.info, popup.frame.gesture, popup.frame.exhibit);
         popup.frame.info[1] = center;
         popup.frame.gesture = [bottom, thumb, half, 0.];
         if let Caption::Timeline { all } = self.caption {
             popup.frame.gesture[3] = if all { 2. } else { 1. };
             popup.frame.exhibit[2] = self.offset;
             popup.frame.exhibit[3] = self.rows.len() as f32;
+        }
+        // An inline panel has no animation clock of its own. Its glyph
+        // upload, selection, scrollbar and timeline mark are the only
+        // moving parts. A query replacement already invalidates the layer.
+        if crate::wayland() {
+            popup.submitted &=
+                !scrolled && before == (popup.frame.info, popup.frame.gesture, popup.frame.exhibit);
+            return Ok(());
         }
         popup.redraw()
     }
