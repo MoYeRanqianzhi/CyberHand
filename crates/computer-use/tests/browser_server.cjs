@@ -1487,6 +1487,102 @@ async function debugging(first,second){
     await right.close()
 }
 
+// Action updates replace a single logical edit. Signals amend the
+// originating page only, even when another page owns the last action.
+function captureLog(){
+    const actions=[],signals=[]
+    return {
+        actions,signals,
+        actionAdded(page,data,code){actions.push({page,data,code})},
+        actionUpdated(page,data,code){
+            assert(actions.length)
+            assert(actions.at(-1).page===page)
+            actions[actions.length-1]={page,data,code}
+        },
+        signalAdded(page,data,code){signals.push({page,data,code})}
+    }
+}
+async function recordActions(first){
+    const context=await first.newContext(),log=captureLog()
+    await context._startRecording({},log)
+    const p=await context.newPage()
+    p.setDefaultTimeout(15000)
+    await p.setContent('<button>Submit</button><input><input type=password>')
+    await p.locator('button').dblclick()
+    await p.locator('input').first().pressSequentially('Hello')
+    await p.locator('input').last().fill('private-value')
+    await p.evaluate(()=>{
+        document.querySelector('button').click()
+        document.querySelector('input').dispatchEvent(new Event('input',{bubbles:true}))
+    })
+    const other=await context.newPage()
+    await other.evaluate(()=>alert('unrelated'))
+    await context._stopRecording()
+    assert.deepEqual(log.actions.map(r=>r.data.name),['click','fill','fill'])
+    assert(log.actions.every(r=>r.page===p))
+    const [click,fill,secret]=log.actions
+    assert.equal(click.data.selector,'internal:role=button[name="Submit"i]')
+    assert.equal(click.data.clickCount,2)
+    assert.equal(click.data.ref,'e2')
+    assert.match(click.data.ariaSnapshot,/- button "Submit".*\[ref=e2\]/)
+    assert.equal(click.code,"await page.getByRole('button', { name: 'Submit' }).dblclick();")
+    assert.equal(fill.data.selector,'internal:role=textbox')
+    assert.equal(fill.data.text,'Hello')
+    assert.match(fill.data.ariaSnapshot,/\[active\].*: Hello/)
+    assert.equal(fill.code,"await page.getByRole('textbox').fill('Hello');")
+    assert(!JSON.stringify([secret.data,secret.code]).includes('private-value'))
+    assert.equal(secret.data.sensitive,true)
+    assert(log.signals.some(r=>r.page===other && r.data.name==='dialog' && !r.code))
+    await p.click('button')
+    assert.equal(log.actions.length,3)
+    const next=captureLog()
+    await context._startRecording({language:'python'},next)
+    await p.click('button',{button:'right'})
+    await context._stopRecording()
+    assert.equal(next.actions.length,1)
+    assert.equal(next.actions[0].data.button,'right')
+    assert.equal(next.actions[0].code,'page.get_by_role("button", name="Submit").click(button="right")')
+    const last=captureLog()
+    await context._startRecording({},last)
+    await p.goto('data:text/html,<a href="about:blank" target="_blank">Open</a>')
+    const popup=p.waitForEvent('popup')
+    await p.click('a')
+    await (await popup).close()
+    await context._stopRecording()
+    const signal=last.signals.find(s=>s.data.name==='popup')
+    assert(signal && signal.page===p)
+    assert.match(signal.code,/const page1Promise = page.waitForEvent\('popup'\);/)
+    assert.match(signal.code,/await page.getByRole\('link', \{ name: 'Open' \}\).click\(\);/)
+    assert.match(signal.code,/const page1 = await page1Promise;/)
+    await context._startRecording({},captureLog())
+    await assert.rejects(context._startRecording({},captureLog()),/already in progress/)
+    await context._stopRecording()
+    await context.close()
+}
+
+async function sharedRecording(first){
+    const next=await connect()
+    const [left]=first.contexts(),[right]=next.contexts()
+    const [a]=left.pages(),[b]=right.pages()
+    await a.evaluate(()=>document.body.innerHTML='<button>Before</button><button>After</button>')
+    const one=captureLog(),two=captureLog()
+    await left._startRecording({},one)
+    await a.click('button >> nth=0')
+    await right._startRecording({},two)
+    await left._stopRecording()
+    await b.click('button >> nth=1')
+    await right._stopRecording()
+    assert.deepEqual(one.actions.map(r=>r.data.selector),['internal:role=button[name="Before"i]'])
+    assert.deepEqual(two.actions.map(r=>r.data.selector),['internal:role=button[name="After"i]'])
+    assert(one.actions[0].page===a && two.actions[0].page===b)
+    await right._startRecording({},two)
+    await left._startRecording({},one)
+    await next.close()
+    await a.click('button >> nth=1')
+    await left._stopRecording()
+    assert.equal(one.actions.length,2)
+}
+
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -1495,7 +1591,13 @@ async function test(){
         assert.equal(await page.title(),'Shared')
         assert.equal(await page.evaluate(()=>document.title),'Shared')
         if(engine==='chromium')await assert.rejects(first.startTracing(page),/dedicated temporary browser/)
+        await sharedRecording(first)
         await sharedRoutes(first)
+        return
+    }
+    if(mode==='recorder'){
+        await recordActions(first)
+        await first.close()
         return
     }
     if(mode==='isolated' && engine==='chromium')await performanceTrace(first)

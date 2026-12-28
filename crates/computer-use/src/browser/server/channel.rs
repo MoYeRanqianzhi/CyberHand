@@ -53,6 +53,7 @@ pub(super) struct Channel {
     pub(super) frames: super::screencast::Frames,
     pub(super) handlers: super::handlers::Store,
     pub(super) debug: super::debugger::Store,
+    pub(super) recorder: super::recorder::Store,
     pub(super) recordings: super::recording::Store,
     pub(super) uploads: HashMap<String, super::upload::Upload>,
     pub(super) traffic: network::Traffic,
@@ -104,6 +105,7 @@ impl Channel {
             frames: Default::default(),
             handlers: Default::default(),
             debug: Default::default(),
+            recorder: Default::default(),
             recordings: Default::default(),
             uploads: HashMap::new(),
             traffic: network::Traffic::default(),
@@ -231,6 +233,7 @@ impl Channel {
                 _=wire.wait(|s|(s.journal.advanced(cursor) || s.calls.waiting(self.run) || s.sessions.ready(self.run) ||
                     s.targets.iter().any(|t|t.routes.waiting(self.run)||t.frame_waiting(self.run))).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
                 _=self.handlers.ready.notified()=>self.locator_events(),
+                _=self.recorder.ready.notified()=>self.record_actions(),
                 Some(check)=self.debug.points.recv()=>self.debug_point(check),
                 Some(done)=pending.next(),if !pending.is_empty()=>{
                     self.finish_command(done,&mut active).await?;
@@ -388,12 +391,14 @@ impl Channel {
             match object.kind {
                 "BrowserContext" => {
                     self.forget_debugger(&object);
+                    self.forget_recorder(&object.scope.context);
                     self.browser
                         .wire
                         .state(|s| s.sessions.revoke(self.run, &object.scope.context));
                 }
                 "Page" => {
                     self.forget_debugger(&object);
+                    self.recorder_page_closed(&object.scope.context, &object.scope.tab);
                     self.handlers.forget(&object.scope.tab);
                     self.frames.forget(guid)
                 }
@@ -591,6 +596,9 @@ impl Channel {
         let guid = self.create(&ctx, "Page", &scope, init, Value::Null);
         self.adopt(&guid, &main);
         self.emit(&ctx, "page", json!({"page":reference(&guid)}));
+        if let Some(opener) = tab.opener.as_ref() {
+            self.record_signal(&scope.context, opener, "popup", Some(&tab.id));
+        }
         for frame in frames.iter().filter(|f| f.parent_id.is_some()) {
             self.publish_frame(
                 &guid,
@@ -731,6 +739,9 @@ impl Channel {
         let result = match (object.kind, method) {
             ("Debugger", _) => self.debug_control(&object, method, params)?,
             ("BrowserContext", "pause") => Value::Null,
+            ("BrowserContext", "startRecording" | "stopRecording") => {
+                Box::pin(self.record_command(&object, method, params)).await?
+            }
             ("Browser", "close") => {
                 self.emit(guid, "close", json!({}));
                 self.closing = true;

@@ -727,6 +727,8 @@ Harness 的浏览器在浮窗里管理。用 `/tasks` 选择「审阅」，或�
 
 在需要演示的标签上执行 `recording-start`，操作页面后用 `recording-read` 检查步骤。用 `recording-stop` 获取页面函数，或指定一个新文件保存。录制会忽略网页合成的点击，浏览器接收的自动化输入也会被录入。脚本中的 `page.recording.start()`、`read()`、`stop()` 也使用这一机制，脚本启动的录制最迟在该次运行结束时释放。
 
+连接 CyberHand 服务端的 Playwright 客户端可通过 `BrowserContext` 的 `startRecording` 和 `stopRecording` 通道订阅整个上下文。`recorderEvent` 区分新增动作、更新动作和弹窗、下载、对话框信号。每次订阅单独合并连续输入和双击，包含随后新开的页面，停止或断开一个订阅不影响其他订阅。敏感输入和本地文件用 `inputs` 占位，录制事件不会附带这些值。
+
 Chromium、Firefox 和 WebKit 都在各个框架的隔离环境中记录操作。只有当前标签的输入会进入脚本。录制开始前已编辑的文字即使在录制期间失去焦点，也不会被当成新编辑。跨源框架按同级框架的顺序定位，回放前请检查页面结构是否变化。
 
 ```sh

@@ -24,7 +24,7 @@ pub(super) struct Registration {
     owner: Option<Uuid>,
     pub binding: Option<Binding>,
     pub clock: Option<super::clock::Model>,
-    recording: Option<Recording>,
+    pub(super) recording: Option<Recording>,
     pub context: String,
     pub tab: Option<String>,
     source: String,
@@ -32,6 +32,19 @@ pub(super) struct Registration {
 }
 
 impl Registration {
+    pub(super) fn for_recorder(context: String, run: Uuid, recorder: Recording) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            owner: Some(run),
+            context,
+            tab: None,
+            source: recorder.source(),
+            recording: Some(recorder),
+            binding: None,
+            clock: None,
+            installed: HashMap::new(),
+        }
+    }
     pub fn clock(context: String, tab: Option<String>, model: super::clock::Model) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -71,13 +84,19 @@ impl Registration {
             && self.context == t.info.context
             && self.tab.as_deref().is_none_or(|tab| tab == owner)
     }
-    fn params(&self) -> Value {
+    fn params(&self, engine: super::Engine) -> Value {
         if self.clock.is_some() {
             // A new page can already have a live about:blank document
             // when its session is first announced.
             json!({"source":self.source,"runImmediately":true})
-        } else if self.recording.is_some() {
-            json!({"source":self.source,"runImmediately":true,"worldName":super::record::WORLD})
+        } else if let Some(rec) = &self.recording {
+            let mut options = json!({"source":self.source,"runImmediately":true,"worldName":super::record::WORLD});
+            // A WebKit user world can have several observing peers. Pass
+            // the binding identity along with its script to the adapter.
+            if engine == super::Engine::WebKit {
+                options["recordingKey"] = json!(rec.key);
+            }
+            options
         } else if self.binding.is_some() {
             json!({"source":self.source,"runImmediately":true})
         } else {
@@ -95,7 +114,12 @@ impl State {
         let scripts = self
             .scripts
             .iter()
-            .filter(|r| r.context == context && r.tab.is_none() && r.binding.is_none())
+            .filter(|r| {
+                r.context == context
+                    && r.tab.is_none()
+                    && r.binding.is_none()
+                    && r.recording.is_none()
+            })
             .map(|r| {
                 let source = format!(
                     "if (globalThis.top===globalThis && globalThis.opener) {{\n{}\n}}",
@@ -126,7 +150,7 @@ impl State {
                 commands.push(((session.to_owned(), "Runtime.addBinding", params), None));
             }
             if !r.document() {
-                commands.push(((session.to_owned(), ADD, r.params()), Some(r.id)));
+                commands.push(((session.to_owned(), ADD, r.params(self.engine)), Some(r.id)));
             }
         }
         commands
@@ -181,7 +205,10 @@ impl State {
         let script = self.scripts.remove(index);
         self.calls.remove(id);
         let mut effects = Vec::new();
-        if self.engine == super::Engine::Firefox && script.tab.is_none() && script.binding.is_none()
+        if self.engine == super::Engine::Firefox
+            && script.tab.is_none()
+            && script.binding.is_none()
+            && script.recording.is_none()
         {
             effects.push(self.firefox_popups(&script.context));
         }
@@ -351,8 +378,21 @@ impl Browser {
         {
             if recording && self.engine() == super::Engine::WebKit {
                 let page = self.page(Some(tab))?;
+                let key = self
+                    .wire
+                    .state(|s| {
+                        s.scripts
+                            .iter()
+                            .filter(|r| r.tab == target)
+                            .find_map(|r| r.recording.as_ref().map(|rec| rec.key.clone()))
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("this tab is not recording"))?;
                 self.wire
-                    .call(&page.session, "Inspector.flushRecording", json!({}))
+                    .call(
+                        &page.session,
+                        "Inspector.flushRecording",
+                        json!({"key":key}),
+                    )
                     .await?;
             }
             let (id, output) = if recording {
@@ -386,24 +426,7 @@ impl Browser {
                 );
                 Ok(s.remove_script(id))
             })?;
-            let mut cleanup = Disposing {
-                browser: self,
-                pending: effects,
-            };
-            cleanup.pending.reverse();
-            let mut first = None;
-            while let Some((session, method, params)) = cleanup.pending.last() {
-                if let Err(e) = self.wire.call(session, method, params.clone()).await
-                    && self.wire.state(|s| s.find(session).is_some())
-                    && first.is_none()
-                {
-                    first = Some(e);
-                }
-                cleanup.pending.pop();
-            }
-            if let Some(e) = first {
-                return Err(e);
-            }
+            self.dispose_scripts(effects).await?;
             return Ok(output);
         }
         let id = Uuid::new_v4();
@@ -468,15 +491,39 @@ impl Browser {
         Ok(result)
     }
 
+    // Disarm the native registration before releasing its isolated
+    // worlds, including any session still reporting a final input.
+    pub(super) async fn dispose_scripts(&self, effects: Vec<Effect>) -> Result<()> {
+        let mut cleanup = Disposing {
+            browser: self,
+            pending: effects,
+        };
+        cleanup.pending.reverse();
+        let mut first = None;
+        while let Some((session, method, params)) = cleanup.pending.last() {
+            if let Err(e) = self.wire.call(session, method, params.clone()).await
+                && self.wire.state(|s| s.find(session).is_some())
+                && first.is_none()
+            {
+                first = Some(e);
+            }
+            cleanup.pending.pop();
+        }
+        if let Some(e) = first {
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub(super) async fn install_script(&self, script: Registration) -> Result<()> {
         let id = script.id;
         let wide = script.tab.is_none();
         let clock = script.clock.is_some();
-        let params = script.params();
+        let params = script.params(self.engine());
         let binding_params = script.binding_params(self.engine());
         let document = script.document();
         let (sessions, early) = self.wire.state(|s| -> Result<_> {
-            if script.recording.is_some() {
+            if script.recording.is_some() && script.tab.is_some() {
                 ensure!(
                     !s.scripts
                         .iter()
@@ -514,8 +561,11 @@ impl Browser {
                 .map(|t| t.session.clone())
                 .collect::<Vec<_>>();
             ensure!(wide || !sessions.is_empty(), "page closed");
-            let early = (s.engine == super::Engine::Firefox && wide && script.binding.is_none())
-                .then(|| script.context.clone());
+            let early = (s.engine == super::Engine::Firefox
+                && wide
+                && script.binding.is_none()
+                && script.recording.is_none())
+            .then(|| script.context.clone());
             if script.clock.is_some() {
                 s.scripts.insert(0, script);
             } else {
@@ -553,7 +603,7 @@ impl Browser {
                     s.scripts
                         .iter()
                         .filter(|r| r.clock.is_none() && r.installed.contains_key(&session))
-                        .map(|r| (r.id, r.params()))
+                        .map(|r| (r.id, r.params(s.engine)))
                         .collect::<Vec<_>>()
                 });
                 for (key, mut params) in reorder {

@@ -13,6 +13,7 @@ pub(super) mod expect;
 mod handlers;
 mod network;
 mod operations;
+mod recorder;
 mod recording;
 mod reuse;
 mod route;

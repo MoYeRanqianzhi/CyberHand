@@ -1,0 +1,602 @@
+//! Programmatic recording belongs to the subscribing connection. A
+//! browser can have a local per-tab recording and distinct context
+//! listeners at once. Each listener has its own renderer registration,
+//! merge history and page aliases, including when tabs are shared.
+use super::channel::{Channel, Object, reference};
+use crate::browser::{
+    Engine, aria,
+    init::Registration,
+    record::{Feed, Input, Observation, Recording},
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+#[derive(Default)]
+pub(super) struct Store {
+    pub ready: Arc<Notify>,
+    active: HashMap<String, Listener>,
+}
+
+struct Listener {
+    registration: Uuid,
+    key: String,
+    feed: Arc<Feed>,
+    overflow: bool,
+    pages: HashMap<String, String>,
+    next_page: usize,
+    last: Option<Action>,
+    next_signal: usize,
+    language: Language,
+}
+
+struct Action {
+    tab: String,
+    data: Value,
+    code: String,
+    before: Vec<String>,
+    after: Vec<String>,
+}
+
+impl Action {
+    fn code(&self) -> String {
+        // Indentation comes from generated scopes alone. Selector and
+        // field strings inside the action cannot affect the structure.
+        let mut depth = 0usize;
+        let mut lines = Vec::new();
+        for header in &self.before {
+            lines.push(format!("{}{header}", "    ".repeat(depth)));
+            if header.ends_with([':', '{']) {
+                depth += 1;
+            }
+        }
+        lines.push(format!("{}{}", "    ".repeat(depth), self.code));
+        for footer in &self.after {
+            depth = depth.saturating_sub(1);
+            lines.push(format!("{}{footer}", "    ".repeat(depth)));
+        }
+        lines.join("\n")
+    }
+
+    fn replaces(&self, previous: &Self) -> bool {
+        if self.tab != previous.tab || self.data["selector"] != previous.data["selector"] {
+            return false;
+        }
+        let name = &self.data["name"];
+        (name == "click"
+            && self.data["clickCount"] == 2
+            && previous.data["name"] == "click"
+            && previous.data["clickCount"] == 1)
+            || (name == "fill"
+                && (previous.data["name"] == "fill" || previous.data["name"] == "click"))
+            || (name == "select" && previous.data["name"] == "select")
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Language {
+    JavaScript,
+    Python(bool),
+    Java,
+    CSharp,
+}
+
+impl Language {
+    fn new(value: &Value) -> Self {
+        match value.as_str() {
+            Some("python" | "python-pytest") => Self::Python(false),
+            Some("python-async") => Self::Python(true),
+            Some("java" | "java-junit") => Self::Java,
+            Some("csharp" | "csharp-mstest" | "csharp-nunit") => Self::CSharp,
+            _ => Self::JavaScript,
+        }
+    }
+    fn quote(self, s: &str) -> String {
+        let literal = json!(s).to_string();
+        if matches!(self, Self::JavaScript) {
+            let body = &literal[1..literal.len() - 1];
+            format!("'{}'", body.replace("\\\"", "\"").replace('\'', "\\'"))
+        } else {
+            literal
+        }
+    }
+
+    fn method(self, method: &str) -> String {
+        match self {
+            Self::Python(_) => {
+                let mut out = String::new();
+                for c in method.chars() {
+                    if c.is_uppercase() {
+                        out.push('_')
+                    }
+                    out.push(c.to_ascii_lowercase());
+                }
+                out
+            }
+            Self::CSharp => format!("{}{}", method[..1].to_ascii_uppercase(), &method[1..]),
+            _ => method.to_owned(),
+        }
+    }
+
+    fn locator(self, page: &str, frames: &[usize], by: &str, name: &str) -> String {
+        let mut base = page.to_owned();
+        let frame = self.quote("iframe,frame");
+        for i in frames {
+            base.push_str(&format!(
+                ".{}({frame}).{}({i})",
+                self.method("frameLocator"),
+                self.method("nth")
+            ));
+        }
+        let val = self.quote(name);
+        let (method, params) = match by {
+            "css" => ("locator", val),
+            "test" => ("getByTestId", val),
+            "label" => ("getByLabel", val),
+            _ => {
+                let mut role = match self {
+                    Self::Java => format!("AriaRole.{}", by.to_ascii_uppercase()),
+                    Self::CSharp => format!("AriaRole.{}", self.method(by)),
+                    _ => self.quote(by),
+                };
+                if !name.is_empty() {
+                    role.push_str(&match self {
+                        Self::JavaScript => format!(", {{ name: {val} }}"),
+                        Self::Python(_) => format!(", name={val}"),
+                        Self::Java => format!(
+                            ", new {}.GetByRoleOptions().setName({val})",
+                            if frames.is_empty() {
+                                "Page"
+                            } else {
+                                "FrameLocator"
+                            }
+                        ),
+                        Self::CSharp => format!(", new() {{ Name = {val} }}"),
+                    })
+                }
+                ("getByRole", role)
+            }
+        };
+        format!("{base}.{}({params})", self.method(method))
+    }
+
+    fn click(self, button: &str, modifiers: u8) -> String {
+        let keys = ["Alt", "Control", "Meta", "Shift"]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, k)| (modifiers & (1 << i) != 0).then_some(k))
+            .collect::<Vec<_>>();
+        let mut opts = Vec::new();
+        if button != "left" {
+            opts.push(match self {
+                Self::JavaScript => format!("button: {}", self.quote(button)),
+                Self::Python(_) => format!("button={}", self.quote(button)),
+                Self::Java => format!(".setButton(MouseButton.{})", button.to_ascii_uppercase()),
+                Self::CSharp => format!("Button = MouseButton.{}", self.method(button)),
+            })
+        }
+        if !keys.is_empty() {
+            let names = keys
+                .iter()
+                .map(|k| match self {
+                    Self::Java => format!("KeyboardModifier.{}", k.to_ascii_uppercase()),
+                    Self::CSharp => format!("KeyboardModifier.{k}"),
+                    _ => self.quote(k),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            opts.push(match self {
+                Self::JavaScript => format!("modifiers: [{names}]"),
+                Self::Python(_) => format!("modifiers=[{names}]"),
+                Self::Java => format!(".setModifiers(java.util.List.of({names}))"),
+                Self::CSharp => format!("Modifiers = new[] {{ {names} }}"),
+            })
+        }
+        if opts.is_empty() {
+            return String::new();
+        }
+        match self {
+            Self::JavaScript => format!("{{ {} }}", opts.join(", ")),
+            Self::Python(_) => opts.join(", "),
+            Self::Java => format!("new Locator.ClickOptions(){}", opts.concat()),
+            Self::CSharp => format!("new() {{ {} }}", opts.join(", ")),
+        }
+    }
+
+    fn statement(self, target: &str, method: &str, args: &str) -> String {
+        let action = self.method(method);
+        match self {
+            Self::JavaScript => format!("await {target}.{action}({args});"),
+            Self::Python(wait) => format!(
+                "{}{target}.{action}({args})",
+                if wait { "await " } else { "" }
+            ),
+            Self::Java => format!("{target}.{action}({args});"),
+            Self::CSharp => format!("await {target}.{action}Async({args});"),
+        }
+    }
+}
+
+fn selector(input: &Input, path: &[usize], attribute: &str) -> Option<String> {
+    let mut sel = String::new();
+    for index in path {
+        sel.push_str(&format!(
+            "iframe,frame >> nth={index} >> internal:control=enter-frame >> "
+        ));
+    }
+    let (by, name) = &input.target;
+    let q = json!(name);
+    sel.push_str(&match by.as_str() {
+        "css" => name.clone(),
+        "label" => format!("internal:label={q}i"),
+        "test" => format!("internal:testid=[{attribute}={q}s]"),
+        "button" | "link" | "textbox" | "searchbox" | "checkbox" | "radio" | "combobox"
+        | "spinbutton" => {
+            if name.is_empty() {
+                format!("internal:role={by}")
+            } else {
+                format!("internal:role={by}[name={q}i]")
+            }
+        }
+        _ => return None,
+    });
+    Some(sel)
+}
+
+impl Listener {
+    fn page(&mut self, tab: &str) -> String {
+        self.pages
+            .entry(tab.to_owned())
+            .or_insert_with(|| {
+                let n = self.next_page;
+                self.next_page += 1;
+                if n == 0 {
+                    "page".into()
+                } else {
+                    format!("page{n}")
+                }
+            })
+            .clone()
+    }
+
+    fn action(&mut self, observation: Observation) -> Option<Value> {
+        let Observation { tab, frames, input } = observation;
+        let page = self.page(&tab);
+        let wire = selector(&input, &frames, &self.feed.attribute)?;
+        let lang = self.language;
+        let (by, name) = &input.target;
+        let target = lang.locator(&page, &frames, by, name);
+        let value = &input.value;
+        let mut data = json!({"selector":wire,"modifiers":input.modifiers});
+        if let Some(id) = input.node["ref"].as_str() {
+            data["ref"] = json!(id);
+            data["ariaSnapshot"] = json!(aria::render(&input.node));
+        }
+        let (kind, method, args) = match input.action.as_str() {
+            "click" | "dblclick" => {
+                let button = match value.as_str()? {
+                    b @ ("left" | "right" | "middle") => b,
+                    _ => return None,
+                };
+                data["button"] = json!(button);
+                data["clickCount"] = json!(if input.action == "dblclick" { 2 } else { 1 });
+                (
+                    "click",
+                    input.action.as_str(),
+                    lang.click(button, input.modifiers),
+                )
+            }
+            "fill" => {
+                data["text"] = value.clone();
+                // A client exporting code can distinguish a field checked
+                // by this isolated recorder from unclassified remote text.
+                data["sensitive"] = json!(false);
+                ("fill", "fill", lang.quote(value.as_str()?))
+            }
+            "secret" => {
+                data["text"] = json!("");
+                data["sensitive"] = json!(true);
+                ("fill", "fill", "inputs.secret".to_owned())
+            }
+            "files" => {
+                data["files"] = json!([]);
+                ("setInputFiles", "setInputFiles", "inputs.files".to_owned())
+            }
+            "check" | "uncheck" => (input.action.as_str(), input.action.as_str(), String::new()),
+            "press" => {
+                let key = value.as_str()?;
+                let mut modifiers = 0;
+                let mut parts = key.rsplit('+');
+                data["key"] = json!(parts.next()?);
+                for part in parts {
+                    modifiers |= match part {
+                        "Alt" => 1,
+                        "Control" => 2,
+                        "Meta" => 4,
+                        "Shift" => 8,
+                        _ => return None,
+                    }
+                }
+                data["modifiers"] = json!(modifiers);
+                ("press", "press", lang.quote(key))
+            }
+            "select" => {
+                data["options"] = value.clone();
+                let items = value
+                    .as_array()?
+                    .iter()
+                    .map(|v| v.as_str().map(|s| lang.quote(s)))
+                    .collect::<Option<Vec<_>>>()?;
+                let args = if let [one] = items.as_slice() {
+                    one.clone()
+                } else {
+                    let values = items.join(", ");
+                    match lang {
+                        Language::Java => format!("new String[] {{ {values} }}"),
+                        Language::CSharp => format!("new string[] {{ {values} }}"),
+                        _ => format!("[{values}]"),
+                    }
+                };
+                ("select", "selectOption", args)
+            }
+            _ => return None,
+        };
+        data["name"] = json!(kind);
+        let mut current = Action {
+            tab,
+            data,
+            code: lang.statement(&target, method, &args),
+            before: Vec::new(),
+            after: Vec::new(),
+        };
+        let mut event = "actionAdded";
+        if let Some(last) = self.last.take()
+            && current.replaces(&last)
+        {
+            current.before = last.before;
+            current.after = last.after;
+            event = "actionUpdated";
+        }
+        let out = json!({"event":event,"data":current.data,"code":current.code()});
+        self.last = Some(current);
+        Some(out)
+    }
+
+    fn signal(&mut self, tab: &str, kind: &str, popup: Option<&str>) -> Value {
+        let page = self.page(tab);
+        let mut data = json!({"name":kind});
+        let alias = if let Some(new_page) = popup {
+            let id = self.page(new_page);
+            data["popupAlias"] = json!(id);
+            id
+        } else {
+            self.next_signal += 1;
+            format!("{kind}{}", self.next_signal)
+        };
+        let mut code = String::new();
+        if let Some(last) = self.last.as_mut().filter(|a| a.tab == tab) {
+            // A page can open dialogs repeatedly without another input.
+            // Keep signal events flowing but bound retained replay text.
+            if last.before.len() >= 64 {
+                self.overflow = true;
+            } else if matches!(self.language, Language::JavaScript) {
+                match kind {
+                    "download" | "popup" => {
+                        last.before.push(format!(
+                            "const {alias}Promise = {page}.waitForEvent('{kind}');"
+                        ));
+                        last.after
+                            .push(format!("const {alias} = await {alias}Promise;"));
+                    }
+                    "dialog" => last.before.push(format!(
+                        "{page}.once('dialog', dialog => dialog.dismiss());"
+                    )),
+                    _ => {}
+                }
+            } else {
+                let label = if kind == "popup" { "Popup" } else { "Download" };
+                match (self.language, kind) {
+                    (Language::Python(wait), "download" | "popup") => {
+                        let prefix = if wait { "async " } else { "" };
+                        let pending = if wait { "await " } else { "" };
+                        last.before.push(format!(
+                            "{prefix}with {page}.expect_{kind}() as {alias}_info:"
+                        ));
+                        last.after
+                            .insert(0, format!("{alias} = {pending}{alias}_info.value"));
+                    }
+                    (Language::Python(_), "dialog") => last.before.push(format!(
+                        "{page}.once(\"dialog\", lambda dialog: dialog.dismiss())"
+                    )),
+                    (Language::Java, "download" | "popup") => {
+                        let ty = if kind == "popup" { "Page" } else { "Download" };
+                        last.before
+                            .push(format!("{ty} {alias} = {page}.waitFor{label}(() -> {{"));
+                        last.after.insert(0, "});".into());
+                    }
+                    (Language::Java, "dialog") => last
+                        .before
+                        .push(format!("{page}.onceDialog(dialog -> dialog.dismiss());")),
+                    (Language::CSharp, "download" | "popup") => {
+                        last.before.push(format!(
+                            "var {alias} = await {page}.RunAndWaitFor{label}Async(async () => {{"
+                        ));
+                        last.after.insert(0, "});".into());
+                    }
+                    (Language::CSharp, "dialog") => last.before.push(format!(
+                        "{page}.Dialog += async (_, dialog) => await dialog.DismissAsync();"
+                    )),
+                    _ => {}
+                }
+            }
+            code = last.code();
+        }
+        json!({"event":"signalAdded","data":data,"code":code})
+    }
+}
+
+impl Channel {
+    pub(super) async fn record_command(
+        &mut self,
+        object: &Object,
+        method: &str,
+        p: &Value,
+    ) -> Result<Value> {
+        let name = &object.scope.context;
+        if method == "startRecording" {
+            ensure!(
+                !self.recorder.active.contains_key(name),
+                "Recording is already in progress."
+            );
+            let attribute = object.data["testIdAttributeName"]
+                .as_str()
+                .unwrap_or("data-testid");
+            ensure!(
+                !attribute.is_empty()
+                    && attribute.len() <= 256
+                    && attribute
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "-_:.".contains(c)),
+                "invalid test id attribute"
+            );
+            let feed = Arc::new(Feed {
+                ready: self.recorder.ready.clone(),
+                batch: Default::default(),
+                attribute: attribute.into(),
+            });
+            let mut recorder = Recording::new("", Some(self.run));
+            recorder.feed = Some(feed.clone());
+            let key = recorder.key.clone();
+            let id = self
+                .browser
+                .contexts
+                .get(name)
+                .context("context closed")?
+                .clone();
+            let script = Registration::for_recorder(id, self.run, recorder);
+            let registration = script.id;
+            Box::pin(self.browser.install_script(script)).await?;
+            self.recorder.active.insert(
+                name.clone(),
+                Listener {
+                    registration,
+                    key,
+                    feed,
+                    overflow: false,
+                    last: None,
+                    next_signal: 0,
+                    next_page: 0,
+                    pages: HashMap::new(),
+                    language: Language::new(&p["language"]),
+                },
+            );
+        } else if let Some(listener) = self.recorder.active.get(name) {
+            let key = listener.key.clone();
+            let context = self
+                .browser
+                .contexts
+                .get(name)
+                .context("context closed")?
+                .clone();
+            let flush = async {
+                if self.browser.engine() == Engine::WebKit {
+                    for t in self
+                        .browser
+                        .tabs()
+                        .into_iter()
+                        .filter(|t| t.context == context)
+                    {
+                        if let Ok(page) = self.browser.page(Some(&t.id)) {
+                            let result = self
+                                .browser
+                                .wire
+                                .call(
+                                    &page.session,
+                                    "Inspector.flushRecording",
+                                    json!({"key":key}),
+                                )
+                                .await;
+                            if self.browser.page(Some(&t.id)).is_ok() {
+                                result?;
+                            }
+                        }
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            let registration = listener.registration;
+            // Detach first, then drain. The renderer cannot append a
+            // late input between the drain and the stop acknowledgement.
+            let effects = self.browser.wire.state(|s| s.remove_script(registration));
+            let result = Box::pin(self.browser.dispose_scripts(effects)).await;
+            self.record_actions();
+            let listener = self.recorder.active.remove(name).unwrap();
+            flush?;
+            result?;
+            ensure!(
+                !listener.overflow,
+                "input recording exceeded the event buffer"
+            );
+        }
+        Ok(Value::Null)
+    }
+
+    pub(super) fn recorder_page_closed(&mut self, name: &str, tab: &str) {
+        if let Some(listener) = self.recorder.active.get_mut(name) {
+            listener.pages.remove(tab);
+            if listener.last.as_ref().is_some_and(|row| row.tab == tab) {
+                listener.last = None;
+            }
+        }
+    }
+
+    pub(super) fn forget_recorder(&mut self, name: &str) {
+        if let Some(listener) = self.recorder.active.remove(name) {
+            let effects = self
+                .browser
+                .wire
+                .state(|s| s.remove_script(listener.registration));
+            self.browser.wire.release_all(effects);
+        }
+    }
+
+    pub(super) fn record_actions(&mut self) {
+        let mut rows = vec![];
+        for (name, listener) in &mut self.recorder.active {
+            let batch = listener.feed.drain();
+            listener.overflow |= batch.overflow;
+            for observation in batch.items {
+                let tab = observation.tab.clone();
+                if let Some(event) = listener.action(observation) {
+                    rows.push((name.clone(), tab, event));
+                }
+            }
+        }
+        for (name, tab, mut event) in rows {
+            if let (Ok(context), Ok(page)) = (self.context(&name), self.page(&tab)) {
+                event["page"] = reference(&page);
+                self.emit(&context, "recorderEvent", event);
+            }
+        }
+    }
+
+    pub(super) fn record_signal(&mut self, name: &str, tab: &str, kind: &str, popup: Option<&str>) {
+        if !self.recorder.active.contains_key(name) {
+            return;
+        }
+        let (Ok(context), Ok(page)) = (self.context(name), self.page(tab)) else {
+            return;
+        };
+        let mut event = self
+            .recorder
+            .active
+            .get_mut(name)
+            .unwrap()
+            .signal(tab, kind, popup);
+        event["page"] = reference(&page);
+        self.emit(&context, "recorderEvent", event);
+    }
+}

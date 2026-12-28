@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 impl Channel {
     pub(super) async fn events(&mut self) -> Result<()> {
         self.cdp_events()?;
+        self.record_actions();
         let batch = self.browser.wire.state(|s| {
             s.journal
                 .channel_events(self.cursor, &self.browser.contexts)
@@ -138,6 +139,9 @@ impl Channel {
         let scope = self.objects[&page].scope.clone();
         let context = self.context(&scope.context)?;
         let d = &event.data;
+        if matches!(event.event.as_str(), "dialog" | "download") {
+            self.record_signal(&scope.context, tab, &event.event, None);
+        }
         if matches!(
             event.event.as_str(),
             "framenavigated" | "framedetached" | "close"

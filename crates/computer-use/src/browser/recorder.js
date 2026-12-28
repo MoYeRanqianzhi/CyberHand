@@ -1,10 +1,11 @@
 // This runs in an isolated world. Do not expose recorder state to the
 // document or consume synthetic events dispatched by application scripts.
-key=>{
+(key,semantics,attribute="data-testid")=>{
     const report=globalThis[key]
     if(!report || report.dispose)return
     const stop=new AbortController()
     Object.defineProperty(report,"dispose",{value:()=>{
+        observer.disconnect()
         stop.abort()
         report.close?.()
         delete globalThis[key]
@@ -31,9 +32,20 @@ key=>{
         return parts.join("")
     }
     function locate(el){
-        const test=el.getAttribute("data-testid")
-        if(test && document.querySelectorAll('[data-testid="'+CSS.escape(test)+'"]').length===1)
+        const test=el.getAttribute(attribute)
+        if(test && document.querySelectorAll('['+CSS.escape(attribute)+'="'+CSS.escape(test)+'"]').length===1)
             return ["test",test]
+        if(semantics && !el.isContentEditable && el.type!=="password"){
+            const role=semantics.role(el)
+            // Prefer a named role when it identifies exactly one target.
+            // Ambiguous names fall back to a scoped CSS locator.
+            if(["button","link","textbox","searchbox","checkbox","radio","combobox","spinbutton"].includes(role)){
+                const name=semantics.label(el)
+                if(name.length<=160 && Array.from(document.querySelectorAll(el.localName+', [role]'))
+                    .filter(node=>semantics.role(node)===role && (!name||semantics.label(node)===name)).length===1)
+                    return [role,name]
+            }
+        }
         const name=el.getAttribute("aria-label")
         if(name && document.querySelectorAll('[aria-label="'+CSS.escape(name)+'"]').length===1)
             return ["label",name]
@@ -44,8 +56,29 @@ key=>{
             return [el.localName==="a"?"link":"button",text]
         return ["css",css(el)]
     }
-    function emit(el,action,value){
-        report(JSON.stringify({target:locate(el),action,value}))
+    // Identity is local to this registration and document. Never read
+    // the field value a second time while constructing accessibility data.
+    const refs=new WeakMap()
+    let next=0
+    function ref(el){
+        if(!refs.has(el))refs.set(el,"e"+(++next))
+        return refs.get(el)
+    }
+    function emit(el,action,value,event){
+        const target=locate(el)
+        if(!semantics){report(JSON.stringify({target,action,value}));return}
+        ref(document.body||document.documentElement)
+        const node={role:semantics.role(el),ref:ref(el)}
+        if(el.type==="password")node.role="textbox"
+        if(!el.isContentEditable && action!=="secret"){
+            const name=semantics.label(el)
+            if(name && name.length<=160)node.name=name
+        }
+        if(el.getRootNode().activeElement===el)node.active=true
+        if(el.checked)node.checked=true
+        if(action==="fill" && value)node.text=value
+        const modifiers=event?(event.altKey?1:0)|(event.ctrlKey?2:0)|(event.metaKey?4:0)|(event.shiftKey?8:0):0
+        report(JSON.stringify({target,action,value,node,modifiers}))
     }
     function handle(e){
         if(!e.isTrusted)return
@@ -67,7 +100,7 @@ key=>{
         }else if(e.type==="click" || e.type==="auxclick"){
             if(!e.detail || el.localName==="select" || el.type==="file")return
             if(el.type==="checkbox"||el.type==="radio")emit(el,el.checked?"check":"uncheck")
-            else emit(el,e.detail===2?"dblclick":"click",e.button===1?"middle":e.button===2?"right":"left")
+            else emit(el,e.detail===2?"dblclick":"click",e.button===1?"middle":e.button===2?"right":"left",e)
         }else if(e.type==="input"||e.type==="change"){
             // A field edited before recording began can still emit a
             // trusted change on blur. Only input identifies a new edit.
@@ -89,6 +122,14 @@ key=>{
             else emit(el,"fill",el.isContentEditable?el.innerText:el.value)
         }
     }
-    for(const type of ["click","auxclick","keydown","input","change"])
-        addEventListener(type,handle,{capture:true,signal:stop.signal})
+    // document.open() removes window listeners while preserving this
+    // document and its isolated world. Reattach on root replacement,
+    // without polling or installing duplicate listeners on normal edits.
+    function listen(){
+        for(const type of ["click","auxclick","keydown","input","change"])
+            addEventListener(type,handle,{capture:true,signal:stop.signal})
+    }
+    const observer=new MutationObserver(listen)
+    observer.observe(document,{childList:true})
+    listen()
 }

@@ -118,8 +118,16 @@ impl Client {
                     s.retire(&sid, id);
                     if let Some(page) = s.pages.get_mut(&sid) {
                         page.provisional.remove(id);
-                        if page.target == id && p["crashed"] == true {
-                            s.detach(&sid)
+                        if page.target == id {
+                            // The proxy may outlive its renderer. Retire
+                            // isolated readers and stale object references
+                            // before a cancelled command can report an
+                            // input gap in this already destroyed world.
+                            page.clear();
+                            s.events.push_back(event(&sid, "Runtime.executionContextsCleared", json!({})));
+                            if p["crashed"] == true {
+                                s.detach(&sid)
+                            }
                         }
                     }
                 }
@@ -387,14 +395,13 @@ impl State {
                         name: name.into(),
                     },
                 );
-                if !firefox
-                    && name == super::super::record::WORLD
-                    && let Some((key, _)) = page.scripts.recorder()
-                {
-                    self.events.push_back(emit(
-                        "Inspector.startRecorder",
-                        json!({"world":id,"key":key}),
-                    ));
+                if !firefox && name == super::super::record::WORLD {
+                    for (key, _) in page.scripts.recorders() {
+                        self.events.push_back(emit(
+                            "Inspector.startRecorder",
+                            json!({"world":id,"key":key}),
+                        ));
+                    }
                 }
                 emit(
                     method,

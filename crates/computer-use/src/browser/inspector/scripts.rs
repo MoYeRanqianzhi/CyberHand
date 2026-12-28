@@ -21,18 +21,33 @@ pub(super) struct Scripts {
     // document can retain a successful geolocation decision. Match
     // exact origins before the wildcard, just as the proxy does.
     geolocation: BTreeMap<String, bool>,
-    pub(super) readers: BTreeMap<i64, tokio::sync::oneshot::Sender<()>>,
+    // Binding and script installation are separate commands and may
+    // interleave across peers. Pair by registration identity, never by
+    // order or by the name of the shared isolated world.
+    recorders: BTreeMap<u64, String>,
+    pub(super) readers: BTreeMap<(i64, String), tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Scripts {
-    pub(super) fn recorder(&self) -> Option<(&str, &str)> {
-        let name = self.bindings.iter().find(|(_, w)| *w == WORLD)?.0;
-        let source = &self.entries.values().find(|(w, _)| w == WORLD)?.1;
-        Some((name, source))
+    pub(super) fn recorders(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.recorders.iter().filter_map(|(id, name)| {
+            let (world, source) = self.entries.get(id)?;
+            (world == WORLD && self.bindings.get(name) == Some(world))
+                .then_some((name.as_str(), source.as_str()))
+        })
     }
 
     pub(super) fn active(&self, key: &str) -> bool {
-        self.recorder().is_some_and(|(name, _)| name == key)
+        self.recorders().any(|(name, _)| name == key)
+    }
+
+    fn retire(&mut self, id: u64) {
+        self.entries.remove(&id);
+        if let Some(key) = self.recorders.remove(&id)
+            && !self.active(&key)
+        {
+            self.readers.retain(|(_, name), _| *name != key);
+        }
     }
 
     // The renderer supplies the execution context. Never let a document
@@ -123,7 +138,7 @@ impl Client {
             ))
         })?;
         let scope = Scope::Renderer(sid, target);
-        if self.page(sid, |page| Ok(page.scripts.recorder().is_some()))? {
+        if self.page(sid, |page| Ok(page.scripts.recorders().next().is_some()))? {
             self.webkit_world(scope, WORLD).await?;
         }
         if let Some(name) = channel {
@@ -212,7 +227,17 @@ impl Client {
         })?;
         for id in ids {
             if !self.firefox && world == WORLD {
-                self.start_recorder(sid, id).await?;
+                let keys = self.page(sid, |page| {
+                    Ok(page
+                        .scripts
+                        .recorders()
+                        .filter(|(_, script)| *script == source)
+                        .map(|(key, _)| key.to_owned())
+                        .collect::<Vec<_>>())
+                })?;
+                for key in keys {
+                    self.start_recorder(sid, id, &key).await?;
+                }
                 continue;
             }
             let params = json!({"contextId":id,"returnByValue":true,"expression":format!("{prefix}{source}\n;void 0")});
@@ -292,13 +317,11 @@ impl Client {
                     for item in items {
                         if let Some(key) = item["name"].as_str() {
                             page.scripts.bindings.remove(key);
+                            page.scripts.readers.retain(|(_, name), _| name != key);
                         } else {
                             let id = text(item, "identifier")?.parse::<u64>()?;
-                            page.scripts.entries.remove(&id);
+                            page.scripts.retire(id);
                         }
-                    }
-                    if page.scripts.recorder().is_none() {
-                        page.scripts.readers.clear()
                     }
                     Ok(())
                 })?;
@@ -312,6 +335,13 @@ impl Client {
                         .next
                         .checked_add(1)
                         .context("script identifiers exhausted")?;
+                    if let Some(key) = p["recordingKey"].as_str() {
+                        ensure!(
+                            world == WORLD && list.bindings.get(key).is_some_and(|w| w == WORLD),
+                            "recording binding is no longer active"
+                        );
+                        list.recorders.insert(list.next, key.to_owned());
+                    }
                     list.entries
                         .insert(list.next, (world.into(), source.into()));
                     Ok(list.next)
@@ -326,7 +356,7 @@ impl Client {
                 .await;
                 if result.is_err() {
                     let _ = self.page(sid, |page| {
-                        page.scripts.entries.remove(&id);
+                        page.scripts.retire(id);
                         Ok(())
                     });
                     let _ = self.refresh_scripts(sid).await;

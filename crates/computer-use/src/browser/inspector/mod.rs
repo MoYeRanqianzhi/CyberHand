@@ -150,7 +150,7 @@ impl Page {
     fn remove_world(&mut self, id: i64) {
         self.worlds.remove(&id);
         self.listeners.remove(&id);
-        self.scripts.readers.remove(&id);
+        self.scripts.readers.retain(|(world, _), _| *world != id);
         self.objects.retain(|_, (world, _)| *world != id);
     }
 }

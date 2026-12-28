@@ -26,7 +26,7 @@ impl Client {
             {
                 return Ok(json!({}));
             }
-            self.start_recorder(sid, id).await
+            self.start_recorder(sid, id, key).await
         } else {
             self.read_recording(sid, id, key).await
         };
@@ -39,7 +39,7 @@ impl Client {
                 if !page.scripts.active(key) {
                     return None;
                 }
-                page.scripts.readers.remove(&id);
+                page.scripts.readers.remove(&(id, key.into()));
                 s.events
                     .push_back(json!({"method":"Runtime.bindingCalled","sessionId":sid,
                     "params":{"name":key,"executionContextId":id,"overflow":true}}));
@@ -59,40 +59,35 @@ impl Client {
         Ok(json!({}))
     }
 
-    pub(super) async fn flush_recording(&self, sid: &str) -> Result<Value> {
-        let setup = self.page(sid, |page| {
-            let Some((key, _)) = page.scripts.recorder() else {
-                return Ok(None);
-            };
-            let worlds = page
+    pub(super) async fn flush_recording(&self, sid: &str, key: &str) -> Result<Value> {
+        let worlds = self.page(sid, |page| {
+            Ok(page
                 .worlds
                 .iter()
                 .filter_map(|(&id, world)| (world.name == WORLD).then_some(id))
-                .collect::<Vec<_>>();
-            Ok(Some((key.to_owned(), worlds)))
+                .collect::<Vec<_>>())
         })?;
-        if let Some((key, worlds)) = setup {
-            for id in worlds {
-                let params = json!({"contextId":id,"expression":format!("globalThis[{}]?.flush()",json!(key)),
+        for id in worlds {
+            let params = json!({"contextId":id,"expression":format!("globalThis[{}]?.flush()",json!(key)),
                     "awaitPromise":true,"returnByValue":true});
-                let result = self.evaluate(sid, "Runtime.evaluate", &params).await;
-                if self.page(sid, |page| Ok(page.worlds.contains_key(&id)))? {
-                    super::super::value(result?)?;
-                }
+            let result = self.evaluate(sid, "Runtime.evaluate", &params).await;
+            if self.page(sid, |page| Ok(page.worlds.contains_key(&id)))? {
+                super::super::value(result?)?;
             }
         }
         Ok(json!({}))
     }
 
-    pub(super) async fn start_recorder(&self, sid: &str, id: i64) -> Result<()> {
+    pub(super) async fn start_recorder(&self, sid: &str, id: i64, key: &str) -> Result<()> {
         let setup = self.page(sid, |page| {
-            if page.scripts.readers.contains_key(&id) {
+            if page.scripts.readers.contains_key(&(id, key.into())) {
                 return Ok(None);
             }
             let Some(world) = page.worlds.get(&id).filter(|w| w.name == WORLD) else {
                 return Ok(None);
             };
-            let Some((key, source)) = page.scripts.recorder() else {
+            let Some((key, source)) = page.scripts.recorders().find(|(name, _)| *name == key)
+            else {
                 return Ok(None);
             };
             let expr = format!(
@@ -129,13 +124,13 @@ impl Client {
     async fn read_recording(&self, sid: &str, id: i64, key: &str) -> Result<()> {
         let (tx, stop) = oneshot::channel();
         let Some((raw, target)) = self.page(sid, |page| {
-            if !page.scripts.active(key) || page.scripts.readers.contains_key(&id) {
+            if !page.scripts.active(key) || page.scripts.readers.contains_key(&(id, key.into())) {
                 return Ok(None);
             }
             let Some(world) = page.worlds.get(&id).filter(|w| w.name == WORLD) else {
                 return Ok(None);
             };
-            page.scripts.readers.insert(id, tx);
+            page.scripts.readers.insert((id, key.into()), tx);
             Ok(Some((world.raw.clone(), page.target.clone())))
         })?
         else {
@@ -164,7 +159,7 @@ impl Client {
         // may retire the document while the release acknowledgement is in flight.
         let sent = self.state(|s| -> Result<()> {
             let Some(page) = s.pages.get_mut(sid) else { return Ok(()) };
-            if !page.scripts.active(key) || page.scripts.readers.remove(&id).is_none() {
+            if !page.scripts.active(key) || page.scripts.readers.remove(&(id,key.into())).is_none() {
                 return Ok(());
             }
             let data = result?;

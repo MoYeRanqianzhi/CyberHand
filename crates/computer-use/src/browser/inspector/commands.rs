@@ -345,7 +345,7 @@ impl Client {
             "Inspector.worker" => self.initialize_worker(sid).await,
             "Inspector.positionUnavailable" | "Browser.grantPermissions" | "Browser.resetPermissions" if !ff => self.script(sid,method,p).await,
             "Inspector.startRecorder" | "Inspector.readRecording" if !ff => self.recorder_event(sid,method,p).await,
-            "Inspector.flushRecording" if !ff => self.flush_recording(sid).await,
+            "Inspector.flushRecording" if !ff => self.flush_recording(sid, text(p,"key")?).await,
             "Runtime.addBinding" | "Runtime.removeBinding" | "Page.addScriptToEvaluateOnNewDocument" | "Page.removeScriptToEvaluateOnNewDocument" | "Inspector.retireScripts" => self.script(sid,method,p).await,
             "Inspector.auth" if !ff => self.proxy(sid, "Emulation.setAuthCredentials", p.clone()).await,
             "Inspector.provisional" => {

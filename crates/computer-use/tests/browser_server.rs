@@ -62,6 +62,7 @@ async fn channel_server() -> Result<()> {
         peer(engine, &endpoint, "isolated").await?;
         peer(engine, &endpoint, "reuse").await?;
         peer(engine, &endpoint, "debug").await?;
+        peer(engine, &endpoint, "recorder").await?;
         peer(engine, &endpoint, "recordings").await?;
         assert!(server.connected());
         server.close().await?;

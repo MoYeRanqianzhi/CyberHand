@@ -7,16 +7,64 @@ use super::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub(super) const WORLD: &str = "CyberHand.Recorder";
 
 #[derive(Deserialize)]
-struct Input {
-    target: (String, String),
-    action: String,
+pub(super) struct Input {
+    pub target: (String, String),
+    pub action: String,
     #[serde(default)]
-    value: Value,
+    pub value: Value,
+    #[serde(default)]
+    pub node: Value,
+    #[serde(default)]
+    pub modifiers: u8,
+}
+
+// The registration is installed in all current and future documents of
+// one native context. Every subscriber owns its own bounded input queue.
+// A late subscriber cannot receive data queued for a previous binding.
+pub(super) struct Observation {
+    pub tab: String,
+    pub frames: Vec<usize>,
+    pub input: Input,
+}
+
+#[derive(Default)]
+pub(super) struct Batch {
+    pub items: Vec<Observation>,
+    pub overflow: bool,
+    bytes: usize,
+}
+
+pub(super) struct Feed {
+    pub ready: Arc<Notify>,
+    pub batch: Mutex<Batch>,
+    pub attribute: String,
+}
+
+impl Feed {
+    pub fn drain(&self) -> Batch {
+        std::mem::take(&mut *self.batch.lock().unwrap())
+    }
+    fn push(&self, row: Option<Observation>, size: usize) {
+        let mut batch = self.batch.lock().unwrap();
+        if let Some(row) = row
+            && !batch.overflow
+            && batch.items.len() < 1024
+            && batch.bytes + size <= 2 << 20
+        {
+            batch.items.push(row);
+            batch.bytes += size;
+        } else {
+            batch.overflow = true;
+        }
+        self.ready.notify_one();
+    }
 }
 
 struct Step {
@@ -36,6 +84,7 @@ impl Step {
 pub(super) struct Recording {
     pub key: String,
     pub run: Option<Uuid>,
+    pub feed: Option<Arc<Feed>>,
     steps: Vec<Step>,
     bytes: usize,
     truncated: bool,
@@ -46,6 +95,7 @@ impl Recording {
         let mut result = Self {
             key: format!("__ch_record_{}", Uuid::new_v4().simple()),
             run,
+            feed: None,
             steps: vec![],
             bytes: 0,
             truncated: false,
@@ -57,7 +107,22 @@ impl Recording {
         json!({"name":self.key,"executionContextName":WORLD})
     }
     pub fn source(&self) -> String {
-        format!("({})({})", include_str!("recorder.js"), json!(self.key))
+        let options = self
+            .feed
+            .as_ref()
+            .map(|f| {
+                format!(
+                    ",({})([], 'semantics', {{}}),{}",
+                    include_str!("selectors.js"),
+                    json!(f.attribute)
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "({})({}{options})",
+            include_str!("recorder.js"),
+            json!(self.key)
+        )
     }
     pub fn cleanup(&self, target: &Target, effects: &mut Vec<Effect>) {
         effects.push((
@@ -222,7 +287,7 @@ impl Recording {
 
 // The sibling index comes from the tab's frame tree, never from a page-
 // supplied selector. Nested frames remain addressable across origins.
-fn frame_locator(frames: &[Frame], id: &str) -> Option<String> {
+fn frame_path(frames: &[Frame], id: &str) -> Option<Vec<usize>> {
     let mut frame = frames.iter().find(|f| f.id == id)?;
     let mut path = Vec::new();
     while let Some(parent) = &frame.parent_id {
@@ -236,8 +301,13 @@ fn frame_locator(frames: &[Frame], id: &str) -> Option<String> {
         path.push(index);
         frame = frames.iter().find(|f| f.id == *parent)?;
     }
+    path.reverse();
+    Some(path)
+}
+
+fn frame_locator(frames: &[Frame], id: &str) -> Option<String> {
     let mut result = String::from("page");
-    for i in path.into_iter().rev() {
+    for i in frame_path(frames, id)? {
         result.push_str(&format!(".frameLocator(\"iframe,frame\").nth({i})"));
     }
     Some(result)
@@ -262,10 +332,31 @@ impl State {
             return;
         };
         let frames = self.frames_for(&page.session);
-        if let Some(recorder) = self.scripts.iter_mut().find_map(|s| s.recorder(&tab))
-            && p["name"] == recorder.key
+        let Some(name) = p["name"].as_str() else {
+            return;
+        };
+        let context = &page.info.context;
+        if let Some(recorder) = self
+            .scripts
+            .iter_mut()
+            .filter(|s| s.context == *context && s.tab.as_ref().is_none_or(|id| *id == tab))
+            .filter_map(|s| s.recording.as_mut())
+            .find(|rec| rec.key == name)
         {
-            if p["overflow"] == true {
+            if let Some(feed) = &recorder.feed {
+                let payload = p["payload"].as_str().unwrap_or_default();
+                let row = (|| {
+                    if p["overflow"] == true || payload.len() > 128 << 10 {
+                        return None;
+                    }
+                    Some(Observation {
+                        tab,
+                        frames: frame_path(&frames, &frame)?,
+                        input: serde_json::from_str(payload).ok()?,
+                    })
+                })();
+                feed.push(row, payload.len());
+            } else if p["overflow"] == true {
                 recorder.truncated = true
             } else if let Some(payload) = p["payload"].as_str() {
                 recorder.record(&frames, &frame, payload)
