@@ -4946,6 +4946,29 @@ def check_cdp(cli, root, origin):
     print("CDP discovery, profile, detach, preset restrictions and concurrent controller contexts passed.")
 
 
+def check_channel_tracing(peer,root):
+    """Never transfer another client's timeline, even after it disconnects."""
+    root.mkdir()
+    def scoped(*args,**kw):
+        return peer(*[arg.replace("--browser-root=","--browser-root="+root.name+"/") for arg in args],**kw)
+    check_chromium_tracing(scoped,root)
+    errors=peer("run-code",r"""async p=>{
+        const errors=[]
+        async function denied(fn){try{await fn()}catch(e){errors.push(e.message)}}
+        await browser.startTracing(p,{categories:["-*","blink.user_timing"]})
+        const other=await chromium.connect({preset:"remote"})
+        try{
+            const ctx=await other.newContext()
+            const tab=await ctx.newPage()
+            await tab.evaluate(()=>performance.mark("private"))
+            await denied(()=>browser.stopTracing())
+            await denied(()=>browser.startTracing())
+        }finally{await other.close()}
+        return errors
+    }""")["result"]
+    assert len(errors)==2 and all("another controller" in error for error in errors),errors
+
+
 def check_channel_cdp(cli,peer,engine,origin):
     """A shared endpoint can also be an unfiltered Playwright server."""
     if engine!="chromium":
@@ -5476,6 +5499,7 @@ def check_clients(cli,root,origin,config):
         assert page["tab"]!=second["tab"] and peer("eval","innerWidth")["result"]==690
         peer("title","--tab="+page["tab"],fail=True)
         check_channel_cdp(cli,peer,engine,origin)
+        if engine=="chromium":check_channel_tracing(peer,root/"ch-timeline")
         check_channel_callbacks(peer)
         check_channel_coverage(peer,engine)
         check_locator_handlers(peer)
@@ -5560,6 +5584,7 @@ def check_clients(cli,root,origin,config):
                 peer("context-new","same")
                 remote_page=peer("tab-new",origin+"/first","--isolated-context=same")
                 check_channel_cdp(cli,peer,engine,origin)
+                if engine=="chromium":check_channel_tracing(peer,root/"pw-timeline")
                 check_channel_callbacks(peer)
                 check_channel_coverage(peer,engine)
                 check_locator_handlers(peer)

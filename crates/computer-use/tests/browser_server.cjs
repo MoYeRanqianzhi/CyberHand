@@ -1359,6 +1359,30 @@ async function recordings(first,second){
         server.closeAllConnections()
     }
 }
+// Chromium's recorder includes the whole process. Do not publish a
+// partial recording when another controller visits during the trace.
+async function performanceTrace(browser){
+    const page=await browser.newPage()
+    try{
+        const options={categories:['-*','blink.user_timing']}
+        await browser.startTracing(page,options)
+        await assert.rejects(browser.startTracing(),/already running/)
+        await page.evaluate(()=>performance.mark('only-this-peer'))
+        const data=await browser.stopTracing()
+        assert(JSON.parse(data.toString()).traceEvents.some(e=>e.name==='only-this-peer'))
+        await assert.rejects(browser.stopTracing(),/not running/)
+        await browser.startTracing(undefined,options)
+        const visitor=await connect()
+        try{
+            await (await visitor.newPage()).goto('data:text/html,<title>Not shared</title>')
+            await assert.rejects(visitor.stopTracing(),/not running/)
+            await assert.rejects(browser.stopTracing(),/discarded/)
+            await assert.rejects(browser.startTracing(page),/shared|another controller/)
+        }finally{await visitor.close()}
+        assert.equal(await page.evaluate(()=>6*7),42)
+    }finally{await page.close()}
+}
+
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -1366,9 +1390,11 @@ async function test(){
         const [page] = first.contexts()[0].pages()
         assert.equal(await page.title(),'Shared')
         assert.equal(await page.evaluate(()=>document.title),'Shared')
+        if(engine==='chromium')await assert.rejects(first.startTracing(page),/dedicated temporary browser/)
         await sharedRoutes(first)
         return
     }
+    if(mode==='isolated' && engine==='chromium')await performanceTrace(first)
     const second = await connect()
     if(mode==='reuse'||mode==='recordings'){
         if(mode==='reuse')await reuse(first,second)

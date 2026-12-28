@@ -318,6 +318,56 @@ impl Browser {
         Ok((doc, page))
     }
 
+    // Chromium rejects hidden targets if its debugging registry is
+    // completely empty. A dedicated temporary server starts without
+    // tabs and can lose the last guest at any time. Keep a single inert
+    // hidden target on the browser root, outside all guest contexts.
+    // Only the initial bootstrap page belongs to this operation.
+    pub(super) async fn prepare_storage_target(&self) -> Result<()> {
+        let wire = &self.wire;
+        let initial = wire
+            .call(
+                "",
+                "Target.createTarget",
+                json!({"url":"about:blank","background":true,"focus":false}),
+            )
+            .await?;
+        let mut startup = super::Opening {
+            wire: wire.clone(),
+            id: text(&initial, "targetId")?.to_owned(),
+            context: false,
+        };
+        let hidden = wire
+            .call(
+                "",
+                "Target.createTarget",
+                json!({"url":"about:blank","background":true,"hidden":true}),
+            )
+            .await?;
+        let native = text(&hidden, "targetId")?;
+        wire.call("", "Target.closeTarget", json!({"targetId":startup.id}))
+            .await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            wire.wait(|s| {
+                s.targets
+                    .iter()
+                    .all(|t| t.native != startup.id)
+                    .then_some(())
+            }),
+        )
+        .await??;
+        startup.id.clear();
+        let target = wire
+            .call("", "Target.getTargetInfo", json!({"targetId":native}))
+            .await?;
+        ensure!(
+            target["targetInfo"]["type"] == "other",
+            "expected a hidden storage target"
+        );
+        Ok(())
+    }
+
     /// Context methods do not select or create a visible page. Chrome
     /// needs a target for some storage calls even before the first tab.
     pub(super) async fn context_storage(

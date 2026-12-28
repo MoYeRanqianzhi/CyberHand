@@ -16,6 +16,7 @@ use std::{
 };
 use uuid::Uuid;
 mod trace;
+pub(super) use trace::Outputs;
 pub use trace::{ChromiumTrace, ChromiumTracingOptions};
 
 pub(super) const CLOSED: &str = "Target page, context or browser has been closed";
@@ -141,8 +142,9 @@ impl Inbox {
 
 #[derive(Default)]
 pub(super) struct Sessions {
+    pub(super) dedicated: bool,
     channels: HashMap<Uuid, Channel>,
-    outputs: HashMap<Uuid, trace::Output>,
+    outputs: Outputs,
     // An empty entry is significant. A peer awaiting its first context
     // has no access to the controller's default profile. The names are
     // local to a peer while Chromium addresses contexts by native ID.
@@ -151,6 +153,7 @@ pub(super) struct Sessions {
 
 impl Sessions {
     pub(super) fn connect(&mut self, run: Uuid) {
+        self.another_controller();
         self.peers.insert(run, HashMap::new());
     }
 
@@ -181,8 +184,7 @@ impl Sessions {
 
     pub(super) fn release(&mut self, run: Option<Uuid>) -> Vec<Effect> {
         self.peers.retain(|id, _| run.is_some_and(|run| run != *id));
-        self.outputs
-            .retain(|_, output| run.is_some_and(|owner| output.run != owner));
+        self.outputs.release(run);
         self.channels
             .extract_if(|_, c| {
                 let owner = c.owner.or_else(|| c.trace.as_ref().map(|t| t.run));

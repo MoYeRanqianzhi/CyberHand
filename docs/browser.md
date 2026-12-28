@@ -858,7 +858,7 @@ ch browser tracing-stop receipt.zip
 
 ### Chromium 性能追踪
 
-在当前控制者启动的 Chromium 中，可以为 DevTools 的 Performance 面板录制原生 JSON。指定页面后使用该页面的调试连接，省略页面则使用浏览器连接。用 `screenshots: true` 录制画面。自定义 `categories` 会替换默认分类，前缀 `-` 表示排除。
+可以在本地 Chromium 或通过 Playwright 协议连接的独立 Chromium 中为 DevTools 的 Performance 面板录制原生 JSON。指定页面后使用该页面的调试连接，省略页面则使用浏览器连接。用 `screenshots: true` 录制画面。自定义 `categories` 会替换默认分类，前缀 `-` 表示排除。
 
 ```js
 await browser.startTracing(page, {screenshots: true, path: "perf/load.json"})
@@ -868,6 +868,8 @@ return {size: bytes.length}
 ```
 
 文件路径可选，需要工作区授权。缺少的父目录会自动创建。停止时返回同一份 JSON 的 `Uint8Array`，可用 `bytes.toString()` 读取文本。脚本单个返回缓冲区最多 24 MiB，仍受本次运行的堆预算限制。长时间录制可缩短采样区间或减少分类。Rust 宿主用 `Browser::start_tracing` 和 `ChromiumTrace::stop` 获取原始字节，收集上限为 64 MiB。
+
+CyberHand 服务端只允许单个客户端在使用临时配置、未加载用户扩展的独立 Chromium 进程中录制性能追踪。通过 `bind` 发布的浏览器不提供这项权限。连接其他 Playwright 服务端时，CyberHand 在取回文件前核对目标。尚未打开过页面的远端上下文无法核验，需先创建页面。远端必须可信，并且允许查看整个进程的性能数据。
 
 Chromium 的性能追踪覆盖整个进程，即使指定页面也可能包含其他标签的数据。每个进程同时只能录制一次。脚本不能追踪通过扩展或 CDP 接入的浏览器，存在其他控制者的私有上下文时也会拒绝录制。发现其他控制者的私有目标、脚本退出或取消时，尚未发布的录制会被丢弃。使用 Rust 原生接口时，宿主须确认有权查看整个进程。
 

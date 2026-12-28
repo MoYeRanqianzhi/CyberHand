@@ -277,7 +277,7 @@ mod tests {
         };
         // Start just the browser process. No client owns the initial
         // profile's download policy until the first CDP attachment.
-        let (mut process, Endpoint::WebSocket(url)) = launch.start().await? else {
+        let (mut process, Endpoint::WebSocket(url)) = launch.start(true).await? else {
             unreachable!()
         };
         let options = CdpOptions {

@@ -63,7 +63,7 @@ pub struct BrowserServer {
 impl BrowserServer {
     /// Launch a separate process. Each client starts with no contexts.
     pub async fn launch(options: Launch, server: ServerOptions) -> Result<Self> {
-        let mut browser = Box::pin(Browser::launch(options)).await?;
+        let mut browser = Box::pin(Browser::launch_for_server(options)).await?;
         let endpoint = browser.listen(String::new(), server, false).await?;
         Ok(Self { browser, endpoint })
     }

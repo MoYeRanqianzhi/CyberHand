@@ -1,13 +1,50 @@
 //! A protocol connection borrows only its published contexts. Keep CDP
 //! addresses on this side of the boundary and multiplex notifications
 //! alongside normal page events, even when a command has not replied.
-use super::channel::{Channel, Command, Object, Scope, reference};
+use super::channel::{Channel, Command, Object, Outcome, Scope, reference};
 use crate::browser::actions::text;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 impl Channel {
+    // DevTools tracing uses a browser-wide recorder even when a page
+    // supplies its attachment. Only the native owner can verify that
+    // no unrelated controller was present during the recording.
+    pub(super) fn chromium_tracing(&self, method: &str, p: &Value) -> Result<Command> {
+        let run = self.run;
+        let browser = self.browser.view();
+        if method == "stopTracing" {
+            return Ok(Command::Work(Box::pin(async move {
+                browser.stop_script_trace(run).await.map(Outcome::Archive)
+            })));
+        }
+        let tab = p
+            .get("page")
+            .map(|page| -> Result<_> {
+                Ok(self
+                    .objects
+                    .get(text(page, "guid")?)
+                    .filter(|o| o.kind == "Page")
+                    .context("expected a page from this browser")?
+                    .scope
+                    .tab
+                    .clone())
+            })
+            .transpose()?;
+        let options = serde_json::from_value(p.clone())?;
+        Ok(Command::operation(Box::pin(async move {
+            let page = tab
+                .as_deref()
+                .map(|id| browser.page(Some(id)))
+                .transpose()?;
+            browser
+                .start_script_trace(page.as_ref(), options, run)
+                .await?;
+            Ok(Value::Null)
+        })))
+    }
+
     pub(super) async fn new_cdp(
         &mut self,
         parent: &str,

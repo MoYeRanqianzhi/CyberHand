@@ -194,6 +194,26 @@ impl Browser {
         }
     }
 
+    /// Launch a Playwright server host. A temporary Chromium browser
+    /// without explicit extensions can reserve the entire timeline for
+    /// one guest. A persistent profile or an extension can have private
+    /// background activity even before its first page appears.
+    pub async fn launch_for_server(options: Launch) -> Result<Self> {
+        if options.browser.inspector()
+            || options.profile.is_some()
+            || !options.extensions.is_empty()
+        {
+            return Self::launch(options).await;
+        }
+        let browser = Self::start(&options, false).await?;
+        browser.prepare_storage_target().await?;
+        browser.wire.state(|s| {
+            s.launch_proxy = options.proxy.map(std::sync::Arc::new);
+            s.sessions.dedicated = true;
+        });
+        Ok(browser)
+    }
+
     pub async fn launch(options: Launch) -> Result<Self> {
         let browser = Box::pin(Self::launch_ready(&options)).await?;
         if let Some(proxy) = options.proxy {
@@ -206,7 +226,7 @@ impl Browser {
     }
 
     async fn launch_ready(options: &Launch) -> Result<Self> {
-        let mut browser = Self::start(options).await?;
+        let mut browser = Self::start(options, true).await?;
         if !browser.inspector() {
             return Ok(browser);
         }
@@ -235,7 +255,7 @@ impl Browser {
                 }
                 Err(_) => {
                     Box::pin(browser.close()).await?;
-                    browser = Self::start(options)
+                    browser = Self::start(options, true)
                         .await
                         .context("restarting Firefox before its first document")?;
                     browser
@@ -277,8 +297,8 @@ impl Browser {
         Ok(browser)
     }
 
-    async fn start(options: &Launch) -> Result<Self> {
-        let (process, endpoint) = options.start().await?;
+    async fn start(options: &Launch, startup_page: bool) -> Result<Self> {
+        let (process, endpoint) = options.start(startup_page).await?;
         let mut browser = match endpoint {
             launch::Endpoint::WebSocket(url) => Self::connect_native(&url, true).await?,
             launch::Endpoint::Pipe(pipe) => {

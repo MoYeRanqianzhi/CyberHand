@@ -483,10 +483,12 @@ impl Channel {
     }
 
     fn publish_context(&mut self, parent: &str, name: &str, options: Value) -> String {
-        self.browser.wire.state(|s| {
-            s.sessions
-                .publish(self.run, name, &self.browser.contexts[name])
-        });
+        if !self.private.contains(name) {
+            self.browser.wire.state(|s| {
+                s.sessions
+                    .publish(self.run, name, &self.browser.contexts[name])
+            });
+        }
         let scope = Scope {
             context: name.into(),
             ..Default::default()
@@ -631,6 +633,12 @@ impl Channel {
             self.private.insert(name.clone());
             name
         };
+        // Storage initialization can create a short-lived target before
+        // publishing the context object. Its owner is already known.
+        self.browser.wire.state(|s| {
+            s.sessions
+                .publish(self.run, &name, &self.browser.contexts[&name])
+        });
         let configured = async {
             Box::pin(self.browser.configure_context(Some(&name), &settings, true)).await?;
             if restore_tab {
@@ -650,6 +658,9 @@ impl Channel {
         let tab = match configured {
             Ok(tab) => tab,
             Err(e) => {
+                self.browser
+                    .wire
+                    .state(|s| s.sessions.revoke(self.run, &name));
                 // Configuration can partially mutate a previously
                 // parked partition. It is no longer a reuse candidate,
                 // even when closing it fails and teardown must retry.
@@ -696,6 +707,9 @@ impl Channel {
                 Box::pin(self.new_cdp(guid, &object, params)).await?
             }
             ("CDPSession", _) => return self.cdp_request(&object, method, params),
+            ("Browser", "startTracing" | "stopTracing") => {
+                return self.chromium_tracing(method, params);
+            }
             ("Browser", "newContext") => {
                 Box::pin(self.new_context(guid, params, None, false)).await?
             }
@@ -921,6 +935,7 @@ impl Channel {
         }
         Ok(match method {
             "send" if object.kind == "CDPSession" => json!({"result":result}),
+            "startTracing" if object.kind == "Browser" => Value::Null,
             "webmcpTools" => json!({"tools":result["tools"]}),
             "webmcpCallTool" => json!({"result":serialized::argument(&result["output"])}),
             "expect" if object.kind == "Frame" => Value::Null,

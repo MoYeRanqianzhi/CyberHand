@@ -28,7 +28,7 @@ async fn reply(peer: &mut Peer) -> Result<Value> {
     })
     .await?
 }
-async fn new_page(url: &str) -> Result<(Peer, String, String, String)> {
+async fn new_context(url: &str) -> Result<(Peer, String, String)> {
     let (mut peer, _) = connect_async(url).await?;
     send(
         &mut peer,
@@ -49,6 +49,10 @@ async fn new_page(url: &str) -> Result<(Peer, String, String, String)> {
         .as_str()
         .unwrap()
         .to_owned();
+    Ok((peer, browser, context))
+}
+async fn new_page(url: &str) -> Result<(Peer, String, String, String)> {
+    let (mut peer, browser, context) = new_context(url).await?;
     send(&mut peer, &context, "newPage", json!({})).await?;
     let frame = loop {
         let msg = peer.receive().await?.context("no frame")?;
@@ -58,6 +62,63 @@ async fn new_page(url: &str) -> Result<(Peer, String, String, String)> {
     };
     reply(&mut peer).await?;
     Ok((peer, browser, context, frame))
+}
+
+// A dedicated Chromium server must have no owner page to include in
+// its first guest's performance trace. Keep the browser process usable
+// after the last private context has been closed.
+#[tokio::test]
+#[ignore = "needs an installed Chromium browser"]
+async fn dedicated_server_isolates_the_performance_recorder() -> Result<()> {
+    let server = BrowserServer::launch(
+        Launch {
+            executable: std::env::var_os("CH_TEST_BROWSER").map(Into::into),
+            webmcp: true,
+            ..Default::default()
+        },
+        ServerOptions::default(),
+    )
+    .await?;
+    let owner = &server.browser;
+    let (mut client, browser, context, _) = new_page(server.ws_endpoint()).await?;
+    assert!(owner.tabs().is_empty());
+    assert!(owner.wire.state(|s| {
+        s.targets
+            .iter()
+            .all(|t| s.guest_contexts.contains(&t.info.context))
+    }));
+    send(&mut client, &browser, "startTracing", json!({})).await?;
+    reply(&mut client).await?;
+    let (mut other, _, _, _) = new_page(server.ws_endpoint()).await?;
+    other.close(None).await?;
+    send(&mut client, &browser, "stopTracing", json!({})).await?;
+    assert!(
+        reply(&mut client)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("discarded")
+    );
+    send(&mut client, &context, "close", json!({})).await?;
+    reply(&mut client).await?;
+    client.close(None).await?;
+    timeout(
+        Duration::from_secs(5),
+        owner.wire.wait(|s| s.targets.is_empty().then_some(())),
+    )
+    .await??;
+    let (mut later, _, ctx) = new_context(server.ws_endpoint()).await?;
+    send(&mut later, &ctx, "cookies", json!({"urls":[]})).await?;
+    assert_eq!(reply(&mut later).await?["cookies"], json!([]));
+    send(&mut later,&ctx,"setStorageState",json!({"storageState":{"cookies":[],"origins":[{"origin":"https://only.test","localStorage":[{"name":"peer","value":"later"}]}]}})).await?;
+    reply(&mut later).await?;
+    send(&mut later, &ctx, "storageState", json!({})).await?;
+    assert_eq!(
+        reply(&mut later).await?["origins"][0]["localStorage"][0]["value"],
+        "later"
+    );
+    later.close(None).await?;
+    server.close().await
 }
 
 #[tokio::test]

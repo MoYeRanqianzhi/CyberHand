@@ -31,6 +31,7 @@ struct Allocation {
     owner: String,
     kind: &'static str,
     order: u64,
+    dispose: &'static str,
     cleanup: Release,
 }
 
@@ -39,7 +40,18 @@ impl Allocation {
         let Ok(parent) = state.guid(&self.owner, self.kind) else {
             return;
         };
-        if self.kind == "Page" {
+        if self.dispose == "stopTracing" {
+            self.cleanup
+                .arm(self.owner.clone(), "Browser", "stopTracing", json!({}));
+        } else if self.dispose == "delete" {
+            if let Ok(artifact) = state.target(response, "artifact", "Artifact")
+                && artifact.parent == parent
+                && artifact.order > self.order
+            {
+                self.cleanup
+                    .arm(artifact.id.clone(), "Artifact", "delete", json!({}));
+            }
+        } else if self.kind == "Page" {
             if let Some(uid) = response["uid"].as_u64() {
                 self.cleanup.arm(
                     self.owner.clone(),
@@ -356,9 +368,11 @@ impl Rpc {
             // finish them after cancellation instead of throwing the
             // late reply away with an ordinary __abort__.
             let owner_kind = match method {
-                "registerLocatorHandler" => Some("Page"),
-                "newCDPSession" => Some("BrowserContext"),
-                "newBrowserCDPSession" => Some("Browser"),
+                "registerLocatorHandler" => Some(("Page", "unregisterLocatorHandler")),
+                "newCDPSession" => Some(("BrowserContext", "detach")),
+                "newBrowserCDPSession" => Some(("Browser", "detach")),
+                "startTracing" => Some(("Browser", "stopTracing")),
+                "stopTracing" => Some(("Browser", "delete")),
                 _ => None,
             };
             let mut permits = self
@@ -367,7 +381,7 @@ impl Rpc {
                 .await
                 .map_err(|_| self.error())?;
             let (tx, rx) = oneshot::channel();
-            let allocation = if let Some(kind) = owner_kind {
+            let allocation = if let Some((kind, dispose)) = owner_kind {
                 let (owner, order) = self.state(|s| -> Result<_> {
                     Ok((s.object(guid, kind)?.id.clone(), s.sequence))
                 })?;
@@ -381,6 +395,7 @@ impl Rpc {
                     owner,
                     kind,
                     order,
+                    dispose,
                     cleanup: Release {
                         permit: Some(permit),
                         action: None,
@@ -428,6 +443,9 @@ async fn drive(
     notify: &watch::Sender<()>,
 ) -> Result<()> {
     let mut pending = HashMap::<String, Reply>::new();
+    // Stopping an abandoned remote recorder produces a new artifact.
+    // Retire only the result of that specific stop on this browser.
+    let mut discarded = HashMap::<String, (String, u64)>::new();
     loop {
         tokio::select! {
             work=rx.recv()=>{
@@ -438,8 +456,14 @@ async fn drive(
                         continue;
                     }
                     Some(Work::Release{id,kind,method,params})=>{
-                        let Ok(guid)=state.lock().unwrap().guid(&id,kind).map(String::from) else{continue};
-                        json!({"id":Uuid::new_v4().simple().to_string(),"guid":guid,"method":method,"params":params,"metadata":{}})
+                        let data=state.lock().unwrap();
+                        let Ok(guid)=data.guid(&id,kind) else{continue};
+                        let key=Uuid::new_v4().simple().to_string();
+                        if kind=="Browser" && method=="stopTracing" {
+                            ensure!(discarded.len()<32,"too many unacknowledged trace discards");
+                            discarded.insert(key.clone(),(id,data.sequence));
+                        }
+                        json!({"id":key,"guid":guid,"method":method,"params":params,"metadata":{}})
                     }
                     Some(Work::Writers(ids))=>{
                         timeout(Duration::from_secs(5),async{
@@ -484,6 +508,19 @@ async fn drive(
             incoming=stream.receive()=>{
                 let Some(mut message)=incoming? else{break};
                 if let Some(id)=message["id"].as_str(){
+                    if let Some((parent,order))=discarded.remove(id){
+                        let guid={
+                            let data=state.lock().unwrap();
+                            let Ok(artifact)=data.target(&message["result"],"artifact","Artifact") else{continue};
+                            if artifact.order<=order || data.guid(&parent,"Browser").ok()!=Some(artifact.parent.as_str()){continue}
+                            data.guid(&artifact.id,"Artifact")?.to_owned()
+                        };
+                        timeout(Duration::from_secs(5),async{
+                            stream.send(json!({"id":Uuid::new_v4().simple().to_string(),"guid":guid,"method":"delete","params":{},"metadata":{}})).await?;
+                            stream.flush().await
+                        }).await??;
+                        continue
+                    }
                     // A cancelled request can race with its final response.
                     let Some(reply)=pending.remove(id) else {continue};
                     let result=if let Some(error)=message.get("error"){
@@ -653,6 +690,48 @@ mod tests {
             }
         }
         rpc.close().await;
+        Ok(())
+    }
+
+    // Neither boundary of a performance recording may leak a trace.
+    // After a late start, completion of our own stop also needs cleanup.
+    #[tokio::test]
+    async fn cancelled_trace_edges_discard_their_own_artifacts() -> Result<()> {
+        for method in ["startTracing", "stopTracing"] {
+            let (client, server) = duplex(8192);
+            let rpc = Rpc::start(Pipe::new(client));
+            let mut peer = Pipe::new(server);
+            peer.send(json!({"guid":"","method":"__create__","params":{"type":"Browser","guid":"browser","initializer":{}}})).await?;
+            peer.flush().await?;
+            rpc.wait(|s| Ok(s.objects.contains_key("browser").then_some(())))
+                .await?;
+            let task = tokio::spawn({
+                let rpc = rpc.clone();
+                async move { rpc.call("browser", method, json!({}), Duration::ZERO).await }
+            });
+            let mut command = peer.receive().await?.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            if method == "startTracing" {
+                peer.send(json!({"id":command["id"]})).await?;
+                peer.flush().await?;
+                command = timeout(Duration::from_secs(2), peer.receive())
+                    .await??
+                    .unwrap();
+                assert_eq!(command["guid"], "browser");
+                assert_eq!(command["method"], "stopTracing");
+            }
+            peer.send(json!({"guid":"browser","method":"__create__","params":{"type":"Artifact","guid":"blob","initializer":{}}})).await?;
+            peer.send(json!({"id":command["id"],"result":{"artifact":{"guid":"blob"}}}))
+                .await?;
+            peer.flush().await?;
+            let delete = timeout(Duration::from_secs(2), peer.receive())
+                .await??
+                .unwrap();
+            assert_eq!(delete["guid"], "blob");
+            assert_eq!(delete["method"], "delete");
+            rpc.close().await;
+        }
         Ok(())
     }
 

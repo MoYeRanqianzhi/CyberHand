@@ -373,7 +373,7 @@ fn webkit_command(exe: &Path) -> Result<Command> {
 }
 
 impl Launch {
-    pub(super) async fn start(&self) -> Result<(Process, Endpoint)> {
+    pub(super) async fn start(&self, startup_page: bool) -> Result<(Process, Endpoint)> {
         let exe = match &self.executable {
             Some(exe) => exe.clone(),
             None => self.browser.executable_for(self.headed)?,
@@ -502,6 +502,15 @@ impl Launch {
             cmd.arg(format!("--proxy-server={}", proxy.server))
                 .arg(format!("--proxy-bypass-list={}", proxy.chromium_bypass()));
         }
+        if !startup_page {
+            // Even an empty profile can start background extensions.
+            // A dedicated server has no owner tab and must keep its
+            // private profile out of a guest's performance timeline.
+            cmd.args([
+                "--disable-extensions",
+                "--disable-component-extensions-with-background-pages",
+            ]);
+        }
         if !self.extensions.is_empty() {
             let mut paths = Vec::new();
             for path in &self.extensions {
@@ -519,7 +528,11 @@ impl Launch {
         // Opening the extension approval UI in an existing user profile
         // uses an independent command and does not transfer ownership.
         let mut process = Process {
-            leader: Leader::spawn(cmd.arg("about:blank"))?,
+            leader: Leader::spawn(cmd.arg(if startup_page {
+                "about:blank"
+            } else {
+                "--no-startup-window"
+            }))?,
             _lock: lock,
             temporary,
         };

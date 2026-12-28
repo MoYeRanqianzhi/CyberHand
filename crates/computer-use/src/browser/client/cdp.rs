@@ -1,6 +1,7 @@
 //! Remote CDP objects are private to the script which opened them. The
 //! wire reader can deliver Fetch and Debugger events while the original
 //! operation is suspended; the interpreter never owns the transport.
+mod trace;
 use super::{PlaywrightBrowser, state::State};
 use crate::browser::{
     actions::text,
@@ -28,6 +29,8 @@ struct Client {
 #[derive(Default)]
 pub(super) struct Store {
     clients: HashMap<String, Client>,
+    trace: Option<trace::Recorder>,
+    outputs: crate::browser::session::Outputs,
     // Playwright context handles are local UUIDs. Chromium uses a
     // different identity in discovery results and notifications.
     contexts: HashMap<String, String>,
@@ -35,14 +38,24 @@ pub(super) struct Store {
 
 impl Store {
     pub fn close(&mut self, id: &str) {
+        if let Some(t) = self.trace.as_mut() {
+            t.closed(id)
+        }
         if let Some(c) = self.clients.get_mut(id) {
             c.inbox.closed = true
         }
     }
     pub fn forget_context(&mut self, id: &str) {
-        self.contexts.remove(id);
+        if let Some(native) = self.contexts.remove(id)
+            && let Some(t) = self.trace.as_mut()
+        {
+            t.verified(&native)
+        }
     }
     pub fn event(&mut self, id: &str, mut p: Value) -> Result<()> {
+        if let Some(t) = self.trace.as_mut() {
+            t.event(id, &p["params"])
+        }
         if let Some(c) = self.clients.get_mut(id) {
             text(&p, "method")?;
             c.inbox.push(&mut p);
@@ -211,6 +224,9 @@ impl PlaywrightBrowser {
     ) -> Result<Value> {
         ensure!(!self.engine.inspector(), "CDP sessions require Chromium");
         let run = run_id(p)?;
+        if action.starts_with("cdp-tracing-") {
+            return self.remote_trace(tab, p, run, action, limit).await;
+        }
         if action == "cdp-new" {
             return self.open_cdp(tab, p, run, limit).await;
         }
@@ -288,6 +304,7 @@ impl PlaywrightBrowser {
     }
 
     pub(super) async fn release_cdp(&self, run: Option<Uuid>) {
+        self.release_remote_trace(run).await;
         let ids = self.rpc.state(|s| {
             s.cdp
                 .clients

@@ -137,8 +137,17 @@ impl State {
         {
             let context = info["browserContextId"]
                 .as_str()
-                .or_else(|| self.find(session).map(|t| t.info.context.as_str()))
+                .or_else(|| {
+                    self.targets
+                        .iter()
+                        .find(|t| t.session == session)
+                        .map(|t| t.info.context.as_str())
+                })
                 .unwrap_or_default();
+            // A guest target is valid automation traffic but may be
+            // outside the scope of a process-wide performance recorder.
+            self.sessions
+                .trace_target(context, default, &self.cdp_contexts);
             // A server's guests use this same native socket. Accept
             // their events for dispatch without granting the owner's
             // script CDP sessions visibility into those targets.
@@ -146,7 +155,6 @@ impl State {
                 && !self.cdp_contexts.contains(context)
                 && !self.guest_contexts.contains(context)
             {
-                self.sessions.foreign_target();
                 // Detach before installing domains, running scripts or
                 // writing target metadata to any listener's history.
                 if method == "Target.attachedToTarget" && p["sessionId"].is_string() {

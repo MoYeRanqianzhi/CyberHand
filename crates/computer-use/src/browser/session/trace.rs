@@ -28,20 +28,78 @@ pub struct ChromiumTrace<'a> {
 
 // Scripts assemble the returned Uint8Array a piece at a time. Keep
 // unconsumed bytes in the host until the final read or run teardown.
-pub(super) struct Output {
-    pub(super) run: Uuid,
+struct Output {
+    run: Uuid,
     data: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(in crate::browser) struct Outputs(std::collections::HashMap<Uuid, Output>);
+
+impl Outputs {
+    pub fn release(&mut self, run: Option<Uuid>) {
+        self.0.retain(|_, o| run.is_some_and(|r| r != o.run));
+    }
+
+    pub fn store(&mut self, p: &Value, run: Uuid, bytes: Vec<u8>) -> Result<Value> {
+        let size = bytes.len();
+        ensure!(size > 0, "empty Chromium trace");
+        ensure!(
+            self.0.len() < 32
+                && self.0.values().map(|o| o.data.len()).sum::<usize>() + size <= 64 << 20,
+            "too many unconsumed Chromium trace bytes"
+        );
+        let id = Uuid::new_v4();
+        let mut receipt =
+            json!({"mime":"application/json","identifier":id.to_string(),"size":size});
+        if p.get("path").is_some() || p.get("filename").is_some() {
+            receipt["base64"] = Value::String(STANDARD.encode(&bytes));
+        }
+        self.0.insert(id, Output { run, data: bytes });
+        Ok(receipt)
+    }
+
+    pub fn read(&mut self, p: &Value, run: Uuid) -> Result<Value> {
+        let id = Uuid::parse_str(super::text(p, "identifier")?)?;
+        let start = usize::try_from(p["offset"].as_u64().context("expected a trace offset")?)?;
+        let output = self
+            .0
+            .get(&id)
+            .filter(|o| o.run == run)
+            .context("expired Chromium trace")?;
+        ensure!(start < output.data.len(), "invalid trace offset");
+        let end = (start + (512 << 10)).min(output.data.len());
+        let encoded = STANDARD.encode(&output.data[start..end]);
+        if end == output.data.len() {
+            self.0.remove(&id);
+        }
+        Ok(json!({"base64":encoded}))
+    }
 }
 
 pub(super) struct ScriptTrace {
     pub(super) run: Uuid,
     shared: bool,
+    ready: bool,
 }
 
 impl Sessions {
     // Even a short-lived foreign target can be present in a screenshot
     // or profile event. Once seen, never publish that recording.
-    pub(in crate::browser) fn foreign_target(&mut self) {
+    pub(in crate::browser) fn trace_target(
+        &mut self,
+        context: &str,
+        default: &str,
+        owned: &std::collections::HashSet<String>,
+    ) {
+        for trace in self.channels.values_mut().filter_map(|c| c.trace.as_mut()) {
+            if !super::visible(self.peers.get(&trace.run), Some(default), owned, context) {
+                trace.shared = true;
+            }
+        }
+    }
+
+    pub(super) fn another_controller(&mut self) {
         for trace in self.channels.values_mut().filter_map(|c| c.trace.as_mut()) {
             trace.shared = true;
         }
@@ -49,7 +107,7 @@ impl Sessions {
 }
 
 impl ChromiumTracingOptions {
-    fn config(self) -> Result<Value> {
+    pub(in crate::browser) fn config(self) -> Result<Value> {
         let mut include = Vec::new();
         let mut exclude = Vec::new();
         if let Some(categories) = self.categories {
@@ -132,11 +190,26 @@ impl Browser {
                     !s.sessions.channels.values().any(|c| c.trace.is_some()),
                     "Chromium tracing is already running"
                 );
+                ensure!(
+                    !self.guest
+                        || (s.sessions.dedicated
+                            && !self.contexts.contains_key("")
+                            && s.sessions.peers.contains_key(&run)),
+                    "remote Chromium tracing requires a dedicated temporary browser"
+                );
+                ensure!(
+                    s.sessions.peers.keys().all(|owner| *owner == run),
+                    "cannot trace a browser shared with another controller"
+                );
                 s.sessions
                     .channels
                     .get_mut(&client.id.unwrap())
                     .context(CLOSED)?
-                    .trace = Some(ScriptTrace { run, shared: false });
+                    .trace = Some(ScriptTrace {
+                    run,
+                    shared: false,
+                    ready: false,
+                });
                 Ok(())
             })?;
             // Discovery reports new targets, but it cannot tell us about
@@ -149,9 +222,18 @@ impl Browser {
                 .as_array()
                 .context("missing browser context list")?;
             ensure!(
-                self.wire.state(|s| ids
-                    .iter()
-                    .all(|id| id.as_str().is_some_and(|v| s.cdp_contexts.contains(v)))),
+                self.wire.state(|s| {
+                    let visible = |id: &str| {
+                        super::visible(
+                            s.sessions.peers.get(&run),
+                            s.cdp_default.as_deref(),
+                            &s.cdp_contexts,
+                            id,
+                        )
+                    };
+                    ids.iter().all(|id| id.as_str().is_some_and(visible))
+                        && s.targets.iter().all(|t| visible(&t.info.context))
+                }),
                 "cannot trace a browser with another controller's private context"
             );
         }
@@ -175,21 +257,44 @@ impl Browser {
             let page = (p["browserWide"] != true)
                 .then(|| self.page(Some(tab)))
                 .transpose()?;
-            let mut trace = self
-                .begin_chromium_trace(page.as_ref(), serde_json::from_value(p.clone())?, Some(run))
+            self.start_script_trace(page.as_ref(), serde_json::from_value(p.clone())?, run)
                 .await?;
-            // The run owns the channel until stop or script teardown.
-            trace.client.id.take();
             return Ok(Value::Null);
         }
+        let bytes = self.stop_script_trace(run).await?;
+        self.wire.state(|s| s.sessions.outputs.store(p, run, bytes))
+    }
+
+    pub(in crate::browser) async fn start_script_trace(
+        &self,
+        page: Option<&Page<'_>>,
+        options: ChromiumTracingOptions,
+        run: Uuid,
+    ) -> Result<()> {
+        let mut trace = self.begin_chromium_trace(page, options, Some(run)).await?;
+        // Only a fully started recorder may be stopped. A peer can
+        // pipeline two stops or stop while the native start is pending.
+        self.wire.state(|s| -> Result<()> {
+            let registration = s
+                .sessions
+                .channels
+                .get_mut(&trace.client.id.unwrap())
+                .and_then(|c| c.trace.as_mut())
+                .context(CLOSED)?;
+            registration.ready = true;
+            Ok(())
+        })?;
+        trace.client.id.take();
+        Ok(())
+    }
+
+    pub(in crate::browser) async fn stop_script_trace(&self, run: Uuid) -> Result<Vec<u8>> {
         let id = self
             .wire
             .state(|s| {
-                s.sessions.channels.iter().find_map(|(id, c)| {
-                    c.trace
-                        .as_ref()
-                        .is_some_and(|t| t.run == run)
-                        .then_some(*id)
+                s.sessions.channels.iter_mut().find_map(|(id, c)| {
+                    let trace = c.trace.as_mut()?;
+                    (trace.run == run && std::mem::take(&mut trace.ready)).then_some(*id)
                 })
             })
             .context("Chromium tracing is not running for this script")?;
@@ -199,44 +304,11 @@ impl Browser {
                 id: Some(id),
             },
         };
-        let bytes = trace.stop().await?;
-        let size = bytes.len();
-        let mut receipt =
-            json!({"mime":"application/json","identifier":id.to_string(),"size":size});
-        if p.get("path").is_some() || p.get("filename").is_some() {
-            receipt["base64"] = Value::String(STANDARD.encode(&bytes));
-        }
-        self.wire.state(|s| -> Result<()> {
-            let outputs = &mut s.sessions.outputs;
-            ensure!(
-                outputs.len() < 32
-                    && outputs.values().map(|o| o.data.len()).sum::<usize>() + size <= 64 << 20,
-                "too many unconsumed Chromium trace bytes"
-            );
-            outputs.insert(id, Output { run, data: bytes });
-            Ok(())
-        })?;
-        Ok(receipt)
+        trace.stop().await
     }
 
     pub(super) fn chromium_trace_read(&self, p: &Value, run: Uuid) -> Result<Value> {
-        let id = Uuid::parse_str(super::text(p, "identifier")?)?;
-        let start = usize::try_from(p["offset"].as_u64().context("expected a trace offset")?)?;
-        let chunk = self.wire.state(|s| -> Result<Vec<u8>> {
-            let outputs = &mut s.sessions.outputs;
-            let output = outputs
-                .get(&id)
-                .filter(|o| o.run == run)
-                .context("expired Chromium trace")?;
-            ensure!(start < output.data.len(), "invalid trace offset");
-            let end = (start + (512 << 10)).min(output.data.len());
-            let chunk = output.data[start..end].to_vec();
-            if end == output.data.len() {
-                outputs.remove(&id);
-            }
-            Ok(chunk)
-        })?;
-        Ok(json!({"base64":STANDARD.encode(chunk)}))
+        self.wire.state(|s| s.sessions.outputs.read(p, run))
     }
 }
 
