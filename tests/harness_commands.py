@@ -169,7 +169,7 @@ def idle(proc, seconds):
                 before=before, after=after)
 
 
-def exercise(proc, hwnd, settings, samples, seconds, strict):
+def exercise(proc, hwnd, settings, samples, seconds, strict, soak=0):
     scale = check(dpi(hwnd)) / 96
 
     def key(token):
@@ -226,6 +226,7 @@ def exercise(proc, hwnd, settings, samples, seconds, strict):
     starts, filters, pins = [], [], []
     missing = changed = 0
     reused = notices = 0
+    edits = [("n", 330), ("e", 160), ("w", 92), ("back", 160), ("w", 92)]
     last = None
     pinned = None
     begin = sample(proc)
@@ -235,7 +236,7 @@ def exercise(proc, hwnd, settings, samples, seconds, strict):
         reused += first[0] == last
         # This fixed local catalog has eight, three and one matching
         # rows. Backspace expands the menu into its original allocation.
-        for token, height in [("n", 330), ("e", 160), ("w", 92), ("back", 160), ("w", 92)]:
+        for token, height in edits:
             time.sleep(.06)
             ms, found, gap = step(token, height)
             filters.append(ms)
@@ -280,6 +281,24 @@ def exercise(proc, hwnd, settings, samples, seconds, strict):
         assert uuid.UUID(json.loads(settings.read_text())["pinned_session"]) == pinned
         _, pinned, _ = confirm(pinned)
     log(rapid_new=summary(bursts), typo_recovered=len(bursts))
+    # Observe a live editor after many more filter, confirm and dismiss
+    # cycles. Checkpoint both sides of the short retention interval.
+    # A constant cost while parked differs from handles or private bytes
+    # accumulating after the native target is gone. Keep these longer
+    # pauses outside the latency distributions above.
+    for index in range(1, soak + 1):
+        _, first, _ = step("/", 432)
+        for token, height in edits:
+            _, found, gap = step(token, height)
+            if strict:
+                assert not gap and found[0] == first[0], (index, token, first, found)
+        _, pinned, _ = confirm(pinned)
+        if index in (5, soak) or index % 100 == 0:
+            after_dismiss = sample(proc)
+            wait(proc, lambda: not find(None, "CyberHand commands"), "soak retirement", 3)
+            time.sleep(.2)
+            assert window(proc.pid, "Harness")[0] == hwnd
+            log(soak_cycles=index, after_dismiss=after_dismiss, retired=sample(proc))
     key("esc")
     wait(proc, lambda: not window(proc.pid, "Harness"), "hide")
     time.sleep(.3)
@@ -293,11 +312,14 @@ def main():
     parser.add_argument("app", type=Path)
     parser.add_argument("--cold", type=int, default=5)
     parser.add_argument("--samples", type=int, default=20)
+    parser.add_argument("--soak", type=int, default=0,
+                        help="extra confirmation cycles with resource checks after window retirement")
     parser.add_argument("--idle", type=float, default=5.)
     parser.add_argument("--expect-reuse", action="store_true")
     args = parser.parse_args()
-    if not __debug__ or not math.isfinite(args.idle) or min(args.cold, args.samples, args.idle) <= 0:
-        parser.error("enable assertions and use positive sample counts and idle duration")
+    if (not __debug__ or not math.isfinite(args.idle) or args.soak < 0
+            or min(args.cold, args.samples, args.idle) <= 0):
+        parser.error("enable assertions, positive sample counts and idle duration, non-negative soak")
     app = args.app.resolve(strict=True)
     times, slashes = [], []
     with desktop() as name:
@@ -308,7 +330,7 @@ def main():
                 if last:
                     log(launch=summary(times), editor_size=size, dpi=dpi(hwnd))
                 slashes.append(exercise(proc, hwnd, settings, args.samples if last else 0,
-                                        args.idle, args.expect_reuse))
+                                        args.idle, args.expect_reuse, args.soak))
     log(cold_slash=summary(slashes))
 
 

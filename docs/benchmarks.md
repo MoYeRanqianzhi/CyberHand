@@ -474,6 +474,12 @@ Windows 使用 [私有桌面测试](../tests/harness_commands.py)，需要 Pytho
 python -B tests/harness_commands.py target/release/cyberhand-harness.exe --cold 20 --samples 40 --idle 5 --expect-reuse
 ```
 
+要观察反复关闭后是否还占用资源，可另跑一次长循环。每轮都筛选、退格、重新输入并确认新会话。脚本在第 5 轮、每 100 轮和最后一轮分别读取关闭后的进程计数器，等候选窗口销毁后再读一次。编辑器进程始终保持打开。
+
+```powershell
+python -B tests/harness_commands.py target/release/cyberhand-harness.exe --cold 1 --samples 5 --idle 1 --soak 500 --expect-reuse
+```
+
 X11 使用常驻 CLI 输入。`--cold-commands` 单独测试新进程，每次使用空的图形缓存目录，首次打开菜单时检查它已映射。普通模式单列第一个完整筛选周期，再按 `--samples` 统计后续周期的延迟与 CPU 时间。脚本还会验证编辑器焦点、筛选后在同一点单击，以及任务结束后需要再次确认。Wayland 使用 [内嵌菜单测试](../tests/harness_wayland.py)，环境要求同 [Wayland 测试](../tests/wayland.py)。它通过截图检查选中行、过滤、退格、确认和关闭，并在指定 `--idle` 时分别测量各状态的进程开销。
 
 两套 Linux 测试都可以加 `--navigation 6`，在不滚动列表的情况下用上下键交替切换前两项。按每秒 30 和 60 键各运行 6 秒，记录实际耗时和 Harness 进程的 CPU 时间、常驻内存，再用截图检查高亮能否恢复原样。脚本统计已发送的按键数。处理较慢时多个按键可能合并到一帧。
@@ -485,6 +491,7 @@ xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 -B tests/harness.py targ
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 -B tests/harness.py target/release/cyberhand target/release/cyberhand-harness --xvfb --samples 30 --idle 5 --navigation 6 --expect-reuse
 python3 -B tests/harness_wayland.py target/release/cyberhand target/release/cyberhand-harness --idle 5 --navigation 6
 cargo test --release --locked -p cyberhand-harness --lib -- --ignored --nocapture measure_command_edits
+cargo test --release --locked -p cyberhand-harness --lib -- --ignored --nocapture partial_editor_writes_match_fresh_rasters
 ```
 
 **选区**　要验证 GTK 的隐藏选区窗口、中文选区、空选区和密码框，可以在安装了 GTK 3、AT-SPI 与 IceWM 的环境中单独运行[选区测试](../tests/harness_selection.py)。
