@@ -124,6 +124,54 @@ def exercise(binary, root, origin, *options, testing=False):
         assert {"browser_navigate", "browser_click", "browser_run_code_unsafe",
                 "browser_route", "browser_network_request", "browser_tabs",
                 "browser_generate_locator", "browser_webmcp_call", "browser_devices"} <= names
+        if "--output-dir" in options:
+            base=root/"workspace"
+            directory=base/"automatic"
+            assert directory.is_dir()
+            browser("navigate",url=origin+"/first?ticket=private-example")
+            browser("navigate","b",url=origin+"/other")
+            def capture(thread="a",**kwargs):
+                receipt=browser("take_screenshot",thread,**kwargs)["result"]
+                path=Path(receipt["path"])
+                assert not path.is_absolute(),receipt
+                path=base/path
+                assert path.read_bytes().startswith(b"\x89PNG"),path
+                return path
+            old=capture()
+            peer=capture("b")
+            named=capture(filename="named.png")
+            assert old.parent==peer.parent==directory and named.parent==base
+            assert old.is_file()
+            fresh=capture()
+            assert not old.exists() and fresh.exists() and peer.exists() and named.exists()
+            # Quota management must forget a file edited by its recipient.
+            fresh.write_bytes(b"changed by the test")
+            last=capture()
+            assert fresh.read_bytes()==b"changed by the test" and last.exists()
+            received=browser("evaluate",function="""()=>{
+                const a=document.createElement('a')
+                a.href='/bytes';a.download='../host.bin';a.click()
+            }""")
+            for _ in range(50):
+                if received.get("savedDownloads"):
+                    break
+                time.sleep(.03)
+                received=browser("downloads")
+            assert len(received.get("savedDownloads",[]))==1,received
+            saved=base/received["savedDownloads"][0]["path"]
+            assert saved.parent==directory and saved.name.startswith("download-"),saved
+            assert saved.read_bytes()[:256]==bytes(range(256))
+            assert not (base/"host.bin").exists() and not last.exists()
+            assert "savedDownloads" not in browser("downloads")
+            assert named.exists() and peer.exists() and fresh.exists()
+            logs=[log.read_text(encoding="utf-8") for log in directory.glob("session-*/session.md")]
+            assert len(logs)==2 and all("browser_navigate" in log for log in logs),logs
+            assert all("private-example" not in log for log in logs)
+            assert sum("browser_evaluate" in log for log in logs)==1
+            browser("close")
+            browser("close","b")
+            print("MCP private output receipts, per-owner limits, downloads and logs passed.")
+            return
         if "--image-responses" in options:
             mode=options[options.index("--image-responses")+1]
             url=origin+"/first?code=sample-value&keep=ok#ticket=fragment-value"
@@ -721,6 +769,10 @@ if __name__ == "__main__":
                 exercise(executable, root, url, "--preset", "testing", "--headless",
                          "--config", "cases", testing=True)
                 args = ["--browser", "--browser-preset", "testing","--browser-review-stdio"]
+                exercise(executable,root,url,*args,"--output-dir",str(root/"workspace"/"automatic"),
+                         "--output-max-size","100","--save-session","--image-responses","omit",
+                         "--file-paths","relative","--browser-root",str(root/"workspace"),
+                         "--redact-url-params","ticket")
                 exercise(executable,root,url,*args,"--image-responses","only","--snapshot-boxes")
                 exercise(executable,root,url,*args,"--image-responses","omit","--snapshot-mode","none",
                          "--browser-root",str(root/"workspace"),"--redact-url-params","code,ticket",

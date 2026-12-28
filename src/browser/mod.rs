@@ -130,6 +130,9 @@ struct Instance {
     initialized: BTreeSet<String>,
     contexts: BTreeMap<String, profile::Profile>,
     uploads: Vec<tempfile::TempDir>,
+    // Stable download IDs already copied to host-managed output. Their
+    // lifetime cannot span a session replacement.
+    exported: Option<std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>>,
     // A destination is only a hint to the same host which authorized
     // the recording. The browser and extension never handle file paths.
     video_names: BTreeMap<String, (Access, String)>,
@@ -710,6 +713,7 @@ impl Pool {
                 },
                 contexts: BTreeMap::new(),
                 uploads: Vec::new(),
+                exported: None,
                 video_names: BTreeMap::new(),
             });
             let entry = state.as_ref().unwrap();

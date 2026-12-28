@@ -10,6 +10,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf, rc::Rc, time::Duration};
+mod output;
 mod settings;
 use settings::{Images, Settings};
 
@@ -38,6 +39,8 @@ pub(crate) struct Options {
     browser_review_stdio: bool,
     #[command(flatten)]
     settings: Settings,
+    #[command(flatten)]
+    output: output::OutputOptions,
 }
 
 // One definition drives both discovery and the closed input boundary.
@@ -1026,6 +1029,7 @@ pub(crate) struct Gateway {
     // owner for that input, distinct from any paused fixture script.
     direct_input: uuid::Uuid,
     settings: Rc<Settings>,
+    output: Rc<output::Output>,
     review_stdio: bool,
     pool: Pool,
     home: PathBuf,
@@ -1052,6 +1056,7 @@ impl Gateway {
             run: Default::default(),
             direct_input: uuid::Uuid::new_v4(),
             settings: Rc::new(options.settings),
+            output: Rc::new(output::Output::new(&home, root.as_deref(), options.output)?),
             home,
             root,
             preset: options.browser_preset,
@@ -1065,6 +1070,7 @@ impl Gateway {
     pub fn peer(&self) -> Self {
         Self {
             pool: Pool::default(),
+            output: Rc::new(self.output.peer()),
             ..self.clone()
         }
     }
@@ -1436,39 +1442,51 @@ impl Gateway {
     }
 
     pub async fn content(&self, owner: &Controller, name: &str, p: Value) -> Value {
-        let result = self.execute(owner, name, p).await.and_then(|mut row| {
-            super::redact_fixtures(&mut row["result"]);
-            let mut blocks = Vec::new();
-            if matches!(name, "take_screenshot" | "annotate") && row["result"]["base64"].is_string()
-            {
-                let data = row["result"]["base64"].take();
+        let log = self.output.save_session.then(|| p.clone());
+        let result = Box::pin(self.observed(owner, name, p))
+            .await
+            .and_then(|mut row| {
+                super::redact_fixtures(&mut row["result"]);
+                let mut blocks = Vec::new();
+                if matches!(name, "take_screenshot" | "annotate")
+                    && row["result"]["base64"].is_string()
+                {
+                    let data = row["result"]["base64"].take();
+                    ensure!(
+                        data.as_str().unwrap().len() <= 44 << 20,
+                        "image too large, request a smaller screenshot"
+                    );
+                    if self.settings.images() != Images::Omit {
+                        blocks.push(
+                            json!({"type":"image","mimeType":row["result"]["mime"],"data":data}),
+                        );
+                    }
+                    if self.settings.images() == Images::Only {
+                        return Ok(json!({"isError":false,"content":blocks}));
+                    }
+                    row["result"].as_object_mut().unwrap().remove("base64");
+                }
+                self.settings.filter(&mut row);
+                let text = row.to_string();
                 ensure!(
-                    data.as_str().unwrap().len() <= 44 << 20,
-                    "image too large, request a smaller screenshot"
+                    text.len() <= 8 << 20,
+                    "large browser response. Filter results or provide a filename"
                 );
-                if self.settings.images() != Images::Omit {
-                    blocks
-                        .push(json!({"type":"image","mimeType":row["result"]["mime"],"data":data}));
-                }
-                if self.settings.images() == Images::Only {
-                    return Ok(json!({"isError":false,"content":blocks}));
-                }
-                row["result"].as_object_mut().unwrap().remove("base64");
-            }
-            self.settings.filter(&mut row);
-            let text = row.to_string();
-            ensure!(
-                text.len() <= 8 << 20,
-                "large browser response. Filter results or provide a filename"
-            );
-            blocks.push(json!({"type":"text","text":text}));
-            Ok(json!({"isError":false,"content":blocks}))
-        });
-        match result {
+                blocks.push(json!({"type":"text","text":text}));
+                Ok(json!({"isError":false,"content":blocks}))
+            });
+        let reply = match result {
             Ok(out) => out,
             Err(e) => {
                 json!({"isError":true,"content":[{"type":"text","text":self.settings.text(&e.to_string())}]})
             }
+        };
+        if let Some(mut args) = log {
+            self.settings.filter(&mut args);
+            if let Err(error) = Box::pin(self.output.record(owner, name, args, &reply)).await {
+                eprintln!("Could not save browser session log: {error}");
+            }
         }
+        reply
     }
 }

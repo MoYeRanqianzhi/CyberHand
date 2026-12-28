@@ -1455,6 +1455,17 @@ ch mcp --browser --browser-preset reader --browser-root ./artifacts
 
 遮盖仅影响输出。网页、脚本仍然能读取原始 URL，截图、下载、HAR、追踪、登录态等文件可能包含原始数据。
 
+如果宿主希望自动保留截图、PDF、视频、追踪和下载，可指定独立的输出目录。
+
+```sh
+ch mcp --browser --browser-root ./workspace --output-dir ./workspace/output --file-paths relative --output-max-size 104857600
+```
+
+- `--output-dir` 允许宿主自动命名和保存文件。它不授予脚本读取文件的权限。显式文件名仍由 `--browser-root` 限定。相对路径以工作区为准，外部目录仍显示绝对路径。可用 `--file-paths absolute` 显示完整路径。
+- `--output-max-size` 按每个对话的自动文件总字节数回收较早文件。单个超限文件会保留到下一次成功写入。仅跟踪本次服务的自动文件，跳过已修改的文件、显式命名的文件和会话日志。
+- 工具在当前标签上发现下载后，会把已完成的内容另存为随机命名的 `.bin`，回复里的 `savedDownloads` 包含下载 ID 和保存路径。较慢的下载可在下一次调用时收取，或使用 `browser_download` 等待完成。外接原生浏览器不会自动导出。
+- `--save-session` 为每个对话单独创建 `session-…/session.md`，向标准错误报告目录。日志可能包含敏感网页内容，只在受信任的目录启用。只指定日志或配额时，默认输出到 CyberHand 数据目录下的 `browser/mcp-output`。
+
 需要本机 HTTP 客户端时，在 `ch mcp --browser` 或 `ch run-test-mcp-server` 后加 `--port 0` 自动分配端口，也可指定端口和回环地址 `--host 127.0.0.1`。启动时的一行 JSON 包含 Streamable HTTP 的 `url` 和旧客户端的 `sse` 地址。地址包含私有随机路径，请只交给受信任的客户端。HTTP 不开放桌面工具。
 
 每次初始化分配独立的 MCP 会话。HTTP 后续请求带上响应的 `Mcp-Session-Id`。发 DELETE 可关闭该会话，空闲 30 分钟也会回收。旧版 SSE 订阅断开时回收。会话之间可用相同的浏览器名和线程名。按 Ctrl+C 或把私有地址末尾的 `/mcp` 替换成 `/close` 后发送 POST，可停止整个服务并释放临时资源。
