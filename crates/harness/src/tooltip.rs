@@ -2,7 +2,7 @@
 //! presentation surface. It is discarded on edit, leave or focus change.
 use crate::{
     Preview,
-    placement::{TEXT_INSET, usable},
+    placement::TEXT_INSET,
     render::{Canvas, Frame},
 };
 use anyhow::{Context, Result};
@@ -165,7 +165,7 @@ impl Popup {
         let mut sample = self.frame.panel_sample;
         if size != previous {
             if !crate::wayland() {
-                let position = Self::position(parent, size, scale, None)?;
+                let position = Self::position(parent, &self.canvas, size, scale, None)?;
                 if self.frame.blend != crate::render::DesktopBlend::Live {
                     // Never capture a mapped menu or stretch a sample
                     // when changing sides near the edge of a monitor.
@@ -233,7 +233,7 @@ impl Popup {
                 submitted: false,
             });
         }
-        let at = Self::position(parent, size, scale, center)?;
+        let at = Self::position(parent, canvas, size, scale, center)?;
         let window = Self::window(events, at, size, false, center.is_some())?;
         let canvas = canvas.detail(window.clone(), &contents.mask, photo, &mut frame)?;
         Self::present(window, canvas, frame)
@@ -241,13 +241,14 @@ impl Popup {
 
     fn position(
         parent: &Window,
+        canvas: &Canvas,
         size: PhysicalSize<u32>,
         scale: f32,
         center: Option<f32>,
     ) -> Result<PhysicalPosition<i32>> {
         let origin = parent.inner_position()?;
         let monitor = parent.current_monitor().context("no monitor for popup")?;
-        let [left, top, right, bottom] = usable(&monitor);
+        let [left, top, right, bottom] = canvas.panel_bounds(&monitor);
         // Match the editor's separate pixel rounding for the inset and
         // attachment. Only a centered popup needs the native window width.
         let anchor = match center {

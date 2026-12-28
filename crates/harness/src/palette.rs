@@ -616,17 +616,9 @@ impl Panel {
         self.pending = false;
         if (!self.rows.is_empty() || self.is_timeline()) && !crate::wayland() {
             popup.window.set_cursor(CursorIcon::Pointer);
-            if let Ok(origin) = popup.window.inner_position()
-                && let Ok(([x, y], _)) = cyberhand_computer_use::desktop::pointer()
-            {
-                let at = [x - origin.x, y - origin.y];
-                let size = popup.window.inner_size();
-                if (0..size.width as i32).contains(&at[0])
-                    && (0..size.height as i32).contains(&at[1])
-                {
-                    self.last_pointer = Some(at);
-                    self.pointed = self.hit(at, popup.frame.scale);
-                }
+            if let Some(at) = popup.canvas.panel_pointer(&popup.window) {
+                self.last_pointer = Some(at);
+                self.pointed = self.hit(at, popup.frame.scale);
             }
         } else if !crate::wayland() {
             popup.window.set_cursor(CursorIcon::Default);
@@ -1150,7 +1142,7 @@ impl Preview {
         {
             // Keep the popup on the same side throughout a query, even
             // if the editor has been dragged close to the top of a screen.
-            let [_, top, _, bottom] = crate::placement::usable(&monitor);
+            let [_, top, _, bottom] = self.canvas.panel_bounds(&monitor);
             let y = self.window.inner_position()?.y;
             let above = (y - top) as f32 / self.frame.scale + crate::tooltip::ABOVE;
             p.fixed_height = above < Caption::height(1);

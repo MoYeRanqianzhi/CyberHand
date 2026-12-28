@@ -18,6 +18,7 @@ use x11rb::{
 
 pub(super) struct Display {
     conn: Arc<RustConnection>,
+    root: u32,
     pub alpha: bool,
     managed: bool,
 }
@@ -37,19 +38,34 @@ impl Display {
     pub fn open() -> Result<Self> {
         let (conn, screen) = x11rb::connect(None)?;
         let name = format!("_NET_WM_CM_S{screen}");
-        let root = conn.get_window_attributes(conn.setup().roots[screen].root)?;
+        let root = conn.setup().roots[screen].root;
+        let attributes = conn.get_window_attributes(root)?;
         let selection = conn.intern_atom(true, name.as_bytes())?.reply()?.atom;
         let alpha = selection != x11rb::NONE
             && conn.get_selection_owner(selection)?.reply()?.owner != x11rb::NONE;
-        let managed = root
+        let managed = attributes
             .reply()?
             .all_event_masks
             .contains(EventMask::SUBSTRUCTURE_REDIRECT);
         Ok(Self {
             conn: Arc::new(conn),
+            root,
             alpha,
             managed,
         })
+    }
+
+    pub fn work_area(&self) -> Option<[i32; 4]> {
+        crate::placement::x11_work_area(&self.conn, self.root)
+    }
+
+    // Query the actual client in the same request stream as its resize.
+    // X gives us local pixel coordinates directly, with no desktop
+    // enumeration or round trip to translate the client's new origin.
+    pub fn pointer(&self, window: &Window) -> Option<[i32; 2]> {
+        let id = crate::placement::x11_id(window).ok()?;
+        let p = self.conn.query_pointer(id).ok()?.reply().ok()?;
+        p.same_screen.then(|| [p.win_x.into(), p.win_y.into()])
     }
 
     pub fn place_editor(

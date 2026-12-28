@@ -16,7 +16,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use wgpu::*;
-use winit::{dpi::PhysicalSize, window::Window};
+use winit::{dpi::PhysicalSize, monitor::MonitorHandle, window::Window};
 
 #[cfg(windows)]
 mod composition;
@@ -431,6 +431,33 @@ impl Canvas {
 
     pub fn panel_size(&self) -> PhysicalSize<u32> {
         self.renderer.ink_size
+    }
+
+    // Prefer a window's existing X11 connection for the two synchronous
+    // queries on the filter path. Cache neither the work area nor the
+    // pointer position. Both can change between keystrokes.
+    pub fn panel_bounds(&self, monitor: &MonitorHandle) -> [i32; 4] {
+        #[cfg(target_os = "linux")]
+        if let Some(input) = &self.input {
+            return crate::placement::monitor_work_area(monitor, input.display.work_area());
+        }
+        crate::placement::usable(monitor)
+    }
+
+    pub fn panel_pointer(&self, window: &Window) -> Option<[i32; 2]> {
+        #[cfg(target_os = "linux")]
+        let at = self.input.as_ref()?.display.pointer(window)?;
+        #[cfg(windows)]
+        let at = {
+            let origin = window.inner_position().ok()?;
+            let ([x, y], _) = cyberhand_computer_use::desktop::pointer().ok()?;
+            [x - origin.x, y - origin.y]
+        };
+        // The window manager's size notification may still be queued.
+        // Hit-test only pixels from the frame we are about to present.
+        let size = self.panel_size();
+        ((0..size.width as i32).contains(&at[0]) && (0..size.height as i32).contains(&at[1]))
+            .then_some(at)
     }
 
     // The visible rows and the GPU allocation have different lifetimes.
