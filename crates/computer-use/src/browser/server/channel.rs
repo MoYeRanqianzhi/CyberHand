@@ -110,6 +110,7 @@ impl Channel {
             outgoing: Vec::new(),
             closing: false,
         };
+        peer.browser.wire.state(|s| s.sessions.connect(peer.run));
         let result = tokio::select! {
             _=shutdown.changed()=>Ok(()),
             result=Box::pin(peer.interact(&mut stream,visible))=>result,
@@ -224,7 +225,7 @@ impl Channel {
                     if result.is_err(){return Ok(())}
                     self.revoke(&visible.borrow_and_update());
                 },
-                _=wire.wait(|s|(s.journal.advanced(cursor) || s.calls.waiting(self.run) ||
+                _=wire.wait(|s|(s.journal.advanced(cursor) || s.calls.waiting(self.run) || s.sessions.ready(self.run) ||
                     s.targets.iter().any(|t|t.routes.waiting(self.run)||t.frame_waiting(self.run))).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
                 _=self.handlers.ready.notified()=>self.locator_events(),
                 Some(done)=pending.next(),if !pending.is_empty()=>{
@@ -365,6 +366,10 @@ impl Channel {
         self.socket_rules.remove(guid);
         if let Some(object) = self.objects.remove(guid) {
             match object.kind {
+                "BrowserContext" => self
+                    .browser
+                    .wire
+                    .state(|s| s.sessions.revoke(self.run, &object.scope.context)),
                 "Page" => {
                     self.handlers.forget(&object.scope.tab);
                     self.frames.forget(guid)
@@ -397,6 +402,7 @@ impl Channel {
         }
     }
     pub fn dispose(&mut self, guid: &str) {
+        self.retire_cdp(guid);
         self.emit(guid, "__dispose__", json!({}));
         self.forget(guid);
     }
@@ -477,6 +483,10 @@ impl Channel {
     }
 
     fn publish_context(&mut self, parent: &str, name: &str, options: Value) -> String {
+        self.browser.wire.state(|s| {
+            s.sessions
+                .publish(self.run, name, &self.browser.contexts[name])
+        });
         let scope = Scope {
             context: name.into(),
             ..Default::default()
@@ -682,6 +692,10 @@ impl Channel {
                 self.closing = true;
                 json!({})
             }
+            ("Browser", "newBrowserCDPSession") | ("BrowserContext", "newCDPSession") => {
+                Box::pin(self.new_cdp(guid, &object, params)).await?
+            }
+            ("CDPSession", _) => return self.cdp_request(&object, method, params),
             ("Browser", "newContext") => {
                 Box::pin(self.new_context(guid, params, None, false)).await?
             }
@@ -854,6 +868,10 @@ impl Channel {
     fn complete(&mut self, guid: &str, method: &str, outcome: Outcome) -> Result<Value> {
         // The native close event can dispose a dialog or its entire
         // page before the command that triggered it is acknowledged.
+        if method == "detach" {
+            self.close_cdp(guid);
+            return Ok(Value::Null);
+        }
         if matches!(method, "accept" | "dismiss" | "runBeforeUnload") {
             return Ok(json!({}));
         }
@@ -902,6 +920,7 @@ impl Channel {
             return Ok(result);
         }
         Ok(match method {
+            "send" if object.kind == "CDPSession" => json!({"result":result}),
             "webmcpTools" => json!({"tools":result["tools"]}),
             "webmcpCallTool" => json!({"result":serialized::argument(&result["output"])}),
             "expect" if object.kind == "Frame" => Value::Null,

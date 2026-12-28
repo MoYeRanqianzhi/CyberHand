@@ -639,6 +639,75 @@ async function locatorHandlers(context){
 
 // The official client validates the returned entry shape. The two
 // collectors on one tab have independent recording lifetimes.
+// Two clients share one process, each with its own discovery filter.
+// A pending protocol call can depend on another message on the same
+// channel, including while a page-level request is running.
+async function cdpSessions(first,second,left,right){
+    if(engine!=='chromium')return
+    const page=await left.newPage()
+    const other=await right.newPage()
+    try{
+        await page.goto('data:text/html,<title>CDP left</title><iframe></iframe>')
+        await other.goto('data:text/html,<title>CDP right</title>')
+        const browser=await first.newBrowserCDPSession()
+        const peer=await second.newBrowserCDPSession()
+        assert.match((await browser.send('Browser.getVersion')).product,/Chrom/)
+        if(mode!=='official'){
+            const created=[]
+            browser.on('Target.targetCreated',e=>created.push(e.targetInfo))
+            await browser.send('Target.setDiscoverTargets',{discover:true})
+            const ids=async c=>(await c.send('Target.getBrowserContexts')).browserContextIds
+            const own=await ids(browser)
+            const foreign=await ids(peer)
+            assert.equal(own.length,1)
+            assert.equal(foreign.length,1)
+            assert.notEqual(own[0],foreign[0])
+            const checkTargets=(entries,expected)=>{
+                assert.deepEqual(entries.filter(t=>t.type==='page').map(t=>t.browserContextId).sort(),[...expected].sort(),JSON.stringify(entries.map(t=>[t.type,t.url,t.browserContextId])))
+                assert(entries.every(t=>expected.includes(t.browserContextId)))
+            }
+            checkTargets((await browser.send('Target.getTargets')).targetInfos,own)
+            checkTargets(created,own)
+            const extra=await first.newContext()
+            await extra.newPage()
+            await other.reload()
+            assert.equal((await ids(browser)).length,2)
+            checkTargets(created,await ids(browser))
+            assert(!created.some(t=>foreign.includes(t.browserContextId)))
+            await extra.close()
+            assert.deepEqual(await ids(browser),own)
+            await assert.rejects(browser.send('Target.createBrowserContext'),/Unsupported CDP/)
+            await assert.rejects(left.newCDPSession(other),/context|connection/i)
+        }
+        const session=await left.newCDPSession(page)
+        const frame=await left.newCDPSession(page.mainFrame())
+        await assert.rejects(left.newCDPSession(page.frames()[1]),/separate CDP session/)
+        const log=once(session,'Runtime.consoleAPICalled')
+        await session.send('Runtime.enable')
+        const pending=session.send('Runtime.evaluate',{
+            expression:'new Promise(ok=>{window.done=ok;console.log("awaiting")})',
+            awaitPromise:true,returnByValue:true
+        })
+        assert.equal((await log)[0].args[0].value,'awaiting')
+        await frame.send('Runtime.evaluate',{expression:'window.done(42)'})
+        assert.equal((await pending).result.value,42)
+        const detached=once(frame,'close')
+        await frame.detach()
+        await detached
+        await assert.rejects(frame.send('Runtime.enable'),/closed|detached/i)
+        assert.equal((await session.send('Runtime.evaluate',{expression:'document.title'})).result.value,'CDP left')
+        const closed=once(session,'close')
+        await page.close()
+        await closed
+        await assert.rejects(session.send('Runtime.enable'),/closed|detached/i)
+        await browser.detach()
+        await peer.detach()
+    }finally{
+        await page.close()
+        await other.close()
+    }
+}
+
 async function coverage(context){
     if(engine!=='chromium')return
     const page=await context.newPage()
@@ -903,6 +972,7 @@ async function reuse(first,second){
                 open.onerror=()=>no(open.error)
             })
         })
+        const debuggerSession=engine==='chromium'&&mode!=='official'?await ctx.newCDPSession(page):null
         const old=await page.evaluateHandle(()=>({a:1}))
         const pending=page.locator('#absent').click({timeout:20000}).then(()=>false,()=>true)
         const other=sibling.locator('#later').textContent({timeout:20000})
@@ -917,6 +987,7 @@ async function reuse(first,second){
         const [clean]=next.pages()
         assert.equal(clean.url(),'about:blank')
         assert.notEqual(clean,page)
+        if(debuggerSession)await assert.rejects(debuggerSession.send('Runtime.enable'),/closed|detached/i)
         await assert.rejects(old.jsonValue())
         await clean.goto(origin)
         assert.deepEqual(await clean.evaluate(async()=>[
@@ -1321,6 +1392,7 @@ async function test(){
     const right = await second.newContext()
     await api(left,right)
     await locatorHandlers(left)
+    await cdpSessions(first,second,left,right)
     await coverage(left)
     await unload(left)
     await webmcp(left)

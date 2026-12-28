@@ -331,6 +331,9 @@ impl PlaywrightBrowser {
                 json!({"product":self.version,"engine":self.engine.family(),"userAgent":self.user_agent,
                     "selected":self.selected,"tabs":self.tabs(),"contexts":self.contexts(),"transport":"playwright"})
             }
+            name if name.starts_with("cdp-") => {
+                Box::pin(self.cdp_command(&tab, name, &p, limit)).await?
+            }
             "realms" => self.rpc.state(|s| s.realms(&tab))?,
             "webmcp-list" | "webmcp-call" => Box::pin(self.webmcp(&tab, action, &p, limit)).await?,
             "har-save" => Box::pin(self.save_har(&tab, &p, limit)).await?,

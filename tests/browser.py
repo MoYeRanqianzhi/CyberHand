@@ -4946,6 +4946,46 @@ def check_cdp(cli, root, origin):
     print("CDP discovery, profile, detach, preset restrictions and concurrent controller contexts passed.")
 
 
+def check_channel_cdp(cli,peer,engine,origin):
+    """A shared endpoint can also be an unfiltered Playwright server."""
+    if engine!="chromium":
+        peer("run-code","async p=>browser.newBrowserCDPSession()",fail=True)
+        peer("run-code","async p=>p.context().newCDPSession(p)",fail=True)
+        return
+    def other(*args):
+        return cli("-s","cdp-peer",*args,owner="other")
+    other("connect","--preset=remote")
+    try:
+        other("context-new","same")
+        other("tab-new",origin+"/private-cdp-page","--isolated-context=same")
+        def targets(client):
+            return client("run-code",r"""async p=>{
+                const c=await browser.newBrowserCDPSession()
+                const seen=[]
+                c.on("Target.targetCreated",e=>seen.push(e.targetInfo))
+                await c.send("Target.setDiscoverTargets",{discover:true})
+                const {targetInfos}=await c.send("Target.getTargets")
+                const {browserContextIds}=await c.send("Target.getBrowserContexts")
+                const session=await p.context().newCDPSession(p)
+                const {targetInfo}=await session.send("Target.getTargetInfo")
+                let denied=false
+                try{await session.send("Target.getTargetInfo",{targetId:targetInfo.targetId})}
+                catch(e){denied=e.message.includes("Unsupported CDP")}
+                return [denied,browserContextIds, targetInfo.browserContextId,
+                    [seen,targetInfos].map(items=>items.filter(i=>i.type==="page").map(i=>i.url))]
+            }""")["result"]
+        left,right=targets(peer),targets(other)
+        assert left[2]!=right[2],(left,right)
+        for info,client in [(left,peer),(right,other)]:
+            denied,ids,current,observations=info
+            url=client("url")["result"]
+            assert denied and ids==[current] and observations==[[url],[url]],info
+    finally:
+        other("close")
+    check_cdp_sessions(peer,origin)
+    print("Playwright CDP responses and discovery events stayed on the correct connection.")
+
+
 def check_channel_coverage(peer,engine):
     """A script cannot stop a persistent collector or strand its own."""
     if engine!="chromium":
@@ -5435,6 +5475,7 @@ def check_clients(cli,root,origin,config):
         second=peer("tab-new","/first","--isolated-context=same")
         assert page["tab"]!=second["tab"] and peer("eval","innerWidth")["result"]==690
         peer("title","--tab="+page["tab"],fail=True)
+        check_channel_cdp(cli,peer,engine,origin)
         check_channel_callbacks(peer)
         check_channel_coverage(peer,engine)
         check_locator_handlers(peer)
@@ -5518,6 +5559,7 @@ def check_clients(cli,root,origin,config):
                 peer("connect","--preset=remote")
                 peer("context-new","same")
                 remote_page=peer("tab-new",origin+"/first","--isolated-context=same")
+                check_channel_cdp(cli,peer,engine,origin)
                 check_channel_callbacks(peer)
                 check_channel_coverage(peer,engine)
                 check_locator_handlers(peer)

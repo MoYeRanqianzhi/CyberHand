@@ -20,7 +20,55 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-type Reply = oneshot::Sender<Result<Value>>;
+// A successful allocation may arrive after the caller was cancelled,
+// or sit unread in the oneshot at the time of cancellation. Carry a
+// reserved release with the result until the caller actually takes it.
+struct Reply {
+    tx: oneshot::Sender<Result<(Value, Option<Box<Allocation>>)>>,
+    allocation: Option<Box<Allocation>>,
+}
+struct Allocation {
+    owner: String,
+    kind: &'static str,
+    order: u64,
+    cleanup: Release,
+}
+
+impl Allocation {
+    fn arm(&mut self, state: &State, response: &Value) {
+        let Ok(parent) = state.guid(&self.owner, self.kind) else {
+            return;
+        };
+        if self.kind == "Page" {
+            if let Some(uid) = response["uid"].as_u64() {
+                self.cleanup.arm(
+                    self.owner.clone(),
+                    "Page",
+                    "unregisterLocatorHandler",
+                    json!({"uid":uid}),
+                );
+            }
+        } else if let Ok(session) = state.target(response, "session", "CDPSession")
+            && session.parent == parent
+            && session.order > self.order
+        {
+            self.cleanup
+                .arm(session.id.clone(), "CDPSession", "detach", json!({}));
+        }
+    }
+}
+impl Reply {
+    fn send(mut self, state: &Mutex<State>, result: Result<Value>) {
+        let response = result.map(|value| {
+            if let Some(allocation) = self.allocation.as_mut() {
+                allocation.arm(&state.lock().unwrap(), &value);
+            }
+            (value, self.allocation)
+        });
+        let _ = self.tx.send(response);
+    }
+}
+
 enum Work {
     Call {
         id: String,
@@ -303,12 +351,45 @@ impl Rpc {
         limit: Duration,
     ) -> Result<Value> {
         let operation = async {
+            // These registration methods return the only identifier
+            // capable of releasing the new resource. Let the reader
+            // finish them after cancellation instead of throwing the
+            // late reply away with an ordinary __abort__.
+            let owner_kind = match method {
+                "registerLocatorHandler" => Some("Page"),
+                "newCDPSession" => Some("BrowserContext"),
+                "newBrowserCDPSession" => Some("Browser"),
+                _ => None,
+            };
             let mut permits = self
                 .commands
-                .reserve_many(2)
+                .reserve_many(if owner_kind.is_some() { 1 } else { 2 })
                 .await
                 .map_err(|_| self.error())?;
-            let (reply, rx) = oneshot::channel();
+            let (tx, rx) = oneshot::channel();
+            let allocation = if let Some(kind) = owner_kind {
+                let (owner, order) = self.state(|s| -> Result<_> {
+                    Ok((s.object(guid, kind)?.id.clone(), s.sequence))
+                })?;
+                // Never wait on another slot while holding a send permit.
+                let permit = self
+                    .commands
+                    .clone()
+                    .try_reserve_owned()
+                    .context("Playwright cleanup queue full")?;
+                Some(Box::new(Allocation {
+                    owner,
+                    kind,
+                    order,
+                    cleanup: Release {
+                        permit: Some(permit),
+                        action: None,
+                    },
+                }))
+            } else {
+                None
+            };
+            let reply = Reply { tx, allocation };
             let id = Uuid::new_v4().simple().to_string();
             let message = json!({"id":id,"guid":guid,"method":method,"params":params,
                 "metadata":{"timeout":limit.as_millis().min(u32::MAX as u128)}});
@@ -324,7 +405,11 @@ impl Rpc {
             };
             let result = rx.await.map_err(|_| self.error())?;
             guard.permit = None;
-            result
+            let (value, mut allocation) = result?;
+            if let Some(allocation) = allocation.as_mut() {
+                allocation.cleanup.disarm()
+            }
+            Ok(value)
         };
         if limit.is_zero() {
             operation.await
@@ -385,9 +470,9 @@ async fn drive(
                         continue
                     }
                     Some(Work::Call{id,message,reply})=>{
-                        if reply.is_closed(){continue}
+                        if reply.tx.is_closed(){continue}
                         if pending.len()>=64{
-                            let _=reply.send(Err(anyhow::anyhow!("too many pending Playwright operations")));
+                            reply.send(state,Err(anyhow::anyhow!("too many pending Playwright operations")));
                             continue
                         }
                         pending.insert(id,reply);
@@ -404,7 +489,7 @@ async fn drive(
                     let result=if let Some(error)=message.get("error"){
                         Err(anyhow::anyhow!("{}",error["error"]["message"].as_str().unwrap_or("Playwright request failed")))
                     }else{Ok(message.get_mut("result").map(Value::take).unwrap_or_else(||json!({})))};
-                    let _=reply.send(result);
+                    reply.send(state,result);
                 }else if message["method"].is_string(){
                     let effects={
                         let mut data=state.lock().unwrap();
@@ -519,6 +604,54 @@ mod tests {
             respond,
             rpc.call("frame", "title", json!({}), Duration::from_secs(2))
         )?;
+        rpc.close().await;
+        Ok(())
+    }
+
+    // A remote registration may be committed but lack its reply at
+    // cancellation time. Only the newly allocated resource is retired.
+    #[tokio::test]
+    async fn cancelled_registrations_use_their_late_identifiers() -> Result<()> {
+        let (client, server) = duplex(8192);
+        let rpc = Rpc::start(Pipe::new(client));
+        let mut peer = Pipe::new(server);
+        for (kind, method, cleanup) in [
+            ("Page", "registerLocatorHandler", "unregisterLocatorHandler"),
+            ("Browser", "newBrowserCDPSession", "detach"),
+            ("BrowserContext", "newCDPSession", "detach"),
+        ] {
+            peer.send(json!({"guid":"","method":"__create__","params":{"type":kind,"guid":kind,"initializer":{}}})).await?;
+            peer.flush().await?;
+            rpc.wait(|s| Ok(s.objects.contains_key(kind).then_some(())))
+                .await?;
+            let task = tokio::spawn({
+                let rpc = rpc.clone();
+                async move { rpc.call(kind, method, json!({}), Duration::ZERO).await }
+            });
+            let command = peer.receive().await?.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            let child = format!("{kind}-client");
+            let result = if kind == "Page" {
+                json!({"uid":42})
+            } else {
+                peer.send(json!({"guid":kind,"method":"__create__","params":{"type":"CDPSession","guid":child,"initializer":{}}})).await?;
+                json!({"session":{"guid":child}})
+            };
+            peer.send(json!({"id":command["id"],"result":result}))
+                .await?;
+            peer.flush().await?;
+            let released = timeout(Duration::from_secs(2), peer.receive())
+                .await??
+                .unwrap();
+            assert_eq!(released["method"], cleanup);
+            if kind == "Page" {
+                assert_eq!(released["guid"], kind);
+                assert_eq!(released["params"]["uid"], 42);
+            } else {
+                assert_eq!(released["guid"], child);
+            }
+        }
         rpc.close().await;
         Ok(())
     }

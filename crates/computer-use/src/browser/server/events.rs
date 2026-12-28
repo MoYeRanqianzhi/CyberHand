@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 impl Channel {
     pub(super) async fn events(&mut self) -> Result<()> {
+        self.cdp_events()?;
         let batch = self.browser.wire.state(|s| {
             s.journal
                 .channel_events(self.cursor, &self.browser.contexts)

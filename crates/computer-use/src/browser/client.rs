@@ -4,6 +4,7 @@
 mod api;
 mod artifact;
 mod callbacks;
+mod cdp;
 mod commands;
 mod input;
 mod network;

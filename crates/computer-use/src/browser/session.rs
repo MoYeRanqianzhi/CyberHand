@@ -18,7 +18,7 @@ use uuid::Uuid;
 mod trace;
 pub use trace::{ChromiumTrace, ChromiumTracingOptions};
 
-const CLOSED: &str = "Target page, context or browser has been closed";
+pub(super) const CLOSED: &str = "Target page, context or browser has been closed";
 
 /// A single notification from an independent Chromium protocol client.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -45,10 +45,7 @@ struct Channel {
     // The script cannot address this trusted channel with a raw send.
     // Its only operations are start and stop on the owning browser.
     trace: Option<trace::ScriptTrace>,
-    closed: bool,
-    events: VecDeque<(usize, CdpEvent)>,
-    bytes: usize,
-    lost: bool,
+    inbox: Inbox,
     visible: HashSet<String>,
 }
 
@@ -60,8 +57,66 @@ impl Channel {
             json!({"sessionId":self.root}),
         )
     }
+}
 
-    fn push(&mut self, data: &mut Value) {
+// Native sessions and remote channels use the same limits and polling
+// contract. Draining the last notification precedes the close signal.
+#[derive(Default)]
+pub(super) struct Inbox {
+    pub closed: bool,
+    events: VecDeque<(usize, CdpEvent)>,
+    bytes: usize,
+    lost: bool,
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct Batch {
+    pub rows: Vec<Row>,
+    more: bool,
+    #[serde(skip)]
+    bytes: usize,
+}
+
+#[derive(Serialize)]
+pub(super) struct Row {
+    pub id: String,
+    pub events: Vec<CdpEvent>,
+    pub closed: bool,
+    pub lost: bool,
+}
+
+impl Batch {
+    // A single notification can exceed the preferred batch size. Allow
+    // that one item to make progress, then leave later events queued.
+    pub fn drain(&mut self, id: &str, inbox: &mut Inbox) -> bool {
+        let mut events = Vec::new();
+        while self.bytes < 512 << 10
+            && let Some((len, event)) = inbox.events.pop_front()
+        {
+            self.bytes += len;
+            inbox.bytes -= len;
+            events.push(event);
+        }
+        let closed = inbox.closed && inbox.events.is_empty();
+        if !events.is_empty() || closed || inbox.lost {
+            self.rows.push(Row {
+                id: id.into(),
+                events,
+                closed,
+                lost: std::mem::take(&mut inbox.lost),
+            });
+        }
+        self.more |= !inbox.events.is_empty();
+        closed
+    }
+}
+
+impl Inbox {
+    pub fn ready(&self) -> bool {
+        self.closed || self.lost || !self.events.is_empty()
+    }
+
+    pub fn push(&mut self, data: &mut Value) {
         let bytes = data.to_string().len();
         // Overflow is explicit. Bound both event count and retained
         // payloads, including when the script has no event listeners.
@@ -88,17 +143,44 @@ impl Channel {
 pub(super) struct Sessions {
     channels: HashMap<Uuid, Channel>,
     outputs: HashMap<Uuid, trace::Output>,
+    // An empty entry is significant. A peer awaiting its first context
+    // has no access to the controller's default profile. The names are
+    // local to a peer while Chromium addresses contexts by native ID.
+    peers: HashMap<Uuid, HashMap<String, String>>,
 }
 
 impl Sessions {
+    pub(super) fn connect(&mut self, run: Uuid) {
+        self.peers.insert(run, HashMap::new());
+    }
+
+    pub(super) fn publish(&mut self, run: Uuid, name: &str, native: &str) {
+        if let Some(contexts) = self.peers.get_mut(&run) {
+            contexts.insert(name.into(), native.into());
+        }
+    }
+
+    pub(super) fn revoke(&mut self, run: Uuid, name: &str) {
+        if let Some(contexts) = self.peers.get_mut(&run) {
+            contexts.remove(name);
+        }
+    }
+
+    pub(super) fn ready(&self, run: Uuid) -> bool {
+        self.channels
+            .values()
+            .any(|c| c.owner == Some(run) && c.inbox.ready())
+    }
+
     fn live(&self, id: Uuid, owner: Option<Uuid>) -> Result<&Channel> {
         self.channels
             .get(&id)
-            .filter(|c| !c.closed && c.owner == owner)
+            .filter(|c| !c.inbox.closed && c.owner == owner)
             .context(CLOSED)
     }
 
     pub(super) fn release(&mut self, run: Option<Uuid>) -> Vec<Effect> {
+        self.peers.retain(|id, _| run.is_some_and(|run| run != *id));
         self.outputs
             .retain(|_, output| run.is_some_and(|owner| output.run != owner));
         self.channels
@@ -108,6 +190,73 @@ impl Sessions {
             })
             .map(|(_, c)| c.cleanup())
             .collect()
+    }
+}
+
+// Native and Playwright discovery both return process-wide data.
+// Preserve Chromium's order and optional keys while reducing each
+// list to this connection's current grants.
+pub(super) fn filter_discovery(data: &mut Value, visible: impl Fn(&str) -> bool) {
+    let allowed = |id: &Value| id.as_str().is_some_and(&visible);
+    if let Some(infos) = data.get_mut("targetInfos").and_then(Value::as_array_mut) {
+        infos.retain(|t| allowed(&t["browserContextId"]));
+    }
+    if let Some(ids) = data
+        .get_mut("browserContextIds")
+        .and_then(Value::as_array_mut)
+    {
+        ids.retain(allowed);
+    }
+    if !allowed(&data["defaultBrowserContextId"])
+        && let Some(info) = data.as_object_mut()
+    {
+        info.remove("defaultBrowserContextId");
+    }
+}
+
+// Destruction and crash notifications lack a context ID. Deliver them
+// only for a target previously observed by the same subscription.
+pub(super) fn visible_event(
+    seen: &mut HashSet<String>,
+    lost: &mut bool,
+    method: &str,
+    params: &Value,
+    visible: impl FnOnce(&str) -> bool,
+) -> bool {
+    if !method.starts_with("Target.") {
+        return true;
+    }
+    let info = &params["targetInfo"];
+    if let Some(target) = info["targetId"].as_str() {
+        if !info["browserContextId"].as_str().is_some_and(visible) {
+            return false;
+        }
+        if seen.len() >= 4096 && !seen.contains(target) {
+            *lost = true;
+            return false;
+        }
+        seen.insert(target.into());
+        true
+    } else if let Some(target) = params["targetId"].as_str() {
+        if method == "Target.targetDestroyed" {
+            seen.remove(target)
+        } else {
+            seen.contains(target)
+        }
+    } else {
+        false
+    }
+}
+
+fn visible(
+    peer: Option<&HashMap<String, String>>,
+    default: Option<&str>,
+    owned: &HashSet<String>,
+    context: &str,
+) -> bool {
+    match peer {
+        Some(grants) => grants.values().any(|id| id == context),
+        None => default == Some(context) || owned.contains(context),
     }
 }
 
@@ -127,7 +276,7 @@ impl State {
             if method == "Target.detachedFromTarget" {
                 for c in self.sessions.channels.values_mut() {
                     if params["sessionId"] == c.root {
-                        c.closed = true;
+                        c.inbox.closed = true;
                         return true;
                     }
                 }
@@ -154,36 +303,29 @@ impl State {
             {
                 c.session = child.to_owned();
             } else if method == "Target.detachedFromTarget" && params["sessionId"] == c.session {
-                c.closed = true;
+                c.inbox.closed = true;
             }
             return true;
         }
-        // Protocol discovery has no native per-context filter. A script
-        // sees notifications only for the default profile and contexts
-        // allocated by this connection, including at initial discovery.
-        if c.owner.is_some() && method.starts_with("Target.") {
-            if let Some(native) = info["targetId"].as_str() {
-                let context = info["browserContextId"].as_str().unwrap_or_default();
-                if self.cdp_default.as_deref() != Some(context)
-                    && !self.cdp_contexts.contains(context)
-                {
-                    return true;
-                }
-                if c.visible.len() >= 4096 && !c.visible.contains(native) {
-                    c.lost = true;
-                    return true;
-                }
-                c.visible.insert(native.to_owned());
-            } else if let Some(native) = params["targetId"].as_str() {
-                if !c.visible.contains(native) {
-                    return true;
-                }
-                if method == "Target.targetDestroyed" {
-                    c.visible.remove(native);
-                }
-            }
+        if let Some(run) = c.owner
+            && !visible_event(
+                &mut c.visible,
+                &mut c.inbox.lost,
+                method,
+                params,
+                |context| {
+                    visible(
+                        self.sessions.peers.get(&run),
+                        self.cdp_default.as_deref(),
+                        &self.cdp_contexts,
+                        context,
+                    )
+                },
+            )
+        {
+            return true;
         }
-        c.push(data);
+        c.inbox.push(data);
         true
     }
 }
@@ -216,10 +358,7 @@ impl<'a> CdpSession<'a> {
             target: target.clone(),
             owner,
             trace: None,
-            closed: false,
-            events: VecDeque::new(),
-            bytes: 0,
-            lost: false,
+            inbox: Inbox::default(),
             visible: HashSet::new(),
         };
         let registered = wire.state(|s| {
@@ -245,7 +384,7 @@ impl<'a> CdpSession<'a> {
             let session = text(&reply, "sessionId")?.to_owned();
             wire.state(|s| -> Result<()> {
                 let c = s.sessions.channels.get_mut(&id).context(CLOSED)?;
-                ensure!(!c.closed, CLOSED);
+                ensure!(!c.inbox.closed, CLOSED);
                 c.session = session;
                 Ok(())
             })?;
@@ -267,12 +406,12 @@ impl<'a> CdpSession<'a> {
                 s.sessions
                     .channels
                     .get(&id)
-                    .is_none_or(|c| c.closed || c.lost || !c.events.is_empty())
+                    .is_none_or(|c| c.inbox.ready())
                     .then_some(())
             })
             .await?;
         self.wire.state(|s| {
-            let c = s.sessions.channels.get_mut(&id).context(CLOSED)?;
+            let c = &mut s.sessions.channels.get_mut(&id).context(CLOSED)?.inbox;
             ensure!(!std::mem::take(&mut c.lost), "CDP event queue overflow");
             Ok(c.events.pop_front().map(|(bytes, event)| {
                 c.bytes -= bytes;
@@ -304,7 +443,7 @@ async fn detach(wire: &Wire, id: Uuid, owner: Option<Uuid>) -> Result<()> {
                 .channels
                 .get(&id)
                 .filter(|c| c.owner == owner)
-                .map(|c| (c.root.clone(), c.closed))
+                .map(|c| (c.root.clone(), c.inbox.closed))
         })
         .context(CLOSED)?;
     let mut guard = CdpSession { wire, id: Some(id) };
@@ -366,7 +505,12 @@ impl Browser {
 // Rust keeps browser-global state changes and host file operations out
 // of script traffic. Domain subscriptions are private to this session.
 // Target discovery is filtered again on both responses and notifications.
-fn script_method(method: &str, page: bool) -> bool {
+pub(super) fn script_method(method: &str, page: bool, params: &Value) -> bool {
+    if method == "Target.getTargetInfo" {
+        // Without a targetId Chromium describes this particular page.
+        // Accepting an ID would also address unrelated browser clients.
+        return page && params.as_object().is_some_and(|args| args.is_empty());
+    }
     if matches!(method, "Browser.getVersion" | "Schema.getDomains") {
         return true;
     }
@@ -484,6 +628,39 @@ fn script_method(method: &str, page: bool) -> bool {
 }
 
 impl Browser {
+    pub(super) fn cdp_events(&self, run: Uuid) -> Batch {
+        let mut batch = Batch::default();
+        let effects = self.wire.state(|s| {
+            s.sessions
+                .channels
+                .extract_if(|id, c| {
+                    c.owner == Some(run)
+                        && c.inbox.ready()
+                        && batch.drain(&id.to_string(), &mut c.inbox)
+                })
+                .map(|(_, c)| c.cleanup())
+                .collect()
+        });
+        self.wire.release_all(effects);
+        batch
+    }
+
+    // A peer can relinquish its context without closing the native
+    // page. Detach any independent session before the next checkout.
+    pub(super) fn release_cdp(&self, run: Uuid, id: Uuid) {
+        let removed = self.wire.state(|s| {
+            let channels = &mut s.sessions.channels;
+            if channels.get(&id)?.owner != Some(run) {
+                return None;
+            }
+            channels.remove(&id)
+        });
+        if let Some(c) = removed {
+            self.wire.release_all(vec![c.cleanup()]);
+            self.wire.wake();
+        }
+    }
+
     pub(super) async fn cdp_command(&self, tab: &str, action: &str, p: &Value) -> Result<Value> {
         let run = super::callbacks::run_id(p)?;
         let owner = Some(run);
@@ -514,41 +691,12 @@ impl Browser {
         if action == "cdp-events" {
             let wait = p["waitMs"].as_u64().unwrap_or_default().min(200);
             if wait != 0 {
-                let ready = wire.wait(|s| {
-                    s.sessions
-                        .channels
-                        .values()
-                        .any(|c| c.owner == owner && (c.closed || c.lost || !c.events.is_empty()))
-                        .then_some(())
-                });
+                let ready = wire.wait(|s| s.sessions.ready(run).then_some(()));
                 if let Ok(result) = tokio::time::timeout(Duration::from_millis(wait), ready).await {
                     result?
                 }
             }
-            let mut rows = Vec::new();
-            let mut bytes = 0;
-            let mut more = false;
-            let cleanup=wire.state(|s|{
-                let mut retired=Vec::new();
-                for (id,c) in &mut s.sessions.channels{
-                    if c.owner!=owner{continue;}
-                    let mut batch=Vec::new();
-                    while bytes<512<<10 && let Some((len,event))=c.events.pop_front(){
-                        bytes+=len;
-                        c.bytes-=len;
-                        batch.push(event);
-                    }
-                    let closed=c.closed && c.events.is_empty();
-                    if closed{retired.push(*id)}
-                    if !batch.is_empty()||closed||c.lost{
-                        rows.push(json!({"id":id.to_string(),"events":batch,"closed":closed,"lost":std::mem::take(&mut c.lost)}));
-                    }
-                    more|=!c.events.is_empty();
-                }
-                retired.into_iter().filter_map(|id|s.sessions.channels.remove(&id).map(Channel::cleanup)).collect()
-            });
-            wire.release_all(cleanup);
-            return Ok(json!({"rows":rows,"more":more}));
+            return Ok(serde_json::to_value(self.cdp_events(run))?);
         }
         let id = Uuid::parse_str(text(p, "identifier")?)?;
         if action == "cdp-detach" {
@@ -558,11 +706,11 @@ impl Browser {
         ensure!(action == "cdp-send", "unknown CDP operation");
         let page = wire.state(|s| s.sessions.live(id, owner).map(|c| c.target.is_some()))?;
         let method = text(p, "method")?;
+        let params = p.get("arguments").cloned().unwrap_or(json!({}));
         ensure!(
-            script_method(method, page),
+            script_method(method, page, &params),
             "Unsupported CDP method for this script session: {method}"
         );
-        let params = p.get("arguments").cloned().unwrap_or(json!({}));
         let pending = call(wire, id, owner, method, params);
         let ms = p["timeout"].as_u64().unwrap_or_default();
         let mut data = if ms == 0 {
@@ -572,15 +720,22 @@ impl Browser {
                 .await
                 .with_context(|| format!("Timeout {ms}ms exceeded sending {method}"))??
         };
-        if method == "Target.getBrowserContexts" {
-            wire.state(|s| data["browserContextIds"] = json!(s.cdp_contexts));
-        } else if method == "Target.getTargets"
-            && let Some(rows) = data["targetInfos"].as_array_mut()
-        {
+        if method == "SystemInfo.getInfo" && self.guest {
+            // Chromium includes the owner's executable arguments, profile
+            // and debug endpoint in the unfiltered system description.
+            if let Some(info) = data.as_object_mut() {
+                info.remove("commandLine");
+            }
+        }
+        if matches!(method, "Target.getBrowserContexts" | "Target.getTargets") {
             wire.state(|s| {
-                rows.retain(|info| {
-                    let context = info["browserContextId"].as_str().unwrap_or_default();
-                    s.cdp_default.as_deref() == Some(context) || s.cdp_contexts.contains(context)
+                filter_discovery(&mut data, |context| {
+                    visible(
+                        s.sessions.peers.get(&run),
+                        s.cdp_default.as_deref(),
+                        &s.cdp_contexts,
+                        context,
+                    )
                 })
             });
         }

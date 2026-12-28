@@ -30,6 +30,7 @@ pub(super) struct State {
     pub error: Option<String>,
     pub journal: Journal,
     pub callbacks: super::callbacks::Callbacks,
+    pub cdp: super::cdp::Store,
     pub tools: crate::browser::webmcp::Catalog,
     pub tool_listeners: HashMap<String, HashSet<Uuid>>,
     // A page and stop method identify the independently active CSS
@@ -313,7 +314,11 @@ impl State {
                     self.close_cast(&o.id);
                     self.choosers.remove(&id);
                 }
+                if o.kind == "CDPSession" {
+                    self.cdp.close(&o.id);
+                }
                 if o.kind == "BrowserContext" {
+                    self.cdp.forget_context(&o.id);
                     self.engines.remove(&id);
                 }
                 if o.kind == "Frame" {
@@ -382,6 +387,8 @@ impl State {
         };
         match (source.kind.as_str(), method) {
             ("Browser", "close") => return Ok(false),
+            ("CDPSession", "close") => self.cdp.close(&source.id),
+            ("CDPSession", "event") => self.cdp.event(&source.id, p)?,
             ("Page", "screencastFrame") => self.screencast_frame(guid, p)?,
             ("Page", "locatorHandlerTriggered") => self.locator_trigger(guid, &p)?,
             ("Page", "download") => self.download_event(guid, &p)?,

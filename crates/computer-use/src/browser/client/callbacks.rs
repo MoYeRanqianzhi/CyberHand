@@ -383,8 +383,9 @@ impl PlaywrightBrowser {
             "wrong or expired browser instance"
         );
         let continuing = matches!(action, "resume-operation" | "abandon-operation");
+        let cooperative = p["_cooperative"] == true || p["_cdp"] == true || action == "cdp-send";
         if !continuing
-            && (p["_callbacks"] != true
+            && ((p["_callbacks"] != true && !cooperative)
                 || p.get("_script").is_none()
                 || matches!(
                     action,
@@ -407,6 +408,12 @@ impl PlaywrightBrowser {
                         | "unroute-websocket"
                         | "socket-action"
                         | "socket-answer"
+                        | "cdp-events"
+                        | "cdp-new"
+                        | "cdp-detach"
+                        | "cdp-tracing-start"
+                        | "cdp-tracing-stop"
+                        | "cdp-tracing-read"
                         | "coverage-start"
                         | "coverage-stop"
                         | "video-start"
@@ -486,7 +493,7 @@ impl PlaywrightBrowser {
                 run,
                 frame: None,
                 prompt,
-                cooperative: p["_cooperative"] == true,
+                cooperative,
                 yielded: false,
                 checkpoint: Box::pin(Checkpoint::register(self, &p)).await?,
                 future: Box::pin(async move { view.dispatch(p).await }),

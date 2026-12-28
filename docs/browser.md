@@ -400,6 +400,8 @@ try {
 }
 ```
 
+这两个入口也可通过 Playwright 协议双向使用。CyberHand 服务端按连接过滤目标列表和发现事件，撤销或复用上下文会使旧调试会话失效。作为客户端时，CyberHand 通过已授权的页面核对 Chromium 上下文 ID。远端空上下文首次打开页面后才会出现在 CDP 发现结果中。页面会话可用 `Target.getTargetInfo` 查询自身，不能指定其他目标 ID。
+
 `client.on("event", fn)` 收到含 `method` 和 `params` 的完整通知，`close` 事件携带原会话。可用 `waitForEvent(name, {predicate, timeout})` 等待指定通知。`send(method, params, {timeout, signal})` 接受毫秒超时和 `AbortController` 的信号。取消只停止等待，已送达的浏览器操作仍可能生效。关闭页面、断开会话或结束脚本都会释放相应的调试资源。
 
 脚本的页面会话可使用 Runtime、Debugger、Network、Fetch 等页面级命令。浏览器会话可查询版本和可见目标。宿主文件、任意目标附加和浏览器全局控制命令受限。每个浏览器最多 32 个独立会话，每个队列最多 512 条或 2 MiB，溢出会通知订阅者。可信的 Rust 宿主可直接调用 `Page::new_cdp_session` 或 `Browser::new_browser_cdp_session`，使用 `CdpSession::send`、`next_event` 和 `detach`。原生接口有完整协议权限，请勿将不可信参数直接传入。

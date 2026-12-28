@@ -5,6 +5,7 @@
 mod api;
 mod artifact;
 mod binding;
+mod cdp;
 mod channel;
 mod events;
 pub(super) mod expect;
