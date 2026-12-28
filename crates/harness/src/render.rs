@@ -161,7 +161,7 @@ impl Canvas {
             .transpose()?;
         #[cfg(windows)]
         let composition =
-            composition::Composition::attach(window.clone(), frame.scale, line.height)
+            composition::Composition::attach(window.clone(), frame.scale, line.height, None)
                 .map_err(|e| eprintln!("Live desktop blur unavailable: {e}"))
                 .ok();
         #[cfg(windows)]
@@ -282,8 +282,16 @@ impl Canvas {
             .then(|| region::InputRegion::new(window.clone(), size))
             .transpose()?;
         #[cfg(windows)]
-        let composition =
-            composition::Composition::attach(window.clone(), frame.scale, size.height).ok();
+        let composition = {
+            let Presentation::Native { composition, .. } = &self.presentation;
+            composition::Composition::attach(
+                window.clone(),
+                frame.scale,
+                size.height,
+                composition.as_ref(),
+            )
+            .ok()
+        };
         #[cfg(windows)]
         if composition.is_some() {
             frame.blend = DesktopBlend::Live;

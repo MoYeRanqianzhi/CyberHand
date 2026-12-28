@@ -14,8 +14,8 @@ use windows::{
         IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
     },
     UI::Composition::{
-        CompositionBackdropBrush, CompositionEffectBrush, CompositionEffectSourceParameter,
-        Compositor,
+        CompositionBackdropBrush, CompositionEffectBrush, CompositionEffectFactory,
+        CompositionEffectSourceParameter, Compositor,
     },
     Win32::{
         Foundation::{E_INVALIDARG, E_NOTIMPL},
@@ -28,17 +28,24 @@ use windows::{
     core::{GUID, HSTRING, Interface, PCWSTR, Result, implement},
 };
 
+const SOURCE: &str = "Glass";
+
+// Compile the constant graph once per compositor. Each target still
+// supplies its own host backdrop, including when it overlaps the editor.
+pub(super) fn factory(compositor: &Compositor) -> Result<CompositionEffectFactory> {
+    let source = CompositionEffectSourceParameter::Create(&HSTRING::from(SOURCE))?;
+    let effect: IGraphicsEffect = Contrast(source.cast()?).into();
+    compositor.CreateEffectFactory(&effect)
+}
+
 pub(super) fn ink(
-    compositor: &Compositor,
+    factory: &CompositionEffectFactory,
     desktop_blur: &CompositionBackdropBrush,
 ) -> Result<CompositionEffectBrush> {
-    let name = HSTRING::from("Glass");
-    let source = CompositionEffectSourceParameter::Create(&name)?;
-    let effect: IGraphicsEffect = Contrast(source.cast()?).into();
-    let brush = compositor.CreateEffectFactory(&effect)?.CreateBrush()?;
+    let brush = factory.CreateBrush()?;
     // Use the host blur before the window's own decorations. A selection
     // highlight or a caret crossing a letter must never invert its ink.
-    brush.SetSourceParameter(&name, desktop_blur)?;
+    brush.SetSourceParameter(&HSTRING::from(SOURCE), desktop_blur)?;
     Ok(brush)
 }
 

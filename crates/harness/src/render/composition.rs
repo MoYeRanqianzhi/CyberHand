@@ -6,13 +6,15 @@ use crate::placement::{
 use anyhow::{Result, bail};
 use std::{
     os::windows::io::{FromRawHandle, OwnedHandle},
+    rc::Rc,
     sync::Arc,
 };
 use windows::{
     System::{DispatcherQueue, DispatcherQueueController},
     UI::Composition::{
-        CompositionRoundedRectangleGeometry, CompositionStretch, CompositionSurfaceBrush,
-        Compositor, ContainerVisual, Desktop::DesktopWindowTarget, SpriteVisual,
+        CompositionEffectFactory, CompositionRoundedRectangleGeometry, CompositionStretch,
+        CompositionSurfaceBrush, Compositor, ContainerVisual, Desktop::DesktopWindowTarget,
+        SpriteVisual,
     },
     Win32::{
         Foundation::HWND,
@@ -37,6 +39,39 @@ use winit::{
     window::Window,
 };
 
+// A command window belongs to the same UI thread as its editor. Share
+// the compositor and compiled contrast graph across its short-lived
+// targets, but never a visual, swap chain, HWND or desktop sample.
+// The last target releases the queue even if the parent closes first.
+struct Host {
+    contrast: CompositionEffectFactory,
+    compositor: Compositor,
+    _queue: Option<DispatcherQueueController>,
+}
+
+impl Host {
+    fn new() -> Result<Self> {
+        let queue = if DispatcherQueue::GetForCurrentThread().is_ok() {
+            None
+        } else {
+            // Winit pumps this thread's messages and owns its COM apartment.
+            Some(unsafe {
+                CreateDispatcherQueueController(DispatcherQueueOptions {
+                    dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                    threadType: DQTYPE_THREAD_CURRENT,
+                    apartmentType: DQTAT_COM_NONE,
+                })?
+            })
+        };
+        let compositor = Compositor::new()?;
+        Ok(Self {
+            contrast: super::contrast::factory(&compositor)?,
+            compositor,
+            _queue: queue,
+        })
+    }
+}
+
 /// Kept after the wgpu surface in Canvas so its borrowed handle stays
 /// valid until DXGI has released the swap chain, including on errors.
 pub(super) struct Composition {
@@ -49,12 +84,17 @@ pub(super) struct Composition {
     coverage: CompositionSurfaceBrush,
     _target: DesktopWindowTarget,
     _handle: OwnedHandle,
-    _queue: Option<DispatcherQueueController>,
+    host: Rc<Host>,
     _window: Arc<Window>,
 }
 
 impl Composition {
-    pub fn attach(window: Arc<Window>, scale: f32, ink_height: u32) -> Result<Self> {
+    pub fn attach(
+        window: Arc<Window>,
+        scale: f32,
+        ink_height: u32,
+        parent: Option<&Self>,
+    ) -> Result<Self> {
         let RawWindowHandle::Win32(raw) = window.window_handle()?.as_raw() else {
             bail!("native composition needs a Win32 window");
         };
@@ -70,19 +110,11 @@ impl Composition {
                 size_of_val(&enabled) as u32,
             )?;
         }
-        let queue = if DispatcherQueue::GetForCurrentThread().is_ok() {
-            None
-        } else {
-            // Winit pumps this thread's messages and owns its COM apartment.
-            Some(unsafe {
-                CreateDispatcherQueueController(DispatcherQueueOptions {
-                    dwSize: size_of::<DispatcherQueueOptions>() as u32,
-                    threadType: DQTYPE_THREAD_CURRENT,
-                    apartmentType: DQTAT_COM_NONE,
-                })?
-            })
+        let host = match parent {
+            Some(owner) => owner.host.clone(),
+            None => Rc::new(Host::new()?),
         };
-        let compositor = Compositor::new()?;
+        let compositor = &host.compositor;
         let interop: ICompositorInterop = compositor.cast()?;
         let access = (COMPOSITIONOBJECT_READ | COMPOSITIONOBJECT_WRITE) as u32;
         let raw = unsafe { DCompositionCreateSurfaceHandle(access, None)? };
@@ -118,7 +150,7 @@ impl Composition {
         coverage.SetVerticalAlignmentRatio(1.)?;
         let mask = compositor.CreateMaskBrush()?;
         mask.SetMask(&coverage)?;
-        mask.SetSource(&super::contrast::ink(&compositor, &desktop_blur)?)?;
+        mask.SetSource(&super::contrast::ink(&host.contrast, &desktop_blur)?)?;
         let ink = compositor.CreateSpriteVisual()?;
         ink.SetBrush(&mask)?;
         root.Children()?.InsertAtTop(&ink)?;
@@ -136,7 +168,7 @@ impl Composition {
             coverage,
             _target: target,
             _handle: handle,
-            _queue: queue,
+            host,
             _window: window,
         };
         layers.resize(size, scale, ink_height)?;
