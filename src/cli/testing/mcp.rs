@@ -26,7 +26,7 @@ use tokio::{
 };
 pub(in crate::cli) use tools::catalog;
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone)]
 pub(in crate::cli) struct Flags {
     /// Trusted test configuration file or project directory.
     #[arg(short, long)]
@@ -207,6 +207,17 @@ impl Service {
             flags,
             paused: Default::default(),
             slots: std::sync::Arc::new(Semaphore::new(8)),
+        }
+    }
+
+    // Each HTTP peer owns independent conversations and teardown.
+    // Only the host's bound on simultaneously live fixtures is shared.
+    pub fn peer(&self) -> Self {
+        Self {
+            home: self.home.clone(),
+            flags: self.flags.clone(),
+            paused: Default::default(),
+            slots: self.slots.clone(),
         }
     }
 

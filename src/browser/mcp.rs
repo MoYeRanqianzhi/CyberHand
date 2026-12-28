@@ -1047,6 +1047,15 @@ impl Gateway {
             viewport: options.viewport_size,
         })
     }
+    // New transports inherit only host settings. Even identical client
+    // names and conversation IDs cannot refer to another peer's pool.
+    pub fn peer(&self) -> Self {
+        Self {
+            pool: Pool::default(),
+            ..self.clone()
+        }
+    }
+
     pub async fn for_test(
         home: PathBuf,
         root: PathBuf,

@@ -139,24 +139,82 @@ fn request(client: &str, mut params: Value, no_cursor: bool) -> Result<Request> 
     }
 }
 
-// Write through a small buffer to avoid a second complete copy of a
-// potentially large image when serializing the enclosing JSON document.
-fn send(message: Value) -> Result<()> {
-    let mut out = BufWriter::new(io::stdout().lock());
-    serde_json::to_writer(&mut out, &message)?;
-    out.write_all(b"\n")?;
-    out.flush()?;
-    Ok(())
+mod http;
+
+#[derive(clap::Args)]
+pub(super) struct Transport {
+    /// Serve Streamable HTTP and legacy SSE on loopback. Zero selects a free port.
+    #[arg(long)]
+    port: Option<u16>,
+    /// Loopback IP address or localhost for the HTTP listener.
+    #[arg(long, requires = "port")]
+    host: Option<String>,
+}
+impl Transport {
+    pub fn address(&self) -> Result<Option<std::net::SocketAddr>> {
+        let Some(port) = self.port else {
+            return Ok(None);
+        };
+        let ip: std::net::IpAddr = match self.host.as_deref() {
+            None | Some("localhost") => std::net::Ipv4Addr::LOCALHOST.into(),
+            Some(value) => value.parse().context("expected a loopback address")?,
+        };
+        ensure!(ip.is_loopback(), "MCP only listens on loopback");
+        Ok(Some((ip, port).into()))
+    }
 }
 
-fn error(id: Value, code: i32, message: &str) -> Result<()> {
-    send(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
+// One output follows each request through queuing and execution. HTTP
+// callers can complete out of order without routing by a peer-chosen ID.
+enum Output {
+    Stdio,
+    Response(tokio::sync::oneshot::Sender<Value>),
+    Events(tokio::sync::mpsc::Sender<Value>),
 }
 
-fn reply(id: Value, result: Value) -> Result<()> {
-    let mut envelope = json!({"jsonrpc":"2.0","id":id});
-    envelope["result"] = result;
-    send(envelope)
+impl Output {
+    fn send(self, message: Value) -> Result<()> {
+        match self {
+            Self::Stdio => {
+                // Buffer the envelope without copying a large screenshot.
+                let mut out = BufWriter::new(io::stdout().lock());
+                serde_json::to_writer(&mut out, &message)?;
+                out.write_all(b"\n")?;
+                out.flush()?;
+            }
+            Self::Response(tx) => {
+                let _ = tx.send(message);
+            }
+            Self::Events(tx) => tx
+                .try_send(message)
+                .map_err(|_| anyhow::anyhow!("MCP event stream closed or full"))?,
+        }
+        Ok(())
+    }
+    fn error(self, id: Value, code: i32, message: &str) -> Result<()> {
+        self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
+    }
+    fn reply(self, id: Value, result: Value) -> Result<()> {
+        let mut envelope = json!({"jsonrpc":"2.0","id":id});
+        envelope["result"] = result;
+        self.send(envelope)
+    }
+}
+
+enum Input {
+    Stdio(tokio::sync::mpsc::Receiver<Result<Vec<u8>>>),
+    Http(http::Inbox),
+}
+impl Input {
+    async fn read(&mut self, idle: bool) -> Result<Option<(Vec<u8>, Output)>> {
+        match self {
+            Self::Stdio(rx) => tokio::select! {
+                _=tokio::signal::ctrl_c()=>Ok(None),
+                line=rx.recv()=>Ok(line.transpose()?.map(|line|(line,Output::Stdio))),
+            },
+            Self::Http(inbox) => Ok(inbox.read(idle).await),
+        }
+    }
 }
 
 fn content(response: Response) -> Value {
@@ -180,6 +238,7 @@ fn content(response: Response) -> Value {
 
 struct Call {
     id: Value,
+    output: Output,
     stateless: bool,
     request: Work,
     cancel: Cancellation,
@@ -284,21 +343,22 @@ struct Server {
     no_cursor: bool,
     browser: Option<String>,
     testing: bool,
+    browser_only: bool,
     client: Option<String>,
     initialized: bool,
     queue: VecDeque<Call>,
 }
 
 impl Server {
-    fn receive(&mut self, line: &[u8], running: &[Active]) -> Result<()> {
+    fn receive(&mut self, line: &[u8], running: &[Active], output: Output) -> Result<()> {
         if line.len() > MAX_REQUEST {
-            return error(Value::Null, -32600, "MCP request exceeds 512 KiB");
+            return output.error(Value::Null, -32600, "MCP request exceeds 512 KiB");
         }
         let Ok(mut message) = serde_json::from_slice::<Value>(line) else {
-            return error(Value::Null, -32700, "Invalid JSON");
+            return output.error(Value::Null, -32700, "Invalid JSON");
         };
         if message["jsonrpc"] != "2.0" || !message["method"].is_string() {
-            return error(Value::Null, -32600, "Invalid JSON-RPC request");
+            return output.error(Value::Null, -32600, "Invalid JSON-RPC request");
         }
         let params = message
             .get_mut("params")
@@ -321,31 +381,31 @@ impl Server {
             return Ok(());
         };
         if !(id.is_i64() || id.is_u64() || id.as_str().is_some_and(|s| s.len() <= 4096)) {
-            return error(
+            return output.error(
                 Value::Null,
                 -32600,
                 "Expected an integer or string request ID",
             );
         }
         if running.iter().any(|a| a.id == *id) || self.queue.iter().any(|c| c.id == *id) {
-            return error(Value::Null, -32600, "Duplicate active request ID");
+            return output.error(Value::Null, -32600, "Duplicate active request ID");
         }
         let id = id.clone();
         if !params.is_object() {
-            return error(id, -32602, "Expected an object for params");
+            return output.error(id, -32602, "Expected an object for params");
         }
         if method == "ping" {
-            return reply(id, json!({}));
+            return output.reply(id, json!({}));
         }
         if method == "initialize" {
             if self.client.is_some() {
-                return error(id, -32600, "Already initialized");
+                return output.error(id, -32600, "Already initialized");
             }
             let (Some(version), Some(client)) = (
                 params["protocolVersion"].as_str(),
                 params["clientInfo"]["name"].as_str(),
             ) else {
-                return error(id, -32602, "Missing client name or protocol version");
+                return output.error(id, -32602, "Missing client name or protocol version");
             };
             let version = if VERSIONS.contains(&version) {
                 version
@@ -353,7 +413,7 @@ impl Server {
                 CURRENT
             };
             self.client = Some(client.into());
-            return reply(
+            return output.reply(
                 id,
                 json!({"protocolVersion":version,
                 "serverInfo":server_info(),"capabilities":{"tools":{}}}),
@@ -367,10 +427,10 @@ impl Server {
         let stateless = version.is_some();
         let client = if let Some(version) = version {
             if version != STATELESS {
-                return error(id, -32022, "Unsupported stateless MCP version");
+                return output.error(id, -32022, "Unsupported stateless MCP version");
             }
             if method == "server/discover" {
-                return reply(
+                return output.reply(
                     id,
                     json!({"resultType":"complete","supportedVersions":[STATELESS],
                     "capabilities":{"tools":{}},
@@ -379,21 +439,23 @@ impl Server {
                 );
             }
             let Some(name) = meta["io.modelcontextprotocol/clientInfo"]["name"].as_str() else {
-                return error(id, -32602, "Missing client information");
+                return output.error(id, -32602, "Missing client information");
             };
             name.to_owned()
         } else if self.initialized {
             self.client.as_ref().unwrap().clone()
         } else {
-            return error(id, -32002, "MCP server is not initialized");
+            return output.error(id, -32002, "MCP server is not initialized");
         };
         match method {
             "tools/list" if params.get("cursor").is_some_and(|c| !c.is_null()) => {
-                error(id, -32602, "No further tools")
+                output.error(id, -32602, "No further tools")
             }
             "tools/list" => {
                 let mut tools = if self.testing {
                     tests_mcp::catalog()
+                } else if self.browser_only {
+                    json!({"tools":[]})
                 } else {
                     catalog()
                 };
@@ -408,11 +470,18 @@ impl Server {
                     tools["ttlMs"] = json!(0);
                     tools["cacheScope"] = json!("private");
                 }
-                reply(id, tools)
+                output.reply(id, tools)
             }
             "tools/call" => {
                 if self.queue.len() + running.len() >= MAX_PENDING {
-                    return error(id, -32000, "Too many pending tool calls");
+                    return output.error(id, -32000, "Too many pending tool calls");
+                }
+                if self.browser_only
+                    && !params["name"]
+                        .as_str()
+                        .is_some_and(|n| n.starts_with("browser_"))
+                {
+                    return output.error(id, -32602, "expected a browser tool name");
                 }
                 match work(
                     &client,
@@ -425,6 +494,7 @@ impl Server {
                         self.queue.push_back(Call {
                             id,
                             stateless,
+                            output,
                             request,
                             cancel: Cancellation::default(),
                         });
@@ -432,10 +502,10 @@ impl Server {
                     }
                     // The outer message describes the schema. The parser's
                     // source can quote arbitrary client arguments.
-                    Err(e) => error(id, -32602, &e.to_string()),
+                    Err(e) => output.error(id, -32602, &e.to_string()),
                 }
             }
-            _ => error(id, -32601, "Method not found"),
+            _ => output.error(id, -32601, "Method not found"),
         }
     }
 }
@@ -443,37 +513,74 @@ impl Server {
 /// A single computer retains the short-lived native capture resources.
 /// Poll input while the native reader is working, so a cancellation can
 /// suppress both queued work and delivery of an in-flight observation.
-pub(super) async fn serve(home: PathBuf, no_cursor: bool, options: web::Options) -> Result<()> {
-    let computer = Computer::new(home.clone())?;
+pub(super) async fn serve(
+    home: PathBuf,
+    no_cursor: bool,
+    options: web::Options,
+    transport: Transport,
+) -> Result<()> {
     let enabled = options.browser;
-    let gateway = web::Gateway::new(home, options)?;
-    let result = drive(Some(computer), no_cursor, enabled, &gateway, None).await;
+    let gateway = web::Gateway::new(home.clone(), options)?;
+    if let Some(address) = transport.address()? {
+        ensure!(
+            enabled,
+            "use --browser with --port. Desktop tools require stdio"
+        );
+        return Box::pin(http::serve(address, &gateway, None)).await;
+    }
+    let computer = Computer::new(home)?;
+    let result = drive(
+        Input::Stdio(resident::input()?),
+        Some(computer),
+        no_cursor,
+        enabled,
+        &gateway,
+        None,
+    )
+    .await;
     gateway.shutdown().await;
     result
 }
 
 // A test server has no desktop computer. Its only browsers belong to
 // test workers, whose fixtures are released before the transport exits.
-pub(super) async fn serve_tests(home: PathBuf, flags: tests_mcp::Flags) -> Result<()> {
+pub(super) async fn serve_tests(
+    home: PathBuf,
+    flags: tests_mcp::Flags,
+    transport: Transport,
+) -> Result<()> {
     let gateway = web::Gateway::new(home.clone(), web::Options::default())?;
+    let address = transport.address()?;
     let tests = tests_mcp::Service::new(home, flags);
-    let result = Box::pin(drive(None, false, false, &gateway, Some(&tests))).await;
+    if let Some(address) = address {
+        return Box::pin(http::serve(address, &gateway, Some(&tests))).await;
+    }
+    let result = Box::pin(drive(
+        Input::Stdio(resident::input()?),
+        None,
+        false,
+        false,
+        &gateway,
+        Some(&tests),
+    ))
+    .await;
     tests.shutdown().await;
     result
 }
 
 async fn drive(
+    mut input: Input,
     computer: Option<Computer>,
     no_cursor: bool,
     browser: bool,
     gateway: &web::Gateway,
     tests: Option<&tests_mcp::Service>,
 ) -> Result<()> {
-    let mut lines = resident::input()?;
     let mut server = Server {
         no_cursor,
         browser: (browser || tests.is_some()).then(|| uuid::Uuid::new_v4().to_string()),
         testing: tests.is_some(),
+        browser_only: browser && computer.is_none(),
         ..Server::default()
     };
     let mut active = Vec::<Active>::new();
@@ -494,10 +601,10 @@ async fn drive(
             futures.push(Box::pin(execute(call, computer.as_ref(), gateway, tests)));
         }
         tokio::select! {
-            line = lines.recv() => {
-                let Some(line) = line else {
+            line = input.read(active.is_empty()) => {
+                let Some((line,output)) = line? else {
                     for call in active { call.cancel.cancel(); }
-                    if tests.is_some() {
+                    if tests.is_some() || browser {
                         // Let interrupted workers and pending browser calls
                         // return their fixtures before final shutdown.
                         let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
@@ -506,13 +613,13 @@ async fn drive(
                     }
                     return Ok(())
                 };
-                server.receive(&line?, &active)?;
+                server.receive(&line, &active, output)?;
             }
-            Some((id, result)) = futures.next(), if !futures.is_empty() => {
+            Some((id, result, output)) = futures.next(), if !futures.is_empty() => {
                 let index = active.iter().position(|a| a.id == id).unwrap();
                 let current = active.swap_remove(index);
                 if !current.cancel.is_cancelled() {
-                    reply(id, result)?;
+                    output.reply(id, result)?;
                 }
                 if browser && current.owner.is_some() { gateway.reap().await; }
             }
@@ -526,7 +633,7 @@ async fn execute(
     computer: Option<&Computer>,
     gateway: &web::Gateway,
     tests: Option<&tests_mcp::Service>,
-) -> (Value, Value) {
+) -> (Value, Value, Output) {
     let mut answer = match call.request {
         Work::Desktop(request) => content(
             computer
@@ -557,7 +664,7 @@ async fn execute(
     if call.stateless {
         answer["resultType"] = json!("complete");
     }
-    (call.id, answer)
+    (call.id, answer, call.output)
 }
 
 #[cfg(test)]
@@ -571,6 +678,7 @@ mod tests {
         let current = json!(1);
         let queue = |id| Call {
             id,
+            output: Output::Stdio,
             stateless: false,
             request: Work::Desktop(Box::new(
                 Request::for_caller(Action::ListDisplays, Options::default(), String::new())
@@ -590,6 +698,7 @@ mod tests {
                     cancel: running.clone(),
                     owner: None,
                 }],
+                Output::Stdio,
             )?;
             assert_eq!(running.is_cancelled(), id == 1);
         }

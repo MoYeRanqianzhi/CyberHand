@@ -40,7 +40,12 @@ enum Cli {
     /// Run JavaScript or TypeScript tests with isolated browser fixtures.
     Test(Box<testing::Args>),
     /// Serve test planning, generation and live failure inspection over MCP.
-    RunTestMcpServer(testing::mcp::Flags),
+    RunTestMcpServer {
+        #[command(flatten)]
+        flags: testing::mcp::Flags,
+        #[command(flatten)]
+        transport: mcp::Transport,
+    },
     /// Combine test report archives without launching browsers or tests.
     MergeReports(testing::merge::Args),
     /// Inspect a local or Playwright trace without starting a test.
@@ -52,7 +57,7 @@ enum Cli {
     /// Operate a named browser, isolated context or approved extension tab.
     #[command(after_help = crate::browser::command::HELP)]
     Browser(crate::browser::command::Args),
-    /// Serve display and screenshot tools over MCP stdio. Browser control is opt-in.
+    /// Serve desktop observations on stdio. Browser control and loopback transport are opt-in.
     #[command(
         after_help = "Configure a trusted host to start the executable with args [\"mcp\"].
 The screenshot tool returns JPEG image content to that call. No screenshot
@@ -60,6 +65,8 @@ files are written. The host may store or transmit the returned images.
 Use the returned session UUID to select a desktop task explicitly."
     )]
     Mcp {
+        #[command(flatten)]
+        transport: mcp::Transport,
         #[command(flatten)]
         web: crate::browser::mcp::Options,
         /// Return pixels without displaying a cursor, if user policy permits.
@@ -327,8 +334,14 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             *out = json!({"default": catalog.exec.model,"agent":catalog.agent.model, "models": catalog.models});
             Ok(())
         }
-        Cli::Mcp { no_cursor, web } => mcp::serve(home, no_cursor, web).await,
-        Cli::RunTestMcpServer(flags) => mcp::serve_tests(home, flags).await,
+        Cli::Mcp {
+            no_cursor,
+            web,
+            transport,
+        } => Box::pin(mcp::serve(home, no_cursor, web, transport)).await,
+        Cli::RunTestMcpServer { flags, transport } => {
+            Box::pin(mcp::serve_tests(home, flags, transport)).await
+        }
         Cli::Run(args) => args.execute(home, out).await,
         Cli::Test(args) => args.execute(home, out).await,
         Cli::MergeReports(args) => args.execute(home, out).await,
@@ -547,6 +560,8 @@ pub fn run_cli() {
     }
     let mut out = json!({"cursor":false});
     let mut runtime = None;
+    // MCP owns the interrupt while draining its active sessions.
+    let protocol = matches!(entry.as_deref(), Some("mcp" | "run-test-mcp-server"));
     let result = match Cli::try_parse() {
         Ok(cli) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -556,7 +571,7 @@ pub fn run_cli() {
                 runtime.insert(rt).block_on(async {
                     tokio::select! {
                         biased;
-                        _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("interrupted")),
+                        _=tokio::signal::ctrl_c(), if !protocol=>Err(anyhow::anyhow!("interrupted")),
                         r=Box::pin(execute(cli, &mut out))=>r,
                     }
                 })
@@ -569,7 +584,7 @@ pub fn run_cli() {
     };
     // Stdio is a protocol stream throughout the MCP process lifetime.
     // In particular, do not emit a CLI receipt at EOF or on interruption.
-    if matches!(entry.as_deref(), Some("mcp" | "run-test-mcp-server")) {
+    if protocol {
         if let Err(error) = result {
             eprintln!("{error:#}");
             std::process::exit(1);
