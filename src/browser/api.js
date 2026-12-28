@@ -549,6 +549,9 @@ function __browserAPI(host,delay=__chDelay) {
                         return row
                     })
                 },
+                // Only install page-local inspection helpers on explicit request.
+                exposeConsoleApi:()=>wide("expose-console-api",{attribute:testIdAttribute}),
+                _exposeConsoleApi:()=>ctx.exposeConsoleApi(),
                 addCookies:cookies=>ctx._run("cookie-add",{cookies}),
                 async clearCookies(filter){await ctx._run("cookie-clear",__chCookieFilter(filter))},
                 storageState:opts=>ctx._run("state-save",opts),

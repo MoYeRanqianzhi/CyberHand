@@ -1,6 +1,7 @@
 // Read the composed tree in a single browser task. This collector is
-// always in the controller's isolated world, even when the root came
-// from a page-world custom selector. Only AI snapshots publish node IDs.
+// isolated from the page for controller snapshots, even when the root
+// came from a custom selector. Console queries operate locally and
+// never publish node IDs to the controller.
 function collectAria(root,opts,semantics) {
   const {role,label,tidy}=semantics
   const {ai,boxes,offset}=opts

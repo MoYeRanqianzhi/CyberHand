@@ -1,4 +1,5 @@
-// Executed in an isolated world. Page content, selector text and action
+// Controller queries run in an isolated world. Console queries run in
+// the caller's document with no host binding. Selector text and action
 // arguments arrive separately as protocol values. In particular a locator
 // string is never evaluated as JavaScript.
 function (steps, operation, options, ...refs) {

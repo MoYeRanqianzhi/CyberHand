@@ -75,6 +75,7 @@ fn context_options(p: &Value) -> Result<Value> {
 fn context_command(action: &str, p: &Value) -> Result<Option<(&'static str, Value)>> {
     let empty = json!({});
     let op = match action {
+        "expose-console-api" => ("exposeConsoleApi", empty),
         "cookie-list" => (
             "cookies",
             json!({"urls":p.get("urls").cloned().unwrap_or(json!([]))}),
@@ -441,6 +442,26 @@ impl PlaywrightBrowser {
                     let guid = self
                         .rpc
                         .state(|s| s.guid(ctx, "BrowserContext").map(String::from))?;
+                    // Playwright's console captures its context's test ID
+                    // attribute at installation. Leave a peer-supplied
+                    // custom default alone unless a script overrides it.
+                    if action == "expose-console-api"
+                        && let Some(attribute) =
+                            p["attribute"].as_str().filter(|a| *a != "data-testid")
+                    {
+                        ensure!(
+                            !attribute.is_empty() && attribute.len() <= 256,
+                            "invalid test id attribute"
+                        );
+                        self.rpc
+                            .call(
+                                &guid,
+                                "setTestIdAttributeName",
+                                json!({"testIdAttributeName":attribute}),
+                                limit,
+                            )
+                            .await?;
+                    }
                     let mut result = self.rpc.call(&guid, method, args, limit).await?;
                     match action {
                         "cookie-list" => result["cookies"].take(),

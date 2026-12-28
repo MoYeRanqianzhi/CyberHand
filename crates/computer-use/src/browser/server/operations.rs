@@ -434,6 +434,10 @@ pub(super) fn prepare(
             copy(p, &mut out, "name noGlobal");
             "expose-binding"
         }
+        ("BrowserContext", "exposeConsoleApi") => {
+            out["attribute"] = object.data["testIdAttributeName"].clone();
+            "expose-console-api"
+        }
         ("BrowserContext" | "Page", "addInitScript") => {
             out["code"] = p["source"].clone();
             "add-init-script"

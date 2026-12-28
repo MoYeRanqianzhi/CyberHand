@@ -204,9 +204,8 @@ impl Browser {
             }
             "binding-answer" => Box::pin(self.answer_binding(&request)).await?,
             "recording-start" | "recording-stop" | "recording-read" | "route-websocket"
-            | "expose-binding" | "add-init-script" | "remove-init-script" => {
-                Box::pin(self.init_script(&tab, &request)).await?
-            }
+            | "expose-binding" | "add-init-script" | "remove-init-script"
+            | "expose-console-api" => Box::pin(self.init_script(&tab, &request)).await?,
             "resize"
             | "set-touch"
             | "emulate-media"

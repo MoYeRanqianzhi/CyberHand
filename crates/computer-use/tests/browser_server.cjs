@@ -1583,6 +1583,34 @@ async function sharedRecording(first){
     assert.equal(one.actions.length,2)
 }
 
+// Installing on a live page must also cover later frames, without
+// overwriting another context's globals or granting a host callback.
+async function consoleHelpers(browser){
+    const ctx=await browser.newContext(), outside=await browser.newContext()
+    try {
+        const p=await ctx.newPage(), other=await outside.newPage()
+        await p.setContent('<div>Alpha</div><div><button data-testid="b">Update</button></div><div hidden>Beta</div>')
+        await ctx._exposeConsoleApi()
+        await ctx._exposeConsoleApi()
+        const values=await p.evaluate(()=>{
+            const pw=window.playwright, submit=pw.getByRole('button',{name:/update/i})
+            const el=submit.element
+            return [pw.$$('div').length,pw.locator('div',{has:submit}).element.textContent,
+                pw.locator('div',{hasNotText:/beta/i}).visible().elements.length,
+                pw.locator('div').last().element.hidden,pw.$(pw.selector(el))===el,
+                submit.and(pw.getByTestId('b')).element===el,pw.generateLocator(el),
+                pw.ariaSnapshot().includes('button "Update"'),pw.resume()]
+        })
+        assert.deepEqual(values,[3,'Update',2,true,true,true,"getByTestId('b')",true,false])
+        assert.equal(await other.evaluate(()=>typeof window.playwright),'undefined')
+        await p.goto('data:text/html,<iframe srcdoc="<button>More</button>"></iframe>')
+        assert.equal(await p.frames()[1].evaluate(()=>playwright.getByText('more').element.localName),'button')
+    } finally {
+        await ctx.close()
+        await outside.close()
+    }
+}
+
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -1595,8 +1623,9 @@ async function test(){
         await sharedRoutes(first)
         return
     }
-    if(mode==='recorder'){
-        await recordActions(first)
+    if(mode==='console'||mode==='recorder'){
+        await consoleHelpers(first)
+        if(mode==='recorder')await recordActions(first)
         await first.close()
         return
     }

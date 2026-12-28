@@ -28,6 +28,9 @@ pub(super) struct Registration {
     pub context: String,
     pub tab: Option<String>,
     source: String,
+    // The opt-in console helper also applies to already loaded frames.
+    // Ordinary startup scripts first execute on the next navigation.
+    console: bool,
     installed: HashMap<String, String>,
 }
 
@@ -39,6 +42,7 @@ impl Registration {
             context,
             tab: None,
             source: recorder.source(),
+            console: false,
             recording: Some(recorder),
             binding: None,
             clock: None,
@@ -52,6 +56,7 @@ impl Registration {
             context,
             tab,
             source: model.source(),
+            console: false,
             clock: Some(model),
             binding: None,
             recording: None,
@@ -85,7 +90,7 @@ impl Registration {
             && self.tab.as_deref().is_none_or(|tab| tab == owner)
     }
     fn params(&self, engine: super::Engine) -> Value {
-        if self.clock.is_some() {
+        if self.clock.is_some() || self.console {
             // A new page can already have a live about:blank document
             // when its session is first announced.
             json!({"source":self.source,"runImmediately":true})
@@ -438,6 +443,21 @@ impl Browser {
             self.dispose_scripts(effects).await?;
             return Ok(output);
         }
+        let console = p["action"] == "expose-console-api";
+        if console {
+            ensure!(wide, "the console API requires a browser context");
+            let owner = self
+                .guest
+                .then(|| super::callbacks::run_id(p))
+                .transpose()?;
+            if self.wire.state(|s| {
+                s.scripts.iter().any(|script| {
+                    script.console && script.context == context && script.owner == owner
+                })
+            }) {
+                return Ok(Value::Null);
+            }
+        }
         let id = Uuid::new_v4();
         let binding = (p["action"] == "expose-binding" || p["action"] == "route-websocket")
             .then(|| Binding::new(p, id))
@@ -451,7 +471,19 @@ impl Browser {
             None
         };
         let mut result = json!({"identifier":id.to_string()});
-        let mut source = if let Some(rec) = &recording {
+        let mut source = if console {
+            // No Rust binding or callback is installed in the document.
+            // The only configuration value is encoded as a JS string.
+            let attribute = p["attribute"].as_str().unwrap_or("data-testid");
+            ensure!(attribute.len() <= 256, "test id attribute too long");
+            format!(
+                "({})({}, ({}), ({}))",
+                include_str!("console.js"),
+                json!(attribute),
+                include_str!("selectors.js"),
+                include_str!("aria.js")
+            )
+        } else if let Some(rec) = &recording {
             rec.source()
         } else if let Some(b) = &binding {
             if p["noGlobal"] == true {
@@ -491,6 +523,7 @@ impl Browser {
             context,
             tab: target,
             source,
+            console,
             binding,
             clock: None,
             recording,
@@ -640,6 +673,7 @@ fn storage_documents_are_not_live_script_destinations() {
         context: String::new(),
         tab: None,
         source: String::new(),
+        console: false,
         binding: None,
         clock: None,
         recording: None,

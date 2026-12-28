@@ -676,6 +676,21 @@ await page.locator("field=email").fill("buyer@example.org")
 
 也可以传入工厂源码、`{content: source}` 或 `{path: "selector.js"}`。文件必须在已授权目录内。只注册可信代码，选择器参数会作为独立的文本传递。
 
+### 浏览器控制台
+
+在脚本里执行 `await page.context().exposeConsoleApi()`，即可在当前上下文的页面和框架中使用 `window.playwright`。对已加载的文档和后续导航都有效。连接 CyberHand 服务端的 Playwright 客户端也可以调用 `_exposeConsoleApi()`。页面已经定义了 `playwright` 时会保留它。
+
+在开发者工具控制台输入下列代码，可以核对匹配范围，获取定位器和无障碍快照。
+
+```js
+const save = playwright.getByRole('button', { name: 'Save' })
+save.elements
+playwright.generateLocator(save.element)
+playwright.ariaSnapshot(save.element)
+```
+
+这些查询在页面内执行。请检查复制出的定位器，尤其是网页自己定义了同名对象时。控制台不会获得宿主文件、进程或调试器的控制权。
+
 ### 断点、单步和恢复
 
 在脚本里用 `await page.pause()` 暂停。也可以在运行前设置一次断点。暂停不占用浏览器锁，同一控制者可以在另一个终端查看页面。单步会在下一个浏览器操作执行前停下，纯 JavaScript 计算不会触发断点。
