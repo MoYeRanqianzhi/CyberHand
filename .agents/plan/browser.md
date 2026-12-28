@@ -29,6 +29,10 @@ Windows 上用临时 Chrome for Testing 159 和本地页面运行了 `crates/com
 
 Linux 隔离 Xvfb 上的 Release CLI、MCP、审阅、`tests/harness.py` 已通过截至 `a82124c` 的浏览器用例，包含浮窗真实键盘单步、远程恢复、审阅窗口、实例停止和 4096 次脚本调用。在私有用户命名空间装载测试依赖后，运行功能测试前要丢弃临时 capabilities，否则不可读附件用例失真。普通测试不接触现有浏览器资料和用户桌面。
 
+`f2d9e31` 至 `dbf8108` 已验证官方 JS 客户端连接 CyberHand 的导航、重定向、求值绑定、HTTP 和 WebSocket 路由。两个共享连接可以分别管理不同的 WebSocket，断开其一不影响另一连接。用 `crates/computer-use/tests/browser_server.rs` 运行三引擎互通测试。
+
+`ffd02b2` 至 `0a24164` 反向接入官方服务端和 CyberHand 服务端，使用 `crates/computer-use/tests/browser_client.rs`。Windows 三引擎验证了独立上下文、输入取消、真实 HTTP 响应和事件顺序、嵌套框架、句柄、快照差异和跨页面失效。脚本和 CLI 入口的实测见 `tests/browser.py` 中的 `check_clients`，Harness 的双宿主停止隔离在 `src/browser/host.rs`。命名预设的 `wsEndpoint`、`wsHeaders` 只能由宿主授权。同次运行发布的临时地址还需校验所属控制者和运行 ID。
+
 ## 后续核验
 
-逐项比对固定版本的脚本、CLI、MCP 和测试契约。优先补通道导航响应、事件、路由、绑定、定位器、工件、断言和反向连接。继续核对 HTTP 客户端、WebKit 接入、Trace Viewer 内容、HAR 分段和测试运行器。工具数量不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
+逐项比对固定版本的脚本、CLI、MCP 和测试契约。优先验证反向连接的人工接管、输入释放、回调、路由、下载、录制、追踪、断言和 API 请求。继续核对 HTTP 客户端、WebKit 接入、Trace Viewer 内容、HAR 分段和测试运行器。工具数量不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。

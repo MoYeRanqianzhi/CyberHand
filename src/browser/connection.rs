@@ -3,7 +3,9 @@
 //! browser or opens an extension invitation in the user's default profile.
 use super::{Access, Browser, Engine, Extension, profile::Profile};
 use anyhow::{Context, Result, bail, ensure};
-use cyberhand_computer_use::browser::{Approval, CdpOptions, Invitation};
+use cyberhand_computer_use::browser::{
+    Approval, CdpOptions, ConnectOptions, Invitation, PlaywrightBrowser,
+};
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
@@ -17,24 +19,32 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    pub(super) fn configured(settings: &Value) -> Result<Self> {
+    pub(super) fn configured(settings: &Value, playwright: bool) -> Result<Self> {
         let field = |name: &str| settings.get(name).or_else(|| settings["browser"].get(name));
+        // A debugger and a Playwright server speak different protocols.
+        // In particular their handshake credentials are not interchangeable.
+        let (address, headers) = if playwright {
+            ("wsEndpoint", "wsHeaders")
+        } else {
+            ("cdpEndpoint", "cdpHeaders")
+        };
         let settings = Self {
-            endpoint: field("cdpEndpoint")
+            endpoint: field(address)
                 .map(|v| {
                     v.as_str()
-                        .context("expected a CDP endpoint")
+                        .filter(|s| !s.is_empty())
+                        .context("expected a browser endpoint")
                         .map(String::from)
                 })
                 .transpose()?,
-            headers: field("cdpHeaders")
+            headers: field(headers)
                 .map(|v| serde_json::from_value(v.clone()))
                 .transpose()?
                 .unwrap_or_default(),
         };
         ensure!(
             settings.headers.is_empty() || settings.endpoint.is_some(),
-            "cdpHeaders require a cdpEndpoint in the same preset"
+            "{headers} require a {address} in the same preset"
         );
         Ok(settings)
     }
@@ -86,6 +96,89 @@ impl Connection {
             }
         }
         Ok((url.map(str::to_owned), headers, trusted))
+    }
+}
+
+impl super::Pool {
+    // Resolve the grant before making any network or named-pipe request.
+    // A script cannot reuse another run's published endpoint, even if the
+    // controller is the same and it learned the entire address.
+    pub(super) async fn connect_playwright(
+        &self,
+        owner: &super::Controller,
+        profile: &Profile,
+        p: &Value,
+        access: Access,
+    ) -> Result<PlaywrightBrowser> {
+        let config = &profile.connection;
+        let supplied = p
+            .get("wsEndpoint")
+            .map(|v| v.as_str().context("expected wsEndpoint"))
+            .transpose()?;
+        let endpoint = config
+            .endpoint
+            .as_deref()
+            .or(supplied)
+            .context("provide a Playwright server preset or wsEndpoint")?;
+        ensure!(
+            supplied.is_none_or(|v| v == endpoint),
+            "address must match the preset's wsEndpoint"
+        );
+        ensure!(
+            p.get("url").is_none(),
+            "navigate after connecting to a browser context"
+        );
+        ensure!(
+            p.get("exposeNetwork").is_none(),
+            "network forwarding is not available on this connection"
+        );
+        let mut headers = config.headers.clone();
+        if access == Access::Direct {
+            if let Some(fields) = p.get("headers") {
+                for (key, value) in
+                    serde_json::from_value::<BTreeMap<String, String>>(fields.clone())?
+                {
+                    headers.retain(|n, _| !n.eq_ignore_ascii_case(&key));
+                    headers.insert(key, value);
+                }
+            }
+        } else {
+            ensure!(
+                p.get("headers").is_none() && p.get("wsHeaders").is_none(),
+                "Playwright headers require a host preset"
+            );
+            if config.endpoint.is_none() {
+                let granted = self.0.borrow().iter().any(|((key, _), slot)| {
+                    key == &owner.key
+                        && slot.try_lock().is_ok_and(|s| {
+                            s.as_ref().is_some_and(|i| {
+                                i.browser.is_bound()
+                                    && i.binding.as_ref().is_some_and(|b| b.permits(endpoint, p))
+                            })
+                        })
+                });
+                ensure!(
+                    granted,
+                    "use a trusted wsEndpoint preset or a server published in this run"
+                );
+            }
+        }
+        let ms = p
+            .get("timeout")
+            .map(|v| v.as_u64().context("invalid connection timeout"))
+            .transpose()?
+            .unwrap_or(30000);
+        let timeout = Duration::from_millis(if ms == 0 { 300_000 } else { ms.min(300_000) });
+        Browser::connect_playwright(
+            endpoint,
+            ConnectOptions {
+                browser: profile.launch.browser,
+                headers,
+                timeout,
+                slow_mo: profile.slow_mo,
+            },
+        )
+        .await
     }
 }
 

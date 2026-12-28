@@ -53,6 +53,12 @@ const TOOLS: &[Spec] = &[
         "",
         "browser extension preset noDefaults slowMo artifactsDir downloadsPath tracesDir",
     ),
+    (
+        "connect",
+        "Connect to a Playwright server granted by a host preset. For an isolated server, create a context before opening tabs.",
+        "preset",
+        "browser slowMo",
+    ),
     ("sessions", "List this conversation's browsers", "", ""),
     (
         "launch_server",
@@ -254,6 +260,18 @@ const TOOLS: &[Spec] = &[
     ("navigate_back", "Navigate back", "", ""),
     ("navigate_forward", "Navigate forward", "", ""),
     ("reload", "Reload the current page", "", ""),
+    (
+        "context_new",
+        "Create a named isolated context. Pass its name as isolatedContext when creating a tab.",
+        "name",
+        "options",
+    ),
+    (
+        "context_close",
+        "Close a named context owned by this connection",
+        "name",
+        "",
+    ),
     (
         "tabs",
         "List, select, create or close a tab",
@@ -613,7 +631,9 @@ fn property(key: &str) -> Value {
         "fields" => {
             json!({"type":"array","items":{"type":"object","required":["type","target","value"],"properties":{"type":{"type":"string"},"name":{"type":"string"},"target":{"type":"string"},"value":{"type":"string"}}}})
         }
-        "data" | "args" | "params" | "size" | "clip" | "margin" => json!({"type":"object"}),
+        "data" | "args" | "params" | "options" | "size" | "clip" | "margin" => {
+            json!({"type":"object"})
+        }
         _ => json!({"type":"string"}),
     }
 }
@@ -638,7 +658,7 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
                     ("route_from_har","notFound")=>json!({"type":"string","enum":["abort","fallback"]}),
                     ("har_start"|"har_save","mode")=>json!({"type":"string","enum":["full","minimal"]}),
                     ("har_start"|"har_save"|"har_stop","content")=>json!({"type":"string","enum":["embed","attach","omit"]}),
-                    ("open"|"launch_server","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]}),
+                    ("open"|"connect"|"launch_server","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]}),
                     ("attach","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge"]}),
                     ("credentials", "operation") => json!({"type":"string","enum":["install","create","get","delete"]}),
                     ("clock", "operation") => json!({"type":"string","enum":["install","pauseAt","resume","setFixedTime","setSystemTime","runFor","fastForward","status","reset"]}),
@@ -1065,6 +1085,9 @@ impl Gateway {
                 | "list"
                 | "devices"
                 | "attach"
+                | "connect"
+                | "context-new"
+                | "context-close"
                 | "close"
                 | "close-all"
                 | "detach"

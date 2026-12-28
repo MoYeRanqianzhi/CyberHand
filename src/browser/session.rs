@@ -1,0 +1,107 @@
+//! A session has one transport for its entire lifetime. Identity,
+//! scheduling, file checks, debugging and stop requests live above this
+//! boundary. Only a native browser can lend its own debugger to a server.
+use super::{Browser, Engine, Extension};
+use anyhow::{Result, bail};
+use cyberhand_computer_use::browser::{PlaywrightBrowser, Tab};
+use serde_json::Value;
+
+pub(super) enum Session {
+    Native(Box<Browser>),
+    Playwright(Box<PlaywrightBrowser>),
+}
+
+impl Session {
+    pub fn native(&self) -> Result<&Browser> {
+        match self {
+            Self::Native(b) => Ok(b),
+            Self::Playwright(_) => bail!("this operation requires a native browser connection"),
+        }
+    }
+    pub fn native_mut(&mut self) -> Result<&mut Browser> {
+        match self {
+            Self::Native(b) => Ok(b),
+            Self::Playwright(_) => bail!("this operation requires a native browser connection"),
+        }
+    }
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Native(b) => b.id(),
+            Self::Playwright(b) => b.id(),
+        }
+    }
+    pub fn connected(&self) -> bool {
+        match self {
+            Self::Native(b) => b.connected(),
+            Self::Playwright(b) => b.connected(),
+        }
+    }
+    pub fn product(&self) -> &str {
+        match self {
+            Self::Native(b) => b.product(),
+            Self::Playwright(b) => b.version(),
+        }
+    }
+    pub fn user_agent(&self) -> String {
+        match self {
+            Self::Native(b) => b.user_agent(),
+            Self::Playwright(b) => b.user_agent().into(),
+        }
+    }
+    pub fn engine(&self) -> Engine {
+        match self {
+            Self::Native(b) => b.engine(),
+            Self::Playwright(b) => b.engine(),
+        }
+    }
+    pub fn tabs(&self) -> Vec<Tab> {
+        match self {
+            Self::Native(b) => b.tabs(),
+            Self::Playwright(b) => b.tabs(),
+        }
+    }
+    pub fn selected(&self) -> &str {
+        match self {
+            Self::Native(b) => b.selected(),
+            Self::Playwright(b) => b.selected(),
+        }
+    }
+    pub fn context_name(&self, tab: &str) -> Option<&str> {
+        match self {
+            Self::Native(b) => b.context_name(tab),
+            Self::Playwright(b) => b.context_name(tab),
+        }
+    }
+    pub fn extension(&self) -> Option<Extension> {
+        self.native().ok()?.extension()
+    }
+    pub fn is_bound(&self) -> bool {
+        self.native().is_ok_and(Browser::is_bound)
+    }
+    pub fn server_activity(&self) -> Option<(usize, std::time::Instant)> {
+        self.native().ok()?.server_activity()
+    }
+    pub fn check_tab(&self, tab: &str) -> Result<()> {
+        match self {
+            Self::Native(b) => {
+                b.page(Some(tab))?;
+            }
+            Self::Playwright(b) => {
+                b.page(Some(tab))?;
+            }
+        }
+        Ok(())
+    }
+    pub async fn execute(&mut self, request: Value) -> Result<Value> {
+        match self {
+            Self::Native(b) => Box::pin(b.execute(request)).await,
+            Self::Playwright(b) => Box::pin(b.execute(request)).await,
+        }
+    }
+    pub async fn close(self) -> Result<()> {
+        match self {
+            Self::Native(b) => Box::pin(b.close()).await,
+            Self::Playwright(b) => b.close().await,
+        }
+    }
+}

@@ -87,7 +87,7 @@ impl Directory {
         &self,
         owner: &Controller,
         session: &str,
-        browser: &super::Browser,
+        browser: &super::session::Session,
         attached: bool,
         profile: &super::profile::Profile,
         debugger: super::debug::Debugger,
@@ -465,6 +465,84 @@ async fn serve(service: std::sync::Weak<Service>, mut rx: mpsc::UnboundedReceive
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    #[ignore = "requires CH_TEST_BROWSER"]
+    async fn remote_sessions_stay_scoped_to_the_harness_and_instance() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let local = json!({"executable":std::env::var("CH_TEST_BROWSER")?});
+        let settings = home.join("browser.jsonc");
+        std::fs::write(&settings, json!({"presets":{"test":local}}).to_string())?;
+        let a = Browsers::default();
+        let b = Browsers::default();
+        let first = a.client(home, "task", false);
+        let second = b.client(home, "task", false);
+        let run = Uuid::new_v4().to_string();
+        let start =
+            json!({"action":"launch-server","session":"host","preset":"test","_site":{"run":run}});
+        let receipt = first.call(start, None).await?;
+        let address = &receipt["result"]["endpoint"];
+        let connect = json!({"action":"connect","wsEndpoint":address,"_site":{"run":run}});
+        assert!(second.call(connect.clone(), None).await.is_err());
+        let mut other_run = connect.clone();
+        other_run["_site"]["run"] = json!(Uuid::new_v4().to_string());
+        assert!(first.call(other_run, None).await.is_err());
+        // Both applications intentionally use the same session and context
+        // names. The second has an independent grant from the host.
+        std::fs::write(
+            &settings,
+            json!({"presets":{"peer":{"wsEndpoint":address}}}).to_string(),
+        )?;
+        let (left, right) = tokio::try_join!(
+            first.call(connect, None),
+            second.call(json!({"action":"connect","preset":"peer"}), None)
+        )?;
+        let one = left["browserId"].as_str().unwrap();
+        let two = right["browserId"].as_str().unwrap();
+        assert_ne!(one, two);
+        assert_ne!(left["controller"], right["controller"]);
+        assert_eq!(a.tasks().len(), 2);
+        assert_eq!(b.tasks()[0].id, two);
+        assert!(
+            !json!(a.tasks())
+                .to_string()
+                .contains(address.as_str().unwrap())
+        );
+        assert!(!a.stop(two) && !b.stop(one));
+        for client in [&first, &second] {
+            client
+                .call(json!({"action":"context-new","name":"shared-name"}), None)
+                .await?;
+            client.call(json!({"action":"tab-new","context":"shared-name","url":"data:text/html,<title>independent</title>"}),None).await?;
+        }
+        let stopped = async {
+            let call = first.call(
+                json!({"action":"click","target":"#absent","timeout":30000}),
+                None,
+            );
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(a.stop(one));
+            };
+            let (result, ()) = tokio::join!(call, stop);
+            assert!(result.unwrap_err().to_string().contains("stopped"));
+            while a.tasks().iter().any(|task| task.id == one) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(4), stopped).await?;
+        assert_eq!(
+            second
+                .call(json!({"action":"title","browserId":two}), None)
+                .await?["result"],
+            "independent"
+        );
+        second.release(true).await;
+        first.release(true).await;
+        assert!(a.tasks().is_empty() && b.tasks().is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires CH_TEST_BROWSER"]

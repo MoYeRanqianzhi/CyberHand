@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use cyberhand_computer_use::browser::{Browser, Engine, Extension, Launch};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use session::Session;
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
@@ -26,6 +27,7 @@ mod profile;
 mod request;
 mod review;
 mod server;
+mod session;
 
 pub(crate) fn workspace(root: Option<std::path::PathBuf>) -> Result<Option<std::path::PathBuf>> {
     let root = root.map(std::fs::canonicalize).transpose()?;
@@ -113,7 +115,7 @@ struct Instance {
     debugger: debug::Debugger,
     registration: Option<host::Registration>,
     scripts: cyberhand_computer_use::browser::ScriptCommands,
-    browser: Browser,
+    browser: Session,
     profile: profile::Profile,
     label: String,
     last: Instant,
@@ -155,6 +157,7 @@ impl Instance {
     fn describe(&self, name: &str) -> Value {
         json!({"session":name,"browserId":self.browser.id(),"product":self.browser.product(),
             "controller":self.label,"attached":self.attached,"extension":self.browser.extension(),
+            "transport":if matches!(self.browser,Session::Playwright(_)){"playwright"}else{"native"},
             "persistent":self.profile.launch.profile.is_some(),"configuration":self.profile.name,"bound":self.browser.is_bound(),
             "tabs":self.browser.tabs().len(),"selected":self.browser.selected(),"debug":self.debugger.status()})
     }
@@ -219,10 +222,16 @@ impl Pool {
                 }
                 let _ = instance.stop_binding().await;
             }
-            instance.scripts.release(&instance.browser, run);
             instance.debugger.release(run);
-            if !instance.human_control() {
-                instance.browser.release_input();
+            let controlled = instance.human_control();
+            match &instance.browser {
+                Session::Native(browser) => {
+                    instance.scripts.release(browser, run);
+                    if !controlled {
+                        browser.release_input();
+                    }
+                }
+                Session::Playwright(browser) => browser.release(run).await,
             }
         }
     }
@@ -427,7 +436,7 @@ impl Pool {
             return Ok(json!({"closed":true}));
         }
         let dedicated = action == "launch-server";
-        let opening = dedicated || matches!(action.as_str(), "open" | "attach");
+        let opening = dedicated || matches!(action.as_str(), "open" | "attach" | "connect");
         ensure!(
             !opening || p.get("browserId").is_none(),
             "opening a browser creates a new browser ID"
@@ -459,7 +468,7 @@ impl Pool {
             let profile = profile::Profile::parse(home, owner, &name, &p, access)?;
             // The browser's native profile lock is authoritative, including
             // when another controller runs in a different OS process.
-            if action != "attach"
+            if !matches!(action.as_str(), "attach" | "connect")
                 && let Some(path) = profile.launch.profile.as_ref()
             {
                 for ((_, other), entry) in self.0.borrow().iter() {
@@ -472,49 +481,60 @@ impl Pool {
                 }
             }
             let label = format!("{} · {name}", owner.label);
-            let mut browser = if action == "attach" {
-                Box::pin(connection::attach(&profile, &label, &p, access)).await?
+            let attached = matches!(action.as_str(), "attach" | "connect");
+            let (browser, binding) = if action == "connect" {
+                ensure!(
+                    profile.launch.profile.is_none(),
+                    "a Playwright connection cannot select a local user data directory"
+                );
+                let client = Box::pin(self.connect_playwright(owner, &profile, &p, access)).await?;
+                (Session::Playwright(Box::new(client)), None)
             } else {
-                Box::pin(Browser::launch(profile.launch.clone())).await?
-            };
-            browser.set_slow_mo(profile.slow_mo);
-            let initial = async {
-                if dedicated {
-                    ensure!(
-                        p.get("url").is_none(),
-                        "navigate after connecting to the isolated server"
-                    );
-                    return Box::pin(server::Binding::publish(
-                        &mut browser,
-                        &profile,
-                        access,
-                        &p,
-                        true,
-                    ))
-                    .await
-                    .map(Some);
+                let mut browser = if action == "attach" {
+                    Box::pin(connection::attach(&profile, &label, &p, access)).await?
+                } else {
+                    Box::pin(Browser::launch(profile.launch.clone())).await?
+                };
+                browser.set_slow_mo(profile.slow_mo);
+                let initial = async {
+                    if dedicated {
+                        ensure!(
+                            p.get("url").is_none(),
+                            "navigate after connecting to the isolated server"
+                        );
+                        return Box::pin(server::Binding::publish(
+                            &mut browser,
+                            &profile,
+                            access,
+                            &p,
+                            true,
+                        ))
+                        .await
+                        .map(Some);
+                    }
+                    if !profile.no_defaults && !browser.selected().is_empty() {
+                        profile.configure(&mut browser, None, true).await?;
+                        profile.seed(&mut browser).await?;
+                    }
+                    if p.get("url").is_some() {
+                        profile.resolve_url(&mut p)?;
+                        Box::pin(browser.execute(json!({
+                            "action":"goto", "url":p["url"],
+                            "waitUntil":p["waitUntil"], "timeout":p["timeout"]
+                        })))
+                        .await?;
+                    }
+                    Ok(None)
                 }
-                if !profile.no_defaults && !browser.selected().is_empty() {
-                    profile.configure(&mut browser, None, true).await?;
-                    profile.seed(&mut browser).await?;
-                }
-                if p.get("url").is_some() {
-                    profile.resolve_url(&mut p)?;
-                    Box::pin(browser.execute(json!({
-                        "action":"goto", "url":p["url"],
-                        "waitUntil":p["waitUntil"], "timeout":p["timeout"]
-                    })))
-                    .await?;
-                }
-                Ok(None)
-            }
-            .await;
-            let binding = match initial {
-                Ok(binding) => binding,
-                Err(error) => {
-                    let _ = browser.close().await;
-                    return Err(error);
-                }
+                .await;
+                let binding = match initial {
+                    Ok(binding) => binding,
+                    Err(error) => {
+                        let _ = browser.close().await;
+                        return Err(error);
+                    }
+                };
+                (Session::Native(Box::new(browser)), binding)
             };
             let debugger = debug::Debugger::default();
             let browser_has_page = !browser.selected().is_empty();
@@ -523,21 +543,14 @@ impl Pool {
                 control: None,
                 scripts: Default::default(),
                 registration: self.1.as_ref().map(|directory| {
-                    directory.register(
-                        owner,
-                        &name,
-                        &browser,
-                        action == "attach",
-                        &profile,
-                        debugger.clone(),
-                    )
+                    directory.register(owner, &name, &browser, attached, &profile, debugger.clone())
                 }),
                 debugger,
                 browser,
                 profile,
                 label,
                 last: Instant::now(),
-                attached: action == "attach",
+                attached,
                 initialized: if browser_has_page {
                     BTreeSet::from([String::new()])
                 } else {
@@ -550,18 +563,19 @@ impl Pool {
             let entry = state.as_ref().unwrap();
             let mut row = entry.describe(&name);
             if let Some(binding) = &entry.binding {
-                row["result"] = binding.receipt(&entry.browser);
+                row["result"] = binding.receipt(entry.browser.native()?);
                 return Ok(row);
             }
-            if entry
-                .browser
-                .recorded_video(entry.browser.selected())
-                .is_some()
+            if let Session::Native(browser) = &entry.browser
+                && browser.recorded_video(browser.selected()).is_some()
             {
                 row["recordVideo"] = json!(true);
             }
             row["tab"] = json!(entry.browser.selected());
             row["result"] = json!({"tabs":entry.browser.tabs()});
+            if let Session::Playwright(client) = &entry.browser {
+                row["result"]["contexts"] = json!(client.contexts());
+            }
             if p["_realms"] == true {
                 row["baseURL"] = json!(entry.profile.base_url());
                 row["result"]["userAgent"] = json!(entry.browser.user_agent());
@@ -613,14 +627,14 @@ impl Pool {
                 "bind" => {
                     ensure!(entry.binding.is_none(), "browser already has a server");
                     let binding = Box::pin(server::Binding::publish(
-                        &mut entry.browser,
+                        entry.browser.native_mut()?,
                         &entry.profile,
                         access,
                         &p,
                         false,
                     ))
                     .await?;
-                    let receipt = binding.receipt(&entry.browser);
+                    let receipt = binding.receipt(entry.browser.native()?);
                     entry.binding = Some(binding);
                     receipt
                 }
@@ -642,7 +656,10 @@ impl Pool {
                     ensure!(binding.dedicated, "use unbind to disconnect shared clients");
                     let server = state.take().unwrap();
                     if action == "server-kill" {
-                        Box::pin(server.browser.kill_owned()).await?;
+                        let Session::Native(browser) = server.browser else {
+                            unreachable!("only a native session owns a server")
+                        };
+                        Box::pin(browser.kill_owned()).await?;
                     } else {
                         Box::pin(server.browser.close()).await?;
                     }
@@ -669,7 +686,7 @@ impl Pool {
         // A debugger pause pins the tab during resume. Determine the
         // requested network scope before adding that internal target.
         if action == "network-state-set"
-            && entry.browser.owned()
+            && entry.browser.native().is_ok_and(Browser::owned)
             && p.get("tab").is_none()
             && p.get("contextWide").is_none()
         {
@@ -683,7 +700,7 @@ impl Pool {
             .unwrap_or(entry.browser.selected())
             .to_owned();
         if action == "debug-hold" {
-            entry.browser.page(Some(&tab))?;
+            entry.browser.check_tab(&tab)?;
         }
         if let Some(pause) = entry.debugger.before(&action, &p, &tab)? {
             let wait = match pause {
@@ -822,12 +839,18 @@ impl Instance {
                     .context("expected a new context name")?
                     .to_owned();
                 let profile = self.profile.context(&p["options"])?;
+                if matches!(self.browser, Session::Playwright(_)) {
+                    p["options"] = profile.context_options();
+                    let result = Box::pin(self.browser.execute(p)).await?;
+                    self.contexts.insert(name, profile);
+                    return Ok(result);
+                }
                 let result = Box::pin(self.browser.execute(p)).await?;
                 if let Err(e) = profile
-                    .configure(&mut self.browser, Some(&name), true)
+                    .configure(self.browser.native_mut()?, Some(&name), true)
                     .await
                 {
-                    let _ = self.browser.close_context(&name).await;
+                    let _ = self.browser.native_mut()?.close_context(&name).await;
                     return Err(e);
                 }
                 self.contexts.insert(name, profile);
@@ -852,6 +875,9 @@ impl Instance {
                     .to_owned();
                 let profile = self.contexts.get(&name).unwrap_or(&self.profile);
                 profile.resolve_url(&mut p)?;
+                if matches!(self.browser, Session::Playwright(_)) {
+                    return Box::pin(self.browser.execute(p)).await;
+                }
                 let url = p.as_object_mut().unwrap().remove("url");
                 let old = self.browser.selected().to_owned();
                 let mut result = Box::pin(self.browser.execute(p.clone())).await?;
@@ -860,9 +886,9 @@ impl Instance {
                     let first=!self.initialized.contains(&name);
                     let configure=!profile.no_defaults || !name.is_empty();
                     if configure && !self.contexts.contains_key(&name) && (first || self.attached) {
-                        profile.configure(&mut self.browser,(!name.is_empty()).then_some(name.as_str()),first).await?;
+                        profile.configure(self.browser.native_mut()?,(!name.is_empty()).then_some(name.as_str()),first).await?;
                     }
-                    if configure && first {profile.seed(&mut self.browser).await?;}
+                    if configure && first {profile.seed(self.browser.native_mut()?).await?;}
                     self.initialized.insert(name);
                     if let Some(url)=url{
                         Box::pin(self.browser.execute(json!({"action":"goto","url":url,"tab":id,"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))).await?;
@@ -870,9 +896,9 @@ impl Instance {
                     Ok::<_,anyhow::Error>(())
                 }.await;
                 if let Err(e) = configured {
-                    let _ = self.browser.close_page(&id).await;
+                    let _ = self.browser.native_mut()?.close_page(&id).await;
                     if !old.is_empty() {
-                        let _ = self.browser.select(&old).await;
+                        let _ = self.browser.native_mut()?.select(&old).await;
                     }
                     return Err(e);
                 }
@@ -917,8 +943,10 @@ impl Instance {
             }
             _ => {}
         }
-        if p.get("_script").is_some() {
-            self.scripts.execute(&mut self.browser, p).await
+        if p.get("_script").is_some()
+            && let Session::Native(browser) = &mut self.browser
+        {
+            self.scripts.execute(browser, p).await
         } else {
             Box::pin(self.browser.execute(p)).await
         }

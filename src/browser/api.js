@@ -170,7 +170,7 @@ function __browserAPI(host,delay=__chDelay) {
             if(handlers.size || options._dialogs || action==="cdp-send")options._callbacks=true
             if(cdp.active() && !action.startsWith("cdp-"))options._cdp=true
             if (name !== undefined) options.session = name
-            if (id && action !== "open" && action !== "attach") options.browserId = id
+            if (id && !["open","attach","connect"].includes(action)) options.browserId = id
             const limit = ["goto","reload","go-back","go-forward","wait-for-url"].includes(action)
                 ? navigationTimeout ?? timeout : timeout
             if (limit !== undefined && options.timeout === undefined) options.timeout = limit
@@ -237,7 +237,7 @@ function __browserAPI(host,delay=__chDelay) {
                 for (const state of pages.values())retire(state)
                 await browserEvents.emit("disconnected",api)
             }
-            const refresh=["open","attach","info","tab-list"].includes(action)
+            const refresh=["open","attach","connect","info","tab-list"].includes(action)
             const meta=refresh?row.result:row.browserInfo
             if(meta && action!=="close" && action!=="detach"){
                 selected=meta.selected??row.selected
@@ -247,7 +247,13 @@ function __browserAPI(host,delay=__chDelay) {
                 connected=true
             }
             if (refresh) {
-                for (const key of Object.keys(row.result.contexts || {})) nativeContexts.set(row.result.contexts[key],key)
+                // A connected browser can start with zero contexts. On a
+                // shared endpoint only the host's default has no name.
+                for (const key of Object.keys(row.result.contexts || {})) {
+                    const local=key || undefined
+                    nativeContexts.set(row.result.contexts[key],local)
+                    if(row.transport==="playwright" || row.result.transport==="playwright")context(local)
+                }
                 const current = row.result.tabs
                 for (const [key, state] of pages) {
                     if (!current.some(t => t.id === key))retire(state)
@@ -981,6 +987,10 @@ function __browserAPI(host,delay=__chDelay) {
                 context()
                 return api
             },
+            async connect(opts={}) {
+                await send("connect",typeof opts==="string"?{wsEndpoint:opts}:opts)
+                return api
+            },
             async info(){return (await send("info")).result},
             async list(){return (await send("list")).sessions},
             async close(){
@@ -1063,6 +1073,11 @@ function __browserAPI(host,delay=__chDelay) {
                 return path
             },
             launch,launchServer,
+            async connect(endpoint,opts={}) {
+                const params=typeof endpoint==="string"?{...opts,wsEndpoint:endpoint}:endpoint
+                if(!params || typeof params!=="object")throw new TypeError("Expected a Playwright endpoint or connection options")
+                return session(params.session || autoName("connect")).connect({...params,browser})
+            },
             async connectOverCDP(endpoint,opts={}) {
                 if(browser!=="chromium")throw new Error("Connecting over CDP is only supported in Chromium")
                 const params=typeof endpoint==="string"?{...opts,endpointURL:endpoint}:endpoint

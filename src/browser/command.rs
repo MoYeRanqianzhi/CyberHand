@@ -33,9 +33,11 @@ pub(crate) const HELP: &str = r##"Examples
   ch browser attach --preset=lab --no-defaults
   ch browser attach --cdp=remote-debugging://chromium --profile=DIR
   ch browser attach --cdp=extension://chrome
+  ch browser connect --preset=lab
+  ch browser connect ENDPOINT --browser=firefox
   ch browser call '{"action":"snapshot","interactive":true}'
 
-Session      open [URL]  attach  list [--all]  info  get-config  close  detach  close-all
+Session      open [URL]  attach  connect [ENDPOINT]  list [--all]  info  get-config  close  detach  close-all
 Server       launch-server [--port=0]  server-status  server-close  server-kill
              bind TITLE [--isolated] [--port=0]  unbind  (keep endpoints private)
 Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  show --kill
@@ -268,6 +270,7 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
 fn positionals(action: &str) -> &'static [&'static str] {
     match action {
         "open" | "goto" | "tab-new" | "wait-for-url" => &["url"],
+        "connect" => &["wsEndpoint"],
         "bind" => &["title"],
         "devices" => &["name"],
         "coverage-start" => &["kind"],

@@ -57,7 +57,7 @@ impl Drop for Control {
 impl Instance {
     fn release_control(&mut self) {
         if let Some(c) = self.control.take()
-            && let Ok(page) = self.browser.page(Some(&c.tab))
+            && let Ok(page) = self.browser.native().and_then(|b| b.page(Some(&c.tab)))
         {
             page.release_input();
         }
@@ -67,7 +67,7 @@ impl Instance {
         if self.control.as_ref().is_some_and(|c| {
             c.window.strong_count() == 0
                 || c.until <= Instant::now()
-                || self.browser.page(Some(&c.tab)).is_err()
+                || self.browser.check_tab(&c.tab).is_err()
         }) {
             self.release_control();
         }
@@ -194,7 +194,7 @@ impl Panels {
                 pinned_id = Some(instance.browser.id().to_owned());
             }
             if annotate {
-                let page = instance.browser.page(p["tab"].as_str())?;
+                let page = instance.browser.native()?.page(p["tab"].as_str())?;
                 let frame = timeout(Duration::from_secs(8), Box::pin(page.review_frame(true)))
                     .await
                     .context("review capture timed out")??;
@@ -325,7 +325,7 @@ impl Frozen {
             self.label["browserId"] == live.browser.id() && live.browser.connected(),
             "reviewed browser was replaced"
         );
-        live.browser.page(self.label["tab"].as_str())?;
+        live.browser.native()?.page(self.label["tab"].as_str())?;
         Ok(())
     }
     async fn render(&self, p: &Value) -> Result<Value> {
@@ -672,7 +672,7 @@ impl Site {
             self.pool.reap().await;
             return Ok(json!({"closed":true}));
         }
-        let page = entry.browser.page(Some(tab))?;
+        let page = entry.browser.native()?.page(Some(tab))?;
         if action == "frame" {
             let frame = timeout(Duration::from_secs(3), Box::pin(page.review_frame(false)))
                 .await
@@ -715,7 +715,7 @@ impl Site {
                 if entry.browser.is_bound() {
                     entry.stop_binding().await?;
                 }
-                let page = entry.browser.page(Some(tab))?;
+                let page = entry.browser.native()?.page(Some(tab))?;
                 ensure!(
                     field(p, "document")? == page.document_id()?,
                     "document changed during handoff"

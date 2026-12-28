@@ -29,6 +29,13 @@ fn run(p: &Value) -> Result<Option<Uuid>> {
 }
 
 impl Binding {
+    pub fn permits(&self, endpoint: &str, p: &Value) -> bool {
+        !self.direct
+            && self.endpoint == endpoint
+            && self.run.is_some()
+            && run(p).ok() == Some(self.run)
+    }
+
     pub fn expires_with(&self, ending: Option<Uuid>) -> bool {
         self.run
             .is_some_and(|owner| ending.is_none_or(|id| id == owner))
@@ -98,7 +105,7 @@ impl Binding {
 
 impl Instance {
     pub(super) async fn stop_binding(&mut self) -> Result<()> {
-        self.browser.unbind().await?;
+        self.browser.native_mut()?.unbind().await?;
         // A server launched by a script must still be closed at the end
         // of that run if a reviewer has disconnected its clients.
         if !self.binding.as_ref().is_some_and(|b| b.dedicated) {

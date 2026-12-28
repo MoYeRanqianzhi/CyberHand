@@ -294,7 +294,45 @@ try {
 
 通过 HTTP 或 WebSocket 接入时，默认把上传和拖放的文件按块传给浏览器。单次合计上限 64 MiB，只支持普通文件。浏览器和 CyberHand 确实能访问相同路径时，用 `isLocal: true` 或 `--is-local` 直接交给浏览器读取。从本机资料目录接入默认使用本地路径。连接到本机端口也可能经过远程转发，请按实际的文件系统选择。脚本文件仍需工作区授权。
 
-### 从 Rust 连接 Playwright 服务器
+### 连接 Playwright 服务器
+
+宿主在 `browser.jsonc` 的 `presets` 下配置命名预设，例如给 `lab` 设置 `browserName`、`wsEndpoint` 和 `contextOptions`。需要握手请求头时在同一预设使用 `wsHeaders`。每个新建的上下文独立应用这些默认设置。借用已打开的上下文会保留其原有设置和页面。
+
+```sh
+ch browser -s guest connect --preset=lab
+ch browser -s guest context-new review
+ch browser -s guest tab-new https://example.org --isolated-context=review
+ch browser -s guest snapshot --interactive
+ch browser -s guest detach
+```
+
+本地命令行也可直接传入 `connect ENDPOINT --browser=firefox`。脚本可用 `firefox.connect({preset:"lab"})`。如同时指定地址，它必须与预设完全一致。脚本不能覆写握手请求头。Harness 使用 `connect` 操作，MCP 使用 `browser_connect`。没有共享页面的服务器初始返回零个上下文。用 `browser_context_new` 创建命名上下文，再用 `browser_tabs` 的 `new` 操作和 `isolatedContext` 打开页面。
+
+同一控制者在同一次 `run` 中发布的端点可直接使用。下面两个连接可以重复使用同一个上下文名，登录状态互相独立。
+
+```js
+const server = await chromium.launchServer()
+try {
+    const a = await chromium.connect(server.wsEndpoint())
+    const b = await chromium.connect({wsEndpoint: server.wsEndpoint()})
+    const left = await a.newContext({name: "review"})
+    const right = await b.newContext({name: "review"})
+    const p = await left.newPage()
+    await p.setContent("<button>Approve</button>")
+    const view = await p.find("Approve", {interactive: true})
+    await p.locator(view.nodes[0].ref).click()
+    await a.close()
+    const remaining = right.pages().length
+    await b.close()
+    return remaining
+} finally {
+    await server.close()
+}
+```
+
+远端快照支持与本地相同的搜索、筛选、限制和差异计算。元素引用仅在取样的标签和文档内有效。页面或子框架导航后需要重新取样。文件上传传输授权后的文件内容，单次合计上限 10 MiB。当前客户端不支持 `exposeNetwork`。
+
+#### Rust 接口
 
 用 `Browser::connect_playwright` 连接受信任的 Playwright 1.67 通道端点。支持 WS(S)、Windows 本地命名管道和 Linux Unix 套接字。引擎必须与服务器一致。与本地启动相同，凭浏览器和标签 ID 选择目标。两个客户端连接同一服务时各自持有独立的 ID。关闭连接会保留宿主浏览器。
 

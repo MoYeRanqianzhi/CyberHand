@@ -55,7 +55,7 @@ async fn connect(home: &Path, p: &Value) -> Result<Option<Box<dyn Channel>>> {
         ensure!(
             matches!(
                 p["action"].as_str(),
-                Some("open" | "attach" | "launch-server" | "api-new")
+                Some("open" | "attach" | "connect" | "launch-server" | "api-new")
             ),
             "no running browser session. Use browser open first"
         );

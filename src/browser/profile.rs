@@ -434,8 +434,8 @@ impl Profile {
                 .map(|v| v.as_bool().context("isLocal must be a boolean"))
                 .transpose()?,
             slow_mo: std::time::Duration::from_secs_f64(slow_mo / 1000.0),
-            connection: if p["action"] == "attach" {
-                super::connection::Connection::configured(defaults)?
+            connection: if matches!(p["action"].as_str(), Some("attach" | "connect")) {
+                super::connection::Connection::configured(defaults, p["action"] == "connect")?
             } else {
                 Default::default()
             },
@@ -539,6 +539,13 @@ impl Profile {
         }
         profile.validate()?;
         Ok(profile)
+    }
+
+    // The remote endpoint receives context settings, never launch
+    // paths, artifacts directories or handshake headers. The client
+    // selects the permitted protocol fields from this merged layer.
+    pub fn context_options(&self) -> Value {
+        self.context.clone()
     }
 
     pub fn describe(&self) -> Value {

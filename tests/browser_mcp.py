@@ -85,11 +85,29 @@ def exercise(binary, root, origin, *options):
         assert first["result"]==2,first
         assert browser("sessions")["sessions"]==[]
         assert {"browser_bind","browser_unbind","browser_launch_server","browser_server_close",
-                "browser_server_status"} <= names
+                "browser_server_status","browser_connect","browser_context_new","browser_context_close"} <= names
         isolated=browser("launch_server",session="private")
         endpoint=isolated["result"]["endpoint"]
         assert endpoint.startswith("ws://127.0.0.1:")
         assert endpoint not in json.dumps(browser("sessions"))
+        # Only the local fixture can edit the host catalog. The model's
+        # connection tool accepts a name and never an arbitrary address.
+        browser("connect",session="guest",wsEndpoint=endpoint,fail=True)
+        browser("connect",session="guest",preset="testing",fail=True)
+        assert len(browser("sessions")["sessions"])==1
+        path=root/"browser.json"
+        config=json.loads(path.read_text())
+        config["presets"]["peer"]={"wsEndpoint":endpoint,"contextOptions":{"baseURL":origin}}
+        path.write_text(json.dumps(config))
+        link=browser("connect",session="guest",preset="peer")
+        assert link["result"]["contexts"]=={} and link["transport"]=="playwright"
+        assert endpoint not in json.dumps([link,browser("sessions")])
+        browser("context_new",session="guest",name="task",options={"viewport":{"width":711,"height":422}})
+        target=browser("tabs",session="guest",action="new",isolatedContext="task",url="/first")
+        assert browser("evaluate",session="guest",tab=target["tab"],function="()=>innerWidth")["result"]==711
+        browser("context_close","b",session="guest",name="task",fail=True)
+        browser("context_close",session="guest",name="task")
+        browser("close",session="guest")
         browser("server_close","b",session="private",fail=True)
         assert browser("server_status",session="private")["result"]["bound"]
         browser("server_close",session="private",browserId=isolated["browserId"])

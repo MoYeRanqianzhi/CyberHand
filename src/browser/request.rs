@@ -192,7 +192,7 @@ impl Pool {
             .or_else(|| entry.browser.context_name(&tab));
         let scope = (
             entry.browser.id().to_owned(),
-            entry.browser.context_id(name)?,
+            entry.browser.native()?.context_id(name)?,
         );
         let trace = {
             let mut store = self.2.borrow_mut();
@@ -241,6 +241,7 @@ impl Pool {
         let opts = fetch_options(p)?;
         let response = entry
             .browser
+            .native()?
             .fetch_traced(
                 Some(&tab),
                 context.as_deref(),

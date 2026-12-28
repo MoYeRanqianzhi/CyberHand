@@ -4623,6 +4623,98 @@ def check_cdp(cli, root, origin):
     print("CDP discovery, profile, detach, preset restrictions and concurrent controller contexts passed.")
 
 
+def check_clients(cli,root,origin,config):
+    """Connect through the same service as local sessions, without a driver."""
+    engine=config["browser"]["browserName"]
+    catalog=root/"home"/"browser.jsonc"
+    catalog.parent.mkdir(exist_ok=True)
+    local={**config,"allowBrowserBinding":True}
+    catalog.write_text(json.dumps({"presets":{"local":local}}))
+    def run(code,fail=False):
+        return cli(code.replace("ENGINE",engine),"--args="+json.dumps({"origin":origin}),entry="run",fail=fail)
+    def host(*args,**kwargs):
+        return cli("-s","client-host",*args,**kwargs)
+    def peer(*args,**kwargs):
+        return cli("-s","guest",*args,**kwargs)
+    server=host("launch-server","--preset=local")
+    address=server["result"]["endpoint"]
+    try:
+        # An address alone is a grant only for a direct CLI call. A model
+        # needs either a matching preset or the publishing run's identity.
+        denied=run("await ENGINE.connect("+json.dumps(address)+")",fail=True)
+        assert "wsEndpoint" in json.dumps(denied)
+        guest=peer("connect",address,"--browser="+engine)
+        assert guest["transport"]=="playwright" and guest["result"]["contexts"]=={}
+        assert guest["browserId"]!=server["browserId"] and address not in json.dumps(guest)
+        peer("context-new","same")
+        page=peer("tab-new",origin+"/first","--isolated-context=same")
+        assert peer("title")["result"]=="Local only"
+        peer("title","--browser-id="+server["browserId"],fail=True)
+        peer("title",owner="other",fail=True)
+        peer("detach")
+        assert host("server-status")["result"]["bound"]
+        remote={"browser":{"browserName":engine,"wsEndpoint":address,"contextOptions":{
+            "baseURL":origin,"viewport":{"width":690,"height":478}}}}
+        catalog.write_text(json.dumps({"presets":{"local":local,"remote":remote}}))
+        peer("connect","--preset=remote")
+        assert address not in json.dumps([peer("get-config"),cli("list","--all")])
+        peer("context-new","same")
+        second=peer("tab-new","/first","--isolated-context=same")
+        assert page["tab"]!=second["tab"] and peer("eval","innerWidth")["result"]==690
+        peer("title","--tab="+page["tab"],fail=True)
+        peer("close")
+        run('await ENGINE.connect({preset:"remote",headers:{foo:"bar"}})',fail=True)
+        run('await ENGINE.connect({preset:"remote",wsEndpoint:"ws://127.0.0.1:1/other"})',fail=True)
+        result=run("""
+            const b=await ENGINE.connect({preset:"remote"}), events=[]
+            b.once("disconnected",()=>events.push("done"))
+            const empty=b.contexts().length===0
+            const c=await b.newContext({name:"private"})
+            const p=await c.newPage()
+            const response=await p.goto("/first")
+            await p.getByLabel("Message").fill("channel")
+            const row=await p.find("Submit",{interactive:true})
+            const text=await p.locator(row.nodes.find(n=>n.name==="Submit").ref).innerText()
+            const out=[empty,b.isConnected(),b.browserType().name(),p.context()===c,
+                response.status(),await p.evaluate(()=>innerWidth),await p.locator("input").inputValue(),text]
+            await c.close()
+            await b.close()
+            return [...out,b.isConnected(),events]
+        """)
+        assert result["result"]==[True,True,engine,True,200,690,"channel","Submit",False,["done"]],result
+    finally:
+        host("server-close")
+    result=run("""
+        const s=await ENGINE.launchServer({preset:"local"})
+        const a=await ENGINE.connect(s.wsEndpoint()), b=await ENGINE.connect({wsEndpoint:s.wsEndpoint()})
+        const x=await a.newContext({name:"test"}), y=await b.newContext({name:"test"})
+        const left=await x.newPage(args.origin),right=await y.newPage(args.origin)
+        await left.evaluate(()=>localStorage.setItem("token","left"))
+        await a.close()
+        const out=[b.contexts().length,await right.evaluate(()=>localStorage.getItem("token")),await right.title()]
+        await b.close()
+        await s.close()
+        return out
+    """)
+    assert result["result"]==[1,None,"Local only"],result
+    result=run("""
+        const b=await ENGINE.launch({preset:"local"})
+        await b.page().goto("/first")
+        const link=await b.bind("Published")
+        const client=await ENGINE.connect(link.endpoint)
+        const [ctx]=client.contexts(), [p]=ctx.pages()
+        const ok=p.context()===ctx && client.contexts().length===1
+        await p.getByLabel("Message").fill("borrowed")
+        await client.close()
+        await b.unbind()
+        const text=await b.page().getByLabel("Message").inputValue()
+        await b.close()
+        return [ok,text]
+    """)
+    assert result["result"]==[True,"borrowed"], result
+    print("Playwright CLI, script, preset, isolated and shared connections passed.")
+
+
 def check_servers(cli,root,origin,config):
     import socket
     from urllib.parse import urlsplit
@@ -4722,6 +4814,7 @@ def check(folder, binary, server, engine=None):
         return row
 
     try:
+        check_clients(cli,root,origin,config)
         if engine:
             a = cli("open", "/first", "--config=browser.json")
             check_browser_proxy(cli, root, origin)
