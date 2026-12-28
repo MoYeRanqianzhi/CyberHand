@@ -119,6 +119,7 @@ fn write(row: &Value, next: &mut u64) -> Result<Value> {
             json!({"ref":v.as_u64().context("invalid reference")?.checked_add(1).context("invalid reference")?})
         }
         "ref" => json!({"h":v}),
+        "channelBinding" => json!({"fn":v}),
         "big" => json!({"bi":v}),
         "date" => json!({"d":v}),
         "url" => json!({"u":v}),

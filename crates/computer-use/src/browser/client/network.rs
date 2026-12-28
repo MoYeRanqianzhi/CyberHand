@@ -1,0 +1,252 @@
+//! Preserve request identity through navigation results, redirect chains
+//! and event subscriptions. The journal holds IDs and metadata only.
+//! Body reads use the exact Response object delivered by the server.
+use super::{DEFAULT, PlaywrightBrowser, commands::fields, state::State};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+#[derive(Default)]
+pub(super) struct Transfer {
+    pub loader: Option<String>,
+    tab: String,
+    request: String,
+    response: Option<String>,
+    next: Option<u64>,
+    finished: bool,
+    failure: Option<String>,
+    end: Option<f64>,
+}
+
+pub(super) fn notice(method: &str, p: &Value) -> Value {
+    if method == "console" {
+        let mut row = fields(p, "type text location timestamp");
+        row["level"] = p["type"].clone();
+        row
+    } else {
+        let e = p
+            .pointer("/error/error")
+            .or_else(|| p.get("error"))
+            .unwrap_or(p);
+        json!({"text":e.get("stack").or_else(||e.get("message")).cloned().unwrap_or_default(),"location":p["location"]})
+    }
+}
+
+fn headers(v: &Value) -> Value {
+    let mut fields = json!({});
+    for row in v.as_array().into_iter().flatten() {
+        if let (Some(key), Some(value)) = (row["name"].as_str(), row["value"].as_str()) {
+            if let Some(Value::String(existing)) = fields.get_mut(key) {
+                existing.push('\n');
+                existing.push_str(value);
+            } else {
+                fields[key] = json!(value)
+            }
+        }
+    }
+    fields
+}
+
+impl State {
+    fn record(&mut self, page: &str, request: &str, response: Option<&str>) -> Result<u64> {
+        let req = self.object(request, "Request")?;
+        let tab = self.object(page, "Page")?;
+        let index = req.order;
+        let previous = self
+            .target(&req.init, "redirectedFrom", "Request")
+            .ok()
+            .map(|r| r.order);
+        let tab = tab.id.clone();
+        if let Some(prev) = previous.and_then(|idx| self.transfers.get_mut(&idx)) {
+            prev.next = Some(index)
+        }
+        let item = self.transfers.entry(index).or_insert_with(|| Transfer {
+            tab: tab.clone(),
+            request: request.into(),
+            ..Default::default()
+        });
+        ensure!(tab == item.tab, "request belongs to another tab");
+        if let Some(response) = response {
+            item.response = Some(response.to_owned())
+        }
+        while self.transfers.len() > 512 {
+            self.transfers.pop_first();
+        }
+        Ok(index)
+    }
+
+    pub(super) fn navigation(&mut self, page: &str, result: &Value) -> Result<Value> {
+        let Some(response) = result["response"]["guid"].as_str() else {
+            return Ok(Value::Null);
+        };
+        let request = self.object(response, "Response")?.init["request"]["guid"]
+            .as_str()
+            .context("missing response request")?
+            .to_owned();
+        let index = self.record(page, &request, Some(response))?;
+        self.metadata(index)
+    }
+
+    pub(super) fn metadata(&self, index: u64) -> Result<Value> {
+        let item = self.transfers.get(&index).context("request was evicted")?;
+        let req = &self.object(&item.request, "Request")?.init;
+        let mut row = json!({"index":index,"url":req["url"],"method":req["method"],"requestHeaders":headers(&req["headers"]),
+            "resourceType":if req["isNavigationRequest"]==true{json!("Document")}else{req["resourceType"].clone()},
+            "finished":item.finished,"duration":item.end,"failure":item.failure,"redirectedTo":item.next,"loaderId":item.loader});
+        if let Ok(prev) = self.target(req, "redirectedFrom", "Request") {
+            row["redirectedFrom"] = json!(prev.order)
+        }
+        if let Ok(frame) = self.target(req, "frame", "Frame") {
+            row["frameId"] = json!(frame.id)
+        }
+        if let Some(encoded) = req["postData"].as_str() {
+            row["requestBodyBase64"] = json!(encoded);
+            if let Ok(text) = String::from_utf8(STANDARD.decode(encoded)?) {
+                row["requestBody"] = json!(text)
+            }
+        }
+        if let Some(id) = &item.response
+            && let Ok(res) = self.object(id, "Response")
+        {
+            for k in ["status", "statusText", "timing", "fromServiceWorker"] {
+                row[k] = res.init[k].clone()
+            }
+            row["time"] =
+                json!(res.init["timing"]["startTime"].as_f64().unwrap_or_default() / 1000.);
+            row["responseHeaders"] = headers(&res.init["headers"]);
+        }
+        Ok(row)
+    }
+    pub(super) fn traffic(&mut self, method: &str, p: &Value) -> Result<()> {
+        let response = p["response"]["guid"].as_str();
+        let request = p["request"]["guid"].as_str().or_else(|| {
+            self.target(p, "response", "Response").ok()?.init["request"]["guid"].as_str()
+        });
+        let Some(request) = request else {
+            return Ok(());
+        };
+        let page = p["page"]["guid"].as_str().or_else(|| {
+            let frame = self
+                .target(&self.objects.get(request)?.init, "frame", "Frame")
+                .ok()?;
+            Some(frame.parent.as_str())
+        });
+        let Some(page) = page else { return Ok(()) };
+        let Ok(tab) = self.tab(page) else {
+            return Ok(());
+        };
+        let (page, request) = (page.to_owned(), request.to_owned());
+        let index = self.record(&page, &request, response)?;
+        let Some(item) = self.transfers.get_mut(&index) else {
+            return Ok(());
+        };
+        if matches!(method, "requestFinished" | "requestFailed") {
+            item.finished = true;
+            item.failure = p["failureText"].as_str().map(String::from);
+            item.end = p["responseEndTiming"].as_f64();
+        }
+        let data = self.metadata(index)?;
+        self.journal.push(&tab, &method.to_ascii_lowercase(), data);
+        Ok(())
+    }
+}
+
+impl PlaywrightBrowser {
+    pub(super) async fn subscribe(&self, guid: &str) -> Result<()> {
+        // Dialog subscriptions are installed only while a script can
+        // answer them. Ordinary calls retain browser auto-dismissal.
+        futures_util::future::try_join_all(
+            [
+                "console",
+                "request",
+                "response",
+                "requestFailed",
+                "requestFinished",
+            ]
+            .into_iter()
+            .map(|event| {
+                self.rpc.call(
+                    guid,
+                    "updateSubscription",
+                    json!({"event":event,"enabled":true}),
+                    DEFAULT,
+                )
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn network(
+        &self,
+        tab: &str,
+        action: &str,
+        p: &Value,
+        limit: Duration,
+    ) -> Result<Value> {
+        if action == "requests" {
+            return self.rpc.state(|s| {
+                let mut items = s
+                    .transfers
+                    .iter()
+                    .rev()
+                    .filter(|(_, v)| v.tab == tab)
+                    .take(p["limit"].as_u64().unwrap_or(100).min(512) as usize)
+                    .map(|(id, _)| s.metadata(*id))
+                    .collect::<Result<Vec<_>>>()?;
+                items.reverse();
+                Ok(Value::Array(items))
+            });
+        }
+        let index = if p["document"] == true {
+            let Some(id) = self.rpc.state(|s| {
+                s.transfers
+                    .iter()
+                    .rev()
+                    .find(|(_, item)| {
+                        item.tab == tab
+                            && item.loader.is_some()
+                            && item.loader.as_deref() == p["loaderId"].as_str()
+                    })
+                    .map(|(id, _)| *id)
+            }) else {
+                return Ok(Value::Null);
+            };
+            id
+        } else {
+            p["index"].as_u64().context("missing request index")?
+        };
+        let until = p["until"].as_str().unwrap_or_default();
+        let wait = self.rpc.wait(|s| {
+            let item = s.transfers.get(&index).context("expired request")?;
+            ensure!(item.tab == tab, "request belongs to another tab");
+            if !item.finished
+                && (until == "finished" || (until == "response" && item.response.is_none()))
+            {
+                return Ok(None);
+            }
+            Ok(Some((s.metadata(index)?, item.response.clone())))
+        });
+        let (row, resp) = if limit.is_zero() {
+            wait.await?
+        } else {
+            tokio::time::timeout(limit, wait)
+                .await
+                .context("waiting for request timed out")??
+        };
+        if action == "request-metadata" {
+            return Ok(row);
+        }
+        if action == "request-body" {
+            return Ok(json!({"base64":row["requestBodyBase64"]}));
+        }
+        let mut result = self
+            .rpc
+            .call(&resp.context("missing response")?, "body", json!({}), limit)
+            .await?;
+        let mut bytes = json!({});
+        bytes["base64"] = result["binary"].take();
+        Ok(bytes)
+    }
+}

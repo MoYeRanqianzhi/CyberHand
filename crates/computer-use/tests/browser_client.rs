@@ -4,9 +4,11 @@ use anyhow::{Context, Result, ensure};
 use cyberhand_computer_use::browser::{
     Browser, BrowserServer, ConnectOptions, Engine, Launch, Locator, ServerOptions,
 };
+use serde_json::json;
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
     process::Command,
     time::timeout,
 };
@@ -82,6 +84,8 @@ async fn isolated(engine: Engine, endpoint: &str) -> Result<()> {
     page.wait_for_event(before, "workerclosed", Duration::from_secs(5))
         .await?;
     assert!(page.evaluate_worker(&worker.id, "self.x").await.is_err());
+    commands(&mut a).await?;
+    network(&mut a).await?;
     a.close_page(&left).await?;
     assert!(a.page(Some(&left)).is_err());
     a.close_context("test").await?;
@@ -92,6 +96,159 @@ async fn isolated(engine: Engine, endpoint: &str) -> Result<()> {
         .await?;
     assert_eq!(b.page(None)?.title().await?, "Right");
     b.close().await?;
+    Ok(())
+}
+
+// A real redirect exercises the event stream while goto is pending.
+// A local server runs only as long as the client test, including on error.
+async fn network(browser: &mut cyberhand_computer_use::browser::PlaywrightBrowser) -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    async fn serve(listener: TcpListener) -> Result<()> {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut first = String::new();
+                stream.read_line(&mut first).await?;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await? == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let (status, body) = if first.starts_with("GET /redirect ") {
+                    ("302 Found\r\nLocation: /final", "")
+                } else if first.starts_with("GET /final ") {
+                    (
+                        "200 OK",
+                        "<title>network</title><script>console.log('hello remote')</script>",
+                    )
+                } else {
+                    ("404 Not Found", "")
+                };
+                let out = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.get_mut().write_all(out.as_bytes()).await
+            });
+        }
+    }
+    let client = async {
+        let cursor = browser.event_cursor();
+        let result = browser
+            .execute(json!({"action":"goto","url":format!("{base}/redirect"),"response":true}))
+            .await?;
+        let response = &result["result"];
+        assert_eq!(response["url"], format!("{base}/final"), "{result}");
+        assert_eq!(response["status"], 200);
+        let index = &response["index"];
+        let previous = &response["redirectedFrom"];
+        assert!(previous.is_number(), "{response}");
+        let redirect = browser
+            .execute(json!({"action":"request-metadata","index":previous}))
+            .await?;
+        assert_eq!(redirect["result"]["redirectedTo"], *index);
+        assert_eq!(redirect["result"]["status"], 302);
+        let end = browser.execute(json!({"action":"request-metadata","index":index,"until":"finished","timeout":3000})).await?;
+        assert_eq!(end["result"]["finished"], true);
+        let result = browser
+            .execute(json!({"action":"response-body","index":index}))
+            .await?;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let body = STANDARD.decode(
+            result["result"]["base64"]
+                .as_str()
+                .context("missing response body")?,
+        )?;
+        assert!(String::from_utf8(body)?.contains("<title>network</title>"));
+        let result = browser
+            .execute(json!({"action":"events","after":cursor}))
+            .await?;
+        let items = result["result"]["events"].as_array().unwrap();
+        let order = items
+            .iter()
+            .filter(|e| e["data"]["index"] == *index)
+            .map(|e| e["event"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            ["request", "response", "requestfinished"],
+            "{result}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|e| e["event"] == "console" && e["data"]["text"] == "hello remote"),
+            "{result}"
+        );
+        let result = browser.execute(json!({"action":"console"})).await?;
+        assert!(
+            result["result"].to_string().contains("hello remote"),
+            "{result}"
+        );
+        Ok(())
+    };
+    tokio::select! { result=serve(listener)=>result, result=client=>result }
+}
+
+// Run identical structured commands against both implementations. The
+// script bridge receives data and local IDs, never a remote object GUID.
+async fn commands(browser: &mut cyberhand_computer_use::browser::PlaywrightBrowser) -> Result<()> {
+    let owner = uuid::Uuid::new_v4().to_string();
+    let html = r#"<main><input aria-label="Name"><div><button data-testid="go">Send</button></div>
+        <select><option>red</option><option>green</option></select>
+        <iframe srcdoc="<p>child</p>"></iframe></main>"#;
+    browser
+        .execute(json!({"action":"set-content","html":html}))
+        .await?;
+    browser
+        .execute(json!({"action":"fill","text":"answer","target":[{"by":"label","value":"Name"}]}))
+        .await?;
+    let result = browser
+        .execute(json!({"action":"input-value","target":"input"}))
+        .await?;
+    assert_eq!(result["result"], "answer");
+    let result = browser
+        .execute(json!({"action":"inner-text","frames":["iframe"],"target":"p"}))
+        .await?;
+    assert_eq!(result["result"], "child");
+    let result = browser
+        .execute(json!({"action":"select","target":"select","values":"green"}))
+        .await?;
+    assert_eq!(result["result"], json!(["green"]));
+    let result = browser
+        .execute(json!({"action":"texts","target":"option"}))
+        .await?;
+    assert_eq!(result["result"], json!(["red", "green"]));
+    let result=browser.execute(json!({"action":"handle-eval","_script":owner,"code":"node=>node","remote":true,"target":[{"by":"testId","value":"go"}],"arg":["undefined"]})).await?;
+    let handle = &result["result"]["id"];
+    assert!(result["result"]["element"] == true);
+    let read = json!({"action":"handle-eval","_script":owner,"code":"node=>node.textContent","handle":handle,"arg":["undefined"]});
+    assert_eq!(
+        browser.execute(read.clone()).await?["result"],
+        json!(["value", "Send"])
+    );
+    let mut foreign = read.clone();
+    foreign["_script"] = json!(uuid::Uuid::new_v4().to_string());
+    assert!(browser.execute(foreign).await.is_err());
+    browser.release(None).await;
+    assert!(browser.execute(read).await.is_err());
+    let capture = browser
+        .execute(json!({"action":"screenshot","target":"button"}))
+        .await?;
+    assert!(
+        capture["result"]["base64"]
+            .as_str()
+            .unwrap()
+            .starts_with("iVBOR")
+    );
+    let result = browser
+        .execute(json!({"action":"aria-snapshot-json","mode":"ai"}))
+        .await?;
+    assert!(result["result"].to_string().contains("Send"));
     Ok(())
 }
 

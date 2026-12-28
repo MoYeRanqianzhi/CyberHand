@@ -1,0 +1,443 @@
+//! Translate CyberHand actions to the Playwright channel. Neither a
+//! channel method nor a remote GUID is taken from a script argument.
+//! A context without a page remains usable for cookies and permission
+//! setup, and opening a page does not implicitly reset that context.
+use super::{PlaywrightBrowser, selector, state::State};
+use crate::browser::{
+    actions::{duration, text},
+    observe::Query,
+    route,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::timeout;
+
+pub(super) fn fields(p: &Value, keys: &str) -> Value {
+    let mut out = json!({});
+    for k in keys.split_ascii_whitespace() {
+        if let Some(v) = p.get(k) {
+            out[k] = v.clone()
+        }
+    }
+    out
+}
+
+fn credentials(v: &Value) -> Value {
+    if v.is_array() {
+        v.clone()
+    } else if v.is_null() {
+        json!([])
+    } else {
+        json!([v])
+    }
+}
+
+fn context_options(p: &Value) -> Result<Value> {
+    let mut out = fields(
+        p,
+        "screen ignoreHTTPSErrors javaScriptEnabled bypassCSP userAgent locale timezoneId geolocation permissions offline deviceScaleFactor isMobile hasTouch baseURL proxy storageState strictSelectors locateOnlyVisible serviceWorkers testIdAttributeName",
+    );
+    if let Some(viewport) = p.get("viewport") {
+        if viewport.is_null() {
+            out["noDefaultViewport"] = json!(true)
+        } else {
+            out["viewport"] = viewport.clone()
+        }
+    }
+    for k in ["colorScheme", "reducedMotion", "forcedColors", "contrast"] {
+        if let Some(v) = p.get(k) {
+            out[k] = if v.is_null() {
+                json!("no-override")
+            } else {
+                v.clone()
+            }
+        }
+    }
+    if let Some(headers) = p.get("extraHTTPHeaders") {
+        out["extraHTTPHeaders"] = json!(route::headers(headers)?)
+    }
+    if let Some(creds) = p.get("httpCredentials") {
+        out["httpCredentials"] = credentials(creds)
+    }
+    if let Some(accept) = p["acceptDownloads"].as_bool() {
+        out["acceptDownloads"] = json!(if accept { "accept" } else { "deny" })
+    }
+    if let Some(video) = p.get("recordVideo").filter(|v| !v.is_null()) {
+        out["recordVideo"] = fields(video, "size fps showActions");
+    }
+    if let Some(state) = out.get("storageState") {
+        ensure!(state.is_object(), "expected storage data")
+    }
+    Ok(out)
+}
+
+fn context_command(action: &str, p: &Value) -> Result<Option<(&'static str, Value)>> {
+    let empty = json!({});
+    let op = match action {
+        "cookie-list" => (
+            "cookies",
+            json!({"urls":p.get("urls").cloned().unwrap_or(json!([]))}),
+        ),
+        "cookie-add" => ("addCookies", json!({"cookies":p["cookies"]})),
+        "cookie-clear" => {
+            let mut filter = json!({});
+            for k in ["name", "domain", "path"] {
+                if let Some(expr) = p[k]["regex"].as_str() {
+                    filter[format!("{k}RegexSource")] = json!(expr);
+                    filter[format!("{k}RegexFlags")] =
+                        json!(p[k]["flags"].as_str().unwrap_or_default())
+                } else if let Some(value) = p.get(k) {
+                    filter[k] = value.clone()
+                }
+            }
+            ("clearCookies", filter)
+        }
+        "state-save" => ("storageState", fields(p, "indexedDB opfs credentials")),
+        "state-load" => ("setStorageState", json!({"storageState":p["state"]})),
+        "set-geolocation" => (
+            "setGeolocation",
+            json!({"geolocation":fields(p,"longitude latitude accuracy")}),
+        ),
+        "clear-geolocation" => ("setGeolocation", empty),
+        "set-user-agent" => ("setUserAgent", fields(p, "userAgent")),
+        "set-headers" if p["contextWide"] == true => (
+            "setExtraHTTPHeaders",
+            json!({"headers":route::headers(&p["headers"])?}),
+        ),
+        "set-http-credentials" => (
+            "setHTTPCredentials",
+            json!({"httpCredentials":credentials(&p["credentials"])}),
+        ),
+        "network-state-set" => ("setOffline", json!({"offline":p["state"]=="offline"})),
+        "grant-permissions" => ("grantPermissions", fields(p, "permissions origin")),
+        "clear-permissions" => ("clearPermissions", empty),
+        "credentials-install" => ("credentialsInstall", empty),
+        "credentials-create" => {
+            let mut args = fields(
+                &p["options"],
+                "id userHandle privateKey publicKey signCount",
+            );
+            args["rpId"] = p["rpId"].clone();
+            ("credentialsCreate", args)
+        }
+        "credentials-get" => ("credentialsGet", fields(p, "rpId id")),
+        "credentials-delete" => ("credentialsDelete", fields(p, "id")),
+        "clock-install"
+        | "clock-set-fixed-time"
+        | "clock-set-system-time"
+        | "clock-pause-at"
+        | "clock-run-for"
+        | "clock-fast-forward"
+        | "clock-resume" => {
+            let mut args = json!({});
+            for key in ["time", "ticks"] {
+                if let Some(value) = p.get(key) {
+                    let suffix = if value.is_string() {
+                        "String"
+                    } else {
+                        "Number"
+                    };
+                    args[format!("{key}{suffix}")] = value.clone()
+                }
+            }
+            (
+                match action {
+                    "clock-install" => "clockInstall",
+                    "clock-set-fixed-time" => "clockSetFixedTime",
+                    "clock-set-system-time" => "clockSetSystemTime",
+                    "clock-pause-at" => "clockPauseAt",
+                    "clock-run-for" => "clockRunFor",
+                    "clock-fast-forward" => "clockFastForward",
+                    _ => "clockResume",
+                },
+                args,
+            )
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(op))
+}
+
+impl State {
+    pub(super) fn realms(&self, id: &str) -> Result<Value> {
+        let page = self.guid(id, "Page")?;
+        let viewport = &self.objects[page].init["viewportSize"];
+        Ok(
+            json!({"tab":id,"frames":self.frames(page),"workers":self.workers(page),"sockets":[],"viewport":viewport}),
+        )
+    }
+    pub(super) fn destination(&self, tab: &str, p: &Value) -> Result<(String, String)> {
+        let page = self.guid(tab, "Page")?;
+        let target = if let Some(id) = p["worker"].as_str() {
+            self.guid(id, "Worker")?
+        } else if let Some(id) = p["frameId"].as_str() {
+            self.guid(id, "Frame")?
+        } else {
+            self.main(page)?
+        };
+        ensure!(
+            self.objects[target].parent == page,
+            "target belongs to another page"
+        );
+        Ok((page.to_owned(), target.to_owned()))
+    }
+}
+
+impl PlaywrightBrowser {
+    /// Return the connection-local name for the context containing a tab.
+    pub fn context_name(&self, tab: &str) -> Option<&str> {
+        let ctx = self.page(Some(tab)).ok()?.info().ok()?.context;
+        self.contexts
+            .iter()
+            .find(|(_, id)| **id == ctx)
+            .map(|(name, _)| name.as_str())
+    }
+
+    fn scope(&self, tab: &str, p: &Value) -> Result<&str> {
+        let name = p["context"]
+            .as_str()
+            .or_else(|| self.context_name(tab))
+            .unwrap_or_default();
+        let id = self
+            .contexts
+            .get(name)
+            .context("unknown Playwright context")?;
+        if !tab.is_empty() && p["contextWide"] != true {
+            ensure!(
+                self.page(Some(tab))?.info()?.context == *id,
+                "page belongs to another context"
+            );
+        }
+        Ok(id)
+    }
+    fn reply(&self, tab: &str, result: Value, realms: bool) -> Value {
+        let mut row = json!({"browserId":self.id,"tab":tab});
+        row["result"] = result;
+        if let Ok(page) = self.page(Some(tab))
+            && let Ok(info) = page.info()
+        {
+            row["url"] = json!(info.url);
+            if realms {
+                row["realms"] = self.rpc.state(|s| s.realms(tab)).unwrap_or_default()
+            }
+        }
+        row
+    }
+
+    async fn events(&self, tab: &str, action: &str, p: &Value) -> Result<Value> {
+        let context = if p["contextWide"] == true {
+            Some(self.scope(tab, p)?.to_owned())
+        } else {
+            None
+        };
+        if action == "event-cursor" {
+            return Ok(json!(self.event_cursor()));
+        }
+        let one = action == "wait-for-event";
+        let query = Query {
+            after: p["after"].as_u64().unwrap_or_else(|| self.event_cursor()),
+            event: if one {
+                Some(text(p, "event")?)
+            } else {
+                p["event"].as_str()
+            },
+            limit: if one {
+                1
+            } else {
+                p["limit"].as_u64().unwrap_or(100).clamp(1, 512) as usize
+            },
+            context,
+        };
+        let batch = |s: &mut State| {
+            s.journal
+                .batch(tab, &query, s.guid(tab, "Page").is_ok(), |_| true)
+        };
+        let wait = if one {
+            duration(p)
+        } else {
+            Duration::from_millis(p["waitMs"].as_u64().unwrap_or_default().min(300_000))
+        };
+        let ready = || {
+            self.rpc.wait(|s| {
+                let rows = batch(s)?;
+                Ok((!rows.events.is_empty()).then_some(rows))
+            })
+        };
+        let rows = if wait.is_zero() {
+            self.rpc.state(batch)?
+        } else {
+            timeout(wait, ready())
+                .await
+                .unwrap_or_else(|_| self.rpc.state(batch))?
+        };
+        if one {
+            Ok(json!(
+                rows.events.first().context("browser event timed out")?
+            ))
+        } else {
+            Ok(json!(rows))
+        }
+    }
+
+    /// Execute the same structured actions as [crate::browser::Browser::execute].
+    /// The transport resolves the selected tab only when no explicit ID is
+    /// supplied. Unsupported methods fail without switching browser engines.
+    pub async fn execute(&mut self, p: Value) -> Result<Value> {
+        let action = text(&p, "action")?;
+        ensure!(self.connected(), "Playwright connection closed");
+        ensure!(
+            p.get("browserId").is_none_or(|id| id == &self.id),
+            "wrong or expired browser instance"
+        );
+        let mut tab = p
+            .get("tab")
+            .map(|_| text(&p, "tab"))
+            .transpose()?
+            .unwrap_or(&self.selected)
+            .to_owned();
+        let limit = duration(&p);
+        let result = match action {
+            "info" | "tab-list" => {
+                self.refresh_selection();
+                if p.get("tab").is_none() {
+                    tab.clone_from(&self.selected)
+                }
+                json!({"product":self.version,"engine":self.engine.family(),"userAgent":self.user_agent,
+                    "selected":self.selected,"tabs":self.tabs(),"contexts":self.contexts(),"transport":"playwright"})
+            }
+            "realms" => self.rpc.state(|s| s.realms(&tab))?,
+            "request-metadata" | "requests" | "response-body" | "request-body" => {
+                self.network(&tab, action, &p, limit).await?
+            }
+            "event-cursor" | "events" | "wait-for-event" => self.events(&tab, action, &p).await?,
+            "context-new" => json!(
+                self.create_context(text(&p, "name")?, context_options(&p["options"])?)
+                    .await?
+            ),
+            "context-close" => {
+                self.close_context(text(&p, "name")?).await?;
+                tab.clone_from(&self.selected);
+                Value::Null
+            }
+            "tab-new" => {
+                tab = self.new_page(p["context"].as_str()).await?;
+                if let Some(url) = p["url"].as_str()
+                    && let Err(e) = self.page(Some(&tab))?.goto(url).await
+                {
+                    let _ = self.close_page(&tab).await;
+                    return Err(e);
+                }
+                json!({"id":tab})
+            }
+            "tab-close" | "tab-select" | "bring-to-front" => {
+                if let Some(index) = p["index"].as_u64() {
+                    tab = self
+                        .tabs()
+                        .get(index as usize)
+                        .context("no tab at that index")?
+                        .id
+                        .clone()
+                }
+                let id = tab.clone();
+                if action == "tab-close" {
+                    self.close_page(&tab).await?;
+                    tab.clone_from(&self.selected)
+                } else {
+                    let page = self.rpc.state(|s| s.guid(&tab, "Page").map(String::from))?;
+                    self.rpc
+                        .call(&page, "bringToFront", json!({}), limit)
+                        .await?;
+                    self.selected.clone_from(&tab);
+                }
+                json!({"id":id})
+            }
+            _ => {
+                if let Some((method, args)) = context_command(action, &p)? {
+                    let ctx = self.scope(&tab, &p)?;
+                    let guid = self
+                        .rpc
+                        .state(|s| s.guid(ctx, "BrowserContext").map(String::from))?;
+                    let mut result = self.rpc.call(&guid, method, args, limit).await?;
+                    match action {
+                        "cookie-list" => result["cookies"].take(),
+                        "state-save" => result,
+                        "credentials-create" => result["credential"].take(),
+                        "credentials-get" => result["credentials"].take(),
+                        _ => Value::Null,
+                    }
+                } else {
+                    let (page, frame) = self.rpc.state(|s| s.destination(&tab, &p))?;
+                    if action == "url" {
+                        json!(self.rpc.state(|s| s.frame(&frame))?.url)
+                    } else if matches!(action, "wait-for-load-state" | "wait-for-url") {
+                        self.wait_load(&frame, &p, limit).await?;
+                        Value::Null
+                    } else {
+                        Box::pin(self.operation(&page, &frame, action, &p, limit)).await?
+                    }
+                }
+            }
+        };
+        Ok(self.reply(&tab, result, p["_realms"] == true))
+    }
+
+    async fn wait_load(&self, frame: &str, p: &Value, limit: Duration) -> Result<()> {
+        let expected = p.get("url").map(route::url_pattern).transpose()?;
+        let phase = p["waitUntil"]
+            .as_str()
+            .or_else(|| p["state"].as_str())
+            .unwrap_or("load");
+        ensure!(
+            matches!(
+                phase,
+                "load" | "commit" | "domcontentloaded" | "networkidle"
+            ),
+            "unknown lifecycle state"
+        );
+        let waiting = self.rpc.wait(|s| {
+            let f = s.object(frame, "Frame")?;
+            let url = text(&f.init, "url")?;
+            let loaded = phase == "commit"
+                || f.init["loadStates"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|v| v == phase));
+            Ok((loaded && expected.as_ref().is_none_or(|re| re.is_match(url))).then_some(()))
+        });
+        if limit.is_zero() {
+            waiting.await
+        } else {
+            timeout(limit, waiting)
+                .await
+                .context("waiting for browser navigation timed out")?
+        }
+    }
+}
+
+pub(super) fn target(p: &Value) -> Result<Option<String>> {
+    let mut path = String::new();
+    for frame in p["frames"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(p.get("frame"))
+    {
+        path.push_str(&selector::path(frame, 0)?);
+        path.push_str(" >> internal:control=enter-frame >> ");
+    }
+    let Some(value) = p
+        .get("target")
+        .or_else(|| p.get("selector"))
+        .or_else(|| p.get("ref"))
+    else {
+        if !path.is_empty() {
+            bail!("expected a locator after entering a frame")
+        }
+        return Ok(None);
+    };
+    if value[0]["by"] == "handle" {
+        return Ok(None);
+    }
+    path.push_str(&selector::path(value, 0)?);
+    Ok(Some(path))
+}

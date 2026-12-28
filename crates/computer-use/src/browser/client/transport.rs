@@ -31,6 +31,32 @@ enum Work {
         id: String,
         guid: String,
     },
+    Dispose {
+        id: String,
+        guid: String,
+    },
+}
+
+// Reserve cleanup capacity before borrowing the element. This keeps
+// cancellation independent of queue pressure and the caller's runtime.
+// A replacement object with the same wire GUID must never be disposed.
+pub(super) struct Temporary<'a> {
+    permit: Option<mpsc::Permit<'a, Work>>,
+    handle: Option<(String, String)>,
+}
+
+impl Temporary<'_> {
+    pub fn track(&mut self, id: String, guid: String) {
+        self.handle = Some((id, guid));
+    }
+}
+
+impl Drop for Temporary<'_> {
+    fn drop(&mut self) {
+        if let (Some(permit), Some((id, guid))) = (self.permit.take(), self.handle.take()) {
+            permit.send(Work::Dispose { id, guid });
+        }
+    }
 }
 
 // A call reserves the space for its own cancellation before entering
@@ -161,6 +187,12 @@ impl Rpc {
     pub fn connected(&self) -> bool {
         !self.commands.is_closed()
     }
+    pub async fn temporary(&self) -> Result<Temporary<'_>> {
+        Ok(Temporary {
+            permit: Some(self.commands.reserve().await.map_err(|_| self.error())?),
+            handle: None,
+        })
+    }
     pub async fn disconnected(&self) {
         self.commands.closed().await
     }
@@ -247,6 +279,13 @@ async fn drive(
                         if pending.remove(&id).is_none(){continue}
                         json!({"method":"__abort__","guid":guid,"params":{"id":id,"reason":"operation cancelled"}})
                     }
+                    Some(Work::Dispose{id,guid})=>{
+                        if !state.lock().unwrap().object(&guid,"ElementHandle")
+                            .is_ok_and(|o| o.id == id && o.owner.is_none()) { continue }
+                        // Fire and forget. Like late abort replies, this response
+                        // has no waiter and can never satisfy another command.
+                        json!({"id":Uuid::new_v4().simple().to_string(),"guid":guid,"method":"dispose","params":{},"metadata":{}})
+                    }
                     Some(Work::Call{id,message,reply})=>{
                         if reply.is_closed(){continue}
                         if pending.len()>=64{
@@ -282,6 +321,45 @@ async fn drive(
 mod tests {
     use super::*;
     use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn dropping_a_borrow_disposes_only_the_original_element() -> Result<()> {
+        let (client, server) = duplex(8192);
+        let rpc = Rpc::start(Pipe::new(client));
+        let mut peer = Pipe::new(server);
+        let create = json!({"guid":"","method":"__create__",
+            "params":{"type":"ElementHandle","guid":"element","initializer":{}}});
+        rpc.state(|s| s.event(create.clone()))?;
+        let mut first = rpc.temporary().await?;
+        first.track(
+            rpc.state(|s| s.objects["element"].id.clone()),
+            "element".into(),
+        );
+        rpc.state(|s| s.event(json!({"guid":"element","method":"__dispose__"})))?;
+        rpc.state(|s| s.event(create))?;
+        drop(first);
+        let mut second = rpc.temporary().await?;
+        second.track(
+            rpc.state(|s| s.objects["element"].id.clone()),
+            "element".into(),
+        );
+        drop(second);
+        let respond = async {
+            let dispose = peer.receive().await?.unwrap();
+            assert_eq!(dispose["method"], "dispose");
+            assert_eq!(dispose["guid"], "element");
+            let next = peer.receive().await?.unwrap();
+            assert_eq!(next["method"], "title");
+            peer.send(json!({"id":next["id"],"result":{}})).await?;
+            peer.flush().await
+        };
+        tokio::try_join!(
+            respond,
+            rpc.call("frame", "title", json!({}), Duration::from_secs(2))
+        )?;
+        rpc.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cancelling_one_command_preserves_other_replies() -> Result<()> {

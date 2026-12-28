@@ -12,8 +12,11 @@ pub(super) struct Object {
     pub kind: String,
     pub parent: String,
     pub init: Value,
+    // A host marks only handles it actually delivered to a script.
+    // Unsolicited remote objects cannot invent a script identity.
+    pub owner: Option<Uuid>,
     children: HashSet<String>,
-    order: u64,
+    pub order: u64,
     bytes: usize,
     retired: bool,
     loader: Option<String>,
@@ -24,6 +27,7 @@ pub(super) struct State {
     pub error: Option<String>,
     pub journal: Journal,
     pub objects: HashMap<String, Object>,
+    pub transfers: std::collections::BTreeMap<u64, super::network::Transfer>,
     remote: HashMap<String, String>,
     sequence: u64,
     bytes: usize,
@@ -173,6 +177,7 @@ impl State {
                 kind,
                 parent: parent.into(),
                 init,
+                owner: None,
                 children: HashSet::new(),
                 order: self.sequence,
                 bytes,
@@ -208,6 +213,9 @@ impl State {
         let mut pending = vec![guid.to_owned()];
         while let Some(id) = pending.pop() {
             if let Some(o) = self.objects.remove(&id) {
+                if o.kind == "Request" {
+                    self.transfers.remove(&o.order);
+                }
                 self.remote.remove(&o.id);
                 self.bytes -= o.bytes;
                 if let Some(parent) = self.objects.get_mut(&o.parent) {
@@ -249,6 +257,25 @@ impl State {
         };
         match (source.kind.as_str(), method) {
             ("Browser", "close") => return Ok(false),
+            ("BrowserContext", "request" | "response" | "requestFailed" | "requestFinished") => {
+                self.traffic(method, &p)?
+            }
+            ("BrowserContext", "console" | "pageError") => {
+                if let Some(page) = reference(&p, "page")
+                    && let Ok(tab) = self.tab(page)
+                {
+                    let data = super::network::notice(method, &p);
+                    self.journal.push(
+                        &tab,
+                        if method == "console" {
+                            "console"
+                        } else {
+                            "pageerror"
+                        },
+                        data,
+                    );
+                }
+            }
             ("BrowserContext", "page") => {
                 if let Some(page) = reference(&p, "page")
                     && let Ok(tab) = self.tab(page)
@@ -336,6 +363,12 @@ impl State {
                 frame.bytes = frame.init.to_string().len();
                 self.bytes += frame.bytes;
                 ensure!(self.bytes <= 64 << 20, "too much remote browser state");
+                if let Ok(request) = self.target(&p["newDocument"], "request", "Request") {
+                    let index = request.order;
+                    if let Some(transfer) = self.transfers.get_mut(&index) {
+                        transfer.loader = self.objects[guid].loader.clone()
+                    }
+                }
                 if let Ok(tab) = self.tab(&page) {
                     self.journal
                         .push(&tab, "framenavigated", json!(self.frame(guid)?))

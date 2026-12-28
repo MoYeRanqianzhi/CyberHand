@@ -1,6 +1,9 @@
 //! In-process Playwright protocol client for an explicitly supplied
 //! endpoint. The remote browser owns contexts, pages and evaluation
 //! worlds. A connection never opens a second native debugger transport.
+mod commands;
+mod network;
+mod operations;
 mod selector;
 mod state;
 mod transport;
@@ -119,7 +122,7 @@ impl Browser {
                     .map(|tab| tab.id)
                     .unwrap_or_default()
             });
-            Ok(PlaywrightBrowser {
+            let connection = PlaywrightBrowser {
                 rpc,
                 id: Uuid::new_v4().to_string(),
                 root,
@@ -130,7 +133,11 @@ impl Browser {
                 engine: options.browser,
                 selected,
                 slow_mo: options.slow_mo,
-            })
+            };
+            for name in connection.contexts.keys() {
+                connection.subscribe(&connection.context(name)?).await?;
+            }
+            Ok(connection)
         };
         if options.timeout.is_zero() {
             opening.await
@@ -228,6 +235,10 @@ impl PlaywrightBrowser {
         })?;
         self.contexts.insert(name.into(), id.clone());
         self.private.insert(name.into());
+        if let Err(e) = self.subscribe(&self.context(name)?).await {
+            let _ = self.close_context(name).await;
+            return Err(e);
+        }
         Ok(id)
     }
     pub async fn close_context(&mut self, name: &str) -> Result<()> {
