@@ -112,63 +112,189 @@ function (steps, operation, options, ...refs) {
     return el=>fits(el) && (container || immediate ||
       (!Array.from(el.children).some(fits) && !(el.shadowRoot && fits(el.shadowRoot))))
   }
-  const roles = {button:"button",textarea:"textbox",img:"img",nav:"navigation",main:"main",article:"article",
-    summary:"button",select:"combobox",option:"option",ul:"list",ol:"list",li:"listitem",table:"table",tr:"row",
-    th:"columnheader",td:"cell",progress:"progressbar",dialog:"dialog",aside:"complementary",header:"banner",
-    footer:"contentinfo",form:"form",fieldset:"group",details:"group",section:"region",output:"status",
-    p:"paragraph",hr:"separator",figure:"figure",meter:"meter",search:"search",menu:"list",datalist:"listbox"}
+  // Implicit roles describe controls even when they have no rendered
+  // box. Keep the fallback used for formatting snapshots separate from
+  // role=generic, which only matches an explicitly assigned role.
+  const roles={
+    html:"document",button:"button",textarea:"textbox",nav:"navigation",main:"main",article:"article",
+    option:"option",ul:"list",ol:"list",li:"listitem",table:"table",tr:"row",thead:"rowgroup",
+    tbody:"rowgroup",tfoot:"rowgroup",caption:"caption",progress:"progressbar",dialog:"dialog",
+    aside:"complementary",fieldset:"group",details:"group",optgroup:"group",output:"status",
+    p:"paragraph",hr:"separator",figure:"figure",meter:"meter",search:"search",menu:"list",datalist:"listbox",
+    dt:"term",dfn:"term",dd:"definition",blockquote:"blockquote",code:"code",em:"emphasis",strong:"strong",
+    math:"math",mark:"mark",del:"deletion",ins:"insertion",time:"time",sub:"subscript",sup:"superscript",svg:"img"
+  }
   const validRoles = new Set((
     "alert alertdialog application article banner blockquote button caption cell checkbox code columnheader combobox "+
     "complementary contentinfo definition deletion dialog directory document emphasis feed figure form generic grid gridcell "+
-    "group heading img image insertion link list listbox listitem log main mark marquee math menu menubar menuitem "+
+    "group heading img insertion link list listbox listitem log main mark marquee math menu menubar menuitem "+
     "menuitemcheckbox menuitemradio meter navigation none note option paragraph presentation progressbar radio radiogroup "+
     "region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton status strong subscript suggestion "+
     "superscript switch tab table tablist tabpanel term textbox time timer toolbar tooltip tree treegrid treeitem"
   ).split(" "))
-  const role = el => {
-    // Role tokens are untrusted page text. Only the first recognized
-    // role overrides native semantics, including in exported YAML keys.
-    const declared = el.getAttribute("role")?.toLowerCase().split(/\s+/).find(r=>validRoles.has(r))
-    if (declared) return declared
-    if (/^h[1-6]$/.test(el.localName)) return "heading"
-    if (el.localName==="a" || el.localName==="area") return el.hasAttribute("href")?"link":"generic"
-    if (el.localName==="select" && (el.multiple || el.size>1)) return "listbox"
-    if (el.localName==="input") return ({radio:"radio",checkbox:"checkbox",submit:"button",reset:"button",
-      button:"button",image:"button",range:"slider",number:"spinbutton",search:"searchbox",hidden:"none",
-      password:"none",file:"none",color:"none"})[el.type] || (el.list?"combobox":"textbox")
-    return roles[el.localName] || "generic"
+  const parent=el=>el.parentElement || el.getRootNode().host
+  const composedParent=el=>el.assignedSlot || parent(el)
+  function explicitRole(el){
+    // Only recognized tokens may become keys in an exported snapshot.
+    return el.getAttribute("role")?.toLowerCase().split(/\s+/).find(r=>validRoles.has(r))
+  }
+  function conflict(el){
+    return el.tabIndex>=0 || el.isContentEditable || el.matches("button,input,select,textarea,a[href],area[href],summary") ||
+      el.matches("[aria-label],[aria-labelledby],[aria-live],[aria-disabled],[aria-describedby],[aria-controls],[aria-owns]")
+  }
+  const structuralParents={li:["ol","ul","menu"],tr:["table","thead","tbody","tfoot"],
+    td:["tr"],th:["tr"],tbody:["table"],thead:["table"],tfoot:["table"],caption:["table"],
+    dt:["dl"],dd:["dl"],option:["select","optgroup","datalist"],optgroup:["select"]}
+  function implicitRole(el) {
+    const tag=el.localName
+    if(/^h[1-6]$/.test(tag))return "heading"
+    if(tag==="a" || tag==="area")return el.hasAttribute("href") || el.hasAttribute("xlink:href")?"link":undefined
+    if(tag==="img")return el.getAttribute("alt")==="" && !el.title && !conflict(el)?"presentation":"img"
+    if(tag==="select")return el.multiple || el.size>1?"listbox":"combobox"
+    if(tag==="input"){
+      if(el.type==="hidden")return
+      if(el.list && ["search","text","email","url","tel"].includes(el.type))return "combobox"
+      return ({radio:"radio",checkbox:"checkbox",submit:"button",reset:"button",file:"button",
+        button:"button",image:"button",range:"slider",number:"spinbutton",search:"searchbox"})[el.type] || "textbox"
+    }
+    if(tag==="th")return ["row","rowgroup"].includes(el.scope)?"rowheader":"columnheader"
+    if(tag==="td"){
+      const table=el.closest("table")
+      return table && ["grid","treegrid"].includes(explicitRole(table))?"gridcell":"cell"
+    }
+    if(tag==="header" || tag==="footer"){
+      for(let p=parent(el);p;p=parent(p))
+        if(p.matches("article,aside,main,nav,section") ||
+           ["article","complementary","main","navigation","region"].includes(explicitRole(p)))return
+      return tag==="header"?"banner":"contentinfo"
+    }
+    if(tag==="section" || tag==="form"){
+      if(tidy(el.getAttribute("aria-label")) || idRefs(el,"aria-labelledby").length)return tag==="form"?"form":"region"
+      return
+    }
+    return Object.hasOwn(roles,tag)?roles[tag]:undefined
+  }
+  function computedRole(el){
+    const declared=explicitRole(el)
+    if(declared){
+      if(!["none","presentation"].includes(declared) || !conflict(el))return declared
+      return implicitRole(el)
+    }
+    // Presentational lists and tables suppress required structural
+    // descendants, but not arbitrary nested buttons or links.
+    let child=el
+    for(let p=parent(child);p && Object.hasOwn(structuralParents,child.localName) &&
+        structuralParents[child.localName].includes(p.localName);p=parent(p)){
+      const ancestor=explicitRole(p)
+      if(ancestor){
+        if(["none","presentation"].includes(ancestor) && !conflict(p))return ancestor
+        break
+      }
+      child=p
+    }
+    return implicitRole(el)
+  }
+  const role=el=>computedRole(el)||"generic"
+  function level(el){
+    if(/^h[1-6]$/.test(el.localName))return Number(el.localName[1])
+    const number=Number(el.getAttribute("aria-level"))
+    return Number.isInteger(number) && number>0?number:0
+  }
+  function idRefs(el,attribute){
+    const ids=el.getAttribute(attribute)?.trim()
+    if(!ids)return []
+    const tree=el.getRootNode()
+    return unique(ids.split(/\s+/).map(id=>tree.getElementById?.(id)).filter(Boolean))
   }
   const match = (value,wanted,exact) => {
     if (value == null) return false
     if (wanted?.regex !== undefined) return new RegExp(wanted.regex,wanted.flags || "").test(value)
     return exact ? tidy(value)===tidy(wanted) : tidy(value).toLowerCase().includes(tidy(wanted).toLowerCase())
   }
-  const parent = el => el.parentElement || el.getRootNode().host
-  const visible = el => {
-    if (!el.isConnected || getComputedStyle(el).visibility !== "visible") return false
-    if (getComputedStyle(el).display==="contents") return Array.from(el.children).some(visible)
-    const r = el.getBoundingClientRect()
+  function visibleText(node){
+    if(!node.data)return false
+    const range=document.createRange()
+    range.selectNode(node)
+    const box=range.getBoundingClientRect()
+    return box.width>0 && box.height>0
+  }
+  function visible(el){
+    if(!el.isConnected)return false
+    const style=getComputedStyle(el)
+    if(style.display==="contents")return Array.from(el.childNodes).some(n=>
+        n.nodeType===1?visible(n):n.nodeType===3 && visibleText(n))
+    if(style.visibility!=="visible" || !painted(el))return false
+    const r=el.getBoundingClientRect()
     return r.width>0 && r.height>0
   }
-  const disabled = el => el.matches(":disabled") || !!el.closest('[aria-disabled="true"], [inert]')
+  function painted(el){
+    if(el.checkVisibility)return el.checkVisibility()
+    for(let p=el;p;p=composedParent(p)){
+      if(p.parentElement?.localName==="details" && !p.parentElement.open && p.localName!=="summary")return false
+    }
+    return true
+  }
+  // ARIA queries include controls without a pointer target (notably
+  // options in a collapsed select). Hidden or unslotted ancestors also
+  // apply across a shadow boundary. A child can independently override
+  // visibility:hidden, but not display:none or aria-hidden.
+  const hiddenBranches=new WeakMap()
+  function suppressed(el){
+    if(hiddenBranches.has(el))return hiddenBranches.get(el)
+    const p=composedParent(el)
+    const hidden=el.getAttribute("aria-hidden")?.toLowerCase()==="true" ||
+        !!el.parentElement?.shadowRoot && !el.assignedSlot || getComputedStyle(el).display==="none" ||
+        !!p && suppressed(p)
+    hiddenBranches.set(el,hidden)
+    return hidden
+  }
+  function exposed(el){
+    if(suppressed(el))return false
+    if(el.localName==="option" || el.localName==="slot")return true
+    const style=getComputedStyle(el)
+    if(style.display==="contents")return Array.from(el.childNodes).some(n=>
+        n.nodeType===1?exposed(n):n.nodeType===3 && visibleText(n))
+    return style.visibility==="visible" && painted(el)
+  }
+  const canDisable=new Set(("application button checkbox columnheader combobox grid gridcell group link listbox "+
+    "menu menubar menuitem menuitemcheckbox menuitemradio option radiogroup radio row rowheader scrollbar "+
+    "searchbox separator slider spinbutton switch tab tablist textbox toolbar tree treegrid treeitem").split(" "))
+  function disabled(el){
+    if(el.matches(":disabled"))return true
+    // A nearer explicit false cancels inherited aria-disabled, but
+    // cannot re-enable a native control disabled by its fieldset.
+    if(!canDisable.has(role(el)))return false
+    for(let p=el;p;p=composedParent(p)){
+      const flag=p.getAttribute("aria-disabled")?.toLowerCase()
+      if(flag==="true" || flag==="false")return flag==="true"
+    }
+    return false
+  }
+  // Inert subtrees reject input independently of the ARIA disabled
+  // state. Keep this check on the action path even for nested slots.
+  function inert(el){
+    for(let p=el;p;p=composedParent(p))if(p.inert)return true
+    return false
+  }
   const editable = el => !disabled(el) && !el.readOnly && el.getAttribute("aria-readonly")!=="true" &&
     (el.isContentEditable || ["INPUT","TEXTAREA","SELECT"].includes(el.tagName))
-  const checked = el => el.checked ?? (el.getAttribute("aria-checked")==="true")
+  const checked = el => el.checked ?? (el.getAttribute("aria-checked")?.toLowerCase()==="true")
   const rect = el => {
     const {x,y,width,height}=el.getBoundingClientRect()
     return {x,y,width,height}
   }
   function matchesRole(el,v,opt) {
-    if (role(el)!==v || (!opt.includeHidden && (!visible(el) || el.closest('[aria-hidden="true"]')))) return false
+    if (computedRole(el)!==v || (!opt.includeHidden && !exposed(el))) return false
     if (opt.name!==undefined && !match(label(el),opt.name,opt.exact)) return false
     if (opt.description!==undefined && !match(description(el),opt.description,opt.exact)) return false
-    if (opt.level!==undefined && Number(el.getAttribute("aria-level")||el.localName[1])!==opt.level) return false
+    if (opt.level!==undefined && level(el)!==opt.level) return false
+    if (opt.expanded!==undefined && !["true","false"].includes(el.getAttribute("aria-expanded")?.toLowerCase()))return false
     for (const attr of ["checked","selected","expanded","pressed","disabled","busy","current"]) {
       if (opt[attr]===undefined) continue
       const mixed=(attr==="checked" && el.indeterminate) ||
-        (["checked","pressed"].includes(attr) && el.getAttribute("aria-"+attr)==="mixed")
+        (["checked","pressed"].includes(attr) && el.getAttribute("aria-"+attr)?.toLowerCase()==="mixed")
       const state=mixed?"mixed":attr==="checked"?checked(el):attr==="disabled"?disabled(el):
-        attr==="selected"&&"selected" in el?el.selected:el.getAttribute("aria-"+attr)==="true"
+        attr==="selected"&&"selected" in el?el.selected:el.getAttribute("aria-"+attr)?.toLowerCase()==="true"
       if (opt[attr]!==state) return false
     }
     return true
@@ -530,7 +656,7 @@ function (steps, operation, options, ...refs) {
       field.getAttribute("placeholder"),label(field)].join(" ")
     return field.type==="password" || /pass(word|code)?|token|cc-|one-time|secret|otp|cvc|cvv|密码|验证码/i.test(hint)
   }
-  if (operation==="semantics") return {label,role,visible,disabled,tidy,sensitive}
+  if (operation==="semantics") return {label,role,level,visible,disabled,tidy,sensitive}
   if (operation==="normalizer") return normalized
   // A channel peer can resolve a locator and supply the resulting
   // nodes directly. Apply the same atomic reads on both transports.
@@ -742,6 +868,7 @@ function (steps, operation, options, ...refs) {
     case "describe-locator": return {steps:normalized(el),sensitive:sensitive(el)}
   }
   if (!options.force && !visible(el)) return {retry:"Element is not visible"}
+  if (!options.force && inert(el.control||el))return {retry:"Element is inert"}
   if (!options.force && !["hover","scroll","drop","drag"].includes(operation) && disabled(el))
     return {retry:"Element is disabled"}
   if (operation==="fill") {

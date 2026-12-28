@@ -2,7 +2,7 @@
 // command. Walk the composed DOM in the isolated world, using the same
 // role and name calculations as locators. Bound both output and traversal.
 function snapshot(semantics, boxes) {
-  const {label,role,visible,disabled,tidy}=semantics
+  const {label,role,level,visible,disabled,tidy}=semantics
   const table=registry()
   const nodes=[]
   let budget=2<<20, visited=0, truncated=false
@@ -33,7 +33,7 @@ function snapshot(semantics, boxes) {
       if(disabled(node))states.disabled=true
       if(node.required)states.required=true
       if(node.readOnly)states.readonly=true
-      if(kind==="heading")states.level=Number(node.getAttribute("aria-level")||node.localName[1]||2)
+      if(kind==="heading" && level(node))states.level=level(node)
       if(kind==="checkbox"||kind==="radio")states.checked=node.indeterminate?"mixed":!!node.checked
       if(kind==="option")states.selected=!!node.selected
       for(const key of ["checked","pressed","selected","expanded","busy","required","readonly","invalid","disabled","multiselectable","modal"]){

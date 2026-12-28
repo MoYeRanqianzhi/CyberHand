@@ -3,7 +3,7 @@
 // came from a custom selector. Console queries operate locally and
 // never publish node IDs to the controller.
 function collectAria(root,opts,semantics) {
-  const {role,label,tidy}=semantics
+  const {role,label,level,disabled,tidy}=semantics
   const {ai,boxes,offset}=opts
   const ids=ai?registry():null
   const seen=new Set()
@@ -47,9 +47,9 @@ function collectAria(root,opts,semantics) {
   function flags(node,kind,item){
     const attr=k=>node.getAttribute("aria-"+k)?.toLowerCase()
     const bool=k=>attr(k)==="true"
-    if(node.matches(":disabled") || bool("disabled"))item.disabled=true
+    if(disabled(node))item.disabled=true
     if(fields.has(kind) && (node.required || bool("required")))item.required=true
-    if(kind==="heading")item.level=Number(attr("level")||node.localName[1])||2
+    if(kind==="heading" && level(node))item.level=level(node)
     if(node.indeterminate || attr("checked")==="mixed")item.checked="mixed"
     else if(node.checked || bool("checked"))item.checked=true
     if(attr("pressed")==="mixed")item.pressed="mixed"
@@ -77,11 +77,6 @@ function collectAria(root,opts,semantics) {
     const tag=node.localName
     let kind=role(node)
     if(tag==="iframe" || tag==="frame")kind="iframe"
-    if(tag==="svg" && !node.hasAttribute("role"))kind="img"
-    if(tag==="summary" && !node.hasAttribute("role"))kind="generic"
-    if(tag==="optgroup")kind="group"
-    if(tag==="input" && node.type==="file")kind="button"
-    if(tag==="input" && node.type==="password")kind="textbox"
     const explicit=node.hasAttribute("aria-label") || node.hasAttribute("aria-labelledby") || node.labels?.length
     if(["region","form"].includes(kind) && !explicit && !node.hasAttribute("role") && !node.title)kind="generic"
     const block=!style.display.startsWith("inline") && style.display!=="contents"

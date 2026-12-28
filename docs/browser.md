@@ -893,6 +893,8 @@ await page.locator("#drop-zone").drop({files: note, data: {"text/plain": "备注
 
 上下文选项 `locateOnlyVisible: true` 会在定位器取下标前和返回结果前筛选可见元素。要选隐藏的文件输入框，可以明确使用 `page.locator("input[type=file]").filter({visible:false})`。旧式 `page.$$("input")` 仍会列出隐藏元素。两个选项也可以写进配置的 `browser.contextOptions`，或在 `browser open` 传 `--strict-selectors`、`--locate-only-visible`。
 
+`getByRole()` 按无障碍树中的角色查询。收起的下拉框里的选项和没有尺寸的按钮都可以匹配。`aria-hidden="true"` 的控件即使在屏幕上可见，也要传 `includeHidden: true` 才能按角色找到。找到后执行点击仍会检查实际位置和遮挡。
+
 用 `locator.visible()` 保留每次查询时可见的元素。等待自定义条件时，可传入同步或异步函数。下面的等待在按钮被网页替换后仍会查找新按钮。条件函数在页面内执行，额外数据通过第二个参数传入。
 
 ```js

@@ -2528,6 +2528,25 @@ def check_web_assertions(cli):
         try{await check(alerts).toHaveText("BETA")}catch(e){strict=true}
         await p.evaluate(()=>setTimeout(()=>document.querySelector("article").innerHTML="<button>Continue</button>",120))
         await check(later).toHaveText("Continue")
+        await p.setContent('<header></header><main><header></header><h2 aria-level="5">A</h2>'+
+            '<section></section><section aria-label="Items"></section><form></form><form aria-label="Signup"></form>'+
+            '<input type="search" list="cities"><datalist id="cities"><option>Town</option></datalist>'+
+            '<select><option>Available</option><option hidden>Other</option></select>'+
+            '<table role="grid"><tr><td>Cell</td></tr></table><ul role="presentation"><li>Ignored</li></ul>'+
+            '<div role="group" aria-disabled="true"><button>Blocked</button><button aria-disabled="false">Allowed</button></div>'+
+            '<div id=zero role=button></div><button aria-hidden=true id=hidden>Hidden</button>'+
+            '<details><summary>Details</summary><button>Closed</button></details><div id=host><button slot=missing>Unused</button></div></main>')
+        await p.locator("#host").evaluate(el=>{el.attachShadow({mode:"open"}).innerHTML="<slot></slot><button aria-expanded=false>Inside</button>"})
+        for(const role of ["region","banner","form","gridcell","option"])await check(p.getByRole(role)).toHaveCount(1)
+        await check(p.getByRole("heading",{level:2})).toHaveCount(1)
+        await check(p.getByRole("combobox")).toHaveCount(2)
+        await check(p.getByRole("listitem")).toHaveCount(0)
+        await check(p.getByRole("button",{disabled:true})).toHaveText("Blocked")
+        await check(p.getByRole("button",{expanded:false})).toHaveText("Inside")
+        await check(p.getByRole("button")).toHaveCount(4)
+        await check(p.getByRole("button",{includeHidden:true})).toHaveCount(7)
+        await check(p.locator("#zero")).toBeHidden()
+        await check(p.locator("#hidden")).toBeVisible()
         await ctx.close()
         await page.bringToFront()
         return [missing,strict]
