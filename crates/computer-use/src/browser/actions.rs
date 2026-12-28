@@ -363,7 +363,9 @@ impl Page<'_> {
             name if name.starts_with("video-") => return Box::pin(self.video(p)).await,
             "coverage-start" | "coverage-stop" => return Box::pin(self.coverage(p)).await,
             "goto" => {
-                let result = self.navigate(text(p, "url")?, until).await?;
+                let result = self
+                    .navigate_with_referer(text(p, "url")?, until, p["referer"].as_str())
+                    .await?;
                 if p["response"] == true {
                     if result["loaderId"].is_null() {
                         return Ok(Value::Null);

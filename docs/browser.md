@@ -312,7 +312,7 @@ ch browser -s lab server-close
 
 Harness 可使用同名浏览器操作，MCP 提供 `browser_launch_server`、`browser_server_status`、`browser_server_close`、`browser_bind` 和 `browser_unbind`。脚本和工具共享已有页面时，必须在宿主预设顶层设置 `"allowBrowserBinding": true`。只在允许其他客户端访问这份资料的预设中开启。脚本和工具不能指定固定端口或路径。
 
-当前通道支持页面、定位器、输入、求值、句柄、截图、Cookie 和 API 请求等操作。尚未覆盖所有 Playwright 协议方法。远端上传使用内存数据，不能指定宿主路径。
+当前通道支持页面、定位器、输入、求值、句柄、截图、Cookie 和 API 请求等操作。可从导航结果或网络事件读取重定向链、请求和响应正文，也可以监听 WebSocket 帧。每条连接最多保留最近 512 个已发布的请求对象，正文仍受浏览器自身缓存限制。尚未覆盖所有 Playwright 协议方法。远端上传使用内存数据，不能指定宿主路径。
 
 ### 独立 CDP 会话
 

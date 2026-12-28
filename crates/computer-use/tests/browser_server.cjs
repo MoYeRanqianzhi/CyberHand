@@ -60,6 +60,128 @@ async function api(left,right){
         server.closeAllConnections()
     }
 }
+// Exercise the wire with real document and subresource requests. A
+// redirect changes request identity, duplicate observations of one
+// transfer do not. Another client must see none of the events.
+async function network(a,b){
+    const bytes=Buffer.from([0,255,17,4])
+    const server=http.createServer(async(req,res)=>{
+        if(req.url==='/jump'){
+            res.writeHead(302,{Location:'/end'})
+            return res.end()
+        }
+        if(req.url==='/echo'){
+            const chunks=[]
+            for await(const chunk of req)chunks.push(chunk)
+            res.writeHead(201,{'Content-Type':'application/octet-stream','Content-Length':bytes.length})
+            return res.end(Buffer.concat(chunks))
+        }
+        if(req.url==='/broken')return req.socket.destroy()
+        if(req.url==='/from')return res.end(req.headers.referer||'none')
+        res.setHeader('Content-Type','text/html; charset=utf-8')
+        res.setHeader('X-Test-Channel','document')
+        res.end('<title>Network</title><link rel="icon" href="data:,">')
+    })
+    server.on('upgrade',(req,socket)=>{
+        const accept=require('node:crypto').createHash('sha1')
+            .update(req.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+        socket.on('error',()=>{})
+        socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n')
+        // Wait for the browser's masked close acknowledgement before
+        // ending TCP. An early FIN is an unclean close in Firefox.
+        let pending=Buffer.alloc(0)
+        socket.on('data',chunk=>{
+            pending=Buffer.concat([pending,chunk])
+            while(pending.length>=2){
+                const length=6+(pending[1]&127)
+                if(pending.length<length)return
+                const opcode=pending[0]&15
+                pending=pending.subarray(length)
+                if(opcode===8)return socket.end()
+                socket.write(Buffer.concat([Buffer.from([130,bytes.length]),bytes,Buffer.from([136,2,3,232])]))
+            }
+        })
+    })
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    const base='http://127.0.0.1:'+server.address().port
+    const events=[],other=[]
+    const observe=request=>{if(request.url().startsWith(base))events.push(request)}
+    const foreign=request=>other.push(request.url())
+    a.on('request',observe)
+    b.context().on('request',foreign)
+    try{
+        const loaded=a.waitForNavigation()
+        const fromEvent=a.waitForResponse(base+'/end')
+        const nav=await a.goto(base+'/jump')
+        assert(nav)
+        assert.equal(nav.status(),200)
+        assert.equal(nav.url(),base+'/end')
+        assert(nav===await loaded)
+        assert(nav===await fromEvent)
+        const current=nav.request(),before=current.redirectedFrom()
+        assert(before)
+        assert(before.redirectedTo()===current)
+        assert(current.frame()===a.mainFrame())
+        assert(current.isNavigationRequest())
+        assert(events[0]===before && events[1]===current)
+        assert.equal((await before.response()).status(),302)
+        await assert.rejects((await before.response()).body(),/redirect/i)
+        assert(await current.response()===nav)
+        assert.equal(await nav.finished(),null)
+        assert.equal(await nav.headerValue('X-Test-Channel'),'document')
+        assert.equal(await nav.securityDetails(),null)
+        assert.equal(await nav.httpVersion(),'HTTP/1.1')
+        assert((await nav.text()).includes('Network'))
+        assert.equal(await a.goto(base+'/end#fragment'),null)
+        const next=await a.reload()
+        assert(next && next!==nav && next.ok())
+        const pending=a.waitForRequest(base+'/echo').then(async request=>[request,await request.response()])
+        const reply=a.waitForResponse(base+'/echo')
+        const done=a.waitForEvent('requestfinished',r=>r.url()===base+'/echo')
+        await a.evaluate(async data=>{
+            const r=await fetch('/echo',{method:'POST',body:new Uint8Array(data),headers:{'X-Input':'sent'}})
+            await r.arrayBuffer()
+        },Array.from(bytes))
+        const [request,response]=await pending
+        assert(request===await done)
+        assert(response===await reply)
+        assert.equal(request.method(),'POST')
+        assert.deepEqual(request.postDataBuffer(),bytes)
+        assert.equal(await request.headerValue('x-input'),'sent')
+        assert.equal(response.status(),201)
+        assert.deepEqual(await response.body(),bytes)
+        assert.equal((await request.sizes()).requestBodySize,bytes.length)
+        assert.equal((await request.sizes()).responseBodySize,bytes.length)
+        assert(request.timing().startTime>0)
+        assert(request.timing().connectStart<60000)
+        assert(request.timing().responseEnd>=request.timing().responseStart)
+        assert((await a.requests()).includes(request))
+        const error=a.waitForEvent('requestfailed',r=>r.url()===base+'/broken')
+        await a.evaluate(()=>fetch('/broken').then(()=>true,()=>false))
+        assert((await error).failure()?.errorText)
+        assert.equal(await (await error).response(),null)
+        const socket=a.waitForEvent('websocket')
+        await a.evaluate(url=>{window.ws=new WebSocket(url)},base.replace('http:','ws:')+'/ws')
+        const ws=await socket
+        const sent=ws.waitForEvent('framesent')
+        const received=ws.waitForEvent('framereceived')
+        const closed=ws.waitForEvent('close')
+        await a.evaluate(()=>{if(ws.readyState===1)ws.send('ok');else ws.onopen=()=>ws.send('ok')})
+        assert.equal((await sent).payload,'ok')
+        assert.deepEqual((await received).payload,bytes)
+        await closed
+        assert(ws.isClosed())
+        const ref=await a.goto(base+'/from',{referer:base+'/source'})
+        assert.equal(await ref.text(),base+'/source')
+        assert.deepEqual(other,[])
+    }finally{
+        a.off('request',observe)
+        b.context().off('request',foreign)
+        server.close()
+        server.closeAllConnections()
+    }
+}
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -123,6 +245,7 @@ async function test(){
     assert.equal((await output).text(),'abc')
     a.once('dialog',d=>d.accept('accepted'))
     assert.equal(await a.evaluate(()=>prompt('Hi')),'accepted')
+    await network(a,b)
     await left.addCookies([{name:'owner',value:'left',url:'https://example.test'}])
     assert.equal((await left.cookies())[0].value,'left')
     assert.deepEqual(await right.cookies(),[])

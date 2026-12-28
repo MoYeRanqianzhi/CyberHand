@@ -2,7 +2,7 @@
 //! and script identities never come from the client's command parameters.
 //! Only control-plane changes mutate the owner's view. Page operations run
 //! concurrently, so a dialog, route or a second promise can unblock them.
-use super::{api, operations, serialized};
+use super::{api, network, operations, serialized};
 use crate::browser::{Browser, ScriptCommands, Tab, actions::text, wire::Transport};
 use anyhow::{Context, Result, ensure};
 use futures_util::{
@@ -40,6 +40,7 @@ pub(super) struct Channel {
     pub(super) private: HashSet<String>,
     subscriptions: HashSet<(String, String)>,
     pub(super) requests: api::Store,
+    pub(super) traffic: network::Traffic,
     pub(super) cursor: u64,
     outgoing: Vec<Value>,
     closing: bool,
@@ -72,6 +73,7 @@ impl Channel {
             private: HashSet::new(),
             subscriptions: HashSet::new(),
             requests: api::Store::default(),
+            traffic: network::Traffic::default(),
             cursor,
             outgoing: Vec::new(),
             closing: false,
@@ -264,12 +266,12 @@ impl Channel {
         self.emit(parent, "__adopt__", reference(child));
     }
     fn forget(&mut self, guid: &str) {
-        if self
-            .objects
-            .remove(guid)
-            .is_some_and(|o| o.kind == "APIRequestContext")
-        {
-            self.requests.dispose(guid);
+        if let Some(object) = self.objects.remove(guid) {
+            match object.kind {
+                "APIRequestContext" => self.requests.dispose(guid),
+                "Request" => self.traffic.remove(&object),
+                _ => {}
+            }
         }
         self.subscriptions.retain(|(id, _)| id != guid);
         let children: Vec<_> = self
@@ -512,6 +514,7 @@ impl Channel {
             }
             ("Playwright", "newRequest") => self.new_request(guid, params)?,
             ("APIRequestContext", _) => return self.api_command(guid, &object, method, params),
+            ("Request" | "Response", _) => return self.network_command(&object, method),
             ("BrowserContext", "newPage") => {
                 ensure!(
                     self.browser.tabs().len() < 128,
@@ -633,6 +636,12 @@ impl Channel {
             Outcome::Fetched(response) => return self.requests.publish(guid, *response),
         };
         Ok(match method {
+            "goto" | "reload" | "goBack" | "goForward" | "response" => {
+                self.navigation_response(scope, &result)?
+            }
+            "requests" => self.page_requests(scope, &result)?,
+            "rawRequestHeaders" | "rawResponseHeaders" | "securityDetails" | "serverAddr"
+            | "httpVersion" | "sizes" | "body" => result,
             "evaluateExpression" | "evalOnSelector" | "evalOnSelectorAll" | "jsonValue" => {
                 json!({"value":serialized::encode(&result)?})
             }

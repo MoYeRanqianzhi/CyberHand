@@ -45,6 +45,7 @@ struct Request {
     end: u64,
     data: Value,
     synthetic: Option<std::sync::Arc<str>>,
+    body_bytes: u64,
     bytes: usize,
 }
 
@@ -161,6 +162,16 @@ pub(super) fn post_bytes(input: &Value) -> Option<String> {
 }
 
 impl Traffic {
+    // Journal events can omit large POST bodies. Expand only a native
+    // index retained in this browser, never a number supplied by a peer.
+    pub(super) fn record_data(&self, index: u64) -> Option<Value> {
+        self.requests
+            .iter()
+            .rev()
+            .find(|r| r.index == index)
+            .map(|r| r.data.clone())
+    }
+
     pub fn synthetic(&mut self, session: &str, network: &Value, body: &Value) {
         let (Some(native), Some(data)) = (network.as_str(), body.as_str()) else {
             return;
@@ -449,8 +460,23 @@ impl Traffic {
                     end: 0,
                     data,
                     synthetic,
+                    body_bytes: 0,
                     bytes,
                 });
+            }
+            "Network.dataReceived" => {
+                // CDP's loadingFinished count includes response headers.
+                // Sum wire body chunks separately for Request.sizes().
+                if let Some(n) = p["encodedDataLength"].as_u64().filter(|v| *v > 0)
+                    && let Some(row) = self
+                        .requests
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.native == native && r.session == session && r.end == 0)
+                {
+                    row.body_bytes = row.body_bytes.saturating_add(n);
+                }
+                return;
             }
             "Network.responseReceived"
             | "Network.loadingFailed"
@@ -487,6 +513,12 @@ impl Traffic {
                             row.data["requestHeaders"] = p["requestHeaders"].clone();
                         }
                         row.data["bytes"] = p["encodedDataLength"].clone();
+                        if let Some(body) = p["encodedBodySize"]
+                            .as_u64()
+                            .or((row.body_bytes > 0).then_some(row.body_bytes))
+                        {
+                            row.data["encodedBodySize"] = json!(body);
+                        }
                         if let Some(protocol) = p.get("protocol") {
                             row.data["protocol"] = protocol.clone()
                         }
@@ -496,6 +528,13 @@ impl Traffic {
                                 - row.data["timestamp"].as_f64().unwrap_or(0.))
                                 * 1000.
                         );
+                        if let (Some(end), Some(start)) = (
+                            p["responseEndTime"].as_f64(),
+                            row.data["timing"]["startTime"].as_f64(),
+                        ) && end > 0.
+                        {
+                            row.data["duration"] = json!((end / 1000. - start).max(0.));
+                        }
                     }
                 }
                 row.bytes = row.weight();
@@ -922,7 +961,7 @@ impl Page<'_> {
 
 // HAR captures are explicit. The archive contains request credentials and
 // bodies and should be handled like a storage state file, never a log.
-fn pairs(headers: &Value) -> Vec<Value> {
+pub(super) fn pairs(headers: &Value) -> Vec<Value> {
     headers
         .as_object()
         .into_iter()

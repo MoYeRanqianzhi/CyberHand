@@ -40,8 +40,18 @@ impl Client {
             self.state(|s| s.tree(sid, &tree["frameTree"]))?;
         } else {
             self.page(sid, |page| {
-                let messages = page.provisional.get_mut(target).context("provisional page closed")?;
-                messages.insert(0, json!({"method":"Page.frameNavigated","params":{"frame":tree["frameTree"]["frame"]}}));
+                let messages = page
+                    .provisional
+                    .get_mut(target)
+                    .context("provisional page closed")?;
+                // The provisional resource tree has a root identity but
+                // no committed URL. Map its early network events to this
+                // page without satisfying waitForNavigation prematurely.
+                let root = text(&tree["frameTree"]["frame"], "id")?;
+                messages.insert(
+                    0,
+                    json!({"method":"Page.frameAttached","params":{"frameId":root}}),
+                );
                 Ok(())
             })?;
         }
@@ -369,10 +379,17 @@ impl Client {
                     Ok((frame.to_owned(), page.raw_frame(frame)?.to_owned()))
                 })?;
                 if ff {
-                    let data = self.render(sid, "Page.navigate", json!({"url":p["url"],"frameId":raw})).await?;
+                    let mut options=json!({"url":p["url"],"frameId":raw});
+                    if let Some(value)=p.get("referrer"){
+                        options["referer"]=value.clone();
+                    }
+                    let data = self.render(sid, "Page.navigate", options).await?;
                     Ok(json!({"frameId":id,"loaderId":data["navigationId"]}))
                 } else {
                     let mut options = json!({"pageProxyId":sid,"url":p["url"]});
+                    if let Some(value)=p.get("referrer"){
+                        options["referrer"]=value.clone();
+                    }
                     if p["frameId"].is_string() {
                         options["frameId"] = json!(raw)
                     }

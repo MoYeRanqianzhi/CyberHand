@@ -775,6 +775,17 @@ impl Page<'_> {
     /// Use the loader ID from the navigation receipt. A load event for
     /// the previous document must never satisfy this wait.
     pub async fn navigate(&self, url: &str, until: &str) -> Result<Value> {
+        self.navigate_with_referer(url, until, None).await
+    }
+
+    /// Supply a referrer for this navigation only. The browser still
+    /// applies its referrer policy on the request and any redirect.
+    pub async fn navigate_with_referer(
+        &self,
+        url: &str,
+        until: &str,
+        referer: Option<&str>,
+    ) -> Result<Value> {
         let parsed = Url::parse(url).context("expected an absolute URL")?;
         ensure!(
             matches!(parsed.scheme(), "http" | "https" | "data") || url == "about:blank",
@@ -788,6 +799,13 @@ impl Page<'_> {
             "invalid navigation wait state"
         );
         let mut params = json!({"url":url});
+        if let Some(value) = referer {
+            ensure!(
+                !value.contains(['\r', '\n', '\0']),
+                "invalid navigation referrer"
+            );
+            params["referrer"] = json!(value);
+        }
         if let Some(frame) = &self.frame {
             params["frameId"] = json!(frame)
         }

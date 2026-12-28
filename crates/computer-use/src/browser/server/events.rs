@@ -88,7 +88,7 @@ impl Channel {
         };
         let mut nav = json!({"url":url,"name":name});
         if data.get("loaderId").is_some() || parent.is_some() {
-            nav["newDocument"] = json!({});
+            nav["newDocument"] = self.document_request(scope, data);
             let old = self.objects.get_mut(&frame).unwrap().data["states"].take();
             for state in old.as_array().into_iter().flatten() {
                 self.emit(&frame, "loadstate", json!({"remove":state}))
@@ -115,6 +115,12 @@ impl Channel {
         let context = self.context(&scope.context)?;
         let d = &event.data;
         match event.event.as_str() {
+            "request" | "response" | "requestfinished" | "requestfailed" => {
+                self.traffic_event(&page, &context, &scope, &event.event, d)?;
+            }
+            "websocket" | "framesent" | "framereceived" | "socketerror" | "socketclosed" => {
+                self.socket_event(&page, &scope, &event.event, d);
+            }
             "close" => {
                 self.emit(&page, "close", json!({}));
                 self.dispose(&page);

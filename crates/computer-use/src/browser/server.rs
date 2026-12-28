@@ -5,6 +5,7 @@
 mod api;
 mod channel;
 mod events;
+mod network;
 mod operations;
 mod selector;
 mod serialized;

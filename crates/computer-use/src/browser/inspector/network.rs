@@ -89,6 +89,39 @@ fn resource(p: &Value) -> &'static str {
     }
 }
 
+// Juggler reports absolute microseconds, including zero for skipped
+// phases. WebKit already reports offsets in milliseconds. Normalize the
+// names and units before sharing timing data with HAR and page scripts.
+fn resource_timing(response: &mut Value, firefox: bool) {
+    let Some(raw) = response.get("timing").filter(|v| v.is_object()) else {
+        return;
+    };
+    let start = raw["startTime"].as_f64().unwrap_or_default();
+    let mut timing = json!({});
+    for (key, field) in [
+        ("dnsStart", "domainLookupStart"),
+        ("dnsEnd", "domainLookupEnd"),
+        ("connectStart", "connectStart"),
+        ("connectEnd", "connectEnd"),
+        ("sslStart", "secureConnectionStart"),
+        ("sendStart", "requestStart"),
+        ("receiveHeadersStart", "responseStart"),
+    ] {
+        let value = raw[field].as_f64().unwrap_or(-1.);
+        timing[key] = json!(if !firefox {
+            value
+        } else if value > 0. && start > 0. {
+            (value - start) / 1000.
+        } else {
+            -1.
+        });
+    }
+    if firefox && start > 0. {
+        timing["startTime"] = json!(start / 1000.);
+    }
+    response["timing"] = timing;
+}
+
 impl Page {
     pub(super) fn network_event(
         &mut self,
@@ -165,6 +198,7 @@ impl Page {
                 response["mimeType"] = json!(mime);
                 response["headers"] = headers;
                 response["fromDiskCache"] = p["fromCache"].clone();
+                resource_timing(&mut response, true);
                 emit(
                     method,
                     json!({"requestId":id,"response":response,"timestamp":now}),
@@ -172,6 +206,9 @@ impl Page {
             }
             "Network.responseReceived" => {
                 separate_cookies(&mut p["response"]);
+                resource_timing(&mut p["response"], false);
+                p["response"]["fromServiceWorker"] =
+                    json!(p["response"]["source"] == "service-worker");
                 emit(method, p)
             }
             "Network.requestFinished" | "Network.requestFailed" => {
@@ -184,7 +221,8 @@ impl Page {
                 } else {
                     emit(
                         "Network.loadingFinished",
-                        json!({"requestId":id,"timestamp":now,"encodedDataLength":p["transferSize"],"protocol":p["protocolVersion"]}),
+                        json!({"requestId":id,"timestamp":now,"encodedDataLength":p["transferSize"],"encodedBodySize":p["encodedBodySize"],
+                            "responseEndTime":p["responseEndTime"],"protocol":p["protocolVersion"]}),
                     )
                 }
             }
@@ -194,7 +232,9 @@ impl Page {
                     p["requestHeaders"] = p["metrics"]["requestHeaders"].take();
                 }
                 if let Some(size) = p["metrics"].get("responseBodyBytesReceived") {
-                    p["encodedDataLength"] = size.clone()
+                    let size = size.clone();
+                    p["encodedDataLength"] = size.clone();
+                    p["encodedBodySize"] = size;
                 }
                 emit(method, p)
             }

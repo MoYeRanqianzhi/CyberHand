@@ -145,7 +145,17 @@ fn page_action(method: &str, p: &Value, out: &mut Value) -> Result<String> {
         "setViewportSize"=>{copy(&p["viewportSize"],out,"width height");"resize"}
         "emulateMedia"=>{copy(p,out,"media colorScheme reducedMotion forcedColors contrast");"emulate-media"}
         "bringToFront"=>"bring-to-front",
-        "reload"=>"reload","goBack"=>"go-back","goForward"=>"go-forward",
+        "reload" | "goBack" | "goForward" => {
+            out["response"]=json!(true);
+            match method {"goBack"=>"go-back","goForward"=>"go-forward",_=>"reload"}
+        }
+        "requests" => {
+            out["all"]=json!(true);
+            out["static"]=json!(true);
+            out["limit"]=json!(100);
+            out["metadata"]=json!(true);
+            "requests"
+        }
         "requestGC"=>"request-gc",
         "hideHighlight"=>"hide-highlight",
         "consoleMessages"|"pageErrors"|"clearConsoleMessages"|"clearPageErrors"=>{
