@@ -1050,6 +1050,14 @@ impl Pool {
                 &entry.browser.context_id(Some(context))?,
             );
         }
+        if p["_realms"] == true && (p.get("target").is_some() || p.get("mask").is_some()) {
+            let profile = entry
+                .browser
+                .context_name(&tab)
+                .and_then(|name| entry.contexts.get(name))
+                .unwrap_or(&entry.profile);
+            profile.selectors(&mut p)?;
+        }
         let input = if cyberhand_computer_use::browser::uses_input(&action) {
             Some(review::ActiveInput::begin(&slot, &entry.browser, &tab)?)
         } else {

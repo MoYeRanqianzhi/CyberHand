@@ -415,7 +415,7 @@ function (steps, operation, options, ...refs) {
     if(!items.length)return {missing:true}
     if(items.length===1)return {value:read(items[0])}
   }
-  if (items.length>1) throw new Error("Strict locator matched "+items.length+" elements. Narrow the locator or choose nth().")
+  if (items.length>1) throw new Error("strict mode violation: locator matched "+items.length+" elements. Narrow the locator or choose nth().")
   const el=items[0]
   if (!el) {
     if (operation==="visible" || operation==="attached") return false

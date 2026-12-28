@@ -743,9 +743,13 @@ function __browserAPI(host,delay=__chDelay) {
             // Locator descriptors serialize regular expressions and nested
             // filters as data, including when page strings contain quotes.
             const frameScope=JSON.stringify([frame?.parentId?frame.id:null,frames])
-            function steps(selector) {
+            function steps(selector,entering=false) {
                 if (selector && selector._steps) {
-                    if(selector.page()!==state.page || selector._frameScope!==frameScope)
+                    // A FrameLocator can scope a locator from its base
+                    // frame. Its nested filters still belong to one frame.
+                    const local=selector._frameScope===frameScope ||
+                        (entering && frames.length && selector._frameScope===JSON.stringify([frame?.parentId?frame.id:null,[]]))
+                    if(selector.page()!==state.page || !local)
                         throw new Error("Locators must belong to the same page and frame")
                     return selector._steps
                 }
@@ -765,7 +769,13 @@ function __browserAPI(host,delay=__chDelay) {
             }
             function lookup(prefix) {
                 const methods = {
-                    locator:(selector,opts)=>loc(prefix.concat(steps(selector),opts?[filter(opts)]:[])),
+                    locator(selector,opts){
+                        const path=steps(selector,true)
+                        // An inner locator is queried under each matching
+                        // parent, including positional steps in that query.
+                        const scoped=prefix.length && selector?._steps?[{by:"within",value:path}]:path
+                        return loc(prefix.concat(scoped,opts?[filter(opts)]:[]))
+                    },
                     frameLocator:selector=>makePage(state,frames.concat([prefix.concat(steps(selector))]),frame)
                 }
                 for (const by of ["role","text","label","placeholder","altText","title","testId","ref"]) {
@@ -848,8 +858,10 @@ function __browserAPI(host,delay=__chDelay) {
                 for(const owner of frames)scope=scope.locator(owner).contentFrame()
                 return scope.locator(target)
             }
-            function loc(target) {
-                const op=(action,params)=>run(action,{...params,target})
+            function loc(target,query) {
+                // Raw Page and Frame selectors use the active context's
+                // strictness. Locator actions always require one match.
+                const op=(action,params)=>run(action,{...params,target,_selectorQuery:query})
                 const nested=step=>loc(target.concat([step]))
                 const locator={
                     ...lookup(target), ...channelAssertions(op,target), _steps:target, _run:op, _frameScope:frameScope,
@@ -896,7 +908,7 @@ function __browserAPI(host,delay=__chDelay) {
                     ariaSnapshot:"aria-snapshot",ariaSnapshotJSON:"aria-snapshot-json",
                     read:"read"}
                 for (const k of Object.keys(actions)) locator[k]=opts=>op(actions[k],opts)
-                attachLocator(locator,target)
+                attachLocator(locator,target,query)
                 return locator
             }
             // Resolve the current origin at call time. Retaining this
@@ -971,7 +983,7 @@ function __browserAPI(host,delay=__chDelay) {
                 waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:ms+1000}),
                 waitForURL:(url,opts)=>run("wait-for-url",{...opts,url:pattern(url)}),
                 waitForLoadState:(state="load",opts)=>run("wait-for-load-state",{...opts,state}),
-                requestGC:()=>run("request-gc"),dragAndDrop:(from,to,opts)=>page.locator(from).dragTo(to,opts),
+                requestGC:()=>run("request-gc"),dragAndDrop:(from,to,opts)=>loc(steps(from),"one").dragTo(to,opts),
                 recording:{start:()=>run("recording-start"),read:()=>run("recording-read"),
                     stop:opts=>run("recording-stop",opts)},
                 keyboard:{
@@ -1174,7 +1186,7 @@ function __browserAPI(host,delay=__chDelay) {
             for (const action of ["click","dblclick","tap","hover","check","uncheck","focus","fill","press","type","getAttribute",
                 "setChecked","selectOption","setInputFiles","dispatchEvent","innerText","innerHTML","textContent","inputValue",
                 "isVisible","isHidden","isEnabled","isDisabled","isEditable","isChecked"])
-                page[action]=(selector,...args)=>page.locator(selector)[action](...args)
+                page[action]=(selector,...args)=>loc(steps(selector),"one")[action](...args)
             return page
         }
         async function createContext(opts,reuse) {

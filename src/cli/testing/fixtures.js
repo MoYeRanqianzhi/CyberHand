@@ -6,8 +6,8 @@ function __chFixtures(api,signal){
     const system={}
     const optionNames=["acceptDownloads","baseURL","bypassCSP","clientCertificates","colorScheme","contrast",
         "deviceScaleFactor","extraHTTPHeaders","forcedColors","geolocation","hasTouch","httpCredentials",
-        "ignoreHTTPSErrors","isMobile","javaScriptEnabled","locale","offline","permissions","proxy",
-        "reducedMotion","screen","serviceWorkers","storageState","timezoneId","userAgent","viewport"]
+        "ignoreHTTPSErrors","isMobile","javaScriptEnabled","locale","locateOnlyVisible","offline","permissions","proxy",
+        "reducedMotion","screen","serviceWorkers","storageState","strictSelectors","timezoneId","userAgent","viewport"]
     const workerOptions=["browserName","defaultBrowserType","headless","channel","launchOptions","connectOptions","preset"]
     function dependencies(fn){
         if(!params.has(fn))params.set(fn,signal({event:"dependencies",source:String(fn)}))
@@ -230,6 +230,8 @@ function __chFixtures(api,signal){
                     return context
                 }
                 if(name==="page")return (await get("context")).newPage()
+                if(name==="locateOnlyVisible"||name==="strictSelectors")
+                    return options[name]??(await get("contextOptions"))[name]??false
                 return options[name]===undefined?defaults[name]:options[name]
             }
             const promise=start()

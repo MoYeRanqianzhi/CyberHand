@@ -195,7 +195,7 @@ fn page_action(method: &str, p: &Value, out: &mut Value) -> Result<String> {
     }.into())
 }
 
-fn locator_action(method: &str, p: &Value, out: &mut Value) -> Result<&'static str> {
+fn locator_action(method: &str, p: &Value, out: &mut Value, first: bool) -> Result<&'static str> {
     copy(
         p,
         out,
@@ -253,9 +253,9 @@ fn locator_action(method: &str, p: &Value, out: &mut Value) -> Result<&'static s
             "select"
         }
         "dragAndDrop" => {
-            selector::apply(out, text(p, "source")?, false)?;
+            selector::apply(out, text(p, "source")?, first)?;
             let mut target = json!({});
-            selector::apply(&mut target, text(p, "target")?, false)?;
+            selector::apply(&mut target, text(p, "target")?, first)?;
             ensure!(
                 target["frames"] == out["frames"],
                 "cross-frame drag is unavailable"
@@ -410,6 +410,18 @@ pub(super) fn prepare(
             out["target"] = json!([{"by":"handle","value":object.data["id"]}]);
         }
     }
+    // Locators carry strict=true on the wire. Legacy selector APIs
+    // inherit the context default unless the call explicitly overrides it.
+    let first = if matches!(object.kind, "Frame" | "ElementHandle")
+        && (p.get("selector").is_some() || method == "dragAndDrop")
+    {
+        let context = peer.context(&scope.context)?;
+        !p["strict"]
+            .as_bool()
+            .unwrap_or(peer.objects[&context].data["strictSelectors"] == true)
+    } else {
+        false
+    };
     if matches!(object.kind, "Frame" | "ElementHandle")
         && let Some(s) = p.get("selector")
     {
@@ -426,7 +438,7 @@ pub(super) fn prepare(
         selector::apply(
             &mut out,
             s.as_str().context("invalid selector")?,
-            !many && p["strict"] != true,
+            !many && first,
         )?;
     }
     let action = match (object.kind, method) {
@@ -567,7 +579,7 @@ pub(super) fn prepare(
             copy(p, &mut out, "position");
             if method == "drop" { "drop" } else { "upload" }
         }
-        ("Frame" | "ElementHandle", _) => locator_action(method, p, &mut out)?,
+        ("Frame" | "ElementHandle", _) => locator_action(method, p, &mut out, first)?,
         _ => bail!("unsupported {} method {method}", object.kind),
     };
     if out.get("target").is_some() || out.get("mask").is_some() {

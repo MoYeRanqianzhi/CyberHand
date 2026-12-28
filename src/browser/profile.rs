@@ -611,6 +611,8 @@ impl Profile {
         }
         let fields = [
             "baseURL",
+            "strictSelectors",
+            "locateOnlyVisible",
             "viewport",
             "screen",
             "deviceScaleFactor",
@@ -761,6 +763,8 @@ impl Profile {
             "offline",
             "javaScriptEnabled",
             "bypassCSP",
+            "strictSelectors",
+            "locateOnlyVisible",
         ] {
             ensure!(
                 c.get(key).is_none_or(Value::is_boolean),
@@ -830,12 +834,53 @@ impl Profile {
             "offline",
             "serviceWorkers",
             "acceptDownloads",
+            "strictSelectors",
+            "locateOnlyVisible",
         ] {
             if let Some(value) = self.context.get(key) {
                 description[key] = value.clone();
             }
         }
         description
+    }
+
+    // Decide at dispatch, using the actual tab's context. A script
+    // may inherit this browser or switch tabs before its first query.
+    // Explicit strictness affects raw selectors, never Locator methods.
+    pub fn selectors(&self, p: &mut Value) -> Result<()> {
+        if p["_selectorQuery"] == "one" {
+            let strict = p.get("strict").unwrap_or(&self.context["strictSelectors"]);
+            ensure!(
+                strict.is_null() || strict.is_boolean(),
+                "expected a boolean strict option"
+            );
+            if strict != true {
+                for field in ["target", "to"] {
+                    if let Some(steps) = p.get_mut(field).and_then(Value::as_array_mut) {
+                        steps.push(json!({"by":"nth","value":0}));
+                    }
+                }
+            }
+        } else if p["_selectorQuery"] != "all" && self.context["locateOnlyVisible"] == true {
+            for field in ["target", "to"] {
+                if let Some(value) = p.get_mut(field) {
+                    visible_steps(value, true, 0)?;
+                }
+            }
+            if let Some(frames) = p.get_mut("frames").and_then(Value::as_array_mut) {
+                for frame in frames {
+                    visible_steps(frame, false, 0)?;
+                }
+            }
+            if let Some(masks) = p.get_mut("mask").and_then(Value::as_array_mut) {
+                for mask in masks {
+                    if let Some(target) = mask.get_mut("target") {
+                        visible_steps(target, true, 0)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn resolve_url(&self, request: &mut Value) -> Result<()> {
@@ -870,6 +915,52 @@ impl Profile {
         }
         Ok(())
     }
+}
+
+// Visibility is a query constraint. Apply it before an index selects
+// a candidate and to the final result, unless the last filter already
+// chose visibility explicitly. A nested "has" may intentionally look
+// for a hidden child, so only its positional steps are constrained.
+fn visible_steps(value: &mut Value, result: bool, depth: usize) -> Result<()> {
+    ensure!(depth <= 16, "nested locator too deep");
+    let Some(steps) = value.as_array_mut() else {
+        return Ok(());
+    };
+    let mut filter = false;
+    for mut step in std::mem::take(steps) {
+        match step["by"].as_str() {
+            Some("nth") => {
+                if filter {
+                    steps.push(json!({"by":"filter","value":{"visible":true}}));
+                    filter = false;
+                }
+            }
+            Some("filter") => {
+                filter = !step["value"]["visible"].is_boolean();
+                if let Some(options) = step.get_mut("value") {
+                    for key in ["has", "hasNot"] {
+                        if let Some(inner) = options.get_mut(key) {
+                            visible_steps(inner, false, depth + 1)?;
+                        }
+                    }
+                }
+            }
+            Some("and" | "or" | "within") => {
+                if let Some(inner) = step.get_mut("value") {
+                    visible_steps(inner, false, depth + 1)?;
+                }
+                filter = true;
+            }
+            // A retained element is an identity, not a new search.
+            Some("handle") => filter = false,
+            _ => filter = true,
+        }
+        steps.push(step);
+    }
+    if result && filter {
+        steps.push(json!({"by":"filter","value":{"visible":true}}));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

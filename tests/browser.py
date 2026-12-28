@@ -591,6 +591,43 @@ def check_file_events(cli, root, tab, *, official=False):
     print("In-memory uploads, file selection, stale choosers, drop acceptance and scoped paths passed.")
 
 
+def check_locator_defaults(cli):
+    """Visibility, positions and string selectors follow the selected context."""
+    values=cli("run-code",r"""async page=>{
+        const ctx=await browser.newContext({locateOnlyVisible:true,strictSelectors:true})
+        const p=await ctx.newPage()
+        await p.setContent('<section hidden><button data-key="item">A</button></section>'+
+            '<section><button data-key="item" onclick="this.dataset.hit=1">B<span>!</span></button></section>'+
+            '<iframe srcdoc="<b hidden>inner</b><b>inner</b>"></iframe>')
+        const buttons=p.locator("button")
+        const hidden=buttons.filter({visible:false})
+        const values=[await buttons.count(),await buttons.allTextContents(),await buttons.first().textContent(),
+            await hidden.first().textContent(),await buttons.nth(1).count(),
+            await p.locator("section >> nth=0 >> button").textContent(),
+            await p.locator("body").filter({has:buttons.first().getByText("!")}).count(),
+            await buttons.and(p.locator("[data-key]")).or(p.locator("a")).count(),
+            await p.frameLocator("iframe").first().locator(p.getByText("inner")).count()]
+        await buttons.click()
+        values.push(await buttons.evaluate(node=>node.dataset.hit),await hidden.evaluate(node=>node.textContent))
+        const rejects=fn=>fn().then(()=>false,e=>/strict/i.test(e.message))
+        values.push(await rejects(()=>p.textContent("button")),await rejects(()=>p.$("button")),
+            (await p.$$("button")).length,await p.$$eval("button",els=>els.map(el=>el.textContent)),
+            await p.textContent("button",{strict:false}),await p.$eval("button",el=>el.textContent,null,{strict:false}))
+        const other=await browser.newContext({strictSelectors:false})
+        const q=await other.newPage()
+        await q.setContent("<i>alpha</i><i>beta</i>")
+        values.push(await q.innerText("i"),await rejects(()=>q.innerText("i",{strict:true})),
+            await rejects(()=>q.locator("i").innerText()),await q.locator("i").count())
+        await other.close()
+        await ctx.close()
+        await page.bringToFront()
+        return values
+    }""")["result"]
+    assert values==[1,["B!"],"B!","A",0,"B!",1,1,1,"1","A",True,True,2,["A","B!"],"A","A",
+                    "alpha",True,True,2],values
+    print("Context strictness, explicit visibility, positions and nested locator defaults passed.")
+
+
 def check_scoped_locators(cli, tab):
     """Resolve each branch in its own parent and release only owned highlights."""
     result=cli("run-code", r"""async page=>{
@@ -5937,6 +5974,7 @@ def check_clients(cli,root,origin,config):
         check_web_assertions(peer)
         check_channel_assertions(peer)
         check_image_expectations(peer,root,"ch-shots")
+        check_locator_defaults(peer)
         check_selector_engines(peer,root)
         check_channel_inputs(peer,second["tab"],origin)
         check_channel_recordings(peer,root/"ch-recordings",second["tab"])
@@ -6027,6 +6065,7 @@ def check_clients(cli,root,origin,config):
                 check_web_assertions(peer)
                 check_channel_assertions(peer)
                 check_image_expectations(peer,root,"pw-shots")
+                check_locator_defaults(peer)
                 check_selector_engines(peer,root)
                 check_channel_inputs(peer,remote_page["tab"],origin,official=True)
                 check_channel_recordings(peer,root/"pw-recordings",remote_page["tab"])
@@ -6401,6 +6440,7 @@ def check(folder, binary, server, engine=None):
         check_credentials(cli, root, a["tab"])
         check_origin_storage(cli, a["tab"])
         check_page_storage(cli, a["tab"])
+        check_locator_defaults(cli)
         check_scoped_locators(cli, a["tab"])
         check_file_events(cli, root, a["tab"])
         check_download_stream(cli, root, a["tab"])

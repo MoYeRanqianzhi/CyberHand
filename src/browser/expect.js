@@ -394,7 +394,7 @@ function __chWebAssertions(actual,result,verify,negated,same,options,retryProbe)
         // Expando properties live in the page's own world. Evaluate
         // against the whole match set so disappearance is observable.
         const rows=await actual.evaluateAll((items,keys)=>{
-            if(items.length>1)throw new Error("Strict locator matched multiple elements")
+            if(items.length>1)throw new Error("strict mode violation: locator matched multiple elements")
             if(!items.length)return []
             let parent=items[0]
             const last=keys.pop()

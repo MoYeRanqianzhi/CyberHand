@@ -116,7 +116,7 @@ function __chHandles() {
                 toString:()=>row.element?"JSHandle@node":row.preview==null?"JSHandle@"+row.type:"JSHandle:"+row.preview
             })
             if(row.element){
-                selectors(obj,selector=>obj.locator(selector))
+                selectors(obj)
                 obj.contentFrame=()=>page._contentFrame(target)
                 obj.ownerFrame=async()=>{
                     alive()
@@ -161,33 +161,33 @@ function __chHandles() {
             if(opts.wait && opts.target)return
             return opts.remote||opts.wait?handle(result):decode(result)
         }
-        function selectors(owner,query){
-            owner.$=async selector=>handle(await query(selector).first()._run("handle-node",{optional:true}))
-            owner.$$=selector=>query(selector).elementHandles()
-            owner.$eval=async(selector,fn,arg,opts={})=>{
-                const target=query(selector)
-                return (opts.strict?target:target.first()).evaluate(fn,arg,opts)
-            }
-            owner.$$eval=(selector,fn,arg)=>query(selector).evaluateAll(fn,arg)
+        function selectors(owner){
+            // These are selector APIs, including when scoped to a
+            // retained ElementHandle. List methods must include hidden
+            // nodes even in a context that filters Locator results.
+            const query=(selector,mode)=>loc(owner.locator(selector)._steps,mode)
+            owner.$=async(selector,opts={})=>handle(await query(selector,"one")._run("handle-node",{...opts,optional:true}))
+            owner.$$=selector=>query(selector,"all").elementHandles()
+            owner.$eval=(selector,fn,arg,opts)=>query(selector,"one").evaluate(fn,arg,opts)
+            owner.$$eval=(selector,fn,arg)=>query(selector,"all").evaluateAll(fn,arg)
             owner.waitForSelector=async(selector,opts={})=>{
-                const target=query(selector)
-                const item=opts.strict?target:target.first()
+                const item=query(selector,"one")
                 await item.waitFor(opts)
                 return ["hidden","detached"].includes(opts.state)?null:item.elementHandle(opts)
             }
         }
-        selectors(page,s=>page.locator(s))
+        selectors(page)
         page._frameOwner=async child=>handle(await run("handle-frame-owner",{child}))
         page._chooserElement=async chooserId=>handle(await run("handle-chooser",{chooserId}))
         page.evaluateHandle=(fn,arg,options)=>evaluate(fn,arg,{remote:true},options)
         page.evaluate=(fn,arg,options)=>evaluate(fn,arg,{},options)
         page.waitForFunction=(fn,arg,opts)=>evaluate(fn,arg,{...opts,wait:true})
-        return (locator,target)=>{
+        return (locator,target,query)=>{
             locator.elementHandle=async opts=>handle(await locator._run("handle-node",opts))
             locator.elementHandles=async()=> (await locator._run("handle-nodes")).map(handle)
-            locator.evaluate=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target},opts)
+            locator.evaluate=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,_selectorQuery:query},opts)
             locator.evaluateHandle=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,remote:true},opts)
-            locator.evaluateAll=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,all:true},opts)
+            locator.evaluateAll=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,all:true,_selectorQuery:query},opts)
             locator.waitForFunction=(fn,arg,opts)=>evaluate(fn,arg,{...opts,target,wait:true},opts)
         }
     }

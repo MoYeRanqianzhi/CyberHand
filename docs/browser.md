@@ -869,6 +869,10 @@ await page.locator("#drop-zone").drop({files: note, data: {"text/plain": "备注
 
 要在页面更新后重新定位同一类控件，可用 `const save = await page.getByRef(ref).normalize()`。它会在当前文档中验证候选定位器，优先使用唯一的测试 ID、角色和可见名称，并保留进入子框架的步骤。用 `save.toString()` 查看定位代码，用 `await save.click()` 重新查找并操作。直接使用 `getByRef(ref)` 仍然只指向原节点。通过 Playwright 通道连接时也可用 `normalize()`、`pickLocator()` 和 `cancelPickLocator()`。对端返回的选择器作为数据解析。脚本设置的测试 ID 属性仅在当前运行生效。
 
+单元素定位器操作要求唯一匹配。`page.click("button")`、`page.$("button")` 等旧式字符串查询默认选首项。设置上下文选项 `strictSelectors: true` 后，多项匹配也会使这类操作报错，可给单次调用传 `{strict:false}`。
+
+上下文选项 `locateOnlyVisible: true` 会在定位器取下标前和返回结果前筛选可见元素。要选隐藏的文件输入框，可以明确使用 `page.locator("input[type=file]").filter({visible:false})`。旧式 `page.$$("input")` 仍会列出隐藏元素。两个选项也可以写进配置的 `browser.contextOptions`，或在 `browser open` 传 `--strict-selectors`、`--locate-only-visible`。
+
 用 `locator.visible()` 保留每次查询时可见的元素。等待自定义条件时，可传入同步或异步函数。下面的等待在按钮被网页替换后仍会查找新按钮。条件函数在页面内执行，额外数据通过第二个参数传入。
 
 ```js

@@ -68,7 +68,7 @@ function observe(steps,p,refs,query,decode,encode){
         }
         return result(next===expected.length && (subset || next===entries.length),entries)
     }
-    if(nodes.length>1)throw Error("Strict locator matched "+nodes.length+" elements")
+    if(nodes.length>1)throw Error("strict mode violation: locator matched "+nodes.length+" elements")
     if(!node){
         const row={missing:true}
         try{row.tree=snapshot(document.body)}catch{}

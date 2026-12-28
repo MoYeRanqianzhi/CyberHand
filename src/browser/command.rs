@@ -441,6 +441,8 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "webmcp"
                     | "allowFileNavigation"
                     | "chromiumSandbox"
+                    | "strictSelectors"
+                    | "locateOnlyVisible"
                     | "persistent"
                     | "headless"
                     | "fullPage"
