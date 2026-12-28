@@ -75,11 +75,7 @@ impl Directory {
             path
         };
         let handle = Self::directory(&path)?;
-        let folder = Arc::new(Self {
-            path,
-            handle,
-            temp,
-        });
+        let folder = Arc::new(Self { path, handle, temp });
         folder.check()?;
         Ok(folder)
     }
