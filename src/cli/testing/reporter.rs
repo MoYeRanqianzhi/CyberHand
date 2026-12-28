@@ -229,6 +229,14 @@ impl Reporters {
         let tests = out["tests"].as_array().unwrap();
         let mut config = options.config.clone();
         config["projects"] = out["projects"].clone();
+        config["filteredProjects"] = Value::Array(
+            out["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["name"].clone())
+                .collect(),
+        );
         config["workers"] = out["workers"].clone();
         for session in &mut self.0 {
             session

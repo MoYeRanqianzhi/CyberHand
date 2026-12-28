@@ -17,6 +17,7 @@ pub(crate) const SOURCE_BYTES: usize = 128 << 10;
 const CALLS: usize = 4096;
 pub(crate) const PENDING: usize = 64;
 const WORKFLOW: &str = include_str!("workflow.js");
+const FULL_CONFIG: &str = include_str!("cli/testing/config.js");
 const SUITE: &str = concat!(
     include_str!("cli/testing/suite.js"),
     "\n",
@@ -662,6 +663,10 @@ impl Script {
                 code.push_str(SUITE);
             }
         }
+        if testing {
+            code.push('\n');
+            code.push_str(FULL_CONFIG);
+        }
         if slots > 0 {
             // The helper is a hoisted declaration. Appending it leaves
             // every user line and column unchanged, including line one.
@@ -687,7 +692,7 @@ impl Script {
                         + 1
                         + PRELUDE.len()
                         + if testing {
-                            SUITE_PRELUDE.len() + SUITE.len() + 128
+                            SUITE_PRELUDE.len() + SUITE.len() + FULL_CONFIG.len() + 128
                         } else {
                             32
                         },

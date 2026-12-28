@@ -644,6 +644,7 @@ pub(super) async fn plan(
         .map(|rev| changed(&options.root, rev))
         .transpose()?;
     let filters = Filters::new(args, options)?;
+    let tags: Vec<String> = serde_json::from_value(options.config["tags"].clone())?;
     let mut plan = vec![];
     let mut cache = BTreeMap::<PathBuf, (Rc<source::Program>, Vec<Rc<Declaration>>)>::new();
     let required: BTreeSet<_> = options
@@ -679,8 +680,11 @@ pub(super) async fn plan(
                 let value = collect(&code, false, json!(options.environment))
                     .await
                     .with_context(|| format!("collecting {relative}"))?;
-                let declarations: Vec<Declaration> = serde_json::from_value(value)?;
-                for (n, d) in declarations.iter().enumerate() {
+                let mut declarations: Vec<Declaration> = serde_json::from_value(value)?;
+                // Add run tags before filtering and before caching this
+                // file for multiple projects and repetitions.
+                for (n, d) in declarations.iter_mut().enumerate() {
+                    d.tags.splice(..0, tags.iter().cloned());
                     ensure!(
                         d.id == n && !d.path.is_empty() && d.location["line"].is_number(),
                         "invalid test registration"

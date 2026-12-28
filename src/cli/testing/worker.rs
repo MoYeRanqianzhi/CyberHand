@@ -112,7 +112,6 @@ impl Worker<'_> {
         let options = self.run.options;
         let paths = Paths::new(options, &self.run.base, self.group, case, self.retry)?;
         let mut info = self.group.describe(case);
-        info["project"] = options.projects[self.group.project].settings.clone();
         info["config"] = options.config.clone();
         info["workerIndex"] = json!(self.index);
         info["parallelIndex"] = json!(self.slot);

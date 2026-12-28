@@ -617,7 +617,50 @@ impl Options {
         if !args.no_deps {
             dependencies(&mut projects)?
         }
-        config["projects"] = Value::Array(projects.iter().map(|p| p.settings.clone()).collect());
+        let tags = match config.get("tag") {
+            None => Vec::new(),
+            Some(Value::String(tag)) => vec![tag.clone()],
+            Some(value) => serde_json::from_value::<Vec<String>>(value.clone())
+                .context("expected tag to be a string or an array of strings")?,
+        };
+        ensure!(
+            tags.iter().all(|tag| tag.starts_with('@')),
+            "test tags must start with @"
+        );
+        config["tags"] = json!(tags);
+        config["argv"] = json!(args.argv);
+        config["version"] = json!(env!("CARGO_PKG_VERSION"));
+        config["shard"] =
+            json!(shard.map(|(current, total)| json!({"current":current,"total":total})));
+        config["fullyParallel"] = json!(args.fully_parallel || flag(&config, "fullyParallel")?);
+        if config["metadata"].is_null() {
+            config["metadata"] = json!({})
+        }
+        // Send names once. The interpreter binds them to the same
+        // FullProject objects, excluding implicit dependencies.
+        config["filteredProjects"] = json!(
+            projects
+                .iter()
+                .filter(|p| p.selected)
+                .map(|p| &p.name)
+                .collect::<Vec<_>>()
+        );
+        let mut resolved = Vec::new();
+        for project in &projects {
+            let mut row = project.settings.clone();
+            row["snapshotDir"] = json!(match row["snapshotDir"].as_str() {
+                Some(path) => root.join(relative(Path::new(path))?),
+                None => project.directory.clone(),
+            });
+            if row["metadata"].is_null() {
+                row["metadata"] = json!({})
+            }
+            if row["dependencies"].is_null() {
+                row["dependencies"] = json!([])
+            }
+            resolved.push(row);
+        }
+        config["projects"] = Value::Array(resolved);
         config["workers"] = json!(workers);
         config["rootDir"] = json!(root);
         config["configFile"] = json!(path);

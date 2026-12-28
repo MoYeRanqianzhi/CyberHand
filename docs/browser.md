@@ -660,6 +660,10 @@ ch merge-reports --reporter=html,json,junit blob-report
 
 可用 `["blob", {outputDir: "bundles"}]` 或 `outputFile` 指定位置。合并命令识别 Playwright 的 `report.jsonl` 和归档资源，用 `-c` 显式指定输出配置。合并时会给附件分配新文件名，不读取报告中的本机路径。重试失败、超时和全局钩子错误都会反映在汇总状态中。
 
+全局 `tag` 接受 `"@ci"` 或 `["@ci", "@windows"]`，标签必须以 `@` 开头。运行器依次收集全局、套件、用例的标签，同一层先取标题里的标签，再取显式 `tag`。标签保留顺序和重复项，可用于 `--grep`。`testInfo.tags` 包含全部标签，`testInfo.config.tags` 只含全局标签。
+
+`defineConfig(base, overrides)` 合并顶层 `use`、`expect`、`build` 和同名项目的 `use`，并依次加入各组 `webServer`。`config.filteredProjects` 包含直接选中的项目，隐式运行的依赖和清理项目仍在 `config.projects`。钩子、用例和报告器中的 `config.argv` 包含直接调用 `ch test` 的命令行，包括 `--` 后的参数。服务端代为执行的测试使用空数组。请勿在命令行传入密钥。
+
 自动收集用例时，默认读取各级 `.gitignore`。显式设置 `testDir` 后默认不应用忽略规则。可在全局配置或各项目中设置 `respectGitIgnore` 切换。
 
 默认收集 `*.spec.js`、`*.test.ts` 等 JS、TS 文件，也识别 `.mjs`、`.cjs`、`.mts` 和 `.cts`。可用 `文件名:行号`、`--grep-invert`、`--test-list` 和 `--project` 筛选。用 `--fully-parallel` 拆开独立用例，`--repeat-each 2` 重复运行，`--shard 1/3` 选择第一片。显式串行组保持顺序，失败时在新 Worker 中从组首重试。普通用例失败时只重试该用例。每个 Worker 拥有独立解释器和浏览器控制者。

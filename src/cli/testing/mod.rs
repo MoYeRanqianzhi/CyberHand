@@ -32,6 +32,9 @@ pub(super) struct Args {
     ui: ui::Flags,
     /// File patterns, optionally followed by :line or :line:column.
     filters: Vec<String>,
+    /// Custom arguments following -- are visible to tests in config.argv.
+    #[arg(last = true, value_name = "ARG")]
+    argv: Vec<String>,
     /// Test directory or JS, TS, JSON or JSONC configuration file.
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -206,7 +209,13 @@ async fn collect(code: &source::Program, config: bool, env: Value) -> Result<Val
 }
 
 impl Args {
-    pub async fn execute(self, home: PathBuf, out: &mut Value) -> Result<()> {
+    pub async fn execute(mut self, home: PathBuf, out: &mut Value) -> Result<()> {
+        // Only a direct test command carries the operator's invocation.
+        // A test launched inside an MCP server must never inherit that
+        // server's command line or its connection settings.
+        self.argv = std::env::args_os()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         *out = json!({});
         if self.ui.enabled() {
             *out = Box::pin(ui::serve(&self, home)).await?;

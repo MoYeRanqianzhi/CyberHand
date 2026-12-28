@@ -523,6 +523,53 @@ test('aliases',()=>expect([item,exact,circle]).toEqual([1,2,3]))
 
     # The same resource can be requested by several projects. A group
     # waiting for a resource must leave capacity for an unrelated one.
+    write("tagged/playwright.config.ts","""import {defineConfig} from '@playwright/test'
+export default defineConfig({
+    tag:['@run','@qa'],grep:/@run/i,globalSetup:'./prepare.js',
+    workers:1,expect:{timeout:1500},use:{locale:'en-US'},
+    reporter:[['./report.js',{outputFile:'report.txt'}],['json',{outputFile:'result.json'}]],
+    projects:[{name:'seed',default:false},{name:'main',dependencies:['seed'],use:{colorScheme:'dark'}}]
+},{
+    expect:{toHaveScreenshot:{threshold:0.1}},
+    projects:[{name:'main',use:{timezoneId:'UTC'}},{name:'spare',default:false}]
+})""")
+    write("tagged/prepare.js","""export default config=>{
+        if(config.filteredProjects.length!==1 || config.filteredProjects[0]!==config.projects[1])
+            throw Error("unexpected direct projects")
+        if(config.expect.timeout!==1500 || config.expect.toHaveScreenshot.threshold!==0.1)
+            throw Error("missing inherited defaults")
+    }""")
+    write("tagged/report.js","""export default class {
+        onBegin(c,s){
+            if(c.filteredProjects[0]!==c.projects[1])throw Error("project identity changed")
+            console.log(c.tags.join(),s.allTests().map(t=>t.tags.join()).join(" "))
+        }
+    }""")
+    write("tagged/test.spec.ts","""import {test,expect} from '@playwright/test'
+test.describe('group @suite',{tag:['@extra','@qa']},()=>{
+    test('verify @title',{tag:'@case'},({},info)=>{
+        const c=info.config
+        expect(c.argv.slice(-2)).toEqual(['--','--run-suffix=trial'])
+        expect(c.tags).toEqual(['@run','@qa'])
+        expect(c.grep.test('@RUN')).toBe(true)
+        expect(info.tags).toEqual(['@run','@qa','@suite','@extra','@qa','@title','@case'])
+        expect(c.projects.find(p=>p.name===info.project.name)===info.project).toBe(true)
+        expect(c.filteredProjects.map(p=>p.name)).toEqual(['main'])
+        const use=c.filteredProjects[0].use
+        expect([use.locale,use.colorScheme,use.timezoneId]).toEqual(['en-US','dark','UTC'])
+    })
+})""")
+    tagged=run("tagged","--project=main","--grep=@run","--","--run-suffix=trial")
+    assert tagged["expected"]==2,tagged
+    tag_list=["@run","@qa","@suite","@extra","@qa","@title","@case"]
+    row=(root/"tagged/report.txt").read_text().strip()
+    assert row=="@run,@qa "+" ".join([",".join(tag_list)]*2),row
+    doc=(root/"tagged/result.json").read_text()
+    assert "--run-suffix" not in doc and json.loads(doc)["config"]["tags"]==tag_list[:2]
+    write("bad-tag/playwright.config.ts","export default {tag:'wrong'}")
+    assert "start with @" in run("bad-tag","--list",fail=True)["error"]
+    print("Run tags, combined configs, selected project identity and custom test arguments passed.")
+
     write("locks/playwright.config.js","""export default {workers:4,fullyParallel:true,
         projects:[{name:'one'},{name:'two'}]}""")
     write("locks/test.spec.js","""import {test,expect} from '@playwright/test'

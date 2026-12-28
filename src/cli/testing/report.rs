@@ -417,7 +417,7 @@ pub(super) fn timestamp(millis: &Value) -> Result<String> {
 // identity fields, never launch arguments, request headers or login data.
 pub(super) fn public_config(options: &Options) -> Value {
     let config = &options.config;
-    json!({"rootDir":options.root,"configFile":config["configFile"],"workers":options.workers,
+    json!({"rootDir":options.root,"configFile":config["configFile"],"workers":options.workers,"tags":config["tags"],
         "version":env!("CARGO_PKG_VERSION"),"metadata":config["metadata"].as_object().cloned().unwrap_or_default(),
         "failOnFlakyTests":options.fail_flaky,"forbidOnly":options.forbid_only,"maxFailures":options.max_failures,
         "globalTimeout":options.global_timeout,"quiet":options.quiet,"shard":options.shard.map(|(n,total)|json!({"current":n,"total":total})),

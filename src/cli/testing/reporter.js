@@ -156,7 +156,7 @@ async function __chReport(Reporter){
         const test=cases.get(msg.id)
         switch(msg.event){
             case "configure":
-                config=msg.config
+                config=__chFullConfig(msg.config)
                 cases.clear()
                 modes.clear()
                 root=suite(undefined,"root","")

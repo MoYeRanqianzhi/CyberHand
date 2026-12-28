@@ -155,7 +155,7 @@ function __chSuite(api,browserDefaults) {
         for(const entry of [...item.groups,item]){
             if(entry.kind==="only")row.only=true
             if(["skip","fixme"].includes(entry.kind))row.skip=entry.kind
-            row.tags.push(...list(entry.details.tag))
+            row.tags.push(...(entry.title.match(/(?:^|\s)@\S+/g)??[]).map(s=>s.trim()),...list(entry.details.tag))
             row.annotations.push(...list(entry.details.annotation))
             if(entry.mode!==undefined){row.mode=entry.mode;row.suite=entry.id??0}
             if(entry.retries!==undefined)row.retries=portable(entry.retries)
@@ -163,11 +163,12 @@ function __chSuite(api,browserDefaults) {
             for(const m of entry.modifiers??[])if(m.condition===true && ["skip","fixme"].includes(m.name))row.skip=m.name
         }
         for(const tag of row.tags)if(typeof tag!=="string"||!tag.startsWith("@"))throw new Error("Test tags must start with @")
-        for(const title of item.path)row.tags.push(...(title.match(/(?:^|\s)@\S+/g)??[]).map(s=>s.trim()))
         return row
     }
     function makeInfo(item,options){
-        const info={...options,fn:item.fn,status:"passed",expectedStatus:options.expectedStatus??"passed",errors:[],steps:[],attachments:[],
+        const config=__chFullConfig(options.config)
+        const project=config.projects.find(p=>p.name===options.project)
+        const info={...options,project,fn:item.fn,status:"passed",expectedStatus:options.expectedStatus??"passed",errors:[],steps:[],attachments:[],
             snapshotSuffix:"",duration:0}
         const start=Date.now()
         info.setTimeout=ms=>{
@@ -298,10 +299,23 @@ function __chSuite(api,browserDefaults) {
     // Configuration and nested describe options share one encoding.
     const portable=value=>JSON.parse(JSON.stringify(value,(_,v)=>v instanceof RegExp?{$regex:v.source,flags:v.flags}:v))
     function defineConfig(...parts){
-        const result={}
+        let result=parts.shift()??{}
         for(const part of parts){
-            const use={...result.use,...part.use}
-            Object.assign(result,part,{use})
+            // Later settings replace the same key. Named projects
+            // retain their original order and their inherited fixtures.
+            const merged={...result,...part,use:{...result.use,...part.use},
+                expect:{...result.expect,...part.expect},build:{...result.build,...part.build}}
+            if(result.webServer || part.webServer)
+                merged.webServer=[...list(result.webServer),...list(part.webServer)]
+            if(result.projects && part.projects){
+                const projects=new Map(result.projects.map(row=>[row.name,row]))
+                for(const row of part.projects){
+                    const base=projects.get(row.name)
+                    projects.set(row.name,base?{...base,...row,use:{...base.use,...row.use}}:row)
+                }
+                merged.projects=Array.from(projects.values())
+            }
+            result=merged
         }
         return portable(result)
     }

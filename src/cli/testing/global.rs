@@ -19,7 +19,7 @@ use tokio::time::Instant;
 const INVOKE: &str = r#"
 const hook=__chModule0.default
 if(typeof hook!=="function")throw Error("expected a default hook function")
-const cleanup=await hook(args.config)
+const cleanup=await hook(__chFullConfig(args.config))
 if(args.setup){
     const values={}
     for(const [key,value] of Object.entries(process.env))values[key]=String(value)
