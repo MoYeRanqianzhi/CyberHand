@@ -206,12 +206,21 @@ pub(super) fn fields(
     Ok(())
 }
 
+// HTML multipart parameters escape line breaks and quotes inside the
+// quoted value. Normalize isolated CR and LF first so none can start a
+// second header. A backslash is ordinary data in this encoding.
 fn quote(field: &str) -> Result<String> {
     ensure!(
-        !field.chars().any(char::is_control),
+        !field
+            .chars()
+            .any(|c| c.is_control() && c != '\r' && c != '\n'),
         "invalid multipart field"
     );
-    Ok(field.replace('\\', "\\\\").replace('"', "\\\""))
+    Ok(field
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "%0D%0A")
+        .replace('"', "%22"))
 }
 
 pub(super) fn payload(options: &Value, headers: &mut HeaderMap) -> Result<Bytes> {
@@ -315,20 +324,75 @@ pub(super) fn payload(options: &Value, headers: &mut HeaderMap) -> Result<Bytes>
     Ok(bytes.into())
 }
 
-fn decode(input: Vec<u8>, encoding: &str) -> Result<Vec<u8>> {
-    if input.is_empty() {
+// Apply content codings in reverse order, checking every intermediate
+// expansion. Keep decode work off the browser reader even for tiny input
+// that expands to many MiB. The permit survives cancellation of a worker.
+async fn decode(input: Vec<u8>, encoding: String) -> Result<Vec<u8>> {
+    if input.is_empty() || encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
         return Ok(input);
     }
-    let decoder: Box<dyn Read + '_> = match encoding.trim().to_ascii_lowercase().as_str() {
-        "" | "identity" => return Ok(input),
-        "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(&input[..])),
-        "deflate" => Box::new(flate2::read::ZlibDecoder::new(&input[..])),
-        _ => bail!("unsupported response content encoding"),
-    };
-    let mut out = Vec::new();
-    decoder.take(MAX_BODY as u64 + 1).read_to_end(&mut out)?;
-    ensure!(out.len() <= MAX_BODY, "decoded API response too large");
-    Ok(out)
+    static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = DECODERS.acquire().await?;
+    tokio::task::spawn_blocking(move || {
+        let _guard = permit;
+        let mut data = input;
+        for (i, name) in encoding.rsplit(',').enumerate() {
+            ensure!(i < 4, "too many response content encodings");
+            let name = name.trim().to_ascii_lowercase();
+            let bytes = data.as_slice();
+            let decoder: Box<dyn Read + '_> = match name.as_str() {
+                "" | "identity" => continue,
+                "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(bytes)),
+                "deflate" => Box::new(flate2::read::ZlibDecoder::new(bytes)),
+                "br" => {
+                    use brotli_decompressor::{BrotliDecoderParameter, Decompressor};
+                    let mut br = Decompressor::new(bytes, 16 << 10);
+                    // HTTP Brotli uses the standard 24-bit window limit.
+                    ensure!(
+                        br.set_parameter(
+                            BrotliDecoderParameter::BROTLI_DECODER_PARAM_LARGE_WINDOW,
+                            0
+                        ),
+                        "cannot limit Brotli window"
+                    );
+                    Box::new(br)
+                }
+                _ => bail!("unsupported response content encoding"),
+            };
+            let mut out = Vec::new();
+            decoder
+                .take(MAX_BODY as u64 + 1)
+                .read_to_end(&mut out)
+                .with_context(|| format!("failed to decompress '{name}' encoding"))?;
+            ensure!(out.len() <= MAX_BODY, "decoded API response too large");
+            data = out;
+        }
+        Ok(data)
+    })
+    .await?
+}
+
+// Hyper can surface a reset before headers as an incomplete message
+// or while a chunked body is arriving as an unexpected EOF. Only retry
+// interrupted transport, never an invalid coding or an HTTP status.
+async fn retry(error: &anyhow::Error, attempts: &mut u64, limit: u64) -> bool {
+    if *attempts >= limit
+        || !error.chain().any(|e| {
+            e.downcast_ref::<std::io::Error>().is_some_and(|v| {
+                matches!(
+                    v.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+                )
+            }) || e
+                .downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_incomplete_message)
+        })
+    {
+        return false;
+    }
+    *attempts += 1;
+    tokio::time::sleep(Duration::from_millis(50 << (*attempts).min(5))).await;
+    true
 }
 
 // Both transports validate the same HTTP method and encode query
@@ -521,7 +585,7 @@ impl ApiRequestContext {
         headers.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
         headers.insert(
             header::ACCEPT_ENCODING,
-            HeaderValue::from_static("gzip, deflate"),
+            HeaderValue::from_static("gzip,deflate,br"),
         );
         let mut spellings = headers::Spellings::new();
         fields(
@@ -539,7 +603,7 @@ impl ApiRequestContext {
         let mut hops = 0;
         let mut attempts = 0;
         let mut fetch_log = Vec::new();
-        loop {
+        'request: loop {
             let mut request = Request::builder()
                 .method(method.clone())
                 .uri(url.as_str())
@@ -593,14 +657,7 @@ impl ApiRequestContext {
                 Err(error) => {
                     exchange.record(None, Some(&error.to_string()));
                     let err = anyhow::Error::new(error);
-                    if attempts < retries
-                        && err.chain().any(|e| {
-                            e.downcast_ref::<std::io::Error>()
-                                .is_some_and(|v| v.kind() == std::io::ErrorKind::ConnectionReset)
-                        })
-                    {
-                        attempts += 1;
-                        tokio::time::sleep(Duration::from_millis(50 << attempts.min(5))).await;
+                    if retry(&err, &mut attempts, retries).await {
                         continue;
                     }
                     return Err(err.context("HTTP request failed"));
@@ -681,15 +738,26 @@ impl ApiRequestContext {
                 continue;
             }
             let encoding = fields
-                .get(header::CONTENT_ENCODING)
+                .get_all(header::CONTENT_ENCODING)
+                .iter()
                 .map(|v| v.to_str())
-                .transpose()?
-                .unwrap_or_default()
-                .to_owned();
+                .collect::<Result<Vec<_>, _>>()?
+                .join(",");
             let mut stream = response.into_body();
             let mut raw = Vec::new();
             while let Some(chunk) = stream.frame().await {
-                if let Ok(data) = chunk?.into_data() {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        exchange.record(None, Some(&error.to_string()));
+                        let err = anyhow::Error::new(error);
+                        if retry(&err, &mut attempts, retries).await {
+                            continue 'request;
+                        }
+                        return Err(err.context("HTTP response interrupted"));
+                    }
+                };
+                if let Ok(data) = chunk.into_data() {
                     ensure!(
                         raw.len() + data.len() <= MAX_BODY,
                         "API response exceeds 16 MiB"
@@ -698,7 +766,13 @@ impl ApiRequestContext {
                 }
             }
             let encoded = raw.len();
-            let body = decode(raw, &encoding)?;
+            let body = match decode(raw, encoding).await {
+                Ok(body) => body,
+                Err(error) => {
+                    exchange.record(None, Some(&error.to_string()));
+                    return Err(error);
+                }
+            };
             exchange.record(Some((&body, encoded)), None);
             ensure!(
                 opt("failOnStatusCode") != true || (200..400).contains(&status.as_u16()),

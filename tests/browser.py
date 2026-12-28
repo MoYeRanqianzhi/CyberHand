@@ -144,11 +144,14 @@ class Page(BaseHTTPRequestHandler):
             self.send_header("Location",f"http://localhost:{self.server.server_port}/headers")
             self.end_headers()
             return
-        if self.path == "/compressed":
+        if self.path in ("/compressed", "/brotli"):
             self.send_response(200)
-            self.send_header("Content-Encoding","gzip")
+            brotli = self.path == "/brotli"
+            self.send_header("Content-Encoding", "br" if brotli else "gzip")
             self.end_headers()
-            self.wfile.write(gzip.compress(b"decoded"))
+            # A fixed encoding of "decoded" keeps the fixture independent
+            # of an installed Brotli encoder.
+            self.wfile.write(bytes.fromhex("0b03806465636f64656403") if brotli else gzip.compress(b"decoded"))
             return
         if self.path == "/idle-delay":
             # No headers for longer than the entire quiet interval.
@@ -6207,6 +6210,7 @@ def check(folder, binary, server, engine=None):
             const copied=await clone.cookies(args.origin)
             const bytes=await (await api.get("/bytes")).body()
             const zipped=await (await api.get("/compressed")).text()
+            if(await (await api.get("/brotli")).text()!==zipped)throw Error("Brotli response mismatch")
             await login.dispose()
             let disposed=false,failed=false,timeout=false
             try{await login.text()}catch{disposed=true}
