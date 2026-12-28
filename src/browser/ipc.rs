@@ -53,7 +53,10 @@ async fn connect(home: &Path, p: &Value) -> Result<Option<Box<dyn Channel>>> {
             return Ok(None);
         }
         ensure!(
-            matches!(p["action"].as_str(), Some("open" | "attach" | "api-new")),
+            matches!(
+                p["action"].as_str(),
+                Some("open" | "attach" | "launch-server" | "api-new")
+            ),
             "no running browser session. Use browser open first"
         );
         let mut status = crate::cli::resident::launch(home, true)?;
@@ -123,6 +126,7 @@ pub(crate) struct ScriptClient {
     owner: Controller,
     root: Option<PathBuf>,
     pipe: Option<Box<dyn Channel>>,
+    published: bool,
     pub session: Option<String>,
     pub browser_id: Option<String>,
 }
@@ -133,6 +137,7 @@ impl ScriptClient {
             owner,
             root: super::workspace(root)?,
             pipe: None,
+            published: false,
             session: p["session"].as_str().map(String::from),
             browser_id: p["browserId"].as_str().map(String::from),
         })
@@ -179,6 +184,7 @@ impl ScriptClient {
         // also asked for a file. Plain tool calls keep artifact receipts.
         let bytes = super::command::return_contents(&p);
         let mut row = request(pipe, p, Access::Tool, &self.owner, self.root.as_deref()).await?;
+        self.published |= matches!(action.as_str(), "launch-server" | "bind");
         if !bytes
             && matches!(
                 action.as_str(),
@@ -198,6 +204,31 @@ impl ScriptClient {
             "browser result too large. Narrow the query or save through a browser tool"
         );
         Ok(row)
+    }
+
+    // A returned endpoint must already be unusable when its script
+    // finishes. EOF still performs the same cleanup on interruption,
+    // but normal completion can wait for an explicit acknowledgement.
+    pub async fn finish(&mut self, result: Result<Value>) -> Result<Value> {
+        if !self.published {
+            return result;
+        }
+        let Some(mut pipe) = self.pipe.take() else {
+            return result;
+        };
+        let release = timeout(Duration::from_secs(20), async {
+            send(&mut pipe, &json!({"finish":true}), REQUEST).await?;
+            let receipt = receive(&mut pipe, RESPONSE).await?;
+            ensure!(
+                receipt["released"] == true,
+                "browser cleanup did not complete"
+            );
+            Ok(())
+        })
+        .await;
+        let value = result?;
+        release.context("timed out closing browser servers")??;
+        Ok(value)
     }
 }
 
@@ -290,11 +321,24 @@ async fn exchange(
                 return Ok(());
             }
             envelope = receive(&mut pipe, REQUEST).await?;
+            if envelope["finish"]==true {
+                return Ok(());
+            }
         }
     }
     .await;
-    for (name, run) in scripts {
-        pool.release_run(&owner, &name, Some(run)).await;
+    futures_util::future::join_all(
+        scripts
+            .iter()
+            .map(|(name, run)| pool.release_run(&owner, name, Some(*run))),
+    )
+    .await;
+    if access == Access::Tool && result.is_ok() && envelope["finish"] == true {
+        timeout(
+            Duration::from_secs(3),
+            send(&mut pipe, &json!({"released":true}), RESPONSE),
+        )
+        .await??;
     }
     result
 }

@@ -16,7 +16,11 @@ use super::{Browser, Launch};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 use uuid::Uuid;
 
@@ -75,6 +79,7 @@ pub(super) struct Listener {
     options: ServerOptions,
     stop: watch::Sender<()>,
     published: watch::Sender<HashSet<String>>,
+    activity: Activity,
     task: JoinHandle<Result<()>>,
 }
 
@@ -87,6 +92,27 @@ impl Listener {
 }
 
 type Published = watch::Receiver<HashSet<String>>;
+
+// An embedding host may reap idle sessions on its own timer. Connections
+// keep a session alive without sending synthetic commands or heartbeats.
+#[derive(Clone)]
+struct Activity(Arc<Mutex<(usize, Instant)>>);
+
+struct Visit(Activity);
+impl Activity {
+    fn enter(self) -> Visit {
+        self.0.lock().unwrap().0 += 1;
+        Visit(self)
+    }
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        let mut state = self.0.0.lock().unwrap();
+        state.0 -= 1;
+        state.1 = Instant::now();
+    }
+}
 
 impl Browser {
     /// Return only an owned child ID. Attached user browsers have none.
@@ -135,6 +161,14 @@ impl Browser {
     pub fn is_bound(&self) -> bool {
         self.server_info().is_some()
     }
+
+    /// Report current clients and the start of the last idle period.
+    /// The timestamp is current while at least one client is connected.
+    pub fn server_activity(&self) -> Option<(usize, Instant)> {
+        let listener = self.server.as_ref()?;
+        let (count, last) = *listener.activity.0.lock().unwrap();
+        Some((count, if count == 0 { last } else { Instant::now() }))
+    }
     async fn listen(
         &mut self,
         title: String,
@@ -166,12 +200,14 @@ impl Browser {
         }
         let (stop, shutdown) = watch::channel(());
         let (published, visible) = watch::channel(template.contexts.values().cloned().collect());
-        let task = tokio::spawn(socket.serve(template, shutdown, visible));
+        let activity = Activity(Arc::new(Mutex::new((0, Instant::now()))));
+        let task = tokio::spawn(socket.serve(template, shutdown, visible, activity.clone()));
         self.server = Some(Listener {
             title,
             options,
             stop,
             published,
+            activity,
             task,
         });
         Ok(endpoint)

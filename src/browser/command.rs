@@ -36,6 +36,8 @@ pub(crate) const HELP: &str = r##"Examples
   ch browser call '{"action":"snapshot","interactive":true}'
 
 Session      open [URL]  attach  list [--all]  info  get-config  close  detach  close-all
+Server       launch-server [--port=0]  server-status  server-close  server-kill
+             bind TITLE [--isolated] [--port=0]  unbind  (keep endpoints private)
 Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  show --kill
              --headed  --persistent  --profile=DIR  --config=FILE  --idle-timeout=MS
              --is-local  --no-defaults  --artifacts-dir=DIR  --downloads-path=DIR  --traces-dir=DIR
@@ -256,7 +258,7 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
         }
         "params" | "stateJson" | "headers" | "modifiers" | "arg" | "fields" | "init"
         | "credentials" | "permissions" | "clip" | "mask" | "margin" | "position" | "viewport"
-        | "screen" | "geolocation" | "options" => {
+        | "screen" | "geolocation" | "options" | "metadata" => {
             serde_json::from_str(raw).with_context(|| format!("{key} expects JSON"))?
         }
         _ => json!(raw),
@@ -266,6 +268,7 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
 fn positionals(action: &str) -> &'static [&'static str] {
     match action {
         "open" | "goto" | "tab-new" | "wait-for-url" => &["url"],
+        "bind" => &["title"],
         "devices" => &["name"],
         "coverage-start" => &["kind"],
         "credentials-create" | "credentials-get" => &["rpId"],
@@ -992,7 +995,7 @@ impl Args {
             loop {
                 match program.next().await {
                     crate::script::Event::Done(result) => {
-                        info["result"] = result?;
+                        info["result"] = client.finish(result).await?;
                         info["calls"] = json!(calls);
                         break info;
                     }

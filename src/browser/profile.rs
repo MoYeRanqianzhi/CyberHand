@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 pub(super) struct Profile {
     pub launch: Launch,
     pub connection: super::connection::Connection,
+    pub allow_binding: bool,
     pub no_defaults: bool,
     pub is_local: Option<bool>,
     pub slow_mo: std::time::Duration,
@@ -420,6 +421,13 @@ impl Profile {
             .unwrap_or_default();
         let profile = Self {
             launch,
+            // An inline parameter or nested context option cannot grant
+            // a tool the right to share a profile with another client.
+            allow_binding: defaults
+                .get("allowBrowserBinding")
+                .map(|v| v.as_bool().context("allowBrowserBinding must be boolean"))
+                .transpose()?
+                .unwrap_or(false),
             no_defaults: p["action"] == "attach" && find("noDefaults") == Some(&Value::Bool(true)),
             is_local: find("isLocal")
                 .or_else(|| defaults["browser"].get("isLocal"))

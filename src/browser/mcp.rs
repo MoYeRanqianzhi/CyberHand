@@ -55,6 +55,36 @@ const TOOLS: &[Spec] = &[
     ),
     ("sessions", "List this conversation's browsers", "", ""),
     (
+        "launch_server",
+        "Launch a local Playwright endpoint for private client contexts. Keep the returned address private and close it with browser_server_close.",
+        "",
+        "browser preset headed",
+    ),
+    (
+        "bind",
+        "Publish new isolated contexts or, with an authorized preset, share existing pages. The endpoint grants control. Keep it private.",
+        "title",
+        "isolated",
+    ),
+    (
+        "unbind",
+        "Disconnect clients without closing the host browser",
+        "",
+        "",
+    ),
+    (
+        "server_status",
+        "Check whether a browser has an active endpoint without disclosing its address",
+        "",
+        "",
+    ),
+    (
+        "server_close",
+        "Close a launched browser server and disconnect clients",
+        "",
+        "",
+    ),
+    (
         "devices",
         "List device names or read one device's settings without launching a browser",
         "",
@@ -545,6 +575,7 @@ fn property(key: &str) -> Value {
         "all"
         | "noDefaults"
         | "mobile"
+        | "isolated"
         | "contextWide"
         | "clear"
         | "static"
@@ -607,7 +638,7 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
                     ("route_from_har","notFound")=>json!({"type":"string","enum":["abort","fallback"]}),
                     ("har_start"|"har_save","mode")=>json!({"type":"string","enum":["full","minimal"]}),
                     ("har_start"|"har_save"|"har_stop","content")=>json!({"type":"string","enum":["embed","attach","omit"]}),
-                    ("open","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]}),
+                    ("open"|"launch_server","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]}),
                     ("attach","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge"]}),
                     ("credentials", "operation") => json!({"type":"string","enum":["install","create","get","delete"]}),
                     ("clock", "operation") => json!({"type":"string","enum":["install","pauseAt","resume","setFixedTime","setSystemTime","runFor","fastForward","status","reset"]}),
@@ -627,7 +658,7 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
 pub(crate) fn catalog() -> Vec<Value> {
     TOOLS.iter().map(|spec|{
         let name=spec.0;
-        let read=matches!(name,"snapshot"|"find"|"get_config"|"route_list"|"sessions"|"devices"|"debug_status"|"webmcp_list"|"generate_locator"|"annotate")||name.starts_with("verify_");
+        let read=matches!(name,"snapshot"|"find"|"get_config"|"route_list"|"sessions"|"devices"|"debug_status"|"server_status"|"webmcp_list"|"generate_locator"|"annotate")||name.starts_with("verify_");
         json!({"name":format!("browser_{name}"),"description":spec.1,
             "inputSchema":{"type":"object","additionalProperties":false,"properties":properties(spec),"required":spec.2.split_whitespace().collect::<Vec<_>>()},
             "annotations":{"readOnlyHint":read&&!spec.3.contains("filename"),"openWorldHint":true}})
@@ -1020,12 +1051,17 @@ impl Gateway {
             self.root.is_some() || !agent::browser::needs_files(&p),
             "browser file access requires --browser-root"
         );
-        if action == "open" {
+        if action == "open" || action == "launch-server" {
             self.defaults(&mut p);
         }
         if !matches!(
             action.as_str(),
             "open"
+                | "launch-server"
+                | "bind"
+                | "unbind"
+                | "server-status"
+                | "server-close"
                 | "list"
                 | "devices"
                 | "attach"

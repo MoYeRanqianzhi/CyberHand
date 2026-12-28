@@ -25,6 +25,7 @@ pub(crate) mod mcp;
 mod profile;
 mod request;
 mod review;
+mod server;
 
 pub(crate) fn workspace(root: Option<std::path::PathBuf>) -> Result<Option<std::path::PathBuf>> {
     let root = root.map(std::fs::canonicalize).transpose()?;
@@ -107,6 +108,7 @@ pub(crate) enum Access {
 }
 
 struct Instance {
+    binding: Option<server::Binding>,
     control: Option<review::Control>,
     debugger: debug::Debugger,
     registration: Option<host::Registration>,
@@ -153,12 +155,17 @@ impl Instance {
     fn describe(&self, name: &str) -> Value {
         json!({"session":name,"browserId":self.browser.id(),"product":self.browser.product(),
             "controller":self.label,"attached":self.attached,"extension":self.browser.extension(),
-            "persistent":self.profile.launch.profile.is_some(),"configuration":self.profile.name,
+            "persistent":self.profile.launch.profile.is_some(),"configuration":self.profile.name,"bound":self.browser.is_bound(),
             "tabs":self.browser.tabs().len(),"selected":self.browser.selected(),"debug":self.debugger.status()})
     }
     fn expires(&self) -> Option<Instant> {
-        (self.profile.idle_timeout != 0)
-            .then(|| self.last + Duration::from_millis(self.profile.idle_timeout))
+        (self.profile.idle_timeout != 0).then(|| {
+            let last = self
+                .browser
+                .server_activity()
+                .map_or(self.last, |(_, t)| self.last.max(t.into()));
+            last + Duration::from_millis(self.profile.idle_timeout)
+        })
     }
 }
 
@@ -199,9 +206,19 @@ impl Pool {
             .borrow()
             .get(&(owner.key.clone(), name.to_owned()))
             .cloned();
-        if let Some(slot) = slot
-            && let Some(instance) = slot.lock().await.as_mut()
-        {
+        if let Some(slot) = slot {
+            let mut state = slot.lock().await;
+            let Some(instance) = state.as_mut() else {
+                return;
+            };
+            if let Some(binding) = instance.binding.as_ref().filter(|b| b.expires_with(run)) {
+                if binding.dedicated {
+                    let server = state.take().unwrap();
+                    let _ = Box::pin(server.browser.close()).await;
+                    return;
+                }
+                let _ = instance.stop_binding().await;
+            }
             instance.scripts.release(&instance.browser, run);
             instance.debugger.release(run);
             if !instance.human_control() {
@@ -409,10 +426,11 @@ impl Pool {
             self.close(owner).await?;
             return Ok(json!({"closed":true}));
         }
-        let opening = matches!(action.as_str(), "open" | "attach");
+        let dedicated = action == "launch-server";
+        let opening = dedicated || matches!(action.as_str(), "open" | "attach");
         ensure!(
             !opening || p.get("browserId").is_none(),
-            "open and attach create a new browser ID"
+            "opening a browser creates a new browser ID"
         );
         let key = (owner.key.clone(), name.clone());
         let slot = {
@@ -441,7 +459,7 @@ impl Pool {
             let profile = profile::Profile::parse(home, owner, &name, &p, access)?;
             // The browser's native profile lock is authoritative, including
             // when another controller runs in a different OS process.
-            if action == "open"
+            if action != "attach"
                 && let Some(path) = profile.launch.profile.as_ref()
             {
                 for ((_, other), entry) in self.0.borrow().iter() {
@@ -460,24 +478,48 @@ impl Pool {
                 Box::pin(Browser::launch(profile.launch.clone())).await?
             };
             browser.set_slow_mo(profile.slow_mo);
-            let initial=async {
+            let initial = async {
+                if dedicated {
+                    ensure!(
+                        p.get("url").is_none(),
+                        "navigate after connecting to the isolated server"
+                    );
+                    return Box::pin(server::Binding::publish(
+                        &mut browser,
+                        &profile,
+                        access,
+                        &p,
+                        true,
+                    ))
+                    .await
+                    .map(Some);
+                }
                 if !profile.no_defaults && !browser.selected().is_empty() {
-                    profile.configure(&mut browser,None,true).await?;
+                    profile.configure(&mut browser, None, true).await?;
                     profile.seed(&mut browser).await?;
                 }
                 if p.get("url").is_some() {
                     profile.resolve_url(&mut p)?;
-                    Box::pin(browser.execute(json!({"action":"goto","url":p["url"],"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))).await?;
+                    Box::pin(browser.execute(json!({
+                        "action":"goto", "url":p["url"],
+                        "waitUntil":p["waitUntil"], "timeout":p["timeout"]
+                    })))
+                    .await?;
                 }
-                Ok::<_,anyhow::Error>(())
-            }.await;
-            if let Err(error) = initial {
-                let _ = browser.close().await;
-                return Err(error);
+                Ok(None)
             }
+            .await;
+            let binding = match initial {
+                Ok(binding) => binding,
+                Err(error) => {
+                    let _ = browser.close().await;
+                    return Err(error);
+                }
+            };
             let debugger = debug::Debugger::default();
             let browser_has_page = !browser.selected().is_empty();
             *state = Some(Instance {
+                binding,
                 control: None,
                 scripts: Default::default(),
                 registration: self.1.as_ref().map(|directory| {
@@ -507,6 +549,10 @@ impl Pool {
             });
             let entry = state.as_ref().unwrap();
             let mut row = entry.describe(&name);
+            if let Some(binding) = &entry.binding {
+                row["result"] = binding.receipt(&entry.browser);
+                return Ok(row);
+            }
             if entry
                 .browser
                 .recorded_video(entry.browser.selected())
@@ -546,10 +592,65 @@ impl Pool {
         ensure!(
             matches!(
                 action.as_str(),
-                "info" | "tab-list" | "debug-status" | "close" | "detach"
+                "info"
+                    | "tab-list"
+                    | "debug-status"
+                    | "close"
+                    | "detach"
+                    | "server-status"
+                    | "unbind"
             ) || !entry.human_control(),
             "browser is under human control. Release it in the dashboard before continuing"
         );
+        if matches!(
+            action.as_str(),
+            "bind" | "unbind" | "server-status" | "server-close" | "server-kill"
+        ) {
+            entry.last = Instant::now();
+            let id = entry.browser.id().to_owned();
+            let label = entry.label.clone();
+            let result = match action.as_str() {
+                "bind" => {
+                    ensure!(entry.binding.is_none(), "browser already has a server");
+                    let binding = Box::pin(server::Binding::publish(
+                        &mut entry.browser,
+                        &entry.profile,
+                        access,
+                        &p,
+                        false,
+                    ))
+                    .await?;
+                    let receipt = binding.receipt(&entry.browser);
+                    entry.binding = Some(binding);
+                    receipt
+                }
+                "server-status" => {
+                    json!({"bound":entry.browser.is_bound(),"dedicated":entry.binding.as_ref().is_some_and(|b|b.dedicated),
+                        "clients":entry.browser.server_activity().map_or(0,|(n,_)|n)})
+                }
+                "unbind" => {
+                    if let Some(binding) = &entry.binding {
+                        binding.check(access, &p)?;
+                        ensure!(!binding.dedicated, "use server-close for a launched server");
+                    }
+                    entry.stop_binding().await?;
+                    json!({"bound":false})
+                }
+                _ => {
+                    let binding = entry.binding.as_ref().context("no active browser server")?;
+                    binding.check(access, &p)?;
+                    ensure!(binding.dedicated, "use unbind to disconnect shared clients");
+                    let server = state.take().unwrap();
+                    if action == "server-kill" {
+                        Box::pin(server.browser.kill_owned()).await?;
+                    } else {
+                        Box::pin(server.browser.close()).await?;
+                    }
+                    json!({"closed":true})
+                }
+            };
+            return Ok(json!({"browserId":id,"controller":label,"session":name,"result":result}));
+        }
         if matches!(
             action.as_str(),
             "debug-status"

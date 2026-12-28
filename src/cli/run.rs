@@ -142,7 +142,7 @@ impl Args {
             }
         };
         let result = match first {
-            Event::Done(result) => result,
+            Event::Done(result) => browser.finish(result).await,
             Event::Call(first) => {
                 let settings = DesktopSettings::read(&home)?;
                 let computer = Computer::new(home.clone())?.with_continuous_pointer();
@@ -225,7 +225,7 @@ impl Desktop<'_> {
             let _ = call.reply.send(result);
             match script.next().await {
                 Event::Call(next) => call = next,
-                Event::Done(value) => return value,
+                Event::Done(value) => return self.browser.finish(value).await,
             }
         }
     }

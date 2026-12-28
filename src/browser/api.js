@@ -920,6 +920,8 @@ function __browserAPI(host,delay=__chDelay) {
             userAgent:()=>userAgent, isConnected:()=>connected,
             version:()=>product?.split("/").at(-1),
             browserType:()=>engines[family],
+            async bind(title,options={}){return (await send("bind",{...options,title})).result},
+            async unbind(){await send("unbind")},
             newBrowserCDPSession:()=>cdp.open(),
             startTracing:cdp.startTracing,stopTracing:cdp.stopTracing,
             async open(opts={}) {await send("open",typeof opts==="string"?{url:opts}:opts);return api},
@@ -970,11 +972,37 @@ function __browserAPI(host,delay=__chDelay) {
         return api
     }
     function engine(browser) {
-        function launch(options={}){
+        function launchChannel(options){
             const channel=options.channel??browser
             if(channel!==browser && !(browser==="chromium" && ["chrome","msedge","edge"].includes(channel)))
                 throw new Error("Invalid channel for "+browser)
-            return session(options.session || autoName("launch")).open({...options,browser:channel})
+            return channel
+        }
+        function launch(options={}){
+            return session(options.session || autoName("launch")).open({...options,browser:launchChannel(options)})
+        }
+        async function launchServer(options={}){
+            const name=options.session || autoName("server")
+            const row=await host({...options,browser:launchChannel(options),session:name,action:"launch-server"})
+            const target={session:name,browserId:row.browserId}
+            // A script can stop only its own server. Never expose a
+            // native process, OS handles, Node or an arbitrary PID API.
+            const child=Object.freeze({pid:row.result.pid})
+            let stopping,closed=false
+            const stop=action=>stopping??=(async()=>{
+                try{
+                    await host({...target,action})
+                    closed=true
+                }catch(error){stopping=undefined;throw error}
+                await events.emit("close")
+            })()
+            const server={
+                wsEndpoint:()=>row.result.endpoint,process:()=>child,
+                close:()=>stop("server-close"),kill:()=>stop("server-kill"),
+                isClosed:()=>closed
+            }
+            const events=__chEmitter(server,null,null,false,()=>options.timeout,delay)
+            return server
         }
         return {
             name:()=>browser,
@@ -983,7 +1011,7 @@ function __browserAPI(host,delay=__chDelay) {
                 if(!path)throw new Error("No installed "+browser+" browser found. Configure a browser preset.")
                 return path
             },
-            launch,
+            launch,launchServer,
             async connectOverCDP(endpoint,opts={}) {
                 if(browser!=="chromium")throw new Error("Connecting over CDP is only supported in Chromium")
                 const params=typeof endpoint==="string"?{...opts,endpointURL:endpoint}:endpoint

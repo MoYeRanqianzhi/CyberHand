@@ -70,6 +70,7 @@ async fn private_peers_never_publish_targets_to_siblings_or_host() -> Result<()>
     .await?;
     let url = owner.bind_isolated(ServerOptions::default()).await?;
     let ((mut first, a), (mut second, b)) = tokio::try_join!(new_page(&url), new_page(&url))?;
+    assert_eq!(owner.server_activity().unwrap().0, 2);
     assert_eq!(owner.tabs().len(), 1);
     let hidden = owner.wire.state(|s| {
         s.targets
@@ -129,6 +130,7 @@ async fn private_peers_never_publish_targets_to_siblings_or_host() -> Result<()>
     )
     .await?;
     timeout(Duration::from_secs(5), owner.unbind()).await??;
+    assert!(owner.server_activity().is_none());
     assert!(owner.wire.state(|s| s.guest_contexts.is_empty()));
     assert_eq!(owner.tabs().len(), 1);
     assert!(owner.connected());

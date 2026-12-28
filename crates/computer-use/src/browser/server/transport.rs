@@ -200,11 +200,12 @@ impl Socket {
             },
         }
     }
-    pub async fn serve(
+    pub(super) async fn serve(
         mut self,
         mut template: Browser,
         mut shutdown: watch::Receiver<()>,
         mut visible: super::Published,
+        activity: super::Activity,
     ) -> Result<()> {
         let mut peers = JoinSet::new();
         let disconnected = template.wire.wait::<()>(|_| None);
@@ -225,7 +226,7 @@ impl Socket {
                 conn=self.accept()=>{
                     let incoming=match conn{Ok(i)=>i,Err(e)=>break Err(e)};
                     if peers.len()<MAX_CLIENTS{
-                        peers.spawn(incoming.run(template.peer(),closing.clone(),visible.clone()));
+                        peers.spawn(incoming.run(template.peer(),closing.clone(),visible.clone(),activity.clone()));
                     }
                 }
             }
@@ -243,9 +244,11 @@ impl Incoming {
         browser: Browser,
         mut shutdown: watch::Receiver<()>,
         visible: super::Published,
+        activity: super::Activity,
     ) -> Result<()> {
         match self {
             Self::Local(stream) => {
+                let _visit = activity.enter();
                 Channel::serve(browser, Pipe::new(stream), shutdown, visible).await
             }
             Self::Web(stream, authority, path) => {
@@ -277,6 +280,7 @@ impl Incoming {
                     _=shutdown.changed()=>return Ok(()),
                     s=timeout(HANDSHAKE,accept_hdr_async_with_config(stream,accept,Some(config)))=>s??,
                 };
+                let _visit = activity.enter();
                 Channel::serve(browser, socket, shutdown, visible).await
             }
         }

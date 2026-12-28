@@ -115,7 +115,11 @@ def check(binary, root, origin):
         assert base64.b64decode(frame["base64"]).startswith(b"\xff\xd8")
         tab["document"]=frame["document"]
         live("press",409,key="x")
+        cli("bind","Review","--port=0")
+        assert cli("server-status")["result"]["bound"]
         live("take")
+        assert not cli("server-status")["result"]["bound"]
+        cli("bind","No control",fail=True)
         Review(front["url"]).call("take",409,**tab)
         live("eval",409,code="1+1")
         live("goto",409,url="javascript:alert(1)")

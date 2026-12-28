@@ -709,6 +709,17 @@ impl Site {
         );
         if action == "take" {
             if !owned {
+                // A connected client operates outside the dashboard
+                // command queue. Revoke its access before granting the
+                // human lease, then check for navigation during teardown.
+                if entry.browser.is_bound() {
+                    entry.stop_binding().await?;
+                }
+                let page = entry.browser.page(Some(tab))?;
+                ensure!(
+                    field(p, "document")? == page.document_id()?,
+                    "document changed during handoff"
+                );
                 page.release_input();
                 let until = Instant::now() + HANDOFF;
                 entry.debugger.manual(true);

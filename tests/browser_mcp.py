@@ -84,6 +84,22 @@ def exercise(binary, root, origin, *options):
         """, args={"origin":origin})
         assert first["result"]==2,first
         assert browser("sessions")["sessions"]==[]
+        assert {"browser_bind","browser_unbind","browser_launch_server","browser_server_close",
+                "browser_server_status"} <= names
+        isolated=browser("launch_server",session="private")
+        endpoint=isolated["result"]["endpoint"]
+        assert endpoint.startswith("ws://127.0.0.1:")
+        assert endpoint not in json.dumps(browser("sessions"))
+        browser("server_close","b",session="private",fail=True)
+        assert browser("server_status",session="private")["result"]["bound"]
+        browser("server_close",session="private",browserId=isolated["browserId"])
+        browser("open",session="local")
+        browser("bind",title="Denied",session="local",fail=True)
+        assert browser("bind",title="Private",session="local",isolated=True)["result"]["isolated"]
+        browser("unbind",session="local")
+        browser("close",session="local")
+        browser("run",code='await chromium.launchServer({session:"temporary"})')
+        assert browser("sessions")["sessions"]==[]
         # A host can publish an attachment preset without handing its
         # debugger address or private profile path to the model.
         owner=browser("open","origin",preset="source",url=origin+"/first")

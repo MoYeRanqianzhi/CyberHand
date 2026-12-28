@@ -499,6 +499,24 @@ mod tests {
         assert_eq!(a.tasks()[0].review, "closed");
         assert!(!b.review(one["browserId"].as_str().unwrap(), true));
         assert!(!a.review(two["browserId"].as_str().unwrap(), false));
+        let shared = json!({"action":"bind","title":"Shared"});
+        assert!(first.call(shared, None).await.is_err());
+        let bound = first
+            .call(json!({"action":"bind","isolated":true}), None)
+            .await?;
+        let endpoint = bound["result"]["endpoint"].as_str().unwrap();
+        assert!(
+            !first
+                .call(json!({"action":"list"}), None)
+                .await?
+                .to_string()
+                .contains(endpoint)
+        );
+        assert_eq!(
+            second.call(json!({"action":"server-status"}), None).await?["result"]["bound"],
+            false
+        );
+        first.call(json!({"action":"unbind"}), None).await?;
         for client in [&first, &second] {
             assert_eq!(
                 client.call(json!({"action":"cookie-list"}), None).await?["result"][0]["value"],

@@ -4553,6 +4553,72 @@ def check_cdp(cli, root, origin):
     print("CDP discovery, profile, detach, preset restrictions and concurrent controller contexts passed.")
 
 
+def check_servers(cli,root,origin,config):
+    import socket
+    from urllib.parse import urlsplit
+    def retired(address):
+        parts=urlsplit(address)
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            assert probe.connect_ex((parts.hostname,parts.port))!=0
+    # Only the explicitly authorized preset can lend its existing pages.
+    # Launching one server per controller must not publish its address in
+    # any session list, even to a local inspector using --all.
+    presets=root/"home"/"browser.jsonc"
+    presets.parent.mkdir(exist_ok=True)
+    presets.write_text(json.dumps({"presets":{"test":config,"publish":{**config,"allowBrowserBinding":True}}}))
+    def host(*args,**kw):
+        return cli("-s","host",*args,**kw)
+    def script(code,fail=False):
+        return cli(code,entry="run",fail=fail)
+    host("launch-server","--host=0.0.0.0","--preset=test",fail=True)
+    first=host("launch-server","--preset=test","--port=0")
+    assert first["result"]["isolated"] and first["result"]["pid"]>0
+    address=first["result"]["endpoint"]
+    assert address.startswith("ws://127.0.0.1:")
+    assert host("server-status")["result"]==dict(bound=True,dedicated=True,clients=0)
+    assert address not in json.dumps(cli("list","--all",owner="beta"))
+    host("server-close",owner="beta",fail=True)
+    host("server-close","--browser-id="+first["browserId"])
+    retired(address)
+    host("open",origin+"/first","--preset=test")
+    host("bind","Private","--port=0","--metadata={\"type\":\"test\"}")
+    host("bind","Again",fail=True)
+    script('await browser.session("host").unbind()',fail=True)
+    host("unbind")
+    assert host("eval","location.pathname")["result"]=="/first"
+    script('await browser.session("host").bind("Private",{allowBrowserBinding:true})',fail=True)
+    result=script("""
+        const b=browser.session("host")
+        const out=await b.bind("Isolated",{isolated:true})
+        const before=(await b.action("server-status")).bound
+        await b.unbind()
+        return [out.isolated,before,(await b.action("server-status")).bound]
+    """)
+    assert result["result"]==[True,True,False]
+    host("close")
+    host("open","--preset=publish")
+    assert script('return !!(await browser.session("host").bind("Authorized")).endpoint')["result"]
+    assert not host("server-status")["result"]["bound"]
+    host("close")
+    answer=script("""
+        const s=await chromium.launchServer({preset:"test",port:0})
+        let count=0
+        s.once("close",()=>count++)
+        const closing=s.waitForEvent("close")
+        await s.close()
+        await closing
+        await s.close()
+        return [s.wsEndpoint().startsWith("ws://127.0.0.1:"),s.process().pid>0,s.isClosed(),count]
+    """)
+    assert answer["result"]==[True,True,True,1]
+    script('await chromium.launchServer({preset:"test",session:"held",wsPath:"known"})',fail=True)
+    retired(script('return (await chromium.launchServer({preset:"test",session:"held"})).wsEndpoint()')["result"])
+    script('await chromium.launchServer({preset:"test",session:"held"});throw new Error("end")',fail=True)
+    assert all(r["session"] not in {"host","held"} for r in cli("list")["sessions"])
+    print("Server launch, preset grants, private endpoints, script close and cleanup passed.")
+
+
 def check(folder, binary, server, engine=None):
     root = Path(folder)
     executable = root / binary.name
@@ -4637,6 +4703,7 @@ def check(folder, binary, server, engine=None):
             if engine=="firefox":
                 check_origin_storage(cli, a["tab"], engine)
             return
+        check_servers(cli,root,origin,config)
         check_request_timing(cli, origin)
         check_api_proxy(cli, root, origin)
         check_browser_proxy(cli, root, origin)

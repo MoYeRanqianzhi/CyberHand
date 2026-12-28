@@ -294,6 +294,26 @@ try {
 
 通过 HTTP 或 WebSocket 接入时，默认把上传和拖放的文件按块传给浏览器。单次合计上限 64 MiB，只支持普通文件。浏览器和 CyberHand 确实能访问相同路径时，用 `isLocal: true` 或 `--is-local` 直接交给浏览器读取。从本机资料目录接入默认使用本地路径。连接到本机端口也可能经过远程转发，请按实际的文件系统选择。脚本文件仍需工作区授权。
 
+### 供 Playwright 客户端连接
+
+需要让外部客户端创建独立页面时，启动一个本机服务器。将首次返回的 `result.endpoint` 交给受信任的 Playwright 客户端，使用同一浏览器类型的 `connect` 连接。地址本身授予控制权，请勿放入公开日志或网页。普通会话列表和 `server-status` 不返回地址。
+
+```sh
+ch browser -s lab launch-server --browser=chromium --port=0
+ch browser -s lab server-status
+ch browser -s lab server-close
+```
+
+每条连接只能看到自己新建的上下文。断线会关闭这些上下文，其他连接可以继续工作。连接期间不计入会话空闲时间。`server-kill` 只适用于独立启动的服务器。
+
+已有会话可以用 `ch browser bind "审阅页面"` 共享当前资料和已经打开的上下文。默认使用本地管道，指定 `--port=0` 时使用随机回环端口。绑定后创建的上下文保持私有，关闭已共享的上下文后复用同名也不会自动共享。用 `--isolated` 仅允许客户端创建独立上下文。`ch browser unbind` 断开访客并保留原浏览器。审阅窗口接管输入时也会断开访客。
+
+脚本可调用 `chromium.launchServer()`、`firefox.launchServer()`、`webkit.launchServer()`、`browser.bind(title, options)` 和 `browser.unbind()`。服务器句柄提供 `wsEndpoint()`、`close()`、`kill()` 和关闭事件，`process()` 只返回只读进程号。脚本退出或取消时释放它创建的端点。需要跨脚本访问时，由 CLI 或宿主启动。
+
+Harness 可使用同名浏览器操作，MCP 提供 `browser_launch_server`、`browser_server_status`、`browser_server_close`、`browser_bind` 和 `browser_unbind`。脚本和工具共享已有页面时，必须在宿主预设顶层设置 `"allowBrowserBinding": true`。只在允许其他客户端访问这份资料的预设中开启。脚本和工具不能指定固定端口或路径。
+
+当前通道支持页面、定位器、输入、求值、句柄、截图、Cookie 和 API 请求等操作。尚未覆盖所有 Playwright 协议方法。远端上传使用内存数据，不能指定宿主路径。
+
 ### 独立 CDP 会话
 
 用 `context.newCDPSession(page)` 订阅原生 Chromium 事件。参数也可为主框架或单独运行在其他进程的 iframe。与父框架共用进程的 iframe 没有独立会话。使用 `browser.newBrowserCDPSession()` 获取版本或订阅当前连接可见的目标。扩展、Firefox 和 WebKit 不提供这个接口。
