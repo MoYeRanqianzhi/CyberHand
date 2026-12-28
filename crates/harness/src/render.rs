@@ -378,6 +378,13 @@ impl Canvas {
     }
 
     pub fn draw(&mut self, state: &Frame) -> Result<()> {
+        self.draw_frame(state).map(drop)
+    }
+
+    // A transiently unavailable swap chain is recoverable. A retained
+    // picker still shows its previous pixels in that case, so it must
+    // distinguish a skipped frame from a successful presentation.
+    pub fn draw_frame(&mut self, state: &Frame) -> Result<bool> {
         // A region picker is a separate full-output window. The glass
         // silhouette would pass clicks to applications behind the photo.
         if state.info[0] >= 0.
@@ -454,9 +461,9 @@ impl Canvas {
         size: PhysicalSize<u32>,
         state: &Frame,
         panel: Option<&crate::tooltip::Popup>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !crate::wayland() {
-            return self.draw(state);
+            return self.draw_frame(state);
         }
         let Presentation::Native {
             surface, config, ..
@@ -474,10 +481,10 @@ impl Canvas {
         self.present(state, panel)
     }
 
-    fn present(&mut self, state: &Frame, panel: Option<&crate::tooltip::Popup>) -> Result<()> {
+    fn present(&mut self, state: &Frame, panel: Option<&crate::tooltip::Popup>) -> Result<bool> {
         let (surface, config) = match &mut self.presentation {
             #[cfg(target_os = "linux")]
-            Presentation::Inline => return Ok(()),
+            Presentation::Inline => return Ok(false),
             Presentation::Native {
                 surface,
                 config,
@@ -493,14 +500,17 @@ impl Canvas {
                 (surface, config)
             }
             #[cfg(target_os = "linux")]
-            Presentation::X11(window) => return window.draw(&self.renderer, state),
+            Presentation::X11(window) => {
+                window.draw(&self.renderer, state)?;
+                return Ok(true);
+            }
         };
         let frame = match surface.get_current_texture() {
             CurrentSurfaceTexture::Success(f) | CurrentSurfaceTexture::Suboptimal(f) => f,
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(()),
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(false),
             CurrentSurfaceTexture::Outdated => {
                 surface.configure(&self.renderer.gpu.device, config);
-                return Ok(());
+                return Ok(false);
             }
             _ => bail!("lost the desktop graphics surface"),
         };
@@ -526,7 +536,7 @@ impl Canvas {
             queue.submit([encoder.finish()]);
         }
         frame.present();
-        Ok(())
+        Ok(true)
     }
 }
 

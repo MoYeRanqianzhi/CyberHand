@@ -32,6 +32,9 @@ pub struct Popup {
     pub window: Arc<Window>,
     pub canvas: Canvas,
     pub frame: Frame,
+    // The surface may retain older pixels after a timeout. For inline
+    // menus only a successful parent presentation sets this flag.
+    pub submitted: bool,
 }
 
 #[derive(Default)]
@@ -138,7 +141,8 @@ impl Popup {
     }
 
     pub fn redraw(&mut self) -> Result<()> {
-        self.canvas.draw(&self.frame)
+        self.submitted = self.canvas.draw_frame(&self.frame)?;
+        Ok(())
     }
 
     /// Refresh an existing non-activating picker only. No attachment,
@@ -189,6 +193,7 @@ impl Popup {
         self.canvas
             .renderer
             .update_changed(previous_ink, &contents.mask);
+        self.submitted = false;
         Ok(true)
     }
 
@@ -218,6 +223,7 @@ impl Popup {
                 window: parent.clone(),
                 canvas: canvas.inline(size, &contents.mask, photo),
                 frame,
+                submitted: false,
             });
         }
         let at = Self::position(parent, size, scale, center)?;
@@ -318,13 +324,14 @@ impl Popup {
     }
 
     pub fn present(window: Arc<Window>, mut canvas: Canvas, frame: Frame) -> Result<Self> {
-        canvas.draw(&frame)?;
+        let submitted = canvas.draw_frame(&frame)?;
         window.set_visible(true);
         window.request_redraw();
         Ok(Self {
             window,
             canvas,
             frame,
+            submitted,
         })
     }
 }

@@ -488,7 +488,7 @@ impl Panel {
     }
 
     pub fn mapped(&self) -> Option<&Popup> {
-        self.popup.as_ref().filter(|_| !self.pending)
+        self.popup.as_ref().filter(|p| !self.pending && p.submitted)
     }
 
     /// While typing `/model s…`, S is part of the filter. It only becomes
@@ -721,7 +721,9 @@ impl Panel {
 
     pub fn tick(&self, now: Instant) -> Option<Instant> {
         let next = self.motion.as_ref()?.next;
-        let popup = self.popup.as_ref()?;
+        // A filtered or skipped frame is waiting on its editor paint.
+        // Reposting a redraw to an ignored popup would spin the loop.
+        let popup = self.mapped()?;
         if now >= next {
             popup.window.request_redraw();
             return None;
@@ -1079,7 +1081,18 @@ impl Preview {
 
     pub fn show_panel(&mut self, events: &ActiveEventLoop) -> Result<()> {
         let p = &mut self.panel;
-        if !p.active() || p.mapped().is_some() {
+        if !p.active() {
+            return Ok(());
+        }
+        if !p.pending
+            && let Some(popup) = &p.popup
+        {
+            // Retry on the editor's existing animation cadence. There
+            // is no expose guarantee for an unchanged window rectangle,
+            // and no need for another raster or a busy redraw loop.
+            if !popup.submitted && !crate::wayland() {
+                p.redraw(&mut self.line)?;
+            }
             return Ok(());
         }
         // A voice strip has only a waveform between its controls. Use
@@ -1144,11 +1157,18 @@ impl Preview {
             p.present(popup);
             // The reused window may never receive an expose. Commit the
             // new pixels, highlight and thumb together in this paint.
-            p.redraw(&mut self.line)?;
+            if !crate::wayland() {
+                p.redraw(&mut self.line)?;
+            }
             if reveal {
-                let window = &p.popup.as_ref().unwrap().window;
-                window.set_visible(true);
-                window.request_redraw();
+                if let Some(popup) = p.mapped() {
+                    popup.window.set_visible(true);
+                    popup.window.request_redraw();
+                } else {
+                    // A driver may refuse a hidden target. Never unhide
+                    // the old command text. Start fresh on the next paint.
+                    p.popup = None;
+                }
             }
             return Ok(());
         }

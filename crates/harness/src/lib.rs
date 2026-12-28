@@ -532,12 +532,18 @@ impl Preview {
             self.panel.redraw(&mut self.line)?;
         }
         #[cfg(target_os = "linux")]
-        self.canvas.draw_editor(
+        let submitted = self.canvas.draw_editor(
             &self.window,
             size,
             &self.frame,
             self.panel.popup.as_ref().or(self.tooltip.visible.as_ref()),
         )?;
+        #[cfg(target_os = "linux")]
+        if wayland()
+            && let Some(popup) = &mut self.panel.popup
+        {
+            popup.submitted = submitted;
+        }
         // Keep the material moving when focus belongs to another app.
         // Slow reflections need fewer frames without the text caret.
         // Editing and pointer feedback still request an immediate redraw.
