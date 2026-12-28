@@ -19,6 +19,9 @@ use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
+mod screenshot;
+pub(super) use screenshot::prepare as screenshot;
+
 // The browser receives only fixed program text here. Locator values,
 // templates, property paths and expected object graphs are arguments.
 pub(in crate::browser) const QUERY: &str = concat!(

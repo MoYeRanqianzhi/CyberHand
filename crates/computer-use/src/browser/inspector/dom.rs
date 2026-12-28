@@ -150,7 +150,9 @@ impl Client {
                 .context("frame has no active document")
         })?;
         ensure!(
-            destination.frame == world.frame,
+            // An evaluation argument was validated against the run and
+            // renderer before looking up either world in this session.
+            destination.frame == world.frame || p["adoptArgument"] == true,
             "node belongs to a different frame"
         );
         let obj = self

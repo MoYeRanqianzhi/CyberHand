@@ -120,12 +120,15 @@ impl Page<'_> {
         Ok(arg)
     }
 
-    pub(super) async fn remote(&self, id: &str) -> Result<Remote> {
+    fn owned_remote(&self, id: &str) -> Result<Remote> {
         let id = Uuid::parse_str(id)?;
-        let remote = self
-            .attached(|t| t.handles.objects.get(&id).cloned())?
+        self.attached(|t| t.handles.objects.get(&id).cloned())?
             .filter(|r| Some(r.run) == self.run)
-            .context("handle disposed, document changed or wrong page")?;
+            .context("handle disposed, document changed or wrong page")
+    }
+
+    pub(super) async fn remote(&self, id: &str) -> Result<Remote> {
+        let remote = self.owned_remote(id)?;
         ensure!(
             self.world(true).await? == remote.world,
             "handle belongs to a different frame"
@@ -175,7 +178,7 @@ impl Page<'_> {
             Ok(())
         })?;
         Ok(
-            json!({"id":id.to_string(),"element":backend.is_some(),"type":data.get("subtype").unwrap_or(&data["type"]),
+            json!({"id":id.to_string(),"frameId":self.frame,"element":backend.is_some(),"type":data.get("subtype").unwrap_or(&data["type"]),
             "preview":data.get("unserializableValue").or_else(||data.get("value")).filter(|v|v.to_string().len()<=256)}),
         )
     }
@@ -303,12 +306,32 @@ impl Page<'_> {
             "unknown handle operation"
         );
         let mut args = vec![json!({"value":p["arg"]})];
+        // A DOM element passed as an argument can be represented in a
+        // sibling world within this renderer. Leave the original handle
+        // untouched. The temporary wrappers live only through this call.
+        // Receivers and ordinary JS objects still require the exact world.
+        let mut adopted = None;
         for token in p["handles"].as_array().into_iter().flatten() {
-            args.push(
-                self.remote(token.as_str().context("expected handle token")?)
-                    .await?
-                    .argument,
-            )
+            let remote = self.owned_remote(token.as_str().context("expected handle token")?)?;
+            if remote.world == world {
+                args.push(remote.argument);
+                continue;
+            }
+            let backend = remote
+                .backend
+                .context("handle belongs to a different frame")?;
+            let temporary = adopted.get_or_insert_with(|| super::locator::Group {
+                page: self,
+                name: Uuid::new_v4().to_string(),
+            });
+            let mut params = json!({"backendNodeId":backend,"executionContextId":world,"objectGroup":temporary.name});
+            if self.browser.inspector() {
+                params["adoptArgument"] = json!(true);
+            }
+            let node = self.call("DOM.resolveNode", params).await?;
+            let id =
+                text(&node["object"], "objectId").context("cannot adopt element in this frame")?;
+            args.push(json!({"objectId":id}));
         }
         let refs = args.len() - 1;
         let prefix = if let Some(remote) = owner {

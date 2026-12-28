@@ -682,6 +682,9 @@ impl Channel {
                 Value::Null
             }
             ("Frame", "expect") => return super::expect::prepare(self, &object, params),
+            ("Page", "expectScreenshot") => {
+                return super::expect::screenshot(self, &object, params);
+            }
             ("Page", "screencastStart" | "screencastStop") => {
                 return self.cast(&object, method == "screencastStart", params);
             }
@@ -791,6 +794,16 @@ impl Channel {
 
     pub(super) fn handle(&mut self, scope: &Scope, row: &Value) -> Result<Value> {
         let id = text(row, "id")?;
+        // Entering an iframe in a selector changes the execution world.
+        // Conversely frameElement returns an element in the parent.
+        // Only the native lookup knows the final frame of the handle.
+        let mut resolved = scope.clone();
+        if scope.worker.is_none()
+            && let Some(frame) = row.get("frameId")
+        {
+            resolved.frame = frame.as_str().map(String::from);
+        }
+        let scope = &resolved;
         let (kind, preview) = if row["element"] == true {
             ("ElementHandle", "JSHandle@node".to_owned())
         } else if !row["preview"].is_null() {
@@ -932,6 +945,7 @@ impl Channel {
                 json!({"disposable":reference(&id)})
             }
             "screenshot" => json!({"binary":result["base64"].take()}),
+            "expectScreenshot" => result,
             "pdf" => json!({"pdf":result["base64"].take()}),
             "credentialsCreate" => json!({"credential":result}),
             "credentialsGet" => json!({"credentials":result}),

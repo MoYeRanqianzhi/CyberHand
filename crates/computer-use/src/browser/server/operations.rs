@@ -302,7 +302,7 @@ pub(super) fn argument(peer: &Channel, source: &Object, p: &Value, out: &mut Val
         ensure!(
             matches!(object.kind, "JSHandle" | "ElementHandle")
                 && object.scope.tab == source.scope.tab
-                && object.scope.frame == source.scope.frame
+                && (object.scope.frame == source.scope.frame || object.kind == "ElementHandle")
                 && object.scope.worker == source.scope.worker,
             "handle belongs to another execution context"
         );
@@ -310,6 +310,49 @@ pub(super) fn argument(peer: &Channel, source: &Object, p: &Value, out: &mut Val
     }
     out["arg"] = serialized::decode(&p["value"], handles.len())?;
     out["handles"] = json!(handles);
+    Ok(())
+}
+
+// A locator may start inside a child frame, but its frame still has
+// to belong to the page on which the client requested the capture.
+// Resolve the selector in Rust so nested frame selectors and masks
+// share exactly the same targeting rules.
+pub(super) fn screenshot_target(
+    peer: &Channel,
+    object: &Object,
+    item: &Value,
+    out: &mut Value,
+) -> Result<()> {
+    let frame = peer
+        .objects
+        .get(text(&item["frame"], "guid")?)
+        .context("unknown screenshot frame")?;
+    ensure!(
+        frame.kind == "Frame" && frame.scope.tab == object.scope.tab,
+        "screenshot locator belongs to another page"
+    );
+    out["frameId"] = json!(frame.scope.frame);
+    selector::apply(out, text(item, "selector")?, false)
+}
+
+pub(super) fn screenshot(
+    peer: &Channel,
+    object: &Object,
+    p: &Value,
+    out: &mut Value,
+) -> Result<()> {
+    copy(
+        p,
+        out,
+        "type quality fullPage clip omitBackground animations caret scale style maskColor",
+    );
+    let mut masks = vec![];
+    for item in p["mask"].as_array().into_iter().flatten() {
+        let mut mask = json!({});
+        screenshot_target(peer, object, item, &mut mask)?;
+        masks.push(mask);
+    }
+    out["mask"] = Value::Array(masks);
     Ok(())
 }
 
@@ -393,26 +436,7 @@ pub(super) fn prepare(
         }
         ("BrowserContext" | "APIRequestContext", _) => context_action(method, p, &mut out)?,
         ("Page" | "ElementHandle", "screenshot") => {
-            copy(
-                p,
-                &mut out,
-                "type quality fullPage clip omitBackground animations caret scale style maskColor",
-            );
-            let mut masks = Vec::new();
-            for mask in p["mask"].as_array().into_iter().flatten() {
-                let frame = peer
-                    .objects
-                    .get(text(&mask["frame"], "guid")?)
-                    .context("unknown mask frame")?;
-                ensure!(
-                    frame.kind == "Frame" && frame.scope.tab == scope.tab,
-                    "mask belongs to another page"
-                );
-                let mut m = json!({"frameId":frame.scope.frame});
-                selector::apply(&mut m, text(mask, "selector")?, false)?;
-                masks.push(m);
-            }
-            out["mask"] = json!(masks);
+            screenshot(peer, object, p, &mut out)?;
             "screenshot"
         }
         ("Page", _) => {
@@ -429,6 +453,24 @@ pub(super) fn prepare(
             } else {
                 "dialog-dismiss"
             }
+        }
+        ("Frame", "frameElement") => {
+            // The iframe node is in its parent document. Resolve the
+            // parent from this tab's own live tree, including for nested
+            // cross-origin frames. The main frame has no element.
+            let child = scope
+                .frame
+                .as_deref()
+                .context("main frame has no owner element")?;
+            let frames = peer.browser.page(Some(&scope.tab))?.frames();
+            let parent = frames
+                .iter()
+                .find(|f| f.id == child)
+                .and_then(|f| f.parent_id.as_ref())
+                .context("frame is detached")?;
+            out["child"] = json!(child);
+            out["frameId"] = json!(parent);
+            "handle-frame-owner"
         }
         ("ElementHandle" | "JSHandle", "dispose") => "handle-dispose",
         ("ElementHandle" | "JSHandle", "getPropertyList") => "handle-properties",

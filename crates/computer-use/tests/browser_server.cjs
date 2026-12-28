@@ -804,6 +804,120 @@ async function videos(first,second){
     assert(a.equals(await fs.readFile(file('early.webm'))))
 }
 
+// Use the official client's assertion entry point so that malformed
+// binary error details, cancellation and frame identity are observable.
+async function screenshotAssertions(first){
+    const ctx=await first.newContext({viewport:{width:180,height:120}})
+    const page=await ctx.newPage()
+    const check=options=>page._expectScreenshot({timeout:engine==='webkit'?10000:4000,...options})
+    const png=(bytes,w,h)=>{
+        assert(Buffer.isBuffer(bytes)&&bytes.toString('ascii',1,4)==='PNG')
+        assert.deepEqual([bytes.readUInt32BE(16),bytes.readUInt32BE(20)],[w,h])
+    }
+    const success=async options=>{
+        const r=await check(options)
+        assert.equal(r.errorMessage,undefined)
+        assert.equal(r.actual,undefined)
+    }
+    try{
+        await page.setContent('<style>body{margin:0;background:white}div{width:40px;height:20px;background:black}</style><div></div><span></span>')
+        const locator=page.locator('div')
+        const {actual:expected}=await check({})
+        png(expected,180,120)
+        await success({expected})
+        const webp=await check({type:'webp',locator})
+        assert.equal(webp.actual?.toString('ascii',8,12),'WEBP',webp.errorMessage)
+        await success({type:'webp',expected:webp.actual,locator})
+        const masked=await check({mask:[locator]})
+        await locator.evaluate(el=>el.style.background='red')
+        await success({expected,isNot:true})
+        await success({expected:masked.actual,mask:[locator]})
+        await success({expected,maxDiffPixels:800,maxDiffPixelRatio:0.04})
+        const failure=await check({expected,maxDiffPixels:800,maxDiffPixelRatio:0.03})
+        assert.match(failure.errorMessage,/800 pixels/)
+        assert.equal(failure.timedOut,false)
+        assert(failure.log.length)
+        png(failure.diff,180,120)
+        png(failure.actual,180,120)
+        const size=await check({expected,locator})
+        assert.match(size.errorMessage,/180px by 120px/)
+        png(size.actual,40,20)
+        png(size.diff,180,120)
+        const same=await check({expected:failure.actual,isNot:true,timeout:350})
+        assert(same.errorMessage&&same.timedOut)
+        await assert.rejects(check({locator:page.locator('div,span'),timeout:1200}),/strict/i)
+        // Resolution is repeated inside the frame, including masks.
+        await page.setContent('<iframe style="width:120px;height:72px;border:0" srcdoc="<main style=background:red;width:50px;height:30px></main>"></iframe>')
+        const frame=page.frameLocator('iframe').locator('main')
+        const inner=await check({locator:frame,mask:[frame]})
+        png(inner.actual,50,30)
+        await frame.evaluate(e=>e.style.background='green')
+        const element=await frame.elementHandle()
+        const child=page.frames()[1]
+        assert.equal(await element.ownerFrame(),child)
+        const owner=await child.frameElement()
+        assert.equal(await owner.ownerFrame(),page.mainFrame())
+        assert.equal(await owner.contentFrame(),child)
+        assert.equal(await page.evaluate(el=>el.tagName,element),'MAIN')
+        const data=await child.evaluateHandle(()=>({key:1}))
+        await assert.rejects(page.evaluate(obj=>obj.key,data),/frame|context|adopt|handle/i)
+        await data.dispose()
+        assert.equal(await child.evaluate(el=>el.tagName,element),'MAIN')
+        await Promise.all([owner.dispose(),element.dispose()])
+        await success({locator:frame,mask:[frame],expected:inner.actual})
+        const direct=page.frames()[1].locator('main')
+        await success({locator:direct,mask:[direct],expected:inner.actual})
+        if(mode!=='official'){
+            const other=await ctx.newPage()
+            try{
+                const foreign=await other.locator('body').elementHandle()
+                await assert.rejects(page.evaluate(el=>el.tagName,foreign),/context|page/i)
+                await foreign.dispose()
+                for(const opt of [{locator:other.locator('body')},{mask:[other.locator('body')]}]){
+                    assert.match((await check(opt)).errorMessage,/another page/)
+                }
+            }finally{await other.close()}
+        }
+        // A pending assertion must leave the connection available for a
+        // cancellation and restore capture state for the next command.
+        const controller=new AbortController()
+        const pending=check({locator:page.locator('missing'),signal:controller.signal,timeout:20000})
+        await page.title()
+        controller.abort('stop pending screenshot')
+        const stopped=await pending
+        assert.match(stopped.errorMessage,/stop pending screenshot/i)
+        assert.equal(await direct.count(),1)
+        await page.setContent('<style>body{margin:0}</style><canvas width=180 height=110></canvas>')
+        await page.evaluate(()=>{
+            const g=document.querySelector('canvas').getContext('2d')
+            let n=0
+            function draw(){
+                // Each frame has a distinct binary counter, so no two
+                // frames in the assertion window draw the same bitmap.
+                ++n
+                for(let i=0;i<16;i++){
+                    g.fillStyle=n&(1<<i)?'black':'white'
+                    g.fillRect(i*10,0,10,110)
+                }
+                window.nextFrame=requestAnimationFrame(draw)
+            }
+            draw()
+        })
+        const changing=await check({timeout:1200})
+        assert(changing.timedOut,changing.errorMessage)
+        assert.match(changing.errorMessage,/stable screenshot/)
+        png(changing.actual,180,120)
+        png(changing.previous,180,120)
+        png(changing.diff,180,120)
+        const settling=check({})
+        await page.waitForTimeout(160)
+        await page.evaluate(()=>cancelAnimationFrame(window.nextFrame))
+        const settled=await settling
+        png(settled.actual,180,120)
+        await success({expected:settled.actual})
+    }finally{await ctx.close()}
+}
+
 async function screencasts(first){
     const fs=require('node:fs/promises')
     const path=require('node:path')
@@ -957,6 +1071,7 @@ async function test(){
             await recordings(first,second)
             await videos(first,second)
             await screencasts(first)
+            await screenshotAssertions(first)
         }
         await first.close()
         await second.close()
