@@ -438,6 +438,13 @@ async fn commands(browser: &mut cyberhand_computer_use::browser::PlaywrightBrows
     assert!(browser.execute(read.clone()).await.is_err());
     assert!(browser.page(None)?.count(&locator).await.is_err());
     browser.close_page(&next).await?;
+    // A valid reference from the original page does not authorize an
+    // implicit tab switch. Re-selecting its live owner restores access.
+    assert!(browser.selected().is_empty());
+    assert!(browser.execute(read.clone()).await.is_err());
+    browser
+        .execute(json!({"action":"tab-select","tab":first}))
+        .await?;
     assert_eq!(browser.selected(), first);
     assert_eq!(browser.execute(read.clone()).await?["result"], "Send");
     browser
