@@ -292,26 +292,30 @@ impl Browser {
                 .context("initializing the startup page")?;
         }
         if options.browser == Engine::WebKit {
-            // Playwright.getInfo reports only the OS. Read the engine
-            // default from the initial blank before any profile or
-            // page-specific user agent is installed.
-            let agent = browser.page(None)?.evaluate("navigator.userAgent").await?;
-            if let Some(agent) = agent.as_str() {
-                // The standalone shell may not expose a Safari release.
-                // Report its own WebKit token instead of assigning the
-                // version of a different browser or of the test driver.
-                let token = |prefix| {
-                    agent
-                        .split_whitespace()
-                        .find_map(|s| s.strip_prefix(prefix))
-                };
-                if let Some(version) = token("Version/").or_else(|| token("AppleWebKit/")) {
-                    browser.product = format!("WebKit/{version}");
-                }
-                browser.wire.state(|s| s.user_agent = agent.into());
-            }
+            browser.read_webkit_version().await?;
         }
         Ok(browser)
+    }
+
+    // The shell and remote Web Inspector both expose the running
+    // engine's user agent without requiring a browser-wide command.
+    async fn read_webkit_version(&mut self) -> Result<()> {
+        let agent = self.page(None)?.evaluate("navigator.userAgent").await?;
+        if let Some(agent) = agent.as_str() {
+            // The standalone shell may not expose a Safari release.
+            // Report its own WebKit token instead of assigning the
+            // version of a different browser or of the test driver.
+            let token = |prefix| {
+                agent
+                    .split_whitespace()
+                    .find_map(|s| s.strip_prefix(prefix))
+            };
+            if let Some(version) = token("Version/").or_else(|| token("AppleWebKit/")) {
+                self.product = format!("WebKit/{version}");
+            }
+            self.wire.state(|s| s.user_agent = agent.into());
+        }
+        Ok(())
     }
 
     async fn start(options: &Launch, startup_page: bool) -> Result<Self> {

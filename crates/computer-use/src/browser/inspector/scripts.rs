@@ -65,11 +65,29 @@ impl Scripts {
         (self.bindings.get(name)? == world).then_some((name, payload))
     }
 
-    fn prelude(&self, world: &str) -> String {
+    pub(super) fn main_channel(&self) -> Option<&str> {
+        self.channels.get("").map(String::as_str)
+    }
+
+    // Only the external inspector lacks native page bindings. The
+    // transport must be installed before the first startup script can
+    // make a call, even if the host has not seen its frame event yet.
+    pub(super) fn view_prelude(channel: &str) -> String {
+        format!(
+            "({})({});\n",
+            include_str!("webview_queue.js"),
+            json!(channel)
+        )
+    }
+
+    fn prelude(&self, world: &str, webview: bool) -> String {
         let mut source = String::new();
         let Some(channel) = self.channels.get(world) else {
             return source;
         };
+        if webview {
+            source.push_str(&Self::view_prelude(channel));
+        }
         for (name, scope) in &self.bindings {
             if scope != world {
                 continue;
@@ -87,7 +105,7 @@ impl Scripts {
     fn firefox(&self) -> Value {
         let mut scripts = vec![json!({"worldName":"CyberHand","script":"void 0"})];
         for world in self.channels.keys() {
-            let script = self.prelude(world);
+            let script = self.prelude(world, false);
             if !script.is_empty() {
                 scripts.push(json!({"worldName":world,"script":script}));
             }
@@ -107,8 +125,8 @@ impl Scripts {
         )
     }
 
-    fn webkit(&self) -> Value {
-        let mut source = self.prelude("");
+    fn webkit(&self, webview: bool) -> Value {
+        let mut source = self.prelude("", webview);
         if self.position_unavailable || self.geolocation.values().any(|allowed| *allowed) {
             source.push_str(&self.location_guard());
         }
@@ -134,14 +152,16 @@ impl Client {
         let (channel, params) = self.page(sid, |page| {
             Ok((
                 page.scripts.channels.get("").cloned(),
-                page.scripts.webkit(),
+                page.scripts.webkit(self.webview),
             ))
         })?;
         let scope = Scope::Renderer(sid, target);
         if self.page(sid, |page| Ok(page.scripts.recorders().next().is_some()))? {
             self.webkit_world(scope, WORLD).await?;
         }
-        if let Some(name) = channel {
+        if let Some(name) = channel
+            && !self.webview
+        {
             self.send(scope, "Runtime.addBinding", json!({"name":name}))
                 .await?;
         }
@@ -157,7 +177,7 @@ impl Client {
             Ok(if ff {
                 page.scripts.firefox()
             } else {
-                page.scripts.webkit()
+                page.scripts.webkit(self.webview)
             })
         })?;
         self.render(
@@ -176,6 +196,10 @@ impl Client {
     async fn binding(&self, sid: &str, p: &Value) -> Result<Value> {
         let world = p["executionContextName"].as_str().unwrap_or_default();
         let key = text(p, "name")?;
+        ensure!(
+            !self.webview || world.is_empty(),
+            "Web Inspector cannot create an isolated recording world"
+        );
         if world == WORLD && !self.firefox {
             let target = self.page(sid, |page| Ok(page.target.clone()))?;
             self.webkit_world(Scope::Renderer(sid, &target), world)
@@ -200,8 +224,10 @@ impl Client {
                     world.is_empty(),
                     "WebKit native bindings only exist in the main world"
                 );
-                self.render(sid, "Runtime.addBinding", json!({"name":name}))
-                    .await?;
+                if !self.webview {
+                    self.render(sid, "Runtime.addBinding", json!({"name":name}))
+                        .await?;
+                }
             }
             self.page(sid, |page| {
                 page.scripts.channels.insert(world.into(), name);
@@ -217,7 +243,7 @@ impl Client {
     pub(super) async fn run_current(&self, sid: &str, world: &str, source: &str) -> Result<()> {
         let (prefix, ids) = self.page(sid, |page| {
             Ok((
-                page.scripts.prelude(world),
+                page.scripts.prelude(world, self.webview),
                 page.worlds
                     .iter()
                     .filter(|(_, w)| w.name == world)
@@ -244,6 +270,20 @@ impl Client {
             let result = self.evaluate(sid, "Runtime.evaluate", &params).await;
             if self.page(sid, |page| Ok(page.worlds.contains_key(&id)))? {
                 super::super::value(result?)?;
+                if self.webview {
+                    self.state(|s| {
+                        if let Some(page) = s.pages.get(sid)
+                            && let Some(key) = page.scripts.main_channel()
+                            && page.worlds.contains_key(&id)
+                        {
+                            s.events.push_back(super::events::event(
+                                sid,
+                                "Inspector.readBinding",
+                                json!({"world":id,"key":key}),
+                            ));
+                        }
+                    })
+                }
             }
         }
         Ok(())
@@ -313,7 +353,7 @@ impl Client {
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or_else(|| std::slice::from_ref(p));
-                self.page(sid, |page| {
+                let close = self.page(sid, |page| {
                     for item in items {
                         if let Some(key) = item["name"].as_str() {
                             page.scripts.bindings.remove(key);
@@ -323,8 +363,23 @@ impl Client {
                             page.scripts.retire(id);
                         }
                     }
-                    Ok(())
+                    // Discard the entire transport with the final name.
+                    // A late batch cannot reach a new registration,
+                    // including one with the same public function name.
+                    if self.webview
+                        && page.scripts.bindings.is_empty()
+                        && let Some(key) = page.scripts.channels.remove("")
+                    {
+                        page.scripts.readers.retain(|(_, name), _| *name != key);
+                        return Ok(Some(key));
+                    }
+                    Ok(None)
                 })?;
+                if let Some(key) = close {
+                    let _ = self
+                        .run_current(sid, "", &format!("globalThis[{}]?.close?.()", json!(key)))
+                        .await;
+                }
             }
             _ => {
                 let world = p["worldName"].as_str().unwrap_or_default();

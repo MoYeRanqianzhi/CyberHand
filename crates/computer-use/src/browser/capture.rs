@@ -561,6 +561,46 @@ pub(super) fn decode_png(input: &[u8]) -> Result<Pixmap> {
     Ok(Pixmap::decode_png(input)?)
 }
 
+// A page-only Web Inspector always returns a PNG at the device scale.
+// Keep the conversion at the protocol boundary so traces and previews
+// get the same format and dimensions as an explicit screenshot.
+pub(super) async fn view_snapshot(
+    encoded: &str,
+    params: &Value,
+    size: Option<(u32, u32)>,
+) -> Result<Value> {
+    let format: ScreenshotFormat = serde_json::from_value(params["format"].clone())?;
+    if size.is_none() && format == ScreenshotFormat::Png {
+        return Ok(json!({"data":encoded}));
+    }
+    let quality = params["quality"].as_u64().map(|v| v.min(100) as u8);
+    let encoded = encoded.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut source = decode_png(&STANDARD.decode(encoded)?)?;
+        if let Some((width, height)) = size
+            && (width != source.width() || height != source.height())
+        {
+            ensure!(
+                u64::from(width) * u64::from(height) <= 100_000_000,
+                "oversized CSS screenshot"
+            );
+            let mut out = Pixmap::new(width, height).context("invalid CSS dimensions")?;
+            let transform = Transform::from_scale(
+                width as f32 / source.width() as f32,
+                height as f32 / source.height() as f32,
+            );
+            let paint = tiny_skia::PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bilinear,
+                ..Default::default()
+            };
+            out.draw_pixmap(0, 0, source.as_ref(), &paint, transform, None);
+            source = out;
+        }
+        Ok(json!({"data":STANDARD.encode(encode(source,format,quality)?)}))
+    })
+    .await?
+}
+
 fn encode(mut pix: Pixmap, format: ScreenshotFormat, quality: Option<u8>) -> Result<Vec<u8>> {
     let (w, h) = (pix.width(), pix.height());
     match format {

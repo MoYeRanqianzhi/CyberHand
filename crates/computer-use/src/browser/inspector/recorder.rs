@@ -1,7 +1,9 @@
 //! WebKit does not install native bindings in user worlds. Waiting on a
 //! promise there keeps trusted input private and does not run a polling
 //! timer. A world or registration retiring drops its sender, cancelling
-//! that exact wait even if the old renderer never answers.
+//! that exact wait even if the old renderer never answers. Page-only
+//! inspectors also use this wait for main-world bindings. The two
+//! sources have distinct registration and delivery checks.
 use super::super::record::WORLD;
 use super::{Client, Scope, text};
 use anyhow::{Context, Result};
@@ -9,8 +11,8 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 impl Client {
-    pub(super) async fn recorder_event(&self, sid: &str, method: &str, p: &Value) -> Result<Value> {
-        let id = p["world"].as_i64().context("missing recorder world")?;
+    pub(super) async fn queue_event(&self, sid: &str, method: &str, p: &Value) -> Result<Value> {
+        let id = p["world"].as_i64().context("missing reader world")?;
         let key = text(p, "key")?;
         let result = if method == "Inspector.startRecorder" {
             // A world can be announced while the initial installation
@@ -28,8 +30,23 @@ impl Client {
             }
             self.start_recorder(sid, id, key).await
         } else {
-            self.read_recording(sid, id, key).await
+            self.read_queue(sid, id, key).await
         };
+        if self.webview {
+            // Navigation and disposal drop the owning world or channel.
+            // Only a failure for a still-live channel should surface.
+            if result.is_err()
+                && self
+                    .page(sid, |page| {
+                        Ok(page.worlds.contains_key(&id)
+                            && page.scripts.main_channel() == Some(key))
+                    })
+                    .unwrap_or(false)
+            {
+                result?;
+            }
+            return Ok(json!({}));
+        }
         if result.is_err() {
             // Navigation also cancels a wait. Only a gap in a live
             // recording should truncate the exported steps.
@@ -121,13 +138,19 @@ impl Client {
         Ok(())
     }
 
-    async fn read_recording(&self, sid: &str, id: i64, key: &str) -> Result<()> {
+    async fn read_queue(&self, sid: &str, id: i64, key: &str) -> Result<()> {
         let (tx, stop) = oneshot::channel();
         let Some((raw, target)) = self.page(sid, |page| {
-            if !page.scripts.active(key) || page.scripts.readers.contains_key(&(id, key.into())) {
+            let active = if self.webview {
+                page.scripts.main_channel() == Some(key)
+            } else {
+                page.scripts.active(key)
+            };
+            if !active || page.scripts.readers.contains_key(&(id, key.into())) {
                 return Ok(None);
             }
-            let Some(world) = page.worlds.get(&id).filter(|w| w.name == WORLD) else {
+            let name = if self.webview { "" } else { WORLD };
+            let Some(world) = page.worlds.get(&id).filter(|w| w.name == name) else {
                 return Ok(None);
             };
             page.scripts.readers.insert((id, key.into()), tx);
@@ -137,12 +160,17 @@ impl Client {
             return Ok(());
         };
         let scope = Scope::Renderer(sid, &target);
+        let prefix = if self.webview {
+            super::scripts::Scripts::view_prelude(key)
+        } else {
+            String::new()
+        };
         let data = self
             .send(
                 scope,
                 "Runtime.evaluate",
                 json!({
-                    "contextId":raw,"expression":format!("globalThis[{}].read()",json!(key))
+                    "contextId":raw,"expression":format!("{prefix}globalThis[{}].read()",json!(key))
                 }),
             )
             .await?;
@@ -159,18 +187,28 @@ impl Client {
         // may retire the document while the release acknowledgement is in flight.
         let sent = self.state(|s| -> Result<()> {
             let Some(page) = s.pages.get_mut(sid) else { return Ok(()) };
-            if !page.scripts.active(key) || page.scripts.readers.remove(&(id,key.into())).is_none() {
+            if page.scripts.readers.remove(&(id,key.into())).is_none() {
                 return Ok(());
             }
             let data = result?;
-            let batch = data["result"]["value"].as_array().context("missing recorded inputs")?;
-            for payload in batch {
-                let params = json!({"executionContextId":id,"name":key,"payload":payload,"overflow":payload.is_null()});
-                s.events.push_back(json!({"method":"Runtime.bindingCalled","sessionId":sid,"params":params}));
+            let batch = data["result"]["value"].as_array().context("invalid binding batch")?;
+            if self.webview {
+                if page.scripts.main_channel()!=Some(key) {return Ok(())}
+                anyhow::ensure!(!batch.is_empty() && batch.len()<=64,"invalid Web Inspector binding count");
+                for item in batch {
+                    let Some((name,payload))=item.as_str().and_then(|s|page.scripts.delivery("",key,s)) else { continue };
+                    let params=json!({"executionContextId":id,"name":name,"payload":payload});
+                    s.events.push_back(super::events::event(sid,"Runtime.bindingCalled",params));
+                }
+            }else{
+                if !page.scripts.active(key) {return Ok(())}
+                for payload in batch {
+                    let params = json!({"executionContextId":id,"name":key,"payload":payload,"overflow":payload.is_null()});
+                    s.events.push_back(super::events::event(sid,"Runtime.bindingCalled",params));
+                }
             }
-            s.events.push_back(json!({
-                "method":"Inspector.readRecording","sessionId":sid,"params":{"world":id,"key":key}
-            }));
+            let method=if self.webview {"Inspector.readBinding"}else{"Inspector.readRecording"};
+            s.events.push_back(super::events::event(sid,method,json!({"world":id,"key":key})));
             Ok(())
         });
         let _ = self.release(sid, &raw, object).await;

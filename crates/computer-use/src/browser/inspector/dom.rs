@@ -1,15 +1,57 @@
 //! The pipe protocols can adopt DOM objects across worlds, but they do
 //! not provide CDP backend node numbers. Keep one weak identity table
-//! per isolated document. The high bits select a live world and the low
+//! per document world. The high bits select a live world and the low
 //! bits name the exact node. Never resolve a stale ID by selector.
 use super::{Client, World, text};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::{collections::HashMap, sync::Arc};
+
+// The unpatched DOM domain reports a frame on the document nested in
+// its owner node. A request for the node streams just its ancestor
+// path. Retain only the ownership edges, never the DOM or its text.
+// getDocument resets node IDs, so serialize these lookups per page.
+#[derive(Default)]
+pub(super) struct ViewDom {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    frames: HashMap<u64, String>,
+}
+impl ViewDom {
+    pub(super) fn collect(&mut self, node: &Value) -> Result<()> {
+        // WebKit may continue to stream mutations after requestNode.
+        // Ignore those once the lookup releases its per-page guard.
+        if self.gate.try_lock().is_ok() {
+            return Ok(());
+        }
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            if let Some(document) = node.get("contentDocument") {
+                if let (Some(number), Some(frame)) =
+                    (node["nodeId"].as_u64(), document["frameId"].as_str())
+                {
+                    ensure!(
+                        self.frames.len() < 4096,
+                        "too many Web Inspector frame owners"
+                    );
+                    self.frames.insert(number, frame.to_owned());
+                }
+                stack.push(document);
+            }
+            for name in ["children", "shadowRoots", "nodes"] {
+                stack.extend(node[name].as_array().into_iter().flatten());
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn reset(&mut self) {
+        self.frames.clear();
+    }
+}
 
 const DESCRIBE: &str = concat!(
     "function(node){",
     include_str!("nodes.js"),
-    "\nreturn {id:registry().id(node),nodeType:node.nodeType,multiple:!!node.multiple}}"
+    "\nreturn {id:registry().id(node),nodeType:node.nodeType,multiple:!!node.multiple,owner:['iframe','frame','object','embed'].includes(node.localName)}}"
 );
 const RESOLVE: &str = concat!(
     "function(key){",
@@ -26,6 +68,68 @@ fn backend(world: i64, local: &Value) -> Result<u64> {
 }
 
 impl Client {
+    async fn view_node(&self, sid: &str, object: &str) -> Result<u64> {
+        self.page(sid, |page| {
+            page.view_dom.as_mut().unwrap().reset();
+            Ok(())
+        })?;
+        let tree = self.render(sid, "DOM.getDocument", json!({})).await?;
+        self.page(sid, |page| {
+            page.view_dom.as_mut().unwrap().collect(&tree["root"])
+        })?;
+        let reply = self
+            .render(sid, "DOM.requestNode", json!({"objectId":object}))
+            .await?;
+        reply["nodeId"]
+            .as_u64()
+            .filter(|v| *v != 0)
+            .context("detached Web Inspector node")
+    }
+
+    async fn view_lock(&self, sid: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let gate = self.page(sid, |page| {
+            Ok(Arc::clone(
+                &page
+                    .view_dom
+                    .as_ref()
+                    .context("Web Inspector page missing")?
+                    .gate,
+            ))
+        })?;
+        Ok(gate.lock_owned().await)
+    }
+
+    async fn view_owner(&self, sid: &str, frame: &str) -> Result<Value> {
+        let _lookup = self.view_lock(sid).await?;
+        // Requesting the child's document makes WebKit report its
+        // precise owner, including for identical URLs and origins.
+        let context = self.page(sid, |page| {
+            Ok(page.worlds[&page.world(frame, "")?].raw.clone())
+        })?;
+        let doc = self
+            .render(
+                sid,
+                "Runtime.evaluate",
+                json!({"expression":"document","contextId":context}),
+            )
+            .await?;
+        let object = text(&doc["result"], "objectId")?;
+        let lookup = self.view_node(sid, object).await;
+        let _ = self.release(sid, &context, object).await;
+        lookup?;
+        let node = self.page(sid, |page| {
+            let dom = page.view_dom.as_ref().unwrap();
+            dom.frames
+                .iter()
+                .find_map(|(key, v)| (v == frame).then_some(*key))
+                .context("frame owner detached")
+        })?;
+        let mut result = self
+            .render(sid, "DOM.resolveNode", json!({"nodeId":node}))
+            .await?;
+        Ok(result["object"].take())
+    }
+
     async fn adopt(
         &self,
         sid: &str,
@@ -33,6 +137,13 @@ impl Client {
         object: Option<&str>,
         frame: &str,
     ) -> Result<Value> {
+        if self.webview {
+            ensure!(
+                object.is_none(),
+                "Web Inspector cannot adopt nodes across documents"
+            );
+            return self.view_owner(sid, frame).await;
+        }
         let frame = self.page(sid, |page| Ok(page.raw_frame(frame)?.to_string()))?;
         let mut options = json!({"executionContextId":world.raw});
         if let Some(object) = object {
@@ -89,7 +200,11 @@ impl Client {
         let (id, isolated) = self.isolated(sid, &source.frame)?;
         let object = text(p, "objectId")?;
         let raw = self.page(sid, |page| Ok(page.raw_frame(&source.frame)?.to_owned()))?;
-        let frame = if self.firefox {
+        let frame = if self.webview {
+            // Stock WebKit has no DOM.describeNode. The object is
+            // already in the only document world supplied by the page.
+            Value::Null
+        } else if self.firefox {
             self.render(
                 sid,
                 "Page.describeNode",
@@ -111,7 +226,23 @@ impl Client {
             let _ = self.release(sid, &isolated.raw, key).await;
             result?
         };
-        info["frameId"] = frame["contentFrameId"].clone();
+        info["frameId"] = if self.webview && info["owner"] == true {
+            let _lookup = self.view_lock(sid).await?;
+            let number = self.view_node(sid, object).await?;
+            self.page(sid, |page| {
+                let frame = page.view_dom.as_ref().unwrap().frames.get(&number);
+                // A provisional or detached document may have a DOM
+                // entry without a matching live child in this parent.
+                Ok(json!(frame.filter(|id| {
+                    page.frames
+                        .get(*id)
+                        .is_some_and(|f| f["parentId"] == source.frame)
+                })))
+            })?
+        } else {
+            frame["contentFrameId"].clone()
+        };
+        info.as_object_mut().unwrap().remove("owner");
         Ok(json!({"node":info}))
     }
 

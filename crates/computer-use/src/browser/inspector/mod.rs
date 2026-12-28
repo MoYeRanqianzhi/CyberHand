@@ -14,6 +14,7 @@ mod screencast;
 mod scripts;
 #[cfg(windows)]
 mod webkit_process;
+mod webview;
 mod worker;
 
 use super::{Engine, Launch, pipe::Pipe, wire::Transport};
@@ -43,6 +44,7 @@ pub(super) struct Inspector {
 #[derive(Clone)]
 struct Client {
     firefox: bool,
+    webview: bool,
     webmcp: bool,
     renderer: Option<String>,
     proxy: Option<super::Proxy>,
@@ -79,6 +81,11 @@ struct Pending {
 #[derive(Default)]
 struct Page {
     native: String,
+    // Stock Web Inspector offers only the document world. The native
+    // shell keeps separate isolated worlds for every frame.
+    view_dom: Option<dom::ViewDom>,
+    navigation: Option<oneshot::Sender<Value>>,
+    view_input: Option<(i64, String)>,
     // A dedicated worker has its own runtime and object table. Its
     // commands must go through the creating page and original renderer.
     worker: Option<worker::Owner>,
@@ -134,6 +141,11 @@ impl Page {
         }
     }
     fn world(&self, frame: &str, name: &str) -> Result<i64> {
+        let name = if self.view_dom.is_some() && name == "CyberHand" {
+            ""
+        } else {
+            name
+        };
         self.worlds
             .iter()
             .rev()
@@ -143,12 +155,23 @@ impl Page {
     }
     fn clear(&mut self) {
         self.worlds.clear();
+        if let Some(dom) = &mut self.view_dom {
+            dom.reset();
+        }
+        self.view_input = None;
         self.listeners.clear();
         self.scripts.readers.clear();
         self.objects.clear();
     }
     fn remove_world(&mut self, id: i64) {
         self.worlds.remove(&id);
+        if self
+            .view_input
+            .as_ref()
+            .is_some_and(|(world, _)| *world == id)
+        {
+            self.view_input = None;
+        }
         self.listeners.remove(&id);
         self.scripts.readers.retain(|(world, _), _| *world != id);
         self.objects.retain(|_, (world, _)| *world != id);
@@ -173,6 +196,7 @@ impl Inspector {
         Self {
             client: Client {
                 firefox: options.browser == Engine::Firefox,
+                webview: false,
                 webmcp: options.webmcp,
                 renderer: None,
                 proxy: options.proxy.clone(),
@@ -212,7 +236,10 @@ impl Inspector {
         }
         let before = if matches!(
             method,
-            "Inspector.readRecording" | "Inspector.startRecorder" | "Page.screencastFrameAck"
+            "Inspector.readRecording"
+                | "Inspector.readBinding"
+                | "Inspector.startRecorder"
+                | "Page.screencastFrameAck"
         ) {
             None
         } else {
@@ -274,7 +301,11 @@ impl Transport for Inspector {
             if let Some(event) = self.client.state(|s| s.events.pop_front()) {
                 if matches!(
                     event["method"].as_str(),
-                    Some("Inspector.readRecording" | "Inspector.startRecorder")
+                    Some(
+                        "Inspector.readRecording"
+                            | "Inspector.readBinding"
+                            | "Inspector.startRecorder"
+                    )
                 ) {
                     self.enqueue(event)?;
                     continue;
@@ -337,6 +368,19 @@ impl Client {
         params: Value,
         stop: Option<oneshot::Receiver<()>>,
     ) -> Result<Value> {
+        if self.webview {
+            match scope {
+                Scope::Browser => ensure!(
+                    method == "Inspector.connect",
+                    "{method} needs the WebKit browser process"
+                ),
+                Scope::Proxy(_) => ensure!(
+                    method.starts_with("Target.") || method == "Inspector.disconnect",
+                    "{method} needs the WebKit browser process"
+                ),
+                Scope::Renderer(..) => {}
+            }
+        }
         let (tx, rx) = oneshot::channel();
         let (session, renderer) = match scope {
             Scope::Browser => ("", ""),

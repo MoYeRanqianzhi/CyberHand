@@ -341,6 +341,35 @@ try {
 
 通过 HTTP 或 WebSocket 接入时，默认把上传和拖放的文件按块传给浏览器。单次合计上限 64 MiB，只支持普通文件。浏览器和 CyberHand 确实能访问相同路径时，用 `isLocal: true` 或 `--is-local` 直接交给浏览器读取。从本机资料目录接入默认使用本地路径。连接到本机端口也可能经过远程转发，请按实际的文件系统选择。脚本文件仍需工作区授权。
 
+### 接入已打开的 WebKit 页面
+
+在主机上指定受信任的 Web Inspector 调试端点。使用设备或宿主已经提供的 HTTP(S) 或 WebSocket 地址，CyberHand 不会安装设备代理或启动另一个浏览器。
+
+```sh
+ch browser -s phone attach --browser=webkit --cdp=http://127.0.0.1:9221
+ch browser -s phone tab-list
+ch browser -s phone snapshot
+ch browser -s phone close
+```
+
+HTTP(S) 连接会读取端点下的 `/json`，接入列表中已有的页面，最多 32 个。发现和握手使用相同的来源检查和请求头规则。直接指定页面的 `ws://` 或 `wss://` 地址只接入该页。要接入后来打开的页面，请重新连接。关闭连接会保留应用和标签。显式调用 `page.close()` 会请求页面关窗，应用可以拒绝关窗。
+
+脚本、Harness 和 MCP 只可选择宿主授权的端点。在 `browser.jsonc` 的 `presets` 下添加名为 `phone` 的预设，设置 `"browserName": "webkit"` 和 `"cdpEndpoint": "http://127.0.0.1:9221"`。MCP 调用 `browser_attach` 时传入 `browser: "webkit"` 和 `preset: "phone"`。
+
+```js
+const views = await webkit.connectOverCDP({preset: "phone"})
+try {
+  const pages = views.contexts()[0].pages()
+  return await Promise.all(pages.map(page => page.title()))
+} finally {
+  await views.close()
+}
+```
+
+Rust 使用 `Browser::connect_webkit(endpoint, CdpOptions::default()).await?`。接口名称沿用 Playwright 的脚本习惯，实际通信使用 Web Inspector 的页面协议。
+
+页面协议可用于主框架导航、定位、表单操作、求值、回调、网络拦截和截图。WebKit 限制顶层 `data:` 跳转，CyberHand 在新的不透明来源中加载这类内容，最终地址为临时 `blob:` URL。输入通过页面合成事件，无法满足要求 `isTrusted` 的网站。定位和脚本共享页面环境，只连接可信应用。上下文 Cookie 操作限于发现顺序中首个仍连接页面可见的范围。不支持新建标签、私有上下文、原生录屏、隔离环境录制或本地文件路径共享。需要独立资料和完整控制时，使用 `webkit.launch()`。
+
 ### 连接 Playwright 服务器
 
 宿主在 `browser.jsonc` 的 `presets` 下配置命名预设，例如给 `lab` 设置 `browserName`、`wsEndpoint` 和 `contextOptions`。需要握手请求头时在同一预设使用 `wsHeaders`。每个新建的上下文独立应用这些默认设置。可以直接用 `tab-new URL --isolated-context=review` 创建首个页面，之后在同一连接中再次指定这个名称会复用该上下文。借用已打开的上下文会保留其原有设置和页面。

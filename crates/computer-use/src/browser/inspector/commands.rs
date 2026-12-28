@@ -62,7 +62,9 @@ impl Client {
             })?;
         }
         self.send(scope, "Runtime.enable", json!({})).await?;
-        self.webkit_world(scope, "CyberHand").await?;
+        if !self.webview {
+            self.webkit_world(scope, "CyberHand").await?;
+        }
         for (method, params) in [
             ("Console.enable", json!({})),
             ("Worker.enable", json!({})),
@@ -78,7 +80,9 @@ impl Client {
                 json!({"enabled":true}),
             ),
         ] {
-            self.send(scope, method, params).await?;
+            if !self.webview || method != "Page.setInterceptFileChooserDialog" {
+                self.send(scope, method, params).await?;
+            }
         }
         if provisional {
             self.restore_webkit_settings(sid, target).await?;
@@ -111,12 +115,20 @@ impl Client {
             )
             .await?;
         } else {
-            self.proxy(sid, "Dialog.enable", json!({})).await?;
-            // Give each automated page a focused document even when a
-            // sibling was created last. This does not foreground an OS
-            // window or direct keyboard input at the user's desktop.
-            self.proxy(sid, "Emulation.setActiveAndFocused", json!({"active":true}))
-                .await?;
+            if self.webview {
+                // Stock inspectors acquire the Target domain only after
+                // the initial target notification. Resume provisional
+                // pages after their network and script setup is ready.
+                self.proxy(sid, "Target.setPauseOnStart", json!({"pauseOnStart":true}))
+                    .await?;
+            } else {
+                self.proxy(sid, "Dialog.enable", json!({})).await?;
+                // Give each automated page a focused document even when a
+                // sibling was created last. This does not foreground an OS
+                // window or direct keyboard input at the user's desktop.
+                self.proxy(sid, "Emulation.setActiveAndFocused", json!({"active":true}))
+                    .await?;
+            }
             let target = self.page(sid, |p| Ok(p.target.clone()))?;
             self.webkit_target(sid, &target, false).await?;
         }
@@ -124,6 +136,9 @@ impl Client {
     }
 
     async fn command_root(&self, method: &str, p: &Value) -> Result<Value> {
+        if self.webview && method != "Target.getTargetInfo" {
+            return self.view_root(method, p).await;
+        }
         let ff = self.firefox;
         let mut options = fields(p, &["browserContextId"]);
         if options["browserContextId"] == "" {
@@ -329,6 +344,9 @@ impl Client {
     }
 
     async fn navigate(&self, sid: &str, p: &Value) -> Result<Value> {
+        if self.webview {
+            return self.view_navigate(sid, p).await;
+        }
         let (id, raw) = self.page(sid, |page| {
             let frame = p["frameId"].as_str().unwrap_or(&page.native);
             Ok((frame.to_owned(), page.raw_frame(frame)?.to_owned()))
@@ -383,6 +401,8 @@ impl Client {
         match method {
             // A page-scoped close runs unload checks. The unconditional
             // Target.closeTarget path remains available for teardown.
+            "Page.close" if self.webview=>self.close_view(sid).await,
+            "Inspector.resumeTarget" if self.webview=>self.proxy(sid,"Target.resume",json!({"targetId":p["targetId"]})).await,
             "Page.close" if ff => self.render(sid,"Page.close",json!({"runBeforeUnload":true})).await,
             "Page.close"=> {
                 let id=self.page(sid,|page|Ok(page.native.clone()))?;
@@ -391,7 +411,7 @@ impl Client {
             "Inspector.initialize" => self.initialize(sid).await,
             "Inspector.worker" => self.initialize_worker(sid).await,
             "Inspector.positionUnavailable" | "Browser.grantPermissions" | "Browser.resetPermissions" if !ff => self.script(sid,method,p).await,
-            "Inspector.startRecorder" | "Inspector.readRecording" if !ff => self.recorder_event(sid,method,p).await,
+            "Inspector.startRecorder" | "Inspector.readRecording" | "Inspector.readBinding" if !ff => self.queue_event(sid,method,p).await,
             "Inspector.flushRecording" if !ff => self.flush_recording(sid, text(p,"key")?).await,
             "Runtime.addBinding" | "Runtime.removeBinding" | "Page.addScriptToEvaluateOnNewDocument" | "Page.removeScriptToEvaluateOnNewDocument" | "Inspector.retireScripts" => self.script(sid,method,p).await,
             "Inspector.auth" if !ff => self.proxy(sid, "Emulation.setAuthCredentials", p.clone()).await,
@@ -435,11 +455,13 @@ impl Client {
             }),
             "Page.navigate" => self.navigate(sid, p).await,
             "redirectNavigationRequest" => self.redirect_navigation(sid, p).await,
+            "Page.goBack" | "Page.goForward" if self.webview=>self.view_history(sid,method).await,
             "Page.goBack" | "Page.goForward" => {
                 let options = if ff { json!({"frameId":self.page(sid,|page|Ok(page.root.clone()))?}) } else { json!({}) };
                 self.render(sid, method, options).await
             }
             "Page.reload" => self.render(sid, method, if ff { json!({}) } else { p.clone() }).await,
+            "Page.bringToFront" if self.webview=>self.render(sid,"Runtime.evaluate",json!({"expression":"window.focus()","emulateUserGesture":true})).await,
             "Page.bringToFront" => {
                 if ff {
                     return self.render(sid, method, json!({})).await;
@@ -459,6 +481,8 @@ impl Client {
             "Emulation.setDefaultBackgroundColorOverride" if !ff => {
                 self.render(sid,"Page.setDefaultBackgroundColorOverride",p.clone()).await
             }
+            "Page.startScreencast" | "Page.stopScreencast" | "Page.screencastFrameAck" if self.webview =>
+                bail!("Web Inspector has no native screencast transport"),
             "Page.startScreencast" | "Page.stopScreencast" | "Page.screencastFrameAck" =>
                 Box::pin(self.cast(sid,method,p)).await,
             "Page.captureScreenshot" => {
@@ -484,15 +508,28 @@ impl Client {
                     clip[key] = json!(clip[key].as_f64().context("invalid clip")?.round() as i64)
                 }
                 clip["coordinateSystem"] = json!("Page");
-                clip["omitDeviceScaleFactor"] = json!(css);
-                clip["format"] = p["format"].clone();
-                if p["quality"].is_number() {
-                    clip["quality"] = p["quality"].clone()
-                }
+                let size = if self.webview {
+                    let width = clip["width"].as_i64().unwrap();
+                    let height = clip["height"].as_i64().unwrap();
+                    ensure!((1..=32767).contains(&width) && (1..=32767).contains(&height), "invalid Web Inspector snapshot size");
+                    css.then_some((width as u32,height as u32))
+                } else {
+                    clip["omitDeviceScaleFactor"] = json!(css);
+                    clip["format"] = p["format"].clone();
+                    if p["quality"].is_number() {
+                        clip["quality"] = p["quality"].clone()
+                    }
+                    None
+                };
                 let data = self.render(sid, "Page.snapshotRect", clip).await?;
-                let (_, bytes) = text(&data, "dataURL")?.split_once(',').context("invalid screenshot")?;
+                let (header, bytes) = text(&data, "dataURL")?.split_once(',').context("invalid screenshot")?;
+                if self.webview {
+                    ensure!(header.eq_ignore_ascii_case("data:image/png;base64"),"Web Inspector did not return a PNG");
+                    return super::super::capture::view_snapshot(bytes,p,size).await;
+                }
                 Ok(json!({"data":bytes}))
             }
+            _ if self.webview && method.starts_with("Input.")=> self.view_input(sid,method,p).await,
             "Input.insertText" => self.render(sid, "Page.insertText", p.clone()).await,
             "Input.dispatchKeyEvent" => {
                 if ff {

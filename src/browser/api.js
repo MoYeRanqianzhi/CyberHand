@@ -1298,7 +1298,7 @@ function __browserAPI(host,delay=__chDelay) {
                 return session(params.session || autoName("connect")).connect({...params,browser})
             },
             async connectOverCDP(endpoint,opts={}) {
-                if(browser!=="chromium")throw new Error("Connecting over CDP is only supported in Chromium")
+                if(browser==="firefox")throw new Error("Firefox requires a Playwright endpoint")
                 const params=typeof endpoint==="string"?{...opts,endpointURL:endpoint}:endpoint
                 if(!params || typeof params!=="object")throw new TypeError("Expected an endpoint or connection options")
                 return session(params.session || autoName("cdp")).attach({...params,browser,overCDP:true})

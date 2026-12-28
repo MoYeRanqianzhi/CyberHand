@@ -257,6 +257,15 @@ impl Client {
             self.webkit_override(sid, key, "Page.overrideUserPreference", options)
                 .await?;
         }
+        // Stock inspectors implement user preferences but have no
+        // separate command to override the forced-colors feature.
+        if self.webview {
+            anyhow::ensure!(
+                feature("forced-colors").is_none(),
+                "Web Inspector cannot override forced colors"
+            );
+            return Ok(json!({}));
+        }
         let colors = match feature("forced-colors") {
             Some("active") => json!({"forcedColors":"Active"}),
             Some("none") => json!({"forcedColors":"None"}),
@@ -279,7 +288,9 @@ impl Client {
                     .await;
             }
             "Emulation.setUserAgentOverride" => {
-                if let Some(platform) = p.get("platform") {
+                if !self.webview
+                    && let Some(platform) = p.get("platform")
+                {
                     self.webkit_override(
                         sid,
                         "platform",

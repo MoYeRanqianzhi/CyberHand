@@ -1,5 +1,6 @@
-// Installed only in the isolated world. A new document receives a new
-// world number even if the engine reuses its own native context ID.
+// Each document has one table in the isolated world, or in the page's
+// main world on a page-only Web Inspector. A new document receives a
+// new world number even if the engine reuses its native context ID.
 // Weak references let the page discard detached trees between actions.
 function registry() {
   if (globalThis.__cyberhandNodes) return globalThis.__cyberhandNodes

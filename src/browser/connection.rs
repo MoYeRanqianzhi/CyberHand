@@ -277,10 +277,7 @@ pub(super) async fn attach(
 ) -> Result<Browser> {
     let (endpoint, headers, trusted) = profile.connection.resolve(p, access)?;
     let mut engine = profile.launch.browser;
-    ensure!(
-        engine.family() == "chromium",
-        "CDP and browser extensions require Chromium"
-    );
+
     let mut extension: Extension =
         serde_json::from_value(p.get("extension").cloned().unwrap_or(json!("cyberhand")))?;
     let mut executable = profile.launch.executable.clone();
@@ -303,6 +300,25 @@ pub(super) async fn attach(
         limit = 300_000
     }
     let timeout = Duration::from_millis(limit);
+    if engine == Engine::WebKit {
+        ensure!(
+            trusted && p.get("extension").is_none(),
+            "use a Web Inspector endpoint supplied by the host"
+        );
+        let endpoint = endpoint.context("WebKit requires a Web Inspector endpoint")?;
+        let options = CdpOptions {
+            is_local: profile.is_local.unwrap_or(false),
+            headers,
+            timeout,
+            artifacts: profile.launch.artifacts.clone(),
+            ..Default::default()
+        };
+        return Browser::connect_webkit(&endpoint, options).await;
+    }
+    ensure!(
+        engine.family() == "chromium",
+        "CDP and browser extensions require Chromium"
+    );
     if let Some(raw) = endpoint {
         let mut location = if raw.contains("://") {
             Url::parse(&raw)?

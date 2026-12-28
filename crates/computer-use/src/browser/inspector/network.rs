@@ -339,7 +339,11 @@ impl Client {
             } else {
                 "Network.removeInterception"
             },
-            json!({"url":"","stage":"request"}),
+            if self.webview {
+                json!({"url":".*","stage":"request","isRegex":true})
+            } else {
+                json!({"url":"","stage":"request"})
+            },
         )
         .await?;
         if !enabled {
@@ -355,6 +359,9 @@ impl Client {
     pub(super) async fn network(&self, sid: &str, method: &str, p: &Value) -> Result<Value> {
         let ff = self.firefox;
         match method {
+            "Network.getCookies" if self.webview => {
+                self.read_cookies(json!({"page":sid}), &p["urls"]).await
+            }
             "Network.getCookies" => self.read_cookies(self.context(sid)?, &p["urls"]).await,
             "Network.getResponseBody" => {
                 let data = self.render(sid, method, fields(p, &["requestId"])).await?;

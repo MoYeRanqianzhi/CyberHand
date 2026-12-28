@@ -49,7 +49,7 @@ const TOOLS: &[Spec] = &[
     ),
     (
         "attach",
-        "Request tab approval in the installed browser extension or attach to a host-configured CDP preset",
+        "Request tab approval in the installed browser extension or use a host preset for Chromium CDP or existing WebKit Web Inspector pages",
         "",
         "browser extension preset noDefaults slowMo artifactsDir downloadsPath tracesDir",
     ),
@@ -674,7 +674,7 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
                     ("har_start"|"har_save","mode")=>json!({"type":"string","enum":["full","minimal"]}),
                     ("har_start"|"har_save"|"har_stop","content")=>json!({"type":"string","enum":["embed","attach","omit"]}),
                     ("open"|"connect"|"launch_server","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]}),
-                    ("attach","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge"]}),
+                    ("attach","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge","webkit"]}),
                     ("credentials", "operation") => json!({"type":"string","enum":["install","create","get","delete"]}),
                     ("clock", "operation") => json!({"type":"string","enum":["install","pauseAt","resume","setFixedTime","setSystemTime","runFor","fastForward","status","reset"]}),
                     ("clock", "time" | "ticks") => json!({"type":["number","string"]}),

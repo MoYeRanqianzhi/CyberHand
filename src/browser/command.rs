@@ -30,6 +30,7 @@ pub(crate) const HELP: &str = r##"Examples
   ch browser attach --extension=cyberhand --browser=chrome
   ch browser attach --extension=playwright --browser=msedge
   ch browser attach --cdp=http://127.0.0.1:9222
+  ch browser attach --browser=webkit --cdp=http://127.0.0.1:9221
   ch browser attach --preset=lab --no-defaults
   ch browser attach --cdp=remote-debugging://chromium --profile=DIR
   ch browser attach --cdp=extension://chrome

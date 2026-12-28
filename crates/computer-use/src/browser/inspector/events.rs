@@ -19,6 +19,17 @@ impl Client {
         if message["method"] == "Target.dispatchMessageFromTarget" {
             renderer = text(&message["params"], "targetId")?.into();
             message = serde_json::from_str(text(&message["params"], "message")?)?;
+            if self.webview
+                && let Some(method) = message["method"].as_str()
+                && !matches!(
+                    method.split('.').next(),
+                    Some(
+                        "Page" | "DOM" | "Runtime" | "Console" | "Worker" | "Network" | "Inspector"
+                    )
+                )
+            {
+                return Ok(None);
+            }
         }
         self.state(|s| {
             if let Some(id) = message["id"].as_u64() {
@@ -30,6 +41,9 @@ impl Client {
                     return Ok(None);
                 }
                 let delivery = owner.map_or(&pending.session, |owner| &owner.parent);
+                if self.webview && (*delivery!=sid || (pending.renderer.is_empty() && !renderer.is_empty())) {
+                    return Ok(None);
+                }
                 if !firefox && !pending.renderer.is_empty() {
                     if renderer.is_empty() && message.get("error").is_none() {
                         return Ok(None);
@@ -78,6 +92,9 @@ impl Client {
                 "Target.targetCreated" => {
                     let info = &p["targetInfo"];
                     if info["type"] != "page" {
+                        if self.webview && info["isPaused"]==true {
+                            return Ok(Some(event(&sid,"Inspector.resumeTarget",info.clone())));
+                        }
                         return Ok(None);
                     }
                     let target = text(info, "targetId")?;
@@ -289,6 +306,16 @@ impl State {
         let emit = |method: &str, p: Value| event(sid, method, p);
         let raw = p["frameId"].as_str().unwrap_or_default().to_owned();
         let normalized = match method {
+            "DOM.setChildNodes" | "DOM.childNodeInserted" | "DOM.documentUpdated" => {
+                if let Some(dom) = &mut page.view_dom {
+                    match method {
+                        "DOM.documentUpdated" => dom.reset(),
+                        "DOM.childNodeInserted" => dom.collect(&p["node"])?,
+                        _ => dom.collect(&p)?,
+                    }
+                }
+                return Ok(());
+            }
             // Firefox reports the initial about:blank as a committed
             // frame even for popups that already have a pending URL.
             "Page.ready" if firefox => emit(method, p),
@@ -335,6 +362,11 @@ impl State {
                     page.frames.clear()
                 }
                 frame["id"] = json!(page.frame(&id));
+                if id == page.root
+                    && let Some(tx) = page.navigation.take()
+                {
+                    let _ = tx.send(json!({"frameId":page.native,"loaderId":frame["loaderId"]}));
+                }
                 page.frames.insert(id, frame.clone());
                 emit("Page.frameNavigated", json!({"frame":frame}))
             }
@@ -347,10 +379,22 @@ impl State {
                     frame["url"] = p["url"].clone()
                 }
                 p["frameId"] = json!(page.frame(&raw));
+                if raw == page.root
+                    && let Some(tx) = page.navigation.take()
+                {
+                    let _ = tx.send(json!({"frameId":page.native}));
+                }
                 emit("Page.navigatedWithinDocument", p)
             }
             "Page.eventFired" | "Page.domContentEventFired" | "Page.loadEventFired" => {
-                let Some(frame) = page.frames.get(&raw) else {
+                // Stock WebKit sends only a timestamp for top-level
+                // load events. Frame-specific events retain their ID.
+                let key = if page.view_dom.is_some() && raw.is_empty() {
+                    &page.root
+                } else {
+                    &raw
+                };
+                let Some(frame) = page.frames.get(key) else {
                     return Ok(());
                 };
                 let name = match method {
@@ -395,6 +439,13 @@ impl State {
                         name: name.into(),
                     },
                 );
+                if page.view_dom.is_some()
+                    && name.is_empty()
+                    && let Some(key) = page.scripts.main_channel()
+                {
+                    self.events
+                        .push_back(emit("Inspector.readBinding", json!({"world":id,"key":key})));
+                }
                 if !firefox && name == super::super::record::WORLD {
                     for (key, _) in page.scripts.recorders() {
                         self.events.push_back(emit(
@@ -431,6 +482,11 @@ impl State {
                 emit("Page.javascriptDialogClosed", p)
             }
             "Page.bindingCalled" | "Runtime.bindingCalled" => {
+                // External inspectors deliver only through a Promise
+                // tied to a host-selected frame, never a claimed world.
+                if page.view_dom.is_some() {
+                    return Ok(());
+                }
                 let raw = &p[if firefox {
                     "executionContextId"
                 } else {

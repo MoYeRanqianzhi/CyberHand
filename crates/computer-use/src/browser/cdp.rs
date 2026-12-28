@@ -79,20 +79,17 @@ pub(super) fn validate(url: &Url) -> Result<()> {
     Ok(())
 }
 
-async fn discover(mut endpoint: Url, headers: &HeaderMap) -> Result<Url> {
-    endpoint.set_path(&format!(
-        "{}/json/version",
-        endpoint.path().trim_end_matches('/')
-    ));
+pub(super) async fn discovery(mut endpoint: Url, path: &str, headers: &HeaderMap) -> Result<Value> {
+    endpoint.set_path(&format!("{}/{path}", endpoint.path().trim_end_matches('/')));
     let mut request = Request::get(endpoint.as_str()).body(Full::new(Bytes::new()))?;
     *request.headers_mut() = headers.clone();
     let response = request::transport()
         .request(request)
         .await
-        .context("CDP discovery failed")?;
+        .context("browser discovery failed")?;
     ensure!(
         response.status().is_success(),
-        "CDP discovery returned HTTP {}",
+        "browser discovery returned HTTP {}",
         response.status()
     );
     let mut body = response.into_body();
@@ -101,18 +98,27 @@ async fn discover(mut endpoint: Url, headers: &HeaderMap) -> Result<Url> {
         if let Ok(bytes) = frame?.into_data() {
             ensure!(
                 data.len() + bytes.len() <= 65536,
-                "CDP version response too large"
+                "browser discovery response too large"
             );
             data.extend_from_slice(&bytes)
         }
     }
-    let info: Value = serde_json::from_slice(&data)?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
+async fn discover(endpoint: Url, headers: &HeaderMap) -> Result<Url> {
+    let info = discovery(endpoint.clone(), "json/version", headers).await?;
     let socket = Url::parse(
         info["webSocketDebuggerUrl"]
             .as_str()
             .context("no browser WebSocket")?,
     )?;
-    validate(&socket)?;
+    check_socket(&endpoint, &socket)?;
+    Ok(socket)
+}
+
+pub(super) fn check_socket(endpoint: &Url, socket: &Url) -> Result<()> {
+    validate(socket)?;
     // A proxy may advertise a different authority or downgrade TLS.
     // In that case the host can supply the actual WebSocket explicitly.
     let same_host = socket.host() == endpoint.host()
@@ -128,7 +134,7 @@ async fn discover(mut endpoint: Url, headers: &HeaderMap) -> Result<Url> {
             ),
         "CDP discovery changed origin. Supply the trusted browser WebSocket directly"
     );
-    Ok(socket)
+    Ok(())
 }
 
 impl Browser {
