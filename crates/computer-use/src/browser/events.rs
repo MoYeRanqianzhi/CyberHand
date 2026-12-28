@@ -396,7 +396,7 @@ impl State {
                             .trace_event(trace, &mut self.hars, t, self.sequence, method, p)
                     }
                 }
-                t.frame_event(method, p);
+                let removed = t.frame_event(method, p);
                 if method == "Page.frameNavigated" {
                     t.webmcp.forget(&p["frame"]["id"]);
                 }
@@ -604,6 +604,16 @@ impl State {
                 if new_page_document && !self.scripts.is_empty() {
                     let tab = t.info.id.clone();
                     effects.extend(self.release_evaluations(&tab));
+                }
+                // A renderer swap may only announce the replacement
+                // document. Mirror the implicit removals in the public
+                // journal, with descendants detached before parents.
+                for frame in removed.into_iter().rev() {
+                    self.observe(
+                        session,
+                        "Page.frameDetached",
+                        &json!({"frameId":frame,"reason":"remove"}),
+                    );
                 }
             }
         }

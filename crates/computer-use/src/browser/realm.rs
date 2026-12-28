@@ -57,9 +57,15 @@ impl Target {
     // can retire the remote renderer on navigation without sending a
     // second frameDetached for that slot. A new document cannot contain
     // any descendant from its predecessor, even if it reuses the root.
-    fn retire_children(&mut self, id: &str) {
+    fn retire_children(&mut self, id: &str, removed: &mut Vec<String>) {
         if id == self.native {
-            self.frames.retain(|f| f.id == id);
+            self.frames.retain(|f| {
+                if f.id == id {
+                    return true;
+                }
+                removed.push(f.id.clone());
+                false
+            });
         } else if self
             .frames
             .iter()
@@ -71,6 +77,7 @@ impl Target {
             self.frames.retain(|f| {
                 if f.parent_id.as_ref().is_some_and(|p| retired.contains(p)) {
                     retired.insert(f.id.clone());
+                    removed.push(f.id.clone());
                     false
                 } else {
                     true
@@ -86,7 +93,8 @@ impl Target {
         self.frames.push(Frame::new(id, None));
         self.frames.last_mut().unwrap()
     }
-    pub fn frame_event(&mut self, method: &str, p: &Value) {
+    pub fn frame_event(&mut self, method: &str, p: &Value) -> Vec<String> {
+        let mut removed = vec![];
         let id = p["frameId"].as_str().unwrap_or_default();
         match method {
             "Page.frameAttached" => {
@@ -95,17 +103,18 @@ impl Target {
             "Page.frameNavigated" => {
                 let f = &p["frame"];
                 if let Some(id) = f["id"].as_str() {
-                    self.retire_children(id);
+                    self.retire_children(id, &mut removed);
                     self.frame_info(id).update(f);
                 }
             }
             "Page.navigatedWithinDocument" => self.frame_info(id).update(p),
             "Page.frameDetached" if p["reason"] != "swap" => {
-                self.retire_children(id);
+                self.retire_children(id, &mut removed);
                 self.frames.retain(|f| f.id != id);
             }
             _ => {}
         }
+        removed
     }
 }
 
@@ -132,13 +141,17 @@ fn frame_swap_survives_only_in_its_own_document() {
         &json!({"frameId":"root","url":"about:blank#same"}),
     );
     assert_eq!(target.frames.len(), 4);
-    target.frame_event(
+    let removed = target.frame_event(
         "Page.frameNavigated",
         &json!({"frame":{"id":"local","parentId":"root"}}),
     );
+    assert_eq!(removed, ["remote"]);
     assert_eq!(target.frames.len(), 3);
     assert!(!target.frames.iter().any(|f| f.id == "remote"));
-    target.frame_event("Page.frameNavigated", &json!({"frame":{"id":"root"}}));
+    assert_eq!(
+        target.frame_event("Page.frameNavigated", &json!({"frame":{"id":"root"}})),
+        ["local", "sibling"]
+    );
     assert_eq!(state.frames_for("s").len(), 1);
 }
 

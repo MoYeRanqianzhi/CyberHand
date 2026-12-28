@@ -240,6 +240,8 @@ async function bindings(a,b){
     const script=await a.addInitScript(({run,arg})=>{window.fromInit=run(arg.self.n,arg.bytes[0])},
         {run:(n,m)=>n+BigInt(m),arg:input},{exposeFunctions:true})
     await a.goto('data:text/html,<title>Again</title>')
+    assert(child.isDetached(), 'old subframe survived document replacement')
+    assert.equal(a.frames().length,1)
     assert.equal(await a.evaluate(()=>window.fromInit),7n)
     await script.dispose()
     await local.dispose()

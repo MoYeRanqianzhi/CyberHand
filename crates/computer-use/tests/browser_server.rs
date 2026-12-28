@@ -9,7 +9,10 @@ use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
 async fn peer(engine: Engine, endpoint: &str, mode: &str) -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let mut cmd = Command::new("node");
-    cmd.arg("tests/browser_server.cjs")
+    // Assertion diagnostics can traverse the circular protocol object
+    // graph. Bound the disposable test client separately from the host.
+    cmd.arg("--max-old-space-size=512")
+        .arg("tests/browser_server.cjs")
         .arg(engine.family())
         .arg(mode)
         .env("CH_ENDPOINT", endpoint)
