@@ -1,6 +1,7 @@
 //! In-process Playwright protocol client for an explicitly supplied
 //! endpoint. The remote browser owns contexts, pages and evaluation
 //! worlds. A connection never opens a second native debugger transport.
+mod callbacks;
 mod commands;
 mod input;
 mod network;
@@ -50,7 +51,8 @@ impl Default for ConnectOptions {
 /// two connections share pages. Dropping it disconnects only this client.
 pub struct PlaywrightBrowser {
     rpc: Rpc,
-    input: std::sync::Mutex<Vec<input::Held>>,
+    input: std::sync::Arc<std::sync::Mutex<Vec<input::Held>>>,
+    pending: std::sync::Mutex<BTreeMap<Uuid, callbacks::Pending>>,
     id: String,
     root: String,
     engine: Engine,
@@ -128,6 +130,7 @@ impl Browser {
             let connection = PlaywrightBrowser {
                 rpc,
                 input: Default::default(),
+                pending: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 root,
                 version,

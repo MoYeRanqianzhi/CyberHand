@@ -26,11 +26,15 @@ pub(super) struct Object {
 pub(super) struct State {
     pub error: Option<String>,
     pub journal: Journal,
+    pub callbacks: super::callbacks::Callbacks,
+    // Replies to events without a waiting host task. The reader sends
+    // them before consuming the next message or any reused wire GUID.
+    pub effects: Vec<(String, &'static str, Value)>,
     pub objects: HashMap<String, Object>,
     pub views: HashMap<String, super::snapshot::View>,
     pub transfers: std::collections::BTreeMap<u64, super::network::Transfer>,
     remote: HashMap<String, String>,
-    sequence: u64,
+    pub sequence: u64,
     bytes: usize,
 }
 
@@ -215,6 +219,7 @@ impl State {
         while let Some(id) = pending.pop() {
             self.views.remove(&id);
             if let Some(o) = self.objects.remove(&id) {
+                self.callbacks.disposed(&id, &o);
                 if o.kind == "Request" {
                     self.transfers.remove(&o.order);
                 }
@@ -259,6 +264,8 @@ impl State {
         };
         match (source.kind.as_str(), method) {
             ("Browser", "close") => return Ok(false),
+            ("BrowserContext", "dialog" | "dialogClosed") => self.prompt(guid, method, &p)?,
+            ("BrowserContext" | "Page", "bindingCall") => self.binding(guid, &p)?,
             ("BrowserContext", "request" | "response" | "requestFailed" | "requestFinished") => {
                 self.traffic(method, &p)?
             }
@@ -353,6 +360,9 @@ impl State {
                 let page = source.parent.clone();
                 if p["newDocument"].is_object() {
                     self.invalidate_views(&page);
+                    if self.main(&page).ok() == Some(guid) {
+                        self.retire_document(&page);
+                    }
                 }
                 let frame = self.objects.get_mut(guid).unwrap();
                 if p["newDocument"].is_object() {

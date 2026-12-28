@@ -194,7 +194,7 @@ impl PlaywrightBrowser {
             .map(|(name, _)| name.as_str())
     }
 
-    fn scope(&self, tab: &str, p: &Value) -> Result<&str> {
+    pub(super) fn scope(&self, tab: &str, p: &Value) -> Result<&str> {
         let name = p["context"]
             .as_str()
             .or_else(|| self.context_name(tab))
@@ -280,10 +280,7 @@ impl PlaywrightBrowser {
         }
     }
 
-    /// Execute the same structured actions as [crate::browser::Browser::execute].
-    /// The transport resolves the selected tab only when no explicit ID is
-    /// supplied. Unsupported methods fail without switching browser engines.
-    pub async fn execute(&mut self, p: Value) -> Result<Value> {
+    pub(super) async fn dispatch(&mut self, p: Value) -> Result<Value> {
         let action = text(&p, "action")?;
         ensure!(self.connected(), "Playwright connection closed");
         ensure!(
@@ -307,6 +304,10 @@ impl PlaywrightBrowser {
                     "selected":self.selected,"tabs":self.tabs(),"contexts":self.contexts(),"transport":"playwright"})
             }
             "realms" => self.rpc.state(|s| s.realms(&tab))?,
+            "dialog" | "dialog-accept" | "dialog-dismiss" | "binding-answer" | "expose-binding"
+            | "add-init-script" | "remove-init-script" => {
+                self.callback_command(&tab, action, &p, limit).await?
+            }
             "request-metadata" | "requests" | "response-body" | "request-body" => {
                 self.network(&tab, action, &p, limit).await?
             }

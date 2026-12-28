@@ -85,6 +85,7 @@ async fn isolated(engine: Engine, endpoint: &str) -> Result<()> {
         .await?;
     assert!(page.evaluate_worker(&worker.id, "self.x").await.is_err());
     commands(&mut a).await?;
+    callbacks(&mut a).await?;
     network(&mut a).await?;
     a.close_page(&left).await?;
     assert!(a.page(Some(&left)).is_err());
@@ -96,6 +97,50 @@ async fn isolated(engine: Engine, endpoint: &str) -> Result<()> {
         .await?;
     assert_eq!(b.page(None)?.title().await?, "Right");
     b.close().await?;
+    Ok(())
+}
+
+// A ticket and its suspended operation belong to the issuing interpreter.
+// Answering one never grants access to the other, even on the same page.
+async fn callbacks(browser: &mut cyberhand_computer_use::browser::PlaywrightBrowser) -> Result<()> {
+    let owner = uuid::Uuid::new_v4();
+    let other = uuid::Uuid::new_v4();
+    let expose = |id: uuid::Uuid| json!({"action":"expose-binding","name":"answer","_script":id.to_string()});
+    let first = browser.execute(expose(owner)).await?;
+    let start = |id: uuid::Uuid| json!({"action":"eval","code":"answer(42)","_script":id.to_string(),"_callbacks":true,"timeout":4000});
+    let parked = browser.execute(start(owner)).await?;
+    assert_eq!(parked["callback"]["handler"], first["result"]["identifier"]);
+    let answer = |id: uuid::Uuid| json!({"action":"binding-answer","ticket":parked["callback"]["ticket"],"arg":["value",17],"_script":id.to_string()});
+    let resume = |id: uuid::Uuid| json!({"action":"resume-operation","continuation":parked["continuation"],"_script":id.to_string()});
+    assert!(browser.execute(answer(other)).await.is_err());
+    assert!(browser.execute(resume(other)).await.is_err());
+    browser.release(Some(other)).await;
+    browser.execute(answer(owner)).await?;
+    assert!(browser.execute(answer(owner)).await.is_err());
+    assert_eq!(browser.execute(resume(owner)).await?["result"], 17);
+    assert!(browser.execute(resume(owner)).await.is_err());
+
+    // Stopping while the renderer is awaiting its answer must release
+    // both the pending protocol call and the name for the next run.
+    let pending = browser.execute(start(owner)).await?;
+    browser.release(Some(owner)).await;
+    let second = browser.execute(expose(other)).await?;
+    assert_ne!(
+        second["result"]["identifier"],
+        first["result"]["identifier"]
+    );
+    let stale = json!({"action":"resume-operation","continuation":pending["continuation"],"_script":owner.to_string()});
+    assert!(browser.execute(stale).await.is_err());
+    let pending = browser.execute(start(other)).await?;
+    assert_eq!(
+        pending["callback"]["handler"],
+        second["result"]["identifier"]
+    );
+    browser.execute(json!({"action":"abandon-operation","continuation":pending["continuation"],"_script":other.to_string()})).await?;
+    assert_eq!(
+        browser.page(None)?.evaluate("typeof answer").await?,
+        "undefined"
+    );
     Ok(())
 }
 

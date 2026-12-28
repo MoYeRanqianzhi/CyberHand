@@ -101,6 +101,7 @@ impl PlaywrightBrowser {
     // objects. A run can finish after navigation has already reaped them.
     pub async fn release(&self, run: Option<Uuid>) {
         self.release_owned_input(run);
+        self.release_callbacks(run).await;
         use futures_util::{StreamExt, stream};
         let ids = self.rpc.state(|s| {
             s.objects

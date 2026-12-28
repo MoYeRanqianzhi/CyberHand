@@ -10,6 +10,25 @@ pub(in crate::browser) fn decode(v: &Value, handles: usize) -> Result<Value> {
     read(v, handles, &mut HashMap::new(), &mut 0)
 }
 
+// A channel uses independent graph IDs for each binding argument.
+// The interpreter reads a single list with one shared identity table.
+pub(in crate::browser) fn arguments(values: &Value) -> Result<Value> {
+    let mut next = 1;
+    let mut args = Vec::new();
+    for (i, v) in values
+        .as_array()
+        .context("invalid binding arguments")?
+        .iter()
+        .enumerate()
+    {
+        args.push(json!([
+            i.to_string(),
+            read(v, 0, &mut HashMap::new(), &mut next)?
+        ]));
+    }
+    Ok(json!(["list", args]))
+}
+
 fn read(
     v: &Value,
     handles: usize,

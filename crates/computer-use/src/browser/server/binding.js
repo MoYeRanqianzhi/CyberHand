@@ -13,10 +13,10 @@
                     if(!bindings.size&&globalThis[key]===controller)delete globalThis[key]
                 }
             },
-            callback(name){
+            callBinding(name,...args){
                 const fn=bindings.get(name)
                 if(!fn)throw new Error("Callback is no longer registered")
-                return fn
+                return fn(...args)
             },
             parseInitScriptArg(value){
                 // The source string embeds the compact in-page format,
@@ -37,7 +37,7 @@
                         }
                         return obj
                     }
-                    if("fn" in v)return controller.callback(v.fn)
+                    if("fn" in v)return (...args)=>controller.callBinding(v.fn,...args)
                     if("ref" in v)return objects[v.ref-1]
                     if("v" in v){
                         if(v.v==="undefined")return undefined

@@ -371,8 +371,23 @@ async fn drive(
                     }else{Ok(message.get_mut("result").map(Value::take).unwrap_or_else(||json!({})))};
                     let _=reply.send(result);
                 }else if message["method"].is_string(){
-                    if !state.lock().unwrap().event(message)?{break}
+                    let effects={
+                        let mut data=state.lock().unwrap();
+                        if !data.event(message)?{break}
+                        std::mem::take(&mut data.effects)
+                    };
                     notify.send_replace(());
+                    if !effects.is_empty(){
+                        // A document can navigate or issue a late call even
+                        // while the controller is idle. Never await a reply
+                        // in the only task that can receive it.
+                        timeout(Duration::from_secs(5),async{
+                            for (guid,method,params) in effects{
+                                stream.send(json!({"id":Uuid::new_v4().simple().to_string(),"guid":guid,"method":method,"params":params,"metadata":{}})).await?;
+                            }
+                            stream.flush().await
+                        }).await??;
+                    }
                 }else{bail!("invalid Playwright channel message")}
             }
         }
@@ -384,6 +399,55 @@ async fn drive(
 mod tests {
     use super::*;
     use tokio::io::duplex;
+
+    // A late binding must settle even without a host waiting for a page
+    // event. The rejection must not consume another operation's reply.
+    #[tokio::test]
+    async fn retired_binding_rejects_late_calls_while_idle() -> Result<()> {
+        let (client, server) = duplex(8192);
+        let rpc = Rpc::start(Pipe::new(client));
+        let mut peer = Pipe::new(server);
+        for (parent, kind, guid, init) in [
+            ("", "BrowserContext", "ctx", json!({})),
+            ("ctx", "Page", "page", json!({})),
+            ("page", "Frame", "frame", json!({})),
+            (
+                "frame",
+                "BindingCall",
+                "call",
+                json!({"name":"retired","frame":{"guid":"frame"},"args":[]}),
+            ),
+        ] {
+            peer.send(json!({"guid":parent,"method":"__create__",
+                "params":{"type":kind,"guid":guid,"initializer":init}}))
+                .await?;
+        }
+        peer.send(
+            json!({"guid":"page","method":"bindingCall","params":{"binding":{"guid":"call"}}}),
+        )
+        .await?;
+        peer.flush().await?;
+        let response = timeout(Duration::from_secs(2), peer.receive())
+            .await??
+            .unwrap();
+        assert_eq!(response["guid"], "call");
+        assert_eq!(response["method"], "reject");
+        peer.send(json!({"id":response["id"],"result":{}})).await?;
+        let check = async {
+            let next = peer.receive().await?.unwrap();
+            assert_eq!(next["method"], "title");
+            peer.send(json!({"id":next["id"],"result":{"value":"ok"}}))
+                .await?;
+            peer.flush().await
+        };
+        let (_, title) = tokio::try_join!(
+            check,
+            rpc.call("frame", "title", json!({}), Duration::from_secs(2))
+        )?;
+        assert_eq!(title["value"], "ok");
+        rpc.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn dropping_a_borrow_disposes_only_the_original_element() -> Result<()> {

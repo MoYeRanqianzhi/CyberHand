@@ -4623,6 +4623,41 @@ def check_cdp(cli, root, origin):
     print("CDP discovery, profile, detach, preset restrictions and concurrent controller contexts passed.")
 
 
+def check_channel_callbacks(cli):
+    """A parked operation can call into another page operation and resume once."""
+    result=cli("run-code","""async p=>{
+        const c=p.context(), result=[]
+        p.setDefaultTimeout(6000)
+        const f=await c.exposeBinding("joinTitle",async ({page,context,frame},a,b)=>{
+            if(a==="fail")throw Error("binding refused")
+            return [page===p,context===c,frame===p.mainFrame(),a.self===a,b.self===b,await p.title(),String(b.x)]
+        })
+        const g=await p.exposeFunction("twice",x=>2*x)
+        result.push(await p.evaluate(async()=>{
+            const a={},b={x:23n};a.self=a;b.self=b
+            window.count=(window.count||0)+1
+            const value=await joinTitle(a,b)
+            return [value,await twice(8),await joinTitle("fail").catch(e=>e.message),window.count]
+        }))
+        result.push(await p.evaluate(()=>Promise.all([twice(2),twice(7),twice(11)])))
+        await f.dispose()
+        await g.dispose()
+        const add=n=>n+10
+        result.push(await p.evaluate(fn=>fn(2),add,{exposeFunctions:true}))
+        const init=await c.addInitScript(x=>{window.test=x.fn;window.message=String(x.n)},
+            {fn:add,n:7n},{exposeFunctions:true})
+        await p.reload()
+        result.push(await p.evaluate(async()=>[await window.test(4),window.message,typeof window.joinTitle]))
+        await init.dispose()
+        await p.reload()
+        result.push(await p.evaluate(()=>typeof window.test))
+        return result
+    }""")["result"]
+    assert result==[[[True,True,True,True,True,"Local only","23"],16,"binding refused",1],
+                    [4,14,22],12,[14,"7","undefined"],"undefined"],result
+    print("Connected browser callbacks, nested actions, graphs and initialization passed.")
+
+
 def check_clients(cli,root,origin,config):
     """Connect through the same service as local sessions, without a driver."""
     engine=config["browser"]["browserName"]
@@ -4662,6 +4697,8 @@ def check_clients(cli,root,origin,config):
         second=peer("tab-new","/first","--isolated-context=same")
         assert page["tab"]!=second["tab"] and peer("eval","innerWidth")["result"]==690
         peer("title","--tab="+page["tab"],fail=True)
+        check_channel_callbacks(peer)
+        check_dialog_events(peer)
         peer("close")
         run('await ENGINE.connect({preset:"remote",headers:{foo:"bar"}})',fail=True)
         run('await ENGINE.connect({preset:"remote",wsEndpoint:"ws://127.0.0.1:1/other"})',fail=True)
@@ -4713,6 +4750,26 @@ def check_clients(cli,root,origin,config):
     """)
     assert result["result"]==[True,"borrowed"], result
     print("Playwright CLI, script, preset, isolated and shared connections passed.")
+    # The optional test peer runs outside the isolated CLI environment.
+    # Its stdin owns its lifetime even when a browser assertion fails.
+    if os.environ.get("CH_TEST_PLAYWRIGHT_CORE"):
+        fixture=Path(__file__).resolve().parent.parent/"crates/computer-use/tests/browser_client.cjs"
+        env=dict(os.environ,CH_BROWSER_EXECUTABLE=config["browser"]["launchOptions"]["executablePath"])
+        with subprocess.Popen(["node",fixture,engine],env=env,stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE,text=True) as source:
+            try:
+                endpoint=source.stdout.readline().strip()
+                assert endpoint.startswith("ws://127.0.0.1:")
+                peer("connect",endpoint,"--browser="+engine)
+                peer("context-new","same")
+                peer("tab-new",origin+"/first","--isolated-context=same")
+                check_channel_callbacks(peer)
+                check_dialog_events(peer)
+                peer("close")
+            finally:
+                source.stdin.close()
+                assert source.wait(timeout=25)==0
+        print("Official Playwright server and isolated CyberHand scripts passed.")
 
 
 def check_servers(cli,root,origin,config):
