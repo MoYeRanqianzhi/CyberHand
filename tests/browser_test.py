@@ -168,7 +168,11 @@ def check(exe, root, server):
             test("later",()=>{throw Error("should skip")})
         })
     """)
-    data=run("custom","--shard=2/2")
+    data=run("custom","--shard=2/2","--add-reporter=perfetto")
+    timeline=json.loads(Path(data["reports"]["perfetto"]).read_bytes())["traceEvents"]
+    slices=[e for e in timeline if e["ph"]=="X"]
+    assert [e["name"] for e in slices]==["known","steps","outer","inner","later"]
+    assert slices[2]["ts"]<=slices[3]["ts"] and slices[2]["dur"]>=slices[3]["dur"]
     assert data["expected"]==2 and data["skipped"]==1 and data["total"]==3,data
     events=Path(data["reports"]["custom-1"]).read_text().splitlines()
     assert events[:3]==["select 4 serial","result.txt 3","start known true"]

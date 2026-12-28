@@ -407,7 +407,7 @@ pub(super) fn start_time(elapsed: Duration) -> u64 {
         .as_millis() as u64
 }
 
-fn timestamp(millis: &Value) -> Result<String> {
+pub(super) fn timestamp(millis: &Value) -> Result<String> {
     let nanos = i128::from(millis.as_u64().context("missing test timestamp")?) * 1_000_000;
     Ok(time::OffsetDateTime::from_unix_timestamp_nanos(nanos)?
         .format(&time::format_description::well_known::Rfc3339)?)
@@ -539,6 +539,7 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
         );
         let (file, bytes) = match name {
             "blob" => (default_blob.as_str(), vec![]),
+            "perfetto" => ("perfetto.json", super::perfetto::render(out)?),
             "html" => ("index.html", markup(out, true, settings).into_bytes()),
             "junit" => ("junit.xml", markup(out, false, settings).into_bytes()),
             "json" => ("report.json", json_report(options, out)?),

@@ -562,6 +562,8 @@ ch test --only-changed=main
 
 在 Git 工作区内，`--only-changed` 选择相对 `HEAD` 有变化的用例文件，以及直接或间接导入变动模块的用例文件。比较包括已暂存、未暂存和未被忽略的新文件。也可以指定本地提交、分支或标签。命令只读取本地仓库，无需另装 Git。没有受影响的用例时返回成功。通过筛选的项目仍会运行需要的准备和清理项目，除非指定 `--no-deps`。
 
+用 `--reporter=perfetto` 生成 Perfetto 可读取的 `perfetto.json`，查看 Worker 并行时间线、重试、嵌套步骤和全局错误。支持合并分片，同一时间段复用相同并行编号的用例会分配到不同轨道。
+
 自定义报告器可写成项目内的 JS 或 TS 模块，默认导出一个类。在配置里使用 `reporter: [["./summary.ts", {outputFile: "run.txt"}]]`，也可在命令行指定 `--add-reporter=./summary.ts`。
 
 ```ts

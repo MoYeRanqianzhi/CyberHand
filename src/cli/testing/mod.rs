@@ -7,6 +7,7 @@ mod discover;
 mod global;
 mod inline;
 pub(super) mod merge;
+mod perfetto;
 mod report;
 mod reporter;
 mod source;
