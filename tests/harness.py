@@ -338,7 +338,17 @@ class Xvfb:
                 fields = [c.c_int() for _ in range(6)]
                 if x.XGetGeometry(d, c.c_ulong(hwnd), c.byref(root),
                                   *(c.byref(field) for field in fields)):
-                    if abs(fields[3].value - height * scale) <= 1:
+                    if abs(fields[3].value - height * scale) > 1:
+                        continue
+                    # XQueryTree also reports unmapped windows. The child
+                    # must be visible at its center before its first paint
+                    # counts. Otherwise first-use driver work is charged
+                    # to the key following the slash, or missed entirely.
+                    px = fields[0].value + fields[2].value // 2
+                    py = fields[1].value + fields[3].value // 2
+                    child = c.c_ulong()
+                    if x.XTranslateCoordinates(d, root, root, px, py, c.byref(c.c_int()),
+                                               c.byref(c.c_int()), c.byref(child)) and child.value == hwnd:
                         return hwnd
         finally:
             x.XFree(children)
@@ -1219,15 +1229,38 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
             until(lambda: not desk.commands(proc.pid, 92), "Esc left /new visible")
         assert pin() == first and focused()
         log(command_edits=len(filtered), changed_window=changed,
+            first_slash_ms=round(opened[0], 3),
+            first_five_filter_ms=[round(t, 3) for t in filtered[:5]],
             open_p50_ms=round(statistics.median(opened), 3),
             open_p95_ms=round(sorted(opened)[math.ceil(.95 * len(opened)) - 1], 3),
+            open_max_ms=round(max(opened), 3),
             filter_p50_ms=round(statistics.median(filtered), 3),
             filter_p95_ms=round(sorted(filtered)[math.ceil(.95 * len(filtered)) - 1], 3),
+            filter_max_ms=round(max(filtered), 3),
             start=before, end=resources(proc.pid))
         if expect_reuse:
             assert not changed, "filtering recreated the picker"
     second = switch("/new")
     assert second != first, "no fresh pinned session"
+    if isinstance(desk, Xvfb):
+        # At the fixed facing edge, the last row of /ne and the single
+        # row of /new occupy the same desktop point. Resize under the
+        # stationary pointer and click once. The new label must own the
+        # click even when no MotionNotify follows the resize.
+        gesture("text", "/ne")
+        until(lambda: desk.commands(proc.pid, 160), "expected three /ne choices")
+        left, top, width, scale = desk.editor()
+        point = str(left + width // 2), str(top - round(4 * scale))
+        assert send("--no-cursor", "move", *point)["status"] == "ok"
+        gesture("press", "w")
+        until(lambda: desk.commands(proc.pid, 92), "expected just /new")
+        # The geometry checkpoint precedes the software frame submission.
+        # Do not depend on an early, deliberately ignored pointer event.
+        time.sleep(.06)
+        assert send("--no-cursor", "click", *point)["status"] == "ok"
+        until(lambda: pin() != second, "click after filtering missed /new")
+        assert focused() and pin() != first
+        log(command_click="stationary pointer after filtering")
     for command, sid in [("/resume", first), ("/pin", second)]:
         assert switch(f"{command} {sid}") == sid, f"{command} selected the wrong session"
     close()
