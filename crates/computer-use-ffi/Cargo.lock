@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "cyberhand-computer-use"
-version = "0.1.0-alpha.14"
+version = "0.1.0-alpha.15"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "cyberhand-config"
-version = "0.1.0-alpha.14"
+version = "0.1.0-alpha.15"
 dependencies = [
  "anyhow",
  "clap",
