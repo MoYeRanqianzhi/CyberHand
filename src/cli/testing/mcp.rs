@@ -71,7 +71,7 @@ impl Run {
         let mut key = None;
         for group in plan {
             for case in &mut group.cases {
-                case.retries = 0;
+                case.retries = Default::default();
                 match &inspect.target {
                     Target::Failure { id, title } => {
                         if &case.key != id {

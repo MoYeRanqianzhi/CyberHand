@@ -598,6 +598,33 @@ test("other",({},info)=>expect(info.retry).toBe(0))
     assert [t["outcome"] for t in report["tests"]]==["expected","flaky","expected","expected","expected"],report
     print("Serial retry range and subsequent project passed.")
 
+    write("rules/playwright.config.ts","""import {defineConfig} from '@playwright/test'
+export default defineConfig({workers:1,retries:[{count:0},{count:2,condition:/network/i}],
+    reporter:[['./observe.js',{outputFile:'live.txt'}],['blob']]})""")
+    write("rules/observe.js","""export default class {
+        onTestEnd(t,r){console.log(t.title,r.retry,t.retries)}
+    }""")
+    write("rules/cases.spec.ts","""import {test} from '@playwright/test'
+test('recover',({},info)=>{if(info.retry<2)throw Error("Network is busy")})
+test('permanent',()=>{throw Error("assertion")})
+test('changed',({},info)=>{throw Error(info.retry?"assertion":"network")})
+test.describe('local',()=>{
+    test.describe.configure({retries:[{count:1},{count:3,condition:/other/}]})
+    test('override',({},info)=>{if(!info.retry)throw Error("temporary")})
+})""")
+    result=run("rules",fail=True)
+    assert [len(t["results"]) for t in result["tests"]]==[3,1,2,2],result
+    path=root/"rules"
+    events=(path/"live.txt").read_text().splitlines()
+    assert events==["recover 0 2","recover 1 2","recover 2 2","permanent 0 0",
+                   "changed 0 2","changed 1 0","override 0 1","override 1 1"],events
+    write("rules/merge.ts","export default {reporter:[['./observe.js',{outputFile:'merged.txt'}]]}")
+    merged=subprocess.run([exe,"merge-reports","-c","merge.ts","blob-report"],cwd=path,env=env,
+                          capture_output=True,timeout=30)
+    assert merged.returncode!=0 and json.loads(merged.stdout)["unexpected"]==2,merged
+    assert (path/"merged.txt").read_text().splitlines()==events
+    print("Conditional retry limits, changed errors, describe overrides and blob replay passed.")
+
     write("rerun/example.test.js", """import {test,expect} from 'cyberhand/test'
 test.describe.serial('serial',()=>{
     let count=0

@@ -99,7 +99,7 @@ impl Log {
                 "dependencies":settings["dependencies"].as_array().cloned().unwrap_or_default(),
                 "metadata":settings["metadata"].as_object().cloned().unwrap_or_default(),
                 "timeout":p.map_or(30000,|p|p.timeout),"repeatEach":p.map_or(1,|p|p.repeat),
-                "retries":p.map_or(0,|p|p.retries)});
+                "retries":p.map_or(0,|p|p.retries.max)});
             if let Some(value) = settings.get("teardown") {
                 project["teardown"] = value.clone();
             }
@@ -216,7 +216,7 @@ impl Log {
         self.emit(
             "onTestEnd",
             json!({"test":{"testId":key,"expectedStatus":row["expectedStatus"],"annotations":[],
-            "timeout":test["timeout"],"retries":test["retries"]},"result":result}),
+            "timeout":test["timeout"],"retries":row.get("retries").unwrap_or(&test["retries"])},"result":result}),
         )
     }
 }

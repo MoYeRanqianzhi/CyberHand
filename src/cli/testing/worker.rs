@@ -276,9 +276,14 @@ impl Worker<'_> {
         }
         Ok(Value::Null)
     }
-    async fn publish_last(&self) {
+    async fn publish_last(&mut self) {
+        let index = self.rows.len() - 1;
+        let retries = &self.cases[index].retries;
+        let row = &mut self.rows[index];
+        if retries.conditional() && unexpected(row) {
+            row["retries"] = json!(retries.limit(row));
+        }
         if let Some(tx) = &self.run.stream {
-            let index = self.rows.len() - 1;
             let _ = tx
                 .send(json!({"event":"finish","id":self.cases[index].key,"row":self.rows[index]}))
                 .await;
@@ -578,8 +583,20 @@ fn describe(group: &Group, attempts: Vec<Vec<Value>>) -> Vec<Value> {
         .cases
         .iter()
         .zip(attempts)
-        .map(|(case, rows)| {
+        .map(|(case, mut rows)| {
             let mut item = group.describe(case);
+            // A successful retry keeps the previous failure's limit.
+            // Persist it per attempt so blob replay and live reporters
+            // observe the same changes when an error changes.
+            if case.retries.conditional() {
+                for row in &mut rows {
+                    if let Some(limit) = row.get("retries") {
+                        item["retries"] = limit.clone();
+                    } else {
+                        row["retries"] = item["retries"].clone();
+                    }
+                }
+            }
             item["outcome"] = json!(outcome(&rows));
             item["results"] = Value::Array(rows);
             item
@@ -686,7 +703,7 @@ async fn execute(run: &Run<'_>, group: &Group, slot: usize, job: Job) -> Result<
                 offset += 1
             }
         }
-        if retry >= case.retries || row["snapshotReview"] == true {
+        if retry >= case.retries.limit(row) || row["snapshotReview"] == true {
             run.failure();
         } else if strategy == RetryStrategy::Immediate {
             offset = first;

@@ -153,6 +153,9 @@ impl Attempt {
             "unknown test status"
         );
         self.row["status"] = json!(status);
+        if test["retries"].is_u64() {
+            self.row["retries"] = test["retries"].clone();
+        }
         self.row["expectedStatus"] = json!(test["expectedStatus"].as_str().unwrap_or("passed"));
         self.row["duration"] = json!(time(&result["duration"])?);
         self.row["errors"] = json!(result["errors"].as_array().cloned().unwrap_or_default());

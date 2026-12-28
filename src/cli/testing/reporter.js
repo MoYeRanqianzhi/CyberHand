@@ -144,6 +144,7 @@ async function __chReport(Reporter){
         result.attachments=row.attachments??[]
         result.annotations=row.annotations??test.annotations
         test.expectedStatus=row.expectedStatus??test.expectedStatus
+        if(row.retries!==undefined)test.retries=row.retries
         test.annotations=result.annotations
         active.delete(test)
         await invoke("onTestEnd",test,result)

@@ -41,7 +41,7 @@ struct Declaration {
     suite: Option<usize>,
     skip: Option<String>,
     timeout: Option<u32>,
-    retries: Option<usize>,
+    retries: Option<Retries>,
 }
 
 pub(super) struct Case {
@@ -54,7 +54,7 @@ pub(super) struct Case {
     mark: Option<Value>,
     pub key: String,
     pub timeout: u64,
-    pub retries: usize,
+    pub retries: Retries,
 }
 
 impl Case {
@@ -110,7 +110,7 @@ impl Group {
         let mut info = json!({"testId":case.key,"title":case.title(),"titlePath":path,
             "project":self.name,"file":row.location["file"],"line":row.location["line"],"column":row.location["column"],
             "tags":row.tags,"locks":row.locks,"annotations":row.annotations,"repeatEachIndex":self.repeat,
-            "timeout":case.timeout,"retries":case.retries,"skip":case.skip(),"only":row.only});
+            "timeout":case.timeout,"retries":case.retries.max,"skip":case.skip(),"only":row.only});
         if let Some(mark) = &case.mark {
             info["expectedStatus"] = json!(if case.skip().is_some() {
                 "skipped"
@@ -255,6 +255,86 @@ fn regex(text: &str, flags: &str) -> Result<Regex> {
         .multi_line(flags.contains('m'))
         .dot_matches_new_line(flags.contains('s'))
         .build()?)
+}
+
+// A project's compiled expressions are shared by its cases. Only error
+// messages from the current attempt can enable a conditional retry.
+// The public maximum remains available before any error has occurred.
+#[derive(Clone, Default)]
+pub(super) struct Retries {
+    pub max: usize,
+    unconditional: usize,
+    conditions: Rc<[(Regex, usize)]>,
+}
+
+impl Retries {
+    pub fn parse(value: &Value) -> Result<Self> {
+        fn count(v: &Value) -> Result<usize> {
+            v.as_u64()
+                .filter(|n| *n <= 100)
+                .map(|v| v as usize)
+                .context("expected a retry count from 0 to 100")
+        }
+        let Some(rules) = value.as_array() else {
+            let max = count(value)?;
+            return Ok(Self {
+                max,
+                unconditional: max,
+                ..Default::default()
+            });
+        };
+        let mut max = 0;
+        let mut unconditional = 0;
+        let mut conditions = Vec::new();
+        for rule in rules {
+            let n = count(&rule["count"])?;
+            max = max.max(n);
+            if let Some(condition) = rule.get("condition") {
+                let pattern = condition["$regex"]
+                    .as_str()
+                    .context("expected a regular expression in retries.condition")?;
+                conditions.push((
+                    regex(pattern, condition["flags"].as_str().unwrap_or(""))?,
+                    n,
+                ));
+            } else {
+                unconditional = unconditional.max(n);
+            }
+        }
+        Ok(Self {
+            max,
+            unconditional,
+            conditions: conditions.into(),
+        })
+    }
+    pub fn limit(&self, row: &Value) -> usize {
+        self.conditions
+            .iter()
+            .fold(self.unconditional, |limit, (pattern, count)| {
+                if *count > limit
+                    && row["errors"].as_array().is_some_and(|errors| {
+                        errors
+                            .iter()
+                            .any(|error| pattern.is_match(error["message"].as_str().unwrap_or("")))
+                    })
+                {
+                    *count
+                } else {
+                    limit
+                }
+            })
+    }
+    pub fn conditional(&self) -> bool {
+        !self.conditions.is_empty()
+    }
+}
+
+impl<'de> Deserialize<'de> for Retries {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Self::parse(&Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
 }
 
 // Globset compiles its patterns for arbitrary path bytes. A test title
@@ -452,8 +532,7 @@ impl Project {
             Sha256::digest(serde_json::to_vec(&(&self.name, file, repeat, &decl.path))?)
         );
         let timeout = decl.timeout.map_or(self.timeout, u64::from);
-        let retries = decl.retries.unwrap_or(self.retries);
-        ensure!(retries <= 100, "at most 100 retries per test");
+        let retries = decl.retries.as_ref().unwrap_or(&self.retries).clone();
         Ok(Case {
             selected: false,
             mark: None,

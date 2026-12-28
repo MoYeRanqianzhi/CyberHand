@@ -1,7 +1,9 @@
 //! Resolve file, project and command-line defaults once. Worker options
 //! are data. Launch authority remains with the host's browser presets.
 use super::{
-    Args, collect, source, tsconfig,
+    Args, collect,
+    discover::Retries,
+    source, tsconfig,
     web_server::{self, Environment, Spec},
 };
 use crate::agent::browser::SnapshotUpdate;
@@ -57,7 +59,7 @@ pub(super) struct Project {
     pub servers: Vec<Spec>,
     pub directory: PathBuf,
     pub workers: usize,
-    pub retries: usize,
+    pub retries: Retries,
     pub repeat: usize,
     pub timeout: u64,
     pub dependencies: Vec<usize>,
@@ -529,13 +531,20 @@ impl Options {
             } else {
                 args.timeout.unwrap_or(number(&row, "timeout", 30000)?)
             };
-            let retries = args.retries.unwrap_or(number(&row, "retries", 0)? as usize);
+            let retries = match args.retries {
+                Some(count) => Retries::parse(&json!(count))?,
+                None => row
+                    .get("retries")
+                    .map(Retries::parse)
+                    .transpose()?
+                    .unwrap_or_default(),
+            };
             let repeat = args
                 .repeat_each
                 .unwrap_or(number(&row, "repeatEach", 1)? as usize);
             ensure!(
-                timeout <= u32::MAX as u64 && retries <= 100 && (1..=10000).contains(&repeat),
-                "invalid timeout, retries or repeat count"
+                timeout <= u32::MAX as u64 && (1..=10000).contains(&repeat),
+                "invalid timeout or repeat count"
             );
             let cap = match row.get("workers") {
                 None => workers,
@@ -583,7 +592,7 @@ impl Options {
             row["testDir"] = json!(directory);
             row["outputDir"] = json!(root.join(&output));
             row["timeout"] = json!(timeout);
-            row["retries"] = json!(retries);
+            row["retries"] = json!(retries.max);
             row["repeatEach"] = json!(repeat);
             row["fullyParallel"] = json!(args.fully_parallel || flag(&row, "fullyParallel")?);
             row["ignoreSnapshots"] = json!(args.ignore_snapshots || flag(&row, "ignoreSnapshots")?);

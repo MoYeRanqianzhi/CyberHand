@@ -158,7 +158,7 @@ function __chSuite(api,browserDefaults) {
             row.tags.push(...list(entry.details.tag))
             row.annotations.push(...list(entry.details.annotation))
             if(entry.mode!==undefined){row.mode=entry.mode;row.suite=entry.id??0}
-            if(entry.retries!==undefined)row.retries=entry.retries
+            if(entry.retries!==undefined)row.retries=portable(entry.retries)
             if(entry.timeout!==undefined)row.timeout=entry.timeout
             for(const m of entry.modifiers??[])if(m.condition===true && ["skip","fixme"].includes(m.name))row.skip=m.name
         }
@@ -294,13 +294,16 @@ function __chSuite(api,browserDefaults) {
         }
         return null
     }
+    // RegExp instances do not survive the JSON bridge by themselves.
+    // Configuration and nested describe options share one encoding.
+    const portable=value=>JSON.parse(JSON.stringify(value,(_,v)=>v instanceof RegExp?{$regex:v.source,flags:v.flags}:v))
     function defineConfig(...parts){
         const result={}
         for(const part of parts){
             const use={...result.use,...part.use}
             Object.assign(result,part,{use})
         }
-        return JSON.parse(JSON.stringify(result,(_,v)=>v instanceof RegExp?{$regex:v.source,flags:v.flags}:v))
+        return portable(result)
     }
     // Preserve stdout as structured test data. CLI stdout itself
     // contains the single machine-readable result of the invocation.

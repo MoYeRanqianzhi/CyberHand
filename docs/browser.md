@@ -683,6 +683,8 @@ export default defineConfig({
 
 首个参数解构声明所需的夹具。只用 `request` 的测试无需安装浏览器。浏览器由 Worker 共享，`context`、`page` 和独立的 `request` 随用例释放。用 `test.extend()` 定义夹具，`await use(value)` 前面准备资源，后面释放资源。依赖按逆序释放。可在 `beforeAll` 和 `afterAll` 中使用 Worker 夹具。项目可以用 `dependencies` 指定前置项目，用 `teardown` 指定清理项目。
 
+`retries` 可以是次数，也可以按错误消息设置上限。例如 `retries: [{count: 0}, {count: 2, condition: /temporary/i}]` 只重试出现 temporary 的失败。每轮使用最近一次失败中匹配的最大值，不累加。配置、项目和 `test.describe.configure()` 都能设置，条件使用 Rust `regex` 支持的表达式语法。
+
 默认 `retryStrategy: "immediate"` 在失败后尽快重试。`"deferred"` 先执行还没运行的用例，重试仍可并发。`"isolated"` 把重试放到最后，一次只执行一个重试任务。串行套件按组重跑，依赖项目会等前置项目的全部重试结束。用例中用 `testInfo.retry` 取得本轮编号，首次执行为 0。
 
 并行用例之间可以用 `test('保存设置', {lock: 'settings'}, fn)` 声明互斥资源。`lock` 也可以是字符串数组。`test.describe` 的 `lock` 和多次 `test.describe.configure({lock: ...})` 会累加，`testInfo.locks` 给出当前用例声明和继承的锁名。`-exclusive-` 要求独占本次运行。锁在同一次测试运行的项目间共享，不能协调独立进程或不同分片。
