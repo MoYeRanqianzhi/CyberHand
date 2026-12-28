@@ -70,7 +70,7 @@ impl Renderer for Ink<'_> {
                 }
                 SwashContent::Color => {
                     let rgba = &image.data[4 * src..4 * (src + columns.len())];
-                    for (a, p) in pixels.iter_mut().zip(rgba.chunks_exact(4)) {
+                    for (a, p) in pixels.iter_mut().zip(rgba.as_chunks::<4>().0) {
                         *a = (*a).max(p[3]);
                     }
                 }
