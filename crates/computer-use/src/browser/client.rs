@@ -1,6 +1,7 @@
 //! In-process Playwright protocol client for an explicitly supplied
 //! endpoint. The remote browser owns contexts, pages and evaluation
 //! worlds. A connection never opens a second native debugger transport.
+mod api;
 mod callbacks;
 mod commands;
 mod input;
@@ -213,11 +214,19 @@ impl PlaywrightBrowser {
             id: id.into(),
         })
     }
-    fn context(&self, name: &str) -> Result<String> {
+    /// Connection-local identity for a named context. A context opened
+    /// under the same name after closing has a different identity.
+    pub fn context_id(&self, name: Option<&str>) -> Result<&str> {
         let id = self
             .contexts
-            .get(name)
+            .get(name.unwrap_or_default())
             .context("unknown Playwright context")?;
+        self.rpc
+            .state(|s| s.guid(id, "BrowserContext").map(|_| ()))?;
+        Ok(id)
+    }
+    fn context(&self, name: &str) -> Result<String> {
+        let id = self.context_id(Some(name))?;
         self.rpc
             .state(|s| s.guid(id, "BrowserContext").map(String::from))
     }

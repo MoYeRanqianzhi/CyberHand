@@ -453,10 +453,7 @@ impl Client {
             }
             "Fetch.fulfillRequest" => {
                 let status = p["responseCode"].as_u64().context("missing route status")?;
-                let reason = hyper::StatusCode::from_u16(status as u16)
-                    .ok()
-                    .and_then(|s| s.canonical_reason())
-                    .unwrap_or_default();
+                let reason = p["responsePhrase"].as_str().unwrap_or("OK");
                 let mut options =
                     json!({"requestId":p["requestId"],"status":status,"statusText":reason});
                 let method = if ff {

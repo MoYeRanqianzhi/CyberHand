@@ -1,7 +1,7 @@
 //! API contexts and response bodies belong to one controller and one
 //! interpreter invocation. Returning a short opaque handle keeps large
 //! payloads out of the script heap until a body is explicitly requested.
-use super::{Controller, Instance, Pool};
+use super::{Controller, Instance, Pool, session::Session};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cyberhand_computer_use::browser::{ApiRequestContext, ApiResponse, ApiTracing};
@@ -192,7 +192,10 @@ impl Pool {
             .or_else(|| entry.browser.context_name(&tab));
         let scope = (
             entry.browser.id().to_owned(),
-            entry.browser.native()?.context_id(name)?,
+            match &entry.browser {
+                Session::Native(b) => b.context_id(name)?,
+                Session::Playwright(b) => b.context_id(name)?.to_owned(),
+            },
         );
         let trace = {
             let mut store = self.2.borrow_mut();
@@ -239,17 +242,14 @@ impl Pool {
             .unwrap_or(&entry.profile);
         profile.resolve_url(p)?;
         let opts = fetch_options(p)?;
-        let response = entry
-            .browser
-            .native()?
-            .fetch_traced(
-                Some(&tab),
-                context.as_deref(),
-                p["url"].as_str().context("expected request URL")?,
-                &opts,
-                &mut trace,
-            )
-            .await?;
+        let url = p["url"].as_str().context("expected request URL")?;
+        let response = match &entry.browser {
+            Session::Native(b) => {
+                b.fetch_traced(Some(&tab), context.as_deref(), url, &opts, &mut trace)
+                    .await?
+            }
+            Session::Playwright(b) => b.fetch_traced(name, url, &opts, &mut trace).await?,
+        };
         let mut store = self.2.borrow_mut();
         let result = store
             .get_mut(&key)

@@ -255,7 +255,7 @@ impl Archive {
                 } else {
                     STANDARD.encode(body)
                 };
-                Some(json!({"responseCode":status,"responseHeaders":fields,"body":encoded}))
+                Some(fulfilled(status, fields, encoded))
             };
             let post = &req["postData"];
             ensure!(
@@ -349,6 +349,16 @@ pub(super) fn url_pattern(value: &Value) -> Result<Regex> {
         .size_limit(1 << 20)
         .case_insensitive(flags.contains('i'))
         .build()?)
+}
+
+// Chromium rejects a status it cannot name unless a reason is supplied.
+// Use the same reason for a direct mock, an API response and HAR replay.
+fn fulfilled(status: u64, fields: Vec<Value>, body: String) -> Value {
+    let phrase = hyper::StatusCode::from_u16(status as u16)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("Unknown");
+    json!({"responseCode":status,"responsePhrase":phrase,"responseHeaders":fields,"body":body})
 }
 
 fn abort(code: &Value) -> Result<&'static str> {
@@ -606,7 +616,7 @@ impl Rule {
                     header("Access-Control-Allow-Origin", view)?,
                 );
             }
-            Some(json!({"responseCode":status,"body":body,"responseHeaders":response_headers}))
+            Some(fulfilled(status, response_headers, body))
         } else {
             None
         };

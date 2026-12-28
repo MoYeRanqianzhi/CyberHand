@@ -74,11 +74,9 @@ impl PlaywrightBrowser {
             current.is_some()
         };
         let guard = if down && !repeat {
-            Some(
-                self.rpc
-                    .release_input(tab.clone(), release, args.clone())
-                    .await?,
-            )
+            let mut guard = self.rpc.reserve_release().await?;
+            guard.arm(tab.clone(), "Page", release, args.clone());
+            Some(guard)
         } else {
             None
         };

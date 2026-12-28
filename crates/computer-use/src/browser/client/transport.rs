@@ -36,20 +36,31 @@ enum Work {
         guid: String,
     },
     Release {
-        tab: String,
+        id: String,
+        kind: &'static str,
         method: &'static str,
         params: Value,
     },
     Flush(oneshot::Sender<()>),
 }
 
-// Each held input reserves its own release before the down command
-// goes out. Cleanup is synchronous even if a caller drops the Future.
+// Reserve cleanup before an operation acquires a remote resource.
+// Once armed, dropping the Future enqueues release synchronously,
+// including when a caller cancels a response body read.
 pub(super) struct Release {
     permit: Option<mpsc::OwnedPermit<Work>>,
     action: Option<Work>,
 }
 impl Release {
+    pub fn arm(&mut self, id: String, kind: &'static str, method: &'static str, params: Value) {
+        self.action = Some(Work::Release {
+            id,
+            kind,
+            method,
+            params,
+        });
+    }
+
     pub fn disarm(&mut self) {
         self.action = None;
     }
@@ -218,12 +229,7 @@ impl Rpc {
             handle: None,
         })
     }
-    pub async fn release_input(
-        &self,
-        tab: String,
-        method: &'static str,
-        params: Value,
-    ) -> Result<Release> {
+    pub async fn reserve_release(&self) -> Result<Release> {
         let permit = self
             .commands
             .clone()
@@ -232,11 +238,7 @@ impl Rpc {
             .map_err(|_| self.error())?;
         Ok(Release {
             permit: Some(permit),
-            action: Some(Work::Release {
-                tab,
-                method,
-                params,
-            }),
+            action: None,
         })
     }
     pub async fn flush(&self) {
@@ -334,8 +336,8 @@ async fn drive(
                         let _=done.send(());
                         continue;
                     }
-                    Some(Work::Release{tab,method,params})=>{
-                        let Ok(guid)=state.lock().unwrap().guid(&tab,"Page").map(String::from) else{continue};
+                    Some(Work::Release{id,kind,method,params})=>{
+                        let Ok(guid)=state.lock().unwrap().guid(&id,kind).map(String::from) else{continue};
                         json!({"id":Uuid::new_v4().simple().to_string(),"guid":guid,"method":method,"params":params,"metadata":{}})
                     }
                     Some(Work::Cancel{id,guid})=>{

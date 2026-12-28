@@ -32,7 +32,7 @@ use std::{
 use url::Url;
 use uuid::Uuid;
 
-const MAX_BODY: usize = 16 << 20;
+pub(super) const MAX_BODY: usize = 16 << 20;
 type Http = Client<Connector, Full<Bytes>>;
 type CustomPool = (Arc<headers::Spellings>, Http);
 
@@ -162,7 +162,11 @@ pub(super) fn transport_header(name: &HeaderName) -> bool {
             | header::TRAILER
     )
 }
-fn fields(headers: &mut HeaderMap, names: &mut headers::Spellings, v: &Value) -> Result<()> {
+pub(super) fn fields(
+    headers: &mut HeaderMap,
+    names: &mut headers::Spellings,
+    v: &Value,
+) -> Result<()> {
     for h in super::route::headers(v)? {
         let raw = text(&h, "name")?;
         let name = HeaderName::from_bytes(raw.as_bytes())?;
@@ -190,7 +194,7 @@ fn quote(field: &str) -> Result<String> {
     Ok(field.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn payload(options: &Value, headers: &mut HeaderMap) -> Result<Bytes> {
+pub(super) fn payload(options: &Value, headers: &mut HeaderMap) -> Result<Bytes> {
     let fields = ["data", "dataBase64", "jsonData", "form", "multipart"];
     ensure!(
         fields.iter().filter(|k| options.get(k).is_some()).count() <= 1,
@@ -307,6 +311,35 @@ fn decode(input: Vec<u8>, encoding: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+// Both transports validate the same HTTP method and encode query
+// fields exactly once. Fragments never travel to the server.
+pub(super) fn destination(raw: &str, options: &Value) -> Result<(Url, Method)> {
+    let mut url = origin(raw)?;
+    url.set_fragment(None);
+    if let Some(params) = options.get("params") {
+        let query = pairs(params)?;
+        if !query.is_empty() {
+            let q = url
+                .query()
+                .map(|value| format!("{value}&{query}"))
+                .unwrap_or(query);
+            url.set_query(Some(&q));
+        }
+    }
+    let method = Method::from_bytes(
+        options["method"]
+            .as_str()
+            .unwrap_or("GET")
+            .to_ascii_uppercase()
+            .as_bytes(),
+    )?;
+    ensure!(
+        !matches!(method, Method::CONNECT | Method::TRACE),
+        "unsupported HTTP method"
+    );
+    Ok((url, method))
+}
+
 impl ApiRequestContext {
     pub fn new(options: Value) -> Result<Self> {
         let base = options
@@ -411,18 +444,7 @@ impl ApiRequestContext {
         shared: Option<(&Browser, &str)>,
         call: &mut super::trace::api::Call<'_>,
     ) -> Result<ApiResponse> {
-        let mut url = origin(raw)?;
-        url.set_fragment(None);
-        if let Some(params) = options.get("params") {
-            let query = pairs(params)?;
-            if !query.is_empty() {
-                let q = url
-                    .query()
-                    .map(|value| format!("{value}&{query}"))
-                    .unwrap_or(query);
-                url.set_query(Some(&q));
-            }
-        }
+        let (mut url, mut method) = destination(raw, options)?;
         let opt = |key: &str| options.get(key).unwrap_or(&self.options[key]);
         let number = |key: &str, default: u64| -> Result<u64> {
             let n = opt(key);
@@ -441,17 +463,6 @@ impl ApiRequestContext {
         ensure!(
             opt("ignoreHTTPSErrors") != true,
             "HTTPS certificate checks are enabled for API requests"
-        );
-        let mut method = Method::from_bytes(
-            options["method"]
-                .as_str()
-                .unwrap_or("GET")
-                .to_ascii_uppercase()
-                .as_bytes(),
-        )?;
-        ensure!(
-            !matches!(method, Method::CONNECT | Method::TRACE),
-            "unsupported HTTP method"
         );
         let mut headers = HeaderMap::new();
         headers.insert(

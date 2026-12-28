@@ -4623,6 +4623,50 @@ def check_cdp(cli, root, origin):
     print("CDP discovery, profile, detach, preset restrictions and concurrent controller contexts passed.")
 
 
+def check_channel_requests(cli):
+    """Cookies live at the browser endpoint. Bodies belong to this run."""
+    result=cli("run-code","""async p=>{
+        p.setDefaultTimeout(6000)
+        const base=new URL(p.url()).origin
+        const c=p.context(), api=c.request, out=[]
+        const res=await p.request.get(base+"/api-login")
+        out.push([res.status(),await res.text(),res.headersArray().filter(h=>h.name.toLowerCase()==="set-cookie").length])
+        await res.dispose()
+        out.push(await res.body().then(()=>false,()=>true))
+        out.push(await p.evaluate(()=>document.cookie))
+        await p.evaluate(()=>{document.cookie="fromPage=three; Path=/"})
+        const headers=await (await api.get(base+"/redirect")).json()
+        out.push((headers.Cookie??headers.cookie).split(";").map(s=>s.trim()).sort())
+        const blank=await browser.newContext({baseURL:base})
+        const isolated=await (await blank.request.get("/headers")).json()
+        out.push(!isolated.Cookie && !isolated.cookie)
+        await blank.close()
+        out.push(await (await api.get(base+"/compressed")).text())
+        out.push((await api.get(base+"/redirect",{maxRedirects:0})).status())
+        out.push(await api.get(base+"/invalid",{failOnStatusCode:true}).then(()=>false,()=>true))
+        out.push(await api.get(base+"/api-slow",{timeout:35}).then(()=>false,()=>true))
+        out.push(await (await api.post(base+"/echo",{data:{count:2}})).json())
+        out.push(await (await api.post(base+"/echo",{form:{word:"a+b"}})).text())
+        const multi=await (await api.post(base+"/echo",{multipart:{a:"yes",file:{
+            name:"sample.txt",mimeType:"text/plain",buffer:new Uint8Array([97,98])}}})).text()
+        out.push(multi.includes('filename="sample.txt"')&&multi.includes("ab"))
+        await p.route("**/echo",async r=>{
+            const original=await r.fetch()
+            await r.fulfill({response:original,status:209})
+            await original.dispose()
+        })
+        out.push(await p.evaluate(async()=>{
+            const res=await fetch("/echo",{method:"POST",body:new Uint8Array([0,253,129,65])})
+            return [res.status,res.headers.get("X-Reply"),Array.from(new Uint8Array(await res.arrayBuffer()))]
+        }))
+        await c.clearCookies()
+        return out
+    }""")["result"]
+    assert result==[[200,"ok",2],True,"other=two",["fromPage=three","other=two","secret=one"],
+        True,"decoded",302,True,True,{"count":2},"word=a%2Bb",True,[209,"accepted",[0,253,129,65]]],result
+    print("Connected API cookie isolation, HTTP bodies, redirect, timeout and route.fetch passed.")
+
+
 def check_channel_routes(cli):
     """Serve real navigations, fallback edits and simultaneous fetches."""
     before=len(Page.visits)
@@ -4763,6 +4807,7 @@ def check_clients(cli,root,origin,config):
         check_channel_callbacks(peer)
         check_dialog_events(peer)
         check_channel_routes(peer)
+        check_channel_requests(peer)
         peer("close")
         run('await ENGINE.connect({preset:"remote",headers:{foo:"bar"}})',fail=True)
         run('await ENGINE.connect({preset:"remote",wsEndpoint:"ws://127.0.0.1:1/other"})',fail=True)
@@ -4830,6 +4875,7 @@ def check_clients(cli,root,origin,config):
                 check_channel_callbacks(peer)
                 check_dialog_events(peer)
                 check_channel_routes(peer)
+                check_channel_requests(peer)
                 peer("close")
             finally:
                 source.stdin.close()
