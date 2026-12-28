@@ -358,20 +358,32 @@ impl Panel {
             panel.source = Some(query.into());
             return panel;
         }
-        // Do not enumerate journals on every key stroke. The bare command
-        // opens the picker. A typed UUID must be complete, never a prefix.
-        if task == Task::Stopping && matches!(name, "new" | "resume" | "pin" | "continue") {
-            let mut panel = Self::choices(
+        // The session writer still owns the pin. An exact command must
+        // explain that wait instead of falling through to fuzzy matching
+        // (e.g. /resume-recording) or claiming that /new does not exist.
+        // Keep the source, but no selectable action. Rebuild the query
+        // when the writer finishes, without replaying Enter.
+        if (!c.can_switch_session(task) && matches!(name, "new" | "resume" | "pin"))
+            || (task == Task::Stopping && matches!(name, "continue" | "retry"))
+        {
+            let message = if task == Task::Running {
+                c.tr(
+                    "任务运行中，请等待结束或用 /stop 停止任务",
+                    "Task running. Wait for it to finish or use /stop",
+                )
+            } else {
                 c.tr(
                     "正在收尾，选项出现后按 Enter 确认",
                     "Stopping… Press Enter when the option appears",
-                ),
-                vec![],
-            );
+                )
+            };
+            let mut panel = Self::choices(message, vec![]);
             panel.source = Some(query.into());
             return panel;
         }
-        if !task.active() && matches!(name, "resume" | "pin") && !arg.is_empty() {
+        // Do not enumerate journals on every key stroke. The bare command
+        // opens the picker. A typed UUID must be complete, never a prefix.
+        if matches!(name, "resume" | "pin") && !arg.is_empty() {
             let rows = if cyberhand_computer_use::session::valid(arg) {
                 vec![Item::new(format!("/{query}"), Command::Pin(arg.into()))]
             } else {
@@ -1218,6 +1230,52 @@ mod tests {
             Panel::query(&c, Task::Stopping, &format!("pin {id}")).accept(),
             None
         );
+    }
+
+    #[test]
+    fn busy_session_commands_explain_the_wait_without_queuing_a_switch() {
+        let mut c = Controls::default();
+        for chinese in [true, false] {
+            c.chinese = chinese;
+            for name in ["new", "resume", "pin"] {
+                let running = Panel::query(&c, Task::Running, name);
+                assert!(running.title.contains("/stop"));
+                let stopping = Panel::query(&c, Task::Stopping, name);
+                assert!(stopping.title.contains("Enter"));
+                for mut panel in [running, stopping] {
+                    assert_eq!(panel.source.as_deref(), Some(name));
+                    assert_eq!(panel.expires, None);
+                    panel.step(true);
+                    assert_eq!(panel.completion(), None);
+                    assert_eq!(panel.accept(), None);
+                }
+                for task in [Task::Idle, Task::Stopped] {
+                    let ready = Panel::query(&c, task, name);
+                    assert_eq!(
+                        ready.accept(),
+                        Some(if name == "new" {
+                            Command::New
+                        } else {
+                            Command::Sessions
+                        })
+                    );
+                }
+            }
+        }
+        assert!(
+            !Panel::query(&c, Task::Running, "newest")
+                .title
+                .contains("/stop")
+        );
+        c.finishing_session = true;
+        let after_release = |query| Panel::query(&c, Task::Stopped, query);
+        assert_eq!(after_release("new").accept(), None);
+        assert_eq!(
+            after_release("pin 606fe343-d040-4b2c-92d6-7d7601ae5cb1").accept(),
+            None
+        );
+        assert!(!after_release("").rows.iter().any(|i| i.label == "/new"));
+        assert_eq!(after_release("continue").accept(), Some(Command::Continue));
     }
 
     #[test]

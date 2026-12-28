@@ -384,6 +384,10 @@ pub struct Controls {
     // A summary between turns leaves both the draft and the agent's
     // continue button usable. Its menu action targets that worker alone.
     pub summary_job: Option<u64>,
+    // A physical stop releases input before the report releases the
+    // journal. The editor can already offer Continue during this gap,
+    // but the tray and slash picker must still keep the pin unchanged.
+    pub finishing_session: bool,
     pub wake_failed: bool,
     pub chinese: bool,
     pub available: bool,
@@ -903,6 +907,10 @@ impl Controls {
         }
     }
 
+    pub fn can_switch_session(&self, task: Task) -> bool {
+        !task.active() && !self.finishing_session
+    }
+
     pub fn commands(&self, task: Task) -> Vec<Item> {
         use Command::*;
         let mut items = vec![
@@ -1137,6 +1145,8 @@ impl Controls {
                     Live(String::new()),
                 ));
             }
+        }
+        if self.can_switch_session(task) {
             items.extend([
                 ("new", self.tr("新建并固定会话", "New conversation"), New),
                 (

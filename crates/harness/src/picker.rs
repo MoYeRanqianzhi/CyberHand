@@ -231,6 +231,10 @@ impl Preview {
                     arg.starts_with(char::is_whitespace) && !arg.trim().is_empty()
                 }) {
                     panel.title = format!("{}  {}", panel.title, self.picker.caption());
+                } else if panel.selected_item().is_none() {
+                    // With no rows the footer is the only visible line.
+                    // Keep both the edit and the reason it cannot run.
+                    panel.title = format!("{}    {}", self.picker.caption(), panel.title);
                 } else {
                     panel.title = self.picker.caption();
                 }
