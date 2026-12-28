@@ -639,6 +639,56 @@ test('per-document deltas', async ({context,page,browserName},info) => {
                 assert json.loads(chunk.read("trace.coverage"))["app.js"]["s"] == {"0": hits, "1": 0}
     print("Istanbul chunk boundaries and closed page counters passed for", list(presets))
 
+    write("coverage/playwright.config.ts", "export default " + json.dumps({
+        "workers": 3, "reporter": [["coverage", {"outputDir": "metrics"}], ["blob"]],
+        "use": {"trace": {"mode": "on", "coverage": True, "snapshots": False, "screenshots": False}},
+        "projects": [{"name": key, "use": {"browserName": key, "preset": key}} for key in presets]}))
+    write("coverage/counters.spec.ts", """import {test, expect} from '@playwright/test'
+const inject = value => {
+    const file='src/<widget>.js'
+    window.__coverage__={[file]:{path:file, s:{0:value,1:0,2:1}, f:{0:1}, b:{0:[1,0]},
+        statementMap:{0:{start:{line:4}},1:{start:{line:8}},2:{start:{line:4}}},
+        fnMap:{0:{name:'render',decl:{start:{line:4}}}},branchMap:{0:{locations:[{start:{line:5}},{}],line:6}}}}
+}
+test('manual and fixture contexts',async ({browser,page}) => {
+    await page.evaluate(inject,3)
+    const other=await browser.newContext()
+    await (await other.newPage()).evaluate(inject,7)
+    await other.close()
+})
+test.describe('conditional',()=>{
+    test.use({trace:{mode:'retain-on-failure',_coverage:true,screenshots:false,snapshots:false}})
+    test('early close',async({browser})=>{
+        const page=await browser.newPage()
+        await page.evaluate(inject,4)
+        await page.close()
+        expect(1).toBe(2)
+    })
+    test('discard',async({browser})=>{
+        const page=await browser.newPage()
+        await page.evaluate(inject,100)
+        await page.close()
+    })
+})""")
+    report=run("coverage",fail=True)
+    count=len(presets)
+    assert (report['expected'],report['unexpected'])==(count*2,count), report
+    assert report['coverage']['statements']=={"covered":2,"total":3,"percent":66.67}, report
+    total=14*count
+    metrics=Path(report["coverage"]["json"])
+    data=json.loads(metrics.read_bytes())["src/<widget>.js"]
+    assert data["s"]=={"0":total,"1":0,"2":3*count}, data
+    assert data["b"]["0"]==[3*count,0] and data["f"]["0"]==3*count
+    lcov=Path(report["coverage"]["lcov"]).read_text()
+    assert f"DA:4,{total}\nDA:8,0" in lcov and "BRDA:6,0,1,0" in lcov and f"FNDA:{3*count},render" in lcov
+    html=Path(report["reports"]["coverage"]).read_text(encoding="utf-8")
+    assert "&lt;widget&gt;" in html and "<widget>" not in html
+    merged=subprocess.run([exe,"merge-reports","--reporter=coverage","blob-report"],cwd=root/"coverage",
+                          env=env,capture_output=True,timeout=30)
+    assert merged.returncode!=0 and json.loads(merged.stdout)["unexpected"]==count,merged
+    assert metrics.read_bytes()==(root/"coverage/coverage/coverage-final.json").read_bytes()
+    print("Istanbul, LCOV, HTML, early context close, trace retention and offline merge passed for",list(presets))
+
     write("pages/playwright.config.js", """import {defineConfig} from '@playwright/test'
 export default defineConfig({
     workers:3,

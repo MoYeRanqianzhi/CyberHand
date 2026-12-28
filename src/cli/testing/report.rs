@@ -281,7 +281,7 @@ pub(super) struct Results {
     pub revisions: super::inline::Revisions,
 }
 
-fn escape(text: &str) -> String {
+pub(super) fn escape(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n'))
         .collect::<String>()
@@ -528,6 +528,11 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
     for (index, reporter) in options.reporters.iter().enumerate() {
         let name = reporter.name.as_str();
         let settings = &reporter.settings;
+        let key = if out["reports"].get(name).is_none() {
+            name.to_owned()
+        } else {
+            format!("{name}-{}", index + 1)
+        };
         let default_blob = options.shard.map_or_else(
             || String::from("report.zip"),
             |(index, total)| {
@@ -540,6 +545,12 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
         let (file, bytes) = match name {
             "blob" => (default_blob.as_str(), vec![]),
             "perfetto" => ("perfetto.json", super::perfetto::render(out)?),
+            "coverage" => {
+                if let Some(path) = super::coverage::write(options, out, settings)? {
+                    out["reports"][key] = json!(path);
+                }
+                continue;
+            }
             "html" => ("index.html", markup(out, true, settings).into_bytes()),
             "junit" => ("junit.xml", markup(out, false, settings).into_bytes()),
             "json" => ("report.json", json_report(options, out)?),
@@ -564,11 +575,6 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
             .as_str()
             .map(PathBuf::from)
             .unwrap_or_else(|| dir.join(settings["fileName"].as_str().unwrap_or(file)));
-        let key = if out["reports"].get(name).is_none() {
-            name.to_owned()
-        } else {
-            format!("{name}-{}", index + 1)
-        };
         let path = if name == "blob" {
             super::blob::write(options, out, &dest)?
         } else {

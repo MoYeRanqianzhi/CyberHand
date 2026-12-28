@@ -60,16 +60,39 @@ function __chFixtures(api,signal){
             await save(path)
             info.attachments.push({name,path,contentType})
         }
+        const watched=new Set(),traced=new Set()
+        let contexts=0
         async function tracing(owner,value,prefix){
+            if(traced.has(owner))return
             const trace=capture(value,"trace")
             if(!trace)return
-            const {screenshots=true,snapshots=true,sources=true}=trace.settings
-            await owner.tracing.start({title:info.title,screenshots,snapshots,sources})
-            teardown.push(async()=>{
-                if(owner.isClosed?.())return
+            traced.add(owner)
+            const {screenshots=true,snapshots=true,sources=true,coverage=trace.settings._coverage}=trace.settings
+            await owner.tracing.start({title:info.title,screenshots,snapshots,sources,coverage})
+            let stopped=false
+            async function finish(early){
+                if(stopped || owner.isClosed?.())return
+                stopped=true
+                owner.off?.("beforeclose",closing)
                 if(trace.keep())await artifact("trace",prefix+"trace.zip","application/zip",path=>owner.tracing.stop({path}))
-                else await owner.tracing.stop()
-            })
+                // If the test outcome is still unknown, Rust holds the
+                // archive privately until the final retention decision.
+                else await owner.tracing.stop(early?{_deferTrace:true}:undefined)
+            }
+            const closing=()=>finish(true)
+            owner.once?.("beforeclose",closing)
+            teardown.push(()=>finish(false))
+        }
+        // A worker browser can serve multiple tests. Limit the observer
+        // to this scope, including contexts closed within the test body.
+        async function watch(promise){
+            const browser=await promise
+            if(watched.has(browser) || !options.trace || options.trace==="off")return browser
+            watched.add(browser)
+            const attach=ctx=>tracing(ctx,options.trace,contexts++?"context-"+contexts+"-":"")
+            browser.prependListener("context",attach)
+            teardown.push(()=>browser.off("context",attach))
+            return browser
         }
         const read=(keys,source)=>{
             const values={}
@@ -114,7 +137,8 @@ function __chFixtures(api,signal){
             if(workerOnly&&!worker)throw new Error("Test fixture "+name+" cannot be used in worker scope")
             if(chain.includes(entry))throw new Error("Fixture cycle at "+name)
             const cache=worker?workers:tests
-            if(cache.has(entry))return cache.get(entry)
+            const observe=name==="browser" && entry.builtin && !workerOnly
+            if(cache.has(entry))return observe?watch(cache.get(entry)):cache.get(entry)
             const dispose=worker?cleanup:teardown
             const get=key=>{
                 const dep=key===name?record.previous:map.get(key)
@@ -210,7 +234,7 @@ function __chFixtures(api,signal){
             }
             const promise=start()
             cache.set(entry,promise)
-            return promise
+            return observe?watch(promise):promise
         }
         return {
             async auto(workerOnly=false){

@@ -3,6 +3,7 @@
 //! timeouts and all resources, including during fixture teardown.
 mod blob;
 mod config;
+mod coverage;
 mod discover;
 mod global;
 mod inline;

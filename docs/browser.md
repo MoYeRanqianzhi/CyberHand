@@ -564,6 +564,10 @@ ch test --only-changed=main
 
 用 `--reporter=perfetto` 生成 Perfetto 可读取的 `perfetto.json`，查看 Worker 并行时间线、重试、嵌套步骤和全局错误。支持合并分片，同一时间段复用相同并行编号的用例会分配到不同轨道。
 
+对[使用 Istanbul 插桩的应用](#应用插桩覆盖率)，在配置中指定 `use: {trace: {mode: "on", coverage: true}}` 和 `reporter: [["coverage", {outputDir: "coverage"}]]`。运行器会跟踪测试中通过 `browser` 夹具创建的额外上下文，包括用例主动关闭的上下文。使用 `retain-on-failure` 时，只统计保留的追踪。也可以执行 `ch merge-reports --reporter=coverage blob-report` 汇总多个分片。
+
+默认在 `coverage/` 下生成 `coverage-final.json`、`lcov.info` 和 `index.html`。CLI 的 `coverage` 字段包含报告路径以及语句、分支、函数和行的命中统计。没有采集到数据时给出提示，不生成空报告。报告器不会读取页面声明的源码路径，HTML 按文件列出未命中的行号。
+
 自定义报告器可写成项目内的 JS 或 TS 模块，默认导出一个类。在配置里使用 `reporter: [["./summary.ts", {outputFile: "run.txt"}]]`，也可在命令行指定 `--add-reporter=./summary.ts`。
 
 ```ts

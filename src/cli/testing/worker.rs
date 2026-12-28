@@ -11,6 +11,7 @@ use crate::{
     script::{Event, Script},
 };
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{
@@ -64,6 +65,8 @@ struct Active {
     stdout: Vec<Value>,
     stderr: Vec<Value>,
     log_bytes: usize,
+    deferred: Vec<(tempfile::NamedTempFile, PathBuf)>,
+    trace_bytes: u64,
 }
 
 struct Worker<'a> {
@@ -121,6 +124,8 @@ impl Worker<'_> {
             stdout: vec![],
             stderr: vec![],
             log_bytes: 0,
+            deferred: Vec::new(),
+            trace_bytes: 0,
         });
         Ok(info)
     }
@@ -134,6 +139,19 @@ impl Worker<'_> {
         }
         if !active.stderr.is_empty() {
             row["stderr"] = Value::Array(active.stderr)
+        }
+        if unexpected(&row) && !active.deferred.is_empty() {
+            if row.get("attachments").is_none() {
+                row["attachments"] = json!([]);
+            }
+            let attachments = row["attachments"]
+                .as_array_mut()
+                .context("invalid test attachments")?;
+            for (file, path) in active.deferred {
+                file.persist_noclobber(&path)?;
+                attachments
+                    .push(json!({"name":"trace","contentType":"application/zip","path":path}));
+            }
         }
         if active.review {
             row["snapshotReview"] = json!(true)
@@ -256,6 +274,38 @@ impl Worker<'_> {
             .as_mut()
             .context("browser operation outside a test")?;
         let options = self.run.options;
+        if p["action"] == "tracing-stop" && p["_deferTrace"] == true {
+            // An early context close precedes afterEach and the final
+            // test status. Never send this binary through the interpreter
+            // or allow the script to choose the staging or output path.
+            use std::io::Write;
+            ensure!(current.deferred.len() < 64, "too many deferred traces");
+            for name in ["path", "filename", "_deferTrace"] {
+                p.as_object_mut().unwrap().remove(name);
+            }
+            p["discard"] = json!(false);
+            let data = pool
+                .workspace_call(&options.home, owner, Some(&options.root), p)
+                .await?;
+            let encoded = data["result"]["base64"]
+                .as_str()
+                .context("missing deferred trace")?;
+            let bytes = STANDARD.decode(encoded)?;
+            current.trace_bytes += bytes.len() as u64;
+            ensure!(
+                current.trace_bytes <= super::blob::TOTAL_LIMIT,
+                "deferred traces exceed 1 GiB"
+            );
+            let path = current
+                .paths
+                .output
+                .join(format!("trace-{}.zip", uuid::Uuid::new_v4().simple()));
+            let dest = super::report::destination(&options.root, &path)?;
+            let mut file = tempfile::NamedTempFile::new_in(dest.parent().unwrap())?;
+            file.write_all(&bytes)?;
+            current.deferred.push((file, dest));
+            return Ok(json!({"result":null}));
+        }
         if p["action"] == "compare-snapshot" {
             // Awaiting a renderer drops the JS caller frame. Remember
             // its host-observed position before yielding and let a

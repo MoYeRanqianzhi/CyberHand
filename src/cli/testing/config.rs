@@ -200,6 +200,7 @@ fn reporters(args: &Args, config: &Value, root: &Path) -> Result<Vec<Reporter>> 
                     | "github"
                     | "blob"
                     | "perfetto"
+                    | "coverage"
                     | "null"
             ) {
                 None

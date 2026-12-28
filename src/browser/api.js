@@ -486,9 +486,12 @@ function __browserAPI(host,delay=__chDelay) {
                 if(kind==="manual")manual=handle
                 return handle
             }
-            async function finishHar(){
+            async function finishArtifacts(){
+                // A trace still needs its live context when a test closes
+                // a page-owned context directly or shuts down its browser.
                 let first
-                try{await ctx.request.tracing.stopHar()}catch(error){first=error}
+                try{await ctx._events.emit("beforeclose",ctx)}catch(error){first=error}
+                try{await ctx.request.tracing.stopHar()}catch(error){first??=error}
                 for(const handle of Array.from(recordings.values())){
                     try{await handle.dispose()}catch(error){first??=error}
                 }
@@ -504,7 +507,7 @@ function __browserAPI(host,delay=__chDelay) {
                 if(release && reusable!==ctx)throw new Error("Not the active reusable context")
                 if(key===undefined)return api.close()
                 let error
-                try{await finishHar()}catch(e){error=e}
+                try{await finishArtifacts()}catch(e){error=e}
                 await send("context-close",{name:key,release,reason})
                 await ctx._didClose()
                 if(handlers.size)await retireSockets()
@@ -551,7 +554,7 @@ function __browserAPI(host,delay=__chDelay) {
                     contexts.delete(key)
                     await ctx._events.emit("close",ctx)
                 },
-                _startHar:startHar,_finishHar:finishHar,
+                _startHar:startHar,_finishArtifacts:finishArtifacts,
                 setDefaultTimeout(ms) { options.timeout=ms },
                 setDefaultNavigationTimeout(ms) { options.navigationTimeout=ms },
                 async _run(action, params={}) {
@@ -1211,7 +1214,7 @@ function __browserAPI(host,delay=__chDelay) {
             async close(){
                 let error
                 for(const ctx of contexts.values()){
-                    try{await ctx._finishHar()}catch(e){error??=e}
+                    try{await ctx._finishArtifacts()}catch(e){error??=e}
                 }
                 await send("close")
                 if(error)throw error

@@ -7,7 +7,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
     // Browser and context teardown can finish after the native object
     // disappears. These notifications originate in the owning script
     // and never require a command on a closed transport.
-    const local=name=>!command || name==="error" || (wide && name==="close")
+    const local=name=>!command || name==="error" || (wide && (name==="close" || name==="beforeclose"))
     const active=()=>Array.from(listeners.keys()).some(name=>!local(name))
     let cursor,dispatching=false,choosers=false,webmcp=false,ended=false
     // On a connected page the peer must intercept the file dialog
