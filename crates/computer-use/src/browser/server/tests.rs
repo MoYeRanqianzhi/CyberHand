@@ -135,6 +135,164 @@ async fn private_peers_never_publish_targets_to_siblings_or_host() -> Result<()>
     owner.close().await
 }
 
+// Published pages participate in one input sequence per tab. Commands
+// on another transport must not adopt a pressed modifier or the handles
+// and startup scripts of a disconnected client.
+async fn shared_page(url: &str) -> Result<(Peer, String, String)> {
+    let (mut peer, _) = connect_async(url).await?;
+    send(
+        &mut peer,
+        "",
+        "initialize",
+        json!({"sdkLanguage":"javascript"}),
+    )
+    .await?;
+    let (page, frame) = loop {
+        let msg = peer
+            .receive()
+            .await?
+            .context("no page in published context")?;
+        let p = &msg["params"];
+        if p["type"] == "Page" {
+            break (
+                p["guid"].as_str().unwrap().to_owned(),
+                p["initializer"]["mainFrame"]["guid"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+    };
+    reply(&mut peer).await?;
+    Ok((peer, page, frame))
+}
+
+#[tokio::test]
+#[ignore = "needs an installed Chromium browser"]
+async fn channel_teardown_releases_only_its_input_scripts_and_handles() -> Result<()> {
+    let mut owner = Browser::launch(Launch {
+        executable: std::env::var_os("CH_TEST_BROWSER").map(Into::into),
+        ..Default::default()
+    })
+    .await?;
+    let url = owner
+        .bind(
+            "Input test",
+            ServerOptions {
+                port: Some(0),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let ((mut left, a, _), (mut right, b, frame)) =
+        tokio::try_join!(shared_page(&url), shared_page(&url))?;
+    let page = owner.page(None)?;
+    page.evaluate(
+        "window.keys=[]; window.addEventListener('keyup',e=>window.keys.push(e.key)); void 0",
+    )
+    .await?;
+    send(
+        &mut left,
+        &a,
+        "addInitScript",
+        json!({"source":"window.fromPeer=true"}),
+    )
+    .await?;
+    reply(&mut left).await?;
+    send(&mut left, &a, "keyboardDown", json!({"key":"Shift"})).await?;
+    reply(&mut left).await?;
+    send(&mut right, &b, "keyboardUp", json!({"key":"Shift"})).await?;
+    assert!(
+        reply(&mut right)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("another controller")
+    );
+    owner.release_input();
+    assert_eq!(page.evaluate("window.keys").await?, json!([]));
+    send(&mut right,&frame,"evaluateExpressionHandle",
+        json!({"expression":"() => 42","isFunction":true,"arg":{"value":{"v":"undefined"},"handles":[]}})).await?;
+    let handle = reply(&mut right).await?["handle"]["guid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    crate::browser::ScriptCommands::default().release(&owner, None);
+    drop(left);
+    timeout(Duration::from_secs(3), async {
+        while page.evaluate("window.keys.length").await? == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    assert_eq!(page.evaluate("window.keys").await?, json!(["Shift"]));
+    send(&mut right, &handle, "jsonValue", json!({})).await?;
+    assert_eq!(reply(&mut right).await?["value"]["n"], 42);
+    send(&mut right, &b, "keyboardDown", json!({"key":"Alt"})).await?;
+    reply(&mut right).await?;
+    owner.unbind().await?;
+    let page = owner.page(None)?;
+    assert_eq!(page.evaluate("window.keys").await?, json!(["Shift", "Alt"]));
+    page.goto("data:text/html,<title>New document</title>")
+        .await?;
+    assert_eq!(page.evaluate("typeof window.fromPeer").await?, "undefined");
+    owner.close().await
+}
+
+#[tokio::test]
+#[ignore = "needs an installed Chromium browser"]
+async fn publication_never_follows_a_reused_name() -> Result<()> {
+    let mut owner = Browser::launch(Launch {
+        executable: std::env::var_os("CH_TEST_BROWSER").map(Into::into),
+        ..Default::default()
+    })
+    .await?;
+    owner.new_context("saved").await?;
+    let url = owner
+        .bind(
+            "Pinned",
+            ServerOptions {
+                port: Some(0),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let (mut peer, _) = connect_async(&url).await?;
+    async fn contexts(peer: &mut Peer) -> Result<Vec<String>> {
+        send(peer, "", "initialize", json!({"sdkLanguage":"javascript"})).await?;
+        let mut list = vec![];
+        while let Some(msg) = peer.receive().await? {
+            if msg["id"] == 1 {
+                break;
+            }
+            if msg["params"]["type"] == "BrowserContext" {
+                list.push(msg["params"]["guid"].as_str().unwrap().to_owned());
+            }
+        }
+        Ok(list)
+    }
+    let initial = contexts(&mut peer).await?;
+    assert_eq!(initial.len(), 2);
+    owner.close_context("saved").await?;
+    owner.new_context("saved").await?;
+    let retired = timeout(Duration::from_secs(3), async {
+        loop {
+            let msg = peer.receive().await?.context("peer disconnected")?;
+            if msg["method"] == "close" {
+                break anyhow::Ok(msg["guid"].as_str().unwrap().to_owned());
+            }
+        }
+    })
+    .await??;
+    assert!(initial.contains(&retired));
+    send(&mut peer, &retired, "newPage", json!({})).await?;
+    assert!(reply(&mut peer).await.is_err());
+    let (mut fresh, _) = connect_async(&url).await?;
+    assert_eq!(contexts(&mut fresh).await?.len(), 1);
+    owner.close().await
+}
+
 #[tokio::test]
 async fn pipe_preserves_incomplete_frames_when_interrupted() -> Result<()> {
     use tokio::io::AsyncWriteExt;

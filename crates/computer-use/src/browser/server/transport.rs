@@ -202,8 +202,9 @@ impl Socket {
     }
     pub async fn serve(
         mut self,
-        template: Browser,
+        mut template: Browser,
         mut shutdown: watch::Receiver<()>,
+        mut visible: super::Published,
     ) -> Result<()> {
         let mut peers = JoinSet::new();
         let disconnected = template.wire.wait::<()>(|_| None);
@@ -214,11 +215,17 @@ impl Socket {
                 biased;
                 _=shutdown.changed()=>break Ok(()),
                 _=&mut disconnected=>break Ok(()),
+                change=visible.changed()=>{
+                    if change.is_err(){break Ok(())}
+                    let remaining = visible.borrow_and_update();
+                    template.contexts.retain(|_,id| remaining.contains(id));
+                    template.download_dirs.retain(|id,_|id.is_empty()||remaining.contains(id));
+                },
                 _=peers.join_next(),if !peers.is_empty()=>{},
                 conn=self.accept()=>{
                     let incoming=match conn{Ok(i)=>i,Err(e)=>break Err(e)};
                     if peers.len()<MAX_CLIENTS{
-                        peers.spawn(incoming.run(template.peer(),closing.clone()));
+                        peers.spawn(incoming.run(template.peer(),closing.clone(),visible.clone()));
                     }
                 }
             }
@@ -231,9 +238,16 @@ impl Socket {
 }
 
 impl Incoming {
-    async fn run(self, browser: Browser, mut shutdown: watch::Receiver<()>) -> Result<()> {
+    async fn run(
+        self,
+        browser: Browser,
+        mut shutdown: watch::Receiver<()>,
+        visible: super::Published,
+    ) -> Result<()> {
         match self {
-            Self::Local(stream) => Channel::serve(browser, Pipe::new(stream), shutdown).await,
+            Self::Local(stream) => {
+                Channel::serve(browser, Pipe::new(stream), shutdown, visible).await
+            }
             Self::Web(stream, authority, path) => {
                 // A loopback address alone does not exclude a web page
                 // connecting via WebSocket. Require the exact authority,
@@ -263,7 +277,7 @@ impl Incoming {
                     _=shutdown.changed()=>return Ok(()),
                     s=timeout(HANDSHAKE,accept_hdr_async_with_config(stream,accept,Some(config)))=>s??,
                 };
-                Channel::serve(browser, socket, shutdown).await
+                Channel::serve(browser, socket, shutdown, visible).await
             }
         }
     }

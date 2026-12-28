@@ -59,12 +59,26 @@ struct Pending {
 #[derive(Default)]
 pub struct ScriptCommands {
     pending: BTreeMap<Uuid, Pending>,
+    // A global host stop also covers completed commands with live
+    // handles. Other channel clients share the wire but have separate
+    // lifetimes and must keep their own callbacks and handles.
+    runs: std::collections::BTreeSet<Uuid>,
 }
 
 impl ScriptCommands {
     /// Stop all suspended actions for the specified run, or all scripts
     /// if the entire controller is being retired. Leave static rules alone.
     pub fn release(&mut self, browser: &Browser, run: Option<Uuid>) {
+        if let Some(id) = run {
+            self.runs.remove(&id);
+        } else if browser.is_bound() {
+            for id in std::mem::take(&mut self.runs) {
+                self.release(browser, Some(id));
+            }
+            return;
+        } else {
+            self.runs.clear();
+        }
         self.pending
             .retain(|_, p| run.is_some_and(|id| p.run != id));
         let effects = browser.wire.state(|s| {
@@ -103,6 +117,7 @@ impl ScriptCommands {
     pub async fn execute(&mut self, browser: &mut Browser, p: Value) -> Result<Value> {
         let action = text(&p, "action")?;
         let run = run_id(&p)?;
+        self.runs.insert(run);
         let mut work = if matches!(action, "resume-operation" | "abandon-operation") {
             let id = Uuid::parse_str(text(&p, "continuation")?)?;
             ensure!(

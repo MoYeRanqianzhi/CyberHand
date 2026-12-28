@@ -61,6 +61,7 @@ impl Channel {
         browser: Browser,
         mut stream: impl Transport,
         mut shutdown: watch::Receiver<()>,
+        visible: super::Published,
     ) -> Result<()> {
         let cursor = browser.event_cursor();
         let mut peer = Self {
@@ -75,33 +76,64 @@ impl Channel {
         };
         let result = tokio::select! {
             _=shutdown.changed()=>Ok(()),
-            result=Box::pin(peer.interact(&mut stream))=>result,
+            result=Box::pin(peer.interact(&mut stream,visible))=>result,
         };
         // Drop all pending futures before releasing this peer's renderer
         // objects. A connection never performs global wire cleanup.
-        let _ = timeout(Duration::from_millis(300), stream.close()).await;
+        peer.browser.release_input();
         ScriptCommands::default().release(&peer.browser, Some(peer.run));
-        for name in std::mem::take(&mut peer.private) {
-            if let Some(id) = peer.browser.contexts.get(&name).cloned() {
-                let closed = timeout(
-                    Duration::from_secs(3),
-                    Box::pin(peer.browser.close_context(&name)),
-                )
-                .await;
-                if !matches!(closed, Ok(Ok(()))) {
-                    peer.browser.wire.release(
-                        "",
-                        "Target.disposeBrowserContext",
-                        json!({"browserContextId":id}),
-                    );
+        let _ = timeout(Duration::from_millis(300), stream.close()).await;
+        // All private contexts have independent native IDs. Limit the
+        // entire disconnect to one close budget, even for a full peer.
+        futures_util::future::join_all(std::mem::take(&mut peer.private).into_iter().map(|name| {
+            let mut browser = peer.browser.view();
+            async move {
+                if let Some(id) = browser.contexts.get(&name).cloned() {
+                    let closed = timeout(
+                        Duration::from_secs(3),
+                        Box::pin(browser.close_context(&name)),
+                    )
+                    .await;
+                    if !matches!(closed, Ok(Ok(()))) {
+                        browser.wire.release(
+                            "",
+                            "Target.disposeBrowserContext",
+                            json!({"browserContextId":id}),
+                        );
+                    }
                 }
             }
-        }
+        }))
+        .await;
         result
     }
 
-    async fn interact(&mut self, stream: &mut impl Transport) -> Result<()> {
+    fn revoke(&mut self, visible: &HashSet<String>) {
+        let mut closed = vec![];
+        self.browser.contexts.retain(|name, id| {
+            if self.private.contains(name) || visible.contains(id) {
+                return true;
+            }
+            closed.push((name.clone(), id.clone()));
+            false
+        });
+        for (name, id) in closed {
+            self.browser.download_dirs.remove(&id);
+            if let Ok(guid) = self.context(&name) {
+                self.close_pages(&name);
+                self.emit(&guid, "close", json!({}));
+                self.dispose(&guid);
+            }
+        }
+    }
+
+    async fn interact(
+        &mut self,
+        stream: &mut impl Transport,
+        mut visible: super::Published,
+    ) -> Result<()> {
         let wire = self.browser.wire.clone();
+        self.revoke(&visible.borrow_and_update());
         let mut active: HashMap<Value, AbortHandle> = HashMap::new();
         let mut pending = Pending::new();
         loop {
@@ -112,6 +144,10 @@ impl Channel {
             }
             let cursor = self.cursor;
             tokio::select! {
+                result=visible.changed()=>{
+                    if result.is_err(){return Ok(())}
+                    self.revoke(&visible.borrow_and_update());
+                },
                 _=wire.wait(|s|s.journal.advanced(cursor).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
                 Some(done)=pending.next(),if !pending.is_empty()=>{
                     active.remove(&done.id);
@@ -466,7 +502,7 @@ impl Channel {
             ("Browser", "newContext" | "newContextForReuse") => {
                 Box::pin(self.new_context(guid, params)).await?
             }
-            ("APIRequestContext","dispose")=>{
+            ("APIRequestContext", "dispose") => {
                 self.dispose(guid);
                 json!({})
             }

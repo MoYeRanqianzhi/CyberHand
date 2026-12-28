@@ -255,7 +255,14 @@ impl Page<'_> {
 
     fn download_key(&self) -> Result<String> {
         let id = self.context_id()?;
-        let key = if self.browser.contexts.values().any(|k| k == &id) {
+        // A shared channel explicitly lists the default profile under
+        // the empty name. Its downloads still use the owner's directory.
+        let key = if self
+            .browser
+            .contexts
+            .iter()
+            .any(|(name, k)| !name.is_empty() && k == &id)
+        {
             id
         } else {
             String::new()

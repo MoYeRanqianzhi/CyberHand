@@ -9,6 +9,11 @@ use tokio::time::sleep;
 
 #[derive(Default)]
 pub(super) struct Input {
+    // A published tab has one native input state. Its controller keeps
+    // the sequence until the final up, including while waiting for an
+    // acknowledgement. A second channel cannot complete that sequence.
+    owner: Option<String>,
+    active: usize,
     x: f64,
     y: f64,
     buttons: u8,
@@ -174,6 +179,25 @@ fn key_data(input: &str, down: bool, modifiers: u8) -> Result<Value> {
 struct Release<'p, 'b> {
     page: &'p Page<'b>,
     actions: Vec<(&'static str, Value)>,
+}
+
+struct Sequence<'p, 'b>(&'p Page<'b>);
+
+impl Drop for Sequence<'_, '_> {
+    fn drop(&mut self) {
+        let _ = self.0.input(|i| {
+            i.active -= 1;
+            i.retire();
+        });
+    }
+}
+
+impl Input {
+    fn retire(&mut self) {
+        if self.active == 0 && self.keys.is_empty() && self.buttons == 0 {
+            self.owner = None;
+        }
+    }
 }
 
 impl Drop for Release<'_, '_> {
@@ -377,9 +401,28 @@ impl Page<'_> {
                 s.targets
                     .iter_mut()
                     .find(|t| t.session == self.top)
-                    .map(|t| edit(&mut t.input))
+                    .map(|t| {
+                        ensure!(
+                            t.input
+                                .owner
+                                .as_deref()
+                                .is_none_or(|id| id == self.browser.id()),
+                            "another controller has an active input sequence on this page"
+                        );
+                        Ok(edit(&mut t.input))
+                    })
             })
-            .context("input target closed")
+            .context("input target closed")?
+    }
+
+    // Nested actions such as drag and move share the same owner. The
+    // release guards drop before this guard on error or cancellation.
+    fn sequence(&self) -> Result<Sequence<'_, '_>> {
+        self.input(|i| {
+            i.owner.get_or_insert_with(|| self.browser.id().to_owned());
+            i.active += 1;
+        })?;
+        Ok(Sequence(self))
     }
 
     async fn inject(&self, method: &str, params: Value) -> Result<()> {
@@ -399,6 +442,7 @@ impl Page<'_> {
     }
 
     pub async fn insert_text(&self, text: &str) -> Result<()> {
+        let _input = self.sequence()?;
         self.inject("Input.insertText", json!({"text":text})).await
     }
 
@@ -429,6 +473,7 @@ impl Page<'_> {
     }
 
     pub async fn key(&self, key: &str, down: bool) -> Result<()> {
+        let _input = self.sequence()?;
         let (old, repeating) = self.input(|i| (i.modifiers, i.keys.contains_key(key)))?;
         let new = if down {
             old | modifier(key)
@@ -463,6 +508,7 @@ impl Page<'_> {
     }
 
     pub(super) async fn press_delayed(&self, chord: &str, delay: u64) -> Result<()> {
+        let _input = self.sequence()?;
         ensure!(delay <= 60_000, "key delay exceeds 60000 ms");
         let mut held = Release {
             page: self,
@@ -502,6 +548,7 @@ impl Page<'_> {
     }
 
     pub async fn type_text(&self, text: &str, delay: u64) -> Result<()> {
+        let _input = self.sequence()?;
         ensure!(delay <= 60_000, "typing delay exceeds 60000 ms");
         for c in text.chars() {
             match c {
@@ -518,6 +565,7 @@ impl Page<'_> {
     }
 
     pub async fn move_to(&self, x: f64, y: f64, steps: usize) -> Result<()> {
+        let _input = self.sequence()?;
         ensure!(
             (1..=2048).contains(&steps) && x.is_finite() && y.is_finite(),
             "invalid mouse path"
@@ -547,6 +595,7 @@ impl Page<'_> {
     }
 
     pub async fn mouse_button(&self, button: &str, down: bool, count: u32) -> Result<()> {
+        let _input = self.sequence()?;
         let mask = button_mask(button)?;
         let (x, y, old, modifiers) = self.input(|i| (i.x, i.y, i.buttons, i.modifiers))?;
         let buttons = if down { old | mask } else { old & !mask };
@@ -570,11 +619,13 @@ impl Page<'_> {
     }
 
     pub async fn wheel(&self, dx: f64, dy: f64) -> Result<()> {
+        let _input = self.sequence()?;
         let (x, y, buttons, modifiers) = self.input(|i| (i.x, i.y, i.buttons, i.modifiers))?;
         self.inject("Input.dispatchMouseEvent",json!({"type":"mouseWheel","x":x,"y":y,"deltaX":dx,"deltaY":dy,"buttons":buttons,"modifiers":modifiers})).await
     }
 
     pub async fn tap(&self, x: f64, y: f64) -> Result<()> {
+        let _input = self.sequence()?;
         self.tap_with(x, y, self.input(|i| i.modifiers)?).await
     }
 
@@ -658,6 +709,7 @@ impl Page<'_> {
                 return Ok(());
             }
         }
+        let _input = self.sequence()?;
         let (buttons, mut modifiers) = self.input(|i| (i.buttons, i.modifiers))?;
         for key in options["modifiers"].as_array().into_iter().flatten() {
             let bit = modifier(key.as_str().context("expected keyboard modifier")?);
@@ -777,6 +829,7 @@ impl Page<'_> {
                 }
             }
             state.modifiers=0;
+            state.retire();
         });
     }
 }

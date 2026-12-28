@@ -19,6 +19,9 @@ const REMOVE: &str = "Page.removeScriptToEvaluateOnNewDocument";
 
 pub(super) struct Registration {
     pub id: Uuid,
+    // A channel installs scripts on borrowed pages only for the
+    // lifetime of its connection. Host scripts retain their usual scope.
+    channel: Option<Uuid>,
     pub binding: Option<Binding>,
     pub clock: Option<super::clock::Model>,
     recording: Option<Recording>,
@@ -32,6 +35,7 @@ impl Registration {
     pub fn clock(context: String, tab: Option<String>, model: super::clock::Model) -> Self {
         Self {
             id: Uuid::new_v4(),
+            channel: None,
             context,
             tab,
             source: model.source(),
@@ -201,9 +205,10 @@ impl State {
             .scripts
             .iter()
             .filter(|r| {
-                r.binding
-                    .as_ref()
-                    .is_some_and(|b| run.is_none_or(|id| id == b.run))
+                r.channel.is_some_and(|id| run == Some(id))
+                    || r.binding
+                        .as_ref()
+                        .is_some_and(|b| run.is_none_or(|id| id == b.run))
                     || r.recording
                         .as_ref()
                         .and_then(|r| r.run)
@@ -378,6 +383,10 @@ impl Browser {
         };
         let script = Registration {
             id,
+            channel: self
+                .guest
+                .then(|| super::callbacks::run_id(p))
+                .transpose()?,
             context,
             tab: target,
             source,
@@ -495,6 +504,7 @@ fn storage_documents_are_not_live_script_destinations() {
     let id = Uuid::new_v4();
     state.scripts.push(Registration {
         id,
+        channel: None,
         context: String::new(),
         tab: None,
         source: String::new(),

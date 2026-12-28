@@ -15,7 +15,7 @@ use super::{Browser, Launch};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 use uuid::Uuid;
 
@@ -73,8 +73,19 @@ pub(super) struct Listener {
     title: String,
     options: ServerOptions,
     stop: watch::Sender<()>,
+    published: watch::Sender<HashSet<String>>,
     task: JoinHandle<Result<()>>,
 }
+
+impl Listener {
+    pub(super) fn retire(&self, native: &str) {
+        // The original grant is tied to a native context, never the
+        // reusable name a host assigns to the next one.
+        self.published.send_if_modified(|ids| ids.remove(native));
+    }
+}
+
+type Published = watch::Receiver<HashSet<String>>;
 
 impl Browser {
     /// Return only an owned child ID. Attached user browsers have none.
@@ -94,6 +105,8 @@ impl Browser {
             .context("browser did not exit")?
     }
     /// Share the current profile and named contexts over a local endpoint.
+    /// Closing a published context revokes it for existing and future
+    /// clients. A new context stays private even when its name is reused.
     /// New contexts opened by a client remain private to that connection.
     /// The title is for identification, never a path or an access token.
     pub async fn bind(&mut self, title: &str, options: ServerOptions) -> Result<String> {
@@ -151,11 +164,13 @@ impl Browser {
             template.download_dirs.clear();
         }
         let (stop, shutdown) = watch::channel(());
-        let task = tokio::spawn(socket.serve(template, shutdown));
+        let (published, visible) = watch::channel(template.contexts.values().cloned().collect());
+        let task = tokio::spawn(socket.serve(template, shutdown, visible));
         self.server = Some(Listener {
             title,
             options,
             stop,
+            published,
             task,
         });
         Ok(endpoint)

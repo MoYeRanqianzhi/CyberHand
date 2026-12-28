@@ -523,6 +523,9 @@ impl Browser {
                 json!({"browserContextId":id}),
             )
             .await?;
+        if let Some(listener) = &self.server {
+            listener.retire(id);
+        }
         self.wire.state(|s| {
             s.cdp_contexts.remove(id);
             s.guest_contexts.remove(id);
