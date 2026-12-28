@@ -93,7 +93,7 @@ impl Log {
                 .and_then(|p| p.directory.strip_prefix(&options.root).ok())
                 .unwrap_or(Path::new(""));
             let mut project = json!({"name":name,"testDir":test_dir.to_string_lossy().replace('\\',"/"),
-                "outputDir":options.output.to_string_lossy().replace('\\',"/"),
+                "outputDir":p.map_or(&options.output,|p|&p.output).to_string_lossy().replace('\\',"/"),
                 "snapshotDir":settings["snapshotDir"].as_str().unwrap_or_default(),
                 "suites":suites,"testIgnore":[],"testMatch":[],"grep":[],"grepInvert":[],"use":{},
                 "dependencies":settings["dependencies"].as_array().cloned().unwrap_or_default(),

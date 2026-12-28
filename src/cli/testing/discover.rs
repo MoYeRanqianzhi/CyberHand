@@ -194,7 +194,7 @@ impl IgnoreRule {
     }
 }
 
-fn files(root: &Path, output: &Path, respect_ignore: bool) -> Result<Vec<PathBuf>> {
+fn files(root: &Path, outputs: &BTreeSet<PathBuf>, respect_ignore: bool) -> Result<Vec<PathBuf>> {
     let mut dirs = vec![(root.to_owned(), vec![], true)];
     let mut files = vec![];
     while let Some((dir, mut rules, included)) = dirs.pop() {
@@ -226,7 +226,7 @@ fn files(root: &Path, output: &Path, respect_ignore: bool) -> Result<Vec<PathBuf
                 .map_or(included, |rule| rule.include);
             if ty.is_dir() {
                 if (keep || may_restore)
-                    && path != output
+                    && !outputs.contains(&path)
                     && !matches!(
                         item.file_name().to_str(),
                         Some(".git" | ".worktrees" | "node_modules" | "target")
@@ -624,9 +624,17 @@ pub(super) fn project_files(options: &Options, project: &Project) -> Result<Vec<
     }
     let rules = TestFiles::new(project)?;
     let row = &project.settings;
+    // Projects can share a test tree. Do not discover an earlier
+    // run's generated scripts as test cases of a sibling project.
+    let outputs = options
+        .projects
+        .iter()
+        .map(|p| options.root.join(&p.output))
+        .chain([options.root.join(&options.output)])
+        .collect();
     let mut paths = files(
         &project.directory,
-        &options.root.join(&options.output),
+        &outputs,
         row["respectGitIgnore"] == true,
     )?;
     paths.retain(|path| rules.accepts(path));

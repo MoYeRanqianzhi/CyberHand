@@ -759,7 +759,11 @@ export default async function setup(config) {
 
 否定断言和不稳定的截图不会更新基准。新增和替换的文件见每次尝试的 `snapshots`。普通 `run` 和 Harness 脚本无法授予自己替换基准的权限。
 
-标准输出是一条 JSON 回执。每个用例的 `results` 保留历次尝试、步骤、错误、耗时和附件。重试成功标记为 `flaky`，需要严格检查时加 `--fail-on-flaky-tests`。报告及附件写入 `test-results` 下独立的运行目录，路径见 `reports` 和 `attachments`。截图、录像、源码和网络追踪可能含敏感信息。文件快照默认在测试文件旁的 `文件名-snapshots` 目录，首次生成基线仍会报告失败，审核后再执行。硬超时会中止解释器并关闭其浏览器，未执行的 JS 清理代码不会继续运行。
+标准输出是一条 JSON 回执。每个用例的 `results` 保留历次尝试、步骤、错误、耗时和附件。重试成功标记为 `flaky`，需要严格检查时加 `--fail-on-flaky-tests`。报告及附件默认写入 `test-results` 下独立的运行目录，路径见 `reports` 和 `attachments`。每个项目可指定工作区内的相对 `outputDir`，命令行 `--output` 优先。
+
+`preserveOutput` 默认是 `"always"`。`"failures-only"` 保留结果与预期不符的每次尝试，重试成功后仍能查看前一次失败的文件。`"never"` 在报告器结束后回收本次新建的临时用例目录。回执中带 `outputDiscarded: true` 的尝试，其临时路径在运行结束后失效。需要归档附件可使用 blob 报告。保留规则不清理过往运行、基线文件或独立报告。
+
+截图、录像、源码和网络追踪可能含敏感信息。文件快照默认在测试文件旁的 `文件名-snapshots` 目录，首次生成基线仍会报告失败，审核后再执行。硬超时会中止解释器并关闭其浏览器，未执行的 JS 清理代码不会继续运行。
 
 ## 脚本断言
 

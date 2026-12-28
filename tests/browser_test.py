@@ -570,6 +570,42 @@ test.describe('group @suite',{tag:['@extra','@qa']},()=>{
     assert "start with @" in run("bad-tag","--list",fail=True)["error"]
     print("Run tags, combined configs, selected project identity and custom test arguments passed.")
 
+    write("preserve/main.spec.js","""import {test,expect} from '@playwright/test'
+test.afterEach(async({},info)=>{
+    expect(info.outputDir.startsWith(info.project.outputDir)).toBe(true)
+    await info.attach('stamp',{body:info.title+'-'+info.retry})
+})
+test('good',()=>{})
+test.fail('expected failure',()=>{throw Error('expected')})
+test('retry',({},info)=>{if(!info.retry)throw Error('once')})
+""")
+    write("preserve/red/previous.spec.js","throw Error('old output must not run')")
+    write("preserve/blue/manual.txt","other run")
+    for policy in ["never","failures-only","always"]:
+        write("preserve/playwright.config.js","export default "+json.dumps({
+            "preserveOutput":policy,"workers":2,"retries":1,
+            "reporter":[["blob",{"outputFile":policy+".zip"}]],
+            "projects":[{"name":"r","outputDir":"red"},{"name":"b","outputDir":"blue"}]}))
+        data=run("preserve")
+        assert data["expected"]==4 and data["flaky"]==2,data
+        with ZipFile(data["reports"]["blob"]) as archive:
+            bodies=[archive.read(f) for f in archive.namelist() if f.startswith("resources/")]
+            assert len(bodies)==8 and b"retry-0" in bodies and b"good-0" in bodies,bodies
+        for test_case in data["tests"]:
+            for attempt in test_case["results"]:
+                artifact=Path(attempt["attachments"][0]["path"])
+                keep=policy=="always" or policy=="failures-only" and test_case["title"]=="retry" and attempt["retry"]==0
+                # Rust may report a Windows extended-length path.
+                # Compare the existing project directory by identity.
+                directory=root/"preserve"/{"r":"red","b":"blue"}[test_case["project"]]
+                assert artifact.parents[3].samefile(directory),(artifact,directory)
+                assert artifact.exists()==keep and bool(attempt.get("outputDiscarded"))!=keep,attempt
+        assert (root/"preserve/blue/manual.txt").read_text()=="other run"
+        assert (root/"preserve/red/previous.spec.js").is_file()
+    write("preserve/playwright.config.js","export default {preserveOutput:'unspecified'}")
+    assert "preserveOutput" in run("preserve",fail=True)["error"]
+    print("Per-project output, per-attempt retention, archived attachments and old artifacts passed.")
+
     write("locks/playwright.config.js","""export default {workers:4,fullyParallel:true,
         projects:[{name:'one'},{name:'two'}]}""")
     write("locks/test.spec.js","""import {test,expect} from '@playwright/test'

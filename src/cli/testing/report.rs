@@ -1,7 +1,7 @@
 //! Artifact paths come from the host. Reporters encode user text for
 //! the destination format and never interpolate it into a script or URL.
 use super::{
-    config::{Options, relative},
+    config::{Options, PreserveOutput, relative},
     discover::{Case, Group},
 };
 use crate::{agent::files, config::FileAccess};
@@ -73,6 +73,7 @@ fn components(value: &Value) -> Result<PathBuf> {
 pub(super) struct Paths {
     pub automatic: String,
     pub output: PathBuf,
+    pub temporary: Option<tempfile::TempDir>,
     pub snapshot: PathBuf,
     project: String,
     test_dir: PathBuf,
@@ -89,13 +90,28 @@ impl Paths {
         case: &Case,
         retry: usize,
     ) -> Result<Self> {
-        let output = base.join(format!(
-            "{}-{}-{}",
-            slug(case.title()),
-            &case.key[..12],
-            retry
-        ));
         let project = &options.projects[group.project];
+        let mut output = project
+            .output
+            .join(base.file_name().context("missing test run identifier")?)
+            .join(format!(
+                "{}-{}-{}",
+                slug(case.title()),
+                &case.key[..12],
+                retry
+            ));
+        // Only directories exclusively created by the runner can
+        // expire. Never clean a configured path or a previous run.
+        let temporary = if options.preserve_output == PreserveOutput::Always {
+            None
+        } else {
+            let dest = destination(&options.root, &output)?;
+            let dir = tempfile::Builder::new()
+                .prefix(dest.file_name().unwrap())
+                .tempdir_in(dest.parent().unwrap())?;
+            output.set_file_name(dir.path().file_name().unwrap());
+            Some(dir)
+        };
         let row = &project.settings;
         let test_dir = project.directory.strip_prefix(&options.root)?.to_owned();
         let snapshot_dir = if let Some(dir) = row["snapshotDir"].as_str() {
@@ -125,6 +141,7 @@ impl Paths {
         Ok(Self {
             automatic: slug(&case.path().join("-")),
             output,
+            temporary,
             snapshot,
             project: slug(&group.name),
             test_dir,
@@ -276,6 +293,7 @@ impl Paths {
 pub(super) struct Results {
     pub tests: Vec<Value>,
     pub base: PathBuf,
+    pub temporary: Vec<tempfile::TempDir>,
     pub timed_out: bool,
     pub errors: Vec<Value>,
     pub revisions: super::inline::Revisions,
@@ -418,11 +436,12 @@ pub(super) fn timestamp(millis: &Value) -> Result<String> {
 pub(super) fn public_config(options: &Options) -> Value {
     let config = &options.config;
     json!({"rootDir":options.root,"configFile":config["configFile"],"workers":options.workers,"tags":config["tags"],
+        "preserveOutput":config["preserveOutput"],
         "version":env!("CARGO_PKG_VERSION"),"metadata":config["metadata"].as_object().cloned().unwrap_or_default(),
         "failOnFlakyTests":options.fail_flaky,"forbidOnly":options.forbid_only,"maxFailures":options.max_failures,
         "globalTimeout":options.global_timeout,"quiet":options.quiet,"shard":options.shard.map(|(n,total)|json!({"current":n,"total":total})),
         "projects":options.projects.iter().map(|p|json!({"id":p.name,"name":p.name,"testDir":p.directory,
-            "outputDir":options.root.join(&options.output),"repeatEach":p.repeat,"retries":p.retries.max,
+            "outputDir":options.root.join(&p.output),"repeatEach":p.repeat,"retries":p.retries.max,
             "timeout":p.timeout,"metadata":p.settings["metadata"].as_object().cloned().unwrap_or_default()})).collect::<Vec<_>>()})
 }
 
@@ -676,5 +695,12 @@ pub(super) async fn finish(
     }
     write_reports(options, &results.base, &mut out)?;
     reporters.exit(&options.root, &mut out).await?;
+    // Blob and coverage reporters require the original files. Release
+    // only this run's temporary attempts after all consumers finish.
+    for directory in results.temporary {
+        directory
+            .close()
+            .context("releasing temporary test output")?;
+    }
     Ok(out)
 }

@@ -30,6 +30,7 @@ struct Run<'a> {
     options: &'a Options,
     stream: super::reporter::Stream,
     base: PathBuf,
+    temporary: RefCell<Vec<tempfile::TempDir>>,
     next: Cell<usize>,
     isolated: RefCell<Option<Host>>,
     failures: Cell<usize>,
@@ -195,6 +196,18 @@ impl Worker<'_> {
         }
         if let Some(ui) = &self.run.options.ui {
             ui.artifacts(&self.cases[self.rows.len()].key, &active.paths.output, &row);
+        }
+        if let Some(dir) = active.paths.temporary {
+            // Each attempt has its own result. A passing retry must
+            // not discard the files that explain an earlier failure.
+            if self.run.options.preserve_output == super::config::PreserveOutput::FailuresOnly
+                && unexpected(&row)
+            {
+                let _ = dir.keep();
+            } else {
+                row["outputDiscarded"] = json!(true);
+                self.run.temporary.borrow_mut().push(dir);
+            }
         }
         self.rows.push(row);
         Ok(())
@@ -767,6 +780,7 @@ pub(super) async fn run(
         base: options
             .output
             .join(uuid::Uuid::new_v4().simple().to_string()),
+        temporary: RefCell::default(),
         next: Cell::new(0),
         isolated: RefCell::default(),
         failures: Cell::new(0),
@@ -886,6 +900,7 @@ pub(super) async fn run(
     Ok(Results {
         revisions: run.revisions.into_inner(),
         base: run.base,
+        temporary: run.temporary.into_inner(),
         tests: results.into_values().flatten().collect(),
         timed_out: run.timed_out.get(),
         errors: vec![],

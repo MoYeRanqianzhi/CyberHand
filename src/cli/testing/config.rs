@@ -23,6 +23,14 @@ pub(super) enum RetryStrategy {
     Isolated,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum PreserveOutput {
+    Always,
+    Never,
+    FailuresOnly,
+}
+
 pub(super) struct Options {
     pub home: PathBuf,
     pub debug: Option<(crate::browser::ipc::test::Mode, crate::browser::Controller)>,
@@ -39,6 +47,7 @@ pub(super) struct Options {
     pub teardown: Vec<PathBuf>,
     pub workers: usize,
     pub output: PathBuf,
+    pub preserve_output: PreserveOutput,
     pub last_run: PathBuf,
     pub reporters: Vec<Reporter>,
     pub shard: Option<(usize, usize)>,
@@ -58,6 +67,7 @@ pub(super) struct Project {
     pub settings: Value,
     pub servers: Vec<Spec>,
     pub directory: PathBuf,
+    pub output: PathBuf,
     pub workers: usize,
     pub retries: Retries,
     pub repeat: usize,
@@ -377,12 +387,26 @@ impl Options {
         } else {
             concurrency("50%")?
         };
-        let output = args
-            .output
-            .clone()
-            .or_else(|| config["outputDir"].as_str().map(PathBuf::from))
-            .unwrap_or_else(|| "test-results".into());
-        relative(&output)?;
+        let preserve_output = serde_json::from_value(
+            config
+                .as_object_mut()
+                .unwrap()
+                .entry("preserveOutput")
+                .or_insert(json!("always"))
+                .clone(),
+        )
+        .context("expected preserveOutput always, never or failures-only")?;
+        let output_dir = |row: &Value, fallback: &Path| -> Result<PathBuf> {
+            let dir = match (&args.output, row.get("outputDir")) {
+                (Some(cli), _) => cli.as_path(),
+                (_, Some(value)) => {
+                    Path::new(value.as_str().context("expected an outputDir path")?)
+                }
+                _ => fallback,
+            };
+            Ok(relative(dir)?.to_owned())
+        };
+        let output = output_dir(&config, Path::new("test-results"))?;
         let last_run = args
             .last_failed_file
             .clone()
@@ -590,7 +614,8 @@ impl Options {
             row["use"] = options;
             row["name"] = json!(name);
             row["testDir"] = json!(directory);
-            row["outputDir"] = json!(root.join(&output));
+            let project_output = output_dir(&row, &output)?;
+            row["outputDir"] = json!(root.join(&project_output));
             row["timeout"] = json!(timeout);
             row["retries"] = json!(retries.max);
             row["repeatEach"] = json!(repeat);
@@ -601,6 +626,7 @@ impl Options {
                 settings: row,
                 servers: local_servers,
                 directory,
+                output: project_output,
                 workers: cap,
                 timeout,
                 retries,
@@ -697,6 +723,7 @@ impl Options {
             teardown,
             workers,
             output,
+            preserve_output,
             last_run,
             reporters,
             shard,
