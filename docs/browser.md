@@ -1298,6 +1298,17 @@ await page.reload()
 
 处理器抛出异常时，注册这条规则的页面或上下文会收到 `error` 事件。尚未决定如何处理的请求会中止。已经回复或传给下一条规则的请求保留先前的决定。没有错误监听器时异常会传回脚本。
 
+表单可传对象、`URLSearchParams`，或用 `FormData` 保留交错的同名字段。`form` 用于文本，文件使用 `multipart`。传入 `File`、`Blob` 或带 `buffer` 的字节对象即可在内存中上传。传 `{path: "fixtures/report.csv"}` 时，Rust 在获准的工作区内读取文件，仅发送内容、文件名和类型。一次调用读取的表单文件合计不超过 10 MiB。
+
+```js
+const form = new FormData()
+form.append("tag", "before")
+form.append("report", new File(["a,b\n1,2\n"], "report.csv", {type: "text/csv"}))
+form.append("tag", "after")
+const response = await page.request.post(args.url, {multipart: form})
+return response.status()
+```
+
 脚本结束或中断时释放脚本回调和响应。支持 gzip、deflate 和 Brotli 响应。传入 `maxRetries` 可在连接重置或响应中途断开时重试，请只对能安全重复的操作启用。单次 API 响应正文最多 16 MiB，一次运行保留的响应合计最多 32 MiB。批量请求时及时调用 `response.dispose()`。请求默认检查 TLS 证书。标签扩展无法访问整个浏览器的 Cookie。
 
 `request.newContext({proxy: {server: "localhost:3128", bypass: "localhost,.example.test"}})` 支持 HTTP、HTTPS、SOCKS4 和 SOCKS5。省略协议时使用 HTTP。HTTP 和 HTTPS 代理使用 CONNECT，可在代理对象上分别指定 `username` 和 `password`。SOCKS 代理在代理端解析目标域名。每次重定向都按新主机检查直连列表，域名规则同时匹配该域名及其子域。连接代理失败时请求会报错。

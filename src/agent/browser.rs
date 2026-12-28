@@ -127,11 +127,49 @@ pub(crate) fn certificate_files(root: &Path, access: FileAccess, rows: &mut Valu
     Ok(())
 }
 
+// A script may upload a workspace file without loading it into its JS
+// heap. Only named multipart fields are interpreted as paths. Preserve
+// repeated keys and never transmit the source path to a connected peer.
+fn multipart_files(root: &Path, access: FileAccess, fields: &mut [Value]) -> Result<()> {
+    let mut remaining = 10usize << 20;
+    for field in fields {
+        let Some(part) = field.get_mut("value").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if let Some(input) = part.remove("path") {
+            ensure!(
+                !part.contains_key("base64"),
+                "choose either multipart bytes or a path"
+            );
+            let name = input.as_str().context("expected a multipart file path")?;
+            let (_, file) = files::browser_input(root, access, name)?;
+            let path = Path::new(name);
+            let filename = path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .context("missing upload name")?;
+            let mut bytes = Vec::new();
+            file.take(remaining as u64 + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() <= remaining, "multipart files exceed 10 MiB");
+            remaining -= bytes.len();
+            part.entry("name").or_insert_with(|| json!(filename));
+            part.entry("mimeType")
+                .or_insert_with(|| json!(cyberhand_computer_use::browser::file_content_type(path)));
+            part.insert("base64".into(), Value::String(STANDARD.encode(bytes)));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn needs_files(p: &Value) -> bool {
     let action = p["action"].as_str().unwrap_or_default();
     p.get("filename").is_some()
         || p.get("files").is_some()
         || p.get("bodyFile").is_some()
+        || (action == "api-fetch"
+            && p["options"]["multipart"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["value"].get("path").is_some())))
         || (action == "route-answer" && p.pointer("/options/path").is_some())
         || (matches!(action, "screenshot" | "expect-screenshot") && p.get("stylePath").is_some())
         || p.pointer("/options/recordVideo/dir").is_some()
@@ -248,6 +286,13 @@ pub(crate) fn prepare(
             css.push_str(inline.as_str().context("expected CSS text")?);
         }
         p["style"] = Value::String(css);
+    }
+    if action == "api-fetch"
+        && let Some(rows) = p
+            .pointer_mut("/options/multipart")
+            .and_then(Value::as_array_mut)
+    {
+        multipart_files(root, access, rows)?;
     }
     if matches!(action.as_str(), "open" | "context-new" | "api-new") {
         let parent = if action == "open" {

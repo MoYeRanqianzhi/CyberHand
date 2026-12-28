@@ -46,7 +46,7 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/websocket.js"),
 );
-const PRELUDE: &str = "const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices,errors}=__browserAPI(tools.browser);const AbortController=class{constructor(){__chAbortController(this)}};";
+const PRELUDE: &str = "const {Blob,File,FormData,multipart:__chMultipart}=__chFormTypes();const {browser,page,request,chromium,firefox,webkit,expect,selectors,devices,errors}=__browserAPI(tools.browser);const AbortController=class{constructor(){__chAbortController(this)}};";
 
 /// Workflow identity is captured in Rust closures, never read from JS
 /// arguments. A retained method cannot reopen a finished group.

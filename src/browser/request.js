@@ -4,6 +4,101 @@ function __chBase64(bytes) {
     return bytes.toBase64()
 }
 
+// Form entries live only in this interpreter. A byte payload is copied
+// when the Blob is constructed and can be read repeatedly without sharing
+// a mutable buffer with an in-flight upload. File paths are a separate
+// host operation and never become readable Blob objects here.
+function __chFormTypes(){
+    const content=new WeakMap()
+    class Blob {
+        constructor(parts=[],options={}){
+            const chunks=Array.from(parts,part=>{
+                if(part instanceof Blob)return content.get(part)
+                if(ArrayBuffer.isView(part))return new Uint8Array(part.buffer,part.byteOffset,part.byteLength)
+                if(part instanceof ArrayBuffer)return new Uint8Array(part)
+                return new TextEncoder().encode(String(part))
+            })
+            const bytes=__chBrowserBuffer(chunks.reduce((n,b)=>n+b.length,0))
+            let offset=0
+            for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}
+            content.set(this,bytes)
+            const type=String(options.type??"")
+            Object.defineProperty(this,"type",{value:/[^\x20-\x7e]/.test(type)?"":type.toLowerCase()})
+        }
+        get size(){return content.get(this).length}
+        async bytes(){return content.get(this).slice()}
+        async arrayBuffer(){return content.get(this).slice().buffer}
+        async text(){return new TextDecoder().decode(content.get(this))}
+        slice(start,end,type){return new Blob([content.get(this).subarray(start,end)],{type})}
+        get [Symbol.toStringTag](){return "Blob"}
+    }
+    class File extends Blob {
+        constructor(parts,name,opts={}){
+            super(parts,opts)
+            Object.defineProperties(this,{
+                name:{value:String(name)},
+                lastModified:{value:Number(opts.lastModified??Date.now())}
+            })
+        }
+        get [Symbol.toStringTag](){return "File"}
+    }
+    const forms=new WeakMap()
+    function field(value,filename){
+        if(value instanceof Blob){
+            if(filename===undefined && value instanceof File)return value
+            return new File([value],filename??"blob",{type:value.type,lastModified:value.lastModified})
+        }
+        if(filename!==undefined)throw new TypeError("A filename requires a Blob")
+        return String(value)
+    }
+    class FormData {
+        constructor(){forms.set(this,[])}
+        append(name,value,filename){forms.get(this).push([String(name),field(value,filename)])}
+        set(name,value,filename){
+            const key=String(name),entry=[key,field(value,filename)]
+            const rows=forms.get(this),index=rows.findIndex(row=>row[0]===key)
+            if(index<0)rows.push(entry)
+            else{
+                this.delete(key)
+                forms.get(this).splice(index,0,entry)
+            }
+        }
+        delete(name){const key=String(name);forms.set(this,forms.get(this).filter(row=>row[0]!==key))}
+        has(name){return this.get(name)!==null}
+        get(name){const key=String(name);return forms.get(this).find(row=>row[0]===key)?.[1]??null}
+        getAll(name){const key=String(name);return forms.get(this).filter(row=>row[0]===key).map(row=>row[1])}
+        entries(){return forms.get(this).map(row=>row.slice()).values()}
+        keys(){return forms.get(this).map(row=>row[0]).values()}
+        values(){return forms.get(this).map(row=>row[1]).values()}
+        forEach(fn,receiver){for(const [name,value] of this)fn.call(receiver,value,name,this)}
+        [Symbol.iterator](){return this.entries()}
+        get [Symbol.toStringTag](){return "FormData"}
+    }
+    function multipart(parts){
+        const rows=[]
+        const append=(name,value)=>{
+            if(value===undefined)return
+            if(value instanceof Blob)value={name:value.name??"blob",mimeType:value.type||"application/octet-stream",buffer:content.get(value)}
+            if(value && typeof value==="object"){
+                if(value.path!==undefined){
+                    if(value.buffer!==undefined)throw new TypeError("Choose file bytes or path")
+                    value={name:value.name,mimeType:value.mimeType,path:value.path}
+                }else{
+                    if(!(value.buffer instanceof Uint8Array))throw new TypeError("Expected multipart file bytes")
+                    value={name:value.name,mimeType:value.mimeType,base64:__chBase64(value.buffer)}
+                }
+            }
+            rows.push({name,value})
+        }
+        for(const [name,value] of parts instanceof FormData?parts:Object.entries(parts)){
+            if(Array.isArray(value))for(const item of value)append(name,item)
+            else append(name,value)
+        }
+        return rows
+    }
+    return {Blob,File,FormData,multipart}
+}
+
 function __chCookieFilter(filter={}){
     const options={}
     for(const key of ["name","domain","path"]){
@@ -137,16 +232,16 @@ function __chRequestContext(raw,shared) {
         }
         if(opts.data instanceof Uint8Array){opts.dataBase64=__chBase64(opts.data);delete opts.data}
         if(opts.params instanceof URLSearchParams)opts.params=opts.params.toString()
-        if(opts.form instanceof URLSearchParams)opts.form=opts.form.toString()
-        if(opts.multipart){
-            const encode=value=>{
-                if(!value || typeof value!=="object")return value
-                if(Array.isArray(value))return value.map(encode)
-                if(!(value.buffer instanceof Uint8Array))throw new TypeError("Expected multipart file bytes")
-                return {name:value.name,mimeType:value.mimeType,base64:__chBase64(value.buffer)}
+        if(opts.form instanceof FormData){
+            const form=new URLSearchParams()
+            for(const [name,value] of opts.form){
+                if(typeof value!=="string")throw new TypeError("Use multipart for forms containing files")
+                form.append(name,value)
             }
-            opts.multipart=Object.fromEntries(Object.entries(opts.multipart).map(([k,v])=>[k,encode(v)]))
+            opts.form=form
         }
+        if(opts.form instanceof URLSearchParams)opts.form=opts.form.toString()
+        if(opts.multipart)opts.multipart=__chMultipart(opts.multipart)
         return __chApiResponse(await call("api-fetch",{url:String(url),options:opts}),call)
     }
     const record=(action,opts)=>call(action,{...opts,apiTracing:true})
