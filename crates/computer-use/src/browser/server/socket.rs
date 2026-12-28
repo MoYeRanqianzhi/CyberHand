@@ -138,7 +138,7 @@ impl Channel {
             );
             let (page, scope) = self.callback_source(task)?;
             let data = json!({"registration":task["handler"],"session":task["session"],"world":task["world"],
-                "id":id,"ticket":task["ticket"],"pending":[],"bytes":0});
+                "id":id,"frame":task["frame"],"ticket":task["ticket"],"pending":[],"bytes":0});
             let guid = self.create(
                 &page,
                 "WebSocketRoute",
@@ -262,14 +262,18 @@ impl Channel {
         Ok(json!({}))
     }
 
-    pub(super) fn retire_sockets(&mut self, tab: &str, closed: bool) {
+    pub(super) fn retire_sockets(&mut self, tab: &str, closed: bool, replaced: Option<&str>) {
         let stale = self.browser.wire.state(|s| {
             self.objects
                 .iter()
                 .filter(|(_, o)| {
                     o.kind == "WebSocketRoute"
                         && o.scope.tab == tab
+                        // WebKit can deliver frameNavigated before the
+                        // old execution context disappears. A committed
+                        // document retires its frame's sockets immediately.
                         && (closed
+                            || replaced.is_some_and(|id|o.data["frame"]==id)
                             || !o.data["session"]
                                 .as_str()
                                 .and_then(|sid| s.find(sid))

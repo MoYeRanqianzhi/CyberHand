@@ -383,6 +383,15 @@ async function socketRoutes(page,origin,bytes,upstreamClose){
         window.left=new WebSocket(origin+'/mock')
         left.onopen=()=>resolve(true)
     }),origin)
+    // History navigation keeps the live document and all of its
+    // connections. Only a document replacement retires this socket.
+    await page.evaluate(()=>{
+        history.pushState(null,'','#still-connected')
+        window.afterHistory=new Promise(resolve=>left.onmessage=e=>resolve(e.data))
+    })
+    retained.send('after history')
+    assert.equal(await page.evaluate(()=>afterHistory),'after history')
+    assert.equal(closed.length,1)
     await page.reload()
     assert.equal(closed.length,2)
     retained.send('expired')

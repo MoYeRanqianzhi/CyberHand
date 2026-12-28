@@ -119,7 +119,12 @@ impl Channel {
             "framenavigated" | "framedetached" | "close"
         ) && !self.socket_rules.is_empty()
         {
-            self.retire_sockets(tab, event.event == "close");
+            let replaced = match event.event.as_str() {
+                "framenavigated" if d.get("loaderId").is_some() => d["id"].as_str(),
+                "framedetached" => d["frameId"].as_str(),
+                _ => None,
+            };
+            self.retire_sockets(tab, event.event == "close", replaced);
         }
         match event.event.as_str() {
             "download" => self.publish_download(&page, &context, &scope, d)?,
