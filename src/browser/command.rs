@@ -41,7 +41,7 @@ pub(crate) const HELP: &str = r##"Examples
   ch browser call '{"action":"snapshot","interactive":true}'
 
 Session      open [URL]  attach [TITLE]  connect [ENDPOINT]  list [--all]  info  get-config  close
-             detach [--close-tabs]  close-all
+             detach [--close-tabs]  close-all  kill-all [--dry-run]  delete-data [--dry-run]
 Server       launch-server [--port=0]  server-status  server-close  server-kill
              bind TITLE [--isolated] [--port=0]  unbind  (keep endpoints private)
 Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  show --kill
@@ -414,6 +414,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "background"
                     | "closeTabsOnDisconnect"
                     | "closeTabs"
+                    | "dryRun"
                     | "resumeSession"
                     | "mobile"
                     | "all"
@@ -1039,6 +1040,25 @@ impl Args {
             println!("{HELP}");
             return Ok(Value::Null);
         }
+        // Reject misspelled scopes and dry-run options before touching
+        // a live process or a directory. These verbs are local CLI only.
+        if matches!(action.as_str(), "kill-all" | "delete-data") {
+            for key in p.as_object().unwrap().keys() {
+                ensure!(
+                    matches!(
+                        key.as_str(),
+                        "action" | "session" | "dryRun" | "raw" | "help"
+                    ) || (action == "delete-data"
+                        && matches!(key.as_str(), "browser" | "preset" | "config" | "profileKey")),
+                    "unexpected option {key} for {action}"
+                );
+            }
+            ensure!(
+                p.get("dryRun").is_none_or(Value::is_boolean),
+                "dryRun must be a boolean"
+            );
+            super::session_name(&p)?;
+        }
         let source = p["filename"].as_str().map(str::to_owned);
         let path = prepare(&mut p)?;
         let resources = if matches!(action.as_str(), "har-stop" | "har-save") {
@@ -1079,7 +1099,9 @@ impl Args {
         let base64 = p["base64"] == true;
         let raw = self.raw || p["raw"] == true;
         ensure!(!raw || !self.json, "choose --raw or --json");
-        let mut out = if action == "devices" {
+        let mut out = if action == "delete-data" {
+            super::profile::delete_data(&home, &owner, p)?
+        } else if action == "devices" {
             super::profile::device_info(&p)?
         } else if action == "run-code" {
             let root = p

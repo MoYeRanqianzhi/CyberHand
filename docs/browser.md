@@ -62,6 +62,8 @@ ch browser --controller audit -s work close
 
 `list` 只列当前控制者的浏览器。直接 CLI 的 `list --all` 还可查看同一 CLI 服务里的其他控制者及 `owned` 标志。`close-all` 只关闭自己的会话。CLI 控制者名用于防止误操作，同一系统用户可以主动指定相同名称，敏感任务需要系统账号隔离。
 
+浏览器卡住时，用 `ch browser kill-all --dry-run` 查看当前控制者能强制停止的实例。去掉 `--dry-run` 会中断正在等待的操作，强制结束这些自有浏览器进程，录制和资料可能来不及保存。指定 `-s NAME` 时只处理该会话。跳过人工接管中的实例和所有外接连接。
+
 Harness 给每个应用实例、对话、子代理和工作流分配独立标识。`chh status` 的 `browser_controller` 对应当前浮窗，`chh tasks` 的 `browsers` 列出控制者、会话名、预设、连接类型和实例 UUID。用 `chh stop UUID` 或在 `/tasks` 中停止选中的浏览器。接入已有浏览器时只断开授权。一个桌面仍由一个浮窗管理全局快捷键和麦克风。
 
 ## 复用设置和初始登录态
@@ -99,6 +101,7 @@ ch browser -s docs close
 - 默认每次启动都使用临时数据目录。同一份预设可以同时启动多个独立浏览器。`idleTimeout` 为毫秒，`0` 关闭空闲回收。直接 CLI 启动的无头浏览器默认空闲 60 分钟后回收，有界面和外部连接默认不回收。通过脚本、Harness 或 MCP 打开的会话默认 30 分钟。
 - 想让多个任务从同一个登录状态出发，可用 `state-save login.json --indexed-db` 导出，再给 `contextOptions` 增加 `"storageState": "login.json"`。新上下文在首次导航前加载一份副本。同一上下文再开标签会沿用当前状态，退出登录后不会自动恢复。`--session-storage` 可额外保存当前会话存储。
 - 想原样沿用浏览器数据，可使用 `--persistent` 或设置 `isolated` 为 `false`。自动目录按控制者、会话和预设区分。Harness 重启、独立 MCP 服务都会产生新控制者。若要跨控制者重用同一目录，请给可信预设指定专用 `userDataDir`，或在直接 CLI 上使用 `--profile=目录`。同一目录同时只能有一个实例。不要指定日常浏览器正在使用的目录。
+- 关闭持久会话后，`ch browser -s work delete-data --dry-run` 检查自动生成的资料是否存在、是否仍占用。去掉 `--dry-run` 才删除。沿用启动时的浏览器和预设参数。脚本创建的命名资料另传 `--profile-key=NAME`。指定过 `--profile` 或 `userDataDir` 的目录由使用者管理。
 - `--config=文件` 直接接收预设的内容，外层无需 `presets`。配置中的相对路径按所在文件的目录解析。命令行参数中的路径按当前工作目录解析。可在 `launchOptions.executablePath` 指定浏览器路径。
 - 登录态、HAR、网络日志和页面内容可能含有凭据。预设中的登录态会提供给能够选用该预设的调用者。请保管好配置目录和导出文件，避免把密钥放在命令行、控制者名称或模型消息中。
 

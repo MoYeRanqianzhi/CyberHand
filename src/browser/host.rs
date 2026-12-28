@@ -83,6 +83,41 @@ pub(super) struct Registration {
 }
 
 impl Directory {
+    /// Snapshot exact live instances before taking any asynchronous slot
+    /// locks. The same signal that interrupts a Harness operation also
+    /// interrupts a direct command waiting on an unresponsive renderer.
+    pub(super) fn owned_sessions(
+        &self,
+        owner: &Controller,
+        session: Option<&str>,
+        stop: bool,
+    ) -> Vec<(String, String)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, live)| {
+                if live.owner.key != owner.key
+                    || live.info.attached
+                    || session.is_some_and(|name| name != live.info.session)
+                    || live.debugger.status()["manual"] == true
+                {
+                    return None;
+                }
+                if stop {
+                    live.stop.send_replace(true);
+                }
+                Some((live.info.session.clone(), id.clone()))
+            })
+            .collect()
+    }
+
+    pub(super) fn release_stop(&self, id: &str) {
+        if let Some(entry) = self.0.lock().unwrap().get(id) {
+            entry.stop.send_replace(false);
+        }
+    }
+
     pub fn register(
         &self,
         owner: &Controller,
@@ -399,7 +434,10 @@ impl Directory {
 async fn serve(service: std::sync::Weak<Service>, mut rx: mpsc::UnboundedReceiver<Job>) {
     let pool = Pool(
         Default::default(),
-        service.upgrade().map(|s| s.directory.clone()),
+        service
+            .upgrade()
+            .map(|s| s.directory.clone())
+            .unwrap_or_default(),
         Default::default(),
     );
     let mut jobs = JoinSet::new();
@@ -419,7 +457,7 @@ async fn serve(service: std::sync::Weak<Service>, mut rx: mpsc::UnboundedReceive
                 jobs.spawn_local(async move{
                     match value{
                         Job::Review{owner,session,id,cancel}=>{
-                            let directory=pool.1.as_ref().unwrap();
+                            let directory=&pool.1;
                             let result=Box::pin(directory.show(&pool,&panels,&owner,&session,&id,cancel)).await;
                             directory.review_finished(&id,result.is_err());
                         }

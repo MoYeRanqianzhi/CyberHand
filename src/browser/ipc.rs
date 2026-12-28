@@ -48,6 +48,7 @@ async fn connect(home: &Path, p: &Value) -> Result<Option<Box<dyn Channel>>> {
     if pipe.is_none() {
         if p["action"] == "list"
             || p["action"] == "close-all"
+            || p["action"] == "kill-all"
             || (p["action"] == "show" && p["kill"] == true)
         {
             return Ok(None);
@@ -85,6 +86,9 @@ pub(crate) async fn call(home: &Path, p: Value, owner: &Controller) -> Result<Va
     let Some(mut pipe) = connect(home, &p).await? else {
         if p["action"] == "show" {
             return Ok(json!({"result":{"stopped":0}}));
+        }
+        if p["action"] == "kill-all" {
+            return Ok(json!({"result":{"dryRun":p["dryRun"] == true,"sessions":[],"killed":0}}));
         }
         return Ok(json!({"sessions":[]}));
     };
@@ -291,9 +295,12 @@ async fn exchange(
                     }
                 }
             }else{None};
+            // After signalling cancellation, finish retiring the pinned
+            // instances even when the requesting CLI has disconnected.
+            let retiring = access == Access::Direct && p["action"] == "kill-all" && p["dryRun"] != true;
             let mut response = tokio::select! {
                 biased;
-                _=pipe.read_u8()=>return Ok(()),
+                _=pipe.read_u8(), if !retiring=>return Ok(()),
                 result=async {
                     if let Some(panel)=panel {Box::pin(panel.run()).await}
                     else if p["action"]=="show" && access==Access::Direct {panels.stop(&owner,&p).await}

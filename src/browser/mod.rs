@@ -113,7 +113,7 @@ struct Instance {
     binding: Option<Rc<server::Binding>>,
     control: Option<review::Control>,
     debugger: debug::Debugger,
-    registration: Option<host::Registration>,
+    registration: host::Registration,
     scripts: cyberhand_computer_use::browser::ScriptCommands,
     browser: Session,
     profile: profile::Profile,
@@ -145,7 +145,7 @@ type Entries = BTreeMap<(String, String), Slot>;
 #[derive(Default, Clone)]
 pub(crate) struct Pool(
     Rc<RefCell<Entries>>,
-    Option<host::Directory>,
+    host::Directory,
     Rc<RefCell<request::Store>>,
 );
 
@@ -312,6 +312,50 @@ impl Pool {
         }
     }
 
+    /// Force-stop only processes this controller launched. An old request
+    /// cannot terminate a replacement that reuses the same session name.
+    async fn kill_owned(&self, owner: &Controller, p: &Value) -> Result<Value> {
+        let dry = p["dryRun"] == true;
+        let targets = self.1.owned_sessions(owner, p["session"].as_str(), !dry);
+        let mut sessions = Vec::new();
+        let mut killed = 0;
+        let mut errors = Vec::new();
+        for (name, id) in targets {
+            let mut row = json!({"session":name, "browserId":id});
+            if !dry {
+                let Some(slot) = self
+                    .0
+                    .borrow()
+                    .get(&(owner.key.clone(), name.clone()))
+                    .cloned()
+                else {
+                    continue;
+                };
+                let mut state = slot.state.lock().await;
+                let Some(entry) = state.as_mut().filter(|e| e.browser.id() == id) else {
+                    continue;
+                };
+                // A viewer may have taken control while the lock was busy.
+                if entry.human_control() || !entry.browser.native().is_ok_and(Browser::owned) {
+                    self.1.release_stop(&id);
+                    continue;
+                }
+                let Session::Native(browser) = state.take().unwrap().browser else {
+                    unreachable!("owned browser is native")
+                };
+                row["pid"] = json!(browser.process_id());
+                if let Err(error) = Box::pin(browser.kill_owned()).await {
+                    errors.push(format!("{name}: {error:#}"));
+                } else {
+                    killed += 1;
+                }
+            }
+            sessions.push(row);
+        }
+        ensure!(errors.is_empty(), "{}", errors.join(", "));
+        Ok(json!({"result":{"dryRun":dry,"sessions":sessions,"killed":killed}}))
+    }
+
     pub async fn close(&self, controller: &Controller) -> Result<()> {
         let owned: Vec<_> = self
             .0
@@ -446,6 +490,13 @@ impl Pool {
         }
         if action == "list" {
             return Ok(self.list(owner, access == Access::Direct && p["all"] == true));
+        }
+        if action == "kill-all" {
+            ensure!(
+                access == Access::Direct,
+                "kill-all requires direct CLI access"
+            );
+            return Box::pin(self.kill_owned(owner, &p)).await;
         }
         if action == "close-all" {
             self.close(owner).await?;
@@ -591,9 +642,14 @@ impl Pool {
                 binding: binding.map(Rc::new),
                 control: None,
                 scripts: Default::default(),
-                registration: self.1.as_ref().map(|directory| {
-                    directory.register(owner, &name, &browser, attached, &profile, debugger.clone())
-                }),
+                registration: self.1.register(
+                    owner,
+                    &name,
+                    &browser,
+                    attached,
+                    &profile,
+                    debugger.clone(),
+                ),
                 debugger,
                 browser,
                 profile,
@@ -850,13 +906,10 @@ impl Pool {
             }
             entry.uploads.push(files);
         }
-        let mut stop = entry.registration.as_ref().map(|reg| reg.stopped.clone());
+        let mut stop = entry.registration.stopped.clone();
         let response = tokio::select! {
             biased;
-            _=async{
-                if let Some(rx)=&mut stop {let _=rx.wait_for(|v|*v).await;}
-                else{std::future::pending::<()>().await;}
-            }=>Err(anyhow::anyhow!("browser stopped by user")),
+            _=stop.wait_for(|v|*v)=>Err(anyhow::anyhow!("browser stopped by user")),
             value=async{
                 if scoped_api {Box::pin(self.scoped_api(owner,entry,&p)).await}
                 else if action=="api-fetch" || p["apiTracing"]==true {Box::pin(self.browser_api(owner,entry,&mut p)).await}

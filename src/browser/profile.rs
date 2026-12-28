@@ -71,6 +71,76 @@ pub(super) fn device_info(p: &Value) -> Result<Value> {
     Ok(json!({"result":result}))
 }
 
+/// Only automatically allocated profiles belong to the CLI. Configured
+/// directories may be personal browser profiles even when placed under
+/// CyberHand's home. Resolve the same engine, preset and controller that
+/// created the directory, without accepting a path as a deletion target.
+pub(super) fn delete_data(home: &Path, owner: &Controller, mut p: Value) -> Result<Value> {
+    let name = super::session_name(&p)?.to_owned();
+    let dry = p["dryRun"] == true;
+    p["persistent"] = json!(true);
+    let profile = Profile::parse(home, owner, &name, &p, Access::Direct)?;
+    let path = profile
+        .launch
+        .profile
+        .context("expected a managed browser profile")?;
+    let mut result = json!({"session":name,"browser":profile.launch.browser,"dryRun":dry,
+        "existed":false,"deletedUserDataDir":false});
+    let relative = path.strip_prefix(home)?;
+    let mut dir = home.to_owned();
+    for component in relative.components() {
+        ensure!(
+            matches!(component, std::path::Component::Normal(_)),
+            "invalid profile component"
+        );
+        dir.push(component);
+        let meta = match dir.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(json!({"result":result}));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(meta.is_dir(), "expected a profile directory without links");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            ensure!(
+                meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "profile reparse points are not allowed"
+            );
+        }
+    }
+    ensure!(
+        path.canonicalize()? == home.canonicalize()?.join(relative),
+        "profile path changed"
+    );
+    // A missing lock is not an unused profile. Require the regular file
+    // written by the launcher and share its OS lock across all processes.
+    let lock = crate::agent::files::regular(&path.join("CyberHand.lock"))
+        .context("missing or invalid CyberHand profile lock")?;
+    lock.try_lock()
+        .context("profile in use. Close the browser before deleting its data")?;
+    result["existed"] = json!(true);
+    if !dry {
+        // Change names while the lock is held. A simultaneous reopen
+        // of the original name can never be swept up by recursive removal.
+        let parent = path.parent().context("missing browser profile parent")?;
+        let retired = tempfile::Builder::new()
+            .prefix(".retired-")
+            .tempdir_in(parent)?;
+        std::fs::rename(&path, retired.path().join("profile"))?;
+        drop(lock);
+        let location = retired.path().to_owned();
+        retired
+            .close()
+            .with_context(|| format!("could not finish deleting {}", location.display()))?;
+        result["deletedUserDataDir"] = json!(true);
+    }
+    Ok(json!({"result":result}))
+}
+
 impl Profile {
     pub fn base_url(&self) -> Option<&str> {
         self.context["baseURL"].as_str()
@@ -177,6 +247,12 @@ impl Profile {
         let configured_dir = find("profile")
             .or_else(|| find("userDataDir"))
             .or_else(|| defaults["browser"].get("userDataDir"));
+        if p["action"] == "delete-data" {
+            ensure!(
+                configured_dir.is_none(),
+                "refusing to delete a user-supplied browser directory"
+            );
+        }
         // An empty name requests a disposable persistent context. A
         // non-empty name is scoped to the controller, engine and preset
         // even when each script chose a fresh session name. Only the
@@ -186,7 +262,9 @@ impl Profile {
             .map(|value| {
                 let key = value.as_str().context("expected a profile name")?;
                 ensure!(
-                    p["action"] == "open" && key.len() <= 256 && !key.chars().any(char::is_control),
+                    matches!(p["action"].as_str(), Some("open" | "delete-data"))
+                        && key.len() <= 256
+                        && !key.chars().any(char::is_control),
                     "invalid persistent profile name"
                 );
                 Ok::<_, anyhow::Error>(key)

@@ -5907,6 +5907,38 @@ def check_clients(cli,root,origin,config):
         print("Official Playwright server and isolated CyberHand scripts passed.")
 
 
+def check_owned_cleanup(cli, root):
+    """Neither a remote connection nor another owner's profile belongs to cleanup."""
+    def saved(*args, **kwargs):
+        return cli("-s","saved",*args,**kwargs)
+    def preview(**kwargs):
+        return saved("delete-data","--dry-run",**kwargs)["result"]
+    assert not preview()["existed"]
+    saved("delete-data","--profile=.", "--dry-run", fail=True)
+    saved("delete-data","--dryrun",fail=True)
+    saved("kill-all","--dryrun",fail=True)
+    saved("open","--persistent","--config=browser.json")
+    try:
+        saved("delete-data","--dry-run",fail=True)
+        assert not preview(owner="beta")["existed"]
+        assert not cli("kill-all","--dry-run",owner="beta")["result"]["sessions"]
+        saved("bind","Cleanup","--isolated")
+        cli("-s","external","attach","Cleanup")
+        try:
+            before=cli("kill-all","--dry-run")["result"]
+            assert before["killed"] == 0 and [s["session"] for s in before["sessions"]] == ["saved"], before
+            assert cli("-s","external","kill-all","--dry-run")["result"]["sessions"] == []
+            assert saved("info")["browserId"] == before["sessions"][0]["browserId"]
+        finally:
+            cli("-s","external","detach")
+    finally:
+        saved("close")
+    assert preview()["existed"] and not preview()["deletedUserDataDir"]
+    assert not cli("delete-data","--browser=firefox","--dry-run","--session=saved")["result"]["existed"]
+    assert len(list((root/"home"/"browser"/"profiles").glob("*/CyberHand.lock"))) >= 1
+    print("Owned browser cleanup preview, locked profile and connection isolation passed.")
+
+
 def check_direct_options(cli,start,root):
     """Search budgets count matches, and CLI files use the returned value's type."""
     cli("open","--config=browser.json")
@@ -6124,6 +6156,7 @@ def check(folder, binary, server, engine=None):
             if engine=="firefox":
                 check_origin_storage(cli, a["tab"], engine)
             return
+        check_owned_cleanup(cli,root)
         check_direct_options(cli,start,root)
         check_servers(cli,root,origin,config)
         check_request_timing(cli, origin)
