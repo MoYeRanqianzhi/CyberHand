@@ -458,6 +458,36 @@ test('aliases',()=>expect([item,exact,circle]).toEqual([1,2,3]))
     assert "circular tsconfig" in run("aliases", "--list", fail=True)["error"]
     print("Local tsconfig mappings, references, inherited paths, overrides and boundaries passed.")
 
+    write("built/playwright.config.ts", """const folder:string='compiled'
+export default {build:{external:[folder+'/*']},globalSetup:'./compiled/start.js',
+    reporter:['./compiled/report.js']}""")
+    write("built/tsconfig.json", '{"compilerOptions":{"allowJs":true,"paths":{"@n":["./value.ts"]}}}')
+    write("built/value.ts", "export const n:number=3")
+    write("built/compiled/chunk.js", "export let value=1;export function next(){value++}")
+    write("built/compiled/bundle.mjs", "export {value,next} from './chunk.js'")
+    write("built/compiled/start.js", "import {value} from './bundle.mjs';export default ()=>{process.env.START=String(value)}")
+    write("built/compiled/report.js", "import {value} from './bundle.mjs';export default class {onBegin(){if(value!==1)throw Error('bad reporter')}}")
+    write("built/a.spec.ts", """import {value,next} from './compiled/bundle.mjs'
+import {n} from '@n'
+test('prebuilt',()=>{
+    expect(process.env.START).toBe('1')
+    next()
+    expect(value+1).toBe(n)
+})""")
+    assert run("built")["expected"] == 1
+    for code,error in [
+        ("export const value:number=1", "requires plain JavaScript"),
+        ("export {n as value} from '@n'", "unsupported external module"),
+        ("export {n as value} from '../value.js'", "cannot resolve external module"),
+        ("export {n as value} from '../../value.js'", "outside workspace"),
+    ]:
+        write("built/compiled/chunk.js", code)
+        failed = run("built", "--list", fail=True)
+        assert error in failed["error"], failed
+    write("built/playwright.config.ts", "export default {build:{external:'*'}}")
+    assert "build.external" in run("built", "--list", fail=True)["error"]
+    print("External bundles, live imports, setup, reporter and import boundaries passed.")
+
     write("ignore/.gitignore", "generated/\n!generated/keep.spec.ts\n*.slow.spec.ts\n/top.spec.ts\n")
     write("ignore/generated/a.spec.ts", "test('ignored',()=>{})")
     write("ignore/generated/keep.spec.ts", "test('rescued',()=>{})")

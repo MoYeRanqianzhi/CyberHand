@@ -389,6 +389,33 @@ fn matches_any(patterns: &[Pattern], text: &str) -> bool {
     })
 }
 
+/// External bundles use the same path globs as testMatch. The list
+/// applies to the importing file, independently for every module.
+#[derive(Default)]
+pub(super) struct External(Vec<Pattern>);
+
+impl External {
+    pub fn new(build: &Value) -> Result<Self> {
+        ensure!(
+            build.is_null() || build.is_object(),
+            "expected build options"
+        );
+        let Some(list) = build.get("external") else {
+            return Ok(Self::default());
+        };
+        ensure!(
+            list.as_array()
+                .is_some_and(|a| a.iter().all(Value::is_string)),
+            "expected build.external to be a list of glob patterns"
+        );
+        Ok(Self(patterns(list, true)?))
+    }
+
+    pub fn matches(&self, path: &Path) -> bool {
+        !self.0.is_empty() && matches_any(&self.0, &slash(path))
+    }
+}
+
 struct Filter {
     file: Regex,
     line: Option<usize>,
@@ -677,7 +704,7 @@ pub(super) async fn plan(
             }
             let relative = slash(path.strip_prefix(&project.directory)?);
             if !cache.contains_key(&path) {
-                let code = source::module(&options.root, &path, options.tsconfig.as_deref())?;
+                let code = options.module(&path)?;
                 let value = collect(&code, false, json!(options.environment))
                     .await
                     .with_context(|| format!("collecting {relative}"))?;

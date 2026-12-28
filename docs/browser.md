@@ -747,6 +747,8 @@ export default async function setup(config) {
 
 路径别名从每个模块最近的 `tsconfig.json` 或 `jsconfig.json` 读取，到项目根目录为止。支持 `compilerOptions.paths`、`baseUrl`、`allowJs`、项目内的 `extends` 和 `references`。比如 `{"compilerOptions":{"paths":{"@pages/*":["./tests/pages/*"]}}}` 可以让 TypeScript 用例导入 `@pages/cart`。JavaScript 文件需要 `allowJs: true`，`jsconfig.json` 默认开启。测试配置的 `tsconfig` 选项统一指定用例和全局钩子的映射。命令行 `--tsconfig 文件` 优先，还用于加载测试配置本身。
 
+在配置中设置 `build: {external: ['**/compiled/*']}` 可以把已构建的模块按普通 JavaScript 解析。匹配的文件仍由内置解释器加载并跟踪依赖，适用于用例、全局钩子和报告器。这些文件内的相对导入需要准确的文件名及扩展名，不做 TypeScript 路径映射或扩展名替换。配置本身先于此设置加载。
+
 配置 `snapshotPathTemplate` 可以指定文件布局。比如 `{snapshotDir}{/projectName}/{testFilePath}/{arg}{-snapshotSuffix}{ext}` 会按项目和测试文件归档。也可在 `expect.toHaveScreenshot.pathTemplate` 和 `expect.toMatchAriaSnapshot.pathTemplate` 中单独配置。模板支持 `testDir`、`snapshotDir`、`testFileDir`、`testFilePath`、`testFileName`、`testFileBaseName`、`testName`、`platform`、`projectName`、`snapshotSuffix`、`arg` 和 `ext`。占位符中的前置分隔符只随非空值输出。用 `info.snapshotPath('cart.png', { kind: 'screenshot' })` 核对路径，省略文件名可以预览下一个自动编号。
 
 用 `ch test -u` 接受缺少或不匹配的文件快照。等价于 `--update-snapshots=changed`。也可在配置里设置 `updateSnapshots`。命令行优先。

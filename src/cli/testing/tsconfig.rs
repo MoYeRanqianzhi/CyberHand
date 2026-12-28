@@ -1,7 +1,7 @@
 //! Resolve local TypeScript path mappings without running a package
 //! manager. Configuration inheritance and every mapped target stay under
 //! the same checked root as an ordinary relative test import.
-use super::source;
+use super::{discover::External, source};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -102,6 +102,7 @@ struct Project {
 pub(super) struct Resolver<'a> {
     root: &'a Path,
     fixed: Option<&'a Path>,
+    pub external: &'a External,
     projects: BTreeMap<PathBuf, Project>,
 }
 
@@ -151,10 +152,11 @@ fn config_path(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
 }
 
 impl<'a> Resolver<'a> {
-    pub fn new(root: &'a Path, fixed: Option<&'a Path>) -> Result<Self> {
+    pub fn new(root: &'a Path, fixed: Option<&'a Path>, external: &'a External) -> Result<Self> {
         let mut resolver = Self {
             root,
             fixed,
+            external,
             projects: BTreeMap::new(),
         };
         if let Some(file) = fixed {
@@ -263,6 +265,9 @@ impl<'a> Resolver<'a> {
 
     pub fn resolve(&mut self, file: &Path, name: &str) -> Result<PathBuf> {
         let dir = file.parent().context("missing module directory")?;
+        if self.external.matches(file) {
+            return source::exact(self.root, dir, name);
+        }
         if name.starts_with("./") || name.starts_with("../") {
             return source::resolve(self.root, dir, name);
         }

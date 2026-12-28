@@ -1,7 +1,7 @@
 //! Link test modules before entering the interpreter. Only the embedded
 //! APIs and project files under the configuration root exist.
 //! Neither a package manager nor a host module loader runs user code.
-use super::{inline::Literal, tsconfig::Resolver};
+use super::{discover::External, inline::Literal, tsconfig::Resolver};
 use crate::{
     agent::files,
     script::{SOURCE_BYTES, Script, Source},
@@ -78,6 +78,23 @@ pub(super) fn local(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
         }
     }
     Ok(path)
+}
+
+/// No TypeScript aliases or implicit .js-to-.ts replacement inside an
+/// already built module. The ordinary workspace checks still apply.
+pub(super) fn exact(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
+    ensure!(
+        name.starts_with("./") || name.starts_with("../"),
+        "unsupported external module {name}"
+    );
+    let path = local(root, dir, name)?;
+    ensure!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| EXTENSIONS.contains(&s)),
+        "expected a file extension on external module {name}"
+    );
+    existing(root, &path)?.with_context(|| format!("cannot resolve external module {name}"))
 }
 
 pub(super) fn resolve(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
@@ -362,9 +379,19 @@ fn parse(
     source: &mut Source,
 ) -> Result<Unit> {
     let arena = Allocator::default();
-    let kind = SourceType::from_path(path)?.with_module(true);
+    // External modules still need lexical import binding and dependency
+    // tracking. Parse them as plain ECMAScript even in a TypeScript graph.
+    let external = resolver.external.matches(path);
+    let kind = if external {
+        SourceType::mjs()
+    } else {
+        SourceType::from_path(path)?.with_module(true)
+    };
     let parsed = Parser::new(&arena, &source.text, kind).parse();
     if let Some(error) = parsed.diagnostics.errors().next() {
+        if external {
+            bail!("build.external requires plain JavaScript: {error}")
+        }
         bail!("{error}")
     }
     let result = SemanticBuilder::new()
@@ -555,8 +582,13 @@ fn exports(units: &[Unit], index: usize) -> Result<BTreeMap<String, String>> {
     Ok(fields)
 }
 
-pub(super) fn module(root: &Path, path: &Path, tsconfig: Option<&Path>) -> Result<Program> {
-    let mut resolver = Resolver::new(root, tsconfig)?;
+pub(super) fn module(
+    root: &Path,
+    path: &Path,
+    tsconfig: Option<&Path>,
+    external: &External,
+) -> Result<Program> {
+    let mut resolver = Resolver::new(root, tsconfig, external)?;
     let mut paths = vec![path.to_owned()];
     let mut units = vec![];
     let mut sources = vec![];
@@ -655,7 +687,7 @@ pub(crate) fn page_modules(paths: &[PathBuf]) -> Result<(String, Arc<[Source]>)>
         );
         let path = existing(&root, &entry)?
             .with_context(|| format!("missing page initialization file {}", path.display()))?;
-        let mut program = module(&root, &path, None)?;
+        let mut program = module(&root, &path, None, &External::default())?;
         linked.push_str("{\n");
         let offset = linked.matches('\n').count() as u32;
         for source in Arc::get_mut(&mut program.sources).unwrap() {

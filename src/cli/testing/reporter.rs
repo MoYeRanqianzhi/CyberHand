@@ -1,7 +1,7 @@
 //! A custom reporter owns a private interpreter for the invocation.
 //! It pulls events from Rust, so a callback can await without running
 //! any worker code inside the reporter or extending a browser's lease.
-use super::{config::Options, discover::Group, global, report, source};
+use super::{config::Options, discover::Group, global, report};
 use crate::script::{Event, Reply, Script};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -134,7 +134,7 @@ impl Reporters {
             let Some(path) = &reporter.module else {
                 continue;
             };
-            let module = source::module(&options.root, path, options.tsconfig.as_deref())?;
+            let module = options.module(path)?;
             let mut session = Session {
                 name: reporter.name.clone(),
                 file: reporter.settings["outputFile"].as_str().map(PathBuf::from),

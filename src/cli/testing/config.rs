@@ -2,7 +2,7 @@
 //! are data. Launch authority remains with the host's browser presets.
 use super::{
     Args, collect,
-    discover::Retries,
+    discover::{External, Retries},
     source, tsconfig,
     web_server::{self, Environment, Spec},
 };
@@ -37,7 +37,8 @@ pub(super) struct Options {
     pub ui: Option<std::rc::Rc<super::ui::Session>>,
     pub mcp: Option<super::mcp::Run>,
     pub root: PathBuf,
-    pub tsconfig: Option<PathBuf>,
+    tsconfig: Option<PathBuf>,
+    external: External,
     pub config: Value,
     pub projects: Vec<Project>,
     pub servers: Vec<Spec>,
@@ -114,7 +115,7 @@ async fn read(path: &Path, tsconfig: Option<&Path>, environment: &Environment) -
         Ok(serde_json::from_slice(&bytes)?)
     } else {
         collect(
-            &source::module(path.parent().unwrap(), path, tsconfig)?,
+            &source::module(path.parent().unwrap(), path, tsconfig, &External::default())?,
             true,
             json!(environment),
         )
@@ -274,6 +275,10 @@ fn hooks(config: &mut Value, root: &Path, name: &str) -> Result<Vec<PathBuf>> {
 }
 
 impl Options {
+    pub fn module(&self, path: &Path) -> Result<source::Program> {
+        source::module(&self.root, path, self.tsconfig.as_deref(), &self.external)
+    }
+
     pub async fn load(args: &Args, home: PathBuf) -> Result<Self> {
         Self::from_config(args, home, file(args)?, false).await
     }
@@ -334,6 +339,7 @@ impl Options {
                         | "reportSlowTests"
                         | "metadata"
                         | "tsconfig"
+                        | "build"
                 )
             });
         }
@@ -733,6 +739,7 @@ impl Options {
                 .transpose()?,
             root,
             tsconfig,
+            external: External::new(&config["build"])?,
             config,
             projects,
             servers,

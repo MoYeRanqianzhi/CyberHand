@@ -1,9 +1,7 @@
 //! Global hooks execute once per invocation. A returned cleanup function
 //! may close over a browser or an API context. Suspend its interpreter at
 //! the host boundary and keep that controller private until cleanup.
-use super::{
-    config::Options, discover::Group, report::Results, source, web_server::Servers, worker,
-};
+use super::{config::Options, discover::Group, report::Results, web_server::Servers, worker};
 use crate::{
     browser::{Controller, Pool},
     script::{Event, Reply, Script},
@@ -42,7 +40,7 @@ struct Hook {
 
 impl Hook {
     fn new(options: &Options, path: &Path, setup: bool) -> Result<Self> {
-        let program = source::module(&options.root, path, options.tsconfig.as_deref())?;
+        let program = options.module(path)?;
         let script = program.script(
             json!({"config":options.config,"setup":setup,"env":options.environment}),
             INVOKE,
