@@ -3,7 +3,7 @@
 //! explicit selection. The original input window retains keyboard focus.
 use crate::{
     Preview,
-    controls::{Command, Controls, Item, LIVE_COMMAND},
+    controls::{Command, Controls, Item, LIVE_COMMAND, ModelChoice},
     input::{Line, MenuLabels, Task},
     settings::Setting,
     tooltip::{Contents, Popup},
@@ -115,6 +115,22 @@ pub fn match_rank(name: &str, needle: &str) -> Option<u8> {
     }
     let mut chars = name.chars();
     needle.chars().all(|c| chars.any(|x| x == c)).then_some(3)
+}
+
+// A single query can examine thousands of model IDs and display names.
+// Reuse a scratch string for mixed-case ASCII. Preserve Unicode case
+// mappings, including contextual and multi-code-point conversions.
+fn folded<'a>(s: &'a str, scratch: &'a mut String) -> &'a str {
+    if !s.is_ascii() {
+        *scratch = s.to_lowercase();
+    } else if s.bytes().any(|c| c.is_ascii_uppercase()) {
+        scratch.clear();
+        scratch.push_str(s);
+        scratch.make_ascii_lowercase();
+    } else {
+        return s;
+    }
+    scratch
 }
 
 #[derive(Default)]
@@ -303,23 +319,57 @@ impl Panel {
     }
 
     pub fn models(c: &Controls) -> Self {
+        Self::matching_models(c, "")
+    }
+
+    fn matching_models(c: &Controls, arg: &str) -> Self {
         let models = c.models();
-        if models.is_empty() {
+        let lower = arg.to_lowercase();
+        if models.len() == 0 {
+            let hint = c.tr("配置渠道与模型", "Manage providers and models");
+            if match_rank("/providers", &lower).is_none() && !hint.to_lowercase().contains(&lower) {
+                return Self::choices(Self::no_matches(c), vec![]);
+            }
             return Self::choices(
                 c.tr("还没有可用的主模型", "No main model configured"),
                 vec![Item {
-                    hint: c.tr("配置渠道与模型", "Manage providers and models").into(),
+                    hint: hint.into(),
                     ..Item::new("/providers", Command::Providers)
                 }],
             );
         }
-        Self::choices(
-            c.tr(
-                "主模型    Enter 保存    S 仅本次",
-                "Model    Enter Save    S This session",
-            ),
-            models,
-        )
+        let title = c.tr(
+            "主模型    Enter 保存    S 仅本次",
+            "Model    Enter Save    S This session",
+        );
+        if lower.is_empty() {
+            return Self::choices(title, models.map(ModelChoice::into_item).collect());
+        }
+        // The catalog is already ordered by ID. Bucket borrowed choices
+        // by exact, prefix, substring, subsequence or hint-only match.
+        // Keeping insertion order within a bucket preserves stable ties
+        // without sorting large Item values or allocating rejected rows.
+        let mut groups: [Vec<_>; 5] = Default::default();
+        let mut scratch = String::new();
+        for model in models {
+            let label = folded(&model.label, &mut scratch);
+            let rank = match match_rank(label, &lower) {
+                Some(_) if label.starts_with('/') => {
+                    match_rank(label.trim_start_matches('/'), &lower).unwrap_or(4)
+                }
+                Some(rank) => rank,
+                None if folded(model.hint, &mut scratch).contains(&lower) => 4,
+                None => continue,
+            };
+            groups[rank as usize].push(model);
+        }
+        let count = groups.iter().map(Vec::len).sum();
+        if count == 0 {
+            return Self::choices(Self::no_matches(c), vec![]);
+        }
+        let mut rows = Vec::with_capacity(count);
+        rows.extend(groups.into_iter().flatten().map(ModelChoice::into_item));
+        Self::choices(title, rows)
     }
 
     pub fn efforts(c: &Controls) -> Self {
@@ -441,7 +491,7 @@ impl Panel {
             return panel;
         }
         let mut panel = match name {
-            "model" => Self::models(c),
+            "model" => Self::matching_models(c, arg),
             "effort" => Self::efforts(c),
             _ => {
                 let mut panel = Self::commands(c, task, query.trim_end());
@@ -450,23 +500,22 @@ impl Panel {
             }
         };
         if !arg.is_empty() && !panel.rows.is_empty() {
-            let lower = arg.to_lowercase();
-            panel.rows.retain(|item| {
-                match_rank(&item.label.to_lowercase(), &lower).is_some()
-                    || (name == "model" && item.hint.to_lowercase().contains(&lower))
-                    || (name == "effort"
-                        && item.checked.is_some()
-                        && matches!(
-                            item.command,
-                            Some(Command::Apply(Setting::Effort(_, None), _))
-                        )
-                        && "default".starts_with(&lower))
-            });
-            // Model IDs and localized labels can contain mixed case.
-            // Fold at most once per sort key and keep equal ranks stable.
-            panel.rows.sort_by_cached_key(|item| {
-                match_rank(&item.label.trim_start_matches('/').to_lowercase(), &lower).unwrap_or(4)
-            });
+            if name == "effort" {
+                let lower = arg.to_lowercase();
+                panel.rows.retain(|item| {
+                    match_rank(&item.label.to_lowercase(), &lower).is_some()
+                        || (item.checked.is_some()
+                            && matches!(
+                                item.command,
+                                Some(Command::Apply(Setting::Effort(_, None), _))
+                            )
+                            && "default".starts_with(&lower))
+                });
+                panel.rows.sort_by_cached_key(|item| {
+                    match_rank(&item.label.trim_start_matches('/').to_lowercase(), &lower)
+                        .unwrap_or(4)
+                });
+            }
             panel.selected = panel
                 .rows
                 .iter()
@@ -1456,6 +1505,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn model_search_keeps_display_order_and_only_accepts_the_real_id() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let long = format!("{}-v2", "a".repeat(205));
+        let catalog = serde_json::json!({"providers": {"local": {
+            "base_url": "http://127.0.0.1:9/v1",
+            "models": [
+                {"id":"Aa", "name":"Quick 模型"},
+                {"id":"Ba", "name":"Another QUICK"},
+                {"id":"test-Aa", "name":"İstanbul"},
+                {"id":"test-B", "name":"test-Aa"},
+                {"id":"quick", "name":"Fast"},
+                {"id":long, "name":"Wide"}
+            ]
+        }}});
+        std::fs::write(home.path().join("models.json"), catalog.to_string())?;
+        let mut c = Controls::default();
+        c.load(home.path())?;
+        c.select(&Setting::Model("local/Ba".into()), None)?;
+        let all = Panel::models(&c);
+        // Compare against filtering the materialized menu, including
+        // stable ties and a name that is also a different model ID.
+        for arg in [
+            "Q", "quick", "Aa", "test-Aa", "模型", "İST", "llB", "local/Ba", "missing",
+        ] {
+            let lower = arg.to_lowercase();
+            let mut expected: Vec<_> = all
+                .rows
+                .iter()
+                .filter(|item| {
+                    match_rank(&item.label.to_lowercase(), &lower).is_some()
+                        || item.hint.to_lowercase().contains(&lower)
+                })
+                .collect();
+            expected
+                .sort_by_key(|item| match_rank(&item.label.to_lowercase(), &lower).unwrap_or(4));
+            let filtered = Panel::query(&c, Task::Idle, &format!("model {arg}"));
+            assert_eq!(filtered.rows.len(), expected.len(), "{arg}");
+            for (actual, old) in filtered.rows.iter().zip(expected) {
+                assert_eq!(actual.label, old.label);
+                assert_eq!(actual.hint, old.hint);
+                assert_eq!(actual.checked, old.checked);
+                assert_eq!(actual.command, old.command);
+            }
+        }
+        let selected = Panel::query(&c, Task::Idle, "model local/Ba");
+        assert_eq!(
+            selected.accept(),
+            Some(Command::Apply(Setting::Model("local/Ba".into()), true))
+        );
+        let mut short = Panel::query(&c, Task::Idle, "model wide");
+        assert!(short.accept().is_none());
+        assert_eq!(short.rows[0].label.len(), 200);
+        short.select(0, true);
+        assert_eq!(
+            short.accept(),
+            Some(Command::Apply(
+                Setting::Model(format!("local/{long}")),
+                true
+            ))
+        );
+        let empty = Controls::default();
+        assert!(
+            Panel::query(&empty, Task::Idle, "model nope")
+                .rows
+                .is_empty()
+        );
+        assert_eq!(
+            Panel::query(&empty, Task::Idle, "model pro")
+                .completion()
+                .as_deref(),
+            Some("/providers")
+        );
+        Ok(())
     }
 
     #[test]

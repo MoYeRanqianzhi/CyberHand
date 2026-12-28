@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use cyberhand_config::{Config, Exec, Modality, Model};
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
 
 // Only the desktop application reads this file. Credentials are resolved
 // by the worker at request time, never by the tray or command picker.
@@ -276,6 +276,27 @@ impl Item {
     }
 }
 
+/// Borrow public metadata while a model query is being ranked. Copy the
+/// real routing identifier into an owned action only after a match. The
+/// displayed label can be shortened or sanitized independently of it.
+pub(super) struct ModelChoice<'a> {
+    pub label: Cow<'a, str>,
+    pub hint: &'a str,
+    id: &'a str,
+    checked: bool,
+}
+
+impl ModelChoice<'_> {
+    pub fn into_item(self) -> Item {
+        Item::choice(
+            self.label.into_owned(),
+            self.hint.into(),
+            Command::Apply(Setting::Model(self.id.into()), true),
+            self.checked,
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct Menu {
     pub title: String,
@@ -522,7 +543,9 @@ impl Controls {
                         }),
                         ttl: m.cache_ttl_minutes,
                         window: m.context_window,
-                        name: m.name.clone(),
+                        // Profile names are display-only. Sanitize once
+                        // per load, before any picker or tray queries.
+                        name: clean(&m.name),
                         levels: m.efforts.clone(),
                         default: m.default_effort.clone(),
                         level,
@@ -846,18 +869,13 @@ impl Controls {
         )
     }
 
-    pub fn models(&self) -> Vec<Item> {
-        self.profiles
-            .iter()
-            .map(|(id, p)| {
-                Item::choice(
-                    clean(id),
-                    clean(&p.name),
-                    Command::Apply(Setting::Model(id.clone()), true),
-                    *id == self.selected,
-                )
-            })
-            .collect()
+    pub fn models(&self) -> impl ExactSizeIterator<Item = ModelChoice<'_>> {
+        self.profiles.iter().map(|(id, p)| ModelChoice {
+            label: menu_label(id),
+            hint: &p.name,
+            id,
+            checked: *id == self.selected,
+        })
     }
 
     pub fn efforts(&self) -> Vec<Item> {
@@ -1189,7 +1207,8 @@ impl Controls {
         let title = format!("CyberHand    {}", clean(&self.status(task)));
         // Give a fresh installation an actionable model menu without
         // pushing stop or quit below the tray's first visible screen.
-        let mut models = self.models();
+        let mut models = Vec::with_capacity(self.profiles.len() + 1);
+        models.extend(self.models().map(ModelChoice::into_item));
         models.push(Item::new(
             self.tr("配置渠道与模型", "Manage providers and models"),
             Providers,
@@ -1277,17 +1296,30 @@ impl Controls {
 // Menu labels cross UTF-16 and D-Bus boundaries. Only the displayed string
 // is sanitized, never the actual profile id sent back by a selection.
 pub fn clean(value: &str) -> String {
-    value
-        .chars()
-        .take(200)
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
+    menu_label(value).into_owned()
+}
+
+fn menu_label(value: &str) -> Cow<'_, str> {
+    const LIMIT: usize = 200;
+    // Short printable ASCII identifiers already have their exact menu
+    // representation. Most can be searched without allocating a label.
+    if value.len() <= LIMIT && value.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(
+        value
+            .chars()
+            .take(LIMIT)
+            .map(|c| {
+                if c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
