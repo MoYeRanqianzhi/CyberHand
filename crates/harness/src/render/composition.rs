@@ -11,8 +11,8 @@ use std::{
 use windows::{
     System::{DispatcherQueue, DispatcherQueueController},
     UI::Composition::{
-        CompositionRoundedRectangleGeometry, CompositionStretch, Compositor, ContainerVisual,
-        Desktop::DesktopWindowTarget, SpriteVisual,
+        CompositionRoundedRectangleGeometry, CompositionStretch, CompositionSurfaceBrush,
+        Compositor, ContainerVisual, Desktop::DesktopWindowTarget, SpriteVisual,
     },
     Win32::{
         Foundation::HWND,
@@ -46,6 +46,7 @@ pub(super) struct Composition {
     refracting: bool,
     overlay: SpriteVisual,
     ink: SpriteVisual,
+    coverage: CompositionSurfaceBrush,
     _target: DesktopWindowTarget,
     _handle: OwnedHandle,
     _queue: Option<DispatcherQueueController>,
@@ -103,9 +104,9 @@ impl Composition {
         })?;
         root.Children()?.InsertAtBottom(&backdrop)?;
 
-        // Both brushes read the same presentation. Align the material to
-        // the top of the surface and the extra glyph-mask strip to the
-        // bottom. A single present keeps the caret and letters in sync.
+        // Both brushes read the same presentation. The mask begins just
+        // after the visible material, even if a filtered menu uses only
+        // part of the swap chain. One present keeps caret and ink in sync.
         let glass = compositor.CreateSurfaceBrushWithSurface(&surface)?;
         glass.SetStretch(CompositionStretch::None)?;
         glass.SetVerticalAlignmentRatio(0.)?;
@@ -132,6 +133,7 @@ impl Composition {
             refracting: false,
             overlay,
             ink,
+            coverage,
             _target: target,
             _handle: handle,
             _queue: queue,
@@ -186,5 +188,17 @@ impl Composition {
     pub fn surface_target(&self) -> wgpu::SurfaceTargetUnsafe {
         use std::os::windows::io::AsRawHandle;
         wgpu::SurfaceTargetUnsafe::SurfaceHandle(self._handle.as_raw_handle())
+    }
+
+    /// A filtered popup still uses one presentation for the material
+    /// and ink. Pin coverage to the first pixel after the visible glass
+    /// instead of following the bottom of a now oversized swap chain.
+    /// An ordinary editor or result keeps its original bottom alignment.
+    pub fn resize_panel(&self, size: PhysicalSize<u32>, scale: f32) -> Result<()> {
+        self.resize(size, scale, size.height)?;
+        self.coverage.SetVerticalAlignmentRatio(0.)?;
+        self.coverage
+            .SetOffset(Vector2::new(0., -(size.height as f32)))?;
+        Ok(())
     }
 }

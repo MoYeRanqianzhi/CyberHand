@@ -238,17 +238,19 @@ impl Preview {
                 } else {
                     panel.title = self.picker.caption();
                 }
-                self.panel = panel;
+                self.panel.filter(panel);
             } else {
                 self.end_picker();
             }
             return;
         }
-        let query = self.input.command();
-        if query != self.panel.source.as_deref() || query.is_none() {
-            self.panel = query
-                .map(|s| Panel::query(controls, self.input.task, s))
-                .unwrap_or_default();
+        if let Some(query) = self.input.command() {
+            if Some(query) != self.panel.source.as_deref() {
+                self.panel
+                    .filter(Panel::query(controls, self.input.task, query));
+            }
+        } else {
+            self.panel = Panel::default();
         }
     }
 

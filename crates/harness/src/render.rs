@@ -100,10 +100,10 @@ enum Presentation {
 }
 
 impl Canvas {
-    /// Both editor modes share one center. Resizing first would briefly
-    /// leave the wider editor's submit button under a text click. Submit
-    /// one native geometry request without changing focus or stacking.
-    pub fn place_editor(
+    /// Keep the editor center or the picker's facing edge fixed. Separate
+    /// resize and move requests can briefly put the wrong button under a
+    /// click. Preserve focus and stacking throughout the geometry change.
+    pub fn place_window(
         &self,
         window: &Window,
         layout: &crate::placement::Placement,
@@ -397,7 +397,45 @@ impl Canvas {
     }
 
     pub fn panel_size(&self) -> PhysicalSize<u32> {
-        PhysicalSize::new(self.renderer.text.width(), self.renderer.text.height())
+        self.renderer.ink_size
+    }
+
+    // The visible rows and the GPU allocation have different lifetimes.
+    // Keep the largest surface seen in this one bounded menu until it
+    // closes. Shrinking, then backspacing to the full menu does not
+    // drain the render queue or allocate another swap chain.
+    pub fn resize_panel(&mut self, size: PhysicalSize<u32>, scale: f32) -> Result<()> {
+        let r = &mut self.renderer;
+        if size.height > r.text.height() {
+            (r.text, r.bindings) = Renderer::inputs(
+                &r.gpu.device,
+                &r.gpu.pipeline,
+                &r.uniforms,
+                &r.backdrop,
+                &r.photos,
+                [size.width, size.height],
+            );
+        }
+        r.ink_size = size;
+        #[cfg(windows)]
+        if let Presentation::Native {
+            surface,
+            config,
+            composition: Some(layers),
+        } = &mut self.presentation
+        {
+            if config.height < 2 * size.height {
+                config.height = 2 * size.height;
+                surface.configure(&r.gpu.device, config);
+            }
+            layers.resize_panel(size, scale)?;
+        }
+        #[cfg(target_os = "linux")]
+        let _ = scale;
+        if let Some(input) = &mut self.input {
+            input.resize(size);
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -575,6 +613,9 @@ pub struct Renderer {
     bindings: BindGroup,
     uniforms: Buffer,
     text: Texture,
+    // A filtered popup can occupy a prefix of its R8 texture. The
+    // visible bounds drive the viewport, mask origin and hit testing.
+    ink_size: PhysicalSize<u32>,
     backdrop: Texture,
     photos: Texture,
 }
@@ -768,6 +809,7 @@ impl Renderer {
             bindings,
             uniforms,
             text,
+            ink_size: PhysicalSize::new(line.width, line.height),
             backdrop,
             photos,
         };
@@ -832,6 +874,7 @@ impl Renderer {
             photos,
             backdrop,
             text,
+            ink_size: size,
             bindings,
         }
     }
@@ -897,6 +940,7 @@ impl Renderer {
     }
 
     fn resize_text(&mut self, line: &Line) {
+        self.ink_size = PhysicalSize::new(line.width, line.height);
         (self.text, self.bindings) = Self::inputs(
             &self.gpu.device,
             &self.gpu.pipeline,
@@ -1049,7 +1093,12 @@ impl Renderer {
     }
 
     fn encode(&self, target: &Texture, f: &Frame) -> CommandEncoder {
-        self.encode_area(target, f, [0, 0, target.width(), target.height()])
+        let total = if f.popup() && f.live() {
+            2 * self.ink_size.height
+        } else {
+            target.height()
+        };
+        self.encode_area(target, f, [0, 0, target.width(), total])
     }
 
     fn encode_area(
@@ -1058,9 +1107,9 @@ impl Renderer {
         f: &Frame,
         [x, y, width, total]: [u32; 4],
     ) -> CommandEncoder {
-        let height = total - if f.live() { self.text.height() } else { 0 };
+        let height = total - if f.live() { self.ink_size.height } else { 0 };
         let popup = f.popup();
-        let [text_x, text_y] = text_origin(height, f.scale, self.text.height());
+        let [text_x, text_y] = text_origin(height, f.scale, self.ink_size.height);
         // The first four rows contain pixel coordinates and state. Send the
         // logical dimensions separately so hit testing and the clip share
         // exactly the same layout as the shader.

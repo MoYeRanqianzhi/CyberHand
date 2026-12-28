@@ -379,7 +379,7 @@ impl Preview {
                 self.window.inner_size().width,
                 bounds,
             );
-            self.canvas.place_editor(&self.window, &layout)?;
+            self.canvas.place_window(&self.window, &layout)?;
         }
         self.lens.moved(layout.position);
         self.resize(layout.size, layout.scale)
@@ -652,12 +652,7 @@ impl Preview {
         {
             return self.show_event(event);
         }
-        if !self
-            .panel
-            .popup
-            .as_ref()
-            .is_some_and(|p| p.window.id() == id)
-        {
+        if !self.panel.mapped().is_some_and(|p| p.window.id() == id) {
             if matches!(event, WindowEvent::RedrawRequested) {
                 self.tooltip.redraw(id);
             }

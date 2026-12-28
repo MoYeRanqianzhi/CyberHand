@@ -29,6 +29,59 @@ fn wallpaper(x: f32, y: f32) -> [u8; 4] {
 }
 
 #[test]
+#[ignore = "requires a GPU adapter"]
+fn filtered_live_menu_matches_new_material_and_ink_at_every_height() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = instance();
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Bgra8Unorm;
+    let gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    let controls = crate::controls::Controls::default();
+    let backdrop = Backdrop {
+        width: 1,
+        height: 1,
+        rgba: vec![128, 128, 128, 255],
+    };
+    // At fractional scale the two halves must meet at the rounded
+    // physical edge. A stale coverage texel is visible as an extra letter
+    // even if the material above it is completely transparent.
+    for scale in [1., 1.25, 1.5] {
+        let mut line = Line::new((624.0_f32 * scale).round() as u32, scale);
+        let parent = Renderer::new(gpu.clone(), &line, &backdrop);
+        let mut query = |token| {
+            crate::palette::Panel::query(&controls, crate::Task::Idle, token)
+                .contents(&mut line, scale, 470.)
+        };
+        let full = query("");
+        let bounds = PhysicalSize::new(full.width, full.height);
+        let mut retained = parent.detail(bounds, &full.mask, None, None);
+        let mut target =
+            offscreen::Offscreen::new(&gpu.device, full.width, 2 * full.height, format);
+        for token in ["n", "ne", "new", "newww", "ne", ""] {
+            let next = query(token);
+            let size = PhysicalSize::new(next.width, next.height);
+            let state = Frame {
+                scale,
+                info: next.info,
+                blend: DesktopBlend::Live,
+                ..Frame::default()
+            };
+            retained.ink_size = size;
+            retained.update_ink([0, 0], size.width, size.height, &next.mask);
+            let actual = target.draw(&retained, &state)?;
+            let fresh = parent.detail(size, &next.mask, None, None);
+            let mut exact =
+                offscreen::Offscreen::new(&gpu.device, size.width, 2 * size.height, format);
+            let expected = exact.draw(&fresh, &state)?;
+            assert!(actual[..expected.len()] == *expected, "{scale} /{token}");
+            assert!(actual[expected.len()..].iter().all(|&v| v == 0));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[cfg(glass_dxbc)]
 #[ignore = "requires a D3D12 adapter"]
 fn embedded_stages_match_an_optimized_wgsl_draw() -> Result<()> {

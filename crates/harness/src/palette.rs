@@ -134,6 +134,10 @@ pub struct Panel {
     navigated: bool,
     pub source: Option<String>,
     pub popup: Option<Popup>,
+    // An input event can be followed immediately by more keys or by
+    // Enter. The rows are current synchronously, but until the editor
+    // paints, the old pixels must not be clickable as the new rows.
+    pending: bool,
     pub expires: Option<Instant>,
     pointed: Option<usize>,
     last_pointer: Option<[i32; 2]>,
@@ -465,6 +469,20 @@ impl Panel {
         !self.title.is_empty()
     }
 
+    /// Keep only the presentation across edits. Selection, authorization,
+    /// a press, a scrollbar grab and motion all belong to the previous
+    /// query. Several edits before one paint still own just one surface.
+    pub fn filter(&mut self, mut next: Self) {
+        debug_assert!(next.source.is_some());
+        next.popup = self.popup.take();
+        next.pending = next.popup.is_some();
+        *self = next;
+    }
+
+    pub fn mapped(&self) -> Option<&Popup> {
+        self.popup.as_ref().filter(|_| !self.pending)
+    }
+
     /// While typing `/model s…`, S is part of the filter. It only becomes
     /// a shortcut once the list owns navigation or the picker is standalone.
     pub fn temporary_choice(&self) -> bool {
@@ -562,6 +580,7 @@ impl Panel {
     // Preserve the checked row or keyboard selection across remapping,
     // but still accept a click without first requiring a physical move.
     pub fn present(&mut self, popup: Popup) {
+        self.pending = false;
         if (!self.rows.is_empty() || self.is_timeline()) && !crate::wayland() {
             popup.window.set_cursor(CursorIcon::Pointer);
             if let Ok(origin) = popup.window.inner_position()
@@ -576,6 +595,8 @@ impl Panel {
                     self.pointed = self.hit(at, popup.frame.scale);
                 }
             }
+        } else if !crate::wayland() {
+            popup.window.set_cursor(CursorIcon::Default);
         }
         self.popup = Some(popup);
     }
@@ -775,7 +796,7 @@ impl Panel {
         event: &mut WindowEvent,
         editor: winit::dpi::PhysicalSize<u32>,
     ) -> bool {
-        let Some(popup) = &self.popup else {
+        let Some(popup) = self.mapped() else {
             return false;
         };
         match event {
@@ -1013,7 +1034,7 @@ impl Panel {
 impl Preview {
     pub fn show_panel(&mut self, events: &ActiveEventLoop) -> Result<()> {
         let p = &mut self.panel;
-        if !p.active() || p.popup.is_some() {
+        if !p.active() || p.mapped().is_some() {
             return Ok(());
         }
         // A voice strip has only a waveform between its controls. Use
@@ -1047,6 +1068,14 @@ impl Preview {
             });
         }
         let contents = p.contents(&mut self.line, self.frame.scale, width);
+        if let Some(mut popup) = p.popup.take()
+            && popup.update_panel(&self.window, self.frame.scale, &contents)?
+        {
+            p.present(popup);
+            // The reused window may never receive an expose. Commit the
+            // new pixels, highlight and thumb together in this paint.
+            return p.redraw(&mut self.line);
+        }
         let popup = Popup::open(
             events,
             &self.window,
@@ -1276,6 +1305,28 @@ mod tests {
         );
         assert!(!after_release("").rows.iter().any(|i| i.label == "/new"));
         assert_eq!(after_release("continue").accept(), Some(Command::Continue));
+    }
+
+    #[test]
+    fn filtering_before_a_paint_replaces_the_action_and_cancels_old_gestures() {
+        let c = Controls::default();
+        let mut panel = Panel::query(&c, Task::Idle, "");
+        panel.step(true);
+        panel.point([55, (TOP + ROW * 1.5) as i32], 1.);
+        assert!(!panel.click(true, 1.));
+        assert!(panel.pressed.is_some());
+        for token in ["n", "ne", "new"] {
+            panel.filter(Panel::query(&c, Task::Idle, token));
+            assert!(panel.pressed.is_none() && panel.last_pointer.is_none());
+            assert!(!panel.navigated);
+            assert_eq!(panel.source.as_deref(), Some(token));
+            assert_eq!(panel.accept(), (token == "new").then_some(Command::New));
+        }
+        panel.point([55, (TOP + ROW * 0.5) as i32], 1.);
+        assert!(!panel.click(false, 1.));
+        panel.filter(Panel::query(&c, Task::Idle, "ne"));
+        assert_eq!(panel.accept(), None);
+        assert_eq!(panel.completion().as_deref(), Some("/new"));
     }
 
     #[test]

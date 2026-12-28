@@ -141,6 +141,47 @@ impl Popup {
         self.canvas.draw(&self.frame)
     }
 
+    /// Refresh an existing non-activating picker only. No attachment,
+    /// tray menu or question may inherit another window's input focus.
+    pub fn update_panel(
+        &mut self,
+        parent: &Window,
+        scale: f32,
+        contents: &Contents,
+    ) -> Result<bool> {
+        let size = PhysicalSize::new(contents.width, contents.height);
+        let previous = self.canvas.panel_size();
+        if self.frame.scale != scale || previous.width != size.width {
+            return Ok(false);
+        }
+        if size != previous {
+            // A sampled backdrop belongs to its original desktop pixels.
+            // Only the compositor and inline surfaces can change bounds
+            // without taking a new, unobstructed background sample.
+            if !self.frame.matte && self.frame.blend != crate::render::DesktopBlend::Live {
+                self.window.set_visible(false);
+                return Ok(false);
+            }
+            self.canvas.resize_panel(size, scale)?;
+            if !crate::wayland() {
+                let position = Self::position(parent, size, scale, None)?;
+                self.canvas.place_window(
+                    &self.window,
+                    &crate::placement::Placement {
+                        position,
+                        size,
+                        scale,
+                    },
+                )?;
+            }
+        }
+        self.frame.info = contents.info;
+        self.canvas
+            .renderer
+            .update_ink([0, 0], size.width, size.height, &contents.mask);
+        Ok(true)
+    }
+
     // Both surfaces use the existing device and font system. An inspector
     // is centered on its attachment. The command list stays centered
     // over the editor even when the list is wider than its text field.
@@ -169,6 +210,18 @@ impl Popup {
                 frame,
             });
         }
+        let at = Self::position(parent, size, scale, center)?;
+        let window = Self::window(events, at, size, false, center.is_some())?;
+        let canvas = canvas.detail(window.clone(), &contents.mask, photo, &mut frame)?;
+        Self::present(window, canvas, frame)
+    }
+
+    fn position(
+        parent: &Window,
+        size: PhysicalSize<u32>,
+        scale: f32,
+        center: Option<f32>,
+    ) -> Result<PhysicalPosition<i32>> {
         let origin = parent.inner_position()?;
         let monitor = parent.current_monitor().context("no monitor for popup")?;
         let [left, top, right, bottom] = usable(&monitor);
@@ -182,13 +235,10 @@ impl Popup {
         let above = origin.y + (ABOVE * scale).round() as i32 - size.height as i32;
         let below = origin.y + (BELOW * scale).round() as i32;
         let y = if above < top { below } else { above };
-        let at = PhysicalPosition::new(
+        Ok(PhysicalPosition::new(
             x.clamp(left, (right - size.width as i32).max(left)),
             y.clamp(top, (bottom - size.height as i32).max(top)),
-        );
-        let window = Self::window(events, at, size, false, center.is_some())?;
-        let canvas = canvas.detail(window.clone(), &contents.mask, photo, &mut frame)?;
-        Self::present(window, canvas, frame)
+        ))
     }
 
     pub fn window(
