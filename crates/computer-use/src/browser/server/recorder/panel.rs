@@ -121,6 +121,7 @@ impl Panel {
     ) -> Result<Self> {
         let mut browser = host.view();
         browser.guest = true;
+        browser.inspectors.clear();
         browser.contexts.clear();
         browser.download_dirs.clear();
         let mut window = Window(Some(browser));

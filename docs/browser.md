@@ -746,6 +746,8 @@ Harness 的浏览器在浮窗里管理。用 `/tasks` 选择「审阅」，或�
 
 连接远程 Playwright 服务端后，同一上下文中的多个标签可以分别开始和结束录制。最后一个标签停止时才会解除上下文订阅。回放函数由 Rust 根据结构化动作和定位器生成，忽略服务端附带的代码。对端没有明确标记为非敏感的填充值都需要在回放时传入，包括官方服务端录制的普通文本。遇到无法转换的操作时，只保留此前的步骤，并返回 `truncated: true`。
 
+在带界面的原生浏览器中，用 `ch browser show-recorder --options='{"mode":"recording"}'` 打开录制面板。默认针对当前标签所在的上下文，可用 `--isolated-context=名称` 指定其他上下文。点击面板里的关闭按钮或执行 `ch browser close-recorder` 结束。脚本用 `await context.showRecorder({mode:"recording"})` 和 `await context.closeRecorder()`。嵌入 Rust 程序时使用 `Browser::show_recorder`、`RecorderOptions` 和 `Browser::close_recorder`。启用浏览器控制的 MCP 提供 `browser_show_recorder` 与 `browser_close_recorder`。扩展连接无法创建面板所需的独立窗口。
+
 通过 Playwright 通道连接带界面的服务端时，脚本可以用 `await context.showRecorder({mode:"recording"})` 请求打开服务端的录制器。连接有界面的 CyberHand 服务端时，Playwright 客户端也可以用 `await context._showRecorder({mode: 'recording'})` 打开交互式录制器。面板在浏览器所在的机器上打开，使用独立的临时上下文，不会出现在客户端的页面列表中。选 **Pick locator** 后点击目标可复制定位器，这次点击会被拦截。选 **Record** 继续记录，选 **Stop** 解除页面监听。可用 **Pause next**、**Step** 和 **Resume** 调试同一连接的操作。
 
 传入 `mode: 'inspecting'` 可从拾取模式开始。`testIdAttributeName` 指定测试属性，`language` 选择生成代码的语言，`pauseOnNextStatement` 在下一步暂停。面板只保留最近 1024 条、合计 512 KiB 以内的操作。用 **Copy** 复制代码，远程调用不能通过 `outputFile` 或 `saveStorage` 写入宿主文件。面板与同一连接、同一上下文的程序化录制互斥，关闭面板或断开连接会清理监听。

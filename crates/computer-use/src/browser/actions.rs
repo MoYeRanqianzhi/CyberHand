@@ -89,6 +89,9 @@ impl Browser {
                     | "mousewheel"
             )
         );
+        if !self.inspectors.is_empty() && (request["_inspector"] == true || pause) {
+            Box::pin(self.inspector_before(&request)).await?;
+        }
         let trace = self.begin_trace(&request);
         if let Some(action) = &trace {
             Box::pin(action.capture(self, "before")).await;
@@ -173,6 +176,10 @@ impl Browser {
                 Box::pin(self.trace_command(&tab, &request)).await?
             }
             "har-start" | "har-stop" => Box::pin(self.har_command(&tab, &request)).await?,
+            "show-recorder" | "close-recorder" => {
+                Box::pin(self.recorder_command(&tab, &request)).await?
+            }
+            "inspector-pause" => Value::Null,
             "route"
             | "route-answer"
             | "route-from-har"

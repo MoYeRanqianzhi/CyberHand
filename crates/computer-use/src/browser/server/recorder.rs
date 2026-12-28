@@ -2,6 +2,7 @@
 //! browser can have a local per-tab recording and distinct context
 //! listeners at once. Each listener has its own renderer registration,
 //! merge history and page aliases, including when tabs are shared.
+mod local;
 mod panel;
 use super::channel::{Channel, Object, reference};
 use crate::browser::{
@@ -10,6 +11,8 @@ use crate::browser::{
     record::{Feed, Input, Observation, Recording},
 };
 use anyhow::{Context, Result, ensure};
+pub(in crate::browser) use local::Inspector;
+pub use local::{RecorderMode, RecorderOptions};
 use panel::Panel;
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
@@ -450,17 +453,98 @@ impl Store {
     }
 }
 
-impl Channel {
+impl Store {
+    async fn stop_source(
+        &mut self,
+        browser: &crate::browser::Browser,
+        name: &str,
+        rows: &mut Vec<(String, String, Value)>,
+    ) -> Result<()> {
+        let listener = &self.active[name];
+        if let Some(registration) = listener.registration {
+            let key = listener.key.clone();
+            let context = browser
+                .contexts
+                .get(name)
+                .context("context closed")?
+                .clone();
+            let flush = async {
+                if browser.engine() == Engine::WebKit {
+                    for t in browser.tabs().into_iter().filter(|t| t.context == context) {
+                        if let Ok(page) = browser.page(Some(&t.id)) {
+                            let result = browser
+                                .wire
+                                .call(
+                                    &page.session,
+                                    "Inspector.flushRecording",
+                                    json!({"key":key}),
+                                )
+                                .await;
+                            if browser.page(Some(&t.id)).is_ok() {
+                                result?;
+                            }
+                        }
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            // Detach first, then drain. The renderer cannot append a
+            // late input between the drain and the stop acknowledgement.
+            let effects = browser.wire.state(|s| s.remove_script(registration));
+            let result = Box::pin(browser.dispose_scripts(effects)).await;
+            let listener = self.active.get_mut(name).unwrap();
+            listener.drain(|tab, event| rows.push((name.to_owned(), tab, event)));
+            listener.registration = None;
+            listener.last = None;
+            let overflow = std::mem::take(&mut listener.overflow);
+            if listener.panel.is_none() {
+                self.active.remove(name);
+            }
+            flush?;
+            result?;
+            ensure!(!overflow, "input recording exceeded the event buffer");
+        }
+        Ok(())
+    }
+
+    async fn change_mode(
+        &mut self,
+        browser: &crate::browser::Browser,
+        run: Uuid,
+        name: &str,
+        mode: &str,
+    ) -> Result<()> {
+        let listener = &self.active[name];
+        if listener.panel.as_ref().unwrap().view.borrow().mode == mode {
+            return Ok(());
+        }
+        let attribute = listener.feed.attribute.clone();
+        Box::pin(self.stop_source(browser, name, &mut Vec::new())).await?;
+        let source = Box::pin(self.recorder_source(browser, run, name, &attribute, mode)).await?;
+        let listener = self.active.get_mut(name).unwrap();
+        (listener.feed, listener.key, listener.registration) = source;
+        listener
+            .panel
+            .as_ref()
+            .unwrap()
+            .view
+            .send_modify(|v| mode.clone_into(&mut v.mode));
+        Ok(())
+    }
+
     // Swapping modes replaces the isolated registration in existing
     // and future frames. Idle panels have no hooks in any target page.
     async fn recorder_source(
         &self,
+        browser: &crate::browser::Browser,
+        run: Uuid,
         name: &str,
         attribute: &str,
         mode: &str,
     ) -> Result<(Arc<Feed>, String, Option<Uuid>)> {
         let feed = Arc::new(Feed {
-            ready: self.recorder.ready.clone(),
+            ready: self.ready.clone(),
             batch: Default::default(),
             attribute: attribute.into(),
             inspect: mode == "inspecting",
@@ -468,21 +552,108 @@ impl Channel {
         if mode == "idle" {
             return Ok((feed, String::new(), None));
         }
-        let mut recorder = Recording::new("", Some(self.run));
+        let mut recorder = Recording::new("", Some(run));
         recorder.feed = Some(feed.clone());
         let key = recorder.key.clone();
-        let id = self
-            .browser
+        let id = browser
             .contexts
             .get(name)
             .context("context closed")?
             .clone();
-        let script = Registration::for_recorder(id, self.run, recorder);
+        let script = Registration::for_recorder(id, run, recorder);
         let registration = script.id;
-        Box::pin(self.browser.install_script(script)).await?;
+        Box::pin(browser.install_script(script)).await?;
         Ok((feed, key, Some(registration)))
     }
 
+    // Both the native session and a connected peer own their own
+    // registration, language state, bounded feed and private window.
+    async fn start(
+        &mut self,
+        browser: &crate::browser::Browser,
+        run: Uuid,
+        name: &str,
+        attribute: &str,
+        show: bool,
+        p: &Value,
+    ) -> Result<()> {
+        ensure!(
+            !attribute.is_empty()
+                && attribute.len() <= 256
+                && attribute
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-_:.".contains(c)),
+            "invalid test id attribute"
+        );
+        let mode = if show {
+            p["mode"].as_str().unwrap_or("idle")
+        } else {
+            "recording"
+        };
+        ensure!(
+            matches!(mode, "idle" | "recording" | "inspecting"),
+            "invalid inspector mode"
+        );
+        let panel = if show {
+            Some(
+                Box::pin(Panel::open(
+                    browser,
+                    self.controls.sender.clone(),
+                    p["omitCallTracking"] != true,
+                    mode,
+                ))
+                .await?,
+            )
+        } else {
+            None
+        };
+        let (feed, key, registration) =
+            Box::pin(self.recorder_source(browser, run, name, attribute, mode)).await?;
+        self.active.insert(
+            name.to_owned(),
+            Listener {
+                panel,
+                registration,
+                key,
+                feed,
+                overflow: false,
+                last: None,
+                next_signal: 0,
+                next_page: 0,
+                pages: HashMap::new(),
+                language: Language::new(&p["language"]),
+            },
+        );
+
+        Ok(())
+    }
+}
+
+impl Listener {
+    fn drain(&mut self, mut send: impl FnMut(String, Value)) {
+        let batch = self.feed.drain();
+        if batch.overflow
+            && let Some(panel) = &self.panel
+        {
+            panel
+                .view
+                .send_modify(|v| v.error = "Input recording exceeded the event buffer.".into());
+        }
+        self.overflow |= batch.overflow;
+        for observation in batch.items {
+            let tab = observation.tab.clone();
+            if let Some(event) = self.action(observation) {
+                if let Some(panel) = &self.panel {
+                    panel.view.send_modify(|v| v.record(&event));
+                } else {
+                    send(tab, event);
+                }
+            }
+        }
+    }
+}
+
+impl Channel {
     pub(super) async fn record_command(
         &mut self,
         object: &Object,
@@ -528,116 +699,21 @@ impl Channel {
                 .filter(|_| show)
                 .or_else(|| object.data["testIdAttributeName"].as_str())
                 .unwrap_or("data-testid");
-            ensure!(
-                !attribute.is_empty()
-                    && attribute.len() <= 256
-                    && attribute
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || "-_:.".contains(c)),
-                "invalid test id attribute"
-            );
-            let mode = if show {
-                p["mode"].as_str().unwrap_or("idle")
-            } else {
-                "recording"
-            };
-            ensure!(
-                matches!(mode, "idle" | "recording" | "inspecting"),
-                "invalid inspector mode"
-            );
-            let panel = if show {
-                Some(
-                    Box::pin(Panel::open(
-                        &self.browser,
-                        self.recorder.controls.sender.clone(),
-                        p["omitCallTracking"] != true,
-                        mode,
-                    ))
-                    .await?,
-                )
-            } else {
-                None
-            };
-            let (feed, key, registration) =
-                Box::pin(self.recorder_source(name, attribute, mode)).await?;
-            self.recorder.active.insert(
-                name.clone(),
-                Listener {
-                    panel,
-                    registration,
-                    key,
-                    feed,
-                    overflow: false,
-                    last: None,
-                    next_signal: 0,
-                    next_page: 0,
-                    pages: HashMap::new(),
-                    language: Language::new(&p["language"]),
-                },
-            );
+            Box::pin(
+                self.recorder
+                    .start(&self.browser, self.run, name, attribute, show, p),
+            )
+            .await?;
             if show && p["pauseOnNextStatement"] == true {
                 self.inspector_arm(name);
             }
         } else if !self.recorder.has_panel(name) && self.recorder.active.contains_key(name) {
-            Box::pin(self.stop_recorder_source(name)).await?;
+            let mut rows = vec![];
+            let result = Box::pin(self.recorder.stop_source(&self.browser, name, &mut rows)).await;
+            self.emit_actions(rows);
+            result?;
         }
         Ok(Value::Null)
-    }
-
-    async fn stop_recorder_source(&mut self, name: &str) -> Result<()> {
-        let listener = &self.recorder.active[name];
-        if let Some(registration) = listener.registration {
-            let key = listener.key.clone();
-            let context = self
-                .browser
-                .contexts
-                .get(name)
-                .context("context closed")?
-                .clone();
-            let flush = async {
-                if self.browser.engine() == Engine::WebKit {
-                    for t in self
-                        .browser
-                        .tabs()
-                        .into_iter()
-                        .filter(|t| t.context == context)
-                    {
-                        if let Ok(page) = self.browser.page(Some(&t.id)) {
-                            let result = self
-                                .browser
-                                .wire
-                                .call(
-                                    &page.session,
-                                    "Inspector.flushRecording",
-                                    json!({"key":key}),
-                                )
-                                .await;
-                            if self.browser.page(Some(&t.id)).is_ok() {
-                                result?;
-                            }
-                        }
-                    }
-                }
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-            // Detach first, then drain. The renderer cannot append a
-            // late input between the drain and the stop acknowledgement.
-            let effects = self.browser.wire.state(|s| s.remove_script(registration));
-            let result = Box::pin(self.browser.dispose_scripts(effects)).await;
-            self.record_actions();
-            let listener = self.recorder.active.get_mut(name).unwrap();
-            listener.registration = None;
-            listener.last = None;
-            let overflow = std::mem::take(&mut listener.overflow);
-            if listener.panel.is_none() {
-                self.recorder.active.remove(name);
-            }
-            flush?;
-            result?;
-            ensure!(!overflow, "input recording exceeded the event buffer");
-        }
-        Ok(())
     }
 
     pub(super) async fn inspector_control(&mut self, command: panel::Command) {
@@ -668,7 +744,11 @@ impl Channel {
                 Ok(())
             }
             "recording" | "inspecting" | "idle" => {
-                Box::pin(self.change_recorder_mode(&name, action)).await
+                Box::pin(
+                    self.recorder
+                        .change_mode(&self.browser, self.run, &name, action),
+                )
+                .await
             }
             "requestPause" | "resume" | "next" => self.inspector_step(&name, action),
             _ => return,
@@ -682,25 +762,6 @@ impl Channel {
                 v.error = error.to_string()
             });
         }
-    }
-
-    async fn change_recorder_mode(&mut self, name: &str, mode: &str) -> Result<()> {
-        let listener = &self.recorder.active[name];
-        if listener.panel.as_ref().unwrap().view.borrow().mode == mode {
-            return Ok(());
-        }
-        let attribute = listener.feed.attribute.clone();
-        Box::pin(self.stop_recorder_source(name)).await?;
-        let source = Box::pin(self.recorder_source(name, &attribute, mode)).await?;
-        let listener = self.recorder.active.get_mut(name).unwrap();
-        (listener.feed, listener.key, listener.registration) = source;
-        listener
-            .panel
-            .as_ref()
-            .unwrap()
-            .view
-            .send_modify(|v| mode.clone_into(&mut v.mode));
-        Ok(())
     }
 
     pub(super) fn inspector_debug(&self) {
@@ -733,26 +794,12 @@ impl Channel {
     pub(super) fn record_actions(&mut self) {
         let mut rows = vec![];
         for (name, listener) in &mut self.recorder.active {
-            let batch = listener.feed.drain();
-            if batch.overflow
-                && let Some(panel) = &listener.panel
-            {
-                panel
-                    .view
-                    .send_modify(|v| v.error = "Input recording exceeded the event buffer.".into());
-            }
-            listener.overflow |= batch.overflow;
-            for observation in batch.items {
-                let tab = observation.tab.clone();
-                if let Some(event) = listener.action(observation) {
-                    if let Some(panel) = &listener.panel {
-                        panel.view.send_modify(|v| v.record(&event));
-                    } else {
-                        rows.push((name.clone(), tab, event));
-                    }
-                }
-            }
+            listener.drain(|tab, event| rows.push((name.clone(), tab, event)));
         }
+        self.emit_actions(rows)
+    }
+
+    fn emit_actions(&mut self, rows: Vec<(String, String, Value)>) {
         for (name, tab, mut event) in rows {
             if let (Ok(context), Ok(page)) = (self.context(&name), self.page(&tab)) {
                 event["page"] = reference(&page);

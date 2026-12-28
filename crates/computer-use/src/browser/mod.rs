@@ -87,7 +87,7 @@ pub use proxy::Proxy;
 pub use realm::Frame;
 pub use request::{ApiRequestContext, ApiResponse};
 use serde_json::{Value, json};
-pub use server::{BrowserServer, ServerOptions};
+pub use server::{BrowserServer, RecorderMode, RecorderOptions, ServerOptions};
 pub use session::{CdpEvent, CdpSession, ChromiumTrace, ChromiumTracingOptions};
 pub use settings::{
     OriginEntry, OriginFile, OriginStorage, StorageOptions, StorageState, WebStorage,
@@ -142,6 +142,9 @@ pub struct Browser {
     // Only the owner holds the listening socket. Continuations and
     // connected clients may borrow the wire but never inherit a server.
     server: Option<server::Listener>,
+    // Use native IDs so a newly created context with a reused public
+    // name can never receive the old panel's controls.
+    inspectors: BTreeMap<String, server::Inspector>,
     guest: bool,
 }
 
@@ -193,6 +196,7 @@ impl Browser {
             download_dirs: self.download_dirs.clone(),
             artifacts: self.artifacts.clone(),
             server: None,
+            inspectors: self.inspectors.clone(),
             guest: self.guest,
         }
     }
@@ -352,6 +356,7 @@ impl Browser {
             download_dirs: BTreeMap::new(),
             artifacts: ArtifactDirectories::default(),
             server: None,
+            inspectors: BTreeMap::new(),
             guest: false,
         })
     }
@@ -574,6 +579,9 @@ impl Browser {
             s.hars.forget(id);
         });
         let traces = Box::pin(self.finish_traces(Some(id))).await;
+        if let Some(inspector) = self.inspectors.remove(id) {
+            inspector.close();
+        }
         self.download_dirs.remove(id);
         let videos = Box::pin(self.video_after_close(Some(id), None)).await;
         self.contexts.remove(name);

@@ -14,6 +14,8 @@ mod handlers;
 mod network;
 mod operations;
 mod recorder;
+pub(super) use recorder::Inspector;
+pub use recorder::{RecorderMode, RecorderOptions};
 mod recording;
 mod reuse;
 mod route;
@@ -204,6 +206,7 @@ impl Browser {
         );
         let (socket, endpoint) = transport::Socket::open(&options, shared).await?;
         let mut template = self.view();
+        template.inspectors.clear();
         template.guest = true;
         if shared {
             if let Ok(id) = self.context_id(None) {

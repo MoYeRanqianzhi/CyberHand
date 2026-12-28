@@ -194,6 +194,18 @@ const TOOLS: &[Spec] = &[
         "",
     ),
     (
+        "show_recorder",
+        "Open an inspector window for this context. Set options.mode to recording or inspecting",
+        "",
+        "context options",
+    ),
+    (
+        "close_recorder",
+        "Close the inspector window of a native browser context",
+        "",
+        "context",
+    ),
+    (
         "start_recording",
         "Record trusted user actions in this tab until stopped",
         "",
@@ -666,6 +678,10 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
                     ("coverage_start" | "coverage_stop", "kind") => {
                         json!({"type":"string","enum":["js","css"]})
                     }
+                    ("show_recorder","options") => json!({"type":"object","additionalProperties":false,
+                        "properties":{"mode":{"type":"string","enum":["recording","inspecting"]},
+                        "language":{"type":"string"},"testIdAttributeName":{"type":"string"},
+                        "pauseOnNextStatement":{"type":"boolean"},"omitCallTracking":{"type":"boolean"}}}),
                     ("start_video", "cursor") => json!({"type":"boolean"}),
                     ("video_show_actions", "style") => json!({"type":"object"}),
                     _ => property(k),

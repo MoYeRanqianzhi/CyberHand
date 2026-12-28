@@ -180,6 +180,8 @@ impl ScriptCommands {
                         | "tab-select"
                         | "tab-close"
                         | "route-answer"
+                        | "show-recorder"
+                        | "close-recorder"
                         | "cdp-events"
                         | "cdp-new"
                         | "cdp-detach"

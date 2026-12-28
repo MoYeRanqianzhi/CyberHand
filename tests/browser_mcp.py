@@ -163,6 +163,9 @@ def exercise(binary, root, origin, *options):
         browser("highlight",target=field,style="outline: 2px solid red")
         browser("hide_highlight",target=field)
         browser("highlight",target=field,style={},fail=True)
+        browser("show_recorder",options={"outputFile":"forbidden.js"},fail=True)
+        browser("show_recorder",options={"mode":"recording"})
+        browser("close_recorder")
         browser("start_recording")
         browser("type", target=field, text="one")
         preview=browser("read_recording")["result"]

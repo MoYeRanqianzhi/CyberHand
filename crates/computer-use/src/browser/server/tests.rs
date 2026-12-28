@@ -160,6 +160,83 @@ async fn private_inspector_records_picks_and_releases_its_pause() -> Result<()> 
     server.close().await
 }
 
+// Dropping a suspended action releases its own UI state. Closing the
+// window during the next action must release that action exactly once.
+#[tokio::test]
+#[ignore = "needs an installed Chromium browser"]
+async fn native_inspector_scopes_recording_and_cancelled_pauses() -> Result<()> {
+    use crate::browser::Locator;
+    let mut host = Browser::launch(Launch {
+        executable: std::env::var_os("CH_TEST_BROWSER").map(Into::into),
+        ..Default::default()
+    })
+    .await?;
+    let tab = host.selected().to_owned();
+    host.page(Some(&tab))?.evaluate("document.body.innerHTML='<button data-key=ok>Go</button>'; window.n=0; document.querySelector('button').onclick=()=>++n; void 0").await?;
+    let other = host.new_page(Some("other")).await?;
+    host.show_recorder(
+        None,
+        RecorderOptions {
+            mode: RecorderMode::Recording,
+            test_id_attribute_name: Some("data-key".into()),
+            pause_on_next_statement: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let window = host
+        .wire
+        .state(|s| {
+            s.targets
+                .iter()
+                .find(|t| s.guest_contexts.contains(&t.info.context) && t.info.kind == "page")
+                .map(|t| t.info.clone())
+        })
+        .context("private inspector did not open")?;
+    assert!(host.page(Some(&window.id)).is_err());
+    let mut view = host.view();
+    view.guest = true;
+    view.contexts.insert("panel".into(), window.context);
+    let ui = view.page(Some(&window.id))?;
+    let wait = async |condition: &str| -> Result<()> {
+        timeout(Duration::from_secs(5), async {
+            while ui.evaluate(condition).await? != true {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    };
+    timeout(
+        Duration::from_secs(3),
+        host.execute(json!({"action":"title","tab":other,"_inspector":true})),
+    )
+    .await??;
+    let action = json!({"action":"click","target":"button","tab":tab,"_inspector":true});
+    tokio::select! {
+        shown=wait("!document.querySelector('#resume').disabled")=>shown?,
+        result=host.execute(action.clone())=>panic!("action did not pause: {result:?}"),
+    }
+    wait("document.querySelector('#resume').disabled").await?;
+    assert_eq!(host.page(Some(&tab))?.evaluate("n").await?, 0);
+    host.execute(action).await?;
+    wait("document.querySelector('#code').textContent.includes('getByTestId')").await?;
+    let close = async {
+        wait("!document.querySelector('#resume').disabled").await?;
+        ui.click(&Locator::css("#close")).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(6), async {
+        tokio::try_join!(
+            host.execute(json!({"action":"inspector-pause","tab":tab,"_inspector":true})),
+            close
+        )
+    })
+    .await??;
+    assert_eq!(host.page(Some(&tab))?.evaluate("n").await?, 1);
+    host.close().await
+}
+
 // A dedicated Chromium server must have no owner page to include in
 // its first guest's performance trace. Keep the browser process usable
 // after the last private context has been closed.

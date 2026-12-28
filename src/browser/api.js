@@ -578,7 +578,16 @@ function __browserAPI(host,delay=__chDelay) {
             ctx._debug=__chDebugger(send,delay,()=>options.timeout??timeout)
             const remote=()=>ctx._channelDebug??=__chChannelDebugger(wide,delay,()=>options.timeout??timeout)
             Object.defineProperty(ctx,"debugger",{enumerable:true,get:()=>channel?remote().api():ctx._debug.api()})
-            ctx.showRecorder=ctx._showRecorder=(options={})=>remote().show(options)
+            ctx.showRecorder=ctx._showRecorder=async (options={})=>{
+                if(channel)return remote().show(options)
+                await wide("show-recorder",{options})
+                ctx._panel=true
+            }
+            ctx.closeRecorder=async()=>{
+                if(channel)throw new Error("Close the inspector window on the browser host")
+                await wide("close-recorder")
+                ctx._panel=false
+            }
             ctx.credentials={
                 async install(){await wide("credentials-install",{})},
                 create:(rpId,options={})=>wide("credentials-create",{rpId,options}),
@@ -688,6 +697,8 @@ function __browserAPI(host,delay=__chDelay) {
                     return perform(action==="pause"?"inspector-pause":action,params)
                 }
                 const debug=ctx._debug
+                if(ctx._panel && !internal && !debug.active(action))
+                    return perform(action==="pause"?"inspector-pause":action,{...params,_inspector:true,_cooperative:true,_callbacks:true})
                 if(!internal && debug.active(action))
                     return debug.invoke(action,params,state,raw,p=>perform(action,p))
                 return perform(action,params)

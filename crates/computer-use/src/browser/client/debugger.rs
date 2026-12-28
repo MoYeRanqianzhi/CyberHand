@@ -76,7 +76,8 @@ impl PlaywrightBrowser {
         if action == "show-recorder" {
             // An interpreted script may configure the UI. Files, process
             // options and signal handlers on the peer remain host-only.
-            let options = &p["options"];
+            let empty = json!({});
+            let options = p.get("options").unwrap_or(&empty);
             ensure!(
                 options
                     .as_object()
