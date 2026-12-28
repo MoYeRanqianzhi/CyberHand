@@ -474,7 +474,7 @@ Windows 使用 [私有桌面测试](../tests/harness_commands.py)，需要 Pytho
 python -B tests/harness_commands.py target/release/cyberhand-harness.exe --cold 20 --samples 40 --idle 5 --expect-reuse
 ```
 
-X11 使用常驻 CLI 输入。`--cold-commands` 单独测试新进程，每次使用空的图形缓存目录，首次打开菜单时检查它已映射。普通模式还会验证编辑器焦点、筛选后在同一点单击，以及任务结束后需要再次确认。Wayland 使用 [内嵌菜单测试](../tests/harness_wayland.py)，环境要求同 [Wayland 测试](../tests/wayland.py)。它通过截图检查选中行、过滤、退格、确认和关闭，并在指定 `--idle` 时分别测量各状态的进程开销。
+X11 使用常驻 CLI 输入。`--cold-commands` 单独测试新进程，每次使用空的图形缓存目录，首次打开菜单时检查它已映射。普通模式单列第一个完整筛选周期，再按 `--samples` 统计后续周期的延迟与 CPU 时间。脚本还会验证编辑器焦点、筛选后在同一点单击，以及任务结束后需要再次确认。Wayland 使用 [内嵌菜单测试](../tests/harness_wayland.py)，环境要求同 [Wayland 测试](../tests/wayland.py)。它通过截图检查选中行、过滤、退格、确认和关闭，并在指定 `--idle` 时分别测量各状态的进程开销。
 
 两套 Linux 测试都可以加 `--navigation 6`，在不滚动列表的情况下用上下键交替切换前两项。按每秒 30 和 60 键各运行 6 秒，记录实际耗时和 Harness 进程的 CPU 时间、常驻内存，再用截图检查高亮能否恢复原样。脚本统计已发送的按键数。处理较慢时多个按键可能合并到一帧。
 

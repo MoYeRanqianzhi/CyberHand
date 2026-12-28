@@ -1284,11 +1284,10 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         # Measure the real CLI, input guards and X server replies together.
         # Each edit changes the row count in this fixed local catalog. Do
         # not use an elapsed sleep as evidence that a query was handled.
-        opened, filtered = [], []
-        changed = 0
         editor = desk.foreground()
-        before = resources(proc.pid)
-        for _ in range(samples):
+
+        def filter_cycle():
+            changed, edits = 0, []
             for token, height in [("/", 432), ("n", 330), ("e", 160), ("w", 92),
                                   ("backspace", 160), ("w", 92)]:
                 start = time.perf_counter_ns()
@@ -1298,18 +1297,33 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
                 ms = (time.perf_counter_ns() - start) / 1e6
                 if token == "/":
                     original_picker = hwnd
-                    opened.append(ms)
+                    open_ms = ms
                 else:
                     changed += hwnd != original_picker
-                    filtered.append(ms)
+                    edits.append(ms)
                 assert desk.foreground() == editor
                 time.sleep(.06)
             gesture("press", "esc")
             until(lambda: not desk.commands(proc.pid, 92), "Esc left /new visible")
+            if expect_reuse:
+                assert not changed, "filtering recreated the picker"
+            return open_ms, edits, changed
+
+        # Keep the first draw and the first five edits out of both
+        # repeated-call distributions and their CPU interval. A driver
+        # can compile another shader variant on first use in this process.
+        first_slash, first_edits, _ = filter_cycle()
+        opened, filtered, changed = [], [], 0
+        before = resources(proc.pid)
+        for _ in range(samples):
+            ms, edits, changes = filter_cycle()
+            opened.append(ms)
+            filtered.extend(edits)
+            changed += changes
         assert pin() == first and focused()
         log(command_edits=len(filtered), changed_window=changed,
-            first_slash_ms=round(opened[0], 3),
-            first_five_filter_ms=[round(t, 3) for t in filtered[:5]],
+            first_slash_ms=round(first_slash, 3),
+            first_five_filter_ms=[round(t, 3) for t in first_edits],
             open_p50_ms=round(statistics.median(opened), 3),
             open_p95_ms=round(sorted(opened)[math.ceil(.95 * len(opened)) - 1], 3),
             open_max_ms=round(max(opened), 3),
@@ -1317,8 +1331,6 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
             filter_p95_ms=round(sorted(filtered)[math.ceil(.95 * len(filtered)) - 1], 3),
             filter_max_ms=round(max(filtered), 3),
             start=before, end=resources(proc.pid))
-        if expect_reuse:
-            assert not changed, "filtering recreated the picker"
         if navigation:
             gesture("press", "/")
             current = until(lambda: desk.commands(proc.pid, 432), "missing navigation picker")
