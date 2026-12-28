@@ -40,6 +40,9 @@ pub(crate) const HELP: &str = r##"Examples
   ch browser --raw eval "document.title"
   ch browser call '{"action":"snapshot","interactive":true}'
 
+Setup        install [--skills[=agents|claude]] [--global]
+             install-browser [chromium|firefox|webkit]... [--list|--dry-run] [--force]
+             [--only-shell|--no-shell] [--with-deps] [--archive=FILE.zip] [--sha256=HEX]
 Session      open [URL]  attach [TITLE]  connect [ENDPOINT]  list [--all]  info  get-config  close
              detach [--close-tabs]  close-all  kill-all [--dry-run]  delete-data [--dry-run]
 Server       launch-server [--port=0]  server-status  server-close  server-kill
@@ -415,6 +418,11 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "closeTabsOnDisconnect"
                     | "closeTabs"
                     | "dryRun"
+                    | "global"
+                    | "withDeps"
+                    | "onlyShell"
+                    | "noShell"
+                    | "list"
                     | "resumeSession"
                     | "mobile"
                     | "all"
@@ -470,11 +478,14 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 p["regex"] = json!(true);
                 continue;
             }
-            let value = if action == "video-show-actions"
+            let value = if action == "install" && key == "skills" {
+                json!(v.unwrap_or("agents"))
+            } else if action == "video-show-actions"
                 && matches!(
                     key,
                     "position" | "cursor" | "highlightStyle" | "titleStyle" | "pointStyle"
-                ) {
+                )
+            {
                 let raw = v
                     .or_else(|| args.next().map(String::as_str))
                     .context("expected annotation option")?;
@@ -543,6 +554,14 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 );
                 p[key] = value;
             }
+        } else if action == "install-browser" {
+            if p.get("browsers").is_none() {
+                p["browsers"] = json!([])
+            }
+            p["browsers"]
+                .as_array_mut()
+                .context("expected browser names")?
+                .push(json!(word));
         } else if action == "upload" {
             files.push(json!(word));
         } else {
@@ -1040,6 +1059,25 @@ impl Args {
             println!("{HELP}");
             return Ok(Value::Null);
         }
+        if matches!(action.as_str(), "install" | "install-browser") {
+            // A misspelled preview flag must never become a real install.
+            for (key, value) in p.as_object().unwrap() {
+                let allowed = match key.as_str() {
+                    "action" | "session" | "raw" | "help" => true,
+                    "skills" | "global" => action == "install",
+                    "withDeps" | "list" | "dryRun" | "force" | "onlyShell" | "noShell"
+                    | "browsers" | "archive" | "sha256" => action == "install-browser",
+                    _ => false,
+                };
+                ensure!(allowed, "unexpected option {key} for {action}");
+                if matches!(
+                    key.as_str(),
+                    "withDeps" | "list" | "dryRun" | "force" | "onlyShell" | "noShell" | "global"
+                ) {
+                    ensure!(value.is_boolean(), "{key} requires true or false");
+                }
+            }
+        }
         // Reject misspelled scopes and dry-run options before touching
         // a live process or a directory. These verbs are local CLI only.
         if matches!(action.as_str(), "kill-all" | "delete-data") {
@@ -1099,7 +1137,11 @@ impl Args {
         let base64 = p["base64"] == true;
         let raw = self.raw || p["raw"] == true;
         ensure!(!raw || !self.json, "choose --raw or --json");
-        let mut out = if action == "delete-data" {
+        let mut out = if action == "install" {
+            super::install::workspace(&p)?
+        } else if action == "install-browser" {
+            Box::pin(super::install::browsers(&home, &p)).await?
+        } else if action == "delete-data" {
             super::profile::delete_data(&home, &owner, p)?
         } else if action == "devices" {
             super::profile::device_info(&p)?

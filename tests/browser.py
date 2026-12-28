@@ -5907,6 +5907,30 @@ def check_clients(cli,root,origin,config):
         print("Official Playwright server and isolated CyberHand scripts passed.")
 
 
+def check_browser_packages(cli, root):
+    """Planning and initializing guides must work without a driver or downloads."""
+    import zipfile
+    cli("install","--skills")
+    cli("install","--skills=claude")
+    for name in [".agents", ".claude"]:
+        assert (root/name/"skills"/"cyberhand-cli"/"SKILL.md").is_file()
+    assert (root/".playwright-cli"/".gitignore").read_text().strip() == "*"
+    assert cli("install-browser","--list")["result"]["channels"].keys() >= {"chromium","firefox","webkit"}
+    plan=cli("install-browser","chromium","--only-shell","--dry-run")["result"]
+    assert [item["browser"] for item in plan["packages"]] == ["chromium-headless-shell"]
+    cli("install-browser","--only-shell","--no-shell","--dry-run",fail=True)
+    cli("install-browser","chromium","--dryrun",fail=True)
+    package=root/"unsafe.zip"
+    with zipfile.ZipFile(package,"w") as z:
+        z.writestr("../outside","fail")
+    failed=cli("install-browser","chromium","--archive="+str(package),fail=True)
+    assert "archive member" in failed["error"],failed
+    assert not (root/"home"/"browser"/"targets"/"chromium"/"outside").exists()
+    assert not (root/"home"/"browser"/"targets"/"chromium"/"current").exists()
+    cli("install-browser","chromium","--archive="+str(package),"--sha256="+"0"*64,fail=True)
+    print("Browser installation preview, skills and invalid archive checks passed.")
+
+
 def check_owned_cleanup(cli, root):
     """Neither a remote connection nor another owner's profile belongs to cleanup."""
     def saved(*args, **kwargs):
@@ -6156,6 +6180,7 @@ def check(folder, binary, server, engine=None):
             if engine=="firefox":
                 check_origin_storage(cli, a["tab"], engine)
             return
+        check_browser_packages(cli,root)
         check_owned_cleanup(cli,root)
         check_direct_options(cli,start,root)
         check_servers(cli,root,origin,config)

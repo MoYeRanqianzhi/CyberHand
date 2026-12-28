@@ -21,6 +21,7 @@ pub(crate) mod command;
 mod connection;
 mod debug;
 pub(crate) mod host;
+mod install;
 pub(crate) mod ipc;
 pub(crate) mod mcp;
 mod profile;

@@ -18,9 +18,27 @@ ch browser close
 
 默认输出包含会话和实例信息的 JSON。用 `ch browser --raw eval "document.title"` 只输出命令结果。`find Save --max-results=3` 最多选三个命中项，并保留附近的节点和上级结构。需要限制包括上下文在内的总行数时另加 `--limit=N`。快照、查找和求值可以用 `--filename="<auto>"` 将结果写入临时文件，回执包含路径、字节数和内容类型。组合键既能传 JSON 数组，也能重复指定，如 `click button --modifiers=Shift --modifiers=Alt`。
 
+## 准备浏览器和技能
+
+已有浏览器时直接启动即可。以下管理命令只在本地 CLI 提供。查看安装情况和安装计划都不会下载文件。
+
+```sh
+ch browser install-browser --list
+ch browser install-browser chromium --dry-run
+ch browser install-browser chromium --no-shell
+ch browser install-browser firefox --archive=firefox.zip
+ch browser install --skills
+```
+
+`install-browser` 显式安装目标应用，省略名称时选择 Chromium、Firefox 和 WebKit。Chromium 默认包含完整浏览器和仅无头模式的 shell，可传 `--only-shell` 或 `--no-shell`。启动有界面窗口需要完整浏览器。可复用已有的 Playwright 缓存。`--force` 创建独立的新版本并切换后续启动，保留原版本供运行中的浏览器使用。安装位置在配置目录的 `browser/targets` 下。
+
+使用可信来源的本地 ZIP 时指定一个目标和 `--archive`。可加 `--sha256=摘要` 核对单个压缩包。没有本地包时，安装命令从 Playwright 官方分发站获取指定版本的目标浏览器。普通启动和脚本不会触发下载。Debian 12、13 和 Ubuntu 22.04、24.04、26.04 可用 `--with-deps --dry-run` 查看系统包清单。去掉 `--dry-run` 会调用系统的 APT 安装这些包，需已有相应权限。Windows 不更改系统组件。
+
+`install` 初始化当前工作目录，`--skills` 另将内置的 `cyberhand-cli` 指南安装到 `.agents/skills`。可用 `--skills=claude` 改用 `.claude/skills`，加 `--global` 时只在用户主目录安装技能。已有的自定义技能不会被覆盖。
+
 ## Firefox 与 WebKit
 
-`--browser=firefox` 和 `--browser=webkit` 使用目标浏览器的原生检查器。可指定 `--executable` 绝对路径，也可复用本机已有的 Playwright 浏览器缓存。自动查找按 `PLAYWRIGHT_BROWSERS_PATH` 或系统默认缓存位置选择已安装的最高修订号。普通 Firefox 和 Safari 不提供这里使用的协议。CyberHand 不会下载浏览器。
+`--browser=firefox` 和 `--browser=webkit` 使用目标浏览器的原生检查器。可指定 `--executable` 绝对路径，也可复用本机已有的 Playwright 浏览器缓存。自动查找按 `PLAYWRIGHT_BROWSERS_PATH` 或系统默认缓存位置选择已安装的最高修订号。普通 Firefox 和 Safari 不提供这里使用的协议。自动查找不会下载浏览器。
 
 ```sh
 ch browser -s fox open --browser=firefox "data:text/html,<button>Apply</button>"

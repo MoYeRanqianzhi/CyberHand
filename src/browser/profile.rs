@@ -344,7 +344,8 @@ impl Profile {
                 None => browser.executable()?,
             };
             ensure!(
-                path.as_str() == expected.to_str() && expected.to_str().is_some(),
+                path.as_str()
+                    .is_some_and(|path| Path::new(path) == expected),
                 "executablePath requires explicit host configuration"
             );
             executable = Some(expected);

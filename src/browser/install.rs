@@ -1,0 +1,488 @@
+//! Explicit browser provisioning belongs to the local CLI. Neither the
+//! interpreter nor browser startup can request an installation. Packages
+//! contain the target application only, never a driver or a media tool.
+use super::Engine;
+use anyhow::{Context, Result, bail, ensure};
+use cyberhand_computer_use::browser::BrowserPackage as Package;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{self, Read, Seek, Write},
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
+
+/// Prepare a project without loading executable configuration from it.
+/// Keep private browser output ignored even when the workspace is moved
+/// into a Git checkout later. Leave existing project ignore rules alone.
+pub(super) fn workspace(p: &Value) -> Result<Value> {
+    use crate::install::{Command, Component as SkillKind, Skill};
+    let global = p["global"] == true;
+    ensure!(
+        !global || p.get("skills").is_some(),
+        "--global requires --skills"
+    );
+    let root = if global {
+        std::env::home_dir().context("missing home directory")?
+    } else {
+        std::env::current_dir()?
+    };
+    let skills = match p.get("skills") {
+        None => None,
+        Some(value) => Some(match value.as_str() {
+            Some("agents") => ".agents",
+            Some("claude") => ".claude",
+            _ => bail!("use --skills or --skills=claude"),
+        }),
+    };
+    let mut result = json!({"root":root,"global":global});
+    if !global {
+        let work = root.join(".playwright");
+        fs::create_dir_all(&work)?;
+        let output = root.join(".playwright-cli");
+        fs::create_dir_all(&output)?;
+        ensure!(
+            output.canonicalize()? == root.canonicalize()?.join(".playwright-cli"),
+            "expected local output directory"
+        );
+        match File::create_new(output.join(".gitignore")) {
+            Ok(mut file) => file.write_all(b"*\n")?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+        result["workspace"] = json!(work);
+    }
+    if let Some(dir) = skills {
+        let base = root.canonicalize()?;
+        for path in [PathBuf::from(dir), Path::new(dir).join("skills")] {
+            if let Ok(meta) = root.join(&path).symlink_metadata() {
+                ensure!(
+                    meta.is_dir() && root.join(&path).canonicalize()? == base.join(&path),
+                    "unexpected skill directory link"
+                );
+            }
+        }
+        let install = Command::Skill(Skill::Install {
+            component: SkillKind::Cli,
+            dir: Some(root.join(dir).join("skills")),
+        })
+        .run()?;
+        result["skills"] = install["skills"].clone();
+    }
+    Ok(json!({"result":result}))
+}
+
+#[cfg(target_os = "linux")]
+fn distribution() -> Result<String> {
+    let release = fs::read_to_string("/etc/os-release")?;
+    let property = |key: &str| {
+        release
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap_or("")
+            .trim_matches('"')
+    };
+    let distro = property("ID=");
+    let version = property("VERSION_ID=");
+    ensure!(
+        matches!(
+            (distro, version),
+            ("ubuntu", "22.04" | "24.04" | "26.04") | ("debian", "12" | "13")
+        ),
+        "no matching browser package for this distribution. Use --archive"
+    );
+    Ok(format!("{distro}-{version}"))
+}
+
+/// Only an explicit --with-deps invocation may ask the native OS package
+/// manager for the target applications' system libraries. Never run a
+/// shell or request elevation. Host names, paths and user strings cannot
+/// enter the fixed set of package-manager arguments.
+#[cfg(target_os = "linux")]
+fn system_packages(packages: &[Package], dry: bool) -> Result<Vec<String>> {
+    let platform = distribution()?;
+    let distro = platform.as_str();
+    let t64 = !matches!(distro, "ubuntu-22.04" | "debian-12");
+    let mut deps = std::collections::BTreeSet::new();
+    let mut add = |names: &str| {
+        for name in names.split_ascii_whitespace() {
+            deps.insert(name.replace('*', if t64 { "t64" } else { "" }));
+        }
+    };
+    add(
+        "fonts-noto-color-emoji fonts-liberation fonts-wqy-zenhei libfontconfig1 libfreetype6 libglib2.0-0* libcairo2 libdbus-1-3 libatk1.0-0* libpango-1.0-0 libx11-6 libxcomposite1 libxdamage1",
+    );
+    for package in packages {
+        match package {
+            Package::Chromium | Package::ChromiumHeadlessShell => add(
+                "libasound2* libatk-bridge2.0-0* libatspi2.0-0* libcups2* libdrm2 libgbm1 libnspr4 libnss3 libxcb1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 libwayland-client0",
+            ),
+            Package::Firefox => {
+                add("libgtk-3-0* libasound2* libx11-xcb1 libxcb-shm0 libxtst6 libdbus-glib-1-2");
+                add(match distro {
+                    "ubuntu-22.04" => "libavcodec58",
+                    "ubuntu-24.04" => "libavcodec60",
+                    "ubuntu-26.04" => "libavcodec62",
+                    "debian-12" => "libavcodec59",
+                    _ => "libavcodec61",
+                });
+            }
+            Package::WebKit => {
+                add(
+                    "libgtk-4-1 libatk-bridge2.0-0* libevent-2.1-7* libpng16-16* libegl1 libgles2 libgbm1 libglx0 libatomic1 libharfbuzz-icu0 libhyphen0 libmanette-0.2-0 libenchant-2-2 libnotify4 libsecret-1-0 libwebpdemux2 libwoff1 libxslt1.1 libsoup-3.0-0 libopenjp2-7 libproxy1v5 libopengl0 libgstreamer-gl1.0-0 gstreamer1.0-libav gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad",
+                );
+                add(match distro {
+                    "ubuntu-22.04" => "libjpeg-turbo8 libavif13 libicu70 libxml2 libx264-163",
+                    "ubuntu-24.04" => {
+                        "libjpeg-turbo8 libavif16 libicu74 libxml2 libflite1 libvpx9 libx264-164"
+                    }
+                    "ubuntu-26.04" => {
+                        "libjpeg-turbo8 libavif16 libicu78 libxml2-16 libflite1 libvpx12 libx264-165"
+                    }
+                    "debian-12" => "libjpeg62-turbo libavif15 libicu72 libxml2",
+                    _ => "libjpeg62-turbo libavif16 libicu76 libxml2",
+                });
+            }
+        }
+    }
+    if !dry {
+        let status = std::process::Command::new("/usr/bin/apt-get")
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("DEBIAN_FRONTEND", "noninteractive")
+            .args(["install", "--no-remove", "--no-install-recommends", "-y"])
+            .args(&deps)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(
+                std::os::fd::AsFd::as_fd(&io::stderr()).try_clone_to_owned()?,
+            ))
+            .status()
+            .context("installing target browser system packages")?;
+        ensure!(
+            status.success(),
+            "system package installation failed ({status})"
+        );
+    }
+    Ok(deps.into_iter().collect())
+}
+
+// Target browser builds selected for CDP, Juggler and WebKit.
+// Keep the package revision explicit so previews are stable and offline.
+fn url(package: Package) -> Result<String> {
+    let cdn = "https://cdn.playwright.dev/builds";
+    let arm = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+    ensure!(
+        cfg!(any(target_arch = "x86_64", target_arch = "aarch64")),
+        "supply a browser archive for this architecture"
+    );
+    if matches!(package, Package::Chromium | Package::ChromiumHeadlessShell) {
+        let platform = if cfg!(windows) {
+            "win64"
+        } else if arm {
+            "linux-arm64"
+        } else {
+            "linux64"
+        };
+        let app = if package == Package::Chromium {
+            "chrome"
+        } else {
+            "chrome-headless-shell"
+        };
+        return Ok(format!(
+            "{cdn}/cft/161.0.8219.4/{platform}/{app}-{platform}.zip"
+        ));
+    }
+    #[cfg(windows)]
+    let platform = "win64";
+    #[cfg(target_os = "linux")]
+    let platform = format!("{}{}", distribution()?, if arm { "-arm64" } else { "" });
+    let revision = if package == Package::Firefox {
+        1589
+    } else {
+        2417
+    };
+    let name = package.name();
+    Ok(format!("{cdn}/{name}/{revision}/{name}-{platform}.zip"))
+}
+
+const MAX_ARCHIVE: u64 = 1024 * 1024 * 1024;
+const MAX_EXPANDED: u64 = 3 * MAX_ARCHIVE;
+
+// Use one temporary file, even for a local archive. This pins the bytes
+// checked by the digest and bounds memory independently of browser size.
+async fn acquire(source: &str, local: bool, expected: Option<&str>) -> Result<(File, String)> {
+    let mut dest = tempfile::tempfile()?;
+    let mut size = 0u64;
+    let mut digest = Sha256::new();
+    let mut append = |data: &[u8]| -> Result<()> {
+        size += data.len() as u64;
+        ensure!(size <= MAX_ARCHIVE, "browser package exceeds 1 GiB");
+        digest.update(data);
+        dest.write_all(data)?;
+        Ok(())
+    };
+    if local {
+        let mut file = File::open(source)?;
+        ensure!(file.metadata()?.is_file(), "expected a browser ZIP file");
+        let mut buffer = vec![0u8; 256 * 1024];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            append(&buffer[..count])?;
+        }
+    } else {
+        // Only this explicit install verb makes a request. TLS is also
+        // mandatory after CDN redirects. No private browser headers,
+        // cookies, profiles or custom launch flags enter this client.
+        let mut response = reqwest::Client::builder()
+            .https_only(true)
+            .timeout(Duration::from_secs(900))
+            .connect_timeout(Duration::from_secs(25))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()?
+            .get(source)
+            .send()
+            .await?
+            .error_for_status()?;
+        ensure!(
+            response.status() == reqwest::StatusCode::OK
+                && response.content_length().is_none_or(|n| n <= MAX_ARCHIVE),
+            "expected a complete browser archive up to 1 GiB"
+        );
+        while let Some(chunk) = response.chunk().await? {
+            append(&chunk)?
+        }
+    }
+    let hash = format!("{:x}", digest.finalize());
+    ensure!(
+        expected.is_none_or(|value| value.eq_ignore_ascii_case(&hash)),
+        "browser package SHA-256 mismatch"
+    );
+    dest.rewind()?;
+    Ok((dest, hash))
+}
+
+/// Extract only into a new private directory. No archive entry can supply
+/// a root, drive, stream, upward traversal or a link followed by a writer.
+fn extract(file: File, root: &Path) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(file)?;
+    ensure!(zip.len() <= 32_768, "too many browser archive members");
+    let mut remaining = MAX_EXPANDED;
+    #[cfg(unix)]
+    let mut links = Vec::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let name = entry
+            .enclosed_name()
+            .context("unsafe browser archive member")?;
+        ensure!(
+            !name.as_os_str().is_empty()
+                && !entry.name()?.contains(['\\', ':', '\0'])
+                && name.components().all(|v| matches!(v, Component::Normal(_)))
+                && !entry.encrypted(),
+            "invalid browser archive member"
+        );
+        let path = root.join(&name);
+        if entry.is_dir() {
+            fs::create_dir_all(&path)?;
+            continue;
+        }
+        let length = entry.size();
+        remaining = remaining
+            .checked_sub(length)
+            .context("expanded browser package exceeds 3 GiB")?;
+        fs::create_dir_all(path.parent().unwrap())?;
+        #[cfg(unix)]
+        if entry.is_symlink() {
+            // WebKit packages contain relative links to shared objects.
+            // Resolve them after all regular files have been written.
+            let mut target = String::new();
+            ensure!(
+                entry.take(4097).read_to_string(&mut target)? <= 4096,
+                "browser archive link too long"
+            );
+            ensure!(
+                Path::new(&target).is_relative(),
+                "absolute browser archive link"
+            );
+            links.push((path, target));
+            continue;
+        }
+        ensure!(
+            entry.is_file() && !entry.is_symlink(),
+            "unsupported browser archive member"
+        );
+        let mut dest = File::create_new(&path)?;
+        ensure!(
+            io::copy(&mut (&mut entry).take(length + 1), &mut dest)? == length,
+            "browser package length mismatch"
+        );
+        #[cfg(unix)]
+        if entry.unix_mode().is_some_and(|m| m & 0o111 != 0) {
+            use std::os::unix::fs::PermissionsExt;
+            dest.set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let canonical = root.canonicalize()?;
+        for (path, target) in links {
+            // Link targets must already resolve inside the same package.
+            ensure!(
+                path.parent()
+                    .unwrap()
+                    .join(&target)
+                    .canonicalize()?
+                    .starts_with(&canonical),
+                "external browser archive link"
+            );
+            std::os::unix::fs::symlink(target, path)?;
+        }
+    }
+    Ok(())
+}
+
+// New generations have fresh paths. A --force install can update the
+// selector atomically without replacing files of a running browser.
+fn activate(home: &Path, package: Package, input: File) -> Result<PathBuf> {
+    let dir = home.join("browser/targets").join(package.name());
+    fs::create_dir_all(&dir)?;
+    ensure!(
+        dir.canonicalize()?
+            == home
+                .canonicalize()?
+                .join("browser/targets")
+                .join(package.name()),
+        "unexpected browser package directory"
+    );
+    let stage = tempfile::tempdir_in(&dir)?;
+    extract(input, stage.path())?;
+    let relative = package.relative_executable(false).unwrap();
+    let binary = stage.path().join(relative);
+    ensure!(
+        binary
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0),
+        "browser archive missing {relative}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+    }
+    let version = uuid::Uuid::new_v4().simple().to_string();
+    let dest = dir.join(&version);
+    let mut selector = tempfile::NamedTempFile::new_in(&dir)?;
+    selector.write_all(version.as_bytes())?;
+    selector.flush()?;
+    fs::rename(stage.path(), &dest)?;
+    selector.persist(dir.join("current"))?;
+    Ok(std::path::absolute(dest.join(relative))?)
+}
+
+fn packages(p: &Value) -> Result<Vec<Package>> {
+    let only = p["onlyShell"] == true;
+    let full = p["noShell"] == true;
+    ensure!(!(only && full), "choose --only-shell or --no-shell");
+    let mut requested = Vec::new();
+    if let Some(items) = p.get("browsers") {
+        requested = serde_json::from_value::<Vec<Package>>(items.clone())?;
+    }
+    if requested.is_empty() {
+        requested = vec![Package::Chromium, Package::Firefox, Package::WebKit];
+    }
+    let mut result = Vec::new();
+    for item in requested {
+        if item == Package::Chromium {
+            if !only {
+                result.push(item)
+            }
+            if !full && (only || p.get("archive").is_none()) {
+                result.push(Package::ChromiumHeadlessShell)
+            }
+        } else {
+            ensure!(
+                !full || item != Package::ChromiumHeadlessShell,
+                "headless shell conflicts with --no-shell"
+            );
+            result.push(item)
+        }
+    }
+    result.sort_by_key(|item| item.name());
+    result.dedup();
+    ensure!(
+        result.len() == 1 || (p.get("archive").is_none() && p.get("sha256").is_none()),
+        "select one browser for --archive or --sha256. Use --no-shell for a Chromium download"
+    );
+    Ok(result)
+}
+
+pub(super) async fn browsers(home: &Path, p: &Value) -> Result<Value> {
+    let list = p["list"] == true;
+    let dry = p["dryRun"] == true;
+    let local = p
+        .get("archive")
+        .map(|v| v.as_str().context("expected --archive file"))
+        .transpose()?;
+    let expected = p
+        .get("sha256")
+        .map(|v| {
+            v.as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .context("expected a SHA-256 hex digest")
+        })
+        .transpose()?;
+    let packages = packages(p)?;
+    ensure!(
+        !list || (!dry && local.is_none() && p["force"] != true && p["withDeps"] != true),
+        "use --list by itself or with browser names"
+    );
+    #[cfg(target_os = "linux")]
+    let deps = if p["withDeps"] == true {
+        system_packages(&packages, dry)?
+    } else {
+        Vec::new()
+    };
+    #[cfg(windows)]
+    let deps: Vec<String> = Vec::new();
+    let mut rows = Vec::new();
+    for package in packages {
+        let installed = package.installed(home, false);
+        let cached = package.cached(false);
+        let mut row = json!({"browser":package,"installed":installed,"playwrightCache":cached});
+        if !list {
+            let source = match local {
+                Some(path) => std::path::absolute(path)?
+                    .to_str()
+                    .context("expected UTF-8 archive path")?
+                    .to_owned(),
+                None => url(package)?,
+            };
+            let reuse = local.is_none()
+                && expected.is_none()
+                && p["force"] != true
+                && (installed.is_some() || cached.is_some());
+            row["source"] = json!(source);
+            row["reused"] = json!(reuse);
+            if !dry && !reuse {
+                let (file, hash) = acquire(&source, local.is_some(), expected).await?;
+                let path = activate(home, package, file)?;
+                row["installed"] = json!(path);
+                row["sha256"] = json!(hash);
+            }
+        }
+        rows.push(row);
+    }
+    let mut result = json!({"packages":rows,"dryRun":dry});
+    if p["withDeps"] == true {
+        result["systemPackages"] = json!(deps);
+    }
+    if list {
+        result["channels"] = json!({"chrome":Engine::Chrome.executable().ok(),"msedge":Engine::Msedge.executable().ok(),
+            "chromium":Engine::Chromium.executable().ok(),"firefox":Engine::Firefox.executable().ok(),"webkit":Engine::WebKit.executable().ok()});
+    }
+    Ok(json!({"result":result}))
+}

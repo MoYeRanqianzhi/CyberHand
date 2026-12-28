@@ -30,6 +30,121 @@ pub enum Engine {
     WebKit,
 }
 
+/// Browser applications available as independent archives. The headless
+/// shell speaks CDP but cannot display an approval window or a review.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrowserPackage {
+    Chromium,
+    ChromiumHeadlessShell,
+    Firefox,
+    #[serde(rename = "webkit")]
+    WebKit,
+}
+
+impl BrowserPackage {
+    /// Stable name for package directories and the installation receipt.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Chromium => "chromium",
+            Self::ChromiumHeadlessShell => "chromium-headless-shell",
+            Self::Firefox => "firefox",
+            Self::WebKit => "webkit",
+        }
+    }
+
+    /// Each platform supplies a real browser executable. In particular
+    /// WebKit's shell script is not required to start MiniBrowser.
+    pub fn relative_executable(self, headed: bool) -> Option<&'static str> {
+        match self {
+            Self::ChromiumHeadlessShell if headed => None,
+            #[cfg(windows)]
+            Self::Chromium => Some("chrome-win64/chrome.exe"),
+            #[cfg(windows)]
+            Self::ChromiumHeadlessShell => {
+                Some("chrome-headless-shell-win64/chrome-headless-shell.exe")
+            }
+            #[cfg(windows)]
+            Self::Firefox => Some("firefox/firefox.exe"),
+            #[cfg(windows)]
+            Self::WebKit => Some("Playwright.exe"),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Self::Chromium => Some("chrome-linux-arm64/chrome"),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Self::ChromiumHeadlessShell => {
+                Some("chrome-headless-shell-linux-arm64/chrome-headless-shell")
+            }
+            #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+            Self::Chromium => Some("chrome-linux64/chrome"),
+            #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+            Self::ChromiumHeadlessShell => {
+                Some("chrome-headless-shell-linux64/chrome-headless-shell")
+            }
+            #[cfg(target_os = "linux")]
+            Self::Firefox => Some("firefox/firefox"),
+            #[cfg(target_os = "linux")]
+            Self::WebKit => Some(if headed {
+                "minibrowser-gtk/bin/MiniBrowser"
+            } else {
+                "minibrowser-wpe/bin/MiniBrowser"
+            }),
+        }
+    }
+
+    /// Locate an explicitly provisioned version. The selection file can
+    /// only name one immutable generation directly below this package.
+    pub fn installed(self, home: &Path, headed: bool) -> Option<PathBuf> {
+        let dir = home.join("browser/targets").join(self.name());
+        let mut current = [0; 32];
+        std::io::Read::read_exact(&mut File::open(dir.join("current")).ok()?, &mut current).ok()?;
+        if !current.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let path = dir
+            .join(std::str::from_utf8(&current).ok()?)
+            .join(self.relative_executable(headed)?);
+        let path = std::path::absolute(path).ok()?;
+        path.is_file().then_some(path)
+    }
+
+    /// Locate the highest revision in the user's existing Playwright
+    /// browser cache. Browsers installed elsewhere are never modified.
+    pub fn cached(self, headed: bool) -> Option<PathBuf> {
+        let relative = self.relative_executable(headed)?;
+        #[cfg(windows)]
+        let cache = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(target_os = "linux")]
+        let cache = env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+        let root = env::var_os("PLAYWRIGHT_BROWSERS_PATH")
+            .map(PathBuf::from)
+            .or_else(|| cache.map(|p| p.join("ms-playwright")))?;
+        if !root.is_absolute() {
+            return None;
+        }
+        let prefix = match self {
+            Self::ChromiumHeadlessShell => "chromium_headless_shell",
+            _ => self.name(),
+        };
+        fs::read_dir(root)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let (browser, revision) = name.to_str()?.rsplit_once('-')?;
+                if browser != prefix && browser != self.name() {
+                    return None;
+                }
+                let path = entry.path().join(relative);
+                path.is_file()
+                    .then_some((revision.parse::<u32>().ok()?, path))
+            })
+            .max_by_key(|(n, _)| *n)
+            .map(|(_, path)| path)
+    }
+}
+
 impl Engine {
     /// Browser engine family used for protocol capabilities and traces.
     pub fn family(self) -> &'static str {
@@ -43,58 +158,21 @@ impl Engine {
         matches!(self, Self::Firefox | Self::WebKit)
     }
 
-    // Use only an existing, versioned browser installation. Stock Firefox
-    // and arbitrary copies of Safari do not expose these inspector pipes.
     fn cached_executable(self, headed: bool) -> Option<PathBuf> {
-        #[cfg(windows)]
-        let _ = headed;
-        #[cfg(windows)]
-        let (cache, firefox, webkit) = (
-            env::var_os("LOCALAPPDATA").map(PathBuf::from),
-            "firefox/firefox.exe",
-            "Playwright.exe",
-        );
-        #[cfg(target_os = "linux")]
-        let (cache, firefox, webkit) = (
-            env::var_os("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))),
-            "firefox/firefox",
-            if headed {
-                "minibrowser-gtk/bin/MiniBrowser"
-            } else {
-                "minibrowser-wpe/bin/MiniBrowser"
-            },
-        );
-        let (prefix, relative) = match self {
-            Self::Firefox => ("firefox-", firefox),
-            Self::WebKit => ("webkit-", webkit),
-            #[cfg(windows)]
-            Self::Chromium => ("chromium-", "chrome-win64/chrome.exe"),
-            #[cfg(target_os = "linux")]
-            Self::Chromium => ("chromium-", "chrome-linux64/chrome"),
+        use BrowserPackage as Package;
+        let packages: &[Package] = match self {
+            Self::Firefox => &[Package::Firefox],
+            Self::WebKit => &[Package::WebKit],
+            Self::Chromium if !headed => &[Package::Chromium, Package::ChromiumHeadlessShell],
+            Self::Chromium => &[Package::Chromium],
             _ => return None,
         };
-        let root = env::var_os("PLAYWRIGHT_BROWSERS_PATH")
+        let home = env::var_os("CYBERHAND_HOME")
             .map(PathBuf::from)
-            .or_else(|| cache.map(|p| p.join("ms-playwright")));
-        root.filter(|root| root.is_absolute()).and_then(|root| {
-            fs::read_dir(root)
-                .ok()?
-                .flatten()
-                .filter_map(|entry| {
-                    let revision = entry
-                        .file_name()
-                        .to_str()?
-                        .strip_prefix(prefix)?
-                        .parse::<u32>()
-                        .ok()?;
-                    let path = entry.path().join(relative);
-                    path.is_file().then_some((revision, path))
-                })
-                .max_by_key(|(n, _)| *n)
-                .map(|(_, path)| path)
-        })
+            .filter(|p| p.is_absolute())
+            .or_else(|| env::home_dir().map(|p| p.join(".cyberhand")));
+        home.and_then(|home| packages.iter().find_map(|p| p.installed(&home, headed)))
+            .or_else(|| packages.iter().find_map(|p| p.cached(headed)))
     }
 
     /// Locate an installed target even in a standalone process with no
@@ -103,7 +181,8 @@ impl Engine {
         self.executable_for(false)
     }
 
-    fn executable_for(self, headed: bool) -> Result<PathBuf> {
+    /// Find a target compatible with the requested window mode.
+    pub fn executable_for(self, headed: bool) -> Result<PathBuf> {
         if let Some(path) = self.cached_executable(headed) {
             return Ok(path);
         }

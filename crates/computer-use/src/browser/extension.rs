@@ -181,7 +181,7 @@ impl Invitation {
         );
         let exe = match executable {
             Some(path) => path.to_owned(),
-            None => engine.executable()?,
+            None => engine.executable_for(true)?,
         };
         let mut cmd = launch::command(&exe)?;
         if let Some(dir) = data {
