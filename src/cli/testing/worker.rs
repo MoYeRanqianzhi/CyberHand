@@ -1,8 +1,8 @@
-//! A slot is stable across retries. A worker, its interpreter, browser
-//! pool and controller are retired together on any unexpected outcome.
+//! An immediate retry keeps its parallel slot. A failed worker, its
+//! interpreter, browser pool and controller are retired together.
 //! All futures run on the CLI thread, including cancellation cleanup.
 use super::{
-    config::{Options, number},
+    config::{Options, RetryStrategy, number},
     discover::{Case, Group},
     report::{Paths, Results},
 };
@@ -16,7 +16,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -31,6 +31,7 @@ struct Run<'a> {
     stream: super::reporter::Stream,
     base: PathBuf,
     next: Cell<usize>,
+    isolated: RefCell<Option<Host>>,
     failures: Cell<usize>,
     stop: Notify,
     global: Option<Instant>,
@@ -495,17 +496,17 @@ impl Worker<'_> {
             }
         }
     }
-    async fn execute(mut self) -> Result<Vec<Value>> {
-        let pool = Pool::default();
-        let owner = Controller::new("test", &uuid::Uuid::new_v4().to_string());
+    async fn execute(mut self, host: &Host) -> Result<Vec<Value>> {
+        let pool = &host.pool;
+        let owner = &host.owner;
         let ids = self.cases.iter().map(Case::id).collect::<Vec<_>>();
         let program = self.group.code.script(
             json!({"ids":ids,"reportSteps":self.run.stream.is_some(),"env":self.run.options.environment}),
             "",
         )?;
-        let result = Box::pin(self.drive(&pool, &owner, program)).await;
-        pool.release_all(&owner).await;
-        let closed = Box::pin(pool.close(&owner)).await;
+        let result = Box::pin(self.drive(pool, owner, program)).await;
+        pool.release_all(owner).await;
+        let closed = Box::pin(pool.close(owner)).await;
         if let Err(error) = result.and(closed) {
             // A deadline also interrupts a browser call or a non-yielding
             // script. A new interpreter handles any remaining tests.
@@ -586,74 +587,127 @@ fn describe(group: &Group, attempts: Vec<Vec<Value>>) -> Vec<Value> {
         .collect()
 }
 
-async fn execute(run: &Run<'_>, group: &Group, slot: usize) -> Result<Vec<Value>> {
-    let mut attempts = vec![vec![]; group.cases.len()];
+// Each queued retry covers exactly the failing case, or its complete
+// serial suite. Indices refer to the immutable, filtered file group so
+// a retry can never change the order or identity of the final report.
+#[derive(Clone, Copy)]
+struct Job {
+    group: usize,
+    start: usize,
+    end: usize,
+    retry: usize,
+}
+
+struct Batch {
+    rows: Vec<Vec<Value>>,
+    later: Vec<Job>,
+}
+
+// Isolated retries can reuse one idle worker across files in the same
+// project. Each file still uses a fresh interpreter and closes its
+// browser state. A failure permanently retires this worker identity.
+struct Host {
+    index: usize,
+    project: usize,
+    owner: Controller,
+    pool: Pool,
+}
+
+async fn execute(run: &Run<'_>, group: &Group, slot: usize, job: Job) -> Result<Batch> {
+    let cases = &group.cases[job.start..job.end];
+    let mut attempts = vec![vec![]; cases.len()];
+    let mut later = Vec::new();
     let mut offset = 0;
-    let mut retry = 0;
-    while offset < group.cases.len() && !run.stopped() {
-        if group.cases[offset].skip().is_some() {
+    let mut retry = job.retry;
+    let strategy = run.options.retry_strategy;
+    let isolated = strategy == RetryStrategy::Isolated && job.retry > 0;
+    while offset < cases.len() && !run.stopped() {
+        if cases[offset].skip().is_some() {
             let row =
                 json!({"status":"skipped","expectedStatus":"skipped","retry":retry,"duration":0});
             if let Some(tx) = &run.stream {
                 let _ = tx
-                    .send(json!({"event":"finish","id":group.cases[offset].key,"row":row}))
+                    .send(json!({"event":"finish","id":cases[offset].key,"row":row}))
                     .await;
             }
             attempts[offset].push(row);
             offset += 1;
             continue;
         }
-        let index = run.next.get();
-        run.next.set(index + 1);
-        let remaining = &group.cases[offset..];
+        let host = if isolated {
+            run.isolated.borrow_mut().take()
+        } else {
+            None
+        }
+        .filter(|h| h.project == group.project)
+        .unwrap_or_else(|| {
+            let index = run.next.get();
+            run.next.set(index + 1);
+            Host {
+                index,
+                project: group.project,
+                pool: Pool::default(),
+                owner: Controller::new("test", &uuid::Uuid::new_v4().to_string()),
+            }
+        });
         let worker = Worker {
             run,
             group,
-            cases: remaining,
-            index,
+            cases: &cases[offset..],
+            index: host.index,
             slot,
             retry,
             current: None,
             rows: vec![],
         };
-        let rows = Box::pin(worker.execute()).await?;
+        let rows = Box::pin(worker.execute(&host)).await?;
         let failed = rows.last().is_some_and(unexpected);
         for row in rows {
             attempts[offset].push(row);
             offset += 1;
         }
         if !failed || run.stopped() {
+            if isolated && !failed {
+                *run.isolated.borrow_mut() = Some(host)
+            }
             continue;
         }
         let failure = offset - 1;
-        let limit = group.cases[failure].retries;
-        let serial = group.cases[failure].serial();
-        retry = attempts[failure]
-            .last()
-            .and_then(|row| row["retry"].as_u64())
-            .unwrap_or(0) as usize;
-        if retry < limit
-            && !attempts[failure]
-                .last()
-                .is_some_and(|row| row["snapshotReview"] == true)
-        {
-            retry += 1;
-            offset = failure;
-            while serial.is_some() && offset > 0 && group.cases[offset - 1].serial() == serial {
-                offset -= 1;
+        let case = &cases[failure];
+        let row = attempts[failure].last().unwrap();
+        retry = row["retry"].as_u64().unwrap_or(0) as usize;
+        let serial = case.serial();
+        let mut first = failure;
+        if serial.is_some() {
+            while first > 0 && cases[first - 1].serial() == serial {
+                first -= 1
             }
-        } else {
-            run.failure();
-            while serial.is_some()
-                && offset < group.cases.len()
-                && group.cases[offset].serial() == serial
-            {
-                offset += 1;
+            while offset < cases.len() && cases[offset].serial() == serial {
+                offset += 1
             }
-            retry = 0;
         }
+        if retry >= case.retries || row["snapshotReview"] == true {
+            run.failure();
+        } else if strategy == RetryStrategy::Immediate {
+            offset = first;
+            retry += 1;
+            continue;
+        } else {
+            // Keep unattempted cases in their original position, before
+            // any retries. A further failure appends another round.
+            later.push(Job {
+                group: job.group,
+                start: job.start + first,
+                end: job.start + offset,
+                retry: retry + 1,
+            });
+        }
+        retry = 0;
     }
-    Ok(describe(group, attempts))
+    Ok(Batch {
+        rows: attempts,
+        later,
+    })
 }
 
 pub(super) fn progress(options: &Options, tests: &[Value]) {
@@ -698,20 +752,30 @@ pub(super) async fn run(
             .output
             .join(uuid::Uuid::new_v4().simple().to_string()),
         next: Cell::new(0),
+        isolated: RefCell::default(),
         failures: Cell::new(0),
         stop: Notify::new(),
         global: deadline(start, options.global_timeout),
         timed_out: Cell::new(false),
         revisions: RefCell::default(),
     };
-    let mut pending = (0..groups.len()).collect::<BTreeSet<_>>();
+    let mut pending = VecDeque::new();
+    let mut history = Vec::new();
     let mut results = BTreeMap::new();
     let mut available = (0..options.workers).collect::<BTreeSet<_>>();
     let mut active = vec![0usize; options.projects.len()];
     let mut remaining = active.clone();
     let mut failed = vec![false; active.len()];
-    for group in &groups {
-        remaining[group.project] += 1
+    let mut outstanding = vec![1usize; groups.len()];
+    for (index, group) in groups.iter().enumerate() {
+        remaining[group.project] += 1;
+        history.push(vec![vec![]; group.cases.len()]);
+        pending.push_back(Job {
+            group: index,
+            start: 0,
+            end: group.cases.len(),
+            retry: 0,
+        });
     }
     let mut running = FuturesUnordered::new();
     // A group starts only after every requested resource is free.
@@ -720,21 +784,24 @@ pub(super) async fn run(
     const EXCLUSIVE: &str = "-exclusive-";
     let locks = groups.iter().map(Group::locks).collect::<Vec<_>>();
     let mut held = BTreeSet::<&str>::new();
+    let isolated = |job: &Job| options.retry_strategy == RetryStrategy::Isolated && job.retry != 0;
     // Allocate actual free slots rather than deriving indices from queue
     // positions. Two overlapping groups can never share a parallelIndex.
     while !pending.is_empty() || !running.is_empty() {
         while !available.is_empty() && !held.contains(EXCLUSIVE) {
-            let Some(&index) = pending.iter().find(|&&idx| {
+            let Some(position) = pending.iter().position(|job| {
+                let idx = job.group;
                 let id = groups[idx].project;
                 let project = &options.projects[id];
                 active[id] < project.workers
-                    && (running.is_empty() || !locks[idx].contains(EXCLUSIVE))
+                    && (running.is_empty() || !isolated(job) && !locks[idx].contains(EXCLUSIVE))
                     && held.is_disjoint(&locks[idx])
                     && project.dependencies.iter().all(|&dep| remaining[dep] == 0)
             }) else {
                 break;
             };
-            pending.remove(&index);
+            let job = pending.remove(position).unwrap();
+            let index = job.group;
             let group = &groups[index];
             let id = group.project;
             let project = &options.projects[id];
@@ -743,29 +810,53 @@ pub(super) async fn run(
                 || !project.teardown && project.dependencies.iter().any(|&dep| failed[dep])
             {
                 failed[id] = true;
-                remaining[id] -= 1;
-                results.insert(index, describe(group, vec![vec![]; group.cases.len()]));
+                outstanding[index] -= 1;
+                if outstanding[index] == 0 {
+                    remaining[id] -= 1;
+                    results.insert(index, describe(group, std::mem::take(&mut history[index])));
+                }
                 continue;
             }
             held.extend(locks[index].iter().copied());
+            if isolated(&job) {
+                held.insert(EXCLUSIVE);
+            }
             let slot = available.pop_first().unwrap();
             active[id] += 1;
             let shared = &run;
-            running.push(async move { (index, slot, execute(shared, group, slot).await) });
+            running.push(async move { (job, slot, execute(shared, group, slot, job).await) });
         }
         if running.is_empty() {
             ensure!(pending.is_empty(), "circular project execution order");
             break;
         }
-        let (index, slot, output) = running.next().await.unwrap();
+        let (job, slot, output) = running.next().await.unwrap();
         let output = output?;
-        progress(options, &output);
+        let index = job.group;
         let id = groups[index].project;
         available.insert(slot);
         for name in &locks[index] {
             held.remove(name);
         }
+        if isolated(&job) {
+            held.remove(EXCLUSIVE);
+        }
         active[id] -= 1;
+        for (target, rows) in history[index][job.start..job.end]
+            .iter_mut()
+            .zip(output.rows)
+        {
+            target.extend(rows)
+        }
+        // Downstream projects must wait for the final outcome of every
+        // retry. A recovered attempt only blocks when failOnFlakyTests applies.
+        outstanding[index] = outstanding[index] - 1 + output.later.len();
+        pending.extend(output.later);
+        if outstanding[index] != 0 {
+            continue;
+        }
+        let output = describe(&groups[index], std::mem::take(&mut history[index]));
+        progress(options, &output);
         remaining[id] -= 1;
         failed[id] |= output.iter().any(|row| {
             row["outcome"] == "unexpected" || options.fail_flaky && row["outcome"] == "flaky"

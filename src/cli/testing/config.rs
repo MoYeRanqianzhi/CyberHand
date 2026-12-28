@@ -13,6 +13,14 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RetryStrategy {
+    Immediate,
+    Deferred,
+    Isolated,
+}
+
 pub(super) struct Options {
     pub home: PathBuf,
     pub debug: Option<(crate::browser::ipc::test::Mode, crate::browser::Controller)>,
@@ -34,6 +42,7 @@ pub(super) struct Options {
     pub shard: Option<(usize, usize)>,
     pub seed: Option<u64>,
     pub max_failures: usize,
+    pub retry_strategy: RetryStrategy,
     pub global_timeout: u64,
     pub update_snapshots: SnapshotUpdate,
     pub source_method: super::inline::Method,
@@ -390,6 +399,15 @@ impl Options {
             global_timeout <= u32::MAX as u64,
             "global timeout too large"
         );
+        let retry_strategy = serde_json::from_value(
+            config
+                .as_object_mut()
+                .unwrap()
+                .entry("retryStrategy")
+                .or_insert(json!("immediate"))
+                .clone(),
+        )
+        .context("expected retryStrategy immediate, deferred or isolated")?;
         let fail_flaky = args.fail_on_flaky_tests || flag(&config, "failOnFlakyTests")?;
         let forbid_only = args.forbid_only || flag(&config, "forbidOnly")?;
         let quiet = args.quiet || flag(&config, "quiet")?;
@@ -632,6 +650,7 @@ impl Options {
             shard,
             seed,
             max_failures,
+            retry_strategy,
             global_timeout,
             update_snapshots,
             source_method,

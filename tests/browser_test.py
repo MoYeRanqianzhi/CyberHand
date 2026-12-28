@@ -554,6 +554,50 @@ test('alone',{lock:'-exclusive-'},hold)
     assert "details.lock" in json.dumps(run("locks","--list",fail=True))
     print("Named test locks, inheritance, cross-project exclusion and exclusive execution passed.")
 
+    write("strategy/a.spec.js","""import {test,expect} from '@playwright/test'
+test('a',async({request},info)=>{
+    await request.get('/a'+info.retry)
+    expect(info.retry).toBe(2)
+})
+test('later',async({request},info)=>{await request.get('/later'+info.retry)})
+""")
+    write("strategy/b.spec.js","""import {test,expect} from '@playwright/test'
+test('b',async({request},info)=>{
+    await request.get('/b'+info.retry)
+    expect(info.retry).toBe(2)
+})
+""")
+    for strategy in ("deferred","isolated"):
+        server.events=[]
+        write("strategy/playwright.config.js","export default "+json.dumps({
+            "retryStrategy":strategy,"workers":1,"retries":2,"use":{"baseURL":origin}}))
+        report=run("strategy")
+        assert report["flaky"]==2 and report["expected"]==1,report
+        assert server.events==["/a0","/later0","/b0","/a1","/b1","/a2","/b2"],server.events
+        if strategy=="isolated":
+            a,b=(report["tests"][i]["results"][-1] for i in [0,2])
+            assert a["workerIndex"]==b["workerIndex"],report
+    write("strategy/playwright.config.js","export default {retryStrategy:'unknown'}")
+    assert "retryStrategy" in json.dumps(run("strategy",fail=True))
+    print("Deferred retries, untouched tests, isolated worker and retry rounds passed.")
+
+    write("defer/playwright.config.js","""export default {workers:3,retries:1,retryStrategy:"isolated",
+      projects:[{name:"pre",testMatch:"**/setup.spec.js"},{name:"prod",testMatch:"**/other.spec.js",dependencies:["pre"]}]}""")
+    write("defer/setup.spec.js","""import {test,expect} from '@playwright/test'
+test.describe.serial("setup",()=>{
+    let n=0
+    test('start',()=>{n++})
+    test('fail once',({},info)=>{expect(n).toBe(1);expect(info.retry).toBe(1)})
+    test('finish',({},info)=>{expect(n).toBe(1);expect(info.retry).toBe(1)})
+})
+test("other",({},info)=>expect(info.retry).toBe(0))
+""")
+    write("defer/other.spec.js","test('dependent',()=>{})")
+    report=run("defer")
+    assert [len(t["results"]) for t in report["tests"]]==[2,2,1,1,1],report
+    assert [t["outcome"] for t in report["tests"]]==["expected","flaky","expected","expected","expected"],report
+    print("Serial retry range and subsequent project passed.")
+
     write("rerun/example.test.js", """import {test,expect} from 'cyberhand/test'
 test.describe.serial('serial',()=>{
     let count=0
