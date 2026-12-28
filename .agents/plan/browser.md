@@ -17,7 +17,11 @@
 
 主分支已接入 Chromium 原生 CDP、两种扩展、Firefox Juggler 和 WebKit 检查器管道。控制者、实例 UUID、会话、上下文、标签和初始登录态各自独立。复用预设时不能隐式共享运行数据。桌面浮窗仍为单实例，浏览器控制者可并行运行。见[浏览器指南](../../docs/browser.md)。
 
-现有入口覆盖启动、定位、输入、存储、下载、框架、专用 Worker、页面回调、HTTP 和 WebSocket 路由、API 请求、HAR、录制回放、分段追踪、断点、审阅与批注。Chromium 另有 WebMCP、虚拟认证器、视频和 JS/CSS 覆盖率。跨导航保留样式表时，需要在旧渲染器消失前收集实际使用的规则。跨进程导航可能丢失脚本执行次数。
+现有入口覆盖启动、设备预设、定位、输入、存储、下载、框架、专用 Worker、页面回调、HTTP 和 WebSocket 路由、API 请求、代理、HAR、录制回放、分段和实时追踪、断点、审阅与批注。三引擎可录制上下文视频和实时帧。Chromium 另有 WebMCP、虚拟认证器、CDP 会话和 JS/CSS 覆盖率。跨导航保留样式表时，需要在旧渲染器消失前收集实际使用的规则。跨进程导航可能丢失脚本执行次数。
+
+`27800a3` 接入 JS/TS 测试运行器，见 `tests/browser_test.py`。Linux 隔离 Xvfb 的 Release 三引擎运行器、MCP 已通过。项目配置、模块导入、报告扩展、全局钩子、调试和快照更新仍要按参考契约逐项核对。
+
+`c624d8a` 至 `a0317e9` 实现 Rust Playwright 通道服务器及 CLI、脚本、Harness、MCP 入口。每个连接拥有独立的对象表、上下文和输入，绑定共享范围以原生上下文 ID 为准。Windows 使用官方 JS 客户端作为对端实测了三引擎独立连接及管道、WebSocket 共享、API 请求。测试入口为 `crates/computer-use/tests/browser_server.rs`。Windows WebKit 偶发首次可信鼠标移动回执超过四秒，后续按下和释放耗时很短，原因待查。互通测试单独使用较长的默认超时，并单测显式短超时和可信点击次数。
 
 三引擎已验证时钟、初始脚本、动态绑定、下载流、跨源焦点、用户标识、媒体、离线、触摸和弹窗继承。Firefox 和 WebKit 使用子通道处理专用 Worker。外层送达确认不能当成内层求值结果。已在 Windows 验证同页面对象归属、跨标签拒绝传递、导航回收、控制台、WebSocket 和终止时取消未返回的求值。测试浏览器路径见 `CH_TEST_FIREFOX`、`CH_TEST_WEBKIT`。首次启动 Firefox 偶尔完全没有内容事件，`b02f1ef` 只在私有空白窗口未交付时尝试重启一次，根因未定。
 
@@ -27,4 +31,4 @@ Linux 隔离 Xvfb 上的 Release CLI、MCP、审阅、`tests/harness.py` 已通�
 
 ## 后续核验
 
-逐项比对固定版本的脚本、CLI、MCP 和测试契约。优先补设备预设、定位器与断言、事件、视频、网络和测试运行器。验证官方 Trace Viewer、连续追踪和 HAR 分段。工具数量不能作为功能完整的证据。最后复跑 Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
+逐项比对固定版本的脚本、CLI、MCP 和测试契约。优先补通道导航响应、事件、路由、绑定、定位器、工件、断言和反向连接。继续核对 HTTP 客户端、WebKit 接入、Trace Viewer 内容、HAR 分段和测试运行器。工具数量不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
