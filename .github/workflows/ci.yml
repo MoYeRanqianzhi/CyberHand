@@ -49,6 +49,21 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint all targets
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Install and check the font used by annotations and cursor labels
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+          # A package marked installed can still lack the actual font on
+          # a minimal image. Verify the file before the first render test.
+          font=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          check_font() {
+            [[ -f "$font" && -n "$(find -L "$font" -type f -user root ! -perm /022 -readable -size +0c -print)" ]]
+          }
+          if ! check_font; then
+            sudo apt-get install -y --no-install-recommends --reinstall fonts-dejavu-core
+            check_font
+          fi
+          stat "$font"
       - name: Test workspace and documentation
         run: cargo test --workspace --locked
       - name: Verify a single executable without a search path
@@ -65,20 +80,9 @@ jobs:
         run: |
           # Xvfb supplies the display. The tray test opens a real Harness
           # window, so it also needs the XKB client library and a GPU driver.
-          sudo apt-get install -y --no-install-recommends xvfb xauth python3-tk fonts-dejavu-core \
+          sudo apt-get install -y --no-install-recommends xvfb xauth python3-tk \
             dbus-daemon at-spi2-core libatk-adaptor libgtk-3-0t64 icewm python3-pil libxrandr2 \
             libxtst6 x11-xkb-utils libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers
-          # A package marked installed can still lack the actual font on
-          # a minimal image. The pointer alone has no label to sample.
-          font=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
-          check_font() {
-            [[ -n "$(find -L "$font" -type f -user root ! -perm /022 -readable -size +0c -print)" ]]
-          }
-          if ! check_font; then
-            sudo apt-get install -y --no-install-recommends --reinstall fonts-dejavu-core
-            check_font
-          fi
-          stat "$font"
           xvfb-run -a -s "-noreset -screen 0 1281x801x24" python3 -B .github/scripts/embedding.py --run
           # Keep one display alive between CLI processes. All fixtures share
           # the physical input lease, so they must run sequentially. Only
