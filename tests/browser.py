@@ -2171,6 +2171,9 @@ def check_workers(cli):
             }))
             await ctx.close()
         }
+        // Closing the selected tab deliberately leaves no implicit
+        // replacement. Restore the caller's page for the next command.
+        await page.bringToFront()
         return answers
     }""")["result"]
     assert result==[False,True] and Page.visits[start:].count("/scope.js")==1,result
