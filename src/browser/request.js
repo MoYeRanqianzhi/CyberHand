@@ -184,9 +184,9 @@ function __chRequestContext(raw,shared) {
     return api
 }
 
-function __chRequestFactory(host){
+function __chRequestFactory(host,open){
     return {async newContext(options={}){
-        const requestContext=(await host({action:"api-new",options})).result
+        const requestContext=(await (open?open(options):host({action:"api-new",options}))).result
         const command=async(action,data)=>(await host({action,...data,requestContext})).result
         return __chRequestContext(command)
     }}

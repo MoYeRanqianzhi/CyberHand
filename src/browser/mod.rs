@@ -404,7 +404,8 @@ impl Pool {
                 "file transfer requires explicit host authorization"
             );
         }
-        if (action.starts_with("api-") && action != "api-fetch")
+        let scoped_api = action == "api-new" && p["scoped"] == true;
+        if (action.starts_with("api-") && action != "api-fetch" && !scoped_api)
             || ((action == "api-fetch" || p["apiTracing"] == true)
                 && p.get("requestContext").is_some())
         {
@@ -800,7 +801,8 @@ impl Pool {
                 else{std::future::pending::<()>().await;}
             }=>Err(anyhow::anyhow!("browser stopped by user")),
             value=async{
-                if action=="api-fetch" || p["apiTracing"]==true {Box::pin(self.browser_api(owner,entry,&mut p)).await}
+                if scoped_api {Box::pin(self.scoped_api(owner,entry,&p)).await}
+                else if action=="api-fetch" || p["apiTracing"]==true {Box::pin(self.browser_api(owner,entry,&mut p)).await}
                 else{Box::pin(entry.perform(&action,p)).await}
             }=>value,
         };

@@ -1169,6 +1169,9 @@ function __browserAPI(host,delay=__chDelay) {
                 await send("close")
                 if(error)throw error
             },async detach(){await send("detach")},
+            // This factory follows the bound endpoint. The top-level
+            // request factory always creates an independent local jar.
+            request:__chRequestFactory(host,options=>send("api-new",{options,scoped:true})),
             newContext:(opts={})=>createContext(opts,false),
             newContextForReuse:(opts={})=>createContext(opts,true),
             _newContextForReuse:(opts={})=>createContext(opts,true),

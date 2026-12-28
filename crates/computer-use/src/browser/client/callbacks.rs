@@ -494,6 +494,7 @@ impl PlaywrightBrowser {
                 pending: Default::default(),
                 id: self.id.clone(),
                 root: self.root.clone(),
+                playwright: self.playwright.clone(),
                 engine: self.engine,
                 version: self.version.clone(),
                 user_agent: self.user_agent.clone(),

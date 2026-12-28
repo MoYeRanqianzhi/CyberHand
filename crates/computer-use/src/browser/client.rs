@@ -2,6 +2,7 @@
 //! endpoint. The remote browser owns contexts, pages and evaluation
 //! worlds. A connection never opens a second native debugger transport.
 mod api;
+pub use api::PlaywrightApiRequestContext;
 mod artifact;
 mod callbacks;
 mod cdp;
@@ -69,6 +70,7 @@ pub struct PlaywrightBrowser {
     pending: std::sync::Mutex<BTreeMap<Uuid, callbacks::Pending>>,
     id: String,
     root: String,
+    playwright: String,
     engine: Engine,
     version: String,
     user_agent: String,
@@ -103,38 +105,40 @@ impl Browser {
                     Duration::ZERO,
                 )
                 .await?;
-            let (root, version, user_agent, contexts) = rpc.state(|s| -> Result<_> {
-                let pw = s.target(&result, "playwright", "Playwright")?;
-                let browser = s
-                    .target(&pw.init, "preLaunchedBrowser", "Browser")
-                    .context("expected a Playwright browser server endpoint")?;
-                let name = browser.init["browserName"]
-                    .as_str()
-                    .or_else(|| browser.init["name"].as_str());
-                ensure!(
-                    name == Some(options.browser.family()),
-                    "unexpected Playwright browser engine"
-                );
-                let root = s.guid(&browser.id, "Browser")?;
-                let mut contexts = BTreeMap::new();
-                for (i, ctx) in s.children(root, "BrowserContext").into_iter().enumerate() {
-                    let key = if i == 0 {
-                        String::new()
-                    } else {
-                        format!("shared-{}", i + 1)
-                    };
-                    contexts.insert(key, s.objects[ctx].id.clone());
-                }
-                Ok((
-                    root.to_owned(),
-                    text(&browser.init, "version")?.to_owned(),
-                    browser.init["userAgent"]
+            let (playwright, root, version, user_agent, contexts) =
+                rpc.state(|s| -> Result<_> {
+                    let pw = s.target(&result, "playwright", "Playwright")?;
+                    let browser = s
+                        .target(&pw.init, "preLaunchedBrowser", "Browser")
+                        .context("expected a Playwright browser server endpoint")?;
+                    let name = browser.init["browserName"]
                         .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    contexts,
-                ))
-            })?;
+                        .or_else(|| browser.init["name"].as_str());
+                    ensure!(
+                        name == Some(options.browser.family()),
+                        "unexpected Playwright browser engine"
+                    );
+                    let root = s.guid(&browser.id, "Browser")?;
+                    let mut contexts = BTreeMap::new();
+                    for (i, ctx) in s.children(root, "BrowserContext").into_iter().enumerate() {
+                        let key = if i == 0 {
+                            String::new()
+                        } else {
+                            format!("shared-{}", i + 1)
+                        };
+                        contexts.insert(key, s.objects[ctx].id.clone());
+                    }
+                    Ok((
+                        pw.id.clone(),
+                        root.to_owned(),
+                        text(&browser.init, "version")?.to_owned(),
+                        browser.init["userAgent"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        contexts,
+                    ))
+                })?;
             let selected = rpc.state(|s| {
                 s.tabs(&root)
                     .into_iter()
@@ -148,6 +152,7 @@ impl Browser {
                 pending: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 root,
+                playwright,
                 version,
                 user_agent,
                 contexts,

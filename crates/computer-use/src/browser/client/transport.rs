@@ -51,6 +51,14 @@ impl Allocation {
                 self.cleanup
                     .arm(artifact.id.clone(), "Artifact", "delete", json!({}));
             }
+        } else if self.kind == "Playwright" {
+            if let Ok(api) = state.target(response, "request", "APIRequestContext")
+                && api.order > self.order
+                && (api.parent == parent || api.parent.is_empty())
+            {
+                self.cleanup
+                    .arm(api.id.clone(), "APIRequestContext", "dispose", json!({}));
+            }
         } else if self.kind == "Page" {
             if let Some(uid) = response["uid"].as_u64() {
                 self.cleanup.arm(
@@ -188,7 +196,7 @@ pub(super) struct Rpc {
     commands: mpsc::Sender<Work>,
     data: Arc<Mutex<State>>,
     changed: watch::Receiver<()>,
-    stop: watch::Sender<()>,
+    stop: Option<watch::Sender<()>>,
     // Set only on the view owned by a suspended script operation.
     // Concurrent operations must not inherit each other's source line.
     pub(super) site: Option<Value>,
@@ -292,7 +300,7 @@ impl Rpc {
             commands,
             data,
             changed,
-            stop,
+            stop: Some(stop),
             site: None,
         }
     }
@@ -308,6 +316,32 @@ impl Rpc {
             permit: Some(self.commands.reserve().await.map_err(|_| self.error())?),
             handles: vec![],
         })
+    }
+    // An independent client can outlive many short operations. Keep
+    // capacity for cancellation and replies even if it is never disposed
+    // explicitly. Do not wait for a slot held by the same interpreter.
+    pub fn client_release(&self) -> Result<Release> {
+        ensure!(
+            self.commands.capacity() > 32,
+            "too many live Playwright clients"
+        );
+        let permit = self
+            .commands
+            .clone()
+            .try_reserve_owned()
+            .context("Playwright cleanup queue full")?;
+        Ok(Release {
+            permit: Some(permit),
+            action: None,
+        })
+    }
+    // A retained request handle can send commands but must not extend
+    // the life of a dropped browser connection.
+    pub fn child(&self) -> Self {
+        Self {
+            stop: None,
+            ..self.clone()
+        }
     }
     pub async fn reserve_release(&self) -> Result<Release> {
         let permit = self
@@ -334,7 +368,9 @@ impl Rpc {
         self.commands.closed().await
     }
     pub async fn close(&self) {
-        self.stop.send_replace(());
+        if let Some(stop) = &self.stop {
+            stop.send_replace(());
+        }
         self.disconnected().await
     }
     fn error(&self) -> anyhow::Error {
@@ -373,6 +409,7 @@ impl Rpc {
             // late reply away with an ordinary __abort__.
             let owner_kind = match method {
                 "registerLocatorHandler" => Some(("Page", "unregisterLocatorHandler")),
+                "newRequest" => Some(("Playwright", "dispose")),
                 "newCDPSession" => Some(("BrowserContext", "detach")),
                 "newBrowserCDPSession" => Some(("Browser", "detach")),
                 "startRecording" => Some(("BrowserContext", "stopRecording")),
@@ -658,6 +695,17 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn dependent_client_releases_transport_with_its_browser() -> Result<()> {
+        let (client, _server) = duplex(8192);
+        let rpc = Rpc::start(Pipe::new(client));
+        let child = rpc.child();
+        let _release = rpc.client_release()?;
+        drop(rpc);
+        timeout(Duration::from_secs(2), child.disconnected()).await?;
+        Ok(())
+    }
+
     // A remote registration may be committed but lack its reply at
     // cancellation time. Only the newly allocated resource is retired.
     #[tokio::test]
@@ -666,6 +714,7 @@ mod tests {
         let rpc = Rpc::start(Pipe::new(client));
         let mut peer = Pipe::new(server);
         for (kind, method, cleanup) in [
+            ("Playwright", "newRequest", "dispose"),
             ("Page", "registerLocatorHandler", "unregisterLocatorHandler"),
             ("Browser", "newBrowserCDPSession", "detach"),
             ("BrowserContext", "newCDPSession", "detach"),
@@ -684,6 +733,9 @@ mod tests {
             let child = format!("{kind}-client");
             let result = if kind == "Page" {
                 json!({"uid":42})
+            } else if kind == "Playwright" {
+                peer.send(json!({"guid":kind,"method":"__create__","params":{"type":"APIRequestContext","guid":child,"initializer":{}}})).await?;
+                json!({"request":{"guid":child}})
             } else {
                 peer.send(json!({"guid":kind,"method":"__create__","params":{"type":"CDPSession","guid":child,"initializer":{}}})).await?;
                 json!({"session":{"guid":child}})

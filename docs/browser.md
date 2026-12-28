@@ -1052,6 +1052,8 @@ CLI 和 MCP 可用 `webmcp-list` 和 `browser_webmcp_list` 查看当前标签的
 
 `page.request` 和 `page.context().request` 共享所在上下文的 Cookie，包含 HttpOnly。用 `request.newContext()` 可以在没有浏览器时单独请求 API，也可传入 `storageState` 对象初始化独立副本。在工作流里使用 `w.request`。这些调用通过 Rust 发出，网页的 CORS 规则不会限制它们。只在可信脚本中使用，授权浏览器脚本也意味着允许访问本机能连接的 HTTP 和 HTTPS 服务。
 
+在多台机器上运行时，`request.newContext()` 始终从当前 CyberHand 主机发出请求。`browser.request.newContext(options)` 则选择该浏览器的连接端，使用独立的 Cookie 和代理配置。本机浏览器仍在本机执行。连接 CyberHand 服务端时，远端无需先创建页面。指定的请求头、代理和传入的存储状态会交给该服务端，请只连接可信端点。文件由本机按工作区权限读写。远端拒绝 `newRequest` 时调用会失败。官方浏览器服务器默认限制此操作，可以用 `context.request` 共享已授权的上下文。Rust 使用 `PlaywrightBrowser::new_request_context`，释放时可等待 `dispose()`。
+
 ```js
 const client = await request.newContext({baseURL: args.origin})
 try {

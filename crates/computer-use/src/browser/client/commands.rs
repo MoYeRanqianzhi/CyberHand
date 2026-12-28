@@ -23,7 +23,7 @@ pub(super) fn fields(p: &Value, keys: &str) -> Value {
     out
 }
 
-fn credentials(v: &Value) -> Value {
+pub(super) fn credentials(v: &Value) -> Value {
     if v.is_array() {
         v.clone()
     } else if v.is_null() {
@@ -72,7 +72,7 @@ fn context_options(p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-fn context_command(action: &str, p: &Value) -> Result<Option<(&'static str, Value)>> {
+pub(super) fn context_command(action: &str, p: &Value) -> Result<Option<(&'static str, Value)>> {
     let empty = json!({});
     let op = match action {
         "expose-console-api" => ("exposeConsoleApi", empty),

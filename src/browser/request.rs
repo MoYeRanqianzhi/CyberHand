@@ -4,14 +4,23 @@
 use super::{Controller, Instance, Pool, session::Session};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cyberhand_computer_use::browser::{ApiRequestContext, ApiResponse, ApiTracing};
+use cyberhand_computer_use::browser::{
+    ApiRequestContext, ApiResponse, ApiTracing, PlaywrightApiRequestContext,
+};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, rc::Rc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+// A new client stays on the endpoint that allocated it. Reopening
+// a browser under the same name cannot redirect an existing handle.
+enum Client {
+    Local(Box<ApiRequestContext>),
+    Remote(Box<PlaywrightApiRequestContext>),
+}
+
 struct Independent {
-    client: ApiRequestContext,
+    client: Client,
     tracing: ApiTracing,
 }
 
@@ -72,31 +81,27 @@ impl Requests {
         Ok(data)
     }
 
+    fn insert(&mut self, client: Client) -> Result<Value> {
+        ensure!(
+            self.clients.len() < 32,
+            "dispose earlier API contexts first"
+        );
+        let handle = Uuid::new_v4();
+        self.clients.insert(
+            handle,
+            Rc::new(Mutex::new(Independent {
+                client,
+                tracing: ApiTracing::default(),
+            })),
+        );
+        Ok(json!(handle.to_string()))
+    }
+
     fn operate(&mut self, action: &str, p: &Value) -> Result<Value> {
         match action {
-            "api-new" => {
-                ensure!(
-                    self.clients.len() < 32,
-                    "dispose earlier API contexts first"
-                );
-                let handle = Uuid::new_v4();
-                let client = ApiRequestContext::new(p["options"].clone())?;
-                self.clients.insert(
-                    handle,
-                    Rc::new(Mutex::new(Independent {
-                        client,
-                        tracing: ApiTracing::default(),
-                    })),
-                );
-                Ok(json!(handle.to_string()))
-            }
-            "api-dispose" => {
-                let client = id(&p["requestContext"])?;
-                self.clients.remove(&client);
-                self.responses
-                    .retain(|_, (owner, _)| *owner != Some(client));
-                Ok(Value::Null)
-            }
+            "api-new" => self.insert(Client::Local(Box::new(ApiRequestContext::new(
+                p["options"].clone(),
+            )?))),
             "api-response-dispose" => {
                 self.responses.remove(&id(&p["responseId"])?);
                 Ok(Value::Null)
@@ -125,12 +130,24 @@ impl Pool {
     pub(super) async fn api(&self, owner: &Controller, p: &Value, action: &str) -> Result<Value> {
         let key = key(owner, p)?;
         let context = p.get("requestContext").map(id).transpose()?;
-        let result = if let Some(handle) = context.filter(|_| {
-            !matches!(
-                action,
-                "api-dispose" | "api-read" | "api-log" | "api-response-dispose"
-            )
-        }) {
+        let result = if action == "api-dispose" {
+            let handle = context.context("expected API context")?;
+            let entry = self.2.borrow_mut().get_mut(&key).and_then(|run| {
+                run.responses
+                    .retain(|_, (client, _)| *client != Some(handle));
+                run.clients.remove(&handle)
+            });
+            // A fetch already holding a borrow checks the registry again
+            // before publishing. Its last reference also owns cleanup.
+            if let Some(entry) = entry.and_then(|rc| Rc::try_unwrap(rc).ok())
+                && let Client::Remote(client) = entry.into_inner().client
+            {
+                client.dispose().await?;
+            }
+            Value::Null
+        } else if let Some(handle) =
+            context.filter(|_| !matches!(action, "api-read" | "api-log" | "api-response-dispose"))
+        {
             let entry = self
                 .2
                 .borrow()
@@ -145,29 +162,39 @@ impl Pool {
                 _ if p["apiTracing"] == true => tracing.command(p).await?,
                 "api-fetch" => {
                     let opts = fetch_options(p)?;
-                    let response = client
-                        .fetch_traced(
-                            p["url"].as_str().context("expected request URL")?,
-                            &opts,
-                            tracing,
-                        )
-                        .await?;
+                    let url = p["url"].as_str().context("expected request URL")?;
+                    let response = match client {
+                        Client::Local(c) => c.fetch_traced(url, &opts, tracing).await?,
+                        Client::Remote(c) => c.fetch_traced(url, &opts, tracing).await?,
+                    };
                     let mut store = self.2.borrow_mut();
                     let run = store.get_mut(&key).context("API context disposed")?;
                     ensure!(run.clients.contains_key(&handle), "API context disposed");
                     run.retain_response(Some(handle), response)?
                 }
-                "api-cookies" => json!(client.cookies(opts)?),
+                "api-cookies" => json!(match client {
+                    Client::Local(c) => c.cookies(opts)?,
+                    Client::Remote(c) => c.cookies(opts).await?,
+                }),
                 "api-add-cookies" => {
-                    client
-                        .add_cookies(opts["cookies"].as_array().context("expected cookie list")?)?;
+                    let cookies = opts["cookies"].as_array().context("expected cookie list")?;
+                    match client {
+                        Client::Local(c) => c.add_cookies(cookies)?,
+                        Client::Remote(c) => c.add_cookies(cookies).await?,
+                    }
                     Value::Null
                 }
                 "api-clear-cookies" => {
-                    client.clear_cookies(opts)?;
+                    match client {
+                        Client::Local(c) => c.clear_cookies(opts)?,
+                        Client::Remote(c) => c.clear_cookies(opts).await?,
+                    }
                     Value::Null
                 }
-                "api-storage-state" => client.storage_state()?,
+                "api-storage-state" => match client {
+                    Client::Local(c) => c.storage_state()?,
+                    Client::Remote(c) => c.storage_state().await?,
+                },
                 _ => bail!("unknown API command"),
             }
         } else {
@@ -179,6 +206,31 @@ impl Pool {
             store.entry(key).or_default().operate(action, p)?
         };
         Ok(json!({"result":result,"controller":owner.label}))
+    }
+
+    /// Only the session-bound factory can opt into remote allocation.
+    /// A native session uses a fresh local client, like the global factory.
+    pub(super) async fn scoped_api(
+        &self,
+        owner: &Controller,
+        entry: &Instance,
+        p: &Value,
+    ) -> Result<Value> {
+        let key = key(owner, p)?;
+        let options = &p["options"];
+        let client = match &entry.browser {
+            Session::Native(_) => Client::Local(Box::new(ApiRequestContext::new(options.clone())?)),
+            Session::Playwright(peer) => {
+                Client::Remote(Box::new(peer.new_request_context(options).await?))
+            }
+        };
+        let mut store = self.2.borrow_mut();
+        ensure!(
+            store.len() < 128 || store.contains_key(&key),
+            "too many request clients"
+        );
+        let result = store.entry(key).or_default().insert(client)?;
+        Ok(json!({"result":result,"browserId":entry.browser.id()}))
     }
 
     pub(super) async fn browser_api(

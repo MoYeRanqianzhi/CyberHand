@@ -5113,6 +5113,43 @@ def check_channel_coverage(peer,engine):
     print("Playwright coverage counts, CSS ranges and run isolation passed.")
 
 
+def check_independent_requests(cli, official):
+    """The remote factory never silently substitutes the local HTTP client."""
+    result=cli("run-code",r"""async p=>{
+        const base=new URL(p.url()).origin
+        const local=await request.newContext({baseURL:base})
+        const self=await local.get("/headers")
+        if(self.status()!==200)throw Error("local request failed")
+        await local.dispose()
+        const original=await p.context().cookies()
+        let remote
+        try{remote=await browser.request.newContext({baseURL:base,extraHTTPHeaders:{"X-Name":"remote"},maxRedirects:4})}
+        catch(e){return {reason:e.message}}
+        const x=await (await remote.get("/headers")).json()
+        const login=await remote.get("/api-login")
+        const cookies=await remote.cookies()
+        const isolated=await p.context().cookies()
+        await remote.addCookies([{url:base+"/",name:"data",value:"A"}])
+        const saved=await remote.storageState()
+        await remote.clearCookies({name:/other|data/})
+        const remain=await remote.cookies(base)
+        const second=await browser.request.newContext({baseURL:base,storageState:saved})
+        const next=await second.cookies()
+        await second.dispose()
+        const response=await remote.get("/redirect")
+        const code=response.status()
+        const logs=await response.fetchLog()
+        await remote.dispose()
+        return [x["X-Name"]??x["x-name"],cookies.length,isolated.length-original.length,saved.cookies.length,remain.length,next.length,code,logs.length,
+          await response.text().then(()=>false,()=>true)]
+    }""")["result"]
+    if official:
+        assert "not allowed" in result["reason"],result
+    else:
+        assert result==["remote",2,0,3,1,3,200,4,True],result
+    print("Independent API context ownership and endpoint policy passed.")
+
+
 def check_channel_requests(cli):
     """Cookies live at the browser endpoint. Bodies belong to this run."""
     result=cli("run-code","""async p=>{
@@ -5681,6 +5718,7 @@ def check_clients(cli,root,origin,config):
         assert page["tab"]!=second["tab"] and peer("eval","innerWidth")["result"]==690
         peer("title","--tab="+page["tab"],fail=True)
         check_reusable_context(peer)
+        check_independent_requests(peer, False)
         check_channel_cdp(cli,peer,engine,origin)
         if engine=="chromium":check_channel_tracing(peer,root/"ch-timeline")
         check_channel_callbacks(peer)
@@ -5768,6 +5806,7 @@ def check_clients(cli,root,origin,config):
                 peer("context-new","same")
                 remote_page=peer("tab-new",origin+"/first","--isolated-context=same")
                 check_reusable_context(peer)
+                check_independent_requests(peer, True)
                 check_channel_cdp(cli,peer,engine,origin)
                 if engine=="chromium":check_channel_tracing(peer,root/"pw-timeline")
                 check_channel_callbacks(peer)

@@ -66,7 +66,7 @@ pub use capture::{
     ScreenshotOptions, ScreenshotScale,
 };
 pub use cdp::CdpOptions;
-pub use client::{ConnectOptions, PlaywrightBrowser, PlaywrightPage};
+pub use client::{ConnectOptions, PlaywrightApiRequestContext, PlaywrightBrowser, PlaywrightPage};
 pub use clock::{ClockAction, ClockReading};
 pub use comparison::{PixelTolerance, ScreenshotComparator, ScreenshotDifference};
 pub use coverage::{
