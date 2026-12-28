@@ -2,7 +2,7 @@
 //! fresh wire identities and a new document. The private browser storage
 //! partition can survive only after all its previous effects are removed.
 use super::channel::Channel;
-use crate::browser::{Engine, actions::text};
+use crate::browser::{Engine, actions::text, context::reuse_key};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -16,35 +16,6 @@ pub(super) struct Reusable {
     // Disconnection retires the public capabilities immediately. Keep
     // only whether the next checkout should expose an initial blank tab.
     parked: Option<bool>,
-}
-
-fn key(params: &Value) -> Value {
-    let mut value = params.clone();
-    let map = value.as_object_mut().unwrap();
-    for field in [
-        "timeout",
-        "colorScheme",
-        "forcedColors",
-        "reducedMotion",
-        "contrast",
-        "screen",
-        "userAgent",
-        "viewport",
-        "testIdAttributeName",
-    ] {
-        map.remove(field);
-    }
-    map.retain(|name, v| match name.as_str() {
-        "selectorEngines" => v.as_array().is_none_or(|a| !a.is_empty()),
-        "javaScriptEnabled" => v != true,
-        "noDefaultViewport" | "offline" | "hasTouch" | "bypassCSP" | "isMobile"
-        | "ignoreHTTPSErrors" | "strictSelectors" | "locateOnlyVisible" => v != false,
-        "acceptDownloads" => v != "accept",
-        "serviceWorkers" => v != "allow",
-        "locale" => v != "en-US",
-        _ => true,
-    });
-    value
 }
 
 impl Channel {
@@ -199,7 +170,7 @@ impl Channel {
     }
 
     pub(super) async fn checkout(&mut self, parent: &str, params: &Value) -> Result<Value> {
-        let settings = key(params);
+        let settings = reuse_key(params);
         self.disconnect_reusable(true).await?;
         if let Some(slot) = &self.reusable
             && slot.key != settings

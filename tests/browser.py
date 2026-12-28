@@ -3041,6 +3041,36 @@ def check_file_assertions(cli, root):
     print("Named and generated baselines, standalone bytes, retries, soft and negative matches and file scopes passed.")
 
 
+def check_reusable_context(use):
+    """A checkout can restore a blank tab, never a previous handle or login."""
+    result=use("run-code",r"""async page=>{
+        const base=new URL(page.url()).origin, options={name:"work",viewport:{width:712,height:455}}
+        const old=await browser.newContextForReuse(options)
+        const first=await old.newPage(base+"/first")
+        await first.evaluate(()=>{localStorage.setItem("temporary","x");document.cookie="temp=test; path=/"})
+        const blocked=await browser.newContextForReuse({name:"bad"}).then(()=>false,()=>true)
+        const normal=await page.context().release().then(()=>false,()=>true)
+        await browser._disconnectFromReusedContext("round 1")
+        const next=await browser._newContextForReuse({...options,viewport:{width:700,height:455}})
+        const blank=next.pages()[0]
+        const data=[blocked,normal,old.isClosed(),first.isClosed(),old.pages().length,
+            next.pages().length,blank?.url(),(await next.cookies()).length]
+        await blank.goto(base+"/first")
+        data.push(await blank.evaluate(()=>[innerWidth,localStorage.getItem("temporary"),document.cookie]))
+        data.push(await old.cookies().then(()=>false,()=>true))
+        await old.release()
+        data.push(next.isClosed())
+        await next.release()
+        const last=await browser.newContextForReuse({...options,locale:"de-DE"})
+        data.push(last.pages().length)
+        await last.close()
+        await page.bringToFront()
+        return data
+    }""")["result"]
+    assert result==[True,True,True,True,0,1,"about:blank",0,[700,None,""],True,False,0],result
+    print("Context reuse reset, retired handles and configuration change passed.")
+
+
 def check_har_navigation(cli, origin, folder):
     """Follow both relative redirects without sending any hop to the server."""
     before=len(Page.visits)
@@ -3073,6 +3103,7 @@ def check_har_navigation(cli, origin, folder):
 
 def check_har_replay(cli, origin, tab, root):
     """Replay independent HTTP fixtures without sending a matching request to the origin."""
+    check_reusable_context(cli)
     folder=root/"har-input"
     folder.mkdir()
     check_har_navigation(cli,origin,folder)
@@ -5649,6 +5680,7 @@ def check_clients(cli,root,origin,config):
         second=peer("tab-new","/first","--isolated-context=same")
         assert page["tab"]!=second["tab"] and peer("eval","innerWidth")["result"]==690
         peer("title","--tab="+page["tab"],fail=True)
+        check_reusable_context(peer)
         check_channel_cdp(cli,peer,engine,origin)
         if engine=="chromium":check_channel_tracing(peer,root/"ch-timeline")
         check_channel_callbacks(peer)
@@ -5735,6 +5767,7 @@ def check_clients(cli,root,origin,config):
                 peer("connect","--preset=remote")
                 peer("context-new","same")
                 remote_page=peer("tab-new",origin+"/first","--isolated-context=same")
+                check_reusable_context(peer)
                 check_channel_cdp(cli,peer,engine,origin)
                 if engine=="chromium":check_channel_tracing(peer,root/"pw-timeline")
                 check_channel_callbacks(peer)

@@ -499,6 +499,7 @@ impl PlaywrightBrowser {
                 user_agent: self.user_agent.clone(),
                 contexts: self.contexts.clone(),
                 private: Default::default(),
+                reuse: Default::default(),
                 selected: self.selected.clone(),
                 slow_mo: self.slow_mo,
             };

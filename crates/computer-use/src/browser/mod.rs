@@ -131,6 +131,7 @@ pub struct Browser {
     id: String,
     selected: String,
     contexts: BTreeMap<String, String>,
+    reuse: context::Reuse,
     product: String,
     extension: Option<Extension>,
     // Present only on a suspended script command's private browser view.
@@ -189,6 +190,7 @@ impl Browser {
             id: self.id.clone(),
             selected: self.selected.clone(),
             contexts: self.contexts.clone(),
+            reuse: Default::default(),
             product: self.product.clone(),
             extension: self.extension,
             locator_checks: None,
@@ -349,6 +351,7 @@ impl Browser {
             id: Uuid::new_v4().to_string(),
             selected,
             contexts: BTreeMap::new(),
+            reuse: Default::default(),
             product: version["product"].as_str().unwrap_or_default().to_owned(),
             extension: None,
             locator_checks: None,
@@ -585,6 +588,7 @@ impl Browser {
         self.download_dirs.remove(id);
         let videos = Box::pin(self.video_after_close(Some(id), None)).await;
         self.contexts.remove(name);
+        self.reuse.closed(name);
         // Closing a context invalidates its selection just as closing
         // an individual tab does. Never switch to another context here.
         if selected {

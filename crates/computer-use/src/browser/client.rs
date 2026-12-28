@@ -74,6 +74,7 @@ pub struct PlaywrightBrowser {
     user_agent: String,
     contexts: BTreeMap<String, String>,
     private: HashSet<String>,
+    reuse: super::context::Reuse,
     selected: String,
     slow_mo: Duration,
 }
@@ -151,6 +152,7 @@ impl Browser {
                 user_agent,
                 contexts,
                 private: HashSet::new(),
+                reuse: Default::default(),
                 engine: options.browser,
                 selected,
                 slow_mo: options.slow_mo,
@@ -266,19 +268,44 @@ impl PlaywrightBrowser {
     /// Open an isolated browser context. A name belongs to this
     /// connection. It never grants access to a similarly named profile.
     pub async fn new_context(&mut self, name: &str) -> Result<String> {
-        self.create_context(name, json!({})).await
+        self.create_context(name, json!({}), false).await
     }
-    async fn create_context(&mut self, name: &str, mut params: Value) -> Result<String> {
+    // Some endpoints keep one reusable context for the whole browser,
+    // even when ordinary contexts are connection-local. A reset there
+    // could invalidate a second host's active page. Only opt into the
+    // wire methods when the server guarantees a slot per connection.
+    fn isolated_reuse(&self) -> bool {
+        self.rpc.state(|s| {
+            s.objects
+                .get(&self.root)
+                .is_some_and(|root| root.init["contextReuseScope"] == "connection")
+        })
+    }
+
+    async fn create_context(
+        &mut self,
+        name: &str,
+        mut params: Value,
+        reuse: bool,
+    ) -> Result<String> {
         ensure!(
             !name.is_empty() && name.len() <= 128 && !self.contexts().contains_key(name),
             "invalid or duplicate browser context name"
         );
-        let engines = selector::Engines::default();
+        let isolated = reuse && self.isolated_reuse();
+        let engines = if isolated {
+            self.rpc
+                .state(|s| s.reusable_engines.get_or_insert_default().fresh())
+        } else {
+            selector::Engines::default()
+        };
         params["selectorEngines"] = engines.initial();
-        let result = self
-            .rpc
-            .call(&self.root, "newContext", params, DEFAULT)
-            .await?;
+        let method = if isolated {
+            "newContextForReuse"
+        } else {
+            "newContext"
+        };
+        let result = self.rpc.call(&self.root, method, params, DEFAULT).await?;
         let id = self.rpc.state(|s| -> Result<_> {
             let context = s.target(&result, "context", "BrowserContext")?;
             ensure!(
@@ -305,8 +332,37 @@ impl PlaywrightBrowser {
         );
         let guid = self.context(name)?;
         self.rpc.call(&guid, "close", json!({}), DEFAULT).await?;
+        self.retire_context(name).await
+    }
+
+    /// Release this connection's active checkout. A server without
+    /// connection-scoped reuse receives a normal private-context close.
+    pub async fn disconnect_from_reused_context(&mut self, name: &str, reason: &str) -> Result<()> {
+        let id = self.context_id(Some(name))?;
+        let parked = self
+            .reuse
+            .park(name, self.tabs().iter().any(|p| p.context == id))?;
+        if self.isolated_reuse() {
+            self.rpc
+                .call(
+                    &self.root,
+                    "disconnectFromReusedContext",
+                    json!({"reason":reason}),
+                    DEFAULT,
+                )
+                .await?;
+            self.retire_context(name).await?;
+        } else {
+            self.close_context(name).await?;
+        }
+        self.reuse = parked;
+        Ok(())
+    }
+
+    async fn retire_context(&mut self, name: &str) -> Result<()> {
         let id = self.contexts.remove(name).unwrap();
         self.private.remove(name);
+        self.reuse.closed(name);
         self.refresh_selection();
         self.finish_movies(Some(&id), None).await
     }
@@ -320,7 +376,7 @@ impl PlaywrightBrowser {
         if let Some(name) = context.filter(|name| !name.is_empty())
             && !self.contexts.contains_key(name)
         {
-            self.configured_context(name, options).await?;
+            self.configured_context(name, options, false).await?;
         }
         let guid = self.context(context.unwrap_or_default())?;
         let result = self.rpc.call(&guid, "newPage", json!({}), DEFAULT).await?;

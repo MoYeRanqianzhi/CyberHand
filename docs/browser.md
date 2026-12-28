@@ -123,6 +123,26 @@ try {
 
 `browser.newPage()` 为单个新页面创建独立上下文，关闭该页也会释放上下文。要让多个标签共享资料，先调用 `browser.newContext()`，再用该上下文的 `newPage()` 创建各个标签。
 
+批量任务可在同一浏览器连接上用 `newContextForReuse` 重复应用一份配置。每次只有一个可复用的上下文，普通 `newContext` 可同时使用。调用 `ctx.release()` 或 `browser.disconnectFromReusedContext()` 释放当前任务，旧的上下文和页面句柄随即失效。直接 `ctx.close()` 会销毁本次上下文。
+
+```js
+const options = {name: "case", viewport: {width: 1024, height: 720}}
+for (const url of args.urls) {
+    const ctx = await browser.newContextForReuse(options)
+    try {
+        const page = ctx.pages()[0] ?? await ctx.newPage()
+        await page.goto(url)
+        console.log(await page.title())
+    } finally {
+        await ctx.release()
+    }
+}
+```
+
+前一次释放时有页面且配置兼容，下一次会提供一个新的空白页。每次从配置的初始状态开始，Cookie、页面、路由和本地存储不在任务间传递。CyberHand 服务端按连接清理并复用隔离分区，清理失败就重新创建。原生直连和未声明按连接隔离的 Playwright 服务端会新建分区，避免另一个 Harness 正在使用的上下文受到重置。
+
+CLI 使用 `context-new case --reuse` 和 `context-close case --release`。MCP 的 `browser_context_new` 和 `browser_context_close` 分别传入 `reuse: true` 和 `release: true`。Rust 入口为 `new_context_for_reuse` 和 `disconnect_from_reused_context`。
+
 ### 设备预设
 
 `ch browser devices` 列出 207 个内置名称，无需安装或启动浏览器。设备数据来自 `microsoft/playwright` 的 `e37c015` 版本，来源与许可见 [LICENSE.devices](../crates/computer-use/LICENSE.devices)。设备只定义环境，每次启动仍有独立的浏览器身份和数据。设备中的 `defaultBrowserType` 是建议值，引擎由启动参数决定。

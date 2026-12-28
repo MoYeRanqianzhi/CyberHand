@@ -46,7 +46,8 @@ Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  s
              --browser-id=ID rejects a session that has since been replaced
 Pages        goto URL  go-back  go-forward  reload  title  url  content  set-content HTML
              tab-list  tab-new [URL]  tab-select ID|INDEX  tab-close [ID|INDEX]
-             context-new NAME  context-close NAME  frames  --frame=SELECTOR
+             context-new NAME [--reuse] [--options=JSON]  context-close NAME [--release]
+             frames  --frame=SELECTOR
 Observation  snapshot [TARGET] [--since=ID]  find TEXT [--regex]  read TARGET
              aria-snapshot [TARGET]  aria-snapshot-json [TARGET]  [--mode=ai] [--boxes] [--depth=N]
              count  all  texts  visible  checked  bounding-box  generate-locator
@@ -373,6 +374,8 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                 key,
                 "help"
                     | "isolated"
+                    | "reuse"
+                    | "release"
                     | "contextWide"
                     | "javaScriptEnabled"
                     | "bypassCSP"

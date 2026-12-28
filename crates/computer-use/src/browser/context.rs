@@ -11,6 +11,131 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+// A slot belongs to one browser handle. A compatible checkout with a
+// previous page starts with a fresh blank page. The fingerprint decides
+// only this convenience, never access to data or a live partition. In
+// particular, a parked client need not retain a copy of login state.
+#[derive(Default)]
+pub(super) struct Reuse {
+    pub name: Option<String>,
+    fingerprint: u64,
+    had_page: bool,
+}
+
+impl Reuse {
+    pub fn checkout(&self, name: &str, options: &Value) -> Result<(Self, bool)> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        ensure!(
+            self.name.is_none(),
+            "release the active reusable context first"
+        );
+        ensure!(options.is_object(), "expected context options");
+        let mut hash = DefaultHasher::new();
+        reuse_key(options).hash(&mut hash);
+        let fingerprint = hash.finish();
+        Ok((
+            Self {
+                name: Some(name.into()),
+                fingerprint,
+                had_page: false,
+            },
+            self.had_page && self.fingerprint == fingerprint,
+        ))
+    }
+
+    pub fn park(&self, name: &str, had_page: bool) -> Result<Self> {
+        ensure!(
+            self.name.as_deref() == Some(name),
+            "not the active reusable context"
+        );
+        Ok(Self {
+            name: None,
+            fingerprint: self.fingerprint,
+            had_page,
+        })
+    }
+
+    pub fn closed(&mut self, name: &str) {
+        if self.name.as_deref() == Some(name) {
+            *self = Self::default();
+        }
+    }
+}
+
+pub(super) fn reuse_key(params: &Value) -> Value {
+    let mut value = params.clone();
+    let map = value.as_object_mut().unwrap();
+    for field in [
+        "timeout",
+        "colorScheme",
+        "forcedColors",
+        "reducedMotion",
+        "contrast",
+        "screen",
+        "userAgent",
+        "viewport",
+        "testIdAttributeName",
+    ] {
+        map.remove(field);
+    }
+    map.retain(|name, v| match name.as_str() {
+        "selectorEngines" => v.as_array().is_none_or(|a| !a.is_empty()),
+        "javaScriptEnabled" => v != true,
+        "noDefaultViewport" | "offline" | "hasTouch" | "bypassCSP" | "isMobile"
+        | "ignoreHTTPSErrors" | "strictSelectors" | "locateOnlyVisible" => v != false,
+        "acceptDownloads" => v != "accept",
+        "serviceWorkers" => v != "allow",
+        "locale" => v != "en-US",
+        _ => true,
+    });
+    value
+}
+
+impl Browser {
+    /// Check out the reusable context for this browser. Options use the
+    /// same format as [Self::configure_context]. Native IDs escape to the
+    /// host, so each checkout receives an entirely new partition and ID.
+    /// Only a private channel server can hide and recycle a native ID.
+    pub async fn new_context_for_reuse(&mut self, name: &str, options: &Value) -> Result<String> {
+        let (lease, restore) = self.reuse.checkout(name, options)?;
+        let proxy = options
+            .get("proxy")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        let id = self.new_context_with_proxy(name, proxy).await?;
+        let opened = async {
+            Box::pin(self.configure_context(Some(name), options, true)).await?;
+            if restore {
+                let selected = self.selected.clone();
+                Box::pin(self.new_page(Some(name))).await?;
+                self.selected = selected;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(e) = opened {
+            let _ = Box::pin(self.close_context(name)).await;
+            return Err(e);
+        }
+        self.reuse = lease;
+        Ok(id)
+    }
+
+    /// Release an active checkout. Normal contexts and the shared default
+    /// cannot be released through this method, even on another controller
+    /// with the same session and context names.
+    pub async fn disconnect_from_reused_context(&mut self, name: &str) -> Result<()> {
+        let id = self.context_id(Some(name))?;
+        let parked = self
+            .reuse
+            .park(name, self.tabs().iter().any(|p| p.context == id))?;
+        Box::pin(self.close_context(name)).await?;
+        self.reuse = parked;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Defaults {
     // A site can leave data behind after all its tabs close. Track only

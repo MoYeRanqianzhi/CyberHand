@@ -57,6 +57,16 @@ impl Default for Engines {
 }
 
 impl Engines {
+    // Engine registrations contribute to the peer's compatibility
+    // check. Keep their two random identities for this connection's
+    // reusable slot, without inheriting any per-run frame installations.
+    pub fn fresh(&self) -> Self {
+        Self {
+            worlds: self.worlds.clone(),
+            installed: Default::default(),
+        }
+    }
+
     pub fn initial(&self) -> Value {
         Value::Array(
             self.worlds

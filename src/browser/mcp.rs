@@ -274,15 +274,15 @@ const TOOLS: &[Spec] = &[
     ("reload", "Reload the current page", "", ""),
     (
         "context_new",
-        "Create a named isolated context. Pass its name as isolatedContext when creating a tab.",
+        "Create a named isolated context. Enable reuse to check out this browser's private slot.",
         "name",
-        "options",
+        "options reuse",
     ),
     (
         "context_close",
-        "Close a named context owned by this connection",
+        "Close a named context. Enable release to return an active checkout for isolated reuse.",
         "name",
-        "",
+        "release reason",
     ),
     (
         "tabs",
@@ -610,6 +610,8 @@ fn property(key: &str) -> Value {
         | "clear"
         | "static"
         | "accept"
+        | "reuse"
+        | "release"
         | "headed"
         | "webmcp"
         | "fullPage"

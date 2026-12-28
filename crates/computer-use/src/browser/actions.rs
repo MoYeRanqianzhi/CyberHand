@@ -199,7 +199,7 @@ impl Browser {
                 }
                 json!({"product":self.product,"engine":self.engine().family(),"userAgent":self.user_agent(),
                 "extension":self.extension,"tabs":tabs,
-                "selected":self.selected,"contexts":self.contexts})
+                "selected":self.selected,"contexts":self.contexts,"reusableContext":self.reuse.name})
             }
             "grant-permissions" | "clear-permissions" => {
                 Box::pin(self.permissions(&tab, &action, &request)).await?
@@ -235,6 +235,12 @@ impl Browser {
             | "network-state-set"
             | "bypass-csp"
             | "javascript" => self.configure(&tab, &action, &request).await?,
+            "context-new" if request["reuse"] == true => {
+                let options = request.get("options").cloned().unwrap_or_else(|| json!({}));
+                json!(
+                    Box::pin(self.new_context_for_reuse(text(&request, "name")?, &options)).await?
+                )
+            }
             "context-new" => {
                 let proxy = request["options"]
                     .get("proxy")
@@ -245,7 +251,12 @@ impl Browser {
                 json!(Box::pin(self.new_context_with_proxy(text(&request, "name")?, proxy)).await?)
             }
             "context-close" => {
-                self.close_context(text(&request, "name")?).await?;
+                let name = text(&request, "name")?;
+                if request["release"] == true {
+                    Box::pin(self.disconnect_from_reused_context(name)).await?;
+                } else {
+                    self.close_context(name).await?;
+                }
                 Value::Null
             }
             "tab-new" => {

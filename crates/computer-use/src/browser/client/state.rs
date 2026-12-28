@@ -45,6 +45,7 @@ pub(super) struct State {
     pub sockets: super::socket::Sockets,
     pub choosers: HashMap<String, super::upload::Chooser>,
     pub engines: HashMap<String, super::selector::Engines>,
+    pub reusable_engines: Option<super::selector::Engines>,
     pub pickers: HashMap<String, super::selector::Pick>,
     pub downloads: HashMap<String, std::sync::Arc<super::artifact::Item>>,
     // Replies to events without a waiting host task. The reader sends

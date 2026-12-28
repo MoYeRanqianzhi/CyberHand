@@ -500,7 +500,17 @@ impl Channel {
             .product()
             .split_once('/')
             .map_or(self.browser.product(), |(_, v)| v);
-        let browser=self.create("","Browser",&root,json!({"name":family,"browserName":family,"version":version,"userAgent":self.browser.user_agent()}),Value::Null);
+        // Playwright's standard initializer does not promise isolated
+        // reuse. Advertise the per-connection slot explicitly so guests
+        // never reset a different connection's browser-wide checkout.
+        let browser = self.create(
+            "",
+            "Browser",
+            &root,
+            json!({"name":family,"browserName":family,"version":version,
+            "userAgent":self.browser.user_agent(),"contextReuseScope":"connection"}),
+            Value::Null,
+        );
         init["preLaunchedBrowser"] = reference(&browser);
         let playwright = self.create("", "Playwright", &root, init, Value::Null);
         for name in self.browser.contexts.keys().cloned().collect::<Vec<_>>() {

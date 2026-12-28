@@ -150,6 +150,7 @@ function __browserAPI(host,delay=__chDelay) {
             closedPages.set(state.tab,state)
         }
         const contexts = new Map()
+        let reusable
         const handlers = new Map()
         let usedHandles=false
         const nativeContexts = new Map()
@@ -284,6 +285,8 @@ function __browserAPI(host,delay=__chDelay) {
                     nativeContexts.set(row.result.contexts[key],local)
                     if(row.transport==="playwright" || row.result.transport==="playwright")context(local)
                 }
+                if(row.result.reusableContext!==undefined)
+                    reusable=row.result.reusableContext===null?undefined:context(row.result.reusableContext)
                 const current = row.result.tabs
                 for (const [key, state] of pages) {
                     if (!current.some(t => t.id === key))retire(state)
@@ -454,7 +457,9 @@ function __browserAPI(host,delay=__chDelay) {
         }
         function context(key, options={}) {
             if (contexts.has(key)) return contexts.get(key)
-            const members = () => Array.from(pages.values()).filter(s => s.ctx===key && !s.closed)
+            // A later checkout can have the same name. A retired handle
+            // must not enumerate pages from that new checkout.
+            const members = () => closed?[]:Array.from(pages.values()).filter(s => s.ctx===key && !s.closed)
             let closed=false
             const recordings=new Map()
             let manual
@@ -494,6 +499,17 @@ function __browserAPI(host,delay=__chDelay) {
                 const target=members()[0]
                 return (await send(action,{...params,contextWide:true,context:key??"",tab:target?.tab})).result
             }
+            async function closeContext(release,reason){
+                if(closed)return
+                if(release && reusable!==ctx)throw new Error("Not the active reusable context")
+                if(key===undefined)return api.close()
+                let error
+                try{await finishHar()}catch(e){error=e}
+                await send("context-close",{name:key,release,reason})
+                await ctx._didClose()
+                if(handlers.size)await retireSockets()
+                if(error)throw error
+            }
             const ctx = {
                 name:key, browser:()=>api,isClosed:()=>closed,
                 newCDPSession:page=>cdp.open(ctx,page),
@@ -519,20 +535,15 @@ function __browserAPI(host,delay=__chDelay) {
                     await ctx._events.after()
                     return state.page
                 },
-                async close() {
-                    if(closed)return
-                    if (key === undefined) return api.close()
-                    let error
-                    try{await finishHar()}catch(e){error=e}
-                    await send("context-close",{name:key})
-                    await ctx._didClose()
-                    if(handlers.size)await retireSockets()
-                    if(error)throw error
-                },
+                close:()=>closeContext(false),
+                release:reason=>closeContext(true,reason),
                 async _didClose(){
                     if(closed)return
+                    const retiring=members()
                     closed=true
-                    for(const s of members()){
+                    if(reusable===ctx)reusable=undefined
+                    for(const [native,local] of nativeContexts)if(local===key)nativeContexts.delete(native)
+                    for(const s of retiring){
                         retire(s)
                         await s.page._events.emit("close",s.page)
                         await ctx._events.emit("pageclose",s.page)
@@ -1110,6 +1121,25 @@ function __browserAPI(host,delay=__chDelay) {
                 page[action]=(selector,...args)=>page.locator(selector)[action](...args)
             return page
         }
+        async function createContext(opts,reuse) {
+            const {recordHar,name,...settings}=opts
+            const key=name || autoName("context")
+            const row=await send("context-new",{name:key,options:settings,reuse})
+            nativeContexts.set(row.result,key)
+            const ctx=context(key,opts)
+            try{
+                // Restored pages have fresh identities and already exist
+                // when the context event fires. Refresh before publishing.
+                if(reuse){reusable=ctx;await api.info()}
+                if(recordHar)await ctx._startHar(recordHar.path,recordHar,"context")
+            }catch(error){await ctx.close();throw error}
+            await browserEvents.emit("context",ctx)
+            return ctx
+        }
+        async function releaseContext(reason){
+            if(!reusable)await api.info()
+            if(reusable)await reusable.release(reason)
+        }
         const api={
             session, id:()=>id, name, page:tab=>bind(tab).page,
             userAgent:()=>userAgent, isConnected:()=>connected,
@@ -1139,18 +1169,11 @@ function __browserAPI(host,delay=__chDelay) {
                 await send("close")
                 if(error)throw error
             },async detach(){await send("detach")},
-            async newContext(opts={}) {
-                const key=opts.name || autoName("context")
-                const {recordHar,...settings}=opts
-                const row=await send("context-new",{name:key,options:settings})
-                nativeContexts.set(row.result,key)
-                const ctx=context(key,opts)
-                try{
-                    if(recordHar)await ctx._startHar(recordHar.path,recordHar,"context")
-                }catch(error){await ctx.close();throw error}
-                await browserEvents.emit("context",ctx)
-                return ctx
-            },
+            newContext:(opts={})=>createContext(opts,false),
+            newContextForReuse:(opts={})=>createContext(opts,true),
+            _newContextForReuse:(opts={})=>createContext(opts,true),
+            disconnectFromReusedContext:releaseContext,
+            _disconnectFromReusedContext:releaseContext,
             async newPage(options={}) {
                 if (typeof options==="string") return context().newPage(options)
                 // This shorthand creates a single-use context. Closing

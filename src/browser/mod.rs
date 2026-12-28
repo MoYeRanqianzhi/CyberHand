@@ -883,7 +883,7 @@ impl Instance {
                     .context("expected a new context name")?
                     .to_owned();
                 let profile = self.profile.context(&p["options"])?;
-                if matches!(self.browser, Session::Playwright(_)) {
+                if matches!(self.browser, Session::Playwright(_)) || p["reuse"] == true {
                     p["options"] = profile.context_options();
                     let result = Box::pin(self.browser.execute(p)).await?;
                     self.contexts.insert(name, profile);

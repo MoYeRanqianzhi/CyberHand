@@ -106,7 +106,21 @@ def exercise(binary, root, origin, *options):
         target=browser("tabs",session="guest",action="new",isolatedContext="task",url="/first")
         assert browser("evaluate",session="guest",tab=target["tab"],function="()=>innerWidth")["result"]==711
         browser("context_close","b",session="guest",name="task",fail=True)
+        browser("context_close",session="guest",name="task",release=True,fail=True)
         browser("context_close",session="guest",name="task")
+        # Matching names refer to different private slots even when two
+        # host threads are connected to the exact same browser server.
+        browser("connect","b",session="guest",preset="peer")
+        def checkout(thread):
+            return browser("context_new",thread,session="guest",name="task",reuse=True)["result"]
+        first=checkout("a")
+        second=checkout("b")
+        assert first!=second
+        other=browser("tabs","b",session="guest",action="new",isolatedContext="task",url="/first")
+        browser("context_close",session="guest",name="task",release=True,reason="next case")
+        assert checkout("a") not in (first,second)
+        assert browser("evaluate","b",session="guest",tab=other["tab"],function="()=>document.title")["result"]=="Local only"
+        browser("close","b",session="guest")
         browser("close",session="guest")
         browser("server_close","b",session="private",fail=True)
         assert browser("server_status",session="private")["result"]["bound"]

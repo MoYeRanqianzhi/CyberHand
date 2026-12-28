@@ -186,6 +186,25 @@ impl State {
 }
 
 impl PlaywrightBrowser {
+    /// Check out this connection's reusable context. The name and
+    /// public IDs never identify the parked partition. On servers with
+    /// no per-connection reuse guarantee a new private context preserves
+    /// isolation, including when two callers use the same name.
+    pub async fn new_context_for_reuse(&mut self, name: &str, options: &Value) -> Result<String> {
+        let (lease, restore) = self.reuse.checkout(name, options)?;
+        let id = self.configured_context(name, options, true).await?;
+        if restore && !self.isolated_reuse() {
+            let selected = self.selected.clone();
+            if let Err(e) = Box::pin(self.new_page(Some(name))).await {
+                let _ = self.close_context(name).await;
+                return Err(e);
+            }
+            self.selected = selected;
+        }
+        self.reuse = lease;
+        Ok(id)
+    }
+
     // Context creation is also implicit on the first tab opened
     // under a new name. Keep viewport, storage and local video output
     // identical regardless of which command opens the context.
@@ -193,8 +212,11 @@ impl PlaywrightBrowser {
         &mut self,
         name: &str,
         options: &Value,
+        reuse: bool,
     ) -> Result<String> {
-        let id = self.create_context(name, context_options(options)?).await?;
+        let id = self
+            .create_context(name, context_options(options)?, reuse)
+            .await?;
         if let Err(error) = self
             .video_directory(&id, &options["recordVideo"]["dir"])
             .await
@@ -349,7 +371,8 @@ impl PlaywrightBrowser {
                     tab.clone_from(&self.selected)
                 }
                 json!({"product":self.version,"engine":self.engine.family(),"userAgent":self.user_agent,
-                    "selected":self.selected,"tabs":self.tabs(),"contexts":self.contexts(),"transport":"playwright"})
+                    "selected":self.selected,"tabs":self.tabs(),"contexts":self.contexts(),"transport":"playwright",
+                    "reusableContext":self.reuse.name})
             }
             name if name.starts_with("cdp-") => {
                 Box::pin(self.cdp_command(&tab, name, &p, limit)).await?
@@ -401,10 +424,24 @@ impl PlaywrightBrowser {
             "event-cursor" | "events" | "wait-for-event" => self.events(&tab, action, &p).await?,
             "context-new" => {
                 let name = text(&p, "name")?;
-                json!(self.configured_context(name, &p["options"]).await?)
+                if p["reuse"] == true {
+                    let options = p.get("options").cloned().unwrap_or_else(|| json!({}));
+                    json!(Box::pin(self.new_context_for_reuse(name, &options)).await?)
+                } else {
+                    json!(self.configured_context(name, &p["options"], false).await?)
+                }
             }
             "context-close" => {
-                self.close_context(text(&p, "name")?).await?;
+                let name = text(&p, "name")?;
+                if p["release"] == true {
+                    self.disconnect_from_reused_context(
+                        name,
+                        p["reason"].as_str().unwrap_or("context released"),
+                    )
+                    .await?;
+                } else {
+                    self.close_context(name).await?;
+                }
                 tab.clone_from(&self.selected);
                 Value::Null
             }
