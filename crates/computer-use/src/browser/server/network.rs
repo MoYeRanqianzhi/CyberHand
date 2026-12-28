@@ -137,6 +137,19 @@ impl Channel {
         let index = object.data["index"]
             .as_u64()
             .context("missing request index")?;
+        if method == "rawRequestHeaders"
+            && let Some(route) = self.objects.values().find(|o| {
+                o.kind == "Route"
+                    && o.data["request"]
+                        .as_str()
+                        .and_then(|id| self.objects.get(id))
+                        .is_some_and(|req| req.data["index"] == index)
+            })
+        {
+            return Ok(Command::Reply(
+                json!({"headers":pairs(&route.data["headers"])}),
+            ));
+        }
         let browser = self.browser.view();
         let tab = object.scope.tab.clone();
         let method = method.to_owned();
@@ -179,7 +192,7 @@ impl Channel {
         let guid = self.traffic.requests.get(&index.as_u64()?)?;
         (self.objects[guid].scope.tab == scope.tab).then(|| guid.clone())
     }
-    fn publish_request(&mut self, scope: &Scope, d: &Value) -> Result<String> {
+    pub(super) fn publish_request(&mut self, scope: &Scope, d: &Value) -> Result<String> {
         if let Some(guid) = self.request_guid(scope, &d["index"]) {
             return Ok(guid);
         }

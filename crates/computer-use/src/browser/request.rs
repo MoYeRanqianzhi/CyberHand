@@ -150,21 +150,24 @@ fn pairs(value: &Value) -> Result<String> {
     Ok(query.finish())
 }
 
+pub(super) fn transport_header(name: &HeaderName) -> bool {
+    matches!(
+        *name,
+        header::HOST
+            | header::TRANSFER_ENCODING
+            | header::UPGRADE
+            | header::CONNECTION
+            | header::PROXY_AUTHORIZATION
+            | header::PROXY_AUTHENTICATE
+            | header::TRAILER
+    )
+}
 fn fields(headers: &mut HeaderMap, names: &mut headers::Spellings, v: &Value) -> Result<()> {
     for h in super::route::headers(v)? {
         let raw = text(&h, "name")?;
         let name = HeaderName::from_bytes(raw.as_bytes())?;
         ensure!(
-            !matches!(
-                name,
-                header::HOST
-                    | header::TRANSFER_ENCODING
-                    | header::UPGRADE
-                    | header::CONNECTION
-                    | header::PROXY_AUTHORIZATION
-                    | header::PROXY_AUTHENTICATE
-                    | header::TRAILER
-            ),
+            !transport_header(&name),
             "unsupported transport header {name}"
         );
         if name != header::CONTENT_LENGTH && name != header::ACCEPT_ENCODING {

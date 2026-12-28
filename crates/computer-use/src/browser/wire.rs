@@ -25,6 +25,7 @@ type Command = (Value, Option<Response>, Option<Uuid>);
 enum Work {
     One(Command),
     Cleanup(Vec<Effect>),
+    Wake,
 }
 
 // A transport returns one normalized message at a time. It may need to
@@ -300,6 +301,11 @@ impl Wire {
             self.enqueue(Work::Cleanup(effects))
         }
     }
+    // A fallback between script owners makes work available without
+    // sending a protocol command or receiving another browser event.
+    pub fn wake(&self) {
+        self.enqueue(Work::Wake)
+    }
     fn enqueue(&self, work: Work) {
         if let Err(mpsc::error::TrySendError::Full(work)) = self.tx.try_send(work)
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
@@ -356,6 +362,10 @@ async fn pump(
         let mut commands = Vec::new();
         tokio::select! {
             command = rx.recv() => match command {
+                Some(Work::Wake)=>{
+                    update.send_modify(|v| *v=v.wrapping_add(1));
+                    continue;
+                }
                 Some(Work::One(command)) => {
                     // Send the delta first, before even a data: navigation
                     // can discard rule usage in the previous renderer.
@@ -455,7 +465,15 @@ async fn pump(
                         effects.splice(index..index,shared.inherited_scripts(&sid));
                     }
                     for ((session, method, params),script) in effects {
-                        if attaching && (shared.engine.inspector() || script.is_some() || method=="Runtime.addBinding" || method=="Fetch.enable" || method=="Page.startScreencast" ||
+                        // A fast Chromium navigation can commit before
+                        // Page.enable replies. The lifecycle replay then
+                        // says "load" without a frameNavigated event, so
+                        // a subscribed client still sees about:blank.
+                        if attaching && (shared.engine.inspector() || script.is_some() ||
+                                // A shared tab may have only a viewing
+                                // grant. Network access is optional there.
+                                (shared.owned && method=="Network.enable") ||
+                                matches!(method,"Page.enable"|"Page.setLifecycleEventsEnabled"|"Runtime.addBinding"|"Fetch.enable"|"Page.startScreencast") ||
                                 method.starts_with("Emulation.") || method=="Network.setExtraHTTPHeaders" || method=="Page.setBypassCSP")
                             && let Some(t)=shared.targets.iter_mut().find(|t| t.session==session && t.info.kind=="page"){
                             t.initializing+=1;

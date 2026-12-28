@@ -35,6 +35,8 @@ pub(super) struct Routes {
 struct Paused {
     run: Uuid,
     rule: Uuid,
+    wide: bool,
+    channel: bool,
     ticket: Uuid,
     request: Value,
     delivered: bool,
@@ -111,6 +113,7 @@ impl Login {
 
 struct Rule {
     wide: bool,
+    channel: bool,
     handler: Option<Uuid>,
     recording: Option<(Uuid, Uuid)>,
     archive: Option<Archive>,
@@ -424,6 +427,49 @@ fn replace(headers: &mut Vec<Value>, value: Value) {
     headers.push(value);
 }
 
+// A Playwright continue supplies a complete replacement for editable
+// fields. Keep browser-managed fields, including the cookie jar and
+// security metadata, on the original request.
+fn protected(header: &Value) -> bool {
+    let name = header["name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "accept-charset"
+        | "accept-encoding"
+        | "access-control-request-headers"
+        | "access-control-request-method"
+        | "connection"
+        | "content-length"
+        | "cookie"
+        | "date"
+        | "dnt"
+        | "expect"
+        | "host"
+        | "keep-alive"
+        | "origin"
+        | "referer"
+        | "set-cookie"
+        | "te"
+        | "trailer"
+        | "transfer-encoding"
+        | "upgrade"
+        | "via" => true,
+        "x-http-method" | "x-http-method-override" | "x-method-override" => {
+            header["value"].as_str().is_some_and(|v| {
+                v.split(',').any(|part| {
+                    matches!(
+                        part.trim().to_ascii_uppercase().as_str(),
+                        "CONNECT" | "TRACE" | "TRACK"
+                    )
+                })
+            })
+        }
+        _ => name.starts_with("sec-") || name.starts_with("proxy-"),
+    }
+}
+
 pub(super) fn origin(s: &str) -> Result<Url> {
     let url = Url::parse(s)?;
     ensure!(
@@ -599,6 +645,7 @@ impl Rule {
             resource: p["resourceType"].as_str().map(String::from),
             hits: AtomicU64::new(0),
             wide: p["contextWide"] == true,
+            channel: p["action"] == "channel-routes",
             limit,
             response,
             reason,
@@ -715,6 +762,32 @@ impl Routes {
 
     pub fn waiting(&self, run: Uuid) -> bool {
         self.paused.iter().any(|p| p.run == run && !p.delivered)
+    }
+
+    pub fn take_channel(
+        &mut self,
+        run: Uuid,
+        tab: &str,
+        session: &str,
+        traffic: &mut super::network::Traffic,
+    ) -> Option<Value> {
+        let item = self
+            .paused
+            .iter_mut()
+            .find(|p| p.run == run && !p.delivered)?;
+        item.delivered = true;
+        let mut request = traffic.intercepted(session, &item.request);
+        // A previous controlling peer may have changed this request.
+        // The journal index still names the same transfer.
+        let req = &item.request["request"];
+        if item.request.get("overrides").is_some() {
+            request["url"] = req["url"].clone();
+            request["method"] = req["method"].clone();
+            request["requestHeaders"] = req["headers"].clone();
+            request["requestBody"] = req["postData"].clone();
+            request["requestBodyBase64"] = json!(super::network::post_bytes(req));
+        }
+        Some(json!({"tab":tab,"ticket":item.ticket.to_string(),"wide":item.wide,"request":request}))
     }
 
     pub fn take(&mut self, run: Uuid, tab: &str) -> Option<Value> {
@@ -851,10 +924,24 @@ impl Routes {
             _ => bail!("unknown route response"),
         }
         let rule = Rule::parse(&options)?;
+        let replacement = if self.paused[at].channel
+            && matches!(decision, "continue" | "fallback")
+            && options.get("headers").is_some()
+        {
+            let mut fields = super::network::pairs(&self.paused[at].request["request"]["headers"]);
+            fields.retain(protected);
+            fields.extend(rule.headers.iter().filter(|h| !protected(h)).cloned());
+            Some(Value::Array(fields))
+        } else {
+            None
+        };
         let item = self.paused.remove(at);
         let id = item.request["requestId"].clone();
         let network = item.request["networkId"].clone();
         let (method, mut args) = rule.decision(&item.request);
+        if let Some(headers) = replacement {
+            args["headers"] = headers;
+        }
         if method == "Fetch.continueRequest" {
             Self::inherit_edits(&item.request, &mut args)
         }
@@ -863,11 +950,23 @@ impl Routes {
                 .rules
                 .iter()
                 .position(|r| r.id == item.rule)
-                .unwrap_or(0);
+                .unwrap_or(if item.channel { self.rules.len() } else { 0 });
             // Apply fallback edits first. A URL or body replacement can
             // turn a previous HAR miss into a match for the next rule.
             if before != 0 {
                 let mut next = item.request;
+                if item.channel {
+                    // The official page handler already tried the same
+                    // peer's context rules. Never loop back through them,
+                    // even if a handler changed patterns while pending.
+                    if !next["visitedPeers"].is_array() {
+                        next["visitedPeers"] = json!([]);
+                    }
+                    next["visitedPeers"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!(run.to_string()));
+                }
                 if next.get("originalUrl").is_none() {
                     next["originalUrl"] = next["request"]["url"].clone()
                 }
@@ -901,7 +1000,7 @@ impl Routes {
     }
 
     pub fn active(&self) -> bool {
-        self.handles_challenges() || !self.rules.is_empty()
+        self.handles_challenges() || !self.rules.is_empty() || !self.paused.is_empty()
     }
     pub fn enable(&self) -> Value {
         json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}],"handleAuthRequests":self.handles_challenges()})
@@ -984,6 +1083,13 @@ impl Routes {
         let rule = self.rules[..before]
             .iter()
             .rev()
+            .filter(|r| {
+                !r.channel
+                    || !p["visitedPeers"].as_array().is_some_and(|peers| {
+                        r.handler
+                            .is_some_and(|run| peers.iter().any(|id| *id == run.to_string()))
+                    })
+            })
             .filter(|r| r.matches(p))
             .find(|r| {
                 if r.handler.is_none()
@@ -1014,6 +1120,8 @@ impl Routes {
                 self.paused.push(Paused {
                     run,
                     rule: rule.id,
+                    wide: rule.wide,
+                    channel: rule.channel,
                     ticket: Uuid::new_v4(),
                     request: p.clone(),
                     delivered: false,
@@ -1122,21 +1230,49 @@ impl Routes {
         credentials: Option<Credentials>,
     ) -> Result<Value> {
         match action {
-            "route" | "route-from-har" => {
-                let r = rule.unwrap();
+            "route" | "route-from-har" | "channel-routes" => {
+                // Channel pattern updates replace exactly one scope in
+                // one connection. Validate before mutating the old rule.
+                let existing = if action == "channel-routes" {
+                    let run = super::callbacks::run_id(p)?;
+                    self.rules.iter().position(|r| {
+                        r.channel && r.handler == Some(run) && r.wide == (p["contextWide"] == true)
+                    })
+                } else {
+                    None
+                };
+                let Some(r) = rule else {
+                    if let Some(i) = existing {
+                        self.rules.remove(i);
+                    }
+                    return Ok(Value::Null);
+                };
                 ensure!(
-                    self.rules.len() < 256
-                        && self.rules.iter().map(|r| r.bytes).sum::<usize>() + r.bytes <= 32 << 20,
+                    (existing.is_some() || self.rules.len() < 256)
+                        && self
+                            .rules
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| Some(*i) != existing)
+                            .map(|(_, r)| r.bytes)
+                            .sum::<usize>()
+                            + r.bytes
+                            <= 32 << 20,
                     "route budget exceeded"
                 );
                 let result = r.describe();
-                self.rules.push(r);
+                if let Some(i) = existing {
+                    self.rules[i] = r;
+                } else {
+                    self.rules.push(r);
+                }
                 Ok(result)
             }
             "unroute" => {
                 let old = self.rules.len();
                 self.rules.retain(|r| {
-                    r.wide != (p["contextWide"] == true)
+                    r.channel
+                        || r.wide != (p["contextWide"] == true)
                         || p.get("pattern").is_some_and(|v| *v != r.source)
                         || p.get("id").is_some_and(|id| *id != r.id.to_string())
                 });
@@ -1152,13 +1288,55 @@ impl Routes {
     }
 }
 
+impl super::events::State {
+    // A disconnected peer no longer participates in routing a borrowed
+    // page. Let the remaining owners decide pending requests, exactly as
+    // if that peer had fallen back. Private pages and cancelled local
+    // scripts use the normal abort path.
+    pub fn detach_routes(&mut self, run: Uuid, cleanup: &mut Vec<Effect>) -> bool {
+        let mut wake = false;
+        for target in &mut self.targets {
+            if self.guest_contexts.contains(&target.info.context) {
+                continue;
+            }
+            let routes = &mut target.routes;
+            let tickets = routes
+                .paused
+                .iter_mut()
+                .filter(|item| item.run == run && item.channel)
+                .map(|item| {
+                    item.delivered = true;
+                    item.ticket
+                })
+                .collect::<Vec<_>>();
+            for ticket in tickets {
+                let params = json!({"_script":run.to_string(),"ticket":ticket.to_string(),"decision":"fallback","options":{}});
+                if let Ok((network, effect)) = routes.answer(&target.session, &params) {
+                    routes.record_hits(&target.session, &mut self.hars);
+                    if let Some(effect) = effect {
+                        if effect.1 == "Fetch.fulfillRequest" {
+                            self.traffic
+                                .synthetic(&target.session, &network, &effect.2["body"]);
+                        }
+                        cleanup.push(effect);
+                    } else {
+                        wake = true;
+                    }
+                    routes.disable_if_idle(&target.session, true, cleanup);
+                }
+            }
+        }
+        wake
+    }
+}
+
 impl super::Browser {
     pub(super) async fn routing(&self, tab: &str, action: &str, p: &Value) -> Result<Value> {
         let wire = &self.wire;
         if action == "route-answer" {
             let ticket = Uuid::parse_str(text(p, "ticket")?)?;
             let run = super::callbacks::run_id(p)?;
-            let effect = wire.state(|s| -> Result<_> {
+            let (effect, idle) = wire.state(|s| -> Result<_> {
                 let t = s
                     .targets
                     .iter_mut()
@@ -1174,11 +1352,24 @@ impl super::Browser {
                 if let Some((_, "Fetch.fulfillRequest", args)) = &effect {
                     s.traffic.synthetic(&t.session, &network, &args["body"]);
                 }
-                Ok(effect)
+                Ok((effect, (!t.routes.active()).then(|| t.session.clone())))
             })?;
-            if let Some((session, method, args)) = effect {
-                wire.call(&session, method, args).await?;
+            let result = if let Some((session, method, args)) = effect {
+                wire.call(&session, method, args).await.map(|_| ())
+            } else {
+                wire.wake();
+                Ok(())
+            };
+            if let Some(sid) = idle {
+                let mut effects = vec![];
+                wire.state(|s| {
+                    if let Some(t) = s.find(&sid) {
+                        t.routes.disable_if_idle(&sid, true, &mut effects)
+                    }
+                });
+                wire.release_all(effects);
             }
+            result?;
             return Ok(Value::Null);
         }
         let wide = p["contextWide"] == true;
@@ -1211,10 +1402,11 @@ impl super::Browser {
                 ))
             });
         }
-        let rule = matches!(action, "route" | "route-from-har")
-            .then(|| Rule::parse(p))
-            .transpose()?
-            .map(Arc::new);
+        let rule = (matches!(action, "route" | "route-from-har")
+            || (action == "channel-routes" && p.get("pattern").is_some()))
+        .then(|| Rule::parse(p))
+        .transpose()?
+        .map(Arc::new);
         let added = rule.as_ref().map(|r| r.id);
         let engine = self.engine();
         let auth = action == "set-http-credentials";

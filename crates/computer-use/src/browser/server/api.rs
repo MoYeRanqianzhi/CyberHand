@@ -31,6 +31,20 @@ pub(super) struct Store {
 }
 
 impl Store {
+    // The response ID is meaningful only on the channel that issued
+    // it. A disposed response cannot be used for a later fulfillment.
+    pub fn body(&self, uid: &str) -> Result<Value> {
+        Ok(json!(
+            STANDARD.encode(
+                &self
+                    .bodies
+                    .get(uid)
+                    .context("API response was disposed")?
+                    .data
+            )
+        ))
+    }
+
     pub fn dispose(&mut self, guid: &str) {
         self.clients.remove(guid);
         self.bodies.retain(|_, b| b.owner != guid);
@@ -101,8 +115,20 @@ fn options(p: &Value) -> Result<Value> {
     copy(
         p,
         &mut out,
-        "method headers jsonData failOnStatusCode ignoreHTTPSErrors maxRedirects maxRetries timeout",
+        "method jsonData failOnStatusCode ignoreHTTPSErrors maxRedirects maxRetries timeout",
     );
+    if let Some(rows) = p.get("headers") {
+        // Route.fetch sends the browser's original header list. A new
+        // connection owns its host, framing and proxy negotiation.
+        let mut fields = Vec::new();
+        for pair in crate::browser::route::headers(rows)? {
+            let name = hyper::header::HeaderName::from_bytes(text(&pair, "name")?.as_bytes())?;
+            if !crate::browser::request::transport_header(&name) {
+                fields.push(pair);
+            }
+        }
+        out["headers"] = Value::Array(fields);
+    }
     if let Some(raw) = p.get("encodedParams") {
         out["params"] = json!(raw.as_str().context("expected query string")?);
     } else if let Some(params) = p.get("params") {
@@ -252,11 +278,13 @@ mod tests {
     #[test]
     fn repeated_fields_and_binary_uploads_keep_wire_order() -> Result<()> {
         let opt = options(&json!({
+            "headers":[{"name":"Connection","value":"close"},{"name":"x-value","value":"1"},{"name":"Host","value":"override.test"}],
             "params":[{"name":"a","value":"1"},{"name":"b","value":" "},{"name":"a","value":"+"}],
             "multipartData":[{"name":"x","value":"A"},{"name":"y","value":"B"},
                 {"name":"x","file":{"name":"c.bin","buffer":"AP8="}}]
         }))?;
         assert_eq!(opt["params"], "a=1&b=+&a=%2B");
+        assert_eq!(opt["headers"], json!([{"name":"x-value","value":"1"}]));
         assert_eq!(opt["multipart"][2]["value"]["base64"], "AP8=");
         assert!(options(&json!({"multipartData":[{"name":"x","file":{"path":"p"}}]})).is_err());
         Ok(())

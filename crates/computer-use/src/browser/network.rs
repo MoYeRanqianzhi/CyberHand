@@ -22,6 +22,9 @@ pub(super) struct Traffic {
     // Chromium can pause Fetch before Network announces the request.
     // The paused request's native ID is scoped to its attachment.
     early: VecDeque<EarlyBody>,
+    // A channel route can publish a Request before the Network event.
+    // Reserve its index until the matching native request arrives.
+    reserved: VecDeque<(String, String, u64)>,
     entries: VecDeque<Entry>,
     next: u64,
     bytes: usize,
@@ -172,6 +175,39 @@ impl Traffic {
             .map(|r| r.data.clone())
     }
 
+    pub(super) fn intercepted(&mut self, session: &str, paused: &Value) -> Value {
+        let native = paused["networkId"].as_str().filter(|v| !v.is_empty());
+        if let Some(id) = native
+            && let Some(row) =
+                self.requests.iter().rev().find(|r| {
+                    r.session == session && r.native == id && r.response == 0 && r.end == 0
+                })
+        {
+            return row.data.clone();
+        }
+        let index = if let Some((_, _, index)) = self
+            .reserved
+            .iter()
+            .find(|(sid, id, _)| sid == session && native == Some(id.as_str()))
+        {
+            *index
+        } else {
+            self.next += 1;
+            if let Some(id) = native {
+                if self.reserved.len() >= 512 {
+                    self.reserved.pop_front();
+                }
+                self.reserved
+                    .push_back((session.to_owned(), id.to_owned(), self.next));
+            }
+            self.next
+        };
+        let req = &paused["request"];
+        json!({"index":index,"url":req["url"],"method":req["method"],"requestHeaders":req["headers"],
+            "resourceType":paused["resourceType"],"frameId":paused["frameId"],
+            "requestBody":req["postData"],"requestBodyBase64":post_bytes(req)})
+    }
+
     pub fn synthetic(&mut self, session: &str, network: &Value, body: &Value) {
         let (Some(native), Some(data)) = (network.as_str(), body.as_str()) else {
             return;
@@ -308,6 +344,8 @@ impl Traffic {
     pub fn remove(&mut self, sessions: &[String]) {
         self.activity.remove(sessions);
         self.early.retain(|r| !sessions.contains(&r.session));
+        self.reserved
+            .retain(|(session, _, _)| !sessions.contains(session));
         self.requests.retain(|r| !sessions.contains(&r.session));
         self.entries.retain(|r| !sessions.contains(&r.session));
         self.recount();
@@ -399,6 +437,16 @@ impl Traffic {
             }
             "Network.requestWillBeSent" => {
                 let synthetic = self.early_body(session, native);
+                let index = if let Some(i) = self
+                    .reserved
+                    .iter()
+                    .position(|(sid, id, _)| sid == session && id == native)
+                {
+                    self.reserved.remove(i).unwrap().2
+                } else {
+                    self.next += 1;
+                    self.next
+                };
                 let mut redirected = None;
                 if let Some(response) = p.get("redirectResponse")
                     && let Some(previous) = self
@@ -411,7 +459,7 @@ impl Traffic {
                     previous.response(response, sequence);
                     previous.end = sequence;
                     redirected = Some(previous.index);
-                    previous.data["redirectedTo"] = json!(self.next + 1);
+                    previous.data["redirectedTo"] = json!(index);
                     previous.bytes = previous.weight();
                     self.bytes += previous.bytes;
                 }
@@ -427,13 +475,12 @@ impl Traffic {
                 {
                     redirected = Some(previous.index);
                     self.bytes -= previous.bytes;
-                    previous.data["redirectedTo"] = json!(self.next + 1);
+                    previous.data["redirectedTo"] = json!(index);
                     previous.bytes = previous.weight();
                     self.bytes += previous.bytes;
                 }
                 let input = &p["request"];
-                self.next += 1;
-                let mut data = json!({"index":self.next,"url":input["url"],"method":input["method"],"time":p["wallTime"],
+                let mut data = json!({"index":index,"url":input["url"],"method":input["method"],"time":p["wallTime"],
                     "timestamp":p["timestamp"],"loaderId":p["loaderId"],"resourceType":p["type"],"requestHeaders":input["headers"],
                     "hasPostData":input["hasPostData"]==true,"redirectedFrom":redirected,"frameId":p["frameId"],
                     "initiator":p["initiator"]["type"],"worker":target.info.kind.contains("worker")});
@@ -451,7 +498,7 @@ impl Traffic {
                 let bytes = bytes + synthetic.as_deref().map_or(0, str::len);
                 self.bytes += bytes;
                 self.requests.push_back(Request {
-                    index: self.next,
+                    index,
                     cleared: false,
                     session: session.into(),
                     native: native.into(),
@@ -568,11 +615,19 @@ fn fulfilled_bytes_follow_the_native_request_in_either_event_order() {
         json!({"method":"Network.requestWillBeSent","sessionId":session,
         "params":{"requestId":"1","type":"Fetch","request":{"url":"http://localhost/same"}}})
     };
+    let pause = json!({"networkId":"1","request":{"url":"http://localhost/same"}});
+    let first = s.traffic.intercepted("a", &pause);
+    assert_eq!(s.traffic.intercepted("a", &pause)["index"], first["index"]);
     s.traffic.synthetic("a", &json!("1"), &json!("QQ=="));
     s.event(announce("b"));
+    let second = s.traffic.intercepted("b", &pause);
+    assert_ne!(first["index"], second["index"]);
     s.traffic.synthetic("b", &json!("1"), &json!("Qg=="));
     s.traffic.recount();
     s.event(announce("a"));
+    assert_eq!(s.traffic.requests[1].index, first["index"]);
+    assert_eq!(s.traffic.requests[0].index, second["index"]);
+    assert!(s.traffic.reserved.is_empty());
     assert_eq!(s.traffic.requests[0].synthetic.as_deref(), Some("Qg=="));
     assert_eq!(s.traffic.requests[1].synthetic.as_deref(), Some("QQ=="));
     assert!(s.traffic.early.is_empty());

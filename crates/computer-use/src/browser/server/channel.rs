@@ -143,6 +143,7 @@ impl Channel {
         loop {
             self.events()?;
             self.bindings().await?;
+            self.routes().await?;
             self.flush(stream).await?;
             if self.closing {
                 return Ok(());
@@ -153,7 +154,8 @@ impl Channel {
                     if result.is_err(){return Ok(())}
                     self.revoke(&visible.borrow_and_update());
                 },
-                _=wire.wait(|s|(s.journal.advanced(cursor) || s.calls.waiting(self.run)).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
+                _=wire.wait(|s|(s.journal.advanced(cursor) || s.calls.waiting(self.run) ||
+                    s.targets.iter().any(|t|t.routes.waiting(self.run))).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
                 Some(done)=pending.next(),if !pending.is_empty()=>{
                     active.remove(&done.id);
                     self.events()?;
@@ -517,6 +519,10 @@ impl Channel {
             ("APIRequestContext", _) => return self.api_command(guid, &object, method, params),
             ("Request" | "Response", _) => return self.network_command(&object, method),
             ("BindingCall", _) => return self.answer_binding(&object, method, params),
+            ("Route", _) => return self.answer_route(&object, method, params),
+            ("BrowserContext" | "Page", "setNetworkInterceptionPatterns") => {
+                Box::pin(self.interception(&object, params)).await?
+            }
             ("BrowserContext", "newPage") => {
                 ensure!(
                     self.browser.tabs().len() < 128,
@@ -670,7 +676,13 @@ impl Channel {
                 }
                 json!({"properties":props})
             }
-            "dispose" | "resolve" | "reject" => {
+            "dispose"
+            | "resolve"
+            | "reject"
+            | "abort"
+            | "continue"
+            | "fulfill"
+            | "redirectNavigationRequest" => {
                 self.dispose(guid);
                 json!({})
             }

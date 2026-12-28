@@ -81,11 +81,12 @@ impl ScriptCommands {
         }
         self.pending
             .retain(|_, p| run.is_some_and(|id| p.run != id));
-        let effects = browser.wire.state(|s| {
+        let (effects, wake) = browser.wire.state(|s| {
             for defaults in s.defaults.values_mut() {
                 defaults.routes.release("", run);
             }
             let mut cleanup = s.release_bindings(run);
+            let wake = browser.guest && run.is_some_and(|id| s.detach_routes(id, &mut cleanup));
             cleanup.extend(s.sessions.release(run));
             s.traces.retain(|_, trace| trace.retain(run));
             s.hars.release(run);
@@ -107,9 +108,12 @@ impl ScriptCommands {
                 effects.extend(t.handles.release(&t.session, run));
                 effects
             }));
-            cleanup
+            (cleanup, wake)
         });
         browser.wire.release_all(effects);
+        if wake {
+            browser.wire.wake();
+        }
     }
 
     /// Service an operation for a script. The embedding host supplies a

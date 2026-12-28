@@ -78,6 +78,12 @@ async function network(a,b){
         }
         if(req.url==='/broken')return req.socket.destroy()
         if(req.url==='/from')return res.end(req.headers.referer||'none')
+        if(req.url==='/changed'){
+            const chunks=[]
+            for await(const part of req)chunks.push(part)
+            res.setHeader('Content-Type','application/json')
+            return res.end(JSON.stringify([req.method,req.headers['x-keep'],req.headers['x-drop']??null,Buffer.concat(chunks).toString('hex')]))
+        }
         res.setHeader('Content-Type','text/html; charset=utf-8')
         res.setHeader('X-Test-Channel','document')
         res.end('<title>Network</title><link rel="icon" href="data:,">')
@@ -174,6 +180,7 @@ async function network(a,b){
         assert(ws.isClosed())
         const ref=await a.goto(base+'/from',{referer:base+'/source'})
         assert.equal(await ref.text(),base+'/source')
+        await routes(a,base,events)
         assert.deepEqual(other,[])
     }finally{
         a.off('request',observe)
@@ -230,6 +237,99 @@ async function bindings(a,b){
     await a.goto('data:text/html,<title>Clean</title>')
     assert.equal(await a.evaluate(()=>typeof window.fromInit),'undefined')
 }
+// Route handlers can wait on the same connection that is waiting on
+// an evaluation or navigation. Never infer identity from the URL.
+async function routes(page,base,events){
+    const ctx=page.context()
+    const calls=[]
+    await ctx.route('**/layer',async route=>{
+        calls.push(['context',route.request().headers()['x-page']??'none'])
+        await route.fulfill({json:{layer:2}})
+    })
+    await page.route(/\/LAYER$/i,async route=>{
+        calls.push(['page',route.request().frame()===page.mainFrame()])
+        await route.fallback({headers:{...route.request().headers(),'x-page':'edited'}})
+    },{times:1})
+    await page.route('**/document',route=>route.fulfill({contentType:'text/html',status:202,body:'<title>Routed</title>'}))
+    const doc=await page.goto(base+'/document')
+    assert.equal(await page.title(),'Routed')
+    assert.equal(doc.status(),202)
+    const layers=await page.evaluate(async()=>[await (await fetch('/layer')).json(),await (await fetch('/layer')).json()])
+    assert.deepEqual(layers,[{layer:2},{layer:2}])
+    assert.deepEqual(calls,[['page',true],['context','edited'],['context','none']])
+    const same=new Map()
+    await page.route('**/same',async route=>{
+        const req=route.request()
+        const value=Number(await req.headerValue('x-num'))
+        same.set(value,req)
+        await route.fulfill({body:Buffer.from([value,255]),contentType:'application/octet-stream'})
+    })
+    const replies=await page.evaluate(()=>Promise.all([1,2,3,4].map(async n=>{
+        const response=await fetch('/same',{headers:{'X-Num':String(n)}})
+        return Array.from(new Uint8Array(await response.arrayBuffer()))
+    })))
+    assert.deepEqual(replies,[[1,255],[2,255],[3,255],[4,255]])
+    assert.equal(same.size,4)
+    for(const [n,req] of same){
+        assert(events.includes(req))
+        assert.deepEqual(await (await req.response()).body(),Buffer.from([n,255]))
+    }
+    await page.route('**/proxy',async route=>{
+        const fetched=await route.fetch({url:base+'/echo',method:'POST',postData:Buffer.from([2,0,255,42])})
+        await route.fulfill({response:fetched,status:203})
+        await fetched.dispose()
+    })
+    assert.deepEqual(await page.evaluate(async()=>{
+        const r=await fetch('/proxy')
+        return [r.status,Array.from(new Uint8Array(await r.arrayBuffer()))]
+    }),[203,[2,0,255,42]])
+    await page.route('**/edit',route=>route.continue({url:base+'/changed',method:'POST',
+        headers:{'x-keep':'kept'},postData:Buffer.from([5,0,255])}))
+    assert.deepEqual(await page.evaluate(async()=>await (await fetch('/edit',{headers:{'X-Drop':'removed'}})).json()),
+        ['POST','kept',null,'0500ff'])
+    await page.route('**/abort',route=>route.abort('blockedbyclient'))
+    assert.equal(await page.evaluate(()=>fetch('/abort').then(()=>true,()=>false)),false)
+    await page.unrouteAll({behavior:'wait'})
+    assert.deepEqual(await page.evaluate(async()=>await (await fetch('/layer')).json()),{layer:2})
+    await ctx.unrouteAll()
+    assert((await page.evaluate(async()=>(await fetch('/layer')).text())).includes('Network'))
+}
+
+// Two clients share only the owner-published context. Replacing,
+// removing or disconnecting one client's rules must preserve its peer's.
+async function sharedRoutes(first){
+    const page=await first.contexts()[0].newPage()
+    const server=http.createServer((req,res)=>{
+        res.setHeader('Content-Type','text/html')
+        res.end('plain')
+    })
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    const origin='http://127.0.0.1:'+server.address().port
+    try{
+        for(let i=0;i<4;i++){
+            await page.goto(origin+'/parent'+i)
+            assert.equal(page.url(),origin+'/parent'+i)
+        }
+        const next=await connect()
+        const sibling=next.contexts()[0].pages().find(p=>p.url()===page.url())
+        assert(sibling)
+        const read=()=>sibling.evaluate(async()=>(await fetch('/scope')).text())
+        await page.route('**/scope',route=>route.fulfill({body:'first'}))
+        await sibling.route('**/scope',route=>route.fallback())
+        assert.equal(await read(),'first')
+        await sibling.unrouteAll()
+        assert.equal(await read(),'first')
+        await sibling.route('**/scope',route=>route.fulfill({body:'second'}))
+        await first.close()
+        assert.equal(await read(),'second')
+        await sibling.unrouteAll()
+        assert.equal(await read(),'plain')
+        await sibling.close()
+        await next.close()
+    }finally{server.close()}
+}
+
 async function test(){
     const first = await connect()
     if(mode==='shared'){
@@ -237,7 +337,7 @@ async function test(){
         const [page] = first.contexts()[0].pages()
         assert.equal(await page.title(),'Shared')
         assert.equal(await page.evaluate(()=>document.title),'Shared')
-        await first.close()
+        await sharedRoutes(first)
         return
     }
     const second = await connect()
