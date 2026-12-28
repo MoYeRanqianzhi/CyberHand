@@ -1372,6 +1372,22 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
     second = switch("/new")
     assert second != first, "no fresh pinned session"
     if isinstance(desk, Xvfb):
+        if navigation:
+            # Send a complete edit and Enter through the real keyboard
+            # path without waiting for any intermediate menu geometry.
+            # Check the committed pin, even if a fast sequence coalesced
+            # into a single paint. Each command needs its own consent.
+            seen = {first, second}
+            times = []
+            for _ in range(samples):
+                start = time.perf_counter_ns()
+                second = switch("/new")
+                times.append((time.perf_counter_ns() - start) / 1e6)
+                assert second not in seen and focused()
+                seen.add(second)
+            log(rapid_confirmations=len(times), confirm_p50_ms=round(statistics.median(times), 3),
+                confirm_p95_ms=round(sorted(times)[math.ceil(.95 * len(times)) - 1], 3),
+                confirm_max_ms=round(max(times), 3))
         # At the fixed facing edge, the last row of /ne and the single
         # row of /new occupy the same desktop point. Resize under the
         # stationary pointer and click once. The new label must own the

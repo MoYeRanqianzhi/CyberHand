@@ -476,7 +476,7 @@ X11 使用常驻 CLI 输入。`--cold-commands` 单独测试新进程，每次�
 
 两套 Linux 测试都可以加 `--navigation 6`，在不滚动列表的情况下用上下键交替切换前两项。按每秒 30 和 60 键各运行 6 秒，记录实际耗时和 Harness 进程的 CPU 时间、常驻内存，再用截图检查高亮能否恢复原样。脚本统计已发送的按键数。处理较慢时多个按键可能合并到一帧。
 
-X11 还会单独测量候选文字可见的时间。在 `/ne` 和 `/new` 间连续切换，直到 CLI 截取的末行与对应状态的参考图一致。记录的 `pixel_p50_ms` 和 `pixel_p95_ms` 包括按键、等待、截图和 JPEG 编码。开启 `--expect-reuse` 后还检查同一窗口内的忙碌提示与错拼提示确实不同。
+X11 加上 `--navigation` 后还会单独测量候选文字可见的时间。在 `/ne` 和 `/new` 间连续切换，直到 CLI 截取的末行与对应状态的参考图一致。`pixel_p50_ms` 和 `pixel_p95_ms` 包括按键、等待、截图和 JPEG 编码。脚本随后连续输入 `/new` 并立即按 Enter，不等中间画面，逐次检查配置写入了不同的会话 ID。`confirm_p50_ms` 和 `confirm_p95_ms` 计时到读回新 ID 为止。开启 `--expect-reuse` 后还检查同一窗口内的忙碌提示与错拼提示确实不同。
 
 ```sh
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 -B tests/harness.py target/release/cyberhand target/release/cyberhand-harness --xvfb --cold-commands --samples 20 --idle 5
