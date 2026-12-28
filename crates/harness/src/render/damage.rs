@@ -1,7 +1,43 @@
-//! Damage belongs to the persistent R8 coverage texture. Acquiring a
-//! presentation image does not guarantee any previous pixels, so the
-//! glass pass still composes the visible surface from complete inputs.
+//! Track damage only on persistent images. Acquiring a presentation
+//! texture does not guarantee any previous pixels, so the glass pass
+//! still composes the visible surface from complete inputs.
 use winit::dpi::PhysicalSize;
+
+/// Retained popup pixels have a different lifetime from the R8 mask.
+/// Only the X11 staging image and the Wayland inline layer can preserve
+/// the last presented colors. A native swap chain always paints in full.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MenuDamage {
+    #[default]
+    Full,
+    Unchanged,
+    Rows([u32; 2]),
+}
+
+impl MenuDamage {
+    /// The shader stores a negative center for the selected item. Include
+    /// both the erased and the new highlight. At 44 DIPs from the center
+    /// even the broadest shadow in highlight() is zero in f32
+    /// (exp2(-((44 - 15.5 - 0.4) / 2.2)^2)). Round outwards at each edge.
+    /// A jump across the menu is still just one draw and one transfer.
+    pub fn highlight(old: f32, new: f32, scale: f32, height: u32) -> Self {
+        if old == new {
+            return Self::Unchanged;
+        }
+        if old >= 0. || new >= 0. {
+            return Self::Full;
+        }
+        let top = ((-old.max(new) - 44.) * scale).floor().max(0.) as u32;
+        let bottom = (((-old.min(new) + 44.) * scale).ceil() as u32).min(height);
+        if top >= bottom {
+            Self::Unchanged
+        } else if top == 0 && bottom == height {
+            Self::Full
+        } else {
+            Self::Rows([top, bottom])
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Damage {
@@ -64,6 +100,20 @@ impl Damage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_damage_handles_fractional_dpi_wrap_and_clipping() {
+        use MenuDamage::*;
+        let area = MenuDamage::highlight;
+        assert_eq!(area(-61., -61., 1., 432), Unchanged);
+        assert_eq!(area(-61., -95., 1.25, 540), Rows([21, 174]));
+        assert_eq!(area(-95., -61., 1.25, 540), Rows([21, 174]));
+        assert_eq!(area(-31., -371., 1., 413), Full);
+        assert_eq!(area(-31., -65., 1., 432), Rows([0, 109]));
+        assert_eq!(area(-401., -435., 1., 432), Rows([357, 432]));
+        assert_eq!(area(-600., -700., 1., 432), Unchanged);
+        assert_eq!(area(-61., 0., 1., 432), Full);
+    }
 
     #[test]
     fn changed_bounds_include_deleted_and_disconnected_marks() {

@@ -291,7 +291,10 @@ fn cached_inline_panel_matches_direct_draw_over_new_editor_frames() -> Result<()
         let mut reference = target();
         for (i, valid) in [false, true, false, true].into_iter().enumerate() {
             if i == 2 && token != "new" {
+                let previous = popup.info[1];
                 popup.info[1] -= crate::palette::ROW;
+                popup.menu_damage =
+                    MenuDamage::highlight(previous, popup.info[1], popup.scale, next.height);
             }
             frame.seconds += 0.4;
             frame.blink = f32::from(valid);
@@ -299,6 +302,52 @@ fn cached_inline_panel_matches_direct_draw_over_new_editor_frames() -> Result<()
             let actual = fresh.composed(&editor, &frame, &menu, &popup, Some((&layer, valid)))?;
             let expected = reference.composed(&editor, &frame, &menu, &popup, None)?;
             assert!(actual == expected, "/{token} frame {i}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn retained_highlights_match_a_fresh_menu_after_navigation_and_expose() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = instance();
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Bgra8Unorm;
+    let gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    let bg = Backdrop {
+        width: 2,
+        height: 1,
+        rgba: vec![17, 30, 45, 255, 222, 234, 247, 255],
+    };
+    let controls = crate::controls::Controls::default();
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut line = Line::new((624. * scale) as u32, scale);
+        let labels = crate::palette::Panel::query(&controls, crate::Task::Idle, "")
+            .contents(&mut line, scale, 470.);
+        let size = PhysicalSize::new(labels.width, labels.height);
+        let parent = Renderer::new(gpu.clone(), &line, &bg);
+        let menu = parent.detail(size, &labels.mask, None, Some(&bg));
+        let target = || offscreen::Offscreen::new(&gpu.device, size.width, size.height, format);
+        let mut cached = target();
+        let mut reference = target();
+        let mut popup = Frame {
+            info: labels.info,
+            gesture: [418., 112., 68., 0.],
+            scale,
+            ..Default::default()
+        };
+        cached.draw_menu(&menu, &popup)?;
+        // Reverse direction, jump across the viewport, expose an
+        // unchanged image and revisit the original row at the top.
+        for index in [1, 2, 1, 10, 9, 9, 0] {
+            let center = -(crate::palette::TOP + (index as f32 + 0.5) * crate::palette::ROW);
+            popup.menu_damage = MenuDamage::highlight(popup.info[1], center, scale, size.height);
+            popup.info[1] = center;
+            let actual = cached.draw_menu(&menu, &popup)?;
+            let expected = reference.draw(&menu, &popup)?;
+            assert!(actual == expected, "DPI {scale}, row {index}");
         }
     }
     Ok(())

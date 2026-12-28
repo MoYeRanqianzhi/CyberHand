@@ -1064,7 +1064,9 @@ impl Panel {
         let [thumb, half] = self.thumb();
         let bottom = self.caption.top() + self.body();
         let popup = self.popup.as_mut().unwrap();
-        let before = (popup.frame.info, popup.frame.gesture, popup.frame.exhibit);
+        let old_center = popup.frame.info[1];
+        let gesture = popup.frame.gesture;
+        let exhibit = popup.frame.exhibit;
         popup.frame.info[1] = center;
         popup.frame.gesture = [bottom, thumb, half, 0.];
         if let Caption::Timeline { all } = self.caption {
@@ -1072,12 +1074,27 @@ impl Panel {
             popup.frame.exhibit[2] = self.offset;
             popup.frame.exhibit[3] = self.rows.len() as f32;
         }
-        // An inline panel has no animation clock of its own. Its glyph
-        // upload, selection, scrollbar and timeline mark are the only
-        // moving parts. A query replacement already invalidates the layer.
+        // With a fixed viewport the only moving pixels are the highlight
+        // and its timeline dot. A new query, skipped presentation, scroll
+        // or changed thumb invalidates that assumption even if the next
+        // selection happens to be at exactly the same position.
+        use crate::render::MenuDamage;
+        popup.frame.menu_damage = if popup.submitted
+            && !scrolled
+            && gesture == popup.frame.gesture
+            && exhibit == popup.frame.exhibit
+        {
+            MenuDamage::highlight(
+                old_center,
+                center,
+                self.scale,
+                popup.canvas.panel_size().height,
+            )
+        } else {
+            MenuDamage::Full
+        };
         if crate::wayland() {
-            popup.submitted &=
-                !scrolled && before == (popup.frame.info, popup.frame.gesture, popup.frame.exhibit);
+            popup.submitted = popup.frame.menu_damage == MenuDamage::Unchanged;
             return Ok(());
         }
         popup.redraw()

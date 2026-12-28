@@ -201,7 +201,11 @@ impl ArgbWindow {
         // An expose can require every visible pixel again. Send the
         // complete shape, including cards, at its actual client offset.
         let top = rows.map_or(0, |bounds| bounds[0] as usize);
-        let pixels = self.layer.draw_rows(renderer, frame, rows)?;
+        let pixels = if frame.popup() {
+            self.layer.draw_menu(renderer, frame)?
+        } else {
+            self.layer.draw_rows(renderer, frame, rows)?
+        };
         let row = usize::from(self.width) * 4;
         for (i, bytes) in pixels.chunks(self.band * row).enumerate() {
             self.conn.put_image(

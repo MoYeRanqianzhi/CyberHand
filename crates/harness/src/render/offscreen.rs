@@ -51,6 +51,25 @@ impl Offscreen {
         self.draw_rows(renderer, frame, None)
     }
 
+    /// X11 exposes can coincide with navigation. Keep all the last
+    /// visible scanlines in the existing CPU image, even when the GPU
+    /// only paints and reads back the band around the moving highlight.
+    /// A repeated expose then needs no submission or GPU wait at all.
+    pub fn draw_menu(&mut self, renderer: &Renderer, frame: &Frame) -> Result<&[u8]> {
+        debug_assert!(frame.popup() && !frame.live());
+        match frame.menu_damage {
+            MenuDamage::Full => {
+                self.draw_rows(renderer, frame, None)?;
+            }
+            MenuDamage::Rows(area) => {
+                self.draw_rows(renderer, frame, Some(area))?;
+            }
+            MenuDamage::Unchanged => {}
+        }
+        let size = renderer.ink_size;
+        Ok(&self.pixels[..(size.width * size.height * 4) as usize])
+    }
+
     pub fn draw_rows(
         &mut self,
         renderer: &Renderer,
@@ -124,13 +143,15 @@ impl Offscreen {
         });
         renderer.gpu.device.poll(PollType::wait_indefinitely())?;
         rx.recv()??;
+        let row = self.target.width() as usize * 4;
+        let range = top as usize * row..(top + extent.height) as usize * row;
         {
             // GPU row pitch includes alignment padding. X11 and PNG both
-            // expect consecutive scanlines with exactly four bytes per pixel.
+            // expect consecutive scanlines with exactly four bytes per
+            // pixel. Keep the original y coordinate in the CPU image so
+            // an incremental menu update leaves both outer spans intact.
             let src = rows.get_mapped_range();
-            let row = self.target.width() as usize * 4;
-            for (dst, bytes) in self
-                .pixels
+            for (dst, bytes) in self.pixels[range.clone()]
                 .chunks_exact_mut(row)
                 .zip(src.chunks_exact(self.stride as usize))
             {
@@ -138,6 +159,6 @@ impl Offscreen {
             }
         }
         self.staging.unmap();
-        Ok(&mut self.pixels[..(extent.width * extent.height * 4) as usize])
+        Ok(&mut self.pixels[range])
     }
 }

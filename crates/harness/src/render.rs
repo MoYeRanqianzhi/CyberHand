@@ -23,6 +23,7 @@ mod composition;
 #[cfg(windows)]
 mod contrast;
 mod damage;
+pub(crate) use damage::MenuDamage;
 #[cfg(any(test, target_os = "linux"))]
 mod offscreen;
 mod region;
@@ -260,7 +261,9 @@ impl Canvas {
         // Keep the two-pass shader path on render-only window systems.
         #[cfg(target_os = "linux")]
         if crate::wayland() && caps.usages.contains(TextureUsages::COPY_DST) {
-            config.usage |= TextureUsages::COPY_DST;
+            // Reading the cleared area under the editor also lets a
+            // retained menu reset just the rows of a moving selection.
+            config.usage |= caps.usages & (TextureUsages::COPY_DST | TextureUsages::COPY_SRC);
         }
         let gpu = Graphics::get(instance, adapter, config.format, cached).await?;
         let renderer = Renderer::new(gpu, line, bg);
@@ -652,6 +655,9 @@ pub struct Frame {
     pub matte: bool,
     pub backdrop_fraction: f32,
     pub panel_sample: Option<PanelSample>,
+    // Computed from two submitted picker states. This CPU-only hint
+    // never changes the shader's logical viewport or hit geometry.
+    pub menu_damage: MenuDamage,
     pub info: [f32; 2],
     // Only live results carry page state. The history browser has its
     // own navigation and never participates in the unread count.
@@ -1274,15 +1280,17 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::COPY_SRC
+                | TextureUsages::COPY_DST,
             view_formats: &[],
         })
     }
 
-    // The editor and picker share a uniform buffer. Submit any changed
-    // menu first, before overwriting its constants with the editor's.
-    // A stable popup then costs a copy in the editor command buffer, with
-    // no second render pass. Never rely on a swap chain's previous frame.
+    // The editor and picker share a uniform buffer. Submit the editor
+    // before overwriting its constants for a changed menu. A stable popup
+    // costs just one copy in the editor command buffer. Never rely on a
+    // swap chain's previous frame.
     fn compose(
         &self,
         target: &Texture,
@@ -1296,30 +1304,51 @@ impl Renderer {
         let w = size.width.min(target.width());
         let h = target.height() - size.height;
         let x = (target.width() - w) / 2;
-        let layer = layer.filter(|_| w == size.width);
-        if let Some((surface, false)) = layer {
-            let paint = menu.encode(surface, popup, None);
+        let clear = LoadOp::Clear(Color::TRANSPARENT);
+        let mut commands = self.encode_area(target, state, [0, 0, target.width(), h], None, clear);
+        let Some((surface, valid)) = layer.filter(|_| w == size.width) else {
+            queue.submit([commands.finish()]);
+            let paint = menu.encode_area(target, popup, [x, h, w, size.height], None, LoadOp::Load);
             queue.submit([paint.finish()]);
+            return;
+        };
+        let area = Extent3d {
+            width: w,
+            height: size.height,
+            depth_or_array_layers: 1,
+        };
+        let mut window = target.as_image_copy();
+        window.origin = Origin3d { x, y: h, z: 0 };
+        if !valid {
+            // Glass uses premultiplied source-over. Drawing straight
+            // over the previous highlight would deepen the tint. The
+            // editor pass cleared the *whole* window before drawing its
+            // top viewport. Borrow transparent rows from the untouched
+            // bottom to clear the band without a second scratch texture.
+            let (rows, load) = if let MenuDamage::Rows([top, bottom]) = popup.menu_damage
+                && target.usage().contains(TextureUsages::COPY_SRC)
+            {
+                let mut blank = window;
+                blank.origin.y += top;
+                let mut band = surface.as_image_copy();
+                band.origin.y = top;
+                commands.copy_texture_to_texture(
+                    blank,
+                    band,
+                    Extent3d {
+                        height: bottom - top,
+                        ..area
+                    },
+                );
+                (Some([top, bottom]), LoadOp::Load)
+            } else {
+                (None, clear)
+            };
+            queue.submit([commands.finish()]);
+            commands = menu.encode_area(surface, popup, [0, 0, w, size.height], rows, load);
         }
-        let mut editor = self.encode_area(target, state, [0, 0, target.width(), h], None);
-        if let Some((surface, _)) = layer {
-            let mut dest = target.as_image_copy();
-            dest.origin = Origin3d { x, y: h, z: 0 };
-            editor.copy_texture_to_texture(
-                surface.as_image_copy(),
-                dest,
-                Extent3d {
-                    width: w,
-                    height: size.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            queue.submit([editor.finish()]);
-        } else {
-            queue.submit([editor.finish()]);
-            let paint = menu.encode_area(target, popup, [x, h, w, size.height], None);
-            queue.submit([paint.finish()]);
-        }
+        commands.copy_texture_to_texture(surface.as_image_copy(), window, area);
+        queue.submit([commands.finish()]);
     }
 
     fn encode(&self, target: &Texture, f: &Frame, rows: Option<[u32; 2]>) -> CommandEncoder {
@@ -1328,7 +1357,13 @@ impl Renderer {
         } else {
             target.height()
         };
-        self.encode_area(target, f, [0, 0, target.width(), total], rows)
+        self.encode_area(
+            target,
+            f,
+            [0, 0, target.width(), total],
+            rows,
+            LoadOp::Clear(Color::TRANSPARENT),
+        )
     }
 
     fn encode_area(
@@ -1337,6 +1372,7 @@ impl Renderer {
         f: &Frame,
         [x, y, width, total]: [u32; 4],
         rows: Option<[u32; 2]>,
+        load: LoadOp<Color>,
     ) -> CommandEncoder {
         let height = total - if f.live() { self.ink_size.height } else { 0 };
         let popup = f.popup();
@@ -1416,11 +1452,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
-                        load: if y == 0 {
-                            LoadOp::Clear(Color::TRANSPARENT)
-                        } else {
-                            LoadOp::Load
-                        },
+                        load,
                         store: StoreOp::Store,
                     },
                 })],
