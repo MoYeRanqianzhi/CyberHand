@@ -1,6 +1,9 @@
 //! Resolve file, project and command-line defaults once. Worker options
 //! are data. Launch authority remains with the host's browser presets.
-use super::{Args, collect, source, tsconfig};
+use super::{
+    Args, collect, source, tsconfig,
+    web_server::{self, Environment, Spec},
+};
 use crate::agent::browser::SnapshotUpdate;
 use anyhow::{Context, Result, bail, ensure};
 use globset::GlobBuilder;
@@ -16,6 +19,9 @@ pub(super) struct Options {
     pub tsconfig: Option<PathBuf>,
     pub config: Value,
     pub projects: Vec<Project>,
+    pub servers: Vec<Spec>,
+    pub allow_web_server: bool,
+    pub environment: std::cell::RefCell<Environment>,
     pub setup: Vec<PathBuf>,
     pub teardown: Vec<PathBuf>,
     pub workers: usize,
@@ -36,6 +42,7 @@ pub(super) struct Options {
 pub(super) struct Project {
     pub name: String,
     pub settings: Value,
+    pub servers: Vec<Spec>,
     pub directory: PathBuf,
     pub workers: usize,
     pub retries: usize,
@@ -72,7 +79,7 @@ fn file(args: &Args) -> Result<(PathBuf, Option<PathBuf>)> {
     Ok((location, None))
 }
 
-async fn read(path: &Path, tsconfig: Option<&Path>) -> Result<Value> {
+async fn read(path: &Path, tsconfig: Option<&Path>, environment: &Environment) -> Result<Value> {
     if matches!(
         path.extension().and_then(|s| s.to_str()),
         Some("json" | "jsonc")
@@ -85,6 +92,7 @@ async fn read(path: &Path, tsconfig: Option<&Path>) -> Result<Value> {
         collect(
             &source::module(path.parent().unwrap(), path, tsconfig)?,
             true,
+            json!(environment),
         )
         .await
     }
@@ -268,8 +276,20 @@ impl Options {
             .as_ref()
             .map(|path| tsconfig::explicit(&root, &std::path::absolute(path)?))
             .transpose()?;
+        // Configuration, hooks and workers get only explicitly named
+        // values. No interpreter obtains a view of the host environment.
+        let mut environment = Environment::new();
+        for name in &args.test_env {
+            ensure!(
+                !name.is_empty() && !name.contains(['=', '\0']),
+                "invalid test environment name"
+            );
+            if let Ok(value) = std::env::var(name) {
+                environment.insert(name.clone(), value);
+            }
+        }
         let mut config = match &path {
-            Some(path) => read(path, tsconfig.as_deref())
+            Some(path) => read(path, tsconfig.as_deref(), &environment)
                 .await
                 .with_context(|| format!("reading {}", path.display()))?,
             None => json!({}),
@@ -321,10 +341,13 @@ impl Options {
         config["updateSourceMethod"] = json!(source_method);
         let setup = hooks(&mut config, &root, "globalSetup")?;
         let teardown = hooks(&mut config, &root, "globalTeardown")?;
-        ensure!(
-            config["webServer"].is_null(),
-            "webServer requires a supported test setup project"
-        );
+        let (servers, base) = web_server::specs(&config["webServer"])?;
+        if !config["webServer"].is_object() {
+            config["webServer"] = Value::Null;
+        }
+        if let Some(url) = &base {
+            environment.insert("PLAYWRIGHT_TEST_BASE_URL".into(), url.clone());
+        }
         let workers = if args.debug {
             1
         } else if let Some(value) = args.workers.as_deref() {
@@ -415,7 +438,18 @@ impl Options {
                     matched.insert(i);
                 }
             }
-            let selected = selectors.is_empty() || selectors.iter().any(|m| m.is_match(&name));
+            let selected = if selectors.is_empty() {
+                row.get("default")
+                    .map_or(Ok(true), |_| flag(&row, "default"))?
+            } else {
+                selectors.iter().any(|m| m.is_match(&name))
+            };
+            let (local_servers, project_base) = web_server::specs(&row["webServer"])?;
+            row["webServer"] = match row["webServer"].take() {
+                Value::Null => json!([]),
+                array @ Value::Array(_) => array,
+                single => json!([single]),
+            };
             for key in [
                 "testDir",
                 "testMatch",
@@ -502,6 +536,11 @@ impl Options {
                     .cloned()
                     .unwrap_or(json!("chromium"))
             }
+            if options.get("baseURL").is_none()
+                && let Some(url) = project_base.as_ref().or(base.as_ref())
+            {
+                options["baseURL"] = json!(url);
+            }
             row["use"] = options;
             row["name"] = json!(name);
             row["testDir"] = json!(directory);
@@ -514,6 +553,7 @@ impl Options {
             projects.push(Project {
                 name,
                 settings: row,
+                servers: local_servers,
                 directory,
                 workers: cap,
                 timeout,
@@ -552,6 +592,9 @@ impl Options {
             tsconfig,
             config,
             projects,
+            servers,
+            allow_web_server: args.allow_web_server,
+            environment: std::cell::RefCell::new(environment),
             setup,
             teardown,
             workers,

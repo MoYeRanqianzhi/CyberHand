@@ -1,7 +1,9 @@
 //! Global hooks execute once per invocation. A returned cleanup function
 //! may close over a browser or an API context. Suspend its interpreter at
 //! the host boundary and keep that controller private until cleanup.
-use super::{config::Options, discover::Group, report::Results, source, worker};
+use super::{
+    config::Options, discover::Group, report::Results, source, web_server::Servers, worker,
+};
 use crate::{
     browser::{Controller, Pool},
     script::{Event, Reply, Script},
@@ -18,6 +20,11 @@ const INVOKE: &str = r#"
 const hook=__chModule0.default
 if(typeof hook!=="function")throw Error("expected a default hook function")
 const cleanup=await hook(args.config)
+if(args.setup){
+    const values={}
+    for(const [key,value] of Object.entries(process.env))values[key]=String(value)
+    tools.testRunner({event:"environment",values})
+}
 if(args.setup && typeof cleanup==="function"){
     tools.testRunner({event:"ready"})
     await cleanup()
@@ -36,7 +43,10 @@ struct Hook {
 impl Hook {
     fn new(options: &Options, path: &Path, setup: bool) -> Result<Self> {
         let program = source::module(&options.root, path, options.tsconfig.as_deref())?;
-        let script = program.script(json!({"config":options.config,"setup":setup}), INVOKE)?;
+        let script = program.script(
+            json!({"config":options.config,"setup":setup,"env":options.environment}),
+            INVOKE,
+        )?;
         Ok(Self {
             path: path.to_owned(),
             owner: Controller::new("global", &uuid::Uuid::new_v4().to_string()),
@@ -64,6 +74,17 @@ impl Hook {
                     let _ = call
                         .reply
                         .send(answer.map_err(|e| json!({"error":format!("{e:#}")})));
+                }
+                Event::Call(call)
+                    if setup
+                        && call.name == "testRunner"
+                        && call.args["event"] == "environment" =>
+                {
+                    // Keep setup changes inside the invocation. A subsequent
+                    // server command only inherits the original OS environment.
+                    *options.environment.borrow_mut() =
+                        serde_json::from_value(call.args["values"].clone())?;
+                    let _ = call.reply.send(Ok(Value::Null));
                 }
                 Event::Call(call) => {
                     ensure!(
@@ -131,12 +152,32 @@ pub(super) async fn run(
     let limit = worker::deadline(start, options.global_timeout);
     let mut cleanups = vec![];
     let mut errors = vec![];
-    for path in &options.setup {
+    let mut shared = Servers::default();
+    let mut projects = Servers::default();
+    if let Err(error) = Box::pin(shared.start(&options.servers, options, limit, &stream)).await {
+        errors.push(failure("webServer", &options.root, error));
+    }
+    let setup_ready = errors.is_empty();
+    for path in options.setup.iter().filter(|_| setup_ready) {
         match Box::pin(invoke(options, path, true, limit)).await {
             Ok(Some(hook)) => cleanups.push(hook),
             Ok(None) => {}
             Err(error) => {
                 errors.push(failure("globalSetup", path, error));
+                break;
+            }
+        }
+    }
+    // Project servers surround only the workers. Selection includes
+    // dependencies and cleanup projects regardless of case sharding.
+    if errors.is_empty() {
+        for project in options.projects.iter().filter(|p| p.included) {
+            if let Err(error) =
+                Box::pin(projects.start(&project.servers, options, limit, &stream)).await
+            {
+                let mut issue = failure("webServer", &options.root, error);
+                issue["project"] = json!(project.name);
+                errors.push(issue);
                 break;
             }
         }
@@ -149,6 +190,7 @@ pub(super) async fn run(
         stream,
     ))
     .await;
+    projects.stop().await;
     // An expired test budget still permits bounded cleanup. Each phase
     // runs even if a previous cleanup failed. Returned callbacks unwind
     // like a stack, then explicit teardown files run in declared order.
@@ -165,11 +207,12 @@ pub(super) async fn run(
             errors.push(failure("cleanup", &path, error));
         }
     }
-    for path in &options.teardown {
+    for path in options.teardown.iter().filter(|_| setup_ready) {
         if let Err(error) = Box::pin(invoke(options, path, false, limit_for_cleanup)).await {
             errors.push(failure("globalTeardown", path, error));
         }
     }
+    shared.stop().await;
     let mut results = results?;
     results.timed_out |= limit.is_some_and(|end| end <= Instant::now());
     results.errors = errors;

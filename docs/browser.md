@@ -617,6 +617,26 @@ export default defineConfig({
 
 首个参数解构声明所需的夹具。只用 `request` 的测试无需安装浏览器。浏览器由 Worker 共享，`context`、`page` 和独立的 `request` 随用例释放。用 `test.extend()` 定义夹具，`await use(value)` 前面准备资源，后面释放资源。依赖按逆序释放。可在 `beforeAll` 和 `afterAll` 中使用 Worker 夹具。项目可以用 `dependencies` 指定前置项目，用 `teardown` 指定清理项目。
 
+在配置中用 `webServer` 管理本地服务。顶层服务在全局准备之前启动，项目服务在准备之后启动、在清理回调之前停止。项目选择包含依赖和清理项目。可以传一个对象或数组。单个对象只指定 `port` 时，默认 `baseURL` 为 `http://localhost:<port>`，显式的 `use.baseURL` 优先。
+
+```ts
+export default {
+  webServer: {
+    command: "npm run dev",
+    url: "http://127.0.0.1:3000/health",
+    reuseExistingServer: true,
+    timeout: 30000
+  },
+  use: {baseURL: "http://127.0.0.1:3000"}
+}
+```
+
+`ch test` 可以复用已有服务，结束时保留该服务。只有在信任项目配置和服务命令时才使用 `ch test --allow-web-server`。它授权 Rust 宿主用系统命令解释器启动配置中的命令，命令会继承宿主环境。应用自己的开发工具须已安装。`--list` 和 `merge-reports` 不启动服务。
+
+可以用 `url` 等待 HTTP 响应，或用 `port` 等待本机 TCP 连接。还可设置 `wait: {stdout: /Ready on (?<port>\\d+)!/}` 或 `wait.stderr`，满足任一就绪条件即继续。命名捕获以大写键名进入本次测试的 `process.env`。用 `cwd` 指定项目内的工作目录，`env` 设置命令环境，`stdout` 和 `stderr` 各接受 `pipe` 或 `ignore`。默认等候 60 秒。Unix 可用 `gracefulShutdown: {signal: "SIGTERM", timeout: 5000}` 先通知进程组，Windows 用 Job Object 管理进程树。
+
+测试解释器中的 `process.env` 与系统环境相互独立。需要读取指定变量时使用 `ch test --test-env CI`，可以重复指定。全局准备写入的字符串供后续脚本读取，不会修改宿主环境或服务命令。
+
 整次运行只需执行一次的操作可以放在 `globalSetup` 和 `globalTeardown`。两者都接受项目内的文件名或有序数组。每个文件默认导出一个接收完整配置的函数。准备函数还可以返回清理函数，保留请求上下文等局部变量。收尾时先逆序执行这些回调，再按配置顺序执行独立清理文件。`--list` 不调用钩子。准备失败会跳过用例，已注册的清理仍会执行。钩子错误见回执的 `errors`。
 
 ```ts

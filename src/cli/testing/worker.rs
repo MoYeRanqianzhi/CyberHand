@@ -360,7 +360,7 @@ impl Worker<'_> {
         let owner = Controller::new("test", &uuid::Uuid::new_v4().to_string());
         let ids = self.cases.iter().map(Case::id).collect::<Vec<_>>();
         let program = self.group.code.script(
-            json!({"ids":ids,"reportSteps":self.run.stream.is_some()}),
+            json!({"ids":ids,"reportSteps":self.run.stream.is_some(),"env":self.run.options.environment}),
             "",
         )?;
         let result = Box::pin(self.drive(&pool, &owner, program)).await;

@@ -526,6 +526,45 @@ test('suffix',({},info)=>{
     assert (r["unexpected"], r["skipped"], r["expected"]) == (1, 2, 1), r
     print("HTTP-only fixtures, project dependencies, teardown on failure and JSONC passed.")
 
+    # Existing services are externally owned. Listing and blocked
+    # startup must leave them alone, including across project selection.
+    server.events = []
+    env["CH_TEST_VISIBLE"]="yes"
+    env["CH_TEST_PRIVATE"]="hidden"
+    write("services/playwright.config.json",json.dumps({
+        "webServer":{"command":"exit 7","url":origin+"/health","reuseExistingServer":True},
+        "globalSetup":"./globals.ts",
+        "projects":[
+            {"name":"live","webServer":{"command":"exit 8","port":server.server_port,
+                                        "reuseExistingServer":True}},
+            {"name":"conflict","default":False,"webServer":{"command":"exit 9","port":server.server_port}},
+            {"name":"start","default":False,"webServer":{"command":"exit 10","wait":{"stdout":"ready"}}}
+        ]
+    }))
+    write("services/globals.ts","""
+        export default config=>{
+            if(config.projects[0].webServer.length!==1)throw Error("project server missing")
+            process.env.PREPARED="ready"
+        }
+    """)
+    write("services/live.spec.ts","""
+        test("web",async ({request,baseURL})=>{
+            expect(baseURL).toBe("http://localhost:"""+str(server.server_port)+"""")
+            expect(process.env.CH_TEST_VISIBLE).toBe("yes")
+            expect(process.env.CH_TEST_PRIVATE).toBeUndefined()
+            expect(process.env.PREPARED).toBe("ready")
+            expect((await (await request.get("/test")).json()).path).toBe("/test")
+        })
+    """)
+    assert run("services","--list")["total"]==1 and not server.events
+    r=run("services","--test-env=CH_TEST_VISIBLE")
+    assert r["expected"]==1 and server.events==["/health","/test"],(r,server.events)
+    assert "already in use" in run("services","--project=conflict",fail=True)["errors"][0]["message"]
+    assert "--allow-web-server" in run("services","--project=start",fail=True)["errors"][0]["message"]
+    r=run("services","--project=start","--allow-web-server",fail=True)
+    assert "exited before readiness" in r["errors"][0]["message"]
+    print("Server reuse, base URL, scoped environment, opt-in and early exit passed.")
+
     server.events = []
     write("hooks/playwright.config.json", json.dumps({
         "globalSetup": ["./a", "./b"], "globalTeardown": ["./finish.js", "./close.js"],

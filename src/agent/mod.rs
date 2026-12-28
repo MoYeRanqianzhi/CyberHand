@@ -13,6 +13,7 @@ mod mcp;
 mod prompt;
 mod run;
 mod shell;
+pub(crate) use shell::{CommandGroup, service_command};
 mod tools;
 mod voice;
 mod web;

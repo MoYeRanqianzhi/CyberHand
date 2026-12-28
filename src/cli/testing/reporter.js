@@ -167,6 +167,7 @@ async function __chReport(Reporter){
             case "step": case "stepEnd": await step(test,msg.row,msg.event==="step");break
             case "stdio": await output(test,msg.stream,msg.text);break
             case "finish": case "replay": await finish(test,msg.row,msg.event==="replay");break
+            case "server": await invoke(msg.stream==="stdout"?"onStdOut":"onStdErr",msg.text);break
             case "error": await invoke("onError",msg.error);break
             case "end":{
                 const result={status:msg.status,duration:msg.duration,startTime:new Date(msg.startTime)}

@@ -11,6 +11,7 @@ mod report;
 mod reporter;
 mod source;
 mod tsconfig;
+mod web_server;
 mod worker;
 
 use crate::script::Event;
@@ -125,6 +126,12 @@ pub(super) struct Args {
     /// Directory for test artifacts inside the configuration root.
     #[arg(long)]
     output: Option<PathBuf>,
+    /// Allow this trusted test configuration to start webServer shell commands.
+    #[arg(long)]
+    allow_web_server: bool,
+    /// Expose this named host variable to the test interpreters. Repeat for more.
+    #[arg(long, value_name = "NAME")]
+    test_env: Vec<String>,
     /// Comma-separated reporters, for example json,html,junit.
     #[arg(long, value_delimiter = ',')]
     reporter: Vec<String>,
@@ -138,13 +145,13 @@ pub(super) struct Args {
 
 // Collection and configuration are pure. Refuse browser work before
 // dispatch, including operations that might otherwise open a local file.
-async fn collect(code: &source::Program, config: bool) -> Result<Value> {
+async fn collect(code: &source::Program, config: bool, env: Value) -> Result<Value> {
     let tail = if config {
-        "return __chModule0.default;"
+        "return JSON.parse(JSON.stringify(__chModule0.default,(_,v)=>v instanceof RegExp?{$regex:v.source,flags:v.flags}:v));"
     } else {
         ""
     };
-    let mut script = code.script(json!({"collect":true}), tail)?;
+    let mut script = code.script(json!({"collect":true,"env":env}), tail)?;
     let mut cases = vec![];
     let run = async {
         loop {
@@ -216,7 +223,12 @@ impl Args {
             reporters.end(out).await?;
             return reporters.exit(&options.root, out).await;
         }
-        let results = Box::pin(reporters.run(&options, plan, start)).await?;
+        // Dropping the invocation releases owned jobs even while a
+        // server is waiting for readiness or a worker is suspended.
+        let results = tokio::select! {
+            result=Box::pin(reporters.run(&options,plan,start))=>result?,
+            _=tokio::signal::ctrl_c()=>bail!("test run interrupted")
+        };
         *out = report::finish(&options, results, start.elapsed(), &mut reporters).await?;
         Ok(())
     }

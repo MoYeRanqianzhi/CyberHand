@@ -22,7 +22,7 @@ const SUITE: &str = concat!(
     "\n",
     include_str!("cli/testing/fixtures.js"),
 );
-const SUITE_PRELUDE: &str = "const __chTestAPI=__chSuite({browser,request,chromium,firefox,webkit,expect,selectors,devices,errors});const {test,mergeTests,mergeExpects,defineConfig,console}=__chTestAPI;";
+const SUITE_PRELUDE: &str = "const process={env:args.env??{}};const __chTestAPI=__chSuite({browser,request,chromium,firefox,webkit,expect,selectors,devices,errors});const {test,mergeTests,mergeExpects,defineConfig,console}=__chTestAPI;";
 const LOCATOR_TEXT: &str = cyberhand_computer_use::browser::Locator::JAVASCRIPT_FORMATTER;
 const ARIA_MATCHER: &str = cyberhand_computer_use::browser::AriaOptions::JAVASCRIPT_MATCHER;
 const BROWSER: &str = concat!(

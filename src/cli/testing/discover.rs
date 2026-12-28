@@ -548,7 +548,7 @@ pub(super) async fn plan(
             let relative = slash(path.strip_prefix(&project.directory)?);
             if !cache.contains_key(&path) {
                 let code = source::module(&options.root, &path, options.tsconfig.as_deref())?;
-                let value = collect(&code, false)
+                let value = collect(&code, false, json!(options.environment))
                     .await
                     .with_context(|| format!("collecting {relative}"))?;
                 let declarations: Vec<Declaration> = serde_json::from_value(value)?;

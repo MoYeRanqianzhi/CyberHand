@@ -102,6 +102,20 @@ fn command(program: &Path, script: &str) -> Command {
     cmd
 }
 
+pub(crate) use platform::Group as CommandGroup;
+
+/// A CLI-authorized development server uses the system command grammar.
+/// No agent shell setting, script variable or working-directory lookup
+/// selects the interpreter. Attach its group immediately after spawn.
+pub(crate) fn service_command(script: &str) -> Result<Command> {
+    #[cfg(windows)]
+    let shell = ShellProgram::Cmd;
+    #[cfg(unix)]
+    let shell = ShellProgram::Sh;
+    let program = platform::find(&shell).context("missing system command interpreter")?;
+    Ok(command(&program, script))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Args {
@@ -249,16 +263,16 @@ mod platform {
         cmd.process_group(0);
     }
 
-    pub(super) struct Group(Option<libc::pid_t>);
+    pub(crate) struct Group(Option<libc::pid_t>);
 
     impl Group {
-        pub(super) fn attach(child: &Child) -> Result<Self> {
+        pub(crate) fn attach(child: &Child) -> Result<Self> {
             let pid = child.id().context("missing shell pid")?.try_into()?;
             ensure!(pid > 1, "invalid process group");
             Ok(Self(Some(pid)))
         }
 
-        pub(super) fn finished(mut self) {
+        pub(crate) fn finished(mut self) {
             self.0 = None;
         }
     }
@@ -278,7 +292,7 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    pub(super) use cyberhand_computer_use::windows_job::{Group, prepare};
+    pub(crate) use cyberhand_computer_use::windows_job::{Group, prepare};
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
