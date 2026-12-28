@@ -444,7 +444,9 @@ xvfb-run -a -s "-noreset -screen 0 1600x900x24" dbus-run-session -- sh -ec '
 
 ### Harness
 
-用 `cargo test --locked -p cyberhand-harness --lib -- --include-ignored` 验证编辑、会话、设备与协议，有图形设备时还会验证离屏渲染。渲染测试无需发送模型请求。另在隔离桌面中检查实际的透明度、焦点、全局唤回和音频输入。
+用 `cargo test --locked -p cyberhand-harness --lib` 验证编辑、会话与协议。在有图形设备的环境中，可用 `cargo test --locked -p cyberhand-harness --lib -- --include-ignored render::` 单独对照离屏渲染结果，无需发送模型请求。
+
+**设备测试会访问真实桌面。** 去掉 `render::` 而保留 `--include-ignored` 会同时运行设备和通话测试，其中回环测试会采集主屏画面，Windows 音频测试还会打开默认麦克风和播放设备。请在允许采集的隔离测试环境中运行这些测试。
 
 用 [`tests/harness.py`](../tests/harness.py) 验证实际窗口，先分别构建发布版 CLI 和 Harness。脚本使用临时配置，由本地 HTTP 服务模拟模型回复，无需密钥。它通过 CLI 输入草稿、收起再唤回，连续回答一道选择题和一道自由输入题，随后重启并检查固定会话、`/new`、`/resume` 和 `/pin`。Windows 需要 Python 的 `psutil`，请在没有其他 Harness 实例的空闲测试桌面上运行，期间会切换焦点和发送按键。Linux 使用独立 Xvfb，在输入框下方放置另一个窗口，检查透明区的点击穿透、附件的移除和撤销，以及拖出发送键再松开时的行为。
 
