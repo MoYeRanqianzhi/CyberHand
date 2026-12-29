@@ -271,3 +271,55 @@ char *ch_ax_selected(int32_t pid) {
         return encoded(@[text]);
     }
 }
+
+// Finder and document browsers expose selected rows or selected children.
+// Accept only native file URLs on explicitly selected elements. Never turn
+// arbitrary labels, pasted strings or remote URLs into filesystem paths.
+static void appendSelected(AXUIElementRef e, NSMutableOrderedSet<NSString *> *paths) {
+    id value = attribute(e,@"AXURL");
+    NSURL *url = [value isKindOfClass:NSURL.class] ? value : nil;
+    if (url.isFileURL && (!url.host.length || [url.host isEqualToString:@"localhost"]) &&
+        url.path.isAbsolutePath && paths.count<64) [paths addObject:url.path];
+}
+
+char *ch_ax_selected_files(int32_t pid) {
+    @autoreleasepool {
+        if (pid != NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier) return NULL;
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        if (!app) return NULL;
+        AXUIElementSetMessagingTimeout(app,0.6f);
+        id root = attribute(app,@"AXFocusedWindow");
+        CFRelease(app);
+        if (!root) return NULL;
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+        NSMutableOrderedSet *paths = [NSMutableOrderedSet orderedSet];
+        // A custom collection may repeat its parent as a child. Bound both
+        // memory and the search duration, even without a selection.
+        double end = NSProcessInfo.processInfo.systemUptime + 1.3;
+        for (int walked=0; stack.count && walked<512 && paths.count<64; walked++) {
+            if (NSProcessInfo.processInfo.systemUptime > end) break;
+            id node=stack.lastObject;
+            [stack removeLastObject];
+            if (CFGetTypeID((__bridge CFTypeRef)node)!=AXUIElementGetTypeID()) continue;
+            AXUIElementRef element=(__bridge AXUIElementRef)node;
+            if (boolean(attribute(element,@"AXSelected"))) appendSelected(element,paths);
+            for (NSString *key in @[@"AXSelectedChildren",@"AXSelectedRows"]) {
+                id selected=attribute(element,key);
+                if (![selected isKindOfClass:NSArray.class]) continue;
+                for (id item in selected) {
+                    if (paths.count>=64) break;
+                    if (CFGetTypeID((__bridge CFTypeRef)item)==AXUIElementGetTypeID())
+                        appendSelected((__bridge AXUIElementRef)item,paths);
+                }
+            }
+            if (paths.count) break;
+            CFArrayRef children=NULL;
+            if (stack.count<512 && AXUIElementCopyAttributeValues(element,CFSTR("AXChildren"),0,
+                    512-stack.count,&children)==kAXErrorSuccess && children) {
+                [stack addObjectsFromArray:CFBridgingRelease(children)];
+            }
+        }
+        if (!paths.count || pid != NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier) return NULL;
+        return encoded(paths.array);
+    }
+}

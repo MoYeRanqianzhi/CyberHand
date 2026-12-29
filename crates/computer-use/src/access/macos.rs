@@ -480,3 +480,21 @@ impl Backend {
         }
     }
 }
+
+/// Read selected local file URLs without simulating Copy or touching the
+/// user's clipboard. A missing native selection is reported to the caller.
+pub fn selected_files(pid: i32) -> Result<Vec<PathBuf>> {
+    unsafe extern "C" {
+        fn ch_ax_selected_files(pid: i32) -> *mut c_char;
+    }
+    ensure!(pid > 0, "no source application for selected files");
+    authorize()?;
+    // SAFETY: the returned array is serialized in a single owned buffer.
+    let files: Vec<PathBuf> =
+        decode(unsafe { ch_ax_selected_files(pid) }).context("no local files selected")?;
+    ensure!(
+        !files.is_empty() && files.len() <= 64 && files.iter().all(|p| p.is_absolute()),
+        "invalid selected file list"
+    );
+    Ok(files)
+}

@@ -590,7 +590,7 @@ fn post_key(code: u8, down: bool, flags: u64, text: &[u16]) -> Result<()> {
 
 /// Resolve the ANSI hardware positions used by Quartz. Command is the
 /// system/super key. Control remains a distinct key for terminal chords.
-pub(crate) fn virtual_key(name: &str) -> Result<u8> {
+pub fn virtual_key(name: &str) -> Result<u8> {
     let code = match name {
         "a" => 0,
         "s" => 1,

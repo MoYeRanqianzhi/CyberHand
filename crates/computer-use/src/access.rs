@@ -9,6 +9,8 @@ mod native;
 #[cfg(target_os = "macos")]
 #[path = "access/macos.rs"]
 mod native;
+#[cfg(target_os = "macos")]
+pub use native::selected_files;
 pub use native::selected_text;
 
 use crate::{

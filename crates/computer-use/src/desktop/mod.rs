@@ -12,7 +12,7 @@ use macos::KeyboardTarget;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::Native;
 #[cfg(target_os = "macos")]
-pub use macos::{ScreenCapture, displays, pointer, run_with_appkit};
+pub use macos::{ScreenCapture, displays, pointer, run_with_appkit, virtual_key as macos_key_code};
 pub(crate) use stop::StopSource;
 pub use stop::{Cancellation, StopToken};
 #[cfg(windows)]

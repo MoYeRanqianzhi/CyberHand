@@ -543,7 +543,7 @@ impl Renderer {
 
 // Both native surfaces expect premultiplied BGRA. Once rasterization is
 // complete, swap channels in the original allocation before uploading it.
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn bgra(pix: Pixmap) -> Vec<u8> {
     let mut bytes = pix.take();
     for p in bytes.as_chunks_mut::<4>().0 {
