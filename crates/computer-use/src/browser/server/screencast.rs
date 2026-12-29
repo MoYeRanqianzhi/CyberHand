@@ -100,13 +100,13 @@ impl Channel {
         let browser = self.browser.view();
         if !start {
             if !browser.page(Some(&tab))?.attached(|t| t.owns_cast(run))? {
-                return Ok(Command::Reply(json!({})));
+                return Ok(Command::Reply(Value::Null));
             }
             return Ok(Command::operation(Box::pin(async move {
                 let mut page = browser.page(Some(&tab))?;
                 page.run = Some(run);
                 page.video(&json!({"action":"video-stop"})).await?;
-                Ok(json!({}))
+                Ok(Value::Null)
             })));
         }
         let record = p["record"] == true;

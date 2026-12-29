@@ -251,7 +251,11 @@ impl Channel {
             // A discarded chunk still has a structured response. The
             // client validates the object even when both fields are
             // absent, before resolving its pending stop operation.
-            Ok(Outcome::Value(json!({})))
+            Ok(Outcome::Value(if args["action"] == "tracing-stop-chunk" {
+                json!({})
+            } else {
+                Value::Null
+            }))
         })))
     }
 }

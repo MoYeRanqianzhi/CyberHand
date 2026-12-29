@@ -132,9 +132,10 @@ impl Channel {
                 }
                 "delete" => {
                     self.dispose(guid);
-                    json!({})
+                    Value::Null
                 }
-                "failure" | "cancel" => json!({}),
+                "failure" => json!({}),
+                "cancel" => Value::Null,
                 _ => bail!("remote artifacts require a stream"),
             }));
         }
@@ -166,7 +167,11 @@ impl Channel {
                     "cancel" => {}
                     _ => bail!("remote videos require a stream"),
                 }
-                Ok(Outcome::Value(json!({})))
+                Ok(Outcome::Value(if action == "failure" {
+                    json!({})
+                } else {
+                    Value::Null
+                }))
             })));
         }
         let browser = self.browser.view();
@@ -200,7 +205,11 @@ impl Channel {
                 "cancel" => downloads.cancel(&id).await?,
                 _ => bail!("unsupported artifact operation"),
             }
-            Ok(Outcome::Value(json!({})))
+            Ok(Outcome::Value(if action == "failure" {
+                json!({})
+            } else {
+                Value::Null
+            }))
         })))
     }
 
@@ -239,7 +248,7 @@ impl Channel {
             {
                 self.dispose(&parent);
             }
-            return Ok(Command::Reply(json!({})));
+            return Ok(Command::Reply(Value::Null));
         }
         ensure!(method == "read", "unsupported stream operation");
         let source = self.streams.get(guid).context("stream closed")?.clone();

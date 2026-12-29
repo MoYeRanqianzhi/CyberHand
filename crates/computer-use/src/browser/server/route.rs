@@ -73,7 +73,7 @@ impl Channel {
         self.browser
             .routing(&scope.tab, "channel-routes", &opts)
             .await?;
-        Ok(json!({}))
+        Ok(Value::Null)
     }
 
     pub(super) async fn routes(&mut self) -> Result<()> {

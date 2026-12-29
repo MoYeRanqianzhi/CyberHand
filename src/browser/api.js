@@ -602,6 +602,9 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 const target=members()[0]
                 return (await send(action,{...params,contextWide:true,context:key??"",tab:target?.tab})).result
             }
+            // Keep protocol receipts internal. Methods declared as
+            // Promise<void> must resolve to undefined on both transports.
+            async function configure(action,params){await wide(action,params)}
             function cancelWaits(reason){
                 ctx._events.cancel(reason)
                 for(const s of members()){
@@ -685,18 +688,18 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     })
                 },
                 // Only install page-local inspection helpers on explicit request.
-                exposeConsoleApi:()=>wide("expose-console-api",{attribute:testIdAttribute}),
+                exposeConsoleApi:()=>configure("expose-console-api",{attribute:testIdAttribute}),
                 _exposeConsoleApi:()=>ctx.exposeConsoleApi(),
-                addCookies:cookies=>ctx._run("cookie-add",{cookies}),
+                async addCookies(cookies){await ctx._run("cookie-add",{cookies})},
                 async clearCookies(filter){await ctx._run("cookie-clear",__chCookieFilter(filter))},
                 storageState:opts=>ctx._run("state-save",opts),
-                setStorageState:state=>ctx._run("state-load",typeof state==="string"?{filename:state}:{state}),
-                grantPermissions:(permissions,opts)=>wide("grant-permissions",{...opts,permissions}),
-                clearPermissions:()=>wide("clear-permissions"),
-                setExtraHTTPHeaders:headers=>wide("set-headers",{headers}),
+                async setStorageState(state){await ctx._run("state-load",typeof state==="string"?{filename:state}:{state})},
+                grantPermissions:(permissions,opts)=>configure("grant-permissions",{...opts,permissions}),
+                clearPermissions:()=>configure("clear-permissions"),
+                setExtraHTTPHeaders:headers=>configure("set-headers",{headers}),
                 async setUserAgent(userAgent){await wide("set-user-agent",{userAgent})},
-                setOffline:offline=>wide("network-state-set",{state:offline?"offline":"online"}),
-                setGeolocation:geo=>wide(geo?"set-geolocation":"clear-geolocation",geo||{}),
+                setOffline:offline=>configure("network-state-set",{state:offline?"offline":"online"}),
+                setGeolocation:geo=>configure(geo?"set-geolocation":"clear-geolocation",geo||{}),
                 _options:options.clientCertificates===undefined?options:{...options,clientCertificates:undefined}
             }
             ctx.clock=clock(wide)
@@ -725,7 +728,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             // or when start() precedes the first page in this context.
             ctx.tracing=__chTracing(wide,(path,opts)=>startHar(path,opts),async()=>{if(manual)await manual.dispose()})
             routing(ctx,wide)
-            ctx.setHTTPCredentials=credentials=>wide("set-http-credentials",{credentials})
+            ctx.setHTTPCredentials=credentials=>configure("set-http-credentials",{credentials})
             ctx._events=__chEmitter(ctx,wide,async row=>{
                 if(row.event==="serviceworker" || row.data?.kind==="service_worker" ||
                     (row.data?.workerId && row.tab===row.data.workerId) || ctx._services.get(row.tab))
@@ -837,6 +840,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     return debug.invoke(action,params,state,raw,p=>perform(action,p))
                 return perform(action,params)
             }
+            async function act(action,params){await run(action,params)}
             async function perform(action,params) {
                 const parent=context(state.ctx)._events
                 const tab=state.page._events
@@ -978,6 +982,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 // Raw Page and Frame selectors use the active context's
                 // strictness. Locator actions always require one match.
                 const op=(action,params)=>run(action,{...params,target,_selectorQuery:query})
+                const change=async(action,params)=>{await op(action,params)}
                 const nested=step=>loc(target.concat([step]))
                 const locator={
                     ...lookup(target), ...channelAssertions(op,target), _steps:target, _run:op, _frameScope:frameScope,
@@ -993,25 +998,25 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     async all(){return Array.from({length:await locator.count()},(_,i)=>locator.nth(i))},
                     allInnerTexts:()=>op("texts",{inner:true}),
                     allTextContents:()=>op("texts"),
-                    fill:(text,opts)=>op("fill",{...opts,text}),
-                    press:(key,opts)=>op("press",{...opts,key}),
-                    pressSequentially:(text,opts)=>op("type",{...opts,text}),
-                    type:(text,opts)=>op("type",{...opts,text}),
+                    fill:(text,opts)=>change("fill",{...opts,text}),
+                    press:(key,opts)=>change("press",{...opts,key}),
+                    pressSequentially:(text,opts)=>change("type",{...opts,text}),
+                    type:(text,opts)=>change("type",{...opts,text}),
                     getAttribute:(name,opts)=>op("attribute",{...opts,name}),
-                    setChecked:(checked,opts)=>op(checked?"check":"uncheck",opts),
+                    setChecked:(checked,opts)=>change(checked?"check":"uncheck",opts),
                     selectOption:(values,opts)=>op("select",{...opts,...attachHandles.selection(values)}),
                     async setInputFiles(files,opts){await op("upload",{...opts,...fileArgs(files)})},
                     async drop({files=[],data},opts){await op("drop",{...opts,data,...fileArgs(files)})},
                     dragTo(to,opts){
                         if(!to?._steps || to._frameScope===frameScope)
-                            return op("drag",{...opts,to:steps(to)})
+                            return change("drag",{...opts,to:steps(to)})
                         // A drag spans two independent frame paths. Both must
                         // start at the same Page or explicit Frame so the
                         // protocol can send them in one input operation.
                         const [root,toFrames]=JSON.parse(to._frameScope)
                         if(to.page()!==state.page || root!==(frame?.parentId?frame.id:null))
                             throw new Error("Drag locators must share a page and frame root. Use frameLocator for child frames")
-                        return op("drag",{...opts,to:to._steps,toFrames})
+                        return change("drag",{...opts,to:to._steps,toFrames})
                     },
                     async dispatchEvent(type,eventInit={},opts){
                         // Event dictionaries can refer to live objects
@@ -1021,7 +1026,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     async highlight(opts={}) {
                         const identifier=await op("highlight",{...opts,disposable:true})
                         let done
-                        return {dispose:()=>done??=run("hide-highlight",{identifier})}
+                        return {dispose:()=>done??=act("hide-highlight",{identifier})}
                     },
                     async hideHighlight(){await op("hide-highlight")},
                     async waitFor(opts){await op("wait-for",opts)},
@@ -1032,13 +1037,14 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     toString:()=>__chLocatorText(frames,target)
                 }
                 const actions={click:"click",dblclick:"dblclick",tap:"tap",hover:"hover",check:"check",uncheck:"uncheck",focus:"focus",
-                    blur:"blur",clear:"clear",selectText:"select-text",scrollIntoViewIfNeeded:"scroll",
-                    count:"count",innerText:"inner-text",innerHTML:"inner-html",textContent:"text-content",inputValue:"input-value",
+                    blur:"blur",clear:"clear",selectText:"select-text",scrollIntoViewIfNeeded:"scroll"}
+                for (const k of Object.keys(actions)) locator[k]=opts=>change(actions[k],opts)
+                const reads={count:"count",innerText:"inner-text",innerHTML:"inner-html",textContent:"text-content",inputValue:"input-value",
                     isVisible:"visible",isHidden:"hidden",isEnabled:"enabled",isDisabled:"disabled",isEditable:"editable",
                     isChecked:"checked",boundingBox:"bounding-box",
                     ariaSnapshot:"aria-snapshot",ariaSnapshotJSON:"aria-snapshot-json",
                     read:"read"}
-                for (const k of Object.keys(actions)) locator[k]=opts=>op(actions[k],opts)
+                for (const k of Object.keys(reads)) locator[k]=opts=>op(reads[k],opts)
                 attachLocator(locator,target,query)
                 return locator
             }
@@ -1072,7 +1078,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     if(!options.runBeforeUnload)events.cancel(options.reason)
                     await run(options.runBeforeUnload?"run-before-unload":"tab-close")
                 },isClosed:()=>state.closed,
-                pause:()=>run("pause"),
+                pause:()=>act("pause"),
                 _wrapApiCall(fn,options={}){
                     // Snapshot the flag when the operation is issued.
                     // Never suppress unrelated work while a promise waits.
@@ -1084,7 +1090,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 async cancelPickLocator(){await run("cancel-pick-locator")},
                 async hideHighlight(){await run("hide-highlight")},
                 opener:async()=>pages.get(state.opener)?.page ?? null,
-                bringToFront:()=>run("tab-select"),mainFrame:state.tree.main,
+                bringToFront:()=>act("tab-select"),mainFrame:state.tree.main,
                 page:()=>state.page,frame:state.tree.find,frames:state.tree.frames,workers:()=>state.tree.workers(),
                 name:()=>frame?.name??"",isDetached:()=>state.closed || !!frame?.detached,
                 parentFrame:()=>frame?.parentId?state.tree.get(frame.parentId):null,
@@ -1093,8 +1099,8 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 _contentFrame:async target=>state.tree.get(await run("content-frame",{target})),
                 setDefaultTimeout(ms){state.timeout=ms},setDefaultNavigationTimeout(ms){state.navigationTimeout=ms},
                 async setViewportSize(size){await run("resize",size)},
-                viewportSize:()=>state.viewport ? {...state.viewport} : null,emulateMedia:opts=>run("emulate-media",opts),
-                setExtraHTTPHeaders:headers=>run("set-headers",{headers}),
+                viewportSize:()=>state.viewport ? {...state.viewport} : null,emulateMedia:opts=>act("emulate-media",opts),
+                setExtraHTTPHeaders:headers=>act("set-headers",{headers}),
                 _screenshotData:opts=>screenshotData(run,opts),
                 async screenshot(opts){return __chBytes(await screenshotData(run,opts))},
                 async pdf(opts){return __chBytes(await run("pdf",{...opts,_bytes:true}))},
@@ -1115,23 +1121,23 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 async clearPageErrors(){await run("page-errors",{clear:true})},
                 // The browser timer ends on page closure. Do not race
                 // it against a shorter default timeout on the channel.
-                waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:0}),
+                waitForTimeout:ms=>act("wait-for-timeout",{ms,timeout:0}),
                 waitForURL:(url,opts={})=>typeof url==="function" || url instanceof RegExp || url instanceof URLPattern
-                    ?waitNavigation(url,opts,true):run("wait-for-url",{...opts,url:pattern(url)}),
-                waitForLoadState:(state="load",opts)=>run("wait-for-load-state",{...opts,state}),
-                requestGC:()=>run("request-gc"),dragAndDrop:(from,to,opts)=>loc(steps(from),"one").dragTo(to,opts),
+                    ?waitNavigation(url,opts,true):act("wait-for-url",{...opts,url:pattern(url)}),
+                waitForLoadState:(state="load",opts)=>act("wait-for-load-state",{...opts,state}),
+                requestGC:()=>act("request-gc"),dragAndDrop:(from,to,opts)=>loc(steps(from),"one").dragTo(to,opts),
                 recording:{start:()=>run("recording-start"),read:()=>run("recording-read"),
                     stop:opts=>run("recording-stop",opts)},
                 keyboard:{
-                    press:(key,opts)=>run("press",{...opts,key}),down:key=>run("keydown",{key}),up:key=>run("keyup",{key}),
-                    type:(text,opts)=>run("type",{...opts,text}),insertText:text=>run("insert-text",{text})
+                    press:(key,opts)=>act("press",{...opts,key}),down:key=>act("keydown",{key}),up:key=>act("keyup",{key}),
+                    type:(text,opts)=>act("type",{...opts,text}),insertText:text=>act("insert-text",{text})
                 },
                 mouse:{
-                    move:(x,y,opts)=>run("mousemove",{...opts,x,y}),down:opts=>run("mousedown",opts),up:opts=>run("mouseup",opts),
-                    wheel:(dx,dy)=>run("mousewheel",{dx,dy}),click:(x,y,opts)=>run("click",{...opts,x,y}),
-                    dblclick:(x,y,opts)=>run("dblclick",{...opts,x,y})
+                    move:(x,y,opts)=>act("mousemove",{...opts,x,y}),down:opts=>act("mousedown",opts),up:opts=>act("mouseup",opts),
+                    wheel:(dx,dy)=>act("mousewheel",{dx,dy}),click:(x,y,opts)=>act("click",{...opts,x,y}),
+                    dblclick:(x,y,opts)=>act("dblclick",{...opts,x,y})
                 },
-                touchscreen:{tap:(x,y)=>run("tap",{x,y})}
+                touchscreen:{tap:(x,y)=>act("tap",{x,y})}
             }
             const register=routing(page,raw,run)
             if(!frames.length && !frame)state.register=register
@@ -1251,9 +1257,9 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             }
             page.clock=clock(run)
             page.coverage={
-                startJSCoverage:opts=>run("coverage-start",{...opts,kind:"js"}),
+                startJSCoverage:opts=>act("coverage-start",{...opts,kind:"js"}),
                 stopJSCoverage:()=>run("coverage-stop",{kind:"js"}),
-                startCSSCoverage:opts=>run("coverage-start",{...opts,kind:"css"}),
+                startCSSCoverage:opts=>act("coverage-start",{...opts,kind:"css"}),
                 stopCSSCoverage:()=>run("coverage-stop",{kind:"css"})
             }
             page.screencast={
@@ -1289,15 +1295,15 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     let done
                     return {dispose:()=>done??=page.screencast.hideActions()}
                 },
-                hideActions:()=>run("video-hide-actions"),
-                showChapter:(title,opts)=>run("video-chapter",{...opts,title,timeout:(opts?.duration??2000)+5000}),
+                hideActions:()=>act("video-hide-actions"),
+                showChapter:(title,opts)=>act("video-chapter",{...opts,title,timeout:(opts?.duration??2000)+5000}),
                 async showOverlay(html,opts){
                     const identifier=await run("video-overlay",{...opts,html})
                     let done
-                    return {dispose:()=>done??=run("video-remove-overlay",{identifier})}
+                    return {dispose:()=>done??=act("video-remove-overlay",{identifier})}
                 },
-                showOverlays:()=>run("video-overlays",{visible:true}),
-                hideOverlays:()=>run("video-overlays",{visible:false})
+                showOverlays:()=>act("video-overlays",{visible:true}),
+                hideOverlays:()=>act("video-overlays",{visible:false})
             }
             // Main-frame and page listeners share one event source.
             // Route updates by the actual frame object, even after

@@ -66,7 +66,7 @@ impl Channel {
                 }
                 self.socket_rules.remove(owner);
             }
-            return Ok(json!({}));
+            return Ok(Value::Null);
         }
         let ctx = self.context(&scope.context)?;
         let pattern = url_pattern(&filter(
@@ -82,7 +82,7 @@ impl Channel {
             let id = text(&result, "identifier")?.to_owned();
             self.socket_rules.insert(owner.into(), Rule { id, pattern });
         }
-        Ok(json!({}))
+        Ok(Value::Null)
     }
 
     async fn socket_reply(&self, ticket: &Value, data: Value) -> Result<()> {
@@ -212,7 +212,7 @@ impl Channel {
             let actions = live["pending"].take();
             self.socket_reply(&ticket, decision(method == "connect", actions))
                 .await?;
-            return Ok(json!({}));
+            return Ok(Value::Null);
         }
         let side = match method {
             "sendToPage" | "closePage" => "page",
@@ -259,7 +259,7 @@ impl Channel {
             self.browser.wire.post((sid.into(),"Runtime.callFunctionOn",json!({"executionContextId":world,
                 "functionDeclaration":APPLY,"returnByValue":true,"arguments":[{"value":data["registration"]},{"value":data["id"]},{"value":action}]}))).await?;
         }
-        Ok(json!({}))
+        Ok(Value::Null)
     }
 
     pub(super) fn retire_sockets(&mut self, tab: &str, closed: bool, replaced: Option<&str>) {

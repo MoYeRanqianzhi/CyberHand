@@ -72,7 +72,9 @@ impl Store {
     pub(super) fn response(&mut self, guid: &str, method: &str, p: &Value) -> Result<Value> {
         let id = text(p, "fetchUid")?;
         let Some(body) = self.bodies.get(id).filter(|body| body.owner == guid) else {
-            return Ok(if method == "fetchLog" {
+            return Ok(if method == "disposeAPIResponse" {
+                Value::Null
+            } else if method == "fetchLog" {
                 json!({"log":[]})
             } else {
                 json!({})
@@ -83,7 +85,7 @@ impl Store {
             "fetchLog" => json!({"log":body.log}),
             _ => {
                 self.bodies.remove(id);
-                json!({})
+                Value::Null
             }
         })
     }
@@ -217,7 +219,7 @@ impl Channel {
         match method {
             "dispose" => {
                 self.dispose(guid);
-                Ok(Command::Reply(json!({})))
+                Ok(Command::Reply(Value::Null))
             }
             "fetchResponseBody" | "fetchLog" | "disposeAPIResponse" => {
                 Ok(Command::Reply(self.requests.response(guid, method, p)?))

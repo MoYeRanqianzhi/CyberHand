@@ -1541,7 +1541,7 @@ def check_targeted_input(cli):
         await page.goto("/recorder")
         const parent=page.getByLabel("Message")
         const child=page.frameLocator("iframe").getByLabel("Message")
-        await parent.fill("parent")
+        if(await parent.fill("parent")!==undefined)throw Error("fill returned a receipt")
         await child.fill("child")
         await child.pressSequentially("123")
         const result=[await parent.inputValue(),await child.inputValue()]
@@ -1574,7 +1574,9 @@ def check_targeted_input(cli):
         const result=[]
         for(const kind of ["click","press"]){
             await page.setContent('<form action="/form-result"><input name="kind" value="'+kind+'"><button>Submit</button></form>')
-            if(kind==="click")await page.locator("button").click({timeout:0})
+            if(kind==="click"){
+                if(await page.locator("button").click({timeout:0})!==undefined)throw Error("click returned a receipt")
+            }
             else await Promise.all([page.waitForURL("**/form-result?kind=press",{timeout:0}),page.locator("input").press("Enter")])
             result.push(new URL(page.url()).search)
             await page.waitForLoadState()

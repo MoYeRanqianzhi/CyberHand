@@ -1026,7 +1026,7 @@ impl Channel {
                     "only a local SDK owner can unpublish a browser"
                 );
                 Box::pin(self.browser.unbind()).await?;
-                json!({})
+                Value::Null
             }
             ("Browser", "close" | "killForTests") => {
                 if method == "killForTests" {
@@ -1044,7 +1044,7 @@ impl Channel {
                 }
                 self.emit(guid, "close", json!({}));
                 self.closing = true;
-                json!({})
+                Value::Null
             }
             ("Browser", "newBrowserCDPSession") | ("BrowserContext", "newCDPSession") => {
                 Box::pin(self.new_cdp(guid, &object, params)).await?
@@ -1093,7 +1093,7 @@ impl Channel {
             }
             ("Page", "screencastFrameAck") => {
                 self.acknowledge(guid, params)?;
-                json!({})
+                Value::Null
             }
             ("Playwright", "newRequest") => Box::pin(self.new_request(guid, params)).await?,
             ("APIRequestContext", _) => return self.api_command(guid, &object, method, params),
@@ -1137,7 +1137,7 @@ impl Channel {
                 self.emit(guid, "close", json!({}));
                 self.dispose(guid);
                 self.closing = true;
-                json!({})
+                Value::Null
             }
             ("BrowserContext", "close") => {
                 ensure!(
@@ -1159,13 +1159,13 @@ impl Channel {
                 self.close_targets(&scope.context);
                 self.emit(guid, "close", json!({}));
                 self.dispose(guid);
-                json!({})
+                Value::Null
             }
             ("Page", "close") => {
                 Box::pin(self.browser.close_page(&scope.tab)).await?;
                 self.emit(guid, "close", json!({}));
                 self.dispose(guid);
-                json!({})
+                Value::Null
             }
             (
                 "BrowserContext" | "Page" | "Worker" | "ElectronApplication",
@@ -1190,12 +1190,12 @@ impl Channel {
                 } else {
                     self.subscriptions.remove(&key);
                 }
-                json!({})
+                Value::Null
             }
             ("BrowserContext", "setTestIdAttributeName") => {
                 self.objects.get_mut(guid).unwrap().data["testIdAttributeName"] =
                     params["testIdAttributeName"].clone();
-                json!({})
+                Value::Null
             }
             ("BrowserContext", "registerSelectorEngine") => {
                 let list = self
@@ -1211,7 +1211,7 @@ impl Channel {
                     .context("selector engines")?;
                 super::selector::validate(list, Some(&params["selectorEngine"]))?;
                 list.push(params["selectorEngine"].clone());
-                json!({})
+                Value::Null
             }
             ("ElementHandle", "ownerFrame") => json!({"frame":reference(&self.frame(scope)?)}),
             _ => {
@@ -1271,7 +1271,7 @@ impl Channel {
             return Ok(Value::Null);
         }
         if matches!(method, "accept" | "dismiss" | "runBeforeUnload") {
-            return Ok(json!({}));
+            return Ok(Value::Null);
         }
         let object = self.objects.get(guid).context(CLOSED_OBJECT)?.clone();
         let scope = &object.scope;
@@ -1337,10 +1337,15 @@ impl Channel {
             "evaluateExpression" | "evalOnSelector" | "evalOnSelectorAll" | "jsonValue" => {
                 json!({"value":serialized::encode(&result)?})
             }
-            // Void operations omit the result field. The selector
-            // overloads instead have a result with an optional handle.
-            "waitForElementState" | "waitForTimeout" | "setContent" => Value::Null,
-            "waitForFunction" if result.is_null() => json!({}),
+            // Optional fields still have a response object when the
+            // element, attribute or storage key is absent. Actions
+            // returning void omit the result field altogether.
+            "waitForFunction" | "waitForSelector" | "querySelector" | "getAttribute"
+            | "textContent" | "boundingBox" | "webStorageGetItem"
+                if result.is_null() =>
+            {
+                json!({})
+            }
             "evaluateExpressionHandle" | "getProperty" | "waitForFunction" | "browserWindow" => {
                 json!({"handle":self.handle(scope,&result)?})
             }
@@ -1372,7 +1377,7 @@ impl Channel {
             | "fulfill"
             | "redirectNavigationRequest" => {
                 self.dispose(guid);
-                json!({})
+                Value::Null
             }
             "contentFrame" => {
                 let frame = Scope {
@@ -1417,6 +1422,14 @@ impl Channel {
                 if !result.is_null() =>
             {
                 json!({"value":result})
+            }
+            "screencastStart" => json!({}),
+            _ if matches!(
+                object.kind,
+                "Frame" | "ElementHandle" | "Page" | "BrowserContext" | "APIRequestContext"
+            ) =>
+            {
+                Value::Null
             }
             _ => json!({}),
         })
