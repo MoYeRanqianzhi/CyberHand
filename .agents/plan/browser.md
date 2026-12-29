@@ -99,6 +99,12 @@ Windows 上 `d50adad` 至 `5dbe294` 核对三引擎两种服务端的定位器�
 
 `90be158` 至 `d1a6314` 增加展示页 mount、软断言即时错误、失败定位器快照与 Markdown 附件。Windows 三引擎用真实页面检查了组件状态、回调、更新和卸载，失败后替换页面，错误里仍保留原定位器文字。错误堆栈不能授权新的文件读取，源码来自本次加载的模块。三种产物保留策略下均验证了附件归档。
 
+`fcf72f7` 和 `4922fb2` 接入逐连接授权的 exposeNetwork，以及报告器的步骤参数、副标题、装箱错误和源码片段。Windows 上与固定官方客户端做过三引擎转发检查，另核对 CLI、Chromium MCP 及实时报告与 blob 回放。
+
+`bdfe067` 增加 Electron 主进程和渲染进程控制。Windows Electron 42.11.16 用临时应用验证了双窗口、输入、主进程句柄、隔离、权限和退出。两条检查器连接分开管理，避免跨进程复用句柄。
+
+`26469f8` 至 `1eb985d` 增加 Rust ADB、Android 应用与原生输入、WebView、Chrome 以及双向 Playwright 设备连接。Windows 上的临时 Android 37.2 模拟器用空 PATH 验证安装、原生填表和点击、读取、WebView 操作及截图。app_process 未准备主线程 Looper 时 Android 无障碍回调会崩溃，独立阻塞流必须在另一线程处理。模拟 ADB 配合 Chromium 分别验证两个方向的官方互通及自有对接，含两套上下文、关闭、重连和二进制流。模拟器和独立 ADB 服务已经回收。真实 Android Chrome 启动和真机未验证。
+
 ## 后续核验
 
 逐项比对固定版本的脚本、CLI、MCP 和测试契约。继续核对远端连接、网络和 HAR、三引擎交互、测试配置和启动策略。固定版本中 `--run-agents` 只在命令声明和文档出现，尚未找到 `page.perform` 的可执行对照，需要检查完整 API 和代理文档。工具数量和通道方法名不能作为功能完整的证据。最后复跑 Windows 和 Linux Release 资源消耗、动态导入、空 PATH 和独立嵌入检查。
