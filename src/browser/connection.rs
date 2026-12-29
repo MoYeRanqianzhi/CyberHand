@@ -77,6 +77,7 @@ impl Remote {
             "wsEndpoint",
             "wsHeaders",
             "exposeNetwork",
+            "launchOptions",
             "extension",
             "profileKey",
             "binding",
@@ -112,6 +113,7 @@ pub(super) struct Connection {
     headers: BTreeMap<String, String>,
     allow_client_certificates: bool,
     expose_network: Option<String>,
+    launch_options: Option<Value>,
 }
 
 impl Connection {
@@ -139,6 +141,13 @@ impl Connection {
             ("cdpEndpoint", "cdpHeaders")
         };
         let settings = Self {
+            // Local launchOptions may contain host paths. Only this
+            // dedicated, endpoint-bound field is for the remote host.
+            launch_options: if playwright {
+                field("wsLaunchOptions").cloned()
+            } else {
+                None
+            },
             expose_network: if playwright {
                 field("exposeNetwork")
                     .map(|v| {
@@ -175,6 +184,7 @@ impl Connection {
         ensure!(
             (settings.headers.is_empty()
                 && !settings.allow_client_certificates
+                && settings.launch_options.is_none()
                 && settings.expose_network.is_none())
                 || settings.endpoint.is_some(),
             "{headers} and server grants require a {address} in the same preset"
@@ -277,6 +287,26 @@ impl super::Pool {
             .or(config.expose_network.as_deref())
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let launch = p.get("launchOptions").or(config.launch_options.as_ref());
+        if access != Access::Direct
+            && let Some(requested) = p.get("launchOptions")
+        {
+            let safe = requested.as_object().is_some_and(|options| {
+                options.keys().all(|key| {
+                    matches!(key.as_str(), "headless" | "channel" | "timeout" | "slowMo")
+                })
+            });
+            ensure!(
+                Some(requested) == config.launch_options.as_ref()
+                    || config.launch_options.is_none() && safe,
+                "launchOptions require a matching wsLaunchOptions grant in the endpoint preset"
+            );
+        }
+        let launch_options = launch
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .context("invalid remote launch options")?;
         let mut headers = config.headers.clone();
         if access == Access::Direct {
             if let Some(fields) = p.get("headers") {
@@ -318,6 +348,7 @@ impl super::Pool {
             endpoint,
             ConnectOptions {
                 browser: profile.launch.browser,
+                launch_options,
                 headers,
                 timeout,
                 slow_mo: profile.slow_mo,

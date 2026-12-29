@@ -235,7 +235,15 @@ impl Rpc {
         );
         let url = url::Url::parse(endpoint)?;
         cdp::validate(&url)?;
-        if (o.allow_client_certificates || network.is_some() || target == "android")
+        let proxy_identity = o
+            .launch_options
+            .as_ref()
+            .and_then(|v| v.proxy.as_ref())
+            .is_some_and(|p| p.username.is_some());
+        if (o.allow_client_certificates
+            || network.is_some()
+            || target == "android"
+            || proxy_identity)
             && url.scheme() != "wss"
         {
             // Resolve no name here. Only numeric loopback addresses
@@ -248,6 +256,8 @@ impl Rpc {
                 },
                 if network.is_some() {
                     "exposeNetwork requires WSS or a loopback IP"
+                } else if proxy_identity {
+                    "remote proxy credentials require WSS or a loopback IP"
                 } else if target == "android" {
                     "Android requires WSS or a loopback IP"
                 } else {
@@ -266,6 +276,15 @@ impl Rpc {
         let out = request.headers_mut();
         out.extend(headers);
         out.insert("x-playwright-browser", target.parse()?);
+        if let Some(launch) = &o.launch_options {
+            ensure!(
+                target != "android" && !url.query_pairs().any(|(key, _)| key == "launch-options"),
+                "launchOptions require a browser endpoint without launch-options"
+            );
+            let mut value = hyper::header::HeaderValue::from_str(&launch.header(o.browser)?)?;
+            value.set_sensitive(true);
+            out.insert("x-playwright-launch-options", value);
+        }
         if let Some(pattern) = network {
             ensure!(
                 !url.query_pairs().any(|(key, _)| key == "proxy"),
@@ -305,8 +324,8 @@ impl Rpc {
             "exposeNetwork requires a WebSocket endpoint"
         );
         ensure!(
-            o.headers.is_empty(),
-            "a browser pipe has no upgrade headers"
+            o.headers.is_empty() && o.launch_options.is_none(),
+            "a browser pipe has no upgrade headers or launch options"
         );
         #[cfg(windows)]
         {

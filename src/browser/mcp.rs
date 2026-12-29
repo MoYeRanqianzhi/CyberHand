@@ -86,7 +86,7 @@ const TOOLS: &[Spec] = &[
         "connect",
         "Connect to a Playwright server granted by a host preset. For an isolated server, create a context before opening tabs.",
         "preset",
-        "browser slowMo",
+        "browser slowMo launchOptions",
     ),
     ("sessions", "List this conversation's browsers", "", ""),
     (
@@ -702,6 +702,9 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
                     ("route_from_har","notFound")=>json!({"type":"string","enum":["abort","fallback"]}),
                     ("har_start"|"har_save","mode")=>json!({"type":"string","enum":["full","minimal"]}),
                     ("har_start"|"har_save"|"har_stop","content")=>json!({"type":"string","enum":["embed","attach","omit"]}),
+                    ("connect","launchOptions")=>json!({"type":"object","additionalProperties":false,
+                        "properties":{"headless":{"type":"boolean"},"channel":{"type":"string","enum":super::CHANNELS},
+                        "timeout":{"type":"integer","minimum":0},"slowMo":{"type":"number","minimum":0}}}),
                     ("open"|"connect"|"launch_server","browser")=>json!({"type":"string","enum":super::CHANNELS}),
                     ("attach","browser")=>json!({"type":"string","enum":super::CHANNELS.into_iter().filter(|s|*s!="firefox").collect::<Vec<_>>()}),
                     ("credentials", "operation") => json!({"type":"string","enum":["install","create","get","delete"]}),

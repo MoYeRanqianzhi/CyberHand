@@ -6454,7 +6454,11 @@ def check_forwarding(cli, catalog, origin, local):
             endpoint = message.split()[-1] + "?" + urlencode({
                 "launch-options": json.dumps(dict(browser["launchOptions"], headless=True))
             })
-            remote = {"browserName":engine, "wsEndpoint":endpoint, "exposeNetwork":rule}
+            # Use the dedicated handshake header from a named preset,
+            # and exercise the URL form separately through the direct CLI.
+            remote = {"browserName":engine, "wsEndpoint":message.split()[-1],
+                      "wsLaunchOptions":dict(browser["launchOptions"], headless=True),
+                      "exposeNetwork":rule}
             catalog.write_text(json.dumps({"presets":{"local":local, "forward":remote}}))
             rejected = cli('await ' + engine + '.connect({preset:"forward",exposeNetwork:"*"})',
                            entry="run", fail=True)

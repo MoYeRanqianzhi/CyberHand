@@ -154,7 +154,12 @@ impl Destination {
                     ensure!(
                         matches!(
                             key.as_str(),
-                            "endpoint" | "timeout" | "headers" | "slowMo" | "exposeNetwork"
+                            "endpoint"
+                                | "timeout"
+                                | "headers"
+                                | "slowMo"
+                                | "exposeNetwork"
+                                | "launchOptions"
                         ),
                         "unsupported remoteEndpoint option {key}"
                     );
@@ -185,8 +190,11 @@ impl Destination {
                 endpoint
             } else {
                 ensure!(
-                    fields.is_empty() && !certificates && network.is_none(),
-                    "named connections do not accept headers or certificate grants or exposeNetwork"
+                    fields.is_empty()
+                        && !certificates
+                        && network.is_none()
+                        && remote.get("launchOptions").is_none(),
+                    "named connections do not accept headers, certificate grants, exposeNetwork or launchOptions"
                 );
                 let (endpoint, engine) = crate::browser::server::registry::find(&endpoint)?;
                 overrides["browserName"] = json!(engine);
@@ -194,6 +202,9 @@ impl Destination {
             };
             let mut settings = json!({"wsEndpoint":endpoint,"wsHeaders":fields,
                 "allowClientCertificates":certificates});
+            if let Some(launch) = remote.get("launchOptions") {
+                settings["wsLaunchOptions"] = launch.clone();
+            }
             if let Some(pattern) = network {
                 settings["exposeNetwork"] = json!(pattern);
             }

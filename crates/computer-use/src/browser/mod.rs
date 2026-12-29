@@ -72,7 +72,7 @@ pub use capture::{
 pub use cdp::CdpOptions;
 pub use client::{
     ConnectOptions, PlaywrightApiRequestContext, PlaywrightAssertion, PlaywrightBrowser,
-    PlaywrightPage,
+    PlaywrightPage, RemoteLaunchOptions,
 };
 pub use clock::{ClockAction, ClockReading};
 pub use comparison::{

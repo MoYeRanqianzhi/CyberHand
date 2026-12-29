@@ -46,12 +46,85 @@ use uuid::Uuid;
 
 const DEFAULT: Duration = Duration::from_secs(30);
 
+/// Launch options for a Playwright server that starts a fresh browser
+/// for each connection. All paths refer to that server. This type is
+/// separate from [super::Launch] so local profiles, environment variables
+/// and artifact directories can never be forwarded by default.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct RemoteLaunchOptions {
+    pub channel: Option<Engine>,
+    pub headless: Option<bool>,
+    pub args: Option<Vec<String>>,
+    pub ignore_default_args: Option<super::IgnoreDefaultArgs>,
+    pub chromium_sandbox: Option<bool>,
+    pub firefox_user_prefs: Option<BTreeMap<String, super::BrowserPreference>>,
+    pub webkit_settings: Option<BTreeMap<String, super::BrowserPreference>>,
+    pub executable_path: Option<String>,
+    pub downloads_path: Option<String>,
+    pub artifacts_dir: Option<String>,
+    pub proxy: Option<super::Proxy>,
+    pub slow_mo: Option<f64>,
+    pub timeout: Option<u64>,
+}
+
+impl RemoteLaunchOptions {
+    pub(super) fn validate(&self, browser: Engine) -> Result<()> {
+        ensure!(
+            self.channel.is_none_or(|c| c.family() == browser.family()),
+            "remote channel and browser do not match"
+        );
+        ensure!(
+            self.slow_mo.is_none_or(|v| (0.0..=300000.0).contains(&v)),
+            "invalid remote slowMo value"
+        );
+        Ok(())
+    }
+
+    // The official wire format distinguishes omitting all optional
+    // switches from omitting a list. Escape non-ASCII as UTF-16 code
+    // units, including surrogate pairs, so the HTTP header stays ASCII.
+    fn header(&self, browser: Engine) -> Result<String> {
+        use std::fmt::Write;
+        self.validate(browser)?;
+        let mut fields = serde_json::to_value(self)?;
+        let map = fields.as_object_mut().unwrap();
+        map.retain(|_, v| !v.is_null());
+        let all = matches!(
+            self.ignore_default_args,
+            Some(super::IgnoreDefaultArgs::All(true))
+        );
+        if !matches!(
+            self.ignore_default_args,
+            Some(super::IgnoreDefaultArgs::List(_))
+        ) {
+            map.remove("ignoreDefaultArgs");
+        }
+        map.insert("ignoreAllDefaultArgs".to_owned(), json!(all));
+        let mut header = String::new();
+        for unit in fields.to_string().encode_utf16() {
+            if (32..127).contains(&unit) {
+                header.push(unit as u8 as char);
+            } else {
+                write!(header, "\\u{unit:04x}")?;
+            }
+            ensure!(
+                header.len() <= 16 << 10,
+                "remote launch options exceed 16 KiB"
+            );
+        }
+        Ok(header)
+    }
+}
+
 /// Settings for BrowserType.connect. Timeout covers both transport and
 /// protocol initialization. Header values and the endpoint stay private.
 #[derive(Clone)]
 pub struct ConnectOptions {
     pub browser: Engine,
     pub headers: BTreeMap<String, String>,
+    /// Explicit startup settings for a trusted, on-demand WebSocket server.
+    pub launch_options: Option<RemoteLaunchOptions>,
     /// Test services this trusted server may reach through the client.
     /// A comma-separated list of host patterns with optional ports,
     /// e.g. `<loopback>:3000,*.test.example:443`. Off by default.
@@ -69,6 +142,7 @@ impl Default for ConnectOptions {
         Self {
             browser: Engine::Chromium,
             headers: BTreeMap::new(),
+            launch_options: None,
             expose_network: None,
             timeout: DEFAULT,
             slow_mo: Duration::ZERO,

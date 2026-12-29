@@ -568,6 +568,10 @@ ch browser -s guest detach
 
 本地命令行也可直接传入 `connect ENDPOINT --browser=firefox` 或 `attach --endpoint=ENDPOINT --browser=firefox`。脚本可用 `firefox.connect({preset:"lab"})`。如同时指定地址，它必须与预设完全一致。脚本不能覆写握手请求头。Harness 使用 `connect` 操作，MCP 使用 `browser_connect`。没有共享页面的服务器初始返回零个上下文。用 `browser_context_new` 创建命名上下文，再用 `browser_tabs` 的 `new` 操作和 `isolatedContext` 打开页面。
 
+对按连接启动浏览器的服务器，在端点预设中单独配置 `"wsLaunchOptions": {"headless":true,"timeout":15000}`。本机 `launchOptions` 不会转发。可执行文件和目录均指服务端路径，是否接受由服务端决定。直接命令行可用 `connect ENDPOINT --launch-options='{"headless":true}'`，不要同时在地址的 `launch-options` 查询参数中重复设置。Rust 使用 `ConnectOptions::launch_options`。
+
+脚本、Harness 和 `browser_connect` 在预设未指定远端启动参数时可通过 `launchOptions` 指定 `headless`、`channel`、`timeout` 和 `slowMo`。预设已配置时，省略该字段即可使用预设，显式传入必须与预设完全一致。
+
 同一控制者在同一次 `run` 中发布的端点可直接使用。下面两个连接可以重复使用同一个上下文名，登录状态互相独立。
 
 ```js
@@ -1743,7 +1747,7 @@ ch mcp --browser chrome --extension cyberhand --background --profile-dir-name "P
 
 - `--bind [名称]` 把宿主选定的默认浏览器登记到本机 Playwright 浏览器目录，供 Dashboard 或另一个客户端接入。不指定名称时使用 MCP 客户端名，同一服务内同时使用的同名浏览器会追加编号。配置项 `browser.bind` 可填布尔值或名称。显式换用其他预设时不自动登记。浏览器关闭或服务正常退出时撤销登记。
 - 登记会允许可读该目录的本机客户端控制共享页面。只在信任这些客户端时启用。登记包含工作目录、标题、浏览器类型、是否无头和私有管道地址，不写入可执行文件路径、资料目录或环境变量。普通工具结果只返回绑定名，控制地址不会出现在会话列表。`browser_unbind` 不能解除宿主的登记。
-- `--endpoint` 连接 Playwright 浏览器服务。可用本机已登记的唯一名称、管道路径或 WebSocket 地址。直接连接服务端时可重复使用 `--remote-header "Name: value"` 设置握手头。名称在启动时解析，重名时请改用明确的地址。经名称查找只接入本机，不支持向它转发握手头和客户端证书。配置中的 `browser.remoteEndpoint` 可为地址或含 `endpoint`、`headers`、`slowMo`、`timeout` 和 `exposeNetwork` 的对象。仅显式地址可授权[转发本地测试服务](#连接-playwright-服务器)。无上下文的服务会为每条连接新建私有默认上下文。已有上下文的服务会暴露共享页面，指定 `--isolated` 时拒绝这类连接。显式工具 `browser_connect` 仍由调用者自行创建上下文。
+- `--endpoint` 连接 Playwright 浏览器服务。可用本机已登记的唯一名称、管道路径或 WebSocket 地址。直接连接服务端时可重复使用 `--remote-header "Name: value"` 设置握手头。名称在启动时解析，重名时请改用明确的地址。经名称查找只接入本机，不支持向它转发握手头和客户端证书。配置中的 `browser.remoteEndpoint` 可为地址或含 `endpoint`、`headers`、`launchOptions`、`slowMo`、`timeout` 和 `exposeNetwork` 的对象。仅显式地址可授权[转发本地测试服务](#连接-playwright-服务器)。无上下文的服务会为每条连接新建私有默认上下文。已有上下文的服务会暴露共享页面，指定 `--isolated` 时拒绝这类连接。显式工具 `browser_connect` 仍由调用者自行创建上下文。
 - `--cdp-endpoint` 可接 Chromium 调试地址、`remote-debugging://chrome` 或 `extension://chrome/Default`。选择 `--browser webkit` 可指定 Web Inspector 地址。用 `--cdp-header "Name: value"` 设置握手头，可重复。对应字段为 `browser.cdpEndpoint`、`browser.cdpHeaders` 和 `browser.cdpTimeout`。命令行替换地址后不会转发配置文件中的握手头。连接已有浏览器不会重置其默认配置，另一个连接可能看到相同页面和存储。
 - `--extension` 默认使用 Playwright 扩展。用 `--extension cyberhand` 选择 CyberHand 扩展。用户在浏览器中确认授权。可用 `--background`、`--no-tab-group`、`--session-color` 和 `--profile-dir-name` 设置分组和前后台行为。配合 `--session-name` 使用 `--resume-session` 时，CyberHand 扩展会在控制端断开后将完整保留的分组标为灰色。下次只有一个同名空闲灰色分组时，点击 `Select previous group` 可勾选上次的标签，核对后仍需点击 `Allow`。有多个同名候选时请逐个选择标签。官方扩展自行决定恢复条件，CyberHand 不代替用户批准连接。`--close-tabs-on-disconnect` 会请求在断开时关闭已共享的标签，包括手动选择的标签。默认保留这些标签。
 - 调试地址和扩展不支持 `--isolated`。外接浏览器不支持服务级来源过滤。服务端地址、握手头和资料路径只在宿主配置中提供，勿放进模型输入。
