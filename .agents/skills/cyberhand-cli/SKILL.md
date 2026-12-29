@@ -1,20 +1,22 @@
 ---
 name: cyberhand-cli
-description: Use CyberHand from a terminal or another agent to operate browsers, control or annotate a desktop, automate tasks with JavaScript, delegate screen tasks, run the built-in agent, resume sessions or configure CLI models and tools.
+description: Use the CyberHand CLI for browser automation, Playwright scripts and tests, MCP, desktop actions and annotations, or to run and configure agents from a terminal.
 license: MIT
 ---
 
 # CyberHand CLI
 
-Read the guide for the requested operation.
+Use `cyberhand` or its installed alias `ch`. Read only the guide for the current operation.
 
 | Goal | Example | Guide |
 | --- | --- | --- |
 | Choose each action yourself | `cyberhand use screenshot` | [Screens, input and accessibility](references/desktop.md) |
-| Control a website or a shared tab | `cyberhand browser -s work open` | [Browsers and session isolation](references/desktop.md#browser-automation) |
-| Plan, run or debug browser tests | `cyberhand test --list` | [Tests and agent tools](references/desktop.md#tests-and-agent-tools) |
-| Inspect a saved browser trace | `cyberhand trace open trace.zip` | [Trace diagnostics](references/desktop.md#trace-diagnostics) |
-| Branch on desktop observations in one process | `cyberhand run --file inspect.js` | [JavaScript automation](references/desktop.md#javascript-automation) |
+| Inspect a site, share a tab or reuse a profile | `cyberhand browser -s work open` | [Browser sessions and extensions](references/browser.md) |
+| Capture a page or record a script | `cyberhand codegen --help` | [One-shot tools and recording](references/browser.md#capture-or-record) |
+| Expose browser tools to an MCP client | `cyberhand mcp --browser` | [Browser MCP](references/browser.md#browser-mcp) |
+| Script a page or combine desktop and browser actions | `cyberhand run --file inspect.js` | [Writing JS and TS scripts](references/run.md) |
+| Run, generate or debug tests | `cyberhand test --list` | [Tests and test MCP](references/testing.md) |
+| Inspect a saved browser trace | `cyberhand trace open trace.zip` | [Trace diagnostics](references/testing.md#trace-diagnostics) |
 | Point something out or pin an image | `cyberhand use annotate --help` | [Screen annotations](references/desktop.md#screen-annotations) |
 | Receive an image in your current agent turn | Start `cyberhand mcp` from a trusted MCP client | [Image delivery](references/desktop.md#receive-an-image-in-the-current-turn) |
 | Keep a connection open | `cyberhand use daemon start`, then `cyberhand use connect` | [Resident service](references/resident.md) |
@@ -22,8 +24,8 @@ Read the guide for the requested operation.
 | Run the main agent | `cyberhand agent "Compare @a.png and @b.png"` | [Messages, tools and results](references/agent.md) |
 | List profiles offline | `cyberhand models` | [Configuration](references/configuration.md) |
 
-`use`, `browser` and `run` need no model. `exec` sends desktop observations to the execution model. `agent` uses the main model. Both model commands accept `--model provider/id` and `--effort LEVEL`.
+`use`, `browser` and `run` need no model. Browser controllers and named sessions are separate from desktop UUIDs. `workflow()` and scripted subagents belong to the interactive Harness `run` tool. `exec` sends desktop observations to the execution model. `agent` uses the main model. Both model commands accept `--model provider/id` and `--effort LEVEL`.
 
-Read the JSON result. Reuse `session` with `--session UUID` across `use`, `run` and `exec`. For `agent`, `session` identifies the conversation and `desktop_session` identifies its desktop task. `--continue` resumes by caller session, or by directory for unidentified callers. Without either flag, `CYBERHAND_SESSION` supplies the ID if set. Otherwise a new task starts.
+Read the JSON receipt before choosing the next action. Reuse `session` with `--session UUID` across `use`, `run` and `exec`. For `agent`, `session` identifies the conversation and `desktop_session` identifies its desktop task. `--continue` resumes by caller session, or by directory for unidentified callers. Without either flag, `CYBERHAND_SESSION` supplies the ID if set. Otherwise a new task starts.
 
 On `reason=user_stop`, stop the sequence including screenshots. Wait for the user to resume.

@@ -1,4 +1,4 @@
 interface:
   display_name: "CyberHand CLI"
-  short_description: "Control a desktop or configure the CyberHand CLI"
-  default_prompt: "Use $cyberhand-cli to inspect the available displays and explain how to target one safely."
+  short_description: "Automate browsers and desktops with the CyberHand CLI"
+  default_prompt: "Use $cyberhand-cli to write a script that checks the heading on a local test page."

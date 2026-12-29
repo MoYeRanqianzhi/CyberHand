@@ -349,6 +349,15 @@ CLI 和 Harness 把已提交的原声按顺序放进会话。语音回答紧跟�
 
 **Skill**　`skills` 的相对路径从配置目录解析，可以直接指向包含 `SKILL.md` 的目录，也可以指向它的上一级目录。启动时只向模型列出路径以及文件头中的 `name` 和 `description`，正文按需读取。
 
+Harness 按当前工具清单提供以下内置 Skill。使用 `read` 读取目录中列出的路径，例如 `{"path":"builtin://cyberhand-run/SKILL.md"}`。内置页面只读，无需配置目录。通过 `agent.skills` 配置的同名本地 Skill 优先，其他内置 Skill 仍然可用。
+
+| Skill | 何时列出 | 内容 |
+| --- | --- | --- |
+| `cyberhand-harness` | Harness 会话 | 浮窗、设置、语音、任务管理 |
+| `cyberhand-browser` | 有 `browser` 工具时，包括可用浏览器的子代理 | [浏览器](browser.md)的会话、标签、控件定位和人工接管 |
+| `cyberhand-run` | 普通交互任务的主模型 | [在脚本中组合工具](run.md#在-harness-里组合工具)、传参和返回结果 |
+| `cyberhand-workflows` | 同时有 `run` 工具且 `agent.max_subagents` 大于零时 | [动态工作流](run.md#动态工作流)、子代理调度和停止范围 |
+
 ## 停止与收尾
 
 停止的触发方式与清理细节见[安全停止与人工接管](desktop-control.md#安全停止与人工接管)：Windows、macOS 与 X11 默认双击 Esc，Wayland 在桌面门户中停止共享。停止时，CyberHand 尝试松开自己按下的键和鼠标按钮，返回 `status: handoff`、`reason: user_stop` 和 `message`。收到停止信息后，应等待用户明确允许再继续，避免自动重放。各模式的收尾方式如下：

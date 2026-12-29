@@ -1,6 +1,6 @@
 ---
 name: cyberhand-harness
-description: Operate CyberHand Harness, the floating desktop app. Query or reload a running instance, change models and shortcuts, manage screen annotations, tasks and pinned sessions, orchestrate subagents with run and dynamic workflows, attach files, dictate or use voice wake.
+description: Operate the CyberHand Harness desktop app. Use for editor controls, pinned conversations, attachments, task management, browser review, model settings, shortcuts and voice.
 license: MIT
 ---
 
@@ -14,14 +14,14 @@ Use the same `CYBERHAND_HOME` for startup and control commands. Only one instanc
 
 On Wayland, Harness requests screen and input access once at startup, even in the background. Select the intended monitor if prompted. Check `/status` for access. After cancellation or revocation, text chat still works. Use `/quit` and relaunch to request access again.
 
-Inside Harness, use `read` on the listed guide and resolve links under `builtin://cyberhand-harness/`, for example `builtin://cyberhand-harness/references/editor.md`. A configured local guide uses its own directory.
+Inside Harness, use `read` with the listed skill location. For a bundled reference, use a path such as `builtin://cyberhand-harness/references/editor.md`. For a local skill, resolve links from its directory.
 
 The catalog starts empty. Open [model settings](references/settings.md#providers-and-models) with `cyberhand-harness providers` or `/providers` to add a provider and model. Choose a main model with `/model`. Type a request, attach files if needed and press Enter. The editor hides by default. Use `/settings` to keep it open for follow-ups or start a new recording after a spoken turn. Reopen the editor to steer the task or check `/status`. The same conversation stays pinned across launches.
 
 | Goal | Read |
 | --- | --- |
 | Control a running instance, send, steer, stop, resume, attach files, answer questions or review model messages | [Command line and editor](references/editor.md) |
-| Call tools programmatically, filter results or schedule subagents | [Scripts and dynamic workflows](references/editor.md#scripts-and-dynamic-workflows) |
+| Request a script, delegate a batch or stop a workflow | [Scripts and dynamic workflows](references/editor.md#scripts-and-dynamic-workflows) |
 | Identify or stop the right browser | [Browser controllers](references/editor.md#browser-controllers) |
 | Draw, move, copy or recover screen annotations | [Screen annotations](references/editor.md#screen-annotations) |
 | Set defaults, pin a conversation or change shortcuts and appearance | [Settings](references/settings.md) |

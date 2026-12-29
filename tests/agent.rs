@@ -385,6 +385,72 @@ async fn end(proc: Child, success: bool) -> Result<Value> {
 
 #[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
+async fn harness_executes_the_bundled_run_and_workflow_examples() -> Result<()> {
+    // Exercise the source a model actually receives through read, including
+    // the tool namespace and the boundary between two text pages.
+    fn script(page: &Value) -> Result<String> {
+        let text = page["text"].as_str().context("missing skill content")?;
+        Ok(text
+            .lines()
+            .skip_while(|s| *s != "```js")
+            .skip(1)
+            .take_while(|s| *s != "```")
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+    let peer = Peer::new().await?;
+    peer.configure(json!({"model":"local/main","max_subagents":1,"file_access":"workspace"}))?;
+    let (_control, run) = peer.harness()?;
+    let model = async {
+        let first = peer.request().await?;
+        fs::create_dir_all(first.workspace())?;
+        fs::write(
+            first.workspace().join("notes.txt"),
+            format!("{}\n \nnext", "x".repeat(26000)),
+        )?;
+        first
+            .calls(&[("read", json!({"path":"builtin://cyberhand-run/SKILL.md"}))])
+            .await?;
+        let page = peer.request().await?;
+        let code = script(&page.last()?)?;
+        page.calls(&[("run", json!({"code":code,"args":{"path":"notes.txt"}}))])
+            .await?;
+        let result = peer.request().await?;
+        assert_eq!(result.last()?["result"], json!({"count":2,"complete":true}));
+        result
+            .calls(&[(
+                "read",
+                json!({"path":"builtin://cyberhand-workflows/SKILL.md"}),
+            )])
+            .await?;
+        let page = peer.request().await?;
+        let code = script(&page.last()?)?;
+        page.calls(&[(
+            "run",
+            json!({"code":code,"args":{"files":["a.txt","b.txt"]}}),
+        )])
+        .await?;
+        // The sole slot must be reusable for the conditional review.
+        for answer in ["OK", "REVIEW", "Missing tax"] {
+            let child = peer.request().await?;
+            assert!(!child.is_main());
+            child.handoff(answer).await?;
+        }
+        let parent = peer.request().await?;
+        let data = parent.last()?;
+        let rows = &data["result"]["exceptions"];
+        assert_eq!(data["result"]["checked"], 2, "{data}");
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["file"], "b.txt");
+        assert_eq!(rows[0]["note"], "Missing tax");
+        parent.handoff("done").await
+    };
+    tokio::try_join!(run, model)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
 async fn harness_run_returns_selected_values_and_preserves_authority() -> Result<()> {
     let peer = Peer::new().await?;
     peer.configure(json!({"model":"local/main","max_subagents":0,"file_access":"workspace"}))?;
@@ -392,6 +458,12 @@ async fn harness_run_returns_selected_values_and_preserves_authority() -> Result
     let model = async {
         let request = peer.request().await?;
         assert!(request.has("run"));
+        assert!(
+            request
+                .system()
+                .contains("builtin://cyberhand-run/SKILL.md")
+        );
+        assert!(!request.system().contains("builtin://cyberhand-workflows/"));
         let file = request.workspace().join("input.txt");
         fs::create_dir_all(request.workspace())?;
         fs::write(&file, "private intermediate\nyes\nyes")?;
@@ -660,6 +732,11 @@ async fn harness_workflow_pipelines_dynamic_reviews_and_keeps_reports_private() 
     let (control, run) = peer.harness()?;
     let model = async {
         let request = peer.request().await?;
+        assert!(
+            request
+                .system()
+                .contains("builtin://cyberhand-workflows/SKILL.md")
+        );
         let source = r#"
             const prefix = "seed-"
             const h = workflow(async w => {
@@ -686,6 +763,12 @@ async fn harness_workflow_pipelines_dynamic_reviews_and_keeps_reports_private() 
         assert!(slow.body.to_string().contains("seed-A"));
         assert!(fast.body.to_string().contains("seed-B"));
         assert!(!fast.has("run") && !slow.has("run"));
+        assert!(
+            fast.system()
+                .contains("builtin://cyberhand-browser/SKILL.md")
+        );
+        assert!(!fast.system().contains("builtin://cyberhand-run/"));
+        assert!(!fast.system().contains("builtin://cyberhand-workflows/"));
         let tasks = control.tasks();
         let script = tasks.iter().find(|t| t.tool == "run").unwrap();
         assert_eq!(

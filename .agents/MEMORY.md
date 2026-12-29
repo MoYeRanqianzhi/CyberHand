@@ -10,5 +10,6 @@
 - [Pre-release formats](memory/pre-release-formats.md) -- Earlier development builds do not require compatibility readers before the first release.
 - [宣传片发布](memory/promo-video.md) -- 保留本仓库的 `promo-video` 和 `promo-film` 分支，后续只发标签，成片放在 Release 附件里。
 - [Documentation couplings](memory/documentation-couplings.md) -- Release notes link two README headings and CI builds the core README's Rust example. Docs rules live in docs/CONTRIBUTING.md.
+- [Skill language](memory/skill-language.md) -- All CyberHand skills use English, including built-in and generated skills.
 - [AI disclosure](memory/ai-disclosure.md) -- Disclose the model and agent tool in the pull request description, not with an `Assisted-by` commit trailer.
 - [Latest releases](memory/latest-releases.md) -- Every software release, alphas included, is GitHub and npm latest. Only Cargo examples pin a version.

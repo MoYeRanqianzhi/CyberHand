@@ -29,6 +29,8 @@ The session JSONL contains submitted speech, including recordings behind a check
 
 ## Tools available to the model
 
+The `agent` model can coordinate ordinary subagents. The native `browser` and `run` model tools belong to Harness. For command-line automation use [browser commands](browser.md) or [a script](run.md) directly.
+
 - Use `read` for files, media, the session journal and skills. Use `write` or `edit` for text in an existing directory. Relative paths start in the session workspace. Absolute paths are allowed by default. For `--output`, deliver exactly one workspace file.
 - To revisit speech, read the current journal and find an event with `details.speech`. Read the same path with `"modality":"audio"` and the event's numeric `id` as `offset` to hear that recording once.
 - Use `computer_use` for ordered actions. `computer_exec` appears when `exec.model` has a valid route. Its `input` choices reflect the available modes. A text-only worker can use accessibility. Use native search or `websearch`, `webfetch` and `mcp` as configured.
