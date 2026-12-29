@@ -187,6 +187,81 @@ pub(super) struct Reporter {
     pub module: Option<PathBuf>,
 }
 
+/// Only the selected built-in reporter sees these overrides. They are
+/// read after constructing the script-visible configuration, so a worker
+/// still receives only the environment explicitly allowed by its host.
+fn reporter_environment(reporter: &mut Reporter, root: &Path) -> Result<()> {
+    let name = reporter.name.as_str();
+    if !matches!(name, "html" | "junit" | "json" | "blob") {
+        return Ok(());
+    }
+    let prefix = format!("PLAYWRIGHT_{}_", name.to_ascii_uppercase());
+    let read = |suffix: &str| {
+        std::env::var(format!("{prefix}{suffix}"))
+            .ok()
+            .filter(|s| !s.is_empty())
+    };
+    let settings = &mut reporter.settings;
+    let mut boolean = |suffix: &str, key: &str| -> Result<()> {
+        if let Some(s) = read(suffix) {
+            settings[key] = json!(!matches!(s.to_ascii_lowercase().as_str(), "false" | "0"));
+        }
+        flag(settings, key)?;
+        Ok(())
+    };
+    if name != "blob" {
+        boolean("ONLY_FAILURES", "onlyFailures")?;
+    }
+    if name == "junit" {
+        boolean("INCLUDE_RETRIES", "includeRetries")?;
+        boolean("STRIP_ANSI", "stripANSIControlSequences")?;
+        boolean("OMIT_TAGS", "omitTags")?;
+        boolean("INCLUDE_PROJECT_IN_TEST_NAME", "includeProjectInTestName")?;
+        boolean("ADD_FILE_ATTRIBUTE", "addFileAttribute")?;
+        for (suffix, key) in [
+            ("SUITE_NAME", "suiteName"),
+            ("SUITE_ID", "suiteId"),
+            ("FILE_ROOT", "fileRoot"),
+        ] {
+            if let Some(value) = read(suffix) {
+                settings[key] = json!(value);
+            }
+        }
+    }
+    // An environment path is relative to the invoking directory. The
+    // same workspace boundary and no-clobber policy apply to every path.
+    let output = |value: String| -> Result<PathBuf> {
+        let path = std::path::absolute(value)?;
+        // The workspace was canonicalized and may have the Windows
+        // verbatim prefix even when the invoking directory does not.
+        let base = path
+            .ancestors()
+            .find(|dir| dir.canonicalize().ok().as_deref() == Some(root))
+            .context("report path must be inside the configuration root")?;
+        let relative_path = path.strip_prefix(base)?;
+        if relative_path.as_os_str().is_empty() {
+            return Ok(PathBuf::from("."));
+        }
+        Ok(relative(relative_path)?.to_owned())
+    };
+    if let Some(path) = read("OUTPUT_DIR") {
+        settings[if name == "html" {
+            "outputFolder"
+        } else {
+            "outputDir"
+        }] = json!(output(path)?);
+    }
+    if name != "html" {
+        if let Some(path) = read("OUTPUT_FILE") {
+            settings["outputFile"] = json!(output(path)?);
+        }
+        if let Some(path) = read("OUTPUT_NAME") {
+            settings["fileName"] = json!(relative(Path::new(&path))?);
+        }
+    }
+    Ok(())
+}
+
 fn reporters(args: &Args, config: &Value, root: &Path) -> Result<Vec<Reporter>> {
     let mut specs = Vec::new();
     if !args.reporter.is_empty() {
@@ -460,7 +535,7 @@ impl Options {
         let fail_flaky = args.fail_on_flaky_tests || flag(&config, "failOnFlakyTests")?;
         let forbid_only = args.forbid_only || flag(&config, "forbidOnly")?;
         let quiet = args.quiet || flag(&config, "quiet")?;
-        let reporters = reporters(args, &config, &root)?;
+        let mut reporters = reporters(args, &config, &root)?;
         let shard = if let Some(value) = &args.shard {
             let (index, count) = value
                 .split_once('/')
@@ -724,6 +799,9 @@ impl Options {
                 .map(|v| json!([v.name, v.settings]))
                 .collect(),
         );
+        for reporter in &mut reporters {
+            reporter_environment(reporter, &root)?;
+        }
         if !merging {
             super::git_info::capture(&root, &mut config, &environment, args.allow_git_info)?;
         }

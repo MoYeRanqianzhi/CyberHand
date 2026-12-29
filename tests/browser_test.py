@@ -832,10 +832,19 @@ test('retry',({},info)=>{if(!info.retry)throw Error('once')})
     for policy in ["never","failures-only","always"]:
         write("preserve/playwright.config.js","export default "+json.dumps({
             "preserveOutput":policy,"workers":2,"retries":1,
-            "reporter":[["blob",{"outputFile":policy+".zip"}]],
+            "reporter":[["blob",{"outputFile":policy+".zip"}],
+                        ["junit",{"outputFile":policy+".xml","onlyFailures":True,"addFileAttribute":True}],
+                        ["json",{"outputFile":policy+".json","onlyFailures":True}]],
             "projects":[{"name":"r","outputDir":"red"},{"name":"b","outputDir":"blue"}]}))
         data=run("preserve")
         assert data["expected"]==4 and data["flaky"]==2,data
+        # Only the failure reports filter tests. The blob keeps all eight attempts.
+        filtered=json.loads(Path(data["reports"]["json"]).read_bytes())
+        assert filtered["total"]==2 and filtered["stats"]["expected"]==0
+        assert len(filtered["suites"][0]["specs"])==1
+        cases=ElementTree.parse(data["reports"]["junit"]).findall("testcase")
+        assert len(cases)==2 and all(row.get("file")=="main.spec.js" for row in cases)
+        assert all("once" in row.findtext("flakyError/stackTrace") for row in cases)
         with ZipFile(data["reports"]["blob"]) as archive:
             bodies=[archive.read(f) for f in archive.namelist() if f.endswith(".txt")]
             contexts=[archive.read(f) for f in archive.namelist() if f.endswith(".md")]

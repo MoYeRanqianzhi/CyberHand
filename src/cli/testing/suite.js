@@ -90,6 +90,9 @@ function __chSuite(api,browserDefaults) {
             const frames=boxes.get(e)??(!ancestors.length?box:undefined)
             if(frames)issue.stack=(issue.message+"\n"+frames).slice(0,8192)
         }
+        // A matcher with a custom message need not mention expect() in
+        // the text. Retain its name independently from the rendered error.
+        if(typeof e?.matcherResult?.name==="string")issue.matcherName=e.matcherResult.name.slice(0,128)
         const snapshot=e?.matcherResult?.ariaSnapshot
         if(typeof snapshot==="string")issue.errorContext=snapshot.slice(0,8192)
         // Causes may refer to each other. Serialize a finite chain of

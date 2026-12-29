@@ -381,7 +381,10 @@ pub(super) struct Results {
 
 pub(super) fn escape(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n'))
+        .filter(|c| {
+            (!c.is_control() || matches!(c, '\t' | '\r' | '\n'))
+                && !matches!(c, '\u{fffe}' | '\u{ffff}')
+        })
         .collect::<String>()
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -390,38 +393,92 @@ pub(super) fn escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn markup(out: &Value, html: bool, settings: &Value) -> String {
-    let mut text = if html {
-        String::from(
-            "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>CyberHand tests</title><style>body{max-width:70rem;margin:3rem auto;padding:0 1rem;font:1rem system-ui;color:#192a3d}details{border-top:1px solid #cad5df;padding:1em 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere}b{display:inline-block;min-width:7em}.unexpected{color:#aa2211}.expected{color:#146649}</style><h1>CyberHand tests</h1>",
+mod junit;
+
+fn strip_ansi(text: &str) -> std::borrow::Cow<'_, str> {
+    // Strip complete terminal sequences before removing individual XML
+    // control characters. Otherwise colour codes remain visible as [31m.
+    static ANSI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:\x1b\[|\x{9b})[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]",
         )
-    } else {
-        String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-    };
-    if html {
-        let title = escape(settings["title"].as_str().unwrap_or("CyberHand tests"));
-        text = text.replace("CyberHand tests", &title);
-        text.push_str(&format!(
-            "<p>{} tests · {} expected · {} failed · {} flaky · {} skipped · {} ms</p>",
-            out["total"],
-            out["expected"],
-            out["unexpected"],
-            out["flaky"],
-            out["skipped"],
-            out["duration"]
-        ))
-    } else {
-        let suite = escape(settings["suiteName"].as_str().unwrap_or("CyberHand"));
-        let id = settings["suiteId"]
-            .as_str()
-            .map(|v| format!(" id=\"{}\"", escape(v)))
-            .unwrap_or_default();
-        text.push_str(&format!("<testsuite name=\"{suite}\"{id} tests=\"{}\" errors=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{}\">\n",out["tests"].as_array().unwrap().len()+out["errors"].as_array().unwrap().len(),out["errors"].as_array().unwrap().len(),out["unexpected"],out["skipped"],out["duration"].as_f64().unwrap_or(0.)/1000.))
+        .unwrap()
+    });
+    ANSI.replace_all(text, "")
+}
+
+/// A blob can split one UTF-8 character across several binary writes.
+/// Reassemble the stream before decoding it for text-based reports.
+fn stream(rows: &[Value], name: &str) -> String {
+    let mut bytes = Vec::new();
+    for chunk in rows
+        .iter()
+        .flat_map(|row| row[name].as_array().into_iter().flatten())
+    {
+        if let Some(value) = chunk["text"].as_str().or_else(|| chunk.as_str()) {
+            bytes.extend_from_slice(value.as_bytes());
+        } else if let Some(value) = chunk["buffer"].as_str()
+            && let Ok(data) = STANDARD.decode(value)
+        {
+            bytes.extend(data);
+        }
     }
-    if html
-        && let Some(rows) = out["slowTestFiles"]
-            .as_array()
-            .filter(|rows| !rows.is_empty())
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// A report may exclude passing cases while a second reporter needs all
+/// of them. Keep run status, timing, global errors and shard metadata from
+/// the complete run. Only test-dependent totals belong to the selection.
+fn failures(options: &Options, out: &Value) -> Value {
+    let mut report = Value::Object(
+        out.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.as_str() != "tests")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    let tests: Vec<_> = out["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|test| {
+            matches!(test["outcome"].as_str(), Some("unexpected" | "flaky"))
+                || test["results"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|r| r["status"] == "interrupted")
+        })
+        .cloned()
+        .collect();
+    for name in ["expected", "unexpected", "flaky", "skipped"] {
+        report[name] = json!(tests.iter().filter(|row| row["outcome"] == name).count());
+    }
+    report["total"] = json!(tests.len());
+    report["slowTestFiles"] = Value::Array(slow_files(&options.config["reportSlowTests"], &tests));
+    report["tests"] = Value::Array(tests);
+    report
+}
+
+fn html(out: &Value, settings: &Value) -> String {
+    let mut text = String::from(
+        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>CyberHand tests</title><style>body{max-width:70rem;margin:3rem auto;padding:0 1rem;font:1rem system-ui;color:#192a3d}details{border-top:1px solid #cad5df;padding:1em 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere}b{display:inline-block;min-width:7em}.unexpected{color:#aa2211}.expected{color:#146649}</style><h1>CyberHand tests</h1>",
+    );
+    let title = escape(settings["title"].as_str().unwrap_or("CyberHand tests"));
+    text = text.replace("CyberHand tests", &title);
+    text.push_str(&format!(
+        "<p>{} tests · {} expected · {} failed · {} flaky · {} skipped · {} ms</p>",
+        out["total"],
+        out["expected"],
+        out["unexpected"],
+        out["flaky"],
+        out["skipped"],
+        out["duration"]
+    ));
+    if let Some(rows) = out["slowTestFiles"]
+        .as_array()
+        .filter(|rows| !rows.is_empty())
     {
         text.push_str("<h2>Slow test files</h2><ul>");
         for row in rows {
@@ -436,14 +493,7 @@ fn markup(out: &Value, html: bool, settings: &Value) -> String {
     }
     for error in out["errors"].as_array().unwrap() {
         let message = escape(&error.to_string());
-        if html {
-            text.push_str(&format!("<pre class=\"unexpected\">{message}</pre>"));
-        } else {
-            text.push_str(&format!(
-                "<testcase classname=\"global\" name=\"{}\"><error>{message}</error></testcase>\n",
-                escape(error["stage"].as_str().unwrap_or("hook"))
-            ));
-        }
+        text.push_str(&format!("<pre class=\"unexpected\">{message}</pre>"));
     }
     for test in out["tests"].as_array().unwrap() {
         let status = test["outcome"].as_str().unwrap();
@@ -457,57 +507,15 @@ fn markup(out: &Value, html: bool, settings: &Value) -> String {
                 .join(" › "),
         );
         let project = escape(test["project"].as_str().unwrap());
-        let title = if !html && settings["includeProjectInTestName"] == true && !project.is_empty()
-        {
-            format!("[{project}] {title}")
-        } else {
-            title
-        };
         let attempts = test["results"].as_array().unwrap();
         let seconds = attempts
             .iter()
             .filter_map(|v| v["duration"].as_f64())
             .sum::<f64>()
             / 1000.;
-        if html {
-            text.push_str(&format!("<details><summary><b class=\"{status}\">{status}</b> [{project}] {title} ({seconds:.3}s)</summary><pre>{}</pre></details>",escape(&serde_json::to_string_pretty(attempts).unwrap())))
-        } else {
-            text.push_str(&format!(
-                "<testcase classname=\"{project}\" name=\"{title}\" time=\"{seconds:.3}\">"
-            ));
-            if status == "unexpected" {
-                let message = attempts
-                    .last()
-                    .and_then(|v| v["errors"][0]["message"].as_str())
-                    .unwrap_or("unexpected result");
-                text.push_str(&format!(
-                    "<failure message=\"{}\">{}</failure>",
-                    escape(message),
-                    escape(&test["results"].to_string())
-                ))
-            } else if status == "skipped" {
-                text.push_str("<skipped/>")
-            }
-            let mut logs = String::new();
-            for attempt in attempts {
-                for item in attempt["stdout"].as_array().into_iter().flatten() {
-                    if let Some(value) = item["text"].as_str() {
-                        logs.push_str(value);
-                    }
-                }
-                for file in attempt["attachments"].as_array().into_iter().flatten() {
-                    if let Some(path) = file["path"].as_str() {
-                        logs.push_str(&format!("\n[[ATTACHMENT|{path}]]\n"));
-                    }
-                }
-            }
-            if !logs.is_empty() {
-                text.push_str(&format!("<system-out>{}</system-out>", escape(&logs)))
-            }
-            text.push_str("</testcase>\n");
-        }
+        text.push_str(&format!("<details><summary><b class=\"{status}\">{status}</b> [{project}] {title} ({seconds:.3}s)</summary><pre>{}</pre></details>",escape(&serde_json::to_string_pretty(attempts).unwrap())))
     }
-    text.push_str(if html { "</html>" } else { "</testsuite>\n" });
+    text.push_str("</html>");
     text
 }
 
@@ -678,18 +686,18 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
                 )
             },
         );
-        let (file, bytes) = match name {
-            "blob" => (default_blob.as_str(), vec![]),
-            "perfetto" => ("perfetto.json", super::perfetto::render(out)?),
+        let file = match name {
+            "blob" => default_blob.as_str(),
+            "perfetto" => "perfetto.json",
             "coverage" => {
                 if let Some(path) = super::coverage::write(options, out, settings)? {
                     out["reports"][key] = json!(path);
                 }
                 continue;
             }
-            "html" => ("index.html", markup(out, true, settings).into_bytes()),
-            "junit" => ("junit.xml", markup(out, false, settings).into_bytes()),
-            "json" => ("report.json", json_report(options, out)?),
+            "html" => "index.html",
+            "junit" => "junit.xml",
+            "json" => "report.json",
             "github" => {
                 github(out);
                 continue;
@@ -714,6 +722,17 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
         let path = if name == "blob" {
             super::blob::write(options, out, &dest)?
         } else {
+            let filtered = (matches!(name, "html" | "junit" | "json")
+                && settings["onlyFailures"] == true)
+                .then(|| failures(options, out));
+            let data = filtered.as_ref().unwrap_or(out);
+            let bytes = match name {
+                "html" => html(data, settings).into_bytes(),
+                "junit" => junit::render(options, data, settings, &dest)?,
+                "json" => json_report(options, data)?,
+                "perfetto" => super::perfetto::render(data)?,
+                _ => unreachable!(),
+            };
             publish(&options.root, &dest, &bytes)?
         };
         if name == "html" {
