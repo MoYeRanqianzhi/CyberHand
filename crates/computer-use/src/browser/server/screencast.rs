@@ -31,11 +31,18 @@ impl Channel {
     ) -> Value {
         // The browser, not the page, owns the stream capability. Context
         // disposal must not retire a movie while a save is still pending.
+        let absolute_path = if self.recordings.files.is_some() {
+            super::driver::files::video_path(movie.path())
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
         let key = self.create(
             parent,
             "Artifact",
             scope,
-            json!({"absolutePath":""}),
+            json!({"absolutePath":absolute_path}),
             json!({"explicit":explicit}),
         );
         self.movies.insert(key.clone(), movie);

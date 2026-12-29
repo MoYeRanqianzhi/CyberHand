@@ -301,19 +301,34 @@ impl Channel {
         out: &mut Value,
     ) -> Result<()> {
         ensure!(
-            p.get("localPaths").is_none() && p.get("localDirectory").is_none(),
+            self.recordings.files.is_some()
+                || (p.get("localPaths").is_none() && p.get("localDirectory").is_none()),
             "a remote upload requires file payloads or streams"
         );
         ensure!(
-            ["streams", "directoryStream", "payloads"]
-                .iter()
-                .filter(|k| p.get(**k).is_some())
-                .count()
+            [
+                "streams",
+                "directoryStream",
+                "payloads",
+                "localPaths",
+                "localDirectory"
+            ]
+            .iter()
+            .filter(|k| p.get(**k).is_some())
+            .count()
                 <= 1,
             "mixed upload kinds"
         );
         let context = &object.scope.context;
-        if let Some(root) = p.get("directoryStream") {
+        // Local SDK paths are already absolute. The input layer checks
+        // their types and applies the same file and directory limits as
+        // native Rust calls. Network sessions never reach these branches.
+        if let Some(paths) = p.get("localPaths") {
+            out["files"] = paths.clone();
+        } else if let Some(root) = p.get("localDirectory") {
+            ensure!(method == "setInputFiles", "cannot drop a directory");
+            out["files"] = json!([root]);
+        } else if let Some(root) = p.get("directoryStream") {
             ensure!(method == "setInputFiles", "cannot drop a directory");
             out["files"] = json!([self.upload_path(context, root, true)?]);
         } else if let Some(items) = p.get("streams") {

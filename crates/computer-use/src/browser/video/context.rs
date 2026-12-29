@@ -382,13 +382,12 @@ impl Browser {
                 "invalid video action settings"
             );
         }
-        // A connected client owns its output paths on its own machine.
-        // Keep its temporary files separate from the publishing host.
-        let directory = if self.guest {
-            None
-        } else {
-            options.dir.or_else(|| self.artifacts.root.clone())
-        };
+        // Only a local caller or the trusted stdio driver can select a
+        // directory. Network channels remove the field at admission and
+        // must never inherit the hosting application's output folder.
+        let directory = options
+            .dir
+            .or_else(|| (!self.guest).then(|| self.artifacts.root.clone()).flatten());
         let folder = tokio::task::spawn_blocking(move || -> Result<Folder> {
             if let Some(dir) = directory {
                 fs::create_dir_all(&dir)?;

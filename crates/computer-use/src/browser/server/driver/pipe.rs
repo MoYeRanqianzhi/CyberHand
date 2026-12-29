@@ -96,7 +96,16 @@ pub(super) async fn open(message: Value) -> Result<Connection> {
         {
             map.insert("ignoreDefaultArgs".into(), json!(true));
         }
-        for key in ["handleSIGINT", "handleSIGTERM", "handleSIGHUP"] {
+        // SDK launch messages can carry the local environment and trace
+        // destinations. Neither is part of the remote launch grant.
+        for key in [
+            "handleSIGINT",
+            "handleSIGTERM",
+            "handleSIGHUP",
+            "env",
+            "tracesDir",
+            "logger",
+        ] {
             map.remove(key);
         }
         Some(serde_json::from_value(fields)?)

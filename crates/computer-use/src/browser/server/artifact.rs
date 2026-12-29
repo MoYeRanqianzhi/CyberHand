@@ -1,5 +1,6 @@
 //! Artifact channels only grant access to files created by this browser.
-//! The peer can request bytes, but never choose a path on the server.
+//! A network peer can request bytes. Only the trusted local SDK can
+//! request a host path or choose an export destination.
 use super::channel::{Channel, Command, Object, Outcome, Scope, reference};
 use crate::browser::actions::text;
 use anyhow::{Context, Result, bail, ensure};
@@ -14,7 +15,13 @@ use tokio::{
 
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
 pub(super) type Streams = HashMap<String, Arc<Mutex<Reader>>>;
-pub(super) type Archives = HashMap<String, Arc<[u8]>>;
+pub(super) struct Archive {
+    bytes: Arc<[u8]>,
+    // Only materialize a ZIP for a local path request. All readers of
+    // the same handle see one file, removed with the archive capability.
+    file: tokio::sync::OnceCell<tempfile::NamedTempFile>,
+}
+pub(super) type Archives = HashMap<String, Arc<Archive>>;
 
 impl Channel {
     pub(super) fn publish_download(
@@ -49,7 +56,12 @@ impl Channel {
     ) -> Result<Value> {
         ensure!(
             self.archives.len() < 32
-                && self.archives.values().map(|data| data.len()).sum::<usize>() + bytes.len()
+                && self
+                    .archives
+                    .values()
+                    .map(|data| data.bytes.len())
+                    .sum::<usize>()
+                    + bytes.len()
                     <= 192 << 20,
             "release prior recording artifacts before exporting another archive"
         );
@@ -60,7 +72,13 @@ impl Channel {
             json!({"absolutePath":""}),
             Value::Null,
         );
-        self.archives.insert(key.clone(), bytes.into());
+        self.archives.insert(
+            key.clone(),
+            Arc::new(Archive {
+                bytes: bytes.into(),
+                file: Default::default(),
+            }),
+        );
         Ok(json!({"artifact":reference(&key)}))
     }
 
@@ -69,8 +87,45 @@ impl Channel {
         guid: &str,
         object: &Object,
         method: &str,
+        params: &Value,
     ) -> Result<Command> {
-        if let Some(bytes) = self.archives.get(guid).cloned() {
+        let local = if matches!(method, "saveAs" | "pathAfterFinished") {
+            let files = self
+                .recordings
+                .files
+                .clone()
+                .context("remote artifacts require a stream")?;
+            let path = (method == "saveAs")
+                .then(|| text(params, "path").map(std::path::PathBuf::from))
+                .transpose()?;
+            Some((files, path))
+        } else {
+            None
+        };
+        if let Some(archive) = self.archives.get(guid).cloned() {
+            let bytes = archive.bytes.clone();
+            if let Some((files, path)) = local {
+                return Ok(Command::operation(Box::pin(async move {
+                    if let Some(path) = path {
+                        files.save(path, std::io::Cursor::new(bytes)).await?;
+                        return Ok(Value::Null);
+                    }
+                    let file = archive
+                        .file
+                        .get_or_try_init(|| async move {
+                            tokio::task::spawn_blocking(move || -> Result<_> {
+                                use std::io::Write;
+                                let mut file =
+                                    tempfile::Builder::new().suffix(".zip").tempfile()?;
+                                file.write_all(&bytes)?;
+                                Ok(file)
+                            })
+                            .await?
+                        })
+                        .await?;
+                    Ok(json!({"value":file.path()}))
+                })));
+            }
             return Ok(Command::Reply(match method {
                 "stream" | "saveAsStream" => {
                     self.publish_reader(guid, &object.scope, Box::new(std::io::Cursor::new(bytes)))?
@@ -88,6 +143,18 @@ impl Channel {
             // The client can ask for a stream before sending Page.close.
             let action = method.to_owned();
             return Ok(Command::Work(Box::pin(async move {
+                if let Some((files, path)) = local {
+                    if let Some(path) = path {
+                        files.save(path, movie.stream().await?).await?;
+                        return Ok(Outcome::Value(Value::Null));
+                    }
+                    if let Some(error) = movie.failure().await {
+                        bail!("{error}")
+                    }
+                    return Ok(Outcome::Value(
+                        json!({"value":super::driver::files::video_path(movie.path())}),
+                    ));
+                }
                 match action.as_str() {
                     "stream" | "saveAsStream" => return Ok(Outcome::Stream(movie.stream().await?)),
                     "failure" => {
@@ -112,6 +179,13 @@ impl Channel {
                 .get(&scope.context)
                 .context("download context closed")?;
             let downloads = browser.transfers(&scope.tab, context)?;
+            if let Some((files, path)) = local {
+                if let Some(path) = path {
+                    files.save(path, downloads.file(&id).await?).await?;
+                    return Ok(Outcome::Value(Value::Null));
+                }
+                return Ok(Outcome::Value(json!({"value":downloads.path(&id).await?})));
+            }
             match action.as_str() {
                 "stream" | "saveAsStream" => {
                     return Ok(Outcome::Stream(downloads.file(&id).await?));
@@ -124,7 +198,6 @@ impl Channel {
                 }
                 "delete" => downloads.delete(&id).await?,
                 "cancel" => downloads.cancel(&id).await?,
-                "saveAs" | "pathAfterFinished" => bail!("remote artifacts require a stream"),
                 _ => bail!("unsupported artifact operation"),
             }
             Ok(Outcome::Value(json!({})))

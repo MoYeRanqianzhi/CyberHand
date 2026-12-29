@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::{
     collections::{BTreeMap, HashMap},
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -17,6 +17,24 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 const LIMIT: usize = 64 << 20;
+
+// The encoder stores a canonical directory and can announce the output
+// before the file exists. SDK path comparisons expect the drive syntax
+// supplied by the user. Verify the parent before using that spelling.
+pub(in crate::browser::server) fn video_path(path: &Path) -> &Path {
+    #[cfg(windows)]
+    if let Some(plain) = path
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .map(Path::new)
+        && plain.is_absolute()
+        && let Some(dir) = plain.parent()
+        && dir.canonicalize().ok().as_deref() == path.parent()
+    {
+        return plain;
+    }
+    path
+}
 
 fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
@@ -32,11 +50,17 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 fn write(path: &Path, data: &[u8]) -> Result<()> {
+    copy(path, data)
+}
+
+// Keep a partially written download out of the destination directory's
+// public name. The SDK supplies a path, never the page's suggested name.
+fn copy(path: &Path, mut source: impl Read) -> Result<()> {
     let path = std::path::absolute(path)?;
     let dir = path.parent().context("missing artifact directory")?;
     std::fs::create_dir_all(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    temp.write_all(data)?;
+    std::io::copy(&mut source, &mut temp)?;
     temp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -52,6 +76,10 @@ struct Batch {
 pub(in crate::browser::server) struct Files(Arc<Mutex<HashMap<PathBuf, Batch>>>);
 
 impl Files {
+    pub async fn save(&self, path: PathBuf, source: impl Read + Send + 'static) -> Result<()> {
+        tokio::task::spawn_blocking(move || copy(&path, source)).await?
+    }
+
     pub async fn entries(&self, bytes: Vec<u8>) -> Result<Value> {
         let files = self.clone();
         tokio::task::spawn_blocking(move || files.stage(archive::members(&bytes)?)).await?
@@ -261,15 +289,19 @@ pub(super) struct Local {
     stacks: HashMap<String, Stacks>,
     replay: HashMap<String, route::Archive>,
     pub traces: HashMap<String, String>,
-    pub api: HashMap<String, Arc<RwLock<ApiTracing>>>,
-    targets: HashMap<Uuid, (String, Value)>,
+    pub api: HashMap<String, Arc<RwLock<Journal>>>,
+}
+
+#[derive(Default)]
+pub(super) struct Journal {
+    pub capture: ApiTracing,
+    targets: HashMap<Uuid, Value>,
 }
 
 impl Local {
     pub fn forget(&mut self, id: &str) {
         self.traces.retain(|_, owner| owner != id);
         self.api.remove(id);
-        self.targets.retain(|_, (owner, _)| owner != id);
     }
 
     pub async fn command(&mut self, method: &str, p: &Value) -> Result<Value> {
@@ -339,41 +371,50 @@ impl Local {
 impl Local {
     // A request context has no page channel. Its trace and HAR writers
     // share the same journal as fetch, but only while a capture is active.
-    pub async fn record(&mut self, trace: &str, method: &str, p: &Value) -> Result<Value> {
-        let owner = self
-            .traces
-            .get(trace)
-            .context("unknown API trace owner")?
-            .clone();
+    pub fn record(&mut self, trace: &str, method: &str, p: &Value) -> Result<super::Task> {
+        let owner = self.traces.get(trace).context("unknown API trace owner")?;
         let journal = self.api.entry(owner.clone()).or_default().clone();
-        let mut capture = journal.write().await;
-        match method {
-            "harStart" => {
-                let id = capture.start_har(recording::options(&p["options"])?)?;
-                self.targets.insert(id, (owner, p["options"].clone()));
-                Ok(json!({"harId":id.to_string()}))
-            }
-            "harExport" => {
-                ensure!(p["mode"] == "entries", "local HAR requires entries");
-                let id = Uuid::parse_str(text(p, "harId")?)?;
-                let archive = capture.stop_har(id)?;
-                drop(capture);
-                let (_, target) = self.targets.remove(&id).context("unknown API HAR record")?;
-                self.files.har(archive, target).await
-            }
-            _ => {
-                let args = recording::trace_command(method, p, true)?;
-                let result = Box::pin(capture.command(&args)).await?;
-                drop(capture);
-                if method == "tracingStartChunk" {
-                    return Ok(json!({"traceName":Uuid::new_v4().simple().to_string()}));
+        let files = self.files.clone();
+        let method = method.to_owned();
+        let p = p.clone();
+        // Fetch futures are driven by the same event loop. Waiting for
+        // the write lock inside dispatch would prevent its existing
+        // readers from ever finishing their HTTP requests.
+        Ok(Box::pin(async move {
+            let mut state = journal.write().await;
+            let result = match method.as_str() {
+                "harStart" => {
+                    let id = state
+                        .capture
+                        .start_har(recording::options(&p["options"])?)?;
+                    state.targets.insert(id, p["options"].clone());
+                    json!({"harId":id.to_string()})
                 }
-                if let Some(raw) = result["base64"].as_str() {
-                    self.files.entries(STANDARD.decode(raw)?).await
-                } else {
-                    Ok(json!({}))
+                "harExport" => {
+                    ensure!(p["mode"] == "entries", "local HAR requires entries");
+                    let id = Uuid::parse_str(text(&p, "harId")?)?;
+                    let archive = state.capture.stop_har(id)?;
+                    let target = state
+                        .targets
+                        .remove(&id)
+                        .context("unknown API HAR record")?;
+                    drop(state);
+                    files.har(archive, target).await?
                 }
-            }
-        }
+                _ => {
+                    let args = recording::trace_command(&method, &p, true)?;
+                    let result = Box::pin(state.capture.command(&args)).await?;
+                    drop(state);
+                    if method == "tracingStartChunk" {
+                        json!({"traceName":Uuid::new_v4().simple().to_string()})
+                    } else if let Some(raw) = result["base64"].as_str() {
+                        files.entries(STANDARD.decode(raw)?).await?
+                    } else {
+                        json!({})
+                    }
+                }
+            };
+            Ok(super::ResultObject::Value(result))
+        }))
     }
 }

@@ -208,6 +208,7 @@ struct Root {
 }
 
 enum ResultObject {
+    Value(Value),
     Browser(Box<Started>),
     Pipe(pipe::Connection),
     Response(String, Box<crate::browser::ApiResponse>),
@@ -234,7 +235,7 @@ impl Root {
         Ok(Box::pin(async move {
             let response = if let Some(trace) = trace {
                 let guard = trace.read().await;
-                client.fetch_traced(&url, &opts, &guard).await?
+                client.fetch_traced(&url, &opts, &guard.capture).await?
             } else {
                 client.fetch(&url, &opts).await?
             };
@@ -272,9 +273,6 @@ impl Root {
         }
         if guid == self.tools {
             return self.local.command(method, p).await;
-        }
-        if self.local.traces.contains_key(guid) {
-            return self.local.record(guid, method, p).await;
         }
         let client = self
             .requests
@@ -407,6 +405,7 @@ pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
                 Some((id,result))=pending.next(),if !pending.is_empty()=>{
                     active.remove(&id);
                     match result {
+                        Ok(ResultObject::Value(value))=>out.push(response(id,Ok(value))),
                         Ok(ResultObject::Response(guid,reply))=>{
                             let result = if root.requests.clients.contains_key(&guid) {
                                 root.requests.publish(&guid,*reply)
@@ -462,7 +461,9 @@ pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
                         }))
                     } else if root.requests.clients.contains_key(guid) && method=="fetch" {
                         root.fetch(guid.to_owned(),message["params"].clone(),message["metadata"]["timeout"].as_f64())
-                    } else if guid==root.tools || guid==root.sdk || root.requests.clients.contains_key(guid) || root.local.traces.contains_key(guid) {
+                    } else if root.local.traces.contains_key(guid) {
+                        root.local.record(guid,method,&message["params"])
+                    } else if guid==root.tools || guid==root.sdk || root.requests.clients.contains_key(guid) {
                         let result=Box::pin(root.dispatch(guid,method,&message["params"],&mut out)).await;
                         out.push(response(id,result));
                         continue

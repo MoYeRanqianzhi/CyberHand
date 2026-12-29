@@ -782,7 +782,9 @@ impl Channel {
         for field in ["proxy", "storageState", "timeout"] {
             map.remove(field);
         }
-        if let Some(video) = map.get_mut("recordVideo") {
+        if self.recordings.files.is_none()
+            && let Some(video) = map.get_mut("recordVideo")
+        {
             video
                 .as_object_mut()
                 .context("expected recording options")?
@@ -945,7 +947,7 @@ impl Channel {
             }
             ("Playwright", "newRequest") => Box::pin(self.new_request(guid, params)).await?,
             ("APIRequestContext", _) => return self.api_command(guid, &object, method, params),
-            ("Artifact", _) => return self.artifact_command(guid, &object, method),
+            ("Artifact", _) => return self.artifact_command(guid, &object, method, params),
             ("Tracing", _) => return self.recording(guid, &object, method, params),
             ("Stream", _) => return self.stream_command(guid, method, params),
             ("BrowserContext", "createTempFiles") => self.temp_files(guid, scope, params)?,
@@ -1153,7 +1155,7 @@ impl Channel {
             self.objects.get_mut(guid).unwrap().data["complete"] = json!(true);
         }
         if object.kind == "Artifact" {
-            if method == "delete" {
+            if method == "delete" || (method == "saveAs" && object.data["explicit"] == true) {
                 self.dispose(guid);
             }
             return Ok(result);
