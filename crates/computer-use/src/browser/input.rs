@@ -1130,6 +1130,33 @@ impl Page<'_> {
         } else {
             0
         };
+        // Resolve a debugger checkpoint before claiming the input
+        // sequence. In particular, sending Shift down before a pause
+        // could change another peer's click even if this call is aborted.
+        // The normal path pays no extra lookup. Detailed debugging
+        // resolves the action again under the lease because the page
+        // (or its layout under the requested modifiers) may have changed.
+        if let Some(debug) = &self.browser.debug_input
+            && options["trial"] != true
+        {
+            let start = match target {
+                Some(locator) => self.query(locator, action, options.clone()).await?,
+                None => options.clone(),
+            };
+            if matches!(action, "check" | "uncheck") && start["checked"] == (action == "check") {
+                return Ok(());
+            }
+            let point = self.point(&start)?;
+            if debug.reached(Some(point)).await?
+                && let Some(locator) = target
+            {
+                let current = self.query(locator, action, options.clone()).await?;
+                let updated = self.point(&current)?;
+                if updated != point {
+                    debug.reached(Some(updated)).await?;
+                }
+            }
+        }
         let _input = self.sequence()?;
         let mut held = Release {
             page: self,
@@ -1157,7 +1184,7 @@ impl Page<'_> {
         steps: u64,
         modifiers: u8,
     ) -> Result<Option<u64>> {
-        let mut start = match target {
+        let start = match target {
             Some(l) => self.query(l, action, options.clone()).await?,
             None => options.clone(),
         };
@@ -1174,23 +1201,6 @@ impl Page<'_> {
                 self.drag_point(options).await?;
             }
             return Ok(None);
-        }
-        if let Some(debug) = &self.browser.debug_input {
-            let point = self.point(&start)?;
-            if debug.reached(Some(point)).await?
-                && let Some(locator) = target
-            {
-                // A pause may outlive the element or its layout. No button
-                // is held, and a resumed gesture starts with a fresh hit test.
-                start = self.query(locator, action, options.clone()).await?;
-                if check.is_some_and(|v| start["checked"] == v) {
-                    return Ok(None);
-                }
-                let current = self.point(&start)?;
-                if point != current {
-                    debug.reached(Some(current)).await?;
-                }
-            }
         }
         let (mut x, mut y) = self.point(&start)?;
         let decorated = Box::pin(self.decorate(action, Some((x, y)), &start["box"])).await?;

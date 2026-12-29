@@ -608,7 +608,7 @@ async fn debugger_abort_is_private_to_the_attached_peer() -> Result<()> {
         )
         .await?;
     let page = owner.page(None)?;
-    page.evaluate("window.count=0; document.body.innerHTML='<button>Go</button>'; document.onclick=()=>window.count++; void 0").await?;
+    page.evaluate("window.count=0; window.keys=0; document.body.innerHTML='<button>Go</button><input>'; document.onclick=()=>window.count++; document.onkeydown=()=>window.keys++; void 0").await?;
     let (mut a, _) = connect_async(&url).await?;
     send(
         &mut a,
@@ -635,14 +635,21 @@ async fn debugger_abort_is_private_to_the_attached_peer() -> Result<()> {
     }
     assert!(!frame.is_empty() && !debugger.is_empty());
     let (mut b, _, other) = shared_page(&url).await?;
-    for details in [false, true] {
-        if details {
+    for (i, (method, args)) in [
+        ("click", json!({"selector":"button"})),
+        ("click", json!({"selector":"button","modifiers":["Shift"]})),
+        ("fill", json!({"selector":"input","value":"aborted"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 1 {
             send(&mut a, &debugger, "enable", json!({})).await?;
             reply(&mut a).await?;
         }
         send(&mut a, &debugger, "requestPause", json!({})).await?;
         reply(&mut a).await?;
-        send(&mut a, &frame, "click", json!({"selector":"button"})).await?;
+        send(&mut a, &frame, method, args).await?;
         timeout(Duration::from_secs(5), async {
             while let Some(msg) = a.receive().await? {
                 if msg["method"] == "pausedStateChanged"
@@ -676,7 +683,13 @@ async fn debugger_abort_is_private_to_the_attached_peer() -> Result<()> {
                 .contains("not paused")
         );
     }
-    assert_eq!(page.evaluate("window.count").await?, 2);
+    // Each click belongs to the other peer. A temporary modifier or a
+    // fill sent before the debugger stopped would leak across the pause.
+    assert_eq!(
+        page.evaluate("[window.count,window.keys,document.querySelector('input').value]")
+            .await?,
+        json!([3, 0, ""])
+    );
     a.close(None).await?;
     b.close(None).await?;
     owner.unbind().await?;

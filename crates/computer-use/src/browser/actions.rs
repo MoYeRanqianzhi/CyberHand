@@ -752,7 +752,6 @@ impl Page<'_> {
         p: &mut Value,
         trace: Option<&super::trace::Action>,
     ) -> Result<Value> {
-        let _input = uses_input(action).then(|| self.sequence()).transpose()?;
         if action != "fill-form" {
             return Box::pin(self.perform_one(action, p, trace)).await;
         }
@@ -760,6 +759,7 @@ impl Page<'_> {
         // sequence. Poll one ordinary field at a time, without nesting
         // two full page dispatchers on the native thread stack.
         let fields = form_actions(p)?;
+        let _input = self.sequence()?;
         Box::pin(self.decorate(action, None, &Value::Null)).await?;
         if let Some(trace) = trace {
             Box::pin(trace.input(self.browser, None, &Value::Null)).await;
@@ -785,6 +785,21 @@ impl Page<'_> {
             .or_else(|| p.get("selector"))
             .is_some();
         let delay = p["delay"].as_u64().unwrap_or(0);
+        // A detailed debugger can park the request after resolving its
+        // target. A parked request must not claim the tab's input or
+        // press temporary modifiers. Gestures own the sequence around
+        // their actual dispatch, including when called from the Rust API.
+        if matches!(
+            action,
+            "click" | "dblclick" | "hover" | "drag" | "check" | "uncheck" | "tap"
+        ) {
+            let query = has_target.then(|| target(p)).transpose()?;
+            if action == "drag" && p.get("sourcePosition").is_some() {
+                p["position"] = p["sourcePosition"].take();
+            }
+            self.gesture(query.as_ref(), action, p, trace).await?;
+            return Ok(Value::Null);
+        }
         if (self.browser.debug_input.is_some()
             || trace.is_some_and(super::trace::Action::needs_input))
             && matches!(
@@ -801,6 +816,7 @@ impl Page<'_> {
                 debug.reached(None).await?;
             }
         }
+        let _input = uses_input(action).then(|| self.sequence()).transpose()?;
         if matches!(
             action,
             "fill"
@@ -1182,13 +1198,6 @@ impl Page<'_> {
                     sleep(Duration::from_millis(50)).await;
                     self.browser.check_locators().await;
                 }
-            }
-            "click" | "dblclick" | "hover" | "drag" | "check" | "uncheck" | "tap" => {
-                let query = has_target.then(|| target(p)).transpose()?;
-                if action == "drag" && p.get("sourcePosition").is_some() {
-                    p["position"] = p["sourcePosition"].take();
-                }
-                self.gesture(query.as_ref(), action, p, trace).await?;
             }
             "bounding-box" => {
                 let mut rect = self.query(&target(p)?, "bounding-box", p.take()).await?;
