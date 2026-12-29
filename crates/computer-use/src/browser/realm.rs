@@ -12,6 +12,62 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+// A child viewport can be rotated or mirrored. Compose complete maps
+// before taking an axis-aligned bound so nested rotations can cancel.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct FrameTransform([f64; 6]);
+
+impl Default for FrameTransform {
+    fn default() -> Self {
+        Self([1., 0., 0., 1., 0., 0.])
+    }
+}
+
+impl FrameTransform {
+    pub fn point(self, x: f64, y: f64) -> (f64, f64) {
+        let [a, b, c, d, e, f] = self.0;
+        (a * x + c * y + e, b * x + d * y + f)
+    }
+
+    fn inside(self, parent: Self) -> Self {
+        let [a, b, c, d, e, f] = self.0;
+        let [u, v, w, z, _, _] = parent.0;
+        let (x, y) = parent.point(e, f);
+        Self([
+            u * a + w * b,
+            v * a + z * b,
+            u * c + w * d,
+            v * c + z * d,
+            x,
+            y,
+        ])
+    }
+
+    pub fn bounds(self, rect: &mut super::ScreenshotClip) {
+        let [a, b, c, d, _, _] = self.0;
+        let (x, y) = self.point(rect.x, rect.y);
+        let (ax, bx, cy, dy) = (
+            a * rect.width,
+            b * rect.width,
+            c * rect.height,
+            d * rect.height,
+        );
+        rect.x = x + ax.min(0.) + cy.min(0.);
+        rect.y = y + bx.min(0.) + dy.min(0.);
+        rect.width = ax.abs() + cy.abs();
+        rect.height = bx.abs() + dy.abs();
+    }
+
+    pub fn map_box(self, rect: &mut Value) -> Result<()> {
+        if rect.is_object() {
+            let mut bounds = serde_json::from_value(rect.take())?;
+            self.bounds(&mut bounds);
+            *rect = json!(bounds)
+        }
+        Ok(())
+    }
+}
+
 /// A live frame in one tab. A frame ID survives ordinary navigations,
 /// while objects in the previous frame document do not.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -336,7 +392,7 @@ impl Browser {
             session,
             id: id.to_owned(),
             frame: Some(String::new()),
-            offset: [0., 0.],
+            transform: FrameTransform::default(),
         })
     }
 
@@ -448,14 +504,14 @@ impl<'a> Page<'a> {
         Ok(data["backendNodeId"].clone())
     }
 
-    /// Resolve a frame ID through its complete path in this tab. Offsets
-    /// use the content edge of the owner rather than its outer border.
+    /// Resolve a frame ID through its complete path in this tab. Each
+    /// owner maps its content viewport into its parent document.
     pub async fn frame_by_id(&self, id: &str) -> Result<Page<'a>> {
         Ok(self.frame_with_visibility(id).await?.0)
     }
 
     // An element can have a layout box inside a hidden frame. Observe
-    // each owner in its own parent world while computing the offsets.
+    // each owner in its own parent world while mapping the viewport.
     pub(super) async fn frame_with_visibility(&self, id: &str) -> Result<(Page<'a>, bool)> {
         self.frame_path(id, None, None).await
     }
@@ -481,7 +537,8 @@ impl<'a> Page<'a> {
         if !hit && options["force"] != true {
             *point = json!({"retry":"Target frame is hidden or obscured","realign":true});
         } else {
-            point["frameOffset"] = json!(current.offset);
+            point["framePoint"] = json!(current.transform.point(x, y));
+            current.transform.map_box(&mut point["box"])?;
         }
         Ok(())
     }
@@ -544,45 +601,41 @@ impl<'a> Page<'a> {
                     "executionContextId":parent.world(false).await?,"objectGroup":group.name}),
                 )
                 .await?;
-            let args = hit
+            let id = text(&owner["object"], "objectId")?;
+            let mut args = hit
                 .map(|(x, y)| {
-                    json!([
-                        {"value":x+page.offset[0]},{"value":y+page.offset[1]},{"value":align}
-                    ])
+                    let (x, y) = page.transform.point(x, y);
+                    json!([{"value":x},{"value":y},{"value":align}])
                 })
                 .unwrap_or_else(|| json!([]));
-            let point=super::value(parent.call("Runtime.callFunctionOn",json!({
-                "objectId":text(&owner["object"],"objectId")?,"returnByValue":true,
-                "arguments":args,
-                "functionDeclaration":r#"function(x,y,align){
-                    if(align)this.scrollIntoView({block:align,inline:align,behavior:"instant"})
-                    const r=this.getBoundingClientRect(),s=getComputedStyle(this)
-                    if(!r.width||!r.height)return [0,0,false]
-                    let left=r.left+this.clientLeft+parseFloat(s.paddingLeft)
-                    let top=r.top+this.clientTop+parseFloat(s.paddingTop)
-                    let visible=s.visibility==='visible'
-                    if(x!==undefined){
-                        // Account for axis-aligned scaling of the frame.
-                        // Convert this point only, not the child viewport.
-                        if(this.offsetWidth && this.offsetHeight &&
-                            (s.transform!=="none"||Math.abs(r.width-this.offsetWidth)>0.5||Math.abs(r.height-this.offsetHeight)>0.5)){
-                            left=r.left+(left-r.left+x)*r.width/this.offsetWidth-x
-                            top=r.top+(top-r.top+y)*r.height/this.offsetHeight-y
-                        }
-                        let node=this
-                        while(node){
-                            const root=node.getRootNode()
-                            if(root.elementFromPoint(left+x,top+y)!==node){visible=false;break}
-                            node=root.host
-                        }
-                    }
-                    return [left,top,visible]
-                }"#
-            })).await?)?;
+            let mut measurement = loop {
+                let request = json!({
+                    "objectId":id,"returnByValue":true,
+                    "arguments":args,"functionDeclaration":include_str!("frame-map.js")
+                });
+                let result = super::value(parent.call("Runtime.callFunctionOn", request).await?)?;
+                let Some(rect) = result
+                    .get("reveal")
+                    .filter(|r| r.is_object() && args[2]["value"].is_string())
+                else {
+                    break result;
+                };
+                // A full-size owner can span several screens. Reveal
+                // this particular point once, then remeasure without
+                // scrolling the whole owner back to its previous edge.
+                parent
+                    .call(
+                        "DOM.scrollIntoViewIfNeeded",
+                        json!({"objectId":id,"rect":rect}),
+                    )
+                    .await?;
+                args[2]["value"] = Value::Null;
+            };
             drop(group);
-            visible &= point[2] == true;
-            page.offset[0] += point[0].as_f64().context("invalid iframe position")?;
-            page.offset[1] += point[1].as_f64().context("invalid iframe position")?;
+            visible &= measurement["visible"] == true;
+            let transform = serde_json::from_value(measurement["map"].take())
+                .context("invalid iframe transform")?;
+            page.transform = page.transform.inside(transform);
         }
         Ok((page, visible))
     }

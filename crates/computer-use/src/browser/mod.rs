@@ -699,7 +699,7 @@ impl Browser {
         let id = id.unwrap_or(&self.selected);
         self.wire.state(|s| s.targets.iter().find(|t|t.info.id==id && t.info.kind=="page" && self.visible_context(s,&t.info.context))
             .map(|t| Page { browser:self, run:None,engines:None,session:t.session.clone(), id:t.info.id.clone(),
-                frame:None,top:t.session.clone(),offset:[0.,0.] }))
+                frame:None,top:t.session.clone(),transform:Default::default() }))
             .context("tab is closed, revoked or belongs to another browser. List tabs and select a live ID")
     }
 
@@ -1015,7 +1015,7 @@ pub struct Page<'a> {
     id: String,
     frame: Option<String>,
     top: String,
-    offset: [f64; 2],
+    transform: realm::FrameTransform,
 }
 
 // WebKit's inspector calls tryClose but ignores a synchronous "ready"

@@ -12,7 +12,7 @@ function observe(steps,p,refs,query,decode,encode){
     const semantics=query([],"semantics",{})
     const {tidy}=semantics
     function snapshot(root,depth=40,boxes=false){
-        return collectAria(root,{ai:false,depth,boxes,offset:[0,0]},semantics).tree
+        return collectAria(root,{ai:false,depth,boxes},semantics).tree
     }
     function result(matches,received){
         if(matches!==p.isNot)return {matches}

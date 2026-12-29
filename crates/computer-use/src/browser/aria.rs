@@ -21,7 +21,7 @@ pub enum AriaMode {
 
 /// Portable snapshots default to the whole document. AI mode includes
 /// live references and visible child frames. Coordinates are viewport
-/// CSS pixels, including the offset of each ancestor frame.
+/// CSS pixels, including the transforms of all ancestor frames.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AriaOptions {
@@ -148,7 +148,7 @@ impl Page<'_> {
             let mut part=value(page.call("Runtime.callFunctionOn",json!({
                 "executionContextId":world,"functionDeclaration":COLLECT,"objectGroup":group.name,
                 "returnByValue":true,"arguments":[root,{"value":{"ai":ai,"boxes":options.boxes,
-                    "depth":limit-depth,"offset":page.offset}}]
+                    "depth":limit-depth,"transform":page.transform}}]
             })).await?)?;
             let rows = part["tree"].take();
             ensure!(rows.is_array(), "missing ARIA tree");

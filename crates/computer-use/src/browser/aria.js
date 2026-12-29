@@ -4,7 +4,8 @@
 // never publish node IDs to the controller.
 function collectAria(root,opts,semantics) {
   const {computedRole,label,exposed,visible,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}=semantics
-  const {ai,boxes,offset}=opts
+  const {ai,boxes}=opts
+  const [a,b,c,d,e,f]=opts.transform??[1,0,0,1,0,0]
   const ids=ai?registry():null
   const seen=new Set()
   let budget=2<<20
@@ -37,7 +38,11 @@ function collectAria(root,opts,semantics) {
     if(node.placeholder && tidy(node.placeholder)!==item.name)item.placeholder=text(node.placeholder)
     if(boxes){
       const r=node.getBoundingClientRect()
-      item.box={x:r.x+offset[0],y:r.y+offset[1],width:r.width,height:r.height}
+      // Project all corner extrema after composing ancestor transforms.
+      const ax=a*r.width,bx=b*r.width,cy=c*r.height,dy=d*r.height
+      item.box={x:a*r.x+c*r.y+e+Math.min(0,ax)+Math.min(0,cy),
+        y:b*r.x+d*r.y+f+Math.min(0,bx)+Math.min(0,dy),
+        width:Math.abs(ax)+Math.abs(cy),height:Math.abs(bx)+Math.abs(dy)}
     }
   }
   function visit(node,out,nesting,pointer){

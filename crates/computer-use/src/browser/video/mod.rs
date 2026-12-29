@@ -712,17 +712,13 @@ impl Page<'_> {
             if style.is_none() && !cursor {
                 return None;
             }
-            let mut bounds = rect.clone();
-            for (i, k) in ["x", "y"].into_iter().enumerate() {
-                if let Some(v) = bounds[k].as_f64() {
-                    bounds[k] = json!(v + self.offset[i])
-                }
-            }
+            // Both the sampled pointer and its target rectangle have
+            // already been mapped through the current frame hierarchy.
             Some((
                 t.info.id.clone(),
                 cursor,
                 json!({"kind":"action","action":action,"point":point,
-                "bounds":bounds,"cursor":cursor,"decoration":style}),
+                "bounds":rect,"cursor":cursor,"decoration":style}),
             ))
         });
         if let Some((id, cursor, options)) = options {

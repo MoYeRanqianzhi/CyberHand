@@ -646,8 +646,7 @@ impl PlaywrightBrowser {
                     "jsonValue"
                 }
             }
-            "assertion-value" | "all" | "outer-html" | "hovered" | "focused" | "attached"
-            | "detached" => {
+            "assertion-value" | "all" | "outer-html" | "focused" | "attached" | "detached" => {
                 // Use a single lookup, including the empty match set.
                 // A separate presence check could observe a different
                 // document from the one used to read the property.
@@ -815,7 +814,7 @@ impl PlaywrightBrowser {
             }
             "handle-json" => serialized::decode(&result["value"], 0)?,
             "handle-eval" if p["remote"] != true => serialized::decode(&result["value"], 0)?,
-            "eval" | "texts" | "assertion-value" | "all" | "outer-html" | "hovered" | "focused"
+            "eval" | "texts" | "assertion-value" | "all" | "outer-html" | "focused"
             | "attached" | "detached" => plain(&serialized::decode(&result["value"], 0)?)?,
             // The selector overload returns void. Only frame-level
             // waitForFunction transfers a remote handle to the script.

@@ -1054,11 +1054,12 @@ impl Page<'_> {
     }
 
     fn point(&self, point: &Value) -> Result<(f64, f64)> {
-        Ok((
-            point["x"].as_f64().context("missing x")?
-                + point["frameOffset"][0].as_f64().unwrap_or(self.offset[0]),
-            point["y"].as_f64().context("missing y")?
-                + point["frameOffset"][1].as_f64().unwrap_or(self.offset[1]),
+        if let Some(mapped) = point.get("framePoint") {
+            return Ok(serde_json::from_value(mapped.clone())?);
+        }
+        Ok(self.transform.point(
+            point["x"].as_f64().context("missing x")?,
+            point["y"].as_f64().context("missing y")?,
         ))
     }
 
@@ -1235,16 +1236,17 @@ impl Page<'_> {
                 break;
             };
             // Moving the pointer can synchronously show an overlay or
-            // replace the original node. Revalidate before the first down.
-            // A frame must also receive hover through every ancestor.
-            let now = self.resolve(l, action, options).await?;
+            // replace the original node. Repeat the actual hit tests in
+            // the child and every owner before the first down, without
+            // scrolling again. CSS :hover can remain false in a frame
+            // which has already received the trusted mousemove.
+            let mut probe = options.clone();
+            probe["scroll"] = json!("none");
+            let now = self.resolve(l, action, &probe).await?;
             if check.is_some_and(|v| now["checked"] == v) {
                 return Ok(None);
             }
-            if now.get("retry").is_none()
-                && self.point(&now)? == (x, y)
-                && (self.frame.is_none() || self.resolve(l, "hovered", options).await? == true)
-            {
+            if now.get("retry").is_none() && self.point(&now)? == (x, y) {
                 break;
             }
             ensure!(

@@ -24,7 +24,7 @@ const ARIA: &str = concat!(
     "\n",
     r#"
     const matcher=__chAriaTemplate(source), nodes=new Map()
-    const {tree}=collectAria(null,{ai:matcher.mode==="ai",boxes:matcher.boxes,offset:[0,0],
+    const {tree}=collectAria(null,{ai:matcher.mode==="ai",boxes:matcher.boxes,
         onNode:(row,node)=>nodes.set(row,node)},query([],"semantics",{}))
     const elements=matcher.select(tree).map(row=>nodes.get(row)).filter(Boolean)
     return query(null,"highlight",{identifier:"debug-controller"},elements)

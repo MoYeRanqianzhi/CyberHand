@@ -403,8 +403,9 @@ impl<'a> Page<'a> {
                     masks.len() < 4096,
                     "narrow the screenshot mask to at most 4096 elements"
                 );
-                rect.x += page.offset[0] - left;
-                rect.y += page.offset[1] - top;
+                page.transform.bounds(&mut rect);
+                rect.x -= left;
+                rect.y -= top;
                 masks.push(rect);
             }
         }
@@ -434,11 +435,14 @@ impl<'a> Page<'a> {
                 .await?;
             let mut rect = serde_json::from_value::<ScreenshotClip>(row["box"].clone())?;
             // Scrolling an inner element may also scroll an ancestor.
-            // Read the iframe origins after, never before, that scroll.
+            // Read the iframe transforms once the scroll has finished.
             if let Some(frame) = &self.frame {
-                let offset = effects.root.frame_by_id(frame).await?.offset;
-                rect.x += offset[0];
-                rect.y += offset[1];
+                effects
+                    .root
+                    .frame_by_id(frame)
+                    .await?
+                    .transform
+                    .bounds(&mut rect);
             }
             Some(rect)
         } else {

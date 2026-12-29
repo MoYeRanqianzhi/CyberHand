@@ -3178,6 +3178,15 @@ def check_aria_snapshots(cli):
         try{await page.getByRef(inside.ref).count()}catch(e){rejected++}
         await selected.click({timeout:2000})
         expect(await nested.textContent()).toBe("123")
+        // The outer frame rotates both the child viewport and the
+        // direction of the nested frame's border and padding.
+        await p.locator("iframe").evaluate(el=>el.style.transform="rotate(90deg)")
+        const rotated=await nested.boundingBox()
+        expect(Math.round(rotated.width)).toBe(32)
+        expect(Math.round(rotated.height)).toBe(90)
+        await nested.evaluate(el=>el.textContent="again")
+        await nested.click()
+        expect(await nested.textContent()).toBe("123")
         await nested.evaluate(el=>el.replaceWith(el.cloneNode(true)))
         try{await selected.click({timeout:400})}catch(e){rejected++}
         await p.goto("/fresh")

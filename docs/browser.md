@@ -1106,6 +1106,8 @@ await expect(page).toHaveURL(url => url.pathname === "/orders")
 
 点击、悬停、轻触、勾选和拖放会自动滚动。用 `await button.click({scroll: "none", trial: true})` 检查当前位置能否点击。它不会滚动或发出点击。命令行可用 `ch browser click TARGET --scroll=none --trial`。需要点按长画布中的某个位置时，传入相对于内边距边缘的 `position: {x, y}`。
 
+在内嵌框架中，指针操作会逐层检查目标是否被遮挡。框架及其祖先的二维缩放、旋转和倾斜会影响点击位置、`boundingBox()`、带坐标的 ARIA 快照和元素截图。返回的矩形沿主页面坐标轴对齐，因此旋转后可能包含目标外的区域。三维透视布局的定位精度没有保证。
+
 MCP 的 `browser_scroll_into_view` 只滚动到目标。`browser_click`、`browser_hover` 和 `browser_drag` 支持 `scroll` 和 `trial`。拖放可以分别指定 `sourcePosition`、`targetPosition` 和移动步数 `steps`。
 
 ### 处理意外遮挡

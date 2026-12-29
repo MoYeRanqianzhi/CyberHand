@@ -884,7 +884,7 @@ function (steps, operation, options, ...refs) {
   // Assertions must also distinguish an absent node from an absent
   // attribute, an empty string and a real false value.
   const reads={
-    attached:()=>true,detached:()=>false,hovered:node=>node.matches(":hover"),
+    attached:()=>true,detached:()=>false,
     visible,hidden:node=>!visible(node),enabled:node=>!disabled(control(node)),
     disabled:node=>disabled(control(node)),editable:node=>editable(control(node)),checked,
     focused:node=>node.getRootNode().activeElement===node,

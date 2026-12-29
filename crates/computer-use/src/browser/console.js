@@ -127,7 +127,7 @@ function (attribute, query, collect) {
     return item
   }
   function ariaSnapshot(root,options={}) {
-    const {tree}=collect(root,{depth:options.depth??Infinity,boxes:!!options.boxes,offset:[0,0]},semantics)
+    const {tree}=collect(root,{depth:options.depth??Infinity,boxes:!!options.boxes},semantics)
     const lines=[]
     const scalar=v=>/^[\w ]+$/.test(v)?v:JSON.stringify(v)
     function render(item,pad) {

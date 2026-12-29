@@ -1172,12 +1172,7 @@ impl Page<'_> {
             }
             "bounding-box" => {
                 let mut rect = self.query(&target(p)?, "bounding-box", p.take()).await?;
-                if let Some(x) = rect["x"].as_f64() {
-                    rect["x"] = json!(x + self.offset[0])
-                }
-                if let Some(y) = rect["y"].as_f64() {
-                    rect["y"] = json!(y + self.offset[1])
-                }
+                self.transform.map_box(&mut rect)?;
                 return Ok(rect);
             }
             "highlight" if p["disposable"] == true => {
