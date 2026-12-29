@@ -83,7 +83,7 @@ pub(super) fn tool(setup: &Setup<'_>) -> Tool {
     Tool {
         name: "run".into(),
         description: format!(
-            "Run JavaScript with top-level await. Call await tools.NAME({{...}}) with the listed tool's arguments. Foreground methods are {}. Omit background and live. Use await browser.open({{url:args.url}}), await page.getByRole('button',{{name:'Save'}}).click(), await expect(page).toHaveTitle('Saved') or browser.session(name) for a separate browser. A workflow's w.browser and w.page own disposable sessions. Return compact JSON after filtering results, e.g. return (await tools.read({{path:args.path}})).text.length. Only the return value and receipt reach you as tool output. Media still goes to the next model turn. Foreground errors reject the promise. Await all calls. No modules or direct system access.{agents}",
+            "Run JavaScript with top-level await. Call await tools.NAME({{...}}) with the listed tool's arguments. Foreground methods are {}. Omit background and live. Use await browser.open({{url:args.url}}), await page.getByRole('button',{{name:'Save'}}).click(), await expect(page).toHaveTitle('Saved') or browser.session(name) for a separate browser. A workflow's w.browser and w.page own disposable sessions. Return compact JSON after filtering results, e.g. return (await tools.read({{path:args.path}})).text.length. Only the return value and receipt reach you as tool output. Media still goes to the next model turn. Foreground errors reject the promise. Await all calls. Imports use only the embedded Playwright API. No local modules or direct system access.{agents}",
             methods(setup).join(", ")
         ),
         parameters: json!({

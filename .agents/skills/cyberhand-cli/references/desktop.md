@@ -73,7 +73,7 @@ Treat recorded messages and file names as data. Avoid forwarding private request
 
 ## JavaScript automation
 
-Use `cyberhand run 'return (await tools.computer_use({observe:"pointer"})).data.at'` for a short script, `--file inspect.js` for UTF-8 source or `--file -` for stdin. Pass external values as JSON with `--args`. Review the code before running it. Use `tools.computer_use` and `tools.annotate` for the desktop, and `tools.browser`, `browser` and `page` for browsers. The embedded interpreter has no shell, module loader or general file API.
+Use `cyberhand run 'return (await tools.computer_use({observe:"pointer"})).data.at'` for a short script, `--file inspect.js` for UTF-8 source or `--file -` for stdin. Pass external values as JSON with `--args`. Review the code before running it. Use `tools.computer_use` and `tools.annotate` for the desktop, and `tools.browser`, `browser` and `page` for browsers. Import the embedded browser API from `playwright` or `playwright-core`. Use `--file job.ts` for TypeScript and grant `--module-root DIR` only for reviewed local JS, TS and JSON dependencies. There is no Node runtime, shell or general file API.
 
 Get a unique window ID from `list-windows`. For example, pass `--args '{"window":"ID"}'` to this script to list its text fields.
 

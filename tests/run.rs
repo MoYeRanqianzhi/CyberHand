@@ -56,6 +56,40 @@ fn scripts_share_one_json_protocol_and_do_not_interpolate_inputs() -> Result<()>
 }
 
 #[test]
+fn run_links_browser_imports_without_an_external_runtime() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let entry = root.path().join("entry.ts");
+    std::fs::write(root.path().join("helper.ts"), "export const value:number=3")?;
+    std::fs::write(
+        &entry,
+        r#"
+        import { chromium as engine } from 'playwright';
+        import { expect } from '@playwright/test';
+        import { value } from './helper.js';
+        const other = require('playwright-core');
+        const api = await import('playwright');
+        expect(value).toBe(3);
+        return [engine.name(),other.firefox.name(),api.default.webkit.name(),typeof require]
+    "#,
+    )?;
+    let args = ["--file", entry.to_str().unwrap()];
+    let blocked = command(root.path()).args(args).output()?;
+    assert!(!blocked.status.success());
+    let result = command(root.path())
+        .args(args)
+        .arg("--module-root")
+        .arg(root.path())
+        .output()?;
+    let data: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(
+        data["result"],
+        json!(["chromium", "firefox", "webkit", "undefined"]),
+        "{data}"
+    );
+    Ok(())
+}
+
+#[test]
 fn unsupported_capabilities_and_oversize_input_fail_before_any_action() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("large.js");

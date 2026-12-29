@@ -36,7 +36,28 @@ ch run --file inspect.js --args '{"window":"窗口 ID"}'
 {"status":"ok","calls":0,"executed":0,"result":16}
 ```
 
-`args` 在 CLI 中默认是 `null`，可传任意 JSON 值。`Object.keys(tools)` 可查看本次可用的方法。每个方法接收一个参数对象，请等待它的 Promise。CLI 提供 `tools.computer_use`、`tools.annotate` 和 `tools.browser`。解释器不能加载模块或直接调用 Shell。网页可以运行脚本并发起网络请求。
+`args` 在 CLI 中默认是 `null`，可传任意 JSON 值。`Object.keys(tools)` 可查看本次可用的方法。每个方法接收一个参数对象，请等待它的 Promise。CLI 提供 `tools.computer_use`、`tools.annotate` 和 `tools.browser`。解释器不能直接调用 Shell 或加载 Node 模块。网页可以运行脚本并发起网络请求。
+
+### 复用 Playwright 脚本
+
+CLI 和 Harness 的 `run` 可以直接从 `playwright`、`playwright-core` 导入内置浏览器接口，从 `@playwright/test` 或 `playwright/test` 导入 `expect`。支持静态导入、`await import("playwright")` 和 `require("playwright")`。模块名需写成字符串字面量。使用 `test()`、夹具或测试配置时请用 `ch test`。
+
+```js
+import { chromium } from "playwright"
+import { expect } from "@playwright/test"
+
+const browser = await chromium.launch()
+try {
+    const page = await browser.newPage()
+    await page.goto(args.url)
+    await expect(page).toHaveTitle(/Example/)
+    return await page.title()
+} finally {
+    await browser.close()
+}
+```
+
+CLI 的 `--file` 支持 `.ts`、`.mts` 和 `.cts`，运行时不做类型检查。引用本地 JS、TS、JSON 文件时，用 `ch run --module-root ./scripts --file ./scripts/main.ts` 授权源码目录。入口和依赖都要在该目录内，内联脚本和标准输入从目录根部解析。导入时遵循与测试相同的路径映射和文件检查，合计最多 128 个模块，链接后的程序上限 128 KiB。先审查所有依赖，模块会继承脚本本身的工具权限。`--module-root` 和浏览器上传下载用的 `--browser-root` 分别授权。Harness 的 `run` 只允许内置模块。
 
 ## 浏览器脚本
 

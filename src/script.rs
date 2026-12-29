@@ -683,6 +683,9 @@ impl Script {
         slots: usize,
         file: Option<&str>,
     ) -> Result<Self> {
+        if tools.contains(&"browser") && (code.contains("import") || code.contains("require")) {
+            return Self::modules(code, args, tools, slots, file, None);
+        }
         let sources = if tools.contains(&"browser") {
             Arc::from([Source {
                 file: file.unwrap_or("run.js").to_owned(),
@@ -694,6 +697,22 @@ impl Script {
         } else {
             Arc::default()
         };
+        Self::start(code, args, tools, slots, sources)
+    }
+
+    // The CLI can opt into a project root. Inline tools, workflows and
+    // browser callbacks have no resolver for files on the host.
+    pub fn modules(
+        code: String,
+        args: Value,
+        tools: Vec<&'static str>,
+        slots: usize,
+        file: Option<&str>,
+        root: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        ensure!(!code.trim().is_empty(), "empty script");
+        ensure!(code.len() <= SOURCE_BYTES, "script exceeds 128 KiB");
+        let (code, sources) = crate::cli::run_modules(code, file, root)?;
         Self::start(code, args, tools, slots, sources)
     }
 
@@ -738,11 +757,10 @@ impl Script {
         let browser = tools.contains(&"browser");
         let testing = tools.contains(&"testRunner") || tools.contains(&"report");
         let hook = tools.contains(&"pageHook");
-        let typescript = (testing || hook)
-            && budget.sources.iter().any(|source| {
-                let name = &source.file;
-                name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".cts")
-            });
+        let typescript = budget.sources.iter().any(|source| {
+            let name = &source.file;
+            name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".cts")
+        });
         if browser {
             // Keep the library outside the user's lexical block. A script
             // can shadow page or browser with a handle to another session.
@@ -1015,7 +1033,7 @@ impl Script {
                 let site = error
                     .location
                     .map(|(line, col)| {
-                        if testing || hook {
+                        if testing || hook || budget.sources.first().is_some_and(|s| s.first > 1) {
                             let (source, line, col) = Source::locate(&budget.sources, line, col);
                             format!(" at {}:{line}:{col}", source.file)
                         } else {

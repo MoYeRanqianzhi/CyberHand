@@ -19,6 +19,7 @@ use std::{io::Read, path::PathBuf};
 pub(super) const HELP: &str = r#"Examples
   cyberhand run 'return (await tools.computer_use({observe:"list-displays"})).data'
   cyberhand run --file inspect.js --args '{"label":"Save"}'
+  cyberhand run --file checkout.ts --module-root ./   Link local JS, TS and JSON imports
   cyberhand run --file -     Read UTF-8 JavaScript on stdin
   cyberhand run 'await browser.open({url:args.url}); return await page.title()' --args '{"url":"https://example.org"}'
   cyberhand run 'await page.getByRole("button", {name:"Save"}).click(); return await page.snapshot()'
@@ -40,8 +41,10 @@ JPEG path. Ink lasts until exit. Use screenshot:true for an image annotation.
 Await every call. A desktop failure ends the script. Inspect status, calls
 and executed before retrying. executed counts confirmed batch operations.
 With partial:true the last operation may also have affected the target.
-Browser pages can use the network. No shell, module loading or general file API. Review scripts before
-running them. They can operate real applications. Ctrl+C stops the script.
+Import the embedded Playwright API or use the built-in browser globals.
+Only --module-root enables local imports. No Node, shell or general file API.
+Review scripts and imports before running them. They can operate real
+applications and pages can use the network. Ctrl+C stops the script.
 Windows and X11 also listen for the stop shortcut during desktop operation."#;
 
 #[derive(clap::Args)]
@@ -52,6 +55,9 @@ pub(super) struct Args {
     /// Read the script from a file, or - for stdin.
     #[arg(long, conflicts_with = "code")]
     file: Option<PathBuf>,
+    /// Allow local JS, TS and JSON imports under this directory.
+    #[arg(long, value_name = "DIRECTORY")]
+    module_root: Option<PathBuf>,
     /// Pass JSON data to the script without interpolating source text.
     #[arg(long, value_name = "JSON", default_value = "null")]
     args: String,
@@ -114,13 +120,19 @@ impl Args {
             }
         };
         let args = serde_json::from_str(&self.args).context("--args requires JSON")?;
-        let mut script = Script::named(
-            code,
-            args,
-            vec!["computer_use", "annotate", "browser"],
-            0,
-            source.as_deref(),
-        )?;
+        let tools = vec!["computer_use", "annotate", "browser"];
+        let mut script = if let Some(root) = self.module_root.take() {
+            Script::modules(
+                code,
+                args,
+                tools,
+                0,
+                source.as_deref(),
+                Some(&root.canonicalize()?),
+            )?
+        } else {
+            Script::named(code, args, tools, 0, source.as_deref())?
+        };
         *out = json!({"calls":0,"executed":0});
         let mut browser = ScriptClient::for_session(
             &json!({"session":self.browser_session,"browserId":self.browser_id}),

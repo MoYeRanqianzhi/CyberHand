@@ -16,7 +16,7 @@ use oxc_ast::{
         VariableDeclarationKind, WithClause,
     },
 };
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use serde_json::Value;
@@ -301,6 +301,25 @@ impl Program {
     }
 }
 
+// A script always has the built-in browser API. Only an explicit
+// source directory adds a resolver, and it has no connection to the
+// directory used for browser uploads, downloads or other artifacts.
+enum Modules<'a> {
+    Tests(Resolver<'a>),
+    Script(Option<Resolver<'a>>),
+}
+
+impl<'a> Modules<'a> {
+    fn project(&mut self) -> Result<&mut Resolver<'a>> {
+        match self {
+            Self::Tests(r) | Self::Script(Some(r)) => Ok(r),
+            Self::Script(None) => bail!(
+                "run only imports the built-in Playwright API. Use --module-root for project modules"
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Import {
     Builtin(bool),
@@ -312,19 +331,23 @@ impl Import {
     /// A dynamic import discovers the file now but evaluates it only
     /// when execution reaches the expression in its own interpreter.
     fn resolve(
-        resolver: &mut Resolver<'_>,
+        resolver: &mut Modules<'_>,
         file: &Path,
         paths: &mut Vec<PathBuf>,
         name: &str,
         json: bool,
     ) -> Result<Self> {
         match name {
-            "@playwright/test" | "playwright/test" | "cyberhand/test" | "playwright" => {
+            "@playwright/test" | "playwright/test" | "cyberhand/test" | "playwright"
+            | "playwright-core" => {
                 ensure!(!json, "expected JSON module {name}");
-                Ok(Import::Builtin(name == "playwright"))
+                Ok(Import::Builtin(
+                    matches!(resolver, Modules::Script(_))
+                        || matches!(name, "playwright" | "playwright-core"),
+                ))
             }
             _ => {
-                let path = resolver.resolve(file, name)?;
+                let path = resolver.project()?.resolve(file, name)?;
                 ensure!(
                     !json || path.extension().is_some_and(|s| s == "json"),
                     "expected JSON module {name}"
@@ -346,6 +369,14 @@ impl Import {
         }
     }
 
+    fn provides(self, field: &str) -> bool {
+        !matches!(self, Self::Builtin(true))
+            || !matches!(
+                field,
+                "test" | "mergeTests" | "mergeExpects" | "defineConfig"
+            )
+    }
+
     fn get(self, field: &str, unit: &mut Unit) -> Result<String> {
         match self {
             Self::Builtin(browser) => {
@@ -358,6 +389,9 @@ impl Import {
                     .into());
                 }
                 ensure!(API.contains(&field), "unknown test import {field}");
+                if !self.provides(field) {
+                    bail!("use ch test and import {field} from @playwright/test")
+                }
                 Ok(format!("__chTestAPI.{field}"))
             }
             Self::File(i) => {
@@ -447,7 +481,7 @@ struct Unit {
 impl Unit {
     fn import(
         &mut self,
-        resolver: &mut Resolver<'_>,
+        resolver: &mut Modules<'_>,
         file: &Path,
         paths: &mut Vec<PathBuf>,
         name: Option<&str>,
@@ -545,7 +579,7 @@ fn json_attributes(options: &Expression<'_>) -> bool {
 }
 
 fn parse(
-    resolver: &mut Resolver<'_>,
+    resolver: &mut Modules<'_>,
     path: &Path,
     paths: &mut Vec<PathBuf>,
     source: &mut Source,
@@ -568,13 +602,24 @@ fn parse(
     let arena = Allocator::default();
     // External modules still need lexical import binding and dependency
     // tracking. Parse them as plain ECMAScript even in a TypeScript graph.
-    let external = resolver.external.matches(path);
+    let entry = matches!(resolver, Modules::Script(_)) && path == paths[0];
+    let external = match resolver {
+        Modules::Tests(r) => r.external.matches(path),
+        Modules::Script(_) => false,
+    };
     let kind = if external {
         SourceType::mjs()
     } else {
         SourceType::from_path(path)?.with_module(true)
     };
-    let parsed = Parser::new(&arena, &source.text, kind).parse();
+    // A run entry is the body of an async function. Its imports are
+    // hoisted like a module, but its return value belongs to the host.
+    let parsed = Parser::new(&arena, &source.text, kind)
+        .with_options(ParseOptions {
+            allow_return_outside_function: entry,
+            ..Default::default()
+        })
+        .parse();
     if let Some(error) = parsed.diagnostics.errors().next() {
         if external {
             bail!("build.external requires plain JavaScript: {error}")
@@ -731,6 +776,9 @@ fn parse(
                     unit.stars.push(i);
                 } else {
                     for field in API {
+                        if !module.provides(field) {
+                            continue;
+                        }
                         let expr = module.get(field, &mut unit)?;
                         unit.export(field, expr)?;
                     }
@@ -878,14 +926,61 @@ pub(super) fn module(
     tsconfig: Option<&Path>,
     external: &External,
 ) -> Result<Program> {
-    let mut resolver = Resolver::new(root, tsconfig, external)?;
+    link(
+        Modules::Tests(Resolver::new(root, tsconfig, external)?),
+        path,
+        None,
+    )
+}
+
+/// Link the entry bytes supplied by the caller, never re-opening the
+/// script based on a name it can influence. Without a project root the
+/// display name is not a filesystem authority, even for dynamic imports.
+pub(crate) fn run_modules(
+    text: String,
+    file: Option<&str>,
+    root: Option<&Path>,
+) -> Result<(String, Arc<[Source]>)> {
+    let name = file.unwrap_or("run.js");
+    let mut path = PathBuf::from(name);
+    let external = External::default();
+    let project = if let Some(root) = root {
+        ensure!(root.is_dir(), "expected a module root directory");
+        if file.is_some() && name != "-" {
+            path = path.canonicalize()?;
+            ensure!(path.starts_with(root), "run entry outside module root");
+        } else {
+            path = root.join("<stdin>.js");
+        }
+        Some(Resolver::new(root, None, &external)?)
+    } else {
+        // Stdin, browser function labels and extensionless scripts are
+        // JavaScript unless the caller supplies a TypeScript filename.
+        if !path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| EXTENSIONS.contains(&s) && s != "json")
+        {
+            path = PathBuf::from("run.js");
+        }
+        None
+    };
+    let result = link(Modules::Script(project), &path, Some(text))?;
+    Ok((result.code, result.sources))
+}
+
+fn link(mut resolver: Modules<'_>, path: &Path, mut entry: Option<String>) -> Result<Program> {
+    let run = entry.is_some();
     let mut paths = vec![path.to_owned()];
     let mut units = vec![];
     let mut sources = vec![];
     let mut bytes = 0;
     while units.len() < paths.len() {
         let path = paths[units.len()].clone();
-        let text = read(&path)?;
+        let text = match entry.take() {
+            Some(text) => text,
+            None => read(&path)?,
+        };
         bytes += text.len();
         ensure!(bytes <= SOURCE_BYTES, "test module graph exceeds 128 KiB");
         let mut source = Source {
@@ -899,6 +994,16 @@ pub(super) fn module(
             parse(&mut resolver, &path, &mut paths, &mut source)
                 .with_context(|| format!("linking {}", path.display()))?,
         );
+        // Mere occurrences of "import" in strings or comments should
+        // not give an ordinary script a module wrapper or Node globals.
+        if run && sources.is_empty() && source.columns.is_empty() {
+            source.first = 1;
+            return Ok(Program {
+                code: source.text.clone(),
+                sources: Arc::from([source]),
+                literals: vec![],
+            });
+        }
         sources.push(source);
     }
     // Install each namespace before evaluating its dependencies. Getters
@@ -912,6 +1017,11 @@ pub(super) fn module(
         "async function __chDynamic(load,read){await Promise.resolve();await load();return read()}"
     )
     .to_owned();
+    if run {
+        // A default import and a namespace import share one browser API.
+        // Keep the circular default non-enumerable for JSON results.
+        code.push_str("const __chTestAPI={chromium,firefox,webkit,_electron,_android,expect,selectors,devices,request,errors};Object.defineProperty(__chTestAPI,'default',{get:()=>__chTestAPI});");
+    }
     let sync = synchronous(&units, &paths)?;
     if units.iter().any(|u| u.common.test) {
         // Playwright's test export is both callable and destructurable.
@@ -1012,7 +1122,14 @@ pub(super) fn module(
         line += unit.body.matches('\n').count() as u32 + 3;
         ensure!(code.len() <= SOURCE_BYTES, "linked test exceeds 128 KiB");
     }
-    code.push_str("await __chLoad0();");
+    if run {
+        // Imported modules initialize once. Keep the entry async even
+        // when a dependency imports it back through a static cycle.
+        ensure!(!sync.contains(&0), "cannot require the run entry");
+        code.push_str("return await __chLoad0();");
+    } else {
+        code.push_str("await __chLoad0();");
+    }
     Ok(Program {
         code,
         sources: sources.into(),

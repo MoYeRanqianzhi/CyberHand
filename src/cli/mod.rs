@@ -19,7 +19,7 @@ pub(crate) mod resident;
 mod run;
 mod show_report;
 mod testing;
-pub(crate) use testing::page_modules;
+pub(crate) use testing::{page_modules, run_modules};
 mod trace;
 mod viewer;
 pub(crate) use resident::start as start_desktop;
