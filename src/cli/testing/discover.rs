@@ -238,7 +238,7 @@ fn files(root: &Path, outputs: &BTreeSet<PathBuf>, respect_ignore: bool) -> Resu
                 && ty.is_file()
                 && matches!(
                     path.extension().and_then(|s| s.to_str()),
-                    Some("js" | "ts" | "cjs" | "mjs" | "cts" | "mts")
+                    Some("js" | "ts" | "cjs" | "mjs" | "cts" | "mts" | "tsx" | "jsx")
                 )
             {
                 files.push(path)
@@ -620,7 +620,7 @@ impl TestFiles {
         let row = &project.settings;
         let include = if row["testMatch"].is_null() {
             vec![Pattern::Text(Regex::new(
-                r"(?i)\.(test|spec)\.[cm]?[jt]s$",
+                r"(?i)\.(test|spec)\.(?:[cm]?[jt]s|[jt]sx)$",
             )?)]
         } else {
             patterns(&row["testMatch"], true)?

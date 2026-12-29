@@ -588,7 +588,7 @@ pub(super) fn public_config(options: &Options) -> Value {
         "failOnFlakyTests":options.fail_flaky,"forbidOnly":options.forbid_only,"maxFailures":options.max_failures,
         "globalTimeout":options.global_timeout,"quiet":options.quiet,"shard":options.shard.map(|(n,total)|json!({"current":n,"total":total})),
         "projects":options.projects.iter().map(|p|json!({"id":p.name,"name":p.name,"testDir":p.directory,
-            "outputDir":options.root.join(&p.output),"repeatEach":p.repeat,"retries":p.retries.max,
+            "outputDir":options.root.join(&p.output),"repeatEach":p.repeat,"retries":p.retries.max,"workers":p.settings["workers"],
             "timeout":p.timeout,"metadata":p.settings["metadata"].as_object().cloned().unwrap_or_default()})).collect::<Vec<_>>()})
 }
 

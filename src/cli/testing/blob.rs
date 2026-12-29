@@ -71,8 +71,10 @@ pub(super) fn project(options: &Options, name: &str, suites: Vec<Value>) -> Valu
                 "metadata":settings["metadata"].as_object().cloned().unwrap_or_default(),
                 "timeout":p.map_or(30000,|p|p.timeout),"repeatEach":p.map_or(1,|p|p.repeat),
                 "retries":p.map_or(0,|p|p.retries.max)});
-    if let Some(value) = settings.get("teardown") {
-        project["teardown"] = value.clone();
+    for key in ["teardown", "workers"] {
+        if let Some(value) = settings.get(key) {
+            project[key] = value.clone();
+        }
     }
     project
 }

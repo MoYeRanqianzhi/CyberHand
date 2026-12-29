@@ -124,6 +124,9 @@ pub(crate) struct Source {
     pub first: u32,
     pub text: String,
     pub columns: Vec<(u32, u32, u32)>,
+    // The module linker edits generated columns. Only after reversing
+    // those edits can the compiler's source map recover TypeScript sites.
+    pub mappings: Vec<(u32, u32, u32, u32)>,
     // Original byte ranges of step expressions in a test module. Unlike
     // execution order these still identify nesting after an await.
     pub steps: Vec<(u32, u32)>,
@@ -165,10 +168,20 @@ impl Source {
         let n = source
             .columns
             .partition_point(|&(l, c, _)| (l, c) <= (line, column));
+        let mut column = column;
         if n > 0 {
             let (l, from, to) = source.columns[n - 1];
             if l == line {
-                return (source, line, to.saturating_add(column - from));
+                column = to.saturating_add(column - from);
+            }
+        }
+        let n = source
+            .mappings
+            .partition_point(|&(l, c, _, _)| (l, c) <= (line, column));
+        if n > 0 {
+            let (l, _, original, offset) = source.mappings[n - 1];
+            if l == line {
+                return (source, original, offset);
             }
         }
         (source, line, column)
@@ -685,7 +698,14 @@ impl Script {
         file: Option<&str>,
     ) -> Result<Self> {
         if tools.contains(&"browser")
-            && (code.contains("import") || code.contains("require") || code.contains("using"))
+            && (code.contains("import")
+                || code.contains("require")
+                || code.contains("using")
+                || file.is_some_and(|name| {
+                    [".ts", ".mts", ".cts", ".tsx", ".jsx"]
+                        .iter()
+                        .any(|ext| name.ends_with(ext))
+                }))
         {
             return Self::modules(code, args, tools, slots, file, None);
         }
@@ -695,6 +715,7 @@ impl Script {
                 first: 1,
                 text: code.clone(),
                 columns: Vec::new(),
+                mappings: Vec::new(),
                 steps: Vec::new(),
             }])
         } else {

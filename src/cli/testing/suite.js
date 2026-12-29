@@ -59,6 +59,12 @@ function __chSuite(api,browserDefaults) {
         return stack.at(-1)
     }
     function modify(name,condition=true,description){
+        // With no predicate a lone string is the annotation itself.
+        // Named tests with callbacks were already handled at declaration.
+        if(typeof condition==="string" && description===undefined){
+            description=condition
+            condition=true
+        }
         if(!condition)return
         if(!current){
             collecting().modifiers.push({name,condition,description,location:__chCallLocation()})
@@ -342,7 +348,10 @@ function __chSuite(api,browserDefaults) {
             if(entry.mode!==undefined){row.mode=entry.mode;row.suite=entry.id??0}
             if(entry.retries!==undefined)row.retries=portable(entry.retries)
             if(entry.timeout!==undefined)row.timeout=entry.timeout
-            for(const m of entry.modifiers??[])if(m.condition===true && ["skip","fixme"].includes(m.name))row.skip=m.name
+            for(const m of entry.modifiers??[])if(m.condition===true && ["skip","fixme"].includes(m.name)){
+                row.skip=m.name
+                if(m.description!==undefined)row.annotations.push(annotation(m.name,m.description))
+            }
         }
         for(const tag of row.tags)if(typeof tag!=="string"||!tag.startsWith("@"))throw new Error("Test tags must start with @")
         return row
@@ -358,7 +367,7 @@ function __chSuite(api,browserDefaults) {
     function makeInfo(item,options){
         const config=__chFullConfig(options.config)
         const project=config.projects.find(p=>p.name===options.project)
-        const info={...options,project,fn:item.fn,status:"passed",expectedStatus:options.expectedStatus??"passed",errors:[],steps:[],attachments:[],
+        const info={...options,project,fn:item.fn,status:"passed",expectedStatus:options.skip?"skipped":options.expectedStatus??"passed",errors:[],steps:[],attachments:[],
             snapshotSuffix:"",duration:0}
         const start=Date.now()
         info.setTimeout=ms=>{

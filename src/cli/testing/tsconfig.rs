@@ -17,6 +17,83 @@ struct Options {
     base_url: Option<String>,
     paths: Option<BTreeMap<String, Vec<String>>>,
     allow_js: Option<bool>,
+    #[serde(flatten)]
+    emit: Emit,
+}
+
+/// Transformation settings inherit independently. A child target can
+/// change the default without cancelling an explicit class field mode.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Emit {
+    target: Option<String>,
+    use_define_for_class_fields: Option<bool>,
+    jsx: Option<String>,
+    jsx_factory: Option<String>,
+    jsx_fragment_factory: Option<String>,
+    jsx_import_source: Option<String>,
+}
+
+impl Emit {
+    fn inherit(&mut self, other: &Self) {
+        self.use_define_for_class_fields = other
+            .use_define_for_class_fields
+            .or(self.use_define_for_class_fields);
+        for (field, value) in [
+            (&mut self.target, &other.target),
+            (&mut self.jsx, &other.jsx),
+            (&mut self.jsx_factory, &other.jsx_factory),
+            (&mut self.jsx_fragment_factory, &other.jsx_fragment_factory),
+            (&mut self.jsx_import_source, &other.jsx_import_source),
+        ] {
+            if value.is_some() {
+                field.clone_from(value);
+            }
+        }
+    }
+
+    pub fn options(self) -> oxc_transformer::TransformOptions {
+        let mut options = oxc_transformer::TransformOptions::default();
+        let define = self.use_define_for_class_fields.unwrap_or_else(|| {
+            self.target.is_none_or(|target| {
+                let target = target.to_ascii_lowercase();
+                target == "esnext"
+                    || target
+                        .strip_prefix("es")
+                        .and_then(|year| year.parse::<u32>().ok())
+                        .is_some_and(|year| year >= 2022)
+            })
+        });
+        if !define {
+            // Lower only the field semantics. Targeting the whole output
+            // at ES5 would replace native async functions and their stacks.
+            options.assumptions.set_public_class_fields = true;
+            options.typescript.remove_class_fields_without_initializer = true;
+            options.env.es2022.class_properties = Some(Default::default());
+        }
+        match self.jsx.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("react-jsx" | "react-jsxdev") => {
+                options.jsx.import_source = self.jsx_import_source;
+                options.jsx.development = self
+                    .jsx
+                    .is_some_and(|mode| mode.eq_ignore_ascii_case("react-jsxdev"));
+            }
+            _ => {
+                // Classic JSX can use a project-local factory with no
+                // ambient React package or package manager.
+                options.jsx.runtime = oxc_transformer::JsxRuntime::Classic;
+                if let Some(name) = self.jsx_factory {
+                    options.typescript.jsx_pragma = name.clone().into();
+                    options.jsx.pragma = Some(name);
+                }
+                if let Some(name) = self.jsx_fragment_factory {
+                    options.typescript.jsx_pragma_frag = name.clone().into();
+                    options.jsx.pragma_frag = Some(name);
+                }
+            }
+        }
+        options
+    }
 }
 
 #[derive(Deserialize)]
@@ -42,10 +119,12 @@ struct Rules {
     base: Option<PathBuf>,
     allow_js: Option<bool>,
     paths: Option<Rc<Mappings>>,
+    emit: Emit,
 }
 
 impl Rules {
     fn inherit(&mut self, other: &Self) {
+        self.emit.inherit(&other.emit);
         if other.paths.is_some() {
             self.paths.clone_from(&other.paths)
         }
@@ -200,6 +279,7 @@ impl<'a> Resolver<'a> {
             references.extend(parent.references.iter().cloned());
         }
         let settings = config.compiler_options;
+        rules.emit.inherit(&settings.emit);
         if let Some(base) = settings.base_url {
             rules.base = Some(source::local(self.root, dir, &base)?);
         }
@@ -263,6 +343,15 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    pub fn emit(&mut self, file: &Path) -> Result<Emit> {
+        let dir = file.parent().context("missing module directory")?;
+        let Some(config) = self.nearest(dir)? else {
+            return Ok(Emit::default());
+        };
+        self.load(&config, &mut BTreeSet::new())?;
+        Ok(self.projects[&config].rules.emit.clone())
+    }
+
     pub fn resolve(&mut self, file: &Path, name: &str) -> Result<PathBuf> {
         let dir = file.parent().context("missing module directory")?;
         if self.external.matches(file) {
@@ -278,7 +367,7 @@ impl<'a> Resolver<'a> {
             self.load(&path, &mut BTreeSet::new())?;
             let js = matches!(
                 file.extension().and_then(|s| s.to_str()),
-                Some("js" | "cjs" | "mjs")
+                Some("js" | "jsx" | "cjs" | "mjs")
             );
             let mut seen = BTreeSet::new();
             let mut pending = vec![&path];

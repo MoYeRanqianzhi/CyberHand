@@ -715,14 +715,20 @@ impl Options {
                 timeout <= u32::MAX as u64 && (1..=10000).contains(&repeat),
                 "invalid timeout or repeat count"
             );
-            let cap = match row.get("workers") {
-                None => workers,
-                Some(value) => concurrency(
+            // FullProject exposes the resolved project setting. A
+            // smaller global pool limits scheduling independently, and
+            // an omitted project override stays absent from FullProject.
+            let cap = if let Some(value) = row.get("workers") {
+                let limit = concurrency(
                     &value
                         .as_str()
                         .map_or_else(|| value.to_string(), str::to_owned),
-                )?
-                .min(workers),
+                )?;
+                let limit = if args.debug.is_some() { 1 } else { limit };
+                row["workers"] = json!(limit);
+                limit.min(workers)
+            } else {
+                workers
             };
             let mut options = config.get("use").cloned().unwrap_or_else(|| json!({}));
             ensure!(options.is_object(), "expected use options");

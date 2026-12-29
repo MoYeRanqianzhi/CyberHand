@@ -57,7 +57,7 @@ try {
 }
 ```
 
-CLI 的 `--file` 支持 `.ts`、`.mts` 和 `.cts`，运行时不做类型检查。引用本地 JS、TS、JSON 文件时，用 `ch run --module-root ./scripts --file ./scripts/main.ts` 授权源码目录。入口和依赖都要在该目录内，内联脚本和标准输入从目录根部解析。导入时遵循与测试相同的路径映射和文件检查，合计最多 128 个模块，链接后的程序上限 128 KiB。先审查所有依赖，模块会继承脚本本身的工具权限。`--module-root` 和浏览器上传下载用的 `--browser-root` 分别授权。Harness 的 `run` 只允许内置模块。
+CLI 的 `--file` 支持 `.ts`、`.mts`、`.cts`、`.tsx` 和 `.jsx`。Rust 在执行前转换 TypeScript 和 JSX，支持枚举、命名空间与构造器参数属性，运行时不做类型检查。引用本地 JS、TS、JSX、TSX、JSON 文件时，用 `ch run --module-root ./scripts --file ./scripts/main.ts` 授权源码目录。入口和依赖都要在该目录内，内联脚本和标准输入从目录根部解析。导入时遵循与测试相同的路径映射和文件检查，合计最多 128 个模块，链接后的程序上限 128 KiB。先审查所有依赖，模块会继承脚本本身的工具权限。`--module-root` 和浏览器上传下载用的 `--browser-root` 分别授权。Harness 的 `run` 只允许内置模块。
 
 ## 浏览器脚本
 

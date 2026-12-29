@@ -37,7 +37,7 @@ pub(super) fn read(path: &Path) -> Result<String> {
     Ok(content)
 }
 
-const EXTENSIONS: [&str; 7] = ["ts", "js", "mts", "mjs", "cts", "cjs", "json"];
+const EXTENSIONS: [&str; 9] = ["ts", "js", "mts", "mjs", "cts", "cjs", "tsx", "jsx", "json"];
 const API: [&str; 14] = [
     "test",
     "mergeTests",
@@ -92,9 +92,11 @@ pub(super) fn exact(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
     );
     let path = local(root, dir, name)?;
     ensure!(
-        path.extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| EXTENSIONS.contains(&s)),
+        stylesheet(&path)
+            || path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| EXTENSIONS.contains(&s)),
         "expected a file extension on external module {name}"
     );
     existing(root, &path)?.with_context(|| format!("cannot resolve external module {name}"))
@@ -108,6 +110,9 @@ pub(super) fn resolve(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
 // Invalid paths and access errors must never be treated as a miss.
 pub(super) fn find(root: &Path, dir: &Path, name: &str) -> Result<Option<PathBuf>> {
     let path = local(root, dir, name)?;
+    if stylesheet(&path) {
+        return existing(root, &path);
+    }
     let mut candidates = vec![];
     if let Some(ext) = path
         .extension()
@@ -117,11 +122,16 @@ pub(super) fn find(root: &Path, dir: &Path, name: &str) -> Result<Option<PathBuf
         candidates.push(path.clone());
         if let Some(ts) = match ext {
             "js" => Some("ts"),
+            "jsx" => Some("tsx"),
             "mjs" => Some("mts"),
             "cjs" => Some("cts"),
             _ => None,
         } {
             candidates.push(path.with_extension(ts));
+            if ext == "js" {
+                candidates.push(path.with_extension("tsx"));
+                candidates.push(path.with_extension("jsx"));
+            }
         }
     } else {
         // Append rather than replace the last suffix of e.g. ./page.model.
@@ -518,7 +528,11 @@ impl Unit {
 
 // Keep one mapping per edit boundary. The interpreter counts UTF-16
 // columns, including the prefix of a call on the same line as an import.
-fn rewrite(source: &mut Source, mut edits: Vec<(Span, String)>) -> Result<String> {
+fn rewrite(
+    text: &str,
+    columns: &mut Vec<(u32, u32, u32)>,
+    mut edits: Vec<(Span, String)>,
+) -> Result<String> {
     // Insert scope and initializer prefixes before any import reference
     // replaced at the same position. Preserve the order of nested edits.
     edits.sort_by_key(|(span, _)| (span.start, span.end));
@@ -530,7 +544,7 @@ fn rewrite(source: &mut Source, mut edits: Vec<(Span, String)>) -> Result<String
             pos <= span.start as usize,
             "overlapping test module bindings"
         );
-        let before = &source.text[pos..span.start as usize];
+        let before = &text[pos..span.start as usize];
         body.push_str(before);
         if let Some((_, last)) = before.rsplit_once('\n') {
             line += before.matches('\n').count() as u32;
@@ -541,7 +555,7 @@ fn rewrite(source: &mut Source, mut edits: Vec<(Span, String)>) -> Result<String
             from += len;
             to += len;
         }
-        let old = span.source_text(&source.text);
+        let old = span.source_text(text);
         if let Some((_, last)) = old.rsplit_once('\n') {
             let count = old.matches('\n').count();
             body.extend(std::iter::repeat_n('\n', count));
@@ -554,10 +568,10 @@ fn rewrite(source: &mut Source, mut edits: Vec<(Span, String)>) -> Result<String
         body.push_str(&replacement);
         ensure!(body.len() <= SOURCE_BYTES, "linked test exceeds 128 KiB");
         from += replacement.encode_utf16().count() as u32;
-        source.columns.push((line, from, to));
+        columns.push((line, from, to));
         pos = span.end as usize;
     }
-    body.push_str(&source.text[pos..]);
+    body.push_str(&text[pos..]);
     Ok(body)
 }
 
@@ -657,12 +671,115 @@ fn resources(
     Ok(())
 }
 
+// Retain sites in original byte coordinates. Patch generation operates
+// on the user's source and must never edit compiler-generated JavaScript.
+fn original_sites(
+    semantic: &oxc_semantic::Semantic<'_>,
+    steps: &mut Vec<(u32, u32)>,
+) -> Vec<Literal> {
+    let mut literals = Vec::new();
+    for node in semantic.nodes().iter() {
+        if let Some(literal) = Literal::from_node(node.kind()) {
+            literals.push(literal)
+        }
+        if let AstKind::CallExpression(call) = node.kind()
+            && call.callee.get_member_expr().is_some_and(|member| {
+                member.static_property_name().and_then(|s| s.as_str()) == Some("step")
+            })
+        {
+            steps.push((call.span.start, call.span.end));
+        }
+    }
+    literals
+}
+
+// Transform before linking. Imports introduced by the compiler (e.g. a
+// JSX runtime) go through the same resolver as explicit project imports.
+// The interpreter only receives source. No compiler plugin runs user code.
+fn compile(
+    resolver: &mut Modules<'_>,
+    path: &Path,
+    source: &mut Source,
+    kind: SourceType,
+    entry: bool,
+) -> Result<(String, Vec<Literal>)> {
+    let settings = match resolver {
+        Modules::Tests(project) | Modules::Script(Some(project)) => project.emit(path)?,
+        Modules::Script(None) => Default::default(),
+    };
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &source.text, kind)
+        .with_options(ParseOptions {
+            allow_return_outside_function: entry,
+            ..Default::default()
+        })
+        .parse();
+    if let Some(error) = parsed.diagnostics.errors().next() {
+        bail!("{error}")
+    }
+    let mut program = parsed.program;
+    let analysis = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .with_check_syntax_error(true)
+        .with_enum_eval(true)
+        .build(&program);
+    if let Some(error) = analysis.diagnostics.errors().next() {
+        bail!("{error}")
+    }
+    let literals = original_sites(&analysis.semantic, &mut source.steps);
+    let transformed = oxc_transformer::Transformer::new(&allocator, path, &settings.options())
+        .build_with_scoping(analysis.semantic.into_scoping(), &mut program);
+    if let Some(error) = transformed.diagnostics.errors().next() {
+        bail!("{error}")
+    }
+    let js = oxc_codegen::Codegen::new()
+        .with_options(oxc_codegen::CodegenOptions {
+            source_map_path: Some(path.to_owned()),
+            ..Default::default()
+        })
+        .build(&program);
+    ensure!(
+        js.code.len() <= SOURCE_BYTES,
+        "compiled test exceeds 128 KiB"
+    );
+    if let Some(map) = js.map {
+        source.mappings.extend(
+            map.get_tokens()
+                .filter(|t| t.get_source_id().is_some())
+                .map(|t| {
+                    (
+                        t.get_dst_line() + 1,
+                        t.get_dst_col() + 1,
+                        t.get_src_line() + 1,
+                        t.get_src_col() + 1,
+                    )
+                }),
+        );
+    }
+    Ok((js.code, literals))
+}
+
+fn stylesheet(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("css" | "less" | "scss")
+    )
+}
+
 fn parse(
     resolver: &mut Modules<'_>,
     path: &Path,
     paths: &mut Vec<PathBuf>,
     source: &mut Source,
 ) -> Result<Unit> {
+    if stylesheet(path) {
+        // Resolve and track the file but never evaluate its contents.
+        return Ok(Unit {
+            exports: BTreeMap::from([("default".into(), "__chData".into())]),
+            body: "const __chData={};".into(),
+            ..Unit::default()
+        });
+    }
     if path.extension().is_some_and(|s| s == "json") {
         // Never splice JSON as an expression. Besides source injection,
         // a JS literal would treat "__proto__" differently from JSON.
@@ -693,7 +810,16 @@ fn parse(
     };
     // A run entry is the body of an async function. Its imports are
     // hoisted like a module, but its return value belongs to the host.
-    let parsed = Parser::new(&arena, &source.text, kind)
+    let compiled = if kind.is_typescript() || kind.is_jsx() {
+        Some(compile(resolver, path, source, kind, entry)?)
+    } else {
+        None
+    };
+    let (text, kind, literals) = match compiled {
+        Some((ref code, literals)) => (code.as_str(), SourceType::mjs(), Some(literals)),
+        None => (source.text.as_str(), kind, None),
+    };
+    let parsed = Parser::new(&arena, text, kind)
         .with_options(ParseOptions {
             allow_return_outside_function: entry,
             ..Default::default()
@@ -715,11 +841,7 @@ fn parse(
     let semantic = result.semantic;
 
     let mut unit = Unit {
-        literals: semantic
-            .nodes()
-            .iter()
-            .filter_map(|node| Literal::from_node(node.kind()))
-            .collect(),
+        literals: literals.unwrap_or_else(|| original_sites(&semantic, &mut source.steps)),
         ..Unit::default()
     };
     let mut edits = vec![];
@@ -893,13 +1015,6 @@ fn parse(
                 }
             }
             AstKind::CallExpression(call) => {
-                // Mark expressions without rewriting an async callback.
-                // Its text can also be used for page-side evaluation.
-                if call.callee.get_member_expr().is_some_and(|member| {
-                    member.static_property_name().and_then(|s| s.as_str()) == Some("step")
-                }) {
-                    source.steps.push((call.span.start, call.span.end));
-                }
                 let Expression::Identifier(id) = call.callee.get_inner_expression() else {
                     continue;
                 };
@@ -983,7 +1098,7 @@ fn parse(
         edits.push((Span::new(start + 1, start + 1), open));
         edits.push((Span::new(end - 1, end - 1), close));
     }
-    unit.body = rewrite(source, edits)?;
+    unit.body = rewrite(text, &mut source.columns, edits)?;
     Ok(unit)
 }
 
@@ -1087,6 +1202,7 @@ fn link(mut resolver: Modules<'_>, path: &Path, mut entry: Option<String>) -> Re
             text,
             first: 0,
             columns: vec![],
+            mappings: vec![],
             steps: vec![],
         };
         units.push(
@@ -1098,7 +1214,7 @@ fn link(mut resolver: Modules<'_>, path: &Path, mut entry: Option<String>) -> Re
         if run && sources.is_empty() && source.columns.is_empty() {
             source.first = 1;
             return Ok(Program {
-                code: source.text.clone(),
+                code: units.pop().unwrap().body,
                 sources: Arc::from([source]),
                 literals: vec![],
             });
@@ -1152,7 +1268,7 @@ fn link(mut resolver: Modules<'_>, path: &Path, mut entry: Option<String>) -> Re
             )?;
             if unit.common.active() {
                 writeln!(&mut code, "__chCommon{i}.exports}}")?;
-            } else if paths[i].extension().is_some_and(|s| s == "json") {
+            } else if stylesheet(&paths[i]) || paths[i].extension().is_some_and(|s| s == "json") {
                 writeln!(&mut code, "__chModule{i}.default}}")?;
             } else {
                 writeln!(&mut code, "__chModule{i}}}")?;

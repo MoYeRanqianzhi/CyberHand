@@ -485,7 +485,7 @@ test('module',async({fruit})=>{
     write("aliases/tsconfig.json", """{"extends":"./config/base","references":[{"path":"./extra"}]}""")
     write("aliases/extra/tsconfig.json", '{"compilerOptions":{"baseUrl":"./src"}}')
     write("aliases/extra/src/shapes/index.ts", "export const circle=3")
-    write("aliases/shared/item.ts", "export default 1")
+    write("aliases/shared/item.ts", "enum Kind { Item=1 }; class Item { constructor(public id: Kind) {} }; export default new Item(Kind.Item).id")
     write("aliases/exact.ts", "export default 2")
     write("aliases/ts/paths.spec.ts", """import item from '@lib/pages/item.js'
 import exact from '@lib/pages/exact'

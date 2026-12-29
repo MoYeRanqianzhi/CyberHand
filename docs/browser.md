@@ -1005,7 +1005,7 @@ ch merge-reports --reporter=html,json,junit blob-report
 
 自动收集用例时，默认读取各级 `.gitignore`。显式设置 `testDir` 后默认不应用忽略规则。可在全局配置或各项目中设置 `respectGitIgnore` 切换。
 
-默认收集 `*.spec.js`、`*.test.ts` 等 JS、TS 文件，也识别 `.mjs`、`.cjs`、`.mts` 和 `.cts`。可用 `文件名:行号`、`--grep-invert`、`--test-list` 和 `--project` 筛选。用 `--fully-parallel` 拆开独立用例，`--repeat-each 2` 重复运行，`--shard 1/3` 选择第一片。显式串行组保持顺序，失败时在新 Worker 中从组首重试。普通用例失败时只重试该用例。每个 Worker 拥有独立解释器和浏览器控制者。
+默认收集 `*.spec.js`、`*.test.ts` 等 JS、TS 文件，也识别 `.mjs`、`.cjs`、`.mts`、`.cts`、`.jsx` 和 `.tsx`。可用 `文件名:行号`、`--grep-invert`、`--test-list` 和 `--project` 筛选。用 `--fully-parallel` 拆开独立用例，`--repeat-each 2` 重复运行，`--shard 1/3` 选择第一片。显式串行组保持顺序，失败时在新 Worker 中从组首重试。普通用例失败时只重试该用例。每个 Worker 拥有独立解释器和浏览器控制者。设置了项目级并发上限时，`testInfo.project.workers` 返回换算后的整数。全局并发上限仍生效。用 `test.skip("等待环境就绪")` 可以直接记录跳过原因，`test.fixme`、`test.fail` 和 `test.slow` 也支持单独传入说明。
 
 可用 `-c` 指定目录或配置文件。自动查找时优先使用 `cyberhand.config.*`，其次使用 `playwright.config.*`，支持 JS、TS、JSON 和 JSONC。为不同引擎配置[命名预设](#复用设置和初始登录态)后，可以使用下面的配置。
 
@@ -1090,7 +1090,7 @@ export default async function setup(config) {
 }
 ```
 
-配置目录也是文件操作的授权范围，请只运行可信的项目。脚本可访问网络并操作浏览器。收集时禁止外部操作。内置解释器支持可擦除类型的 TypeScript，识别 `@playwright/test`、`playwright/test`、`playwright` 和 `cyberhand/test` 的内置导入，不提供 Node.js 环境或任意 npm 包。自定义浏览器路径放在宿主预设中。
+配置目录也是文件操作的授权范围，请只运行可信的项目。脚本可访问网络并操作浏览器。收集时禁止外部操作。内置编译器将 TypeScript 转为 JavaScript，支持构造器参数属性、枚举和命名空间，运行时不检查类型。解释器识别 `@playwright/test`、`playwright/test`、`playwright` 和 `cyberhand/test` 的内置导入，不提供 Node.js 环境或任意 npm 包。自定义浏览器路径放在宿主预设中。
 
 可以在配置、用例和夹具中用静态 `import`、`export` 复用项目文件。例如在 `fixtures.ts` 中导出 `export const test = base.extend(...)`，在 `tests/form.spec.ts` 中用 `import { test } from '../fixtures'`。支持默认导出、别名、命名空间和重导出，也能从 `./fixtures.js` 解析到 `fixtures.ts`。同一解释器内多次导入只执行一次，重试会重新初始化。路径必须留在配置目录内，不得经过链接、包目录或仓库内部目录。每个入口的模块图最多 128 个文件，源码合计和连接后的程序各限 128 KiB。
 
@@ -1099,6 +1099,10 @@ export default async function setup(config) {
 动态导入 `await import('./helpers')` 在首次调用时执行模块，并发导入共享完成结果。模块名必须是字符串字面量。运行器在收集时解析这些依赖，因此能跟踪改动，缺失或越界的文件也会在收集时报告。
 
 CommonJS 项目可使用 `const {test, expect} = require('@playwright/test')`、`exports.name` 和 `module.exports`。支持 `__filename`、`__dirname`、项目 JSON、同步 ES 模块和循环引用。`require()` 只接受字面量模块名，首次调用时执行模块。要加载自身或静态依赖中含顶层 `await` 的模块，请使用 `await import()`。内置接口不提供 Node.js 的文件、网络和进程模块。
+
+页面对象里常用的 `constructor(private readonly page: Page) {}` 会保存传入的页面。默认和 `target: "ES2022"` 及更新目标一样，实例字段在构造器正文前初始化。此时请在构造器里用 `this.page` 初始化定位器。旧项目可在 `compilerOptions` 里设置 `useDefineForClassFields: false`，或使用较早的 `target`，让参数属性先赋值。`target` 在这里仅影响字段语义。
+
+`.tsx` 和 `.jsx` 也可作为用例或辅助模块。经典 JSX 支持项目内定义的 `jsxFactory` 和 `jsxFragmentFactory`，默认使用 `React.createElement` 和 `React.Fragment`。自动模式 `react-jsx` 和 `react-jsxdev` 所用运行库须能从项目内解析，可通过 `jsxImportSource` 配合路径别名指定。导入的 `.css`、`.less`、`.scss` 文件必须存在，按空模块加载，不会向页面注入样式。
 
 路径别名从每个模块最近的 `tsconfig.json` 或 `jsconfig.json` 读取，到项目根目录为止。支持 `compilerOptions.paths`、`baseUrl`、`allowJs`、项目内的 `extends` 和 `references`。比如 `{"compilerOptions":{"paths":{"@pages/*":["./tests/pages/*"]}}}` 可以让 TypeScript 用例导入 `@pages/cart`。JavaScript 文件需要 `allowJs: true`，`jsconfig.json` 默认开启。测试配置的 `tsconfig` 选项统一指定用例和全局钩子的映射。命令行 `--tsconfig 文件` 优先，还用于加载测试配置本身。
 

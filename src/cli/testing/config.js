@@ -14,7 +14,7 @@ function __chFullConfig(config){
         c.grepInvert=pattern(c.grepInvert??null)
     }
     for(const p of config.projects){
-        p.testMatch=pattern(p.testMatch??/\.(test|spec)\.[cm]?[jt]s$/i)
+        p.testMatch=pattern(p.testMatch??/\.(test|spec)\.(?:[cm]?[jt]s|[jt]sx)$/i)
         p.testIgnore=pattern(p.testIgnore??[])
     }
     return config
