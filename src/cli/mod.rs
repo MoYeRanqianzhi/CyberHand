@@ -12,6 +12,7 @@ use cyberhand_computer_use::{
     screenshot::Screenshot,
 };
 mod agent_input;
+mod browser_server;
 mod mcp;
 pub(crate) mod resident;
 mod run;
@@ -59,6 +60,10 @@ enum Cli {
     ShowTrace(trace::Show),
     /// Show a test report directory, HTML file or ZIP on loopback.
     ShowReport(show_report::Args),
+    /// Serve Playwright clients on loopback with one process per connection.
+    RunServer(browser_server::Run),
+    /// Launch one browser and serve private Playwright contexts on loopback.
+    LaunchServer(browser_server::Launch),
     /// Operate a named browser, isolated context or approved extension tab.
     #[command(after_help = crate::browser::command::HELP)]
     Browser(crate::browser::command::Args),
@@ -373,6 +378,8 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             *out = args.execute(home).await?;
             Ok(())
         }
+        Cli::RunServer(args) => Box::pin(args.execute(home)).await,
+        Cli::LaunchServer(args) => Box::pin(args.execute(home)).await,
         Cli::Browser(args) => {
             *out = json!({});
             *out = args.execute(home).await?;
@@ -573,8 +580,11 @@ pub fn run_cli() {
     }
     let mut out = json!({"cursor":false});
     let mut runtime = None;
-    // MCP owns the interrupt while draining its active sessions.
-    let protocol = matches!(entry.as_deref(), Some("mcp" | "run-test-mcp-server"));
+    // Foreground protocol servers own the interrupt while draining sessions.
+    let protocol = matches!(
+        entry.as_deref(),
+        Some("mcp" | "run-test-mcp-server" | "run-server" | "launch-server")
+    );
     let parsed = if entry.as_deref() == Some("mcp") {
         Cli::try_parse_from(crate::browser::mcp::environment::arguments())
     } else {
@@ -600,7 +610,7 @@ pub fn run_cli() {
         }
         Err(e) => Err(anyhow::anyhow!(e.to_string())),
     };
-    // Stdio is a protocol stream throughout the MCP process lifetime.
+    // Stdio is a protocol stream throughout a server's lifetime.
     // In particular, do not emit a CLI receipt at EOF or on interruption.
     if protocol {
         if let Err(error) = result {

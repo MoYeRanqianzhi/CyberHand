@@ -101,7 +101,10 @@ pub use proxy::Proxy;
 pub use realm::Frame;
 pub use request::{ApiRequestContext, ApiResponse, PreparedFetch};
 use serde_json::{Value, json};
-pub use server::{BrowserServer, RecorderMode, RecorderOptions, ServerOptions};
+pub use server::{
+    BrowserServer, PlaywrightServer, PlaywrightServerOptions, RecorderMode, RecorderOptions,
+    ServerOptions,
+};
 pub use session::{CdpEvent, CdpSession, ChromiumTrace, ChromiumTracingOptions};
 pub use settings::{
     OriginEntry, OriginFile, OriginStorage, StorageOptions, StorageState, WebStorage,

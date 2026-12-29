@@ -1,6 +1,7 @@
 //! Both transports carry the same bounded channel messages. The pipe
 //! parser keeps partial frames across select! cancellation, so a browser
 //! event arriving between two reads cannot corrupt a client request.
+pub(super) mod demand;
 use super::{Browser, ServerOptions, channel::Channel};
 use crate::browser::wire::Transport;
 use anyhow::{Context, Result, ensure};
@@ -109,6 +110,14 @@ enum Incoming {
 
 impl Socket {
     pub async fn open(o: &ServerOptions, shared: bool) -> Result<(Self, String)> {
+        Self::open_path(o, shared, false).await
+    }
+
+    async fn open_path(
+        o: &ServerOptions,
+        shared: bool,
+        allow_root: bool,
+    ) -> Result<(Self, String)> {
         if shared && o.host.is_none() && o.port.is_none() && o.ws_path.is_none() {
             #[cfg(windows)]
             {
@@ -149,6 +158,7 @@ impl Socket {
         );
         let path = match &o.ws_path {
             None => format!("/{}", Uuid::new_v4()),
+            Some(path) if allow_root && path == "/" => path.clone(),
             Some(path) => {
                 let s = path.strip_prefix('/').unwrap_or(path);
                 ensure!(
@@ -254,33 +264,65 @@ async fn upgrade(
     path: String,
     engine: &'static str,
 ) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>> {
-    // A loopback address alone does not exclude a web page
-    // connecting via WebSocket. Require the exact authority,
-    // endpoint and engine, and reject browser-originated handshakes.
+    let (socket, ()) = handshake(stream, &authority, &[], |req| {
+        ensure!(
+            req.uri().path_and_query().map(|s| s.as_str()) == Some(&path)
+                && req
+                    .headers()
+                    .get("x-playwright-browser")
+                    .is_none_or(|v| v == engine),
+            "unexpected browser endpoint"
+        );
+        Ok(())
+    })
+    .await?;
+    Ok(socket)
+}
+
+// A loopback address alone does not exclude a web page connecting via
+// WebSocket. Check authority and origin before reading any launch options.
+// Fixed endpoints continue to require the entire path including the query.
+async fn handshake<T>(
+    stream: TcpStream,
+    authority: &str,
+    allowed: &[String],
+    parse: impl FnOnce(&Request) -> Result<T> + Unpin,
+) -> Result<(tokio_tungstenite::WebSocketStream<TcpStream>, T)> {
+    let mut selected = None;
     #[allow(clippy::result_large_err)]
-    let accept = move |req: &Request, res: Response| {
+    let accept = |req: &Request, res: Response| {
         let headers = req.headers();
-        if req.uri().path_and_query().map(|s| s.as_str()) != Some(&path)
-            || headers.get("host").and_then(|v| v.to_str().ok()) != Some(&authority)
-            || headers.contains_key("origin")
-            || headers
-                .get("x-playwright-browser")
-                .is_some_and(|v| v != engine)
+        let host = headers.get("host").and_then(|v| v.to_str().ok());
+        let valid = host.is_some_and(|value| {
+            if allowed.is_empty() {
+                value == authority
+            } else {
+                allowed
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(value) || h == "*")
+            }
+        });
+        if valid
+            && !headers.contains_key("origin")
+            && headers.get_all("host").iter().count() == 1
+            && let Ok(options) = parse(req)
         {
-            let mut denied = ErrorResponse::new(None);
-            *denied.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
-            return Err(denied);
+            selected = Some(options);
+            return Ok(res);
         }
-        Ok(res)
+        let mut denied = ErrorResponse::new(None);
+        *denied.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+        Err(denied)
     };
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME));
-    Ok(timeout(
+    let socket = timeout(
         HANDSHAKE,
         accept_hdr_async_with_config(stream, accept, Some(config)),
     )
-    .await??)
+    .await??;
+    Ok((socket, selected.context("missing browser handshake")?))
 }
 
 impl Incoming {

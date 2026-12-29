@@ -637,6 +637,19 @@ ch browser -s lab server-close
 
 每条连接只能看到自己新建的上下文。断线会关闭这些上下文，其他连接可以继续工作。连接期间不计入会话空闲时间。`server-kill` 只适用于独立启动的服务器。
 
+如果要由外部程序管理服务器的生命周期，可以直接启动前台进程。保持标准输入打开，关闭标准输入或按 Ctrl+C 会停止监听并回收浏览器。标准输出只写一行连接信息。
+
+```sh
+ch run-server --port=0 --max-clients=4
+ch launch-server --browser=chromium --config=browser.json
+```
+
+- `run-server` 启动后输出 `Listening on ws://...`。每个连接使用独立进程和临时资料，断开后关闭。默认按客户端选择 Chromium、Firefox 或 WebKit。用 `--browser` 或 `--config` 限定一个引擎，配置文件用本机浏览器配置格式。可用 `--host`、`--port`、`--path`、`--allowed-hosts`、`--max-clients` 和 `--artifacts-dir`。默认最多 16 条并发连接，超出时在系统监听队列中等待。
+- `launch-server` 先启动一个浏览器，直接输出 WebSocket 地址。连接共享进程，各自创建私有上下文。配置文件也接受平铺的启动参数和 `host`、`port`、`wsPath`。
+- 两者都只监听回环地址，默认使用随机路径。自定义路径后同机知道地址的程序就能连接。`run-server` 从请求头或查询参数 `browser` 和 `launch-options` 读取引擎和启动设置，只接受通道、无头模式、较短的启动超时、操作延迟和宿主未指定的代理。客户端不能选择服务端可执行文件、参数、环境、资料或产物目录。
+
+Rust 宿主可用 `PlaywrightServer::listen(PlaywrightServerOptions::default())` 按需启动进程，或用 `BrowserServer::launch` 预先启动一个进程。用 `ws_endpoint()` 取得地址并在结束时等待 `close()`。
+
 已有会话可以用 `ch browser bind "审阅页面"` 共享当前资料和已经打开的上下文。默认使用本地管道，指定 `--port=0` 时使用随机回环端口。绑定后创建的上下文保持私有，关闭已共享的上下文后复用同名也不会自动共享。用 `--isolated` 仅允许客户端创建独立上下文。`ch browser unbind` 断开访客并保留原浏览器。审阅窗口接管输入时也会断开访客。
 
 同一 CLI 控制者可以用 `ch browser -s guest attach "审阅页面"` 按绑定名接入。未指定会话时，绑定名也用作新会话名。`list` 只显示自己的绑定名，不显示接入地址。同名绑定需要显式传入端点。脚本和其他控制者不能通过绑定名接入。

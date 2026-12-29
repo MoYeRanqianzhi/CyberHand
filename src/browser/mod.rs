@@ -30,6 +30,7 @@ mod profile;
 mod request;
 mod review;
 mod server;
+pub(crate) use server::server_template;
 mod session;
 mod transport;
 

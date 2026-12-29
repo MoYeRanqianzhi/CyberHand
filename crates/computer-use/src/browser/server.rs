@@ -31,6 +31,7 @@ mod tests;
 mod transport;
 mod upload;
 pub(super) use transport::Pipe;
+pub use transport::demand::{PlaywrightServer, PlaywrightServerOptions};
 
 use super::{Browser, Launch};
 use anyhow::{Context, Result, ensure};
@@ -75,6 +76,10 @@ impl BrowserServer {
     }
     pub fn ws_endpoint(&self) -> &str {
         &self.endpoint
+    }
+    /// Apply the same action delay to every guest of this process.
+    pub fn set_slow_mo(&self, delay: Duration) {
+        self.browser.set_slow_mo(delay);
     }
     pub fn process_id(&self) -> Option<u32> {
         self.browser.process_id()
@@ -207,18 +212,7 @@ impl Browser {
             "expected server metadata object up to 64 KiB"
         );
         let (socket, endpoint) = transport::Socket::open(&options, shared).await?;
-        let mut template = self.view();
-        template.inspectors.clear();
-        template.guest = true;
-        if shared {
-            if let Ok(id) = self.context_id(None) {
-                template.contexts.insert(String::new(), id);
-            }
-        } else {
-            template.selected.clear();
-            template.contexts.clear();
-            template.download_dirs.clear();
-        }
+        let template = self.guest_view(shared);
         let (stop, shutdown) = watch::channel(());
         let (published, visible) = watch::channel(template.contexts.values().cloned().collect());
         let activity = Activity(Arc::new(Mutex::new((0, Instant::now()))));
@@ -243,6 +237,23 @@ impl Browser {
                 .context("browser listener stopped unexpectedly")??;
         }
         Ok(())
+    }
+    // A connection can select only its own contexts plus those explicitly
+    // published by the owner. Never copy a local inspector into a guest.
+    fn guest_view(&self, shared: bool) -> Self {
+        let mut template = self.view();
+        template.inspectors.clear();
+        template.guest = true;
+        if shared {
+            if let Ok(id) = self.context_id(None) {
+                template.contexts.insert(String::new(), id);
+            }
+        } else {
+            template.selected.clear();
+            template.contexts.clear();
+            template.download_dirs.clear();
+        }
+        template
     }
     fn peer(&self) -> Self {
         let mut view = self.view();

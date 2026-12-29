@@ -8,6 +8,43 @@ use cyberhand_computer_use::browser::ServerOptions;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+// The process owner can configure a foreground server directly. Keep
+// configuration parsing identical to a local launch and never feed the
+// resulting paths back into the channel's handshake or discovery line.
+pub(crate) fn server_template(
+    home: &std::path::Path,
+    browser: Option<String>,
+    config: Option<String>,
+) -> Result<(super::Launch, ServerOptions, std::time::Duration)> {
+    let settings = config
+        .as_deref()
+        .map(super::command::configuration)
+        .transpose()?
+        .unwrap_or_else(|| json!({}));
+    let mut endpoint = json!({});
+    for key in ["host", "port", "wsPath", "workspaceDir", "metadata"] {
+        if let Some(value) = settings.get(key) {
+            endpoint[key] = value.clone();
+        }
+    }
+    let mut p = json!({"action":"launch-server","configuration": settings,"isolated":true});
+    if let Some(browser) = browser {
+        p["browser"] = json!(browser);
+    }
+    let profile = Profile::parse(
+        home,
+        &super::Controller::cli(None)?,
+        "server",
+        &p,
+        Access::Direct,
+    )?;
+    Ok((
+        profile.launch,
+        serde_json::from_value(endpoint)?,
+        profile.slow_mo,
+    ))
+}
+
 pub(super) struct Binding {
     // Only an explicitly configured MCP host registers with other
     // local clients. The record expires together with the listener.

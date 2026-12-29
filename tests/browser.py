@@ -6431,6 +6431,38 @@ def check_channel_assertions(peer):
     assert receipt["invalid"] and receipt["aborted"]==["AbortError", True],receipt
 
 
+def check_foreground_servers(executable,root,origin,engine):
+    """Both foreground endpoints must also work from a standalone executable."""
+    env=dict(os.environ, CYBERHAND_HOME=str(root/"home"), PATH="")
+    for mode,extra in [("run-server",["--max-clients=2"]),("launch-server",["--browser="+engine])]:
+        with subprocess.Popen([executable,mode,"--config=browser.json",*extra], env=env,cwd=root,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as svc:
+            try:
+                line=svc.stdout.readline()
+                assert line.startswith(("Listening on ws://" if mode=="run-server" else "ws://")), line
+                script="""
+                    const engine = require(process.env.CH_TEST_PLAYWRIGHT_CORE)[process.argv[3]]
+                    const assert = require('assert').strict
+                    ;(async () => {
+                      const [a,b] = await Promise.all([1,2].map(() => engine.connect(process.argv[1], {
+                        timeout:15000,launchOptions:{headless:true,executablePath:'client-path-must-not-launch'}
+                      })))
+                      try {
+                        const p = await a.newPage()
+                        await p.goto(process.argv[2],{timeout:5000})
+                        assert.equal(await p.title(),'Local only')
+                        assert.equal(b.contexts().length,0)
+                        await a.close()
+                        assert.equal(await (await b.newPage()).evaluate(()=>6*7),42)
+                      } finally {await Promise.all([a.close(),b.close()])}
+                    })().catch(e => { console.error(e); process.exitCode=1 })
+                """
+                subprocess.run(["node","-e",script,line.split()[-1],origin+"/first",engine],check=True,timeout=45)
+            finally:
+                svc.stdin.close()
+                assert svc.wait(timeout=20)==0
+                assert not svc.stdout.read()
+
+
 def check_forwarding(cli, catalog, origin, local):
     """The reserved hostname only reaches this test site via the connecting client."""
     import uuid
@@ -6863,6 +6895,8 @@ def check(folder, binary, server, engine=None):
 
     try:
         check_clients(cli,root,origin,config)
+        if os.environ.get("CH_TEST_PLAYWRIGHT_CORE") and not engine:
+            check_foreground_servers(executable,root,origin,"chromium")
         if engine:
             if engine=="firefox":
                 # Juggler persists both preferences in this profile.
