@@ -863,7 +863,7 @@ impl Page<'_> {
             "go-back" | "go-forward" | "reload" => {
                 validate_load_state(until)?;
                 let (previous, before) =
-                    self.attached(|t| (t.loader.clone(), t.history_position))?;
+                    self.attached(|t| (t.loader.clone(), t.load.history_position))?;
                 if action == "reload" {
                     self.call("Page.reload", json!({"ignoreCache":p["ignoreCache"]==true}))
                         .await?;
@@ -897,7 +897,7 @@ impl Page<'_> {
                 self.browser
                     .wire
                     .wait(|s| match s.find(&self.session) {
-                        Some(t) if t.history_position == before && t.dialog.is_none() => None,
+                        Some(t) if t.load.history_position == before && t.dialog.is_none() => None,
                         Some(_) => Some(Ok(())),
                         None => Some(Err(anyhow::anyhow!("page closed during navigation"))),
                     })
@@ -1373,7 +1373,7 @@ impl Page<'_> {
             .with_context(|| format!("waiting for {state} timed out"))?
     }
 
-    async fn wait_ready(&self, state: &str) -> Result<()> {
+    pub(super) async fn wait_ready(&self, state: &str) -> Result<()> {
         validate_load_state(state)?;
         if state == "networkidle" {
             return self.wait_network_idle(None).await;

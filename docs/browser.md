@@ -1191,6 +1191,8 @@ if (!page.isClosed()) await page.bringToFront()
 
 导航和加载等待优先使用本次调用的 `timeout`，然后依次查找页面的导航超时、页面的普通超时、上下文的导航超时和上下文的普通超时。`timeout: 0` 可取消本次操作的时限。停止脚本、取消信号和页面关闭仍然有效。跨框架操作共用一次超时，查找 iframe 也计入其中。
 
+`goto()` 只改变网址片段时也会等到目标框架更新地址，并返回 `null`。本地开发地址如 `127.0.0.1:8000` 可省略 `http://`。页面已通过 `setExtraHTTPHeaders()` 设置 `Referer` 时，单次导航不能指定另一个值。
+
 用定位器执行 `click()` 或 `press()` 时，如果操作触发了当前标签页的顶层导航，默认等到浏览器提交新文档或结束这次导航。此时图片等资源可能还在加载。要等待应用就绪，可继续等待目标元素或 `page.waitForLoadState()`。需要自己管理跳转时可传 `{noWaitAfter: true}`，命令行用 `--no-wait-after`。通过坐标点击或直接使用 `page.keyboard` 不会触发这一等待。
 
 导航等待中的函数接收 `URL`，例如 `await page.waitForURL(url => url.pathname === "/done")`。等待请求和响应时，函数接收对应的 `Request` 和 `Response`。先开始等待再触发导航，避免错过立即完成的请求。

@@ -28,6 +28,9 @@ pub(super) type Effect = (String, &'static str, Value);
 #[derive(Clone, Copy)]
 pub(super) struct Load {
     pub generation: u64,
+    // History entries can change without a new document. Each frame
+    // keeps its own position, even if two entries have identical URLs.
+    pub history_position: u64,
     pub opened: tokio::time::Instant,
     pub ready: bool,
     pub loaded: bool,
@@ -37,6 +40,7 @@ impl Default for Load {
     fn default() -> Self {
         Self {
             generation: 0,
+            history_position: 0,
             opened: tokio::time::Instant::now(),
             ready: false,
             loaded: false,
@@ -65,6 +69,7 @@ impl Target {
 
     pub fn begin_document(&mut self, id: &str, generation: u64) {
         let state = Load {
+            history_position: self.load_state(id).map_or(0, |s| s.history_position),
             generation,
             ..Load::default()
         };
@@ -88,7 +93,6 @@ pub(super) struct Target {
     pub loader: Option<String>,
     pub load: Load,
     child_loads: HashMap<String, Load>,
-    pub history_position: u64,
     // Browser attachment may precede the popup's first real document.
     // Page and popup listeners share one delivery point per target.
     pub announced: bool,
@@ -322,7 +326,6 @@ impl State {
                         ..Load::default()
                     },
                     child_loads: HashMap::new(),
-                    history_position: 0,
                     worlds: HashMap::new(),
                     record_worlds: Default::default(),
                     utility_worlds: Default::default(),
@@ -654,9 +657,15 @@ impl State {
                         effects.push(effect);
                         return effects;
                     }
-                    "Page.navigatedWithinDocument" if p["frameId"] == t.native => {
-                        t.history_position = self.sequence;
-                        t.info.url = field(p, "url")
+                    "Page.navigatedWithinDocument" => {
+                        if p["frameId"] == t.native {
+                            t.load.history_position = self.sequence;
+                            t.info.url = field(p, "url")
+                        } else if let Some(id) = p["frameId"].as_str()
+                            && let Some(load) = t.child_loads.get_mut(id)
+                        {
+                            load.history_position = self.sequence;
+                        }
                     }
                     "Page.javascriptDialogOpening" => {
                         let mut data = p.clone();
@@ -678,7 +687,16 @@ impl State {
                         chooser["chooserId"] = json!(self.sequence);
                         t.chooser = Some(chooser)
                     }
-                    "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
+                    "Page.frameNavigated"
+                        if p["frame"]["id"] != t.native && p["frame"]["parentId"].is_string() =>
+                    {
+                        if let Some(id) = p["frame"]["id"].as_str()
+                            && let Some(load) = t.child_loads.get_mut(id)
+                        {
+                            load.history_position = self.sequence;
+                        }
+                    }
+                    "Page.frameNavigated" => {
                         let frame = &p["frame"];
                         new_page_document = t.info.kind == "page"
                             && (frame["loaderId"].is_null()
@@ -714,7 +732,7 @@ impl State {
                                 ));
                             }
                         }
-                        t.history_position = self.sequence;
+                        t.load.history_position = self.sequence;
                         t.chooser = None;
                     }
                     // For a fast first navigation Page.enable can race
@@ -730,9 +748,9 @@ impl State {
                         t.cache = Default::default();
                         t.load = Load {
                             generation: self.sequence,
+                            history_position: self.sequence,
                             ..Load::default()
                         };
-                        t.history_position = self.sequence;
                         t.chooser = None;
                     }
                     // A newly attached Chromium tab can replay subframe

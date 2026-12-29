@@ -131,7 +131,21 @@ pub const PLAYWRIGHT_VERSION: &str = "1.67.0";
 // explicitly authorized local launch may navigate there. Apply the same
 // scheme check before forwarding a URL over a Playwright connection.
 fn navigation_url(url: &str, allow_files: bool) -> Result<Url> {
-    let parsed = Url::parse(url).context("expected an absolute URL")?;
+    // Local development addresses commonly omit the HTTP scheme.
+    // Match a whole host, so a hostname prefix cannot change policy.
+    let parsed = if matches!(
+        url.split([':', '/', '?', '#']).next(),
+        Some("localhost" | "127.0.0.1")
+    ) {
+        let parsed = Url::parse(&format!("http://{url}"))?;
+        ensure!(
+            matches!(parsed.host_str(), Some("localhost" | "127.0.0.1")),
+            "expected a local address"
+        );
+        parsed
+    } else {
+        Url::parse(url).context("expected an absolute URL")?
+    };
     if parsed.scheme() == "file" {
         ensure!(
             allow_files,
@@ -150,7 +164,10 @@ fn navigation_url(url: &str, allow_files: bool) -> Result<Url> {
         );
     } else {
         ensure!(
-            matches!(parsed.scheme(), "http" | "https" | "data") || url == "about:blank",
+            matches!(parsed.scheme(), "http" | "https" | "data")
+                || parsed.scheme() == "about"
+                    && parsed.path() == "blank"
+                    && parsed.host().is_none(),
             "unsupported navigation scheme"
         );
     }
@@ -1159,8 +1176,27 @@ impl Page<'_> {
                 "navigation failed: net::ERR_BLOCKED_BY_CLIENT"
             );
         }
-        let mut params = json!({"url":url});
-        if let Some(value) = referer {
+        let mut params = json!({"url":parsed.as_str()});
+        let wire = &self.browser.wire;
+        let (before, previous, header) = wire
+            .state(|s| {
+                let t = s.find(&self.top)?;
+                let (loader, _) = s.frame_load(&self.top, self.frame.as_deref())?;
+                let header = t.settings.headers.as_object().and_then(|headers| {
+                    headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
+                        .and_then(|(_, value)| value.as_str())
+                        .map(str::to_owned)
+                });
+                Some((s.sequence, loader.map(str::to_owned), header))
+            })
+            .context("page or frame closed before navigation")?;
+        if let Some(value) = referer.or(header.as_deref()) {
+            ensure!(
+                header.as_deref().is_none_or(|current| current == value),
+                r#""referer" is already specified as extra HTTP header"#
+            );
             ensure!(
                 !value.contains(['\r', '\n', '\0']),
                 "invalid navigation referrer"
@@ -1172,7 +1208,6 @@ impl Page<'_> {
         }
         // A cross-site navigation may retire the current child session
         // before its reply. The tab owns the frame across renderer swaps.
-        let wire = &self.browser.wire;
         let mut result = tokio::select! {
             biased;
             _ = wire.detached(self.top.clone()) => bail!("page closed during navigation"),
@@ -1181,6 +1216,10 @@ impl Page<'_> {
         if let Some(error) = result["errorText"].as_str() {
             bail!("navigation failed: {error}");
         }
+        ensure!(
+            result["isDownload"] != true,
+            "navigation started a download"
+        );
         if let Some(mut loader) = result["loaderId"].as_str().map(str::to_owned) {
             let mut redirects = 0;
             self.browser
@@ -1207,6 +1246,8 @@ impl Page<'_> {
                             return Some(Err(anyhow::anyhow!(
                                 "navigation redirect failed: {}",
                                 params["errorText"]
+                                    .as_str()
+                                    .unwrap_or("no replacement document")
                             )));
                         };
                         redirects += 1;
@@ -1224,15 +1265,28 @@ impl Page<'_> {
                         return Some(Err(anyhow::anyhow!(
                             "navigation failed: {}",
                             event["params"]["errorText"]
+                                .as_str()
+                                .unwrap_or("document cancelled")
                         )));
                     }
                     let frame = result["frameId"].as_str().unwrap_or(&t.native);
-                    let reached =
-                        s.frame_load(&self.top, Some(frame))
-                            .is_some_and(|(active, state)| {
-                                active == Some(loader) && state.reached(until)
-                            });
-                    (t.dialog.is_some() || reached).then_some(Ok(()))
+                    let Some((active, state)) = s.frame_load(&self.top, Some(frame)) else {
+                        return Some(Err(anyhow::anyhow!("frame detached during navigation")));
+                    };
+                    // The outgoing document remains active until a new
+                    // commit. An unrelated commit can arrive before the
+                    // command acknowledgement, or even reuse its URL.
+                    if state.generation > before
+                        && active.is_some()
+                        && active != Some(loader)
+                        && active != previous.as_deref()
+                    {
+                        return Some(Err(anyhow::anyhow!(
+                            "Navigation is interrupted by another navigation"
+                        )));
+                    }
+                    (t.dialog.is_some() || active == Some(loader) && state.reached(until))
+                        .then_some(Ok(()))
                 })
                 .await??;
             if redirects > 0 {
@@ -1241,6 +1295,27 @@ impl Page<'_> {
             if until == "networkidle" {
                 self.wait_network_idle(Some(&loader)).await?;
             }
+        } else {
+            // A fragment navigation has no new loader or response. Its
+            // acknowledgement can precede the event that updates the URL.
+            // Wait on this frame only, retaining earlier load milestones.
+            wire.wait(|s| {
+                let Some((active, load)) = s.frame_load(&self.top, self.frame.as_deref()) else {
+                    return Some(Err(anyhow::anyhow!(
+                        "page or frame closed during navigation"
+                    )));
+                };
+                if load.generation > before && active != previous.as_deref() {
+                    return Some(Err(anyhow::anyhow!(
+                        "Navigation is interrupted by another navigation"
+                    )));
+                }
+                (load.history_position > before
+                    || s.find(&self.top).is_some_and(|t| t.dialog.is_some()))
+                .then_some(Ok(()))
+            })
+            .await??;
+            self.wait_ready(until).await?;
         }
         Ok(result)
     }
