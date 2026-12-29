@@ -1,3 +1,62 @@
+// A timer and the signal belong to one wait, including time spent in an
+// asynchronous predicate. Once it settles, an outstanding journal read may
+// return, but cannot start another read or consume another matching event.
+async function __chEventWait(name,opts,ms,delay,run,cleanup){
+    const signal=opts.signal
+    __chCheckSignal(signal)
+    const end=ms?Date.now()+ms:Infinity
+    let active=true,abort,alarm,waiting
+    try{
+        const pending=[]
+        if(signal){
+            pending.push(new Promise((_,reject)=>{
+                abort=()=>{
+                    try{__chCheckSignal(signal)}catch(error){reject(error)}
+                }
+                signal.addEventListener("abort",abort)
+            }))
+        }
+        if(ms){
+            alarm=delay()
+            waiting=alarm.wait(ms)
+            pending.push(waiting.then(()=>{throw new errors.TimeoutError("Timed out waiting for "+name)}))
+        }
+        const result=run(()=>active,end)
+        return await (pending.length?Promise.race([result,...pending]):result)
+    }finally{
+        active=false
+        if(abort)signal.removeEventListener("abort",abort)
+        cleanup?.()
+        if(alarm){alarm.cancel();await waiting}
+    }
+}
+
+// Local subscriptions need no polling. Objects with a native event queue
+// supply a bounded read so other commands can deliver the awaited event.
+// Remove the exact listener even when the predicate fails or never resolves.
+function __chListen(owner,name,opts,ms,delay,pump){
+    const predicate=typeof opts==="function"?opts:opts.predicate
+    let receive
+    return __chEventWait(name,opts,ms,delay,async(active,end)=>{
+        let done=false
+        const ready=new Promise((yes,no)=>{
+            receive=async value=>{
+                if(!active() || done)return
+                try{
+                    if(!predicate || await predicate(value)){done=true;yes(value)}
+                }catch(error){done=true;no(error)}
+            }
+            owner.on(name,receive)
+        })
+        if(!pump)return ready
+        const read=async()=>{
+            while(active() && !done)await pump(Math.max(0,end-Date.now()),active)
+            return ready
+        }
+        return Promise.race([ready,read()])
+    },()=>{if(receive)owner.off(name,receive)})
+}
+
 // Each subscription owns a cursor. Explicit waits register before returning
 // their promise. The bounded wait yields to other queued host operations,
 // including the click or navigation that will produce the next event.
@@ -56,50 +115,30 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
     owner.waitForEvent=async(name,opts={})=>{
         const predicate=typeof opts==="function"?opts:opts.predicate
         const ms=opts.timeout??timeout()??30000
-        const end=ms===0?Infinity:Date.now()+ms
-        if(local(name)){
-            let accept
-            const ready=new Promise((yes,no)=>{
-                accept=async value=>{
-                    try{if(!predicate || await predicate(value))yes(value)}catch(error){no(error)}
-                }
-                owner.on(name,accept)
-            })
-            const alarm=delay()
-            const waiting=ms?alarm.wait(ms):null
-            try{
-                if(!ms)return await ready
-                return await Promise.race([ready,waiting.then(()=>{throw new Error("Timed out waiting for "+name)})])
-            }finally{
-                owner.off(name,accept)
-                alarm.cancel()
-                if(waiting)await waiting
+        if(local(name))return __chListen(owner,name,opts,ms,delay)
+        let dialog=false
+        return __chEventWait(name,opts,ms,delay,async(active,end)=>{
+            // Accepting an unload prompt may already have retired the tab.
+            if(!wide && name==="close" && owner.isClosed()){
+                if(!predicate || await predicate(owner))return owner
+                throw new Error("Page was closed")
             }
-        }
-        // Accepting a native unload prompt can already have retired
-        // the tab. A close waiter can observe that terminal transition
-        // without opening a cursor on a dead page or emitting it twice.
-        if(command && !wide && name==="close" && owner.isClosed()){
-            if(!predicate || await predicate(owner))return owner
-            throw new Error("Page was closed")
-        }
-        if(name==="dialog")waitingForDialog++
-        try{
+            if(name==="dialog"){dialog=true;waitingForDialog++}
             let after=await start(name)
-            for(;;){
+            while(active()){
                 const waitMs=Math.max(0,Math.min(200,end-Date.now()))
                 const batch=await command("events",{event:name,after,waitMs,contextWide:wide})
                 after=batch.cursor
                 for(const row of batch.events){
+                    if(!active())return
                     const value=await decode(row)
-                    if(!predicate || await predicate(value)){
-                        if(name==="dialog")value._observed=true
+                    if(active() && (!predicate || await predicate(value))){
+                        if(active() && dialog)value._observed=true
                         return value
                     }
                 }
-                if(!batch.more && Date.now()>=end)throw new Error("Timed out waiting for "+name)
             }
-        }finally{if(name==="dialog")waitingForDialog--}
+        },()=>{if(dialog)waitingForDialog--})
     }
     async function emit(name,value) {
         // A blocking prompt can be delivered by the in-flight operation
@@ -405,19 +444,27 @@ function __chChildEvents(owner,parent,aliases,belongs,convert=(_,v)=>v){
         const index=listeners.indexOf(entry)
         if(index>=0)listeners.splice(index,1)
     }
-    function add(name,fn,once){
-        const event=aliases[name]??name
+    function add(name,fn,once,first){
+        if(typeof fn!=="function")throw new TypeError("Expected an event listener")
+        const event=Object.hasOwn(aliases,name)?aliases[name]:name
         const item={name,event,fn,wrap:async value=>{
             if(!belongs(name,value))return
             if(once)remove(item)
             await fn(convert(name,value))
         }}
-        parent.on(event,item.wrap)
-        listeners.push(item)
+        // A nonmatching event from a sibling must not consume a once
+        // subscription. Apply ordering at both the parent and child.
+        if(first){parent.prependListener(event,item.wrap);listeners.unshift(item)}
+        else{parent.on(event,item.wrap);listeners.push(item)}
         return owner
     }
     owner.on=owner.addListener=(name,fn)=>add(name,fn,false)
     owner.once=(name,fn)=>add(name,fn,true)
+    owner.prependListener=(name,fn)=>add(name,fn,false,true)
+    owner.prependOnceListener=(name,fn)=>add(name,fn,true,true)
+    owner.listeners=name=>listeners.filter(item=>item.name===name).map(item=>item.fn)
+    owner.listenerCount=name=>owner.listeners(name).length
+    owner.eventNames=()=>Array.from(new Set(listeners.map(item=>item.name)))
     owner.off=owner.removeListener=(name,fn)=>{
         const item=listeners.slice().reverse().find(i=>i.fn===fn && i.name===name)
         if(item)remove(item)
@@ -429,7 +476,8 @@ function __chChildEvents(owner,parent,aliases,belongs,convert=(_,v)=>v){
     }
     owner.waitForEvent=async(name,options={})=>{
         const predicate=typeof options==="function"?options:options.predicate
-        const data=await parent.waitForEvent(aliases[name]??name,{timeout:options.timeout,
+        const event=Object.hasOwn(aliases,name)?aliases[name]:name
+        const data=await parent.waitForEvent(event,{timeout:options.timeout,signal:options.signal,
             predicate:async event=>belongs(name,event)&&(!predicate||await predicate(convert(name,event)))})
         return convert(name,data)
     }

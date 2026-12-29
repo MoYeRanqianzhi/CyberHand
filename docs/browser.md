@@ -741,7 +741,7 @@ try {
 
 这两个入口也可通过 Playwright 协议双向使用。CyberHand 服务端按连接过滤目标列表和发现事件，撤销或复用上下文会使旧调试会话失效。作为客户端时，CyberHand 通过已授权的页面核对 Chromium 上下文 ID。远端空上下文首次打开页面后才会出现在 CDP 发现结果中。页面会话可用 `Target.getTargetInfo` 查询自身，不能指定其他目标 ID。
 
-`client.on("event", fn)` 收到含 `method` 和 `params` 的完整通知，`close` 事件携带原会话。可用 `waitForEvent(name, {predicate, timeout})` 等待指定通知。`send(method, params, {timeout, signal})` 接受毫秒超时和 `AbortController` 的信号。取消只停止等待，已送达的浏览器操作仍可能生效。关闭页面、断开会话或结束脚本都会释放相应的调试资源。
+`client.on("event", fn)` 收到含 `method` 和 `params` 的完整通知，`close` 事件携带原会话。可用 `waitForEvent(name, {predicate, timeout, signal})` 等待指定通知。`send(method, params, {timeout, signal})` 接受毫秒超时和 `AbortController` 的信号。取消只停止等待，已送达的浏览器操作仍可能生效。关闭页面、断开会话或结束脚本都会释放相应的调试资源。
 
 脚本的页面会话可使用 Runtime、Debugger、Network、Fetch 等页面级命令。浏览器会话可查询版本和可见目标。宿主文件、任意目标附加和浏览器全局控制命令受限。每个浏览器最多 32 个独立会话，每个队列最多 512 条或 2 MiB，溢出会通知订阅者。可信的 Rust 宿主可直接调用 `Page::new_cdp_session` 或 `Browser::new_browser_cdp_session`，使用 `CdpSession::send`、`next_event` 和 `detach`。原生接口有完整协议权限，请勿将不可信参数直接传入。
 
@@ -1152,6 +1152,8 @@ page.once("dialog", dialog => dialog.dismiss())
 await page.close({runBeforeUnload:true})
 if (!page.isClosed()) await page.bringToFront()
 ```
+
+事件等待可传入 `{signal: controller.signal}`。调用 `controller.abort(reason)` 会结束这一次等待并移除对应的临时监听器，异常名为 `AbortError`，`cause` 保留原始原因。设 `timeout: 0` 可以关闭超时，仍可主动取消。页面、上下文、调试会话、Worker、WebSocket 和 WebMCP 都支持这一用法。用 `prependListener` 将监听器放在同名事件的队首，`prependOnceListener` 只响应本对象的第一次匹配事件。
 
 也可以先调用 `page.waitForEvent("dialog")`，在收到确认框后决定。拒绝时文档和已有句柄仍可用。接受后可通过 `page.waitForEvent("close")` 确认页面已关闭。`browser.newPage()` 创建的单页上下文在关闭时会直接释放整个上下文。
 

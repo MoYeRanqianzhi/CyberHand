@@ -1,7 +1,7 @@
 // An Electron launch owns a normal browser session for renderer pages.
 // Main-process handles use a different Rust store, even when both sides
 // happen to represent the same application data.
-async function __chElectron(browser,launch,options,attach,delay,errors) {
+async function __chElectron(browser,launch,options,attach,delay) {
     const {recordHar,recordVideo,...settings}=options
     const meta=await launch({...settings,browser:"chromium",electron:true,options:{recordVideo}},async()=>{
         if(app.listenerCount("window")||app.listenerCount("console")||app.listenerCount("close"))await refresh()
@@ -12,6 +12,7 @@ async function __chElectron(browser,launch,options,attach,delay,errors) {
     const app={
         context:()=>context,windows:()=>context.pages(),process:()=>process,isClosed:()=>closed,
         async firstWindow(opts={}){
+            __chCheckSignal(opts.signal)
             const first=context.pages()[0]
             return first??await app.waitForEvent("window",opts)
         },
@@ -63,29 +64,11 @@ async function __chElectron(browser,launch,options,attach,delay,errors) {
     }
     // Poll only for an explicit pending wait. The bounded native wait
     // yields the browser session so the next action can open a window.
-    app.waitForEvent=async(name,opts={})=>{
-        const predicate=typeof opts==="function"?opts:opts.predicate
-        const ms=opts.timeout??options.timeout??30000
-        const end=ms?Date.now()+ms:Infinity
-        let observed=false,result,issue
-        const receive=async value=>{
-            if(observed)return
-            try{
-                if(!predicate || await predicate(value)){observed=true;result=value}
-            }catch(error){issue=error;observed=true}
-        }
-        app.on(name,receive)
-        try{
-            while(!observed){
-                if(closed)throw Error("Electron application closed")
-                if(closing)await closing
-                else await refresh(Math.max(0,Math.min(125,end-Date.now())))
-                if(!observed && Date.now()>=end)throw new errors.TimeoutError("Timed out waiting for "+name)
-            }
-            if(issue)throw issue
-            return result
-        }finally{app.off(name,receive)}
-    }
+    app.waitForEvent=(name,opts={})=>__chListen(app,name,opts,opts.timeout??options.timeout??30000,delay,async remaining=>{
+        if(closed)throw Error("Electron application closed")
+        if(closing)await closing
+        else await refresh(Math.min(125,remaining))
+    })
     const handle=attach(app,async(action,params)=>{
         if(closed||closing)throw Error("Electron application closed")
         const value=await browser.action("electron-"+action,params)

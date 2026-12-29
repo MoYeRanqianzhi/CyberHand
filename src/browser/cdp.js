@@ -75,23 +75,11 @@ function __chCDP(send,timeout,delay,errors){
         const events=__chEmitter(api,null,null,false,timeout,delay)
         // A standalone wait has no accompanying user command to drain
         // the queue. Yield regularly so another promise can act or stop.
-        api.waitForEvent=async(name,opts={})=>{
-            const ms=opts.timeout??timeout()??30000
-            const end=ms===0?Infinity:Date.now()+ms
-            const test=typeof opts==="function"?opts:opts.predicate
-            let found=false,value
-            const inspect=async v=>{if(!found && (!test || await test(v))){found=true;value=v}}
-            api.on(name,inspect)
-            try{
-                while(!found){
-                    if(!clients.has(id))throw new Error(closed)
-                    if(Date.now()>=end)throw new errors.TimeoutError("Timed out waiting for "+name)
-                    if(dispatching)await delay(1)
-                    else await drain(Math.min(100,end-Date.now()))
-                }
-                return value
-            }finally{api.off(name,inspect)}
-        }
+        api.waitForEvent=(name,opts={})=>__chListen(api,name,opts,opts.timeout??timeout()??30000,delay,async remaining=>{
+            if(!clients.has(id))throw new Error(closed)
+            if(dispatching)await delay(1)
+            else await drain(Math.min(100,remaining))
+        })
         clients.set(id,{events,api})
         return api
     }

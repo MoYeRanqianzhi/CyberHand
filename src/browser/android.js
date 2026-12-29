@@ -99,6 +99,7 @@ function __chAndroid(host,delay,errors,session){
             setDefaultTimeout(ms){timeout=duration(ms)},
             webViews:()=>Array.from(views.values(),v=>v.api),
             async webView({pkg,socketName},opts={}){
+                __chCheckSignal(opts.signal)
                 if(!pkg && !socketName)throw new TypeError("Expected WebView package or socket name")
                 const predicate=v=>(!pkg||pkg===v.pkg())&&(!socketName||socketName===v.socketName())
                 return api.webViews().find(predicate)??await api.waitForEvent("webview",{...opts,predicate})
@@ -223,29 +224,13 @@ function __chAndroid(host,delay,errors,session){
             if(closed||closing)return
             await update(await call("views"))
         }
-        api.waitForEvent=async(name,opts={})=>{
-            const predicate=typeof opts==="function"?opts:opts.predicate
-            const ms=duration(opts.timeout??limit()),end=ms?Date.now()+ms:Infinity
-            let ready=false,result,issue
-            const receive=async value=>{
-                try{if(!ready&&(!predicate||await predicate(value))){result=value;ready=true}}
-                catch(error){issue=error;ready=true}
-            }
-            api.on(name,receive)
-            try{
-                while(!ready){
-                    if(closed)throw Error("Android device closed")
-                    if(closing)await closing
-                    else if(name==="webview")await refresh()
-                    else if((await call("status")).closed)await finish()
-                    if(ready)break
-                    if(Date.now()>=end)throw new errors.TimeoutError("Timed out waiting for Android "+name)
-                    await delay(Math.min(100,end-Date.now()))
-                }
-                if(issue)throw issue
-                return result
-            }finally{api.off(name,receive)}
-        }
+        api.waitForEvent=(name,opts={})=>__chListen(api,name,opts,duration(opts.timeout??limit()),delay,async(remaining,active)=>{
+            if(closed)throw Error("Android device closed")
+            if(closing)await closing
+            else if(name==="webview")await refresh()
+            else if((await call("status")).closed)await finish()
+            if(active())await delay(Math.min(100,remaining))
+        })
         return {api,update}
     }
     return {

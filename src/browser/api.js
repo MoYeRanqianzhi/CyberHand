@@ -1427,7 +1427,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
     const _electron={
         launch(options={}){
             const app=session(options.session||autoName("electron"))
-            return __chElectron(app,app._openApp,options,attachHandles,delay,errors)
+            return __chElectron(app,app._openApp,options,attachHandles,delay)
         }
     }
     const _android=__chAndroid(host,delay,errors,name=>session(name||autoName("android")))
