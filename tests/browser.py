@@ -2389,9 +2389,18 @@ def check_workers(cli):
         const log=worker.waitForConsoleMessage({timeout:3000})
         await worker.evaluate(()=>console.log("from worker"))
         if((await log).text()!=="from worker" || noted!=="from worker")throw Error("worker console")
+        // Neither a later match nor worker shutdown depends on an
+        // earlier asynchronous predicate ever resolving.
+        const never=()=>new Promise(()=>{})
+        const match=worker.waitForConsoleMessage({timeout:3000,predicate:m=>m.text()==="next"||never()})
+        const lost=worker.waitForConsoleMessage({timeout:3000,predicate:never})
+            .then(()=>false,e=>/worker.*closed/i.test(String(e)))
+        await worker.evaluate(()=>{console.log("pending");console.log("next")})
+        if((await match).text()!=="next")throw Error("blocked match")
         const closed=worker.waitForClose({timeout:3000})
         await page.evaluate(()=>window.worker.terminate())
         await closed
+        if(!await lost)throw Error("blocked worker close")
         result.push(page.workers().length)
         return result
     }""")["result"]

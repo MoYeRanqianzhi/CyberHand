@@ -36,6 +36,42 @@ async function __chEventWait(name,opts,ms,delay,run,cleanup,untilClose){
     }
 }
 
+// Evaluate each event independently. A listener must return immediately
+// so a pending condition cannot block another match or its own teardown.
+// Use one shared result even when a local listener and a bounded journal
+// reader are both involved.
+function __chEventMatches(active,predicate,dialog=false){
+    let finish,fail,done=false,pending=0
+    const ready=new Promise((ok,no)=>{finish=ok;fail=no})
+    const live=()=>active()&&!done
+    function reject(error){
+        if(!live())return
+        done=true
+        fail(error)
+    }
+    function candidate(value,result){
+        if(!live())return
+        const accept=matches=>{
+            if(!matches || !live())return
+            done=true
+            if(dialog)value._observed=true
+            finish(result)
+        }
+        try{
+            const matches=predicate?predicate(value):true
+            if(typeof matches?.then!=="function")return accept(matches)
+            // Bound outstanding predicates to one journal's worth
+            // of entries even if the page continually produces more.
+            Promise.resolve(matches).then(
+                ok=>{pending--;accept(ok)},
+                error=>{pending--;reject(error)}
+            )
+            if(++pending>2048)reject(new Error("Too many pending event predicates"))
+        }catch(error){reject(error)}
+    }
+    return {candidate,live,reject,ready,pending:()=>pending}
+}
+
 // Local subscriptions need no polling. Objects with a native event queue
 // supply a bounded read so other commands can deliver the awaited event.
 // Remove the exact listener even when the predicate fails or never resolves.
@@ -43,22 +79,16 @@ function __chListen(owner,name,opts,ms,delay,pump){
     const predicate=typeof opts==="function"?opts:opts.predicate
     let receive
     return __chEventWait(name,opts,ms,delay,async(active,end)=>{
-        let done=false
-        const ready=new Promise((yes,no)=>{
-            receive=async value=>{
-                if(!active() || done)return
-                try{
-                    if(!predicate || await predicate(value)){done=true;yes(value)}
-                }catch(error){done=true;no(error)}
+        const {ready,live,candidate,reject}=__chEventMatches(active,predicate)
+        receive=value=>candidate(value,value)
+        owner.on(name,receive)
+        if(pump){
+            const read=async()=>{
+                while(live())await pump(Math.max(0,end-Date.now()),live)
             }
-            owner.on(name,receive)
-        })
-        if(!pump)return ready
-        const read=async()=>{
-            while(active() && !done)await pump(Math.max(0,end-Date.now()),active)
-            return ready
+            read().catch(reject)
         }
-        return Promise.race([ready,read()])
+        return ready
     },()=>{if(receive)owner.off(name,receive)})
 }
 
@@ -175,31 +205,37 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
                 throw new Error("Page was closed")
             }
             if(name==="dialog"){dialog=true;waitingForDialog++}
-            let after=await start(name)
-            if(initial && active() && await predicate(initial()))return null
-            while(active()){
-                const waitMs=Math.max(0,Math.min(200,end-Date.now()))
-                const batch=await command("events",{event:name,after,waitMs,contextWide:wide,_console:name==="console",_terminal:true})
-                after=batch.cursor
-                for(const row of batch.events){
-                    if(!active())return
-                    if(row.event!==name){
-                        if(!wide && row.event==="crash")throw new Error("Page crashed")
-                        if(!wide && row.event==="close")throw new Error("Target page, context or browser has been closed")
-                        if(navigation && row.event==="framedetached" &&
-                            owner._frameId() && (row.data.id??row.data.frameId)===owner._frameId())
-                            throw new Error("Navigating frame was detached")
-                        terminal?.(row)
-                        continue
-                    }
-                    const value=await decode(row)
-                    if(active() && (!predicate || await predicate(value))){
-                        if(navigation)return row.data.sameDocument?null:row.data.loaderId
-                        if(active() && dialog)value._observed=true
-                        return value
+            // A single cursor orders matches and terminal events.
+            const {ready,live,candidate,pending,reject}=__chEventMatches(active,predicate,dialog)
+            const read=async()=>{
+                let after=await start(name)
+                if(initial && live())candidate(initial(),null)
+                while(live()){
+                    const waitMs=Math.max(0,Math.min(200,end-Date.now()))
+                    const batch=await command("events",{event:name,after,waitMs,contextWide:wide,_console:name==="console",_terminal:true})
+                    after=batch.cursor
+                    for(const row of batch.events){
+                        if(!live())return
+                        if(row.event!==name){
+                            if(!wide && row.event==="crash")throw new Error("Page crashed")
+                            if(!wide && row.event==="close")throw new Error("Target page, context or browser has been closed")
+                            if(navigation && row.event==="framedetached" &&
+                                owner._frameId() && (row.data.id??row.data.frameId)===owner._frameId())
+                                throw new Error("Navigating frame was detached")
+                            terminal?.(row)
+                            continue
+                        }
+                        const value=await decode(row)
+                        if(!live())return
+                        candidate(value,navigation?(row.data.sameDocument?null:row.data.loaderId):value)
+                        // An already fulfilled predicate gets its turn
+                        // before a later terminal event in the same batch.
+                        if(pending())await Promise.resolve()
                     }
                 }
             }
+            read().catch(reject)
+            return ready
         },()=>{if(dialog)waitingForDialog--},name==="close"?undefined:untilClose)
     }
     async function emit(name,value) {

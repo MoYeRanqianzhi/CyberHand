@@ -1136,6 +1136,8 @@ await preview.waitForLoadState()
 return {title: await preview.title(), tab: preview.id()}
 ```
 
+`waitForEvent()` 可接受异步的 `predicate`。等待前一个事件的条件返回时，后续事件仍会进入判断，第一个满足条件并完成判断的事件会结束等待。超时包含条件运行的时间。Worker 和 WebSocket 关闭后，在它们上面等待其他事件的操作会收到关闭错误。
+
 `page.evaluate(fn, arg)` 在网页中执行函数。把参数作为 `arg` 传入，函数不能捕获解释器的外层变量。网页可以发起网络请求。脚本可以用 `tools.browser({action:"snapshot"})` 等方式调用 Rust 操作，也可用 `browser.session("另一个名称")` 管理另一个浏览器。
 
 通过 `page.on("console", fn)`、`page.waitForEvent("console")` 或 `await page.consoleMessages()` 取得日志。用 `message.text()` 读取文本，`message.args()` 返回脚本可操作的 `JSHandle` 数组。例如，页面输出 `console.log("order", {id: 42})` 后，`await message.args()[1].getProperty("id")` 返回属性句柄，可调用 `jsonValue()` 读取值。页面输出 DOM 元素时，`message.args()[0].asElement()` 可以取得第一个参数对应的元素句柄，调用 `click()` 等操作。实时事件和历史记录分别持有句柄，可以独立释放。对象依赖原执行环境，导航后请重新获取。参数超过日志或句柄容量时只保留文本。
