@@ -4,7 +4,7 @@
 pub(super) mod registry;
 use super::{Access, Browser, Instance, profile::Profile};
 use anyhow::{Context, Result, ensure};
-use cyberhand_computer_use::browser::ServerOptions;
+use cyberhand_computer_use::browser::{LaunchSignals, ServerOptions};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -15,7 +15,12 @@ pub(crate) fn server_template(
     home: &std::path::Path,
     browser: Option<String>,
     config: Option<String>,
-) -> Result<(super::Launch, ServerOptions, std::time::Duration)> {
+) -> Result<(
+    super::Launch,
+    ServerOptions,
+    std::time::Duration,
+    LaunchSignals,
+)> {
     let settings = config
         .as_deref()
         .map(super::command::configuration)
@@ -25,6 +30,17 @@ pub(crate) fn server_template(
     for key in ["host", "port", "wsPath", "workspaceDir", "metadata"] {
         if let Some(value) = settings.get(key) {
             endpoint[key] = value.clone();
+        }
+    }
+    // Signal handling controls the lifetime of this foreground process.
+    // Only the host's launch template can change it, never a remote peer.
+    let nested = settings["browser"]
+        .get("launchOptions")
+        .unwrap_or(&settings["launchOptions"]);
+    let mut signals = json!({});
+    for key in ["handleSIGINT", "handleSIGTERM", "handleSIGHUP"] {
+        if let Some(value) = settings.get(key).or_else(|| nested.get(key)) {
+            signals[key] = value.clone();
         }
     }
     let mut p = json!({"action":"launch-server","configuration": settings,"isolated":true});
@@ -42,6 +58,7 @@ pub(crate) fn server_template(
         profile.launch,
         serde_json::from_value(endpoint)?,
         profile.slow_mo,
+        serde_json::from_value(signals)?,
     ))
 }
 

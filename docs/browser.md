@@ -633,6 +633,8 @@ async fn inspect(endpoint: &str) -> anyhow::Result<String> {
 
 SDK 可使用 `tracing.start()`、`tracing.stop({path})`、`tracing.startHar()` 和 `routeFromHAR()`。浏览器上下文和独立请求都可以保存 HAR。单个归档的解包内容上限为 64 MiB，单独的 HAR 附件目录放在清单所在目录内。驱动保留调用栈中的文件名，只读取调用方显式列入 `additionalSources` 的源码。
 
+本地 SDK 启动的浏览器分别读取 `handleSIGINT`、`handleSIGTERM` 和 `handleSIGHUP`，默认开启。Windows 转发 Ctrl+C，Linux 转发这三种信号。`launch-server` 和 `run-server` 从本机启动配置读取这些开关。信号只作用于已在启动或运行的自有实例。外部接入的浏览器不在此列，关闭父进程管道和宿主停止仍会结束本次任务。嵌入端用 `DriverSignals::serve` 主动转发通知，库本身不注册进程级信号处理器。
+
 本地 SDK 的 `_electron.launch({executablePath, args, cwd, env})` 需要提供 Electron 可执行文件，应用使用临时资料目录。可通过 `firstWindow()`、`windows()` 和 `browserWindow(page)` 操作窗口，用 `evaluate()`、`evaluateHandle()` 和 `console` 事件访问主进程。主进程代码具有应用的系统权限，不能使用不可信的脚本。标准管道不会把操作系统的子进程对象传给 SDK。
 
 如需使用 `_android.devices()`，用 `ch run-driver --android-preset=android` 选择本机配置的设备预设。未指定时设备列表为空，不会访问 ADB。驱动在运行期间占用预设中列出的设备，沿用脚本的设备锁和授权列表。多次枚举会复用在线设备，断开后需要重新获取设备对象。支持 ADB 进程通知时，WebView 列表会在进程变化后刷新。宿主 Rust 接口为 `run_playwright_driver_with_android`。

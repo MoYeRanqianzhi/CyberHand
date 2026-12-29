@@ -2,7 +2,7 @@
 //! delimiter. Keep the complete prefix and payload on the reader thread
 //! so an outgoing notification cannot interrupt a partially read frame.
 use anyhow::{Context, Result, ensure};
-use cyberhand_computer_use::browser::{CdpTransport, run_playwright_driver_with_android};
+use cyberhand_computer_use::browser::{CdpTransport, DriverSignals};
 use serde_json::Value;
 use std::io::{Read, Write};
 use tokio::sync::mpsc;
@@ -65,6 +65,31 @@ impl CdpTransport for Pipe {
     }
 }
 
+// Subscribe at the process boundary only. A single subscription fans
+// out to the interested launches without stopping the driver's other
+// browsers, request contexts, Android devices or SDK transport.
+pub(super) async fn forward(signals: &DriverSignals) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        loop {
+            tokio::select! {
+                _=interrupt.recv()=>signals.interrupt(),
+                _=terminate.recv()=>signals.terminate(),
+                _=hangup.recv()=>signals.hangup(),
+            }
+        }
+    }
+    #[cfg(windows)]
+    loop {
+        tokio::signal::ctrl_c().await?;
+        signals.interrupt();
+    }
+}
+
 pub(super) async fn serve(home: &std::path::Path, preset: Option<&str>) -> Result<()> {
     let (grants, _leases) = preset
         .map(|name| crate::browser::driver_grants(home, name))
@@ -82,9 +107,8 @@ pub(super) async fn serve(home: &std::path::Path, preset: Option<&str>) -> Resul
                 }
             }
         })?;
-    // The SDK owns process shutdown and closes its pipe on interruption.
-    // Keep dispatching until that EOF so the driver can close its browsers.
-    let mut driver = Box::pin(run_playwright_driver_with_android(
+    let signals = DriverSignals::default();
+    let driver = Box::pin(signals.serve(
         Pipe {
             input,
             output: Vec::new(),
@@ -92,7 +116,7 @@ pub(super) async fn serve(home: &std::path::Path, preset: Option<&str>) -> Resul
         grants,
     ));
     tokio::select! {
-        result = &mut driver => result,
-        _ = tokio::signal::ctrl_c() => driver.await,
+        result = driver => result,
+        result = forward(&signals) => result,
     }
 }

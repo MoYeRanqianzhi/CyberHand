@@ -4,7 +4,8 @@
 use crate::browser::{CHANNELS, server_template};
 use anyhow::Result;
 use cyberhand_computer_use::browser::{
-    BrowserServer, PlaywrightServer, PlaywrightServerMode, PlaywrightServerOptions,
+    BrowserServer, DriverSignals, LaunchSignals, PlaywrightServer, PlaywrightServerMode,
+    PlaywrightServerOptions,
 };
 use std::{io::Write, path::PathBuf};
 
@@ -46,12 +47,18 @@ pub(super) struct Launch {
     config: Option<String>,
 }
 
-async fn finished(line: &str, closed: impl Future<Output = ()>) -> Result<()> {
+async fn finished(
+    line: &str,
+    policy: LaunchSignals,
+    closed: impl Future<Output = ()>,
+) -> Result<()> {
+    let signals = DriverSignals::default();
     let mut input = super::resident::input()?;
     writeln!(std::io::stdout(), "{line}")?;
     std::io::stdout().flush()?;
     tokio::select! {
-        result = tokio::signal::ctrl_c() => result?,
+        result = super::browser_driver::forward(&signals) => result?,
+        _ = signals.closing(policy) => {},
         _ = closed => {},
         result = async {
             while let Some(chunk) = input.recv().await { chunk?; }
@@ -63,6 +70,7 @@ async fn finished(line: &str, closed: impl Future<Output = ()>) -> Result<()> {
 
 impl Run {
     pub async fn execute(self, home: PathBuf) -> Result<()> {
+        let mut policy = LaunchSignals::default();
         let mut options = PlaywrightServerOptions {
             mode: if self.mode == "extension" {
                 PlaywrightServerMode::Extension
@@ -79,7 +87,9 @@ impl Run {
             ..Default::default()
         };
         if self.config.is_some() || self.browser.is_some() {
-            let (launch, endpoint, delay) = server_template(&home, self.browser, self.config)?;
+            let (launch, endpoint, delay, signals) =
+                server_template(&home, self.browser, self.config)?;
+            policy = signals;
             options.endpoint = endpoint;
             options.browsers = vec![launch];
             options.slow_mo = delay;
@@ -95,17 +105,18 @@ impl Run {
         }
         let server = PlaywrightServer::listen(options).await?;
         let line = format!("Listening on {}", server.ws_endpoint());
-        let result = finished(&line, server.wait_closed()).await;
+        let result = finished(&line, policy, server.wait_closed()).await;
         result.and(server.close().await)
     }
 }
 
 impl Launch {
     pub async fn execute(self, home: PathBuf) -> Result<()> {
-        let (launch, endpoint, delay) = server_template(&home, Some(self.browser), self.config)?;
+        let (launch, endpoint, delay, policy) =
+            server_template(&home, Some(self.browser), self.config)?;
         let server = Box::pin(BrowserServer::launch(launch, endpoint)).await?;
         server.set_slow_mo(delay);
-        let result = finished(server.ws_endpoint(), server.wait_closed()).await;
+        let result = finished(server.ws_endpoint(), policy, server.wait_closed()).await;
         result.and(Box::pin(server.close()).await)
     }
 }
