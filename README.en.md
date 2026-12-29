@@ -106,7 +106,7 @@ On macOS and Linux the short commands are relative symlinks. On Windows they are
 
 </details>
 
-**macOS 14 or later** supports Apple Silicon and Intel. Press **Option+X** to open Harness. Grant [screen recording, accessibility, input monitoring or microphone access](docs/install.md#macos-权限) as needed. The glass interface works without screen recording permission.
+**macOS 14 or later** supports Apple Silicon and Intel. Harness requires [Screen Recording permission](docs/install.md#macos-权限) at startup. After granting access, reopen Harness and press **Option+X** to show the input bar. Accessibility, input monitoring and microphone access depend on the features you use.
 
 ### Try it in thirty seconds
 

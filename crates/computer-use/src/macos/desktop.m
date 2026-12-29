@@ -62,10 +62,18 @@ static dispatch_time_t deadline(void) {
     return dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC);
 }
 
+// Startup and explicit screenshots need the same TCC identity (which can
+// be the terminal for an unpackaged executable). Preflight does not start
+// a capture or enumerate other applications. Only the caller presenting
+// the initial permission request should set prompt.
+bool ch_macos_screen_access(bool prompt) {
+    return CGPreflightScreenCaptureAccess() || (prompt && CGRequestScreenCaptureAccess());
+}
+
 void *ch_macos_capture_open(uint32_t id, const uint32_t *excluded, size_t count, bool prompt, int *status) {
     @autoreleasepool {
         *status = -1;
-        if (!CGPreflightScreenCaptureAccess() && (!prompt || !CGRequestScreenCaptureAccess())) {
+        if (!ch_macos_screen_access(prompt)) {
             *status = -2;
             return NULL;
         }

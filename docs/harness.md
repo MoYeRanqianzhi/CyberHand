@@ -32,7 +32,7 @@ cargo run --release --locked -p cyberhand-harness
 
 同一桌面只运行一个常驻实例。再次启动和发送控制命令时，请使用相同的 `CYBERHAND_HOME`。目录不一致时会提示无法连接，并保持原窗口的状态。要切换目录，请先退出原实例。
 
-**macOS 环境**　用菜单栏图标或 **Option+X** 唤出输入框。下文和配置中的 Alt 对应 Option，编辑时用 Command+C、Command+V 和 Command+Z。全局快捷键区分 Control 与 Command。窗口通过 AppKit 和 Metal 渲染，录音与播放使用系统音频设备。需要操作其他应用、截屏或录音时，按需授予[对应权限](install.md#macos-权限)。
+**macOS 环境**　启动 Harness 前需开启[录屏权限](install.md#macos-权限)，未获授权时程序会退出。启动后用菜单栏图标或 **Option+X** 唤出输入框。下文和配置中的 Alt 对应 Option，编辑时用 Command+C、Command+V 和 Command+Z。全局快捷键区分 Control 与 Command。辅助功能、输入监控和麦克风权限按使用的功能单独申请。
 
 **Linux 环境**　支持原生 Wayland 与 X11，需要可用的 Vulkan 或 OpenGL ES 驱动，以及所用语言的字体。X11 另需 XKB 键盘库，精简的 Debian 或 Ubuntu 桌面可能要补装 `libxkbcommon-x11-0`。托盘通过 StatusNotifierItem 注册，桌面面板可以借助 DBusMenu 绘制菜单；没有托盘时，也能通过指令操作。
 
@@ -373,7 +373,7 @@ Windows、macOS 与 X11 上，输入框默认位于指针所在屏幕工作区�
 
 例如，在 Windows 上运行 `chh traffic-lights on --temporary` 可以试用红绿灯。用 `chh status` 查看当前的 `traffic_lights`、`uniform_text` 和 `frosted_glass`。
 
-macOS 26 使用系统的透明玻璃材质，输入框比菜单和配置页更通透。系统合成器处理背景，无需为玻璃效果开启录屏权限。较早的系统或开启“降低透明度”时，使用系统视觉效果材质。
+macOS 需要先通过[录屏权限检查](install.md#macos-权限)。此项权限与麦克风、辅助功能相互独立。
 
 Windows 与 X11 的玻璃中心会轻微放大下方的画面，圆边处的折射更明显。Windows 在显示期间异步更新背景并排除输入框自身，X11 使用打开前的局部画面。X11 通过 SHAPE 设置鼠标可操作的区域，没有合成器时用局部画面合成玻璃。浮窗移动后，原位置的取样会失效；收起后停止绘制和取样。背景只在本机内存中处理。
 

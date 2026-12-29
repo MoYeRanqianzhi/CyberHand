@@ -106,7 +106,7 @@ macOS 和 Linux 的短命令是相对符号链接，Windows 使用小型转发�
 
 </details>
 
-**macOS 14 及以上**　支持 Apple Silicon 和 Intel。按 **Option+X** 唤出输入框。按需开启[屏幕录制、辅助功能、输入监控和麦克风权限](docs/install.md#macos-权限)。显示玻璃界面本身无需录屏权限。
+**macOS 14 及以上**　支持 Apple Silicon 和 Intel。Harness 启动需要[录屏权限](docs/install.md#macos-权限)。授权后重新打开，按 **Option+X** 唤出输入框。辅助功能、输入监控和麦克风权限按需开启。
 
 ### 三十秒上手
 

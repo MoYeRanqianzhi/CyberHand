@@ -25,6 +25,7 @@ struct Mode {
 unsafe extern "C" {
     fn ch_displays(modes: *mut Mode, capacity: u32) -> i32;
     fn ch_display_matches(mode: *const Mode) -> bool;
+    fn ch_macos_screen_access(prompt: bool) -> bool;
     fn ch_macos_capture_open(
         id: u32,
         exclude: *const u32,
@@ -278,6 +279,19 @@ impl Drop for ScreenCapture {
 }
 
 impl ScreenCapture {
+    /// Ask for macOS screen recording access without starting a capture.
+    /// A desktop host can require permission at startup, before it binds
+    /// shortcuts or starts a resident service. Read-only CLI commands do
+    /// not pass through this check.
+    pub fn request_access() -> Result<()> {
+        // SAFETY: Quartz checks the calling process and takes no pointers.
+        if unsafe { ch_macos_screen_access(true) } {
+            Ok(())
+        } else {
+            Err(capture_error(-2))
+        }
+    }
+
     pub fn open() -> Result<Self> {
         Self::for_display(&outputs()?[0].display)
     }
@@ -288,8 +302,8 @@ impl ScreenCapture {
         Self::filtered(display, region, &[], true)
     }
     /// Sample behind owned windows without requesting new permissions.
-    /// Glass rendering is optional. It must never prompt for screen recording
-    /// on launch, nor recursively capture the previous frame of the popup.
+    /// The host controls when to request access. A background read must
+    /// not open another permission dialog or include its own window.
     pub fn behind_windows(display: &Display, region: Region, windows: &[u32]) -> Result<Self> {
         Self::filtered(display, region, windows, false)
     }

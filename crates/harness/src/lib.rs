@@ -3181,6 +3181,14 @@ pub fn run() -> Result<()> {
         Some(Operation::Control(command)) => return remote::call(command),
         None => false,
     };
+    // A Mac desktop instance needs screen access for both the glass and
+    // computer use. Fail before creating a tray item, microphone listener
+    // or IPC endpoint, including --background and standalone providers.
+    // A short-lived client controlling an existing owner needs none of
+    // those resources and must not prompt under a different TCC identity.
+    #[cfg(target_os = "macos")]
+    cyberhand_computer_use::desktop::ScreenCapture::request_access()
+        .context("CyberHand Harness requires Screen Recording permission on macOS")?;
     let mut builder = EventLoop::<Event>::with_user_event();
     #[cfg(target_os = "linux")]
     if wayland() {
