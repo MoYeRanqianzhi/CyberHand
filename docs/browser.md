@@ -164,9 +164,16 @@ Harness 给每个应用实例、对话、子代理和工作流分配独立标识
 ```sh
 ch browser -s docs open --preset=reader
 ch browser -s docs get-config
+ch browser -s docs config-print
 ch browser -s docs tab-new --isolated-context=another
 ch browser -s docs close
 ```
+
+用 `get-config` 查看常用设置，`config-print` 按 `browser.launchOptions`、`browser.contextOptions` 和 `timeouts` 分组列出当前会话的设置。两者都省略请求头、存储状态、证书和启动参数。
+
+直接 CLI 还可以使用 `ch browser --config ./browser.json open` 或 `ch browser open --config=browser.ini`。没有指定配置文件时会查找当前目录的 `.playwright/cli.config.json`，用户主目录下的同名文件提供缺省值。自动发现只读取显示、设备、语言、时区、定位、操作和导航时限、空闲时限、控制台级别与快照边界等设置。程序路径、配置目录、代理、初始化代码和登录状态等需要显式配置。选择 `--preset` 后不合并自动发现的文件。
+
+打开会话时可用 `--timeout-action`、`--timeout-navigation`、`--idle-timeout`、`--test-id-attribute`、`--snapshot-boxes` 和 `--console-level`。对应的 `PLAYWRIGHT_MCP_` 环境变量后缀为 `TIMEOUT_ACTION`、`TIMEOUT_NAVIGATION`、`IDLE_TIMEOUT`、`TEST_ID_ATTRIBUTE`、`SNAPSHOT_BOXES` 和 `CONSOLE_LEVEL`。命令行优先于环境变量，环境变量优先于文件。文件使用 `timeouts.action`、`timeouts.navigation`、`timeouts.idle`、`testIdAttribute`、`snapshot.boxes` 和 `console.level`。未设导航时限时沿用操作时限，单次命令的 `--timeout` 优先，单位为毫秒。
 
 - 默认每次启动都使用临时数据目录。同一份预设可以同时启动多个独立浏览器。`idleTimeout` 为毫秒，`0` 关闭空闲回收。直接 CLI 启动的无头浏览器默认空闲 60 分钟后回收，有界面和外部连接默认不回收。通过脚本、Harness 或 MCP 打开的会话默认 30 分钟。
 - 想让多个任务从同一个登录状态出发，可用 `state-save login.json --indexed-db` 导出，再给 `contextOptions` 增加 `"storageState": "login.json"`。新上下文在首次导航前加载一份副本。同一上下文再开标签会沿用当前状态，退出登录后不会自动恢复。`--session-storage` 可额外保存当前会话存储。

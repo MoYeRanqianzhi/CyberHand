@@ -43,6 +43,7 @@ pub(super) struct Profile {
     pub is_local: Option<bool>,
     pub slow_mo: std::time::Duration,
     pub idle_timeout: u64,
+    pub commands: super::mcp::CommandDefaults,
     pub name: Option<String>,
     context: Value,
     pub scripts: std::rc::Rc<[String]>,
@@ -734,7 +735,13 @@ impl Profile {
             launch.proxy.is_none() || p["action"] != "attach",
             "set a proxy on a new context when attaching to a browser"
         );
+        let commands = if direct {
+            super::mcp::CommandDefaults::direct(defaults, p)?
+        } else {
+            Default::default()
+        };
         let idle_timeout = option("idleTimeout")
+            .or_else(|| defaults.pointer("/timeouts/idle"))
             .map(|n| n.as_u64().context("expected idleTimeout in milliseconds"))
             .transpose()?
             .unwrap_or_else(|| {
@@ -902,6 +909,7 @@ impl Profile {
                 Default::default()
             },
             idle_timeout,
+            commands,
             name: p["preset"]
                 .as_str()
                 .or_else(|| p["configName"].as_str().filter(|_| direct))
@@ -1030,6 +1038,30 @@ impl Profile {
         {
             description["chromiumSandbox"] = json!(enabled);
         }
+        description
+            .as_object_mut()
+            .unwrap()
+            .extend(self.public_context());
+        description
+    }
+
+    // Preserve the nested config shape without including launch paths,
+    // headers, client identities or the original storage state.
+    pub fn config(&self, attached: bool) -> Value {
+        let mut value = self.commands.describe();
+        let mut launch = json!({"headless":!self.launch.headed});
+        if let Some(enabled) = self.launch.chromium_sandbox {
+            launch["chromiumSandbox"] = json!(enabled);
+        }
+        value["browser"] = json!({"browserName":self.launch.browser.family(),
+            "launchOptions":launch, "contextOptions":self.public_context(),
+            "isolated":!attached && self.launch.profile.is_none()});
+        value["timeouts"]["idle"] = json!(self.idle_timeout);
+        value
+    }
+
+    fn public_context(&self) -> serde_json::Map<String, Value> {
+        let mut description = serde_json::Map::new();
         for key in [
             "device",
             "viewport",
@@ -1040,6 +1072,9 @@ impl Profile {
             "locale",
             "timezoneId",
             "colorScheme",
+            "contrast",
+            "reducedMotion",
+            "forcedColors",
             "offline",
             "serviceWorkers",
             "acceptDownloads",
@@ -1047,7 +1082,7 @@ impl Profile {
             "locateOnlyVisible",
         ] {
             if let Some(value) = self.context.get(key) {
-                description[key] = value.clone();
+                description.insert(key.to_owned(), value.clone());
             }
         }
         description

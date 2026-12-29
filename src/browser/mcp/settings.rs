@@ -22,17 +22,13 @@ pub(super) enum Images {
     Only,
 }
 
-#[derive(Default, clap::Args)]
-pub(super) struct Settings {
-    /// Include accessibility snapshots after actions. Explicit snapshots remain available.
-    #[arg(long, requires = "browser", value_enum)]
-    snapshot_mode: Option<Snapshots>,
+// The session owns only the options that affect command dispatch.
+// Report filters, secrets and runtime permissions stay on the MCP host.
+#[derive(Clone, Default, clap::Args)]
+pub(in crate::browser) struct CommandDefaults {
     /// Include CSS-pixel bounds in browser snapshots unless the call opts out.
     #[arg(long, requires = "browser")]
     snapshot_boxes: bool,
-    /// Send browser captures with metadata, without pixels, or as images alone.
-    #[arg(long, requires = "browser", value_enum)]
-    image_responses: Option<Images>,
     /// Minimum severity for the browser console tool.
     #[arg(long, requires="browser", value_parser=["debug","info","warning","error"])]
     console_level: Option<String>,
@@ -45,6 +41,18 @@ pub(super) struct Settings {
     /// Default browser navigation timeout in milliseconds.
     #[arg(long,requires="browser",value_parser=clap::value_parser!(u64).range(1..=300000))]
     timeout_navigation: Option<u64>,
+}
+
+#[derive(Default, clap::Args)]
+pub(super) struct Settings {
+    /// Include accessibility snapshots after actions. Explicit snapshots remain available.
+    #[arg(long, requires = "browser", value_enum)]
+    snapshot_mode: Option<Snapshots>,
+    #[command(flatten)]
+    pub(super) commands: CommandDefaults,
+    /// Send browser captures with metadata, without pixels, or as images alone.
+    #[arg(long, requires = "browser", value_enum)]
+    image_responses: Option<Images>,
     /// Shared deadline for a browser verification, including all frames.
     #[arg(long,requires="browser",value_parser=clap::value_parser!(u64).range(0..=300000))]
     pub(super) timeout_expect: Option<u64>,
@@ -96,62 +104,77 @@ fn redaction(list: &str) -> Result<Regex> {
     ))?)
 }
 
-impl Settings {
-    pub(super) fn configure(&mut self, file: &Value) -> Result<()> {
+impl CommandDefaults {
+    // A resident browser must not read the service's environment.
+    // Receive overrides with the open request and retain only typed values.
+    pub(in crate::browser) fn direct(file: &Value, p: &Value) -> Result<Self> {
         use super::startup::setting;
-        self.show_sensitive_headers |=
-            setting::<bool>(file, "/showSensitiveHeaders")?.unwrap_or_default();
-        self.snapshot_mode = self.snapshot_mode.or(setting(file, "/snapshot/mode")?);
+        let mut options = Self {
+            timeout_action: setting(p, "/timeoutAction")?,
+            timeout_navigation: setting(p, "/timeoutNavigation")?,
+            console_level: setting(p, "/consoleLevel")?,
+            test_id_attribute: setting(p, "/testIdAttribute")?,
+            ..Default::default()
+        };
+        options.configure(file)?;
+        if let Some(boxes) = setting(p, "/snapshotBoxes")? {
+            options.snapshot_boxes = boxes;
+        }
+        Ok(options)
+    }
+
+    fn configure(&mut self, file: &Value) -> Result<()> {
+        use super::startup::setting;
         self.snapshot_boxes |= setting::<bool>(file, "/snapshot/boxes")?.unwrap_or_default();
-        self.image_responses = self.image_responses.or(setting(file, "/imageResponses")?);
         if self.console_level.is_none() {
             self.console_level = setting(file, "/console/level")?;
-            ensure!(
-                matches!(
-                    self.console_level.as_deref(),
-                    None | Some("debug" | "info" | "warning" | "error")
-                ),
-                "invalid console level"
-            );
         }
-        if self.test_id_attribute.is_none()
-            && let Some(name) = setting::<String>(file, "/testIdAttribute")?
-        {
-            self.test_id_attribute = Some(attribute(&name)?);
+        ensure!(
+            matches!(
+                self.console_level.as_deref(),
+                None | Some("debug" | "info" | "warning" | "error")
+            ),
+            "invalid console level"
+        );
+        if self.test_id_attribute.is_none() {
+            self.test_id_attribute = setting(file, "/testIdAttribute")?;
         }
-        if self.redact_url_params.is_none()
-            && let Some(names) = setting::<Vec<String>>(file, "/redactUrlParams")?
-            && !names.is_empty()
-        {
-            self.redact_url_params = Some(redaction(&names.join(","))?);
+        if let Some(name) = &self.test_id_attribute {
+            attribute(name)?;
         }
-        for (limit, key, min) in [
-            (&mut self.timeout_action, "/timeouts/action", 1),
-            (&mut self.timeout_navigation, "/timeouts/navigation", 1),
-            (&mut self.timeout_expect, "/timeouts/expect", 0),
-            (&mut self.timeout_settle, "/timeouts/settle", 0),
+        for (limit, key) in [
+            (&mut self.timeout_action, "/timeouts/action"),
+            (&mut self.timeout_navigation, "/timeouts/navigation"),
         ] {
             if limit.is_none() {
                 *limit = setting(file, key)?;
             }
             ensure!(
-                limit.is_none_or(|n| (min..=300000).contains(&n)),
+                limit.is_none_or(|n| (1..=300000).contains(&n)),
                 "invalid time limit for {key}"
             );
         }
         Ok(())
     }
-    pub(super) fn redacts(&self) -> bool {
-        self.redact_url_params.is_some() || self.inputs.active()
-    }
-    pub(super) fn automatic(&self) -> bool {
-        self.snapshot_mode.unwrap_or_default() == Snapshots::Full
-    }
-    pub(super) fn images(&self) -> Images {
-        self.image_responses.unwrap_or_default()
+
+    pub(in crate::browser) fn describe(&self) -> Value {
+        let mut result = json!({"timeouts":{}, "snapshot":{"boxes":self.snapshot_boxes}});
+        if let Some(limit) = self.timeout_action {
+            result["timeouts"]["action"] = json!(limit);
+        }
+        if let Some(limit) = self.timeout_navigation.or(self.timeout_action) {
+            result["timeouts"]["navigation"] = json!(limit);
+        }
+        if let Some(level) = &self.console_level {
+            result["console"]["level"] = json!(level);
+        }
+        if let Some(attribute) = &self.test_id_attribute {
+            result["testIdAttribute"] = json!(attribute);
+        }
+        result
     }
 
-    pub(super) fn command(&self, action: &str, p: &mut Value) {
+    pub(in crate::browser) fn command(&self, action: &str, p: &mut Value) {
         if p.get("timeout").is_none() {
             let limit = match action {
                 "open"
@@ -223,6 +246,45 @@ impl Settings {
                 }
             }
         }
+    }
+}
+
+impl Settings {
+    pub(super) fn configure(&mut self, file: &Value) -> Result<()> {
+        use super::startup::setting;
+        self.show_sensitive_headers |=
+            setting::<bool>(file, "/showSensitiveHeaders")?.unwrap_or_default();
+        self.snapshot_mode = self.snapshot_mode.or(setting(file, "/snapshot/mode")?);
+        self.commands.configure(file)?;
+        self.image_responses = self.image_responses.or(setting(file, "/imageResponses")?);
+        if self.redact_url_params.is_none()
+            && let Some(names) = setting::<Vec<String>>(file, "/redactUrlParams")?
+            && !names.is_empty()
+        {
+            self.redact_url_params = Some(redaction(&names.join(","))?);
+        }
+        for (limit, key) in [
+            (&mut self.timeout_expect, "/timeouts/expect"),
+            (&mut self.timeout_settle, "/timeouts/settle"),
+        ] {
+            if limit.is_none() {
+                *limit = setting(file, key)?;
+            }
+            ensure!(
+                limit.is_none_or(|n| n <= 300000),
+                "invalid time limit for {key}"
+            );
+        }
+        Ok(())
+    }
+    pub(super) fn redacts(&self) -> bool {
+        self.redact_url_params.is_some() || self.inputs.active()
+    }
+    pub(super) fn automatic(&self) -> bool {
+        self.snapshot_mode.unwrap_or_default() == Snapshots::Full
+    }
+    pub(super) fn images(&self) -> Images {
+        self.image_responses.unwrap_or_default()
     }
 
     pub(super) fn text<'a>(&self, text: &'a str) -> Cow<'a, str> {

@@ -47,7 +47,7 @@ pub(crate) const HELP: &str = r##"Examples
 Setup        install [--skills[=agents|claude]] [--global]
              install-browser [chromium|firefox|webkit]... [--list|--dry-run] [--force]
              [--only-shell|--no-shell] [--with-deps] [--archive=FILE.zip] [--sha256=HEX]
-Session      open [URL]  attach [TITLE]  connect [ENDPOINT]  list [--all]  info  get-config  close
+Session      open [URL]  attach [TITLE]  connect [ENDPOINT]  list [--all]  info  get-config  config-print  close
              detach [--close-tabs]  close-all  kill-all [--dry-run]  delete-data [--dry-run]
 Server       launch-server [--port=0] [--allowed-hosts=HOST,...]  server-status  server-close  server-kill
              bind TITLE [--isolated] [--port=0]  unbind  (keep endpoints private)
@@ -127,6 +127,9 @@ pub(crate) struct Args {
     /// Logical browser session, separate for each controller.
     #[arg(short = 's', long)]
     session: Option<String>,
+    /// JSONC or INI configuration for the selected browser.
+    #[arg(long)]
+    config: Option<String>,
     /// Print the command result without the session envelope.
     #[arg(long, conflicts_with = "json")]
     raw: bool,
@@ -183,6 +186,82 @@ pub(crate) fn read_archive(
     })
 }
 
+fn json_config(bytes: &mut [u8]) -> Result<Value> {
+    // UTF-8 files saved by Windows editors may start with a signature.
+    let bytes = if bytes.starts_with(b"\xef\xbb\xbf") {
+        &mut bytes[3..]
+    } else {
+        bytes
+    };
+    crate::config::strip_jsonc(bytes)?;
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+// A checkout is not a trusted launch manifest. In particular, do not
+// pass implicitly discovered JSON to resolve_files, which can read a
+// storage state or a certificate before the browser has even started.
+fn inherit_config(dir: &Path, config: &mut Value) -> Result<()> {
+    let folder = dir.join(".playwright");
+    let path = folder.join("cli.config.json");
+    match folder.symlink_metadata() {
+        Ok(meta) if meta.is_dir() && !meta.is_symlink() => {}
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+    if folder.canonicalize()? != dir.canonicalize()?.join(".playwright") || !path.try_exists()? {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    crate::agent::files::regular(&path)?
+        .take((1 << 20) + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 1 << 20, "browser defaults exceed 1 MiB");
+    let file = json_config(&mut bytes).with_context(|| format!("reading {}", path.display()))?;
+    ensure!(file.is_object(), "browser defaults must be an object");
+    // Fill missing properties in precedence order. A viewport or screen
+    // is one value, never a mix of dimensions from two different files.
+    for (prefix, fields) in [
+        ("", "testIdAttribute"),
+        ("/timeouts", "action navigation idle"),
+        ("/console", "level"),
+        ("/snapshot", "boxes"),
+        ("/browser", "device mobile"),
+        (
+            "/browser/contextOptions",
+            "viewport screen deviceScaleFactor isMobile hasTouch locale timezoneId colorScheme contrast reducedMotion forcedColors strictSelectors locateOnlyVisible",
+        ),
+    ] {
+        let Some(source) = file.pointer(prefix).and_then(Value::as_object) else {
+            continue;
+        };
+        let destination = if prefix == "/browser/contextOptions"
+            && config.get("contextOptions").is_some()
+            && config.pointer(prefix).is_none()
+        {
+            "/contextOptions"
+        } else {
+            prefix
+        };
+        for key in fields.split_whitespace() {
+            let Some(value) = source.get(key) else {
+                continue;
+            };
+            let mut target = &mut *config;
+            for segment in destination.split('/').skip(1) {
+                if !target.is_object() && !target.is_null() {
+                    break;
+                }
+                target = &mut target[segment];
+            }
+            if (target.is_null() || target.is_object()) && target.get(key).is_none() {
+                target[key] = value.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn configuration(path: &str) -> Result<Value> {
     let mut bytes = read(path)?;
     let mut value: Value = if Path::new(path)
@@ -191,8 +270,7 @@ pub(super) fn configuration(path: &str) -> Result<Value> {
     {
         super::ini::parse(&bytes)?
     } else {
-        crate::config::strip_jsonc(&mut bytes)?;
-        serde_json::from_slice(&bytes)?
+        json_config(&mut bytes)?
     };
     ensure!(value.is_object(), "browser configuration must be an object");
     // Resolve paths on the client before any request is sent. The local
@@ -295,9 +373,9 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
             json!(raw.parse::<f64>()?)
         }
         "index" | "depth" | "limit" | "maxResults" | "timeout" | "width" | "height"
-        | "idleTimeout" | "idleTime" | "delay" | "after" | "waitMs" | "quality" | "steps"
-        | "ms" | "clickCount" | "status" | "fps" | "duration" | "times" | "port" | "length"
-        | "offset" => {
+        | "timeoutAction" | "timeoutNavigation" | "idleTimeout" | "idleTime" | "delay"
+        | "after" | "waitMs" | "quality" | "steps" | "ms" | "clickCount" | "status" | "fps"
+        | "duration" | "times" | "port" | "length" | "offset" => {
             json!(raw.parse::<u64>()?)
         }
         "allowedHosts" => json!(raw.split(',').map(str::trim).collect::<Vec<_>>()),
@@ -540,6 +618,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "displayHeaderFooter"
                     | "tagged"
                     | "outline"
+                    | "snapshotBoxes"
                     | "asFunction"
                     | "snapshots"
                     | "live"
@@ -1159,6 +1238,10 @@ fn publish_result(
 impl Args {
     pub async fn execute(self, home: PathBuf) -> Result<Value> {
         let mut p = parse(&self.command)?;
+        if let Some(config) = self.config {
+            ensure!(p.get("config").is_none(), "duplicate config");
+            p["config"] = json!(config);
+        }
         if let Some(name) = self.session {
             ensure!(p.get("session").is_none(), "duplicate session");
             p["session"] = json!(name);
@@ -1236,6 +1319,51 @@ impl Args {
         }
         let source = p["filename"].as_str().map(str::to_owned);
         let path = prepare(&mut p)?;
+        if matches!(action.as_str(), "open" | "attach" | "connect") {
+            if p.get("preset").is_none() {
+                let mut config = p
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("configuration")
+                    .unwrap_or_default();
+                if p.get("config").is_none() && config.is_null() {
+                    inherit_config(&std::env::current_dir()?, &mut config)?;
+                }
+                if let Some(home) = std::env::home_dir().filter(|p| p.is_absolute()) {
+                    inherit_config(&home, &mut config)?;
+                }
+                if !config.is_null() {
+                    p["configuration"] = config;
+                }
+            }
+            // Capture only passive settings from the invoking process.
+            // Executables, profile directories and scripts still need a
+            // named preset or a configuration explicitly selected here.
+            for (key, suffix) in [
+                ("timeoutAction", "TIMEOUT_ACTION"),
+                ("timeoutNavigation", "TIMEOUT_NAVIGATION"),
+                ("idleTimeout", "IDLE_TIMEOUT"),
+                ("consoleLevel", "CONSOLE_LEVEL"),
+                ("testIdAttribute", "TEST_ID_ATTRIBUTE"),
+                ("snapshotBoxes", "SNAPSHOT_BOXES"),
+            ] {
+                if p.get(key).is_none()
+                    && let Ok(raw) = std::env::var(format!("PLAYWRIGHT_MCP_{suffix}"))
+                    && !raw.trim().is_empty()
+                {
+                    let raw = raw.trim();
+                    p[key] = if key == "snapshotBoxes" {
+                        match raw {
+                            "1" | "true" => json!(true),
+                            "0" | "false" => json!(false),
+                            _ => anyhow::bail!("invalid PLAYWRIGHT_MCP_{suffix}"),
+                        }
+                    } else {
+                        argument(key, raw)?
+                    };
+                }
+            }
+        }
         let resources = if matches!(action.as_str(), "har-stop" | "har-save") {
             if let Some(dir) = p["resourcesDir"].as_str() {
                 let file = path

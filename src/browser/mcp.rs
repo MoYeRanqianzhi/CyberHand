@@ -20,6 +20,7 @@ mod remote;
 mod settings;
 mod shared;
 mod startup;
+pub(super) use settings::CommandDefaults;
 use settings::{Images, Settings};
 pub(crate) use startup::Transport;
 
@@ -1430,7 +1431,7 @@ impl Gateway {
                 "WebMCP disabled by the host"
             );
         }
-        self.settings.command(&action, &mut p);
+        self.settings.commands.command(&action, &mut p);
         if let Some(test) = &self.fixture {
             super::ipc::test::check_action(&action, Access::Tool)?;
             ensure!(
@@ -1622,7 +1623,7 @@ impl Gateway {
         };
         // Keep application declarations in their own lexical block. The
         // one-line initializer cannot move breakpoints onto a later line.
-        let code = if let Some(attribute) = &self.settings.test_id_attribute {
+        let code = if let Some(attribute) = &self.settings.commands.test_id_attribute {
             format!(
                 "selectors.setTestIdAttribute({});{{{code}\n}}",
                 json!(attribute)

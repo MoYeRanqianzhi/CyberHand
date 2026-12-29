@@ -6924,6 +6924,9 @@ def check_direct_options(cli,start,root):
     cli("open","--config=browser.json")
     try:
         assert cli("get-config")["result"]["idleTimeout"] == 3_600_000
+        config = cli("config-print")["result"]
+        assert config["timeouts"]["idle"] == 3_600_000 and config["browser"]["isolated"]
+        assert config["browser"]["contextOptions"]["viewport"]["width"] == 877
         buttons = "".join(f'<button id="b{i}">{name}</button>' for i, name in enumerate(
             ["first hit", "two", "three", "four", "five", "six", "second hit"]))
         cli("set-content", "<title>Names</title><main>"+buttons+"</main>")

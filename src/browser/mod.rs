@@ -743,6 +743,9 @@ impl Pool {
                 "HTTP origin filtering requires a locally launched browser"
             );
             let profile = profile::Profile::configured(home, owner, &name, &p, access, defaults)?;
+            if p.get("url").is_some() {
+                profile.commands.command("goto", &mut p);
+            }
             let script_owner = if let Some(stream) = &stream {
                 Some(stream.run())
             } else if mobile {
@@ -965,6 +968,7 @@ impl Pool {
         let entry = state
             .as_mut()
             .context("browser disconnected. Explicitly reopen the session")?;
+        entry.profile.commands.command(&action, &mut p);
         if (entry.script_owner.is_some() || entry.profile.electron.is_some())
             && access != Access::Direct
         {
@@ -1289,6 +1293,11 @@ impl Instance {
         match action {
             action if action.starts_with("electron-") => {
                 return Box::pin(self.browser.native_mut()?.execute(p)).await;
+            }
+            "config-print" => {
+                return Ok(
+                    json!({"browserId":self.browser.id(),"result":self.profile.config(self.attached)}),
+                );
             }
             "get-config" => {
                 return Ok(json!({"browserId":self.browser.id(),"result":self.profile.describe()}));
