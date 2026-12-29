@@ -630,7 +630,15 @@ impl PlaywrightBrowser {
                 }
             }
         };
-        Ok(self.reply(&tab, result, p["_realms"] == true))
+        let realms = p["_realms"] == true;
+        let mut response = self.reply(&tab, result, realms);
+        if realms && let Some(since) = p["_pagesSince"].as_u64() {
+            self.rpc.state(|s| {
+                s.journal
+                    .script_pages(since, &mut response, &self.contexts, || s.tabs(&self.root))
+            });
+        }
+        Ok(response)
     }
 
     // Keep one input reservation and a shared deadline across the

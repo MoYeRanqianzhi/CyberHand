@@ -36,6 +36,7 @@ struct Record {
 pub(super) struct Journal {
     rows: VecDeque<Record>,
     next: u64,
+    page_change: u64,
     floor: u64,
     bytes: usize,
 }
@@ -98,6 +99,11 @@ impl Journal {
             bytes = data.to_string().len();
         }
         self.next += 1;
+        if matches!(event, "page" | "close")
+            || event == "framenavigated" && data["parentId"].is_null()
+        {
+            self.page_change = self.next;
+        }
         self.bytes += bytes;
         self.rows.push_back(Record {
             entry: BrowserEvent {
@@ -115,6 +121,24 @@ impl Journal {
             self.bytes -= old.bytes;
         }
     }
+    // The synchronous page list in a script must also follow windows
+    // created by page code, even when there is no event subscription.
+    // Read the cursor and the authorized tabs under one state lock. A
+    // command with no page change pays only for the cursor, and a burst
+    // of navigations needs just the final URL of each surviving page.
+    pub(super) fn script_pages(
+        &self,
+        since: u64,
+        response: &mut Value,
+        contexts: &std::collections::BTreeMap<String, String>,
+        tabs: impl FnOnce() -> Vec<Tab>,
+    ) {
+        response["eventCursor"] = json!(self.next);
+        if self.page_change > since {
+            response["pageList"] = json!({"tabs": tabs(), "contexts": contexts});
+        }
+    }
+
     pub fn forget(&mut self, id: &str) {
         self.rows.retain(|r| {
             if r.entry.tab == id {

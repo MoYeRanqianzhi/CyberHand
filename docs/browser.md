@@ -1253,6 +1253,10 @@ await expect(page).toHaveURL(order)
 await page.unroute(order)
 ```
 
+无需先调用 `browser.info()`。页面操作返回时，`context.pages()` 和 `page.isClosed()` 会反映浏览器已报告的标签变化。弹窗可能在操作返回后才提交首个文档，需要精确等到它打开时请预先注册 `page.waitForEvent("popup")`。
+
+`on` 和 `once` 能收到同一上下文里其他标签触发的事件。脚本只等待监听器返回结果时也会继续收取事件，例如 `await new Promise(resolve => page.once("console", resolve))`。需要超时或取消时可用 `waitForEvent`。脚本或工作流返回后，监听器随它结束。
+
 事件等待可传入 `{signal: controller.signal}`。调用 `controller.abort(reason)` 会结束这一次等待并移除对应的临时监听器，异常名为 `AbortError`，`cause` 保留原始原因。设 `timeout: 0` 可以关闭超时，仍可主动取消。页面、上下文、调试会话、Worker、WebSocket 和 WebMCP 都支持这一用法。用 `prependListener` 将监听器放在同名事件的队首，`prependOnceListener` 只响应本对象的第一次匹配事件。
 
 关闭页面、上下文或浏览器时可以传入 `{reason: "任务结束"}`，正在进行的事件等待会收到带原因的关闭错误。等候关闭事件本身时仍会收到对应对象。Worker 退出、WebSocket 断开或报错也会结束该对象上已无法满足的等待，其他对象的等待不受影响。

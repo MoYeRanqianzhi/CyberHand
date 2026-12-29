@@ -648,17 +648,20 @@ impl Browser {
     /// Last known tab metadata. For a live document title, use
     /// [Self::refresh_tabs] or [Page::title].
     pub fn tabs(&self) -> Vec<Tab> {
-        self.wire.state(|s| {
-            s.targets
-                .iter()
-                .filter(|t| {
-                    t.info.kind == "page"
-                        && !t.storage_document
-                        && self.visible_context(s, &t.info.context)
-                })
-                .map(|t| t.info.clone())
-                .collect()
-        })
+        self.wire.state(|s| self.visible_tabs(s))
+    }
+
+    fn visible_tabs(&self, state: &events::State) -> Vec<Tab> {
+        state
+            .targets
+            .iter()
+            .filter(|t| {
+                t.info.kind == "page"
+                    && !t.storage_document
+                    && self.visible_context(state, &t.info.context)
+            })
+            .map(|t| t.info.clone())
+            .collect()
     }
 
     /// Chromium can report a URL in place of the document title. Refresh

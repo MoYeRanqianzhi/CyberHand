@@ -122,10 +122,70 @@ function __chListenerTasks(){
     }
 }
 
+// An event can resolve a user promise when no more page commands
+// follow. One scheduler per run or workflow shares the idle read among
+// all subscriptions. Foreground operations already drain their journals.
+// Keep idle reads bounded so a newly issued gesture can take the host.
+function __chEventLoop(){
+    const live=new Set(),starting=new Set()
+    let busy=0,alarm,reading,finished=false
+    async function request(promise){
+        busy++
+        try{return await promise}
+        finally{busy--;schedule()}
+    }
+    function schedule(){
+        if(finished || !live.size || busy || alarm || reading)return
+        alarm=__chDeadline()
+        alarm.wait(32).then(()=>{
+            alarm=undefined
+            if(finished || busy || !live.size)return
+            reading=pump().finally(()=>{reading=undefined;schedule()})
+        })
+    }
+    async function pump(){
+        // Spend one wait budget across the entire group. Additional
+        // listeners read the events accumulated during the same wait.
+        let waitMs=80
+        for(const events of Array.from(live)){
+            if(finished || busy)break
+            if(!events.listening()){live.delete(events);continue}
+            try{
+                await events.before()
+                if(!finished && events.listening()){
+                    await events.after(waitMs)
+                    waitMs=0
+                }
+            }catch(error){
+                events.failed(error)
+                live.delete(events)
+            }
+        }
+    }
+    async function finish(){
+        finished=true
+        live.clear()
+        alarm?.cancel()
+        __chTransports.delete(finish)
+        if(starting.size)await Promise.all(Array.from(starting))
+        if(reading)await reading
+    }
+    return {request,finish,watch(events){
+        if(finished)return
+        __chTransports.add(finish)
+        live.add(events)
+        // Reserve the cursor at registration. A timer on the page can
+        // fire well before the first idle wait begins.
+        const ready=events.before().catch(events.failed).finally(()=>starting.delete(ready))
+        starting.add(ready)
+        schedule()
+    }}
+}
+
 // Each subscription owns a cursor. Explicit waits register before returning
 // their promise. The bounded wait yields to other queued host operations,
 // including the click or navigation that will produce the next event.
-function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=new Set()) {
+function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=new Set(),loop) {
     const listeners=new Map()
     const tasks=__chListenerTasks()
     let lastDialog=0,waitingForDialog=0,failure
@@ -140,7 +200,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
     // and never require a command on a closed transport.
     const local=name=>!command || name==="error" || (wide && (name==="close" || name==="beforeclose"))
     const active=()=>!!failure || Array.from(listeners.keys()).some(name=>!local(name))
-    let cursor,dispatching=false,choosers=false,webmcp=false,ended=false
+    let cursor,arming,dispatching=false,choosers=false,webmcp=false,ended=false
     // On a connected page the peer must intercept the file dialog
     // before the gesture which opens it. Claim it only for this run.
     const start=async name=>{
@@ -160,6 +220,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
         if(first)group.unshift(item)
         else group.push(item)
         listeners.set(name,group)
+        if(loop && !local(name))loop.watch(subscription)
         return owner
     }
     owner.on=owner.addListener=(name,fn)=>add(name,fn,false,false)
@@ -299,27 +360,33 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
             }catch(error){await report(error)}
         }
     }
-    return {
+    const subscription={
         active,cancel,
+        listening:()=>!ended && !closingError && !owner.isClosed() && !failure && active(),
+        failed:error=>{if(!owner.isClosed() && !closingError)failure??={error}},
         child:(name,opts,terminal)=>wait(name,opts,null,false,terminal),
         navigation:(opts,initial)=>wait("framenavigated",opts,initial,true),
         wantsDialog:()=>waitingForDialog>0 || listeners.has("dialog"),
         emit,
         async before() {
             checkFailure()
+            if(arming)await arming
             if(active() && !dispatching && (cursor===undefined || (!wide && !choosers && listeners.has("filechooser")) ||
                 (!wide && !webmcp && listeners.has("webmcptoolsupdated")))){
-                const next=await start()
-                if(cursor===undefined)cursor=next
+                arming=start().then(next=>{
+                    if(cursor===undefined && active())cursor=next
+                }).finally(()=>{arming=undefined})
+                await arming
             }
         },
-        async after() {
+        async after(waitMs=0) {
             checkFailure()
             if(!active() || cursor===undefined || dispatching || ended)return
             dispatching=true
             try{
                 for(;;){
-                    const batch=await command("events",{after:cursor,contextWide:wide,_console:listeners.has("console")})
+                    const batch=await command("events",{after:cursor,waitMs,contextWide:wide,_console:listeners.has("console")})
+                    waitMs=0
                     cursor=batch.cursor
                     for(const row of batch.events){
                         if(!wide && row.event==="close")ended=true
@@ -336,6 +403,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
             checkFailure()
         }
     }
+    return subscription
 }
 
 // Keep capture arrays and regexp execution in this interpreter. Rust

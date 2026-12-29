@@ -7,6 +7,8 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
         constructor(message){super(message);this.name="TimeoutError"}
     }}
     const checkSignal=__chCheckSignal
+    const listeners=__chEventLoop()
+    defaults.finishListeners=listeners.finish
     // A pending navigation can depend on the next action in Promise.all.
     // Give the interpreter control while the browser waits for events.
     const navigationActions=["goto","reload","go-back","go-forward","set-content","wait-for-url","wait-for-load-state","wait-for-network-idle"]
@@ -167,8 +169,8 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
     function session(name) {
         if (sessions.has(name)) return sessions.get(name)
         let id, timeout, navigationTimeout, selected, initial,baseURL, userAgent, product, family, connected=false
-        let channel=false,applicationEvents,transport,logger
-        const submit=options=>transport?transport.submit(options):host(options)
+        let channel=false,applicationEvents,transport,logger,eventCursor=0
+        const submit=options=>listeners.request(transport?transport.submit(options):host(options))
         async function disconnected(){
             connected=false
             await cdp.close()
@@ -230,6 +232,11 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             // This bridge resumes suspended gestures. A raw tools.browser
             // invocation has no continuation loop and needs one final reply.
             const options = {...params, action, _realms:true, _yieldInput:true}
+            // Keep synchronous pages(), isClosed() and opener() in step
+            // with script-created windows. Journal reads have their own
+            // cursor and must deliver pending events before retiring a tab.
+            if((params.frames || params.contextWide || action==="tab-new") &&
+                action!=="events" && action!=="event-cursor")options._pagesSince=eventCursor
             withEngines(options)
             if(debuggerEvents){
                 options._cooperative=true
@@ -330,21 +337,24 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 family=meta.engine
                 connected=true
             }
-            if (refresh) {
+            const update=row.eventCursor>eventCursor
+            if(update)eventCursor=row.eventCursor
+            const inventory=refresh?row.result:update?row.pageList:undefined
+            if (inventory) {
                 // A connected browser can start with zero contexts. On a
                 // shared endpoint only the host's default has no name.
-                for (const key of Object.keys(row.result.contexts || {})) {
+                for (const key of Object.keys(inventory.contexts || {})) {
                     const local=key || undefined
-                    nativeContexts.set(row.result.contexts[key],local)
-                    if(row.transport==="playwright" || row.result.transport==="playwright")context(local)
+                    nativeContexts.set(inventory.contexts[key],local)
+                    if(channel)context(local)
                 }
                 for(const [name,workers] of Object.entries(row.serviceWorkers??{})){
                     const key=name || undefined
                     if(workers.length || contexts.has(key))context(key)._services.update({workers})
                 }
-                if(row.result.reusableContext!==undefined)
-                    reusable=row.result.reusableContext===null?undefined:context(row.result.reusableContext)
-                const current = row.result.tabs
+                if(inventory.reusableContext!==undefined)
+                    reusable=inventory.reusableContext===null?undefined:context(inventory.reusableContext)
+                const current = inventory.tabs
                 for (const [key, state] of pages) {
                     if (!current.some(t => t.id === key))retire(state)
                 }
@@ -757,7 +767,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     return ctx._services.decode(row)
                 const target=closedPages.get(row.tab)??bind(row.tab,key)
                 return target.page._decode(row)
-            },true,()=>options.timeout??timeout,delay)
+            },true,()=>options.timeout??timeout,delay,undefined,listeners)
             contexts.set(key,ctx)
             return ctx
         }
@@ -1263,7 +1273,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     default:return data
                 }
             }
-            const events=__chEmitter(page,raw,decode,false,()=>state.timeout??context(state.ctx)._options.timeout??timeout,delay,state.untilClose)
+            const events=__chEmitter(page,raw,decode,false,()=>state.timeout??context(state.ctx)._options.timeout??timeout,delay,state.untilClose,listeners)
             // Keep the originating tab even after the page is removed from
             // the context. A pending save must leave the host available to
             // close that same page or to observe its popup being dismissed.

@@ -55,14 +55,18 @@ function workflow(body) {
     const result = new Promise(resolve => { finish = resolve })
     async function execute() {
         let outcome
+        const defaults={}
         try {
-            const api = native.tools.browser ? __browserAPI(native.tools.browser,native.delay) : {}
+            const api = native.tools.browser ? __browserAPI(native.tools.browser,native.delay,defaults) : {}
             const value = await body({...api, tools:native.tools, agent:native.agent, pipeline, parallel})
             api.expect?._finish()
             outcome = {value}
         } catch (error) {
             outcome = {error}
         }
+        // A subscription is owned by its workflow. Finish the last
+        // bounded read before deciding whether any user call was dropped.
+        await defaults.finishListeners?.()
         if (await close() && !("error" in outcome)) {
             outcome = {error:new Error("Await every workflow operation before returning")}
         }

@@ -409,6 +409,7 @@ impl Browser {
     ) -> Result<Value> {
         let action = text(&request, "action")?.to_owned();
         let realms = request["_realms"] == true;
+        let pages_since = request["_pagesSince"].as_u64();
         let selected = request
             .get("tab")
             .map(|v| v.as_str().context("tab must be a stable ID"))
@@ -597,6 +598,14 @@ impl Browser {
                 let _ = timeout(Duration::from_secs(2), page.refresh_tree()).await;
             }
             response["realms"] = self.realm_data(&tab);
+            if let Some(since) = pages_since {
+                self.wire.state(|s| {
+                    s.journal
+                        .script_pages(since, &mut response, &self.contexts, || {
+                            self.visible_tabs(s)
+                        })
+                });
+            }
         }
         if let Some(dialog) = self.wire.state(|s| {
             s.targets
