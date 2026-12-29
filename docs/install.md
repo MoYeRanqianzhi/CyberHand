@@ -86,12 +86,14 @@ Linux 预编译程序在 Ubuntu 22.04 上构建。旧系统若缺少对应版本
 npm i -g --include=optional --allow-scripts=cyberhand cyberhand
 ```
 
-在 Windows 和 Linux 上，`--include=optional` 保留本机的 CPU 检测包，`--allow-scripts` 允许所选入口包在安装时通过 npm 获取同版本的程序并校验 SHA-256。合装包只检测一次，两个程序使用同一档位。检测器没有公开的命令，程序运行时也不需要 Node.js。命令默认安装最新发布的版本，要固定版本，在包名后加 `@` 和版本号。
+`--allow-scripts` 允许入口包在安装时通过 npm 获取对应版本的程序并校验 SHA-256。macOS 按运行 Node.js 的架构选择 Apple Silicon 或 Intel 构建。在 Windows 和 Linux 上，`--include=optional` 保留本机的 CPU 检测包，合装包只检测一次，两个程序使用同一档位。检测器没有公开的命令，程序运行时也不需要 Node.js。命令默认安装最新发布的版本，要固定版本，在入口包名后加 `@` 和版本号。
 
 确认目标机器支持相应档位后，也可以直接安装[对应的程序包](#持续集成与发布)。这种方式不运行安装脚本，也就跳过了 CPU 检测。入口包与程序包提供相同的长短命令，每个组件任选一种即可。
 
 ```sh
 npm i -g --ignore-scripts cyberhand-cli-linux-x64-gnu-v3
+# macOS Apple Silicon，Intel 请换成 @darwin-x64
+npm i -g --ignore-scripts cyberhand-cli@darwin-arm64
 ```
 
 入口包的 `0.0.0-alpha.0` 版本只提供文档，不含程序，用法见[为项目固定版本](#给其他-agent-使用的-skill)。
@@ -271,12 +273,14 @@ CI 还用项目声明的最低 Rust 版本检查 Linux 编译，并在 Xvfb 中�
 
 **crates.io**　按依赖顺序发布七个源码包：四个库 `cyberhand-config`、`cyberhand-computer-use`、`cyberhand-model-api` 与 `cyberhand-agent-core`，两个独立包 `cyberhand-cli` 与 `cyberhand-harness`，以及依赖它们同一精确版本的合装包 `cyberhand`。
 
-**npm**　同一版本发布 25 个无作用域包。先发布两个检测包 `cyberhand-cpu-win32-x64-msvc`、`cyberhand-cpu-linux-x64-gnu` 和 20 个程序包，再发布两个独立入口和合装入口 `cyberhand`。合装入口复用下表两行的程序包；在 Windows 或 Linux 基线包名末尾加上 `-v2`、`-v3` 或 `-v4`，即为其余三个[指令集档位](#x86-64-指令集)。
+**npm**　每次发布 25 个归档文件，使用 21 个已绑定可信发布的包名。先发布两个检测包 `cyberhand-cpu-win32-x64-msvc`、`cyberhand-cpu-linux-x64-gnu` 和 20 个程序包，再发布两个独立入口和合装入口 `cyberhand`。合装入口复用下表两行的程序包。在 Windows 或 Linux 基线包名末尾加上 `-v2`、`-v3` 或 `-v4`，即为其余三个[指令集档位](#x86-64-指令集)。
 
 | npm 入口包 | Windows x64 基线 | Linux x64 基线（glibc） | macOS Apple Silicon | macOS Intel |
 | --- | --- | --- | --- | --- |
-| `cyberhand-cli` | `cyberhand-cli-win32-x64-msvc` | `cyberhand-cli-linux-x64-gnu` | `cyberhand-cli-darwin-arm64` | `cyberhand-cli-darwin-x64` |
-| `cyberhand-harness` | `cyberhand-harness-win32-x64` | `cyberhand-harness-linux-x64-gnu` | `cyberhand-harness-darwin-arm64` | `cyberhand-harness-darwin-x64` |
+| `cyberhand-cli` | `cyberhand-cli-win32-x64-msvc` | `cyberhand-cli-linux-x64-gnu` | `cyberhand-cli@darwin-arm64` | `cyberhand-cli@darwin-x64` |
+| `cyberhand-harness` | `cyberhand-harness-win32-x64` | `cyberhand-harness-linux-x64-gnu` | `cyberhand-harness@darwin-arm64` | `cyberhand-harness@darwin-x64` |
+
+macOS 原生包与各自的入口共用包名，架构标签供免脚本安装使用。`latest` 始终指向通用入口。入口内部固定原生包的精确版本，例如 `1.2.3-alpha.1` 的 Apple Silicon 包为 `1.2.3-0.alpha.1.darwin-arm64`，正式版 `1.2.3` 对应 `1.2.3-0.darwin-arm64`。数字前缀让这类构建在版本排序中低于同版入口，更新架构标签也不会改变旧入口安装的文件。
 
 工作流使用显式编译目标，把构建脚本和过程宏保留在宿主指令集。每个档位都会检查可执行文件架构、动态依赖和 JPEG 编译选项。构建机只运行它支持的档位，日志会注明哪些更高档位只做了静态检查。安装测试验证自动选档、手动指定和拒绝不兼容的档位。
 

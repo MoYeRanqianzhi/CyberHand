@@ -13,10 +13,10 @@ $programs = @{
     harness = @('cyberhand-harness', 'chh')
 }
 
-# The Windows native pair uses two different suffixes. Resolve each name
-# separately for both the install request and the on-disk package check.
+# The Windows native pair uses two different suffixes. On macOS the
+# architecture is a registry tag, not part of the installed directory.
 function Get-CyberHandNativePackage($Component) {
-    if ($IsMacOS) { return "cyberhand-$Component-darwin-$($Platform.Split('-')[1])" }
+    if ($IsMacOS) { return "cyberhand-$Component" }
     if (-not $IsWindows) { return "cyberhand-$Component-linux-x64-gnu$level" }
     if ($Component -eq 'cli') { return "cyberhand-cli-win32-x64-msvc$level" }
     return "cyberhand-harness-win32-x64$level"
@@ -163,7 +163,12 @@ foreach ($selection in 'cli', 'harness', 'both') {
         # would pass each character to npm as a separate package name.
         $names = @(
             if ($bundle) { 'cyberhand' }
-            elseif ($native) { $components | ForEach-Object { Get-CyberHandNativePackage $_ } }
+            elseif ($native) {
+                $components | ForEach-Object {
+                    $name = Get-CyberHandNativePackage $_
+                    if ($IsMacOS) { "$name@darwin-$($Platform.Split('-')[1])" } else { $name }
+                }
+            }
             else { $components | ForEach-Object { "cyberhand-$_" } }
         )
         $options = @('--global', '--prefix', $prefix, '--registry', $Registry, '--cache', "$root/npm-cache",
