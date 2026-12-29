@@ -68,7 +68,7 @@ pub(crate) fn launch(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn spawn_service(mut command: Command) -> Result<impl FnMut() -> io::Result<Option<String>>> {
     use std::{os::unix::process::CommandExt, process::Stdio};
     command
@@ -214,7 +214,7 @@ pub(crate) async fn start(home: &Path) -> Result<Client> {
 pub async fn serve() -> Result<()> {
     let home = config::home()?;
     let listener = Server::bind(&home)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {

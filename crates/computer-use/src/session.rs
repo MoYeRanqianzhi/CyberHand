@@ -245,7 +245,7 @@ pub struct SessionWriter {
     _lock: File,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Drop for SessionWriter {
     fn drop(&mut self) {
         // flock belongs to the open file description. A concurrent fork
@@ -364,7 +364,7 @@ fn open_file(path: &Path, opts: &mut OpenOptions) -> Result<File> {
 // Logs, lock files and cursor generations can already exist. Opening a link
 // normally would redirect a later append or truncate to an unrelated file.
 fn checked_file(path: &Path, opts: &mut OpenOptions) -> Result<(File, u64)> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use rustix::fs::OFlags;
         use std::os::unix::fs::OpenOptionsExt;
@@ -381,7 +381,7 @@ fn checked_file(path: &Path, opts: &mut OpenOptions) -> Result<(File, u64)> {
     let file = opts.open(path)?;
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "expected a regular file");
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         ensure!(
@@ -421,7 +421,7 @@ pub fn valid(id: &str) -> bool {
 // directly, retaining their full resolution on each filesystem.
 #[cfg(windows)]
 type LogTime = u64;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 type LogTime = (i64, u32);
 type LogFile = (LogTime, usize, OsString);
 const LOG_SUFFIX: &[u8; 6] = b".jsonl";
@@ -443,7 +443,7 @@ fn listed_logs(root: &Path) -> Result<Vec<LogFile>> {
         }
         #[cfg(windows)]
         let modified = std::os::windows::fs::MetadataExt::last_write_time(&file.metadata()?);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let modified = {
             use std::os::unix::fs::MetadataExt;
             let status = file.metadata()?;
@@ -557,6 +557,13 @@ fn paged_logs(root: &Path) -> Result<Option<Vec<LogFile>>> {
 // Directory entries borrow this page until the next read. Skip locks
 // and cursor markers before copying names or fetching timestamps. Ask
 // for metadata relative to the same directory, without following links.
+// Darwin has no Linux getdents ABI. The portable iterator still applies
+// the common filename, ownership and no-follow checks before opening a log.
+#[cfg(target_os = "macos")]
+fn paged_logs(_root: &Path) -> Result<Option<Vec<LogFile>>> {
+    Ok(None)
+}
+
 #[cfg(target_os = "linux")]
 fn paged_logs(root: &Path) -> Result<Option<Vec<LogFile>>> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, open, statat};
