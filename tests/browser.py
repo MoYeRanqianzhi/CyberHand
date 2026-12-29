@@ -3084,6 +3084,10 @@ def check_aria_snapshots(cli):
         expect(tree[1].children).toEqual([{role:"listitem",text:"Red"},{role:"listitem",text:"27"},{role:"listitem",text:"Blue"}])
         expect(tree[2].children).toEqual(["Hello",{role:"link",name:"world",url:"/go/"},"again"])
         expect(await list.ariaSnapshotJSON({depth:0})).toEqual([{role:"list",name:"Items"}])
+        expect(await p.getByAriaSnapshot(yaml).count()).toBe(1)
+        expect(await list.getByAriaSnapshot('- listitem: /Bl.*/').innerText()).toBe("Blue")
+        expect(await p.locator('aria-template={"kind":"role","role":"heading","level":1}').innerText()).toBe("Books 27")
+        expect(await list.filter({has:p.getByAriaSnapshot('- listitem: Red')}).count()).toBe(1)
         await p.evaluate(()=>document.body.insertAdjacentHTML("beforeend",
             '<p>2026-01-12</p><p>0x10</p><p>+12</p><p>NULL</p><p>/pattern/</p><div role="!invalid BUTTON">Safe: #1</div>'))
         const doc=await p.ariaSnapshot()

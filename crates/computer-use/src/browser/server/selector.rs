@@ -452,6 +452,10 @@ fn parse(mut input: &str, depth: usize) -> Result<(Vec<Value>, Vec<Value>)> {
             "internal:describe" => continue,
             "nth" => json!({"by":"nth","value":body.parse::<i32>()?}),
             "visible" => json!({"by":"filter","value":{"visible":body.parse::<bool>()?}}),
+            "aria-template" => {
+                let tree = serde_json::from_str(body).context("expected ARIA template JSON")?;
+                json!(Locator::aria_template(tree)?)[0].take()
+            }
             "internal:role" | "role" => role(body, engine == "internal:role")?,
             "text" | "text:light" => legacy_text(body, engine.ends_with(":light"))?,
             "xpath" | "xpath:light" => json!({"by":"xpath","value":body}),

@@ -406,7 +406,7 @@ fn replayable(parts: &Value) -> bool {
         && steps.iter().all(|s| match s["by"].as_str() {
             Some(
                 "css" | "xpath" | "text" | "label" | "testId" | "placeholder" | "altText" | "title"
-                | "nth" | "role",
+                | "nth" | "role" | "ariaTemplate",
             ) => true,
             Some("and" | "or" | "within") => replayable(&s["value"]),
             Some("filter") => ["has", "hasNot"]

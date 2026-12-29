@@ -600,6 +600,10 @@ pub(super) fn path(
             "css" if opts["light"] == true => format!("css:light={}", text(step, "value")?),
             "css" | "xpath" => format!("{by}={}", text(step, "value")?),
             "ref" => format!("aria-ref={}", resolve(text(step, "value")?)?),
+            "ariaTemplate" => {
+                ensure!(value.is_object(), "expected ARIA template object");
+                format!("aria-template={value}")
+            }
             "custom" => {
                 ensure!(
                     value[0] == "query"

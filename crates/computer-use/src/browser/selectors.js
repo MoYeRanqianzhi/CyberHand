@@ -659,6 +659,16 @@ function (steps, operation, options, ...refs) {
   }
   function query(root,step) {
     const {by,value:v,options:opt={}}=step
+    if(by==="ariaTemplate"){
+      // Retain node identities only for this atomic lookup. Text nodes
+      // resolve to their owning element and never leave the renderer.
+      const element=root.nodeType===9?root.documentElement:root
+      if(!element)return []
+      const match=__chAriaTemplate(v)
+      const owners=new Map()
+      const {tree}=collectAria(element,{onNode:(row,node)=>owners.set(row,node)},semantics)
+      return match.targets(tree,element,owners)
+    }
     if(by==="custom"){
       const engine=refs[step.engine]
       if(typeof engine?.queryAll!=="function")throw Error("A selector engine needs queryAll(root, selector)")
@@ -811,7 +821,8 @@ function (steps, operation, options, ...refs) {
       Array.from(field.labels||[],el=>el.textContent).join(" ")].join(" ")
     return field.type==="password" || /pass(word|code)?|token|cc-|one-time|secret|otp|cvc|cvv|密码|验证码/i.test(hint)
   }
-  if (operation==="semantics") return {query,label,role,computedRole,level,visible,exposed,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}
+  const semantics={query,label,role,computedRole,level,visible,exposed,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}
+  if (operation==="semantics") return semantics
   // The console and picker may keep this callback for the life
   // of a document. Release text and visibility caches after each use.
   if (operation==="normalizer") return node=>{

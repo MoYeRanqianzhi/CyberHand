@@ -34,6 +34,7 @@ function (attribute, query, collect) {
       const by=m?.[1].replace(/^internal:/,""), value=m?.[2]
       if(by==="nth" && /^-?\d+$/.test(value))steps.push({by,value:Number(value)})
       else if(by==="visible")steps.push({by:"filter",value:{visible:value==="true"}})
+      else if(by==="aria-template")steps.push({by:"ariaTemplate",value:JSON.parse(value)})
       else if(by==="role"){
         const role=/^([\w-]+)(?:\[name=("(?:[^"\\]|\\.)*")([si]?)\])?$/.exec(value)
         if(!role)throw Error("Expected role or role with name")
@@ -101,6 +102,7 @@ function (attribute, query, collect) {
   }
   function lookups(prefix) {
     const methods={locator:(selector,opts)=>locator([...prefix,...parse(selector),...(opts?[filter(opts)]:[])])}
+    methods.getByAriaSnapshot=(source,opts={})=>locator([...prefix,{by:"ariaTemplate",value:__chAriaTemplate(source,opts.children).wire()}])
     for(const by of ["testId","altText","label","placeholder","text","title","role"]){
       methods["getBy"+by[0].toUpperCase()+by.slice(1)]=(value,opts={})=>{
         const options={...opts}

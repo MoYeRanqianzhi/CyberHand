@@ -804,6 +804,19 @@ await expect(page).toMatchAriaSnapshot(`
 
 模板按顺序匹配，允许中间有其他节点。用 `/children: equal` 精确匹配当前层，`deep-equal` 也检查后代，`contain` 恢复部分匹配。省略名称时可匹配任意名称，写 `""` 只匹配空名。
 
+用 `getByAriaSnapshot` 把模板变成可反复求值的定位器。例如，页面上有多个「保存」按钮，可以按所在区域的标题区分。选择单个角色时返回该元素，多项模板匹配容纳它们的节点。使用默认快照，不带临时引用或坐标。
+
+```js
+const card = page.getByAriaSnapshot(`
+  - article:
+    - heading "收货地址"
+    - button "保存"
+`)
+await card.getByRole("button", {name: "保存"}).click()
+```
+
+页面、框架、定位器和已启用的控制台助手都支持该方法。也可用 Playwright 的结构化选择器，例如 `ch browser click 'aria-template={"kind":"role","role":"button","name":"提交"}'`。Rust 用 `Locator::aria_template` 传入同一 JSON 对象。
+
 引用可交给 `page.getByRef(ref)` 或 CLI 的目标参数。引用只在所属标签和文档中使用，元素移除后需要重新获取。CLI 使用 `ch browser aria-snapshot` 或 `ch browser aria-snapshot-json --mode=ai --boxes`。MCP 的 `browser_snapshot` 可以指定 `format` 为 `yaml` 或 `json`。原生 `snapshot` 的增量游标独立保留。
 
 ## 文件快照断言

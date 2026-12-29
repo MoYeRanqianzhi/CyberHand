@@ -12,6 +12,7 @@ function __chLocatorText(frames,steps) {
         // the original selector as a quoted string for display only.
         if(by==="role" && options.match && display)return "locator("+quote(display)+")"
         if(by==="css")return "locator("+quote(options.light?"css:light="+value:value)+")"
+        if(by==="ariaTemplate")return "locator("+quote("aria-template="+JSON.stringify(value))+")"
         if(by==="xpath")return "locator("+quote("xpath="+value)+")"
         if(by==="nth")return value===0?"first()":value===-1?"last()":"nth("+value+")"
         if(by==="custom")return "locator("+quote(engine+"="+value)+")"

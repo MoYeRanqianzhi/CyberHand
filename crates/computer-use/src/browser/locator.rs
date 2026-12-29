@@ -11,6 +11,19 @@ use tokio::time::{Instant, sleep};
 
 const QUERY: &str = include_str!("selectors.js");
 
+// Keep tree collection and matching out of ordinary selector calls.
+// The lexical scope shares the same DOM nodes throughout one lookup,
+// even inside filters, dispatched events and nested locator chains.
+fn with_aria(query: &str) -> String {
+    format!(
+        "function(){{\n{}\n{}\nreturn ({query})(...arguments)\n}}",
+        include_str!("aria.js"),
+        include_str!("aria_template.js")
+    )
+}
+static ARIA_QUERY: LazyLock<String> = LazyLock::new(|| with_aria(QUERY));
+static ARIA_DISPATCH: LazyLock<String> = LazyLock::new(|| with_aria(&DISPATCH));
+
 // Decode the event dictionary in the same renderer task as the
 // selector. Locator references precede the event's own handle table.
 // Only static program text enters this function declaration.
@@ -55,6 +68,16 @@ impl Locator {
     }
     pub fn test_id(name: &str) -> Self {
         Self(vec![json!({"by":"testId","value":name})])
+    }
+    /// Locate an element with a Playwright JSON ARIA template. For
+    /// example, `{"kind":"role","role":"button","name":"Next"}`.
+    pub fn aria_template(template: Value) -> Result<Self> {
+        ensure!(
+            matches!(template["kind"].as_str(), Some("role" | "text"))
+                && template.to_string().len() <= 64 << 10,
+            "invalid ARIA locator template"
+        );
+        Ok(Self(vec![json!({"by":"ariaTemplate","value":template})]))
     }
     /// Resolve this entire locator independently under each matching
     /// parent. For example, nth(1) selects the second cell of each row.
@@ -375,12 +398,14 @@ impl<'b> Page<'b> {
         // A composite locator can contain snapshot references or handles
         // in either arm. Bind them in the same world as the outer query.
         // Follow only nested locator fields, never arbitrary option data.
+        let mut aria = false;
         let mut pending: Vec<_> = steps.iter_mut().collect();
         let mut count = 0;
         while let Some(step) = pending.pop() {
             count += 1;
             ensure!(count <= 128, "at most 128 nested locator steps");
             match step["by"].as_str() {
+                Some("ariaTemplate") => aria = true,
                 Some("within" | "or" | "and") => {
                     pending.extend(
                         step["value"]
@@ -494,6 +519,10 @@ impl<'b> Page<'b> {
         }
         let declaration = if channel {
             super::server::expect::QUERY
+        } else if aria && dispatch {
+            ARIA_DISPATCH.as_str()
+        } else if aria {
+            ARIA_QUERY.as_str()
         } else if dispatch {
             DISPATCH.as_str()
         } else {

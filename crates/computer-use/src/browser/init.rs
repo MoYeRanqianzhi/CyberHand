@@ -564,11 +564,12 @@ impl Browser {
             let attribute = p["attribute"].as_str().unwrap_or("data-testid");
             ensure!(attribute.len() <= 256, "test id attribute too long");
             format!(
-                "({})({}, ({}), ({}))",
+                "(()=>{{\n{}\n{}\nreturn ({}\n)({}, ({}\n), collectAria)}})()",
+                include_str!("aria.js"),
+                include_str!("aria_template.js"),
                 include_str!("console.js"),
                 json!(attribute),
-                include_str!("selectors.js"),
-                include_str!("aria.js")
+                include_str!("selectors.js")
             )
         } else if let Some(rec) = &recording {
             rec.source()

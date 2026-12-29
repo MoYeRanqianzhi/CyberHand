@@ -896,6 +896,13 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                         const scoped=prefix.length && selector?._steps?[{by:"within",value:path}]:path
                         return loc(prefix.concat(scoped,opts?[filter(opts)]:[]))
                     },
+                    // Convert once before crossing the host boundary. Both
+                    // native and remote engines receive the same data tree.
+                    getByAriaSnapshot(source,opts={}){
+                        if(typeof source!=="string")throw new TypeError("Expected an ARIA template string")
+                        const value=__chAriaTemplate(source,opts.children).wire()
+                        return loc(prefix.concat([{by:"ariaTemplate",value}]))
+                    },
                     frameLocator:selector=>makePage(state,frames.concat([prefix.concat(steps(selector))]),frame)
                 }
                 for (const by of ["role","text","label","placeholder","altText","title","testId","ref"]) {

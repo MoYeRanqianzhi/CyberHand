@@ -1,8 +1,10 @@
 // Compile the ARIA list dialect into a predicate shared by the local
 // interpreter and the browser channel's renderer-side assertions.
-// Template text never enters a JavaScript program or a browser selector.
+// YAML and the Playwright channel's JSON tree share one representation.
+// Only data crosses the protocol, never executable template expressions.
 function __chAriaTemplate(source,mode="contain"){
-    if(typeof source!=="string")throw new TypeError("Expected an ARIA snapshot template")
+    const structured=source && typeof source==="object"
+    if(!structured && typeof source!=="string")throw new TypeError("Expected an ARIA snapshot template")
     const root={children:[],mode}
     const parents=[{indent:-1,item:root}]
     const modes=["contain","equal","deep-equal"]
@@ -44,7 +46,40 @@ function __chAriaTemplate(source,mode="contain"){
         if(value!=="true" && value!=="false")invalid("expected a boolean for "+key)
         return value==="true"
     }
-    for(const original of source.split(/\r?\n/)){
+    // A channel template represents plain text with both a literal
+    // and a normalized form. A role name has a separate regex type.
+    function textValue(value){
+        if(typeof value?.raw!=="string")invalid("invalid text value")
+        if(!value.literal && value.raw.startsWith("/") && value.raw.endsWith("/") && value.raw.length>1)
+            return scalar(value.raw)
+        return normalize(value.raw)
+    }
+    function decode(data,depth){
+        if(depth>48)invalid("template is too deep")
+        if(data?.kind==="text")return {role:"text",text:textValue(data.text),children:[],props:{},states:{}}
+        if(data?.kind!=="role" || typeof data.role!=="string")invalid("expected a role or text node")
+        const item={role:data.role,states:{},props:{},children:[]}
+        if(typeof data.name==="string")item.name=normalize(data.name)
+        else if(typeof data.name?.pattern==="string")item.name={re:new RegExp(data.name.pattern)}
+        else if(data.name!==undefined)invalid("invalid role name")
+        for(const k of ["checked","disabled","expanded","active","invalid","level","pressed","required","selected"]){
+            if(data[k]!==undefined)item.states[k]=state(k,String(data[k]))
+        }
+        for(const k of ["url","placeholder"]){
+            if(data.props?.[k]!==undefined)item.props[k]=textValue(data.props[k])
+        }
+        if(data.containerMode!==undefined){
+            if(!modes.includes(data.containerMode))invalid("unknown children mode")
+            item.mode=data.containerMode
+        }
+        if(data.children!==undefined){
+            if(!Array.isArray(data.children))invalid("expected a children list")
+            item.children=data.children.map(child=>decode(child,depth+1))
+        }
+        return item
+    }
+    if(structured)root.children.push(decode(source,0))
+    for(const original of structured?[]:source.split(/\r?\n/)){
         ++line
         const raw=original.trim()
         if(!raw || raw.startsWith("#"))continue
@@ -107,7 +142,8 @@ function __chAriaTemplate(source,mode="contain"){
     }
     function node(row,item,inherited){
         if(typeof row==="string")row={role:"text",text:row}
-        if(row.role!==item.role || !matches(row.name??"",item.name) || !matches(row.text,item.text))return false
+        if(item.role==="fragment"?row.role==="text":row.role!==item.role)return false
+        if(!matches(row.name??"",item.name) || !matches(row.text,item.text))return false
         for(const [key,value] of Object.entries(item.states)){
             if(key==="box"){
                 if(!row.box || ["x","y","width","height"].map(k=>Math.round(row.box[k])).join(",")!==value)return false
@@ -161,5 +197,50 @@ function __chAriaTemplate(source,mode="contain"){
         }
         return matches
     }
-    return {test,select,boxes,mode:ai?"ai":"default"}
+    // The wire format carries a single role, text, or fragment root.
+    // A fragment matches the container, not each matching child.
+    function wire(){
+        if(ai || boxes)throw new Error("Use a default ARIA snapshot without references or boxes")
+        function value(text){
+            const raw=typeof text==="string"?text:text.literal
+            const result={raw,normalized:normalize(raw)}
+            if(typeof text==="string" && raw.startsWith("/") && raw.endsWith("/"))result.literal=true
+            return result
+        }
+        function encode(item){
+            if(item.role==="text"){
+                if(item.text===undefined)invalid("missing text value")
+                return {kind:"text",text:value(item.text)}
+            }
+            const data={kind:"role",role:item.role,...item.states}
+            if(item.name!==undefined)data.name=typeof item.name==="string"?item.name:{pattern:item.name.re.source}
+            if(item.mode)data.containerMode=item.mode
+            if(item.children.length)data.children=item.children.map(encode)
+            if(item.text!==undefined)data.children=[{kind:"text",text:value(item.text)}]
+            for(const [key,v] of Object.entries(item.props)){
+                data.props??={}
+                data.props[key]=value(v)
+            }
+            return data
+        }
+        if(root.children.length===1 && root.mode==="contain")return encode(root.children[0])
+        return {kind:"role",role:"fragment",containerMode:root.mode,children:root.children.map(encode)}
+    }
+    function targets(rows,element,owners){
+        const template=root.children[0], result=new Set()
+        function visit(row,parent){
+            const text=typeof row==="string" || row.role==="text"
+            const owner=text?parent:owners.get(row)??parent
+            if(node(row,template,"contain")){
+                result.add(owner)
+                return
+            }
+            if(text)return
+            if(row.text!==undefined)visit(row.text,owner)
+            for(const child of row.children||[])visit(child,owner)
+        }
+        visit({role:"fragment",children:rows},element)
+        return Array.from(result)
+    }
+    return {test,select,wire,targets,boxes,mode:ai?"ai":"default"}
 }
