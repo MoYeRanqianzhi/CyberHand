@@ -387,6 +387,20 @@ fn inkEdge(label: vec2f, size: vec2f) -> vec2f {
     return vec2f(max(peak.x, peak.y), dot(corners, vec4f(.25)));
 }
 
+// AppKit does not expose arbitrary pixels from the other applications
+// behind this window to Metal. Limit the contrasting underprint to a
+// subpixel fringe around each stroke. A full-strength tint across a menu
+// would obscure the same desktop colors the clear lens should transmit.
+fn popupLetter(layer: vec4f, pixel: vec2f, light: vec3f, alpha: f32) -> vec4f {
+    var base = layer;
+    if appKitMaterial() {
+        let fringe = inkEdge(pixel, vec2f(textureDimensions(ink)));
+        let under = select(vec3f(1.), vec3f(.02,.03,.06), u.desktopBlend > 2.5);
+        base = coat(base, under, .53 * fringe.x + .19 * fringe.y);
+    }
+    return coat(base, popupInk(light), alpha);
+}
+
 // A cool edge behind the pearly strokes keeps small type visible even
 // when the live desktop underneath the lens is white. Sample the same
 // rasterized mask as the editor, only within the bounds of the label.
@@ -872,7 +886,7 @@ fn toolbar(pixel: vec2f, mask: bool) -> vec4f {
     let tone = select(vec3f(.26,.47,.92), vec3f(.96,.32,.44), playing);
     lens = coat(lens, tone, accent);
     if !separateInk() {
-        lens = coat(lens, popupInk(transmitted), coverage);
+        lens = popupLetter(lens, pixel, transmitted, coverage);
     }
     return resolveGlass(lens * inside(d), uv, inside(d));
 }
@@ -1068,7 +1082,7 @@ fn details(frag: vec2f) -> vec4f {
         }
     }
     if separateInk() { return layer; }
-    return coat(layer, popupInk(split), coverage);
+    return popupLetter(layer, pixel, split, coverage);
 }
 
 // A frozen desktop stays at 1:1. Selection and crosshair use physical

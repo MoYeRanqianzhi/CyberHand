@@ -17,7 +17,10 @@ typedef struct { float x, y, width, height, radius; } CHLens;
 @end
 
 @implementation CHSurface
+// The glass never participates in responder selection. The hosting
+// view still owns selection, keyboard focus, IME and file drops.
 - (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)isFlipped { return YES; }
 - (void)refresh {
     NSWindow *window = self.window;
@@ -41,11 +44,28 @@ typedef struct { float x, y, width, height, radius; } CHLens;
 - (void)observe {
     // AppKit has no public per-window input shape API. Reuse the exact
     // physical bands that drive the other backends, and switch before the
-    // first click. Only motion is observed, never keyboard contents.
+    // first click. No key events or global mouse presses are observed.
     __weak CHSurface *weak = self;
     NSEventMask mask = NSEventMaskMouseMoved | NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp;
     self.local = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
-        [weak refresh]; return event;
+        if (event.type == NSEventTypeMouseMoved) [weak refresh];
+        else {
+            // Do not change click-through until the owning view has
+            // received the release, especially at a rounded boundary.
+            dispatch_async(dispatch_get_main_queue(), ^{ [weak refresh]; });
+            // On Tahoe the transparent glass subtree can swallow the
+            // release even though mouseDown reaches winit. Deliver the
+            // original local release to its own content view exactly
+            // once. winit derives both cursor position and button state
+            // from this event, so dragging out still cancels the click.
+            NSView *content = weak.superview;
+            if (event.type == NSEventTypeLeftMouseUp && content &&
+                event.window && event.window == content.window) {
+                [content mouseUp:event];
+                return nil;
+            }
+        }
+        return event;
     }];
     self.global = [NSEvent addGlobalMonitorForEventsMatchingMask:mask handler:^(NSEvent *event) {
         (void)event;
@@ -82,6 +102,10 @@ void *ch_material_attach(void *ptr, bool snip) {
         window.hasShadow = NO;
         window.animationBehavior = NSWindowAnimationBehaviorNone;
         window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenAuxiliary;
+        // A press on an undecorated transparent window may otherwise
+        // enter AppKit's background drag loop and swallow mouseUp. Only
+        // the editor grip and unused caption request a native drag.
+        window.movableByWindowBackground = NO;
         window.acceptsMouseMovedEvents = YES;
         CHSurface *host = [[CHSurface alloc] initWithFrame:view.bounds];
         host.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -97,25 +121,40 @@ void *ch_material_attach(void *ptr, bool snip) {
         plane.wantsLayer = YES;
         host.plane = plane;
         [host addSubview:plane];
-        if (!host.passive) [host observe];
+        if (!window.ignoresMouseEvents) [host observe];
         return (__bridge void *)layer;
     }
 }
 
-static NSView *material(NSRect frame, CGFloat corner, bool clear) {
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-    if (@available(macOS 26.0, *)) {
-        NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:frame];
-        glass.cornerRadius = corner;
-        glass.style = clear ? NSGlassEffectViewStyleClear : NSGlassEffectViewStyleRegular;
+// Resolve the class through AppKit on the running OS. A Sonoma binary
+// must load before the Tahoe class exists, even when linked with full LTO
+// and no separate compiler runtime in the standalone executable. Keep this
+// small list of public setters local to the native material adapter.
+@protocol CHGlassView <NSObject>
+- (void)setStyle:(NSInteger)style;
+- (void)setCornerRadius:(CGFloat)corner;
+@end
+
+static NSView *material(NSRect frame, CGFloat corner, bool editor) {
+    Class glassClass = NSClassFromString(@"NSGlassEffectView");
+    if (glassClass && [glassClass instancesRespondToSelector:@selector(setStyle:)] &&
+        [glassClass instancesRespondToSelector:@selector(setCornerRadius:)]) {
+        NSView<CHGlassView> *glass = [[glassClass alloc] initWithFrame:frame];
+        [glass setCornerRadius:corner];
+        // Regular glass washes the colors out of large settings sheets.
+        // Clear keeps the desktop visible under the moving lens. Only
+        // the compositor sees those pixels. Metal draws the foreground.
+        // Public NSGlassEffectViewStyleClear raw value. Older SDKs lack
+        // this declaration even when the resulting build runs on Tahoe.
+        const NSInteger clearStyle = 1;
+        [glass setStyle:clearStyle];
         return glass;
     }
-#endif
     // Sonoma and Sequoia still have behind-window vibrancy. Use a real
     // composited blur, not a captured desktop that can go stale or prompt.
     NSVisualEffectView *effect = [[NSVisualEffectView alloc] initWithFrame:frame];
     effect.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    effect.material = clear ? NSVisualEffectMaterialMenu : NSVisualEffectMaterialPopover;
+    effect.material = editor ? NSVisualEffectMaterialHUDWindow : NSVisualEffectMaterialPopover;
     effect.state = NSVisualEffectStateActive;
     effect.wantsLayer = YES;
     effect.layer.masksToBounds = YES;
@@ -145,13 +184,11 @@ bool ch_material_region(void *ptr, const CHBand *bands, size_t count,
             } else {
                 NSView *lens = host.materials[i];
                 lens.frame = frame;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-                if (@available(macOS 26.0,*)) {
-                    if ([lens isKindOfClass:NSGlassEffectView.class])
-                        ((NSGlassEffectView *)lens).cornerRadius = rect.radius;
-                } else
-#endif
-                { lens.layer.cornerRadius = rect.radius; }
+                if ([lens isKindOfClass:NSVisualEffectView.class]) {
+                    lens.layer.cornerRadius = rect.radius;
+                } else {
+                    [(id<CHGlassView>)lens setCornerRadius:rect.radius];
+                }
             }
         }
         [host refresh];

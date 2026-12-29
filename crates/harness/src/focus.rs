@@ -228,14 +228,16 @@ impl Previous {
 
 /// Show a supplementary window without changing the keyboard destination.
 /// Active menus and questions request focus explicitly after presentation.
-pub fn present(window:&Window) -> anyhow::Result<()>{
-    #[cfg(target_os="macos")]
+pub fn present(window: &Window) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
     {
-        unsafe extern "C"{fn ch_order(view:*mut std::ffi::c_void);}
+        unsafe extern "C" {
+            fn ch_order(view: *mut std::ffi::c_void);
+        }
         // SAFETY: the winit thread owns the view for the entire call.
-        unsafe{ch_order(crate::macos::view(window)?)};
+        unsafe { ch_order(crate::macos::view(window)?) };
     }
-    #[cfg(not(target_os="macos"))]
+    #[cfg(not(target_os = "macos"))]
     window.set_visible(true);
     Ok(())
 }

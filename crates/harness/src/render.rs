@@ -187,7 +187,12 @@ impl Canvas {
             instance.create_surface(window)?
         };
         #[cfg(target_os = "macos")]
-        let surface = crate::macos::surface(&instance, &window, frame.info == Frame::SNIP)?;
+        let surface = {
+            if frame.info != Frame::SNIP {
+                frame.blend = DesktopBlend::AppKit;
+            }
+            crate::macos::surface(&instance, &window, frame.info == Frame::SNIP)?
+        };
         #[cfg(any(windows, target_os = "macos"))]
         let adapter = match cached {
             Some(gpu) if gpu.adapter.is_surface_supported(&surface) => gpu.adapter.clone(),
@@ -310,7 +315,11 @@ impl Canvas {
         // A popup samples its own desktop region, never the pixels behind
         // the input bar. Native blur needs no second screen capture.
         frame.matte = crate::wayland();
-        let bg = if frame.live() || frame.matte {
+        #[cfg(target_os = "macos")]
+        {
+            frame.blend = DesktopBlend::AppKit;
+        }
+        let bg = if frame.live() || frame.matte || cfg!(target_os = "macos") {
             None
         } else {
             Some(Backdrop::behind(&window, frame.scale))
@@ -519,6 +528,8 @@ pub enum DesktopBlend {
     #[default]
     Alpha = 0,
     Live = 1,
+    #[cfg(target_os = "macos")]
+    AppKit = 2,
 }
 
 /// Text endpoints are physical pixels from the shaper. Attachments and
@@ -1121,10 +1132,16 @@ impl Renderer {
         // The first four rows contain pixel coordinates and state. Send the
         // logical dimensions separately so hit testing and the clip share
         // exactly the same layout as the shader.
-        #[cfg(target_os = "macos")]
-        let blend = crate::macos::material();
-        #[cfg(not(target_os = "macos"))]
+        // Only mapped glass windows have a native backdrop. Offscreen
+        // tests provide their own texture, and a snip must show exactly
+        // its captured image without substituting a system appearance.
         let blend = f.blend as i8 as f32;
+        #[cfg(target_os = "macos")]
+        let blend = if f.blend == DesktopBlend::AppKit {
+            crate::macos::material()
+        } else {
+            blend
+        };
         let mut data = [0.; FRAME_FLOATS];
         data[..PARAMS - 8].copy_from_slice(&[
             width as f32,

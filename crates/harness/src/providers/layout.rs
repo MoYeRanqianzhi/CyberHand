@@ -1184,7 +1184,11 @@ impl Ui<'_, '_> {
         } else if form.is_some() {
             self.p.text(
                 r(info, y + 14., end - info, 42.),
-                tr("Ctrl+S 保存", "Ctrl+S to save"),
+                if cfg!(target_os = "macos") {
+                    tr("⌘S 保存", "⌘S to save")
+                } else {
+                    tr("Ctrl+S 保存", "Ctrl+S to save")
+                },
                 12.,
                 Ink::Hint,
             );
