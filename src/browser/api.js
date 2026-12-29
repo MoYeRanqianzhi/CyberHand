@@ -287,8 +287,12 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                         if(row.callback.kind==="dialog")await dispatchDialog(row.callback)
                         else{
                             const handler=handlers.get(row.callback.handler)
-                            if(!handler)throw new Error("The browser callback is no longer active")
-                            await handler.invoke(row.callback)
+                            if(handler)await handler.invoke(row.callback)
+                            else if(row.callback.kind==="route"){
+                                // Unregistration can overtake a ticket that
+                                // was already queued for this interpreter.
+                                await send("route-answer",{tab:row.callback.tab,ticket:row.callback.ticket,decision:"fallback",options:{}})
+                            }else throw new Error("The browser callback is no longer active")
                         }
                     }catch(error){
                         await submit({...resume,action:"abandon-operation"})
@@ -461,35 +465,71 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     const rule=await raw("route-from-har",typeof har==="string"?{...options,filename:har}:{...options,har})
                     id=rule.id
                 }
-                if(predicate)handlers.set(id,{match:url,owner,invoke:async item=>{
+                if(predicate)registerRoute(id,url,undefined,async(item,entry)=>{
                     const accept=await check(new URL(item.request.url))
+                    if(entry.removed)return skip(item)
                     await raw("route-answer",{ticket:item.ticket,decision:accept?"har-accept":"har-skip"})
-                }})
+                })
+            }
+            // Removing a rule stops new matches immediately. An invocation
+            // already holding a Rust ticket can still answer it. Track each
+            // invocation separately, including overlapping calls on a context.
+            const skip=item=>raw("route-answer",{ticket:item.ticket,decision:"fallback",options:{}})
+            function registerRoute(id,match,fn,invoke){
+                const entry={match,fn,owner,running:new Set(),invoke:async item=>{
+                    if(entry.removed)return skip(item)
+                    let finish
+                    const pending=new Promise(resolve=>{finish=resolve})
+                    entry.running.add(pending)
+                    try{await invoke(item,entry)}
+                    catch(error){
+                        if(!entry.ignoreErrors)throw error
+                        // A failed HAR predicate or a closed page may no
+                        // longer have an active ticket at this point.
+                        if(!fn)try{await skip(item)}catch{}
+                    }finally{entry.running.delete(pending);finish()}
+                }}
+                handlers.set(id,entry)
             }
             owner.route=async(match,fn,opts={})=>{
                 if(typeof fn!=="function")throw new TypeError("Expected a route handler")
                 const check=urlPredicate(match)
                 const rule=await raw("route",{...opts,pattern:check?"**/*":pattern(match),handler:true,urlPredicate:!!check})
-                handlers.set(rule.id,{match,fn,owner,invoke:async item=>{
+                registerRoute(rule.id,match,fn,async(item,entry)=>{
                     const source=item.serviceWorker?owner._services.source(item.serviceWorker):pages.get(item.tab)?.page??owner
                     const req=__chTraffic(source,raw,true)(item.request).request
                     const answer=(decision,options)=>raw("route-answer",{ticket:item.ticket,decision,options})
-                    const accept=check?async url=>await check(url) && await answer("claim"):null
-                    return __chRoute(fn,req,answer,accept,owner)
-                }})
+                    const accept=check?async url=>await check(url) && !entry.removed && await answer("claim"):null
+                    return __chRoute(fn,req,answer,accept,entry)
+                })
             }
-            owner.unroute=async(match,fn)=>{
+            async function removeRoutes(match,fn,behavior){
                 const check=urlPredicate(match)
-                if(fn===undefined && !check)await raw("unroute",match!==undefined?{pattern:pattern(match)}:{})
+                const selected=[]
+                const pending=[]
                 for(const [key,item] of handlers){
                     if(item.owner!==owner || (fn!==undefined && fn!==item.fn))continue
                     if(match!==undefined && match!==item.match &&
                        (!(match instanceof RegExp) || String(match)!==String(item.match)))continue
-                    if(fn!==undefined || check)await raw("unroute",{id:key})
-                    handlers.delete(key)
+                    selected.push([key,item])
+                    item.removed=true
+                    if(behavior==="ignoreErrors")item.ignoreErrors=true
+                    if(behavior==="wait")pending.push(...item.running)
                 }
+                try{
+                    if(fn===undefined && !check)await raw("unroute",match!==undefined?{pattern:pattern(match)}:{})
+                    for(const [key] of selected){
+                        if(fn!==undefined || check)await raw("unroute",{id:key})
+                        handlers.delete(key)
+                    }
+                }catch(error){
+                    for(const [,item] of selected)item.removed=item.ignoreErrors=false
+                    throw error
+                }
+                if(pending.length)await Promise.all(pending)
             }
-            owner.unrouteAll=()=>owner.unroute()
+            owner.unroute=(match,fn)=>removeRoutes(match,fn)
+            owner.unrouteAll=options=>removeRoutes(undefined,undefined,options?.behavior)
             return async(state,callback)=>{
                 const existing=state.callbacks.get(callback)
                 if(existing)return existing.ready

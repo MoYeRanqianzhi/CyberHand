@@ -57,17 +57,54 @@ function __chListen(owner,name,opts,ms,delay,pump){
     },()=>{if(receive)owner.off(name,receive)})
 }
 
+// A listener can outlive the command that published its event. Keep the
+// original rejection available to a waiting remover, while the event
+// dispatcher reports only failures that no remover has taken over.
+function __chListenerTasks(){
+    const pending=new Set()
+    return {
+        track(name,result){
+            if(typeof result?.then!=="function")return
+            const item={name,promise:Promise.resolve(result),observed:false}
+            pending.add(item)
+            return item.promise.then(
+                ()=>{pending.delete(item)},
+                error=>{pending.delete(item);if(!item.observed)throw error}
+            )
+        },
+        removed(owner,name,options){
+            if(!options)return owner
+            const wait=options.behavior==="wait"
+            if(!wait && options.behavior!=="ignoreErrors")return Promise.resolve()
+            const selected=[]
+            for(const item of pending){
+                if(name!==undefined && item.name!==name)continue
+                item.observed=true
+                if(wait)selected.push(item.promise)
+            }
+            return wait?Promise.all(selected).then(()=>{}):Promise.resolve()
+        }
+    }
+}
+
 // Each subscription owns a cursor. Explicit waits register before returning
 // their promise. The bounded wait yields to other queued host operations,
 // including the click or navigation that will produce the next event.
 function __chEmitter(owner, command, decode, wide, timeout, delay) {
     const listeners=new Map()
-    let lastDialog=0,waitingForDialog=0
+    const tasks=__chListenerTasks()
+    let lastDialog=0,waitingForDialog=0,failure
+    function checkFailure(){
+        if(!failure)return
+        const {error}=failure
+        failure=undefined
+        throw error
+    }
     // Browser and context teardown can finish after the native object
     // disappears. These notifications originate in the owning script
     // and never require a command on a closed transport.
     const local=name=>!command || name==="error" || (wide && (name==="close" || name==="beforeclose"))
-    const active=()=>Array.from(listeners.keys()).some(name=>!local(name))
+    const active=()=>!!failure || Array.from(listeners.keys()).some(name=>!local(name))
     let cursor,dispatching=false,choosers=false,webmcp=false,ended=false
     // On a connected page the peer must intercept the file dialog
     // before the gesture which opens it. Claim it only for this run.
@@ -103,11 +140,11 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
         if(!listeners.size)cursor=undefined
         return owner
     }
-    owner.removeAllListeners=async name=>{
+    owner.removeAllListeners=(name,options)=>{
         if(name===undefined)listeners.clear()
         else listeners.delete(name)
         if(!listeners.size)cursor=undefined
-        return owner
+        return tasks.removed(owner,name,options)
     }
     owner.listenerCount=name=>listeners.get(name)?.length??0
     owner.listeners=name=>(listeners.get(name)||[]).map(item=>item.fn)
@@ -152,16 +189,26 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
         }
         const group=listeners.get(name)
         if(!group)return
+        // Prompts and file pickers need a decision before their suspended
+        // gesture resumes. Other events must let the emitting action return
+        // even if a handler is awaiting a later command on this same page.
+        const blocking=name==="dialog" || name==="filechooser" || name==="beforeclose" || !command
+        const report=async error=>{
+            if(name==="error" || !listeners.has("error"))throw error
+            await emit("error",error)
+        }
         for(const item of group.slice()){
             if(item.once) {
                 const index=group.indexOf(item)
                 if(index!==-1)group.splice(index,1)
-                if(!group.length)listeners.delete(name)
+                if(!group.length && listeners.get(name)===group)listeners.delete(name)
             }
-            try{await item.fn(value)}catch(error){
-                if(name==="error" || !listeners.has("error"))throw error
-                await emit("error",error)
-            }
+            try{
+                const running=tasks.track(name,item.fn(value))
+                if(!running)continue
+                if(blocking)await running
+                else running.catch(report).catch(error=>{failure??={error}})
+            }catch(error){await report(error)}
         }
     }
     return {
@@ -170,6 +217,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
         wantsDialog:()=>waitingForDialog>0 || listeners.has("dialog"),
         emit,
         async before() {
+            checkFailure()
             if(active() && !dispatching && (cursor===undefined || (!wide && !choosers && listeners.has("filechooser")) ||
                 (!wide && !webmcp && listeners.has("webmcptoolsupdated")))){
                 const next=await start()
@@ -177,6 +225,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
             }
         },
         async after() {
+            checkFailure()
             if(!active() || cursor===undefined || dispatching || ended)return
             dispatching=true
             try{
@@ -193,6 +242,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
                 dispatching=false
                 if(!listeners.size)cursor=undefined
             }
+            checkFailure()
         }
     }
 }
@@ -432,7 +482,8 @@ function __chTraffic(page,command,intercepted=false) {
 
 // The continuation stays with Rust. A callback can close over script
 // variables but can answer a particular intercepted request only once.
-async function __chRoute(fn,request,answer,predicate,owner) {
+async function __chRoute(fn,request,answer,predicate,entry) {
+    const {owner}=entry
     let done
     function finish(decision,params={}){
         if(done)throw new Error("Route already handled")
@@ -478,6 +529,11 @@ async function __chRoute(fn,request,answer,predicate,owner) {
         if(!done)throw new Error("Route handler returned without a decision")
         return await done
     }catch(error){
+        if(entry.ignoreErrors){
+            if(done)try{await done}catch{}
+            if(!done)try{await route.fallback()}catch{}
+            return
+        }
         if(!owner.listenerCount("error"))throw error
         // Failure before a decision aborts this request. A handler
         // throwing after fulfill or fallback cannot revoke that reply.
@@ -491,6 +547,7 @@ async function __chRoute(fn,request,answer,predicate,owner) {
 // listener sees the same ordering as a listener on the enclosing page.
 function __chChildEvents(owner,parent,aliases,belongs,convert=(_,v)=>v){
     const listeners=[]
+    const tasks=__chListenerTasks()
     function remove(entry){
         parent.off(entry.event,entry.wrap)
         const index=listeners.indexOf(entry)
@@ -502,7 +559,7 @@ function __chChildEvents(owner,parent,aliases,belongs,convert=(_,v)=>v){
         const item={name,event,fn,wrap:async value=>{
             if(!belongs(name,value))return
             if(once)remove(item)
-            await fn(convert(name,value))
+            await tasks.track(name,fn(convert(name,value)))
         }}
         // A nonmatching event from a sibling must not consume a once
         // subscription. Apply ordering at both the parent and child.
@@ -522,9 +579,9 @@ function __chChildEvents(owner,parent,aliases,belongs,convert=(_,v)=>v){
         if(item)remove(item)
         return owner
     }
-    owner.removeAllListeners=async name=>{
+    owner.removeAllListeners=(name,options)=>{
         for(const item of listeners.slice())if(name===undefined||item.name===name)remove(item)
-        return owner
+        return tasks.removed(owner,name,options)
     }
     owner.waitForEvent=async(name,options={})=>{
         const predicate=typeof options==="function"?options:options.predicate
