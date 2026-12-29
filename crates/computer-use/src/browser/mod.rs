@@ -114,6 +114,7 @@ pub use upload::file_content_type;
 use url::Url;
 use uuid::Uuid;
 pub use video::{RecordedVideo, VideoOptions, VideoSize};
+pub use wire::Transport as CdpTransport;
 use wire::Wire;
 
 // A path describes a resource on the browser's own machine. Only an

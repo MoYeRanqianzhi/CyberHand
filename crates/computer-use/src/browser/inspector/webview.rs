@@ -11,13 +11,9 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{collections::HashMap, time::Duration};
-use tokio::{net::TcpStream, sync::mpsc, time::timeout};
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async, tungstenite::client::IntoClientRequest,
-};
+use tokio::{sync::mpsc, time::timeout};
+use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
 use url::Url;
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 impl Browser {
     /// Attach to a trusted WebKit Web Inspector. HTTP(S) names a
@@ -65,7 +61,6 @@ impl Browser {
                 _ => bail!("expected a Web Inspector HTTP(S) or WS(S) endpoint"),
             }
             ensure!(!pages.is_empty(), "no inspectable WebKit pages");
-            let count = pages.len();
             let sockets = stream::iter(pages)
                 .map(|url| {
                     let headers = &headers;
@@ -83,32 +78,7 @@ impl Browser {
                 .await
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?;
-            let wire = Wire::start(webviews(sockets));
-            wire.state(|s| {
-                s.engine = Engine::WebKit;
-                s.local_files = false;
-            });
-            let mut browser = Self::from_wire(wire, false).await?;
-            browser.artifacts = options.artifacts;
-            // The socket upgrade can precede the page's first target.
-            // Keep discovery order independent of renderer startup order.
-            let tabs = browser
-                .wire
-                .wait(|s| {
-                    (0..count)
-                        .map(|i| {
-                            let target = s.find(&format!("view-{i}"))?;
-                            Some(target.info.id.clone())
-                        })
-                        .collect::<Option<Vec<_>>>()
-                })
-                .await?;
-            for id in &tabs {
-                browser.wait_initialized(id).await?;
-            }
-            browser.selected = tabs[0].clone();
-            browser.read_webkit_version().await?;
-            Ok(browser)
+            Self::from_webviews(sockets, options).await
         };
         if limit.is_zero() {
             task.await
@@ -118,11 +88,66 @@ impl Browser {
                 .context("Web Inspector connection timed out")?
         }
     }
+    /// Attach to a single Web Inspector page over a host-provided stream.
+    /// It speaks the native Target domain and cannot open other pages or
+    /// access local files. The host performs any device discovery itself.
+    pub async fn connect_webkit_transport(
+        stream: impl Transport,
+        options: CdpOptions,
+    ) -> Result<Self> {
+        ensure!(
+            !options.is_local,
+            "Web Inspector cannot share local file paths"
+        );
+        ensure!(
+            options.headers.is_empty(),
+            "set headers when opening the Web Inspector transport"
+        );
+        let limit = options.timeout;
+        let task = Self::from_webviews(vec![stream], options);
+        if limit.is_zero() {
+            task.await
+        } else {
+            timeout(limit, task)
+                .await
+                .context("Web Inspector connection timed out")?
+        }
+    }
+
+    async fn from_webviews(sockets: Vec<impl Transport>, options: CdpOptions) -> Result<Self> {
+        let count = sockets.len();
+        let wire = Wire::start(webviews(sockets));
+        wire.state(|s| {
+            s.engine = Engine::WebKit;
+            s.local_files = false;
+        });
+        let mut browser = Self::from_wire(wire, false).await?;
+        browser.artifacts = options.artifacts;
+        // The connection can precede the page's first target.
+        // Keep discovery order independent of renderer startup order.
+        let tabs = browser
+            .wire
+            .wait(|s| {
+                (0..count)
+                    .map(|i| {
+                        let target = s.find(&format!("view-{i}"))?;
+                        Some(target.info.id.clone())
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .await?;
+        for id in &tabs {
+            browser.wait_initialized(id).await?;
+        }
+        browser.selected = tabs[0].clone();
+        browser.read_webkit_version().await?;
+        Ok(browser)
+    }
 }
 
 // Wait for the inspector to enable before reading any target. This
 // keeps the first event behind engine selection, even on loopback.
-fn webviews(sockets: Vec<Socket>) -> Inspector {
+fn webviews(sockets: Vec<impl Transport>) -> Inspector {
     let (events, input) = mpsc::channel(32);
     let (output, mut calls) = mpsc::channel::<Value>(32);
     let mut inspector = Inspector::new(
@@ -219,7 +244,7 @@ fn webviews(sockets: Vec<Socket>) -> Inspector {
 }
 
 async fn exchange(
-    mut socket: Socket,
+    mut socket: impl Transport,
     sid: &str,
     mut calls: mpsc::Receiver<Value>,
     events: &mpsc::Sender<Result<Value>>,

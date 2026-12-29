@@ -147,6 +147,7 @@ impl Browser {
     /// Connect to an HTTP(S) discovery root or a WS(S) browser endpoint.
     /// Closing the resulting browser disconnects only this client.
     pub async fn connect_over_cdp(endpoint: &str, options: CdpOptions) -> Result<Self> {
+        let limit = options.timeout;
         let task = async {
             let mut url = Url::parse(endpoint)?;
             validate(&url)?;
@@ -154,21 +155,54 @@ impl Browser {
             if matches!(url.scheme(), "http" | "https") {
                 url = discover(url, &headers).await?;
             }
-            let mut browser = Self::handshake(url, headers, false, None).await?;
-            browser.wire.state(|s| s.local_files = options.is_local);
-            browser.artifacts = options.artifacts;
-            if options.is_local && !options.no_defaults {
-                browser.init_downloads("").await?;
-            }
-            Ok(browser)
+            let browser = Self::handshake(url, headers, false, None).await?;
+            browser.configure_attachment(options).await
         };
-        if options.timeout.is_zero() {
+        if limit.is_zero() {
             task.await
         } else {
-            tokio::time::timeout(options.timeout, task)
+            tokio::time::timeout(limit, task)
                 .await
                 .context("browser connection timed out")?
         }
+    }
+
+    /// Attach to a Chromium browser through an already authorized,
+    /// message-oriented stream. The host owns discovery and any handshake
+    /// headers. Use [Browser::connect_webkit_transport] for a page inspector.
+    pub async fn connect_cdp_transport(
+        stream: impl super::CdpTransport,
+        options: CdpOptions,
+    ) -> Result<Self> {
+        ensure!(
+            options.headers.is_empty(),
+            "set headers when opening the CDP transport"
+        );
+        let limit = options.timeout;
+        let task = async move {
+            Self::from_cdp(Wire::start(stream), false, None)
+                .await?
+                .configure_attachment(options)
+                .await
+        };
+        if limit.is_zero() {
+            task.await
+        } else {
+            tokio::time::timeout(limit, task)
+                .await
+                .context("browser connection timed out")?
+        }
+    }
+
+    // The same local-file grant and default-profile policy apply after
+    // discovery or when the embedding application opens the transport.
+    async fn configure_attachment(mut self, options: CdpOptions) -> Result<Self> {
+        self.wire.state(|s| s.local_files = options.is_local);
+        self.artifacts = options.artifacts;
+        if options.is_local && !options.no_defaults {
+            self.init_downloads("").await?;
+        }
+        Ok(self)
     }
 
     pub(super) async fn connect_native(

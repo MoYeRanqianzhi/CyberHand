@@ -28,13 +28,22 @@ enum Work {
     Wake,
 }
 
-// A transport returns one normalized message at a time. It may need to
-// service several native calls for one operation, while still delivering
-// unsolicited events (especially modal dialogs) to the shared pump.
-pub(super) trait Transport: Send + 'static {
+/// A duplex stream of browser protocol objects. Each connection owns
+/// its stream and one reader processes both responses and unsolicited
+/// events. Implementations must preserve ordering and bound buffering.
+///
+/// The reader races incoming frames against outgoing work. Cancelling
+/// a pending receive must leave the next frame intact. Return `Ok(None)`
+/// for EOF. Dropping the stream must release resources even on a failed
+/// handshake or cancellation, when no final close can be sent.
+pub trait Transport: Send + 'static {
+    /// Read one complete JSON object, keeping any partial frame in the stream.
     fn receive(&mut self) -> impl Future<Output = Result<Option<Value>>> + Send;
+    /// Queue one command. The peer can acknowledge it after the next flush.
     fn send(&mut self, command: Value) -> impl Future<Output = Result<()>> + Send;
+    /// Make all queued commands available to the peer.
     fn flush(&mut self) -> impl Future<Output = Result<()>> + Send;
+    /// Detach this client without terminating the external application.
     fn close(&mut self) -> impl Future<Output = ()> + Send;
 }
 
