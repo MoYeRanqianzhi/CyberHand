@@ -15,8 +15,16 @@ use std::{
     path::Path,
 };
 
-const STYLE: &str = include_str!("html.css");
-const SCRIPT: &str = include_str!("html.js");
+const STYLE: &str = concat!(
+    include_str!("html.css"),
+    "\n",
+    include_str!("../../comparison.css")
+);
+const SCRIPT: &str = concat!(
+    include_str!("html.js"),
+    "\n",
+    include_str!("../../comparison.js")
+);
 
 /// Absolute attachment links must be HTTP(S). Resolve relative links
 /// against a neutral origin to reject schemes, network paths, and
@@ -153,7 +161,8 @@ impl Report<'_> {
             )?,
             "png" | "jpg" | "gif" | "webp" => write!(
                 self.text,
-                "<a href=\"{href}\" target=\"_blank\" rel=\"noreferrer noopener\"><img loading=\"lazy\" referrerpolicy=\"no-referrer\" alt=\"{name}\" src=\"{href}\"></a>"
+                "<a href=\"{href}\" target=\"_blank\" rel=\"noreferrer noopener\"><img loading=\"lazy\" referrerpolicy=\"no-referrer\" data-type=\"{}\" alt=\"{name}\" src=\"{href}\"></a>",
+                escape(mime)
             )?,
             "webm" | "mp4" => write!(
                 self.text,

@@ -72,6 +72,7 @@ struct Artifact {
     id: String,
     file: PathBuf,
     name: String,
+    content_type: String,
     trace: bool,
 }
 struct Catalog {
@@ -284,6 +285,7 @@ impl Session {
                 id: Uuid::new_v4().simple().to_string(),
                 file: path,
                 name: name.to_owned(),
+                content_type: item["contentType"].as_str().unwrap_or_default().to_owned(),
                 trace: name == "trace" && item["contentType"] == "application/zip",
             });
         }
@@ -470,7 +472,17 @@ impl Site for Dashboard<'_> {
         }
         let asset = match path {
             "" | "index.html" => Asset::new(HTML, include_str!("ui.html")),
-            "ui.js" => Asset::new("text/javascript; charset=utf-8", include_str!("ui.js")),
+            "ui.js" => Asset::new(
+                "text/javascript; charset=utf-8",
+                concat!(
+                    include_str!("ui.js"),
+                    "\n",
+                    include_str!("../comparison.js")
+                ),
+            ),
+            "comparison.css" => {
+                Asset::new("text/css; charset=utf-8", include_str!("../comparison.css"))
+            }
             "status" => ui.status()?,
             _ if path.starts_with("case/") => {
                 let state = ui.catalog.borrow();
@@ -478,7 +490,7 @@ impl Site for Dashboard<'_> {
                 let files = e
                     .files
                     .iter()
-                    .map(|f| json!({"id":f.id,"name":f.name,"trace":f.trace}))
+                    .map(|f| json!({"id":f.id,"name":f.name,"trace":f.trace,"contentType":f.content_type}))
                     .collect::<Vec<_>>();
                 Asset::json(&json!({"test":e.declaration,"results":e.attempt,"files":files}))?
             }
@@ -493,6 +505,7 @@ impl Site for Dashboard<'_> {
                     .context("no test source")?;
                 Asset::new(TEXT, source.text.clone())
             }
+            _ if path.starts_with("image/") => Asset::image(ui.bytes(&path[6..], false)?)?,
             _ if path.starts_with("file/") => {
                 Asset::new("application/octet-stream", ui.bytes(&path[5..], false)?)
             }

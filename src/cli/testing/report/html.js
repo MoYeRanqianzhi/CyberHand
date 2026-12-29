@@ -138,6 +138,16 @@
             field.select()
         }
     })
+    // Preserve the original downloads and the no-script previews. Only
+    // grouped images get a comparison instead of duplicate thumbnails.
+    for (const list of document.querySelectorAll('ul.attachments')) {
+        const panel = document.createDocumentFragment()
+        const files = Array.from(list.querySelectorAll('img'), img => ({
+            name:img.alt, contentType:img.dataset.type, url:img.src, preview:img.parentElement
+        }))
+        compareImages(panel, files, file => file.url)
+        list.before(panel)
+    }
     // Plain static hosting still offers the ZIP. Advertise the interactive
     // trace view only when the local viewer actually serves that route.
     const traces = list.querySelectorAll('.trace')

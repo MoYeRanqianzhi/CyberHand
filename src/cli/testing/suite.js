@@ -372,6 +372,9 @@ function __chSuite(api,browserDefaults) {
         info.attach=(name,options)=>step("Attach "+JSON.stringify(name),
             handle=>handle.attach(name,options),{},{category:"test.attach"})
         info._assert=(title,fn)=>recordStep(title,fn,{},{category:"expect"})
+        // Capture the assertion identity before a screenshot suspends.
+        // Concurrent matchers can resume in a different order.
+        info._assertionId=()=>invoking?.row.category==="expect"?invoking.row.id:undefined
         info.outputPath=(...parts)=>signal({event:"outputPath",parts})
         info.snapshotPath=(...parts)=>{
             const options=typeof parts.at(-1)==="object"?parts.pop():{}

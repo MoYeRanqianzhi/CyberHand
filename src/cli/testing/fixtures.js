@@ -55,17 +55,15 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
             const {mode,...settings}=typeof value==="string"?{mode:value}:value
             const {retry}=info
             const failed=()=>info.status!=="skipped"&&info.status!==info.expectedStatus
-            const keep=()=>{
-                if(mode==="on"||mode==="on-first-retry"||mode==="on-all-retries")return true
-                if(mode==="retain-on-failure-and-retries"&&retry>0)return true
-                return failed() && (!mode.includes("first")||retry===0)
-            }
+            const always=mode==="on"||mode==="on-first-retry"||mode==="on-all-retries"||
+                mode==="retain-on-failure-and-retries"&&retry>0
+            const keep=()=>always || failed()
             if(!["on","off","on-first-retry","on-all-retries","retain-on-failure","retain-on-first-failure",
                 "retain-on-failure-and-retries","only-on-failure","on-first-failure"].includes(mode))
                 throw new Error("Unknown "+name+" mode")
             if(mode==="off"||mode==="on-first-retry"&&retry!==1||mode==="on-all-retries"&&retry===0||
-                mode==="retain-on-first-failure"&&retry!==0)return
-            return {settings,keep}
+                (mode==="retain-on-first-failure"||mode==="on-first-failure")&&retry!==0)return
+            return {settings,keep,always}
         }
         // Write artifacts directly through the workspace bridge. Passing
         // recordings back through JavaScript would duplicate large files
@@ -77,26 +75,29 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
         }
         const watched=new Set(),traced=new Set()
         let contexts=0,reused
+        // The runner also records tests with no browser fixture. It
+        // decides retention after the last hook, including early closes.
+        function configureTrace(value){
+            const trace=capture(value,"trace")
+            if(trace)signal({event:"trace",always:trace.always,attachments:trace.settings.attachments!==false})
+            return trace
+        }
         async function tracing(owner,value,prefix){
             if(traced.has(owner))return
-            const trace=capture(value,"trace")
+            const trace=configureTrace(value)
             if(!trace)return
             traced.add(owner)
             const {screenshots=true,snapshots=true,sources=true,coverage=trace.settings._coverage}=trace.settings
             await owner.tracing.start({title:info.title,screenshots,snapshots,sources,coverage})
             let stopped=false
-            async function finish(early){
+            async function finish(){
                 if(stopped || owner.isClosed?.())return
                 stopped=true
-                owner.off?.("beforeclose",closing)
-                if(trace.keep())await artifact("trace",prefix+"trace.zip","application/zip",path=>owner.tracing.stop({path}))
-                // If the test outcome is still unknown, Rust holds the
-                // archive privately until the final retention decision.
-                else await owner.tracing.stop(early?{_deferTrace:true}:undefined)
+                owner.off?.("beforeclose",finish)
+                await owner.tracing.stop({_deferTrace:true,_tracePrefix:prefix})
             }
-            const closing=()=>finish(true)
-            owner.once?.("beforeclose",closing)
-            teardown.push(()=>finish(false))
+            owner.once?.("beforeclose",finish)
+            teardown.push(finish)
         }
         // A worker browser can serve multiple tests. Limit the observer
         // to this scope, including contexts closed within the test body.
@@ -390,6 +391,7 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
             // fixtures run. Replace the previous case's defaults first,
             // without starting any test-scoped dependencies.
             prepare(){
+                if(options.trace && options.trace!=="off")configureTrace(options.trace)
                 browserDefaults.launch={...options.launchOptions,...read(["headless","channel"],options)}
                 install({...options.contextOptions,...read(optionNames,options)},options)
             },

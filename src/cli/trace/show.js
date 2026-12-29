@@ -394,7 +394,9 @@ async function drawDetails(){
             const path=tab==='Network'?'requests':tab.toLowerCase()
             const entries=await load(url(path),null,'json',signal)
             if(signal.aborted)return
-            more(view,entries.filter(match),row=>{
+            const visible=entries.filter(match)
+            if(tab==='Attachments')compareImages(view,visible,row=>url('attachment-image/'+row.ordinal))
+            more(view,visible,row=>{
                 if(tab==='Network')return network(row,signal)
                 const item=el('div',null,'entry')
                 if(tab==='Attachments'){

@@ -35,11 +35,23 @@ pub(crate) enum SnapshotUpdate {
 }
 
 pub(crate) async fn snapshot(root: Option<&Path>, access: FileAccess, p: Value) -> Result<Value> {
-    check(root, access, p, SnapshotUpdate::Default).await
+    check(root, access, p, SnapshotUpdate::Default, None).await
 }
 
-pub(crate) async fn test_snapshot(root: &Path, p: Value, update: SnapshotUpdate) -> Result<Value> {
-    check(Some(root), FileAccess::Workspace, p, update).await
+pub(crate) async fn test_snapshot(
+    root: &Path,
+    output: &Path,
+    p: Value,
+    update: SnapshotUpdate,
+) -> Result<Value> {
+    check(
+        Some(root),
+        FileAccess::Workspace,
+        p,
+        update,
+        Some(output.to_owned()),
+    )
+    .await
 }
 
 async fn check(
@@ -47,6 +59,7 @@ async fn check(
     access: FileAccess,
     p: Value,
     update: SnapshotUpdate,
+    output: Option<PathBuf>,
 ) -> Result<Value> {
     let update = if p["update"] == "none" {
         SnapshotUpdate::None
@@ -61,7 +74,7 @@ async fn check(
     // responsible for stopping the workflow and dispatching input.
     let check = tokio::task::spawn_blocking(move || -> Result<_> {
         let mut staged = vec![];
-        let result = compare(&dir, access, &p, &mut staged, update)?;
+        let result = compare(&dir, access, &p, &mut staged, update, output.as_deref())?;
         Ok((result, staged))
     });
     let (result, staged) = check.await??;
@@ -104,6 +117,11 @@ struct Baseline<'a> {
     root: &'a Path,
     access: FileAccess,
     name: &'a str,
+    // Only the test runner can select a separate directory. All files
+    // from one failed comparison share a key, even across soft assertions
+    // against the same baseline, parallel workers and retries.
+    output: Option<&'a Path>,
+    group: Option<String>,
     staged: &'a mut Staged,
 }
 
@@ -183,8 +201,14 @@ impl Baseline<'_> {
         };
         // Diagnostics never overwrite a prior failure or a baseline,
         // even when parallel cases have been given the same name.
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let name = base.with_file_name(format!("{stem}-{}-{kind}{suffix}", &id[..12]));
+        let id = self
+            .group
+            .get_or_insert_with(|| uuid::Uuid::new_v4().simple().to_string());
+        let file = format!("{stem}-{}-{kind}{suffix}", &id[..12]);
+        let name = match self.output {
+            Some(output) => output.join(file),
+            None => base.with_file_name(file),
+        };
         let name = name.to_str().context("invalid snapshot path")?;
         self.create(name, bytes)?;
         Ok(name.into())
@@ -197,6 +221,7 @@ fn compare(
     p: &Value,
     staged: &mut Staged,
     update: SnapshotUpdate,
+    output: Option<&Path>,
 ) -> Result<Value> {
     let name = files::string(p, "name")?;
     let path = Path::new(name);
@@ -213,6 +238,8 @@ fn compare(
         root,
         access,
         name,
+        output,
+        group: None,
         staged,
     };
     let kind = files::string(p, "kind")?;
@@ -315,9 +342,13 @@ fn compare(
         if create {
             base.create(name, &actual)?;
         }
-        return Ok(json!({"missing":true,"created":create,
-            "updated":create && update!=SnapshotUpdate::Default,
-            "review":create && update==SnapshotUpdate::Default}));
+        let updated = create && update != SnapshotUpdate::Default;
+        let mut row = json!({"missing":true,"created":create,
+            "updated":updated,"review":create && !updated});
+        if output.is_some() && image && !updated {
+            row["actual"] = json!(base.artifact("actual", &actual)?);
+        }
+        return Ok(row);
     };
     let mut result = json!({"stable":true});
     let mut diff = None;
@@ -370,6 +401,12 @@ fn compare(
         return Ok(result);
     }
     if final_attempt && (!pass && aria || pass == negate) {
+        // Copy only a decoded image that participated in a comparison.
+        // A report must describe those exact pixels even if the baseline
+        // is replaced before the reporter or trace writer runs.
+        if image && output.is_some() && !negate {
+            result["expected"] = json!(base.artifact("expected", &expected)?);
+        }
         result["actual"] = json!(base.artifact("actual", &actual)?);
         if let Some(diff) = diff {
             result["diff"] = json!(base.artifact("diff", &diff)?);

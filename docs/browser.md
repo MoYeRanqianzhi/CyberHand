@@ -865,7 +865,7 @@ expect(await cart.screenshot()).toMatchSnapshot("device.png")
 
 名称是相对路径，也可传入路径分段数组。省略名称时会按本次脚本的调用顺序生成 `snapshot-1.png` 等名称。并行脚本或工作流可用 `expect.configure({snapshotDir: "desktop"})` 选择不同子目录。
 
-首次匹配缺失的基准会创建文件并报告失败。核对内容后重跑。只检查已有基准时用 `expect.configure({updateSnapshots: "none"})`。否定断言不会创建基准。已有文件始终保留，失败时会在同目录另存实际内容和可用的差异图。基准和失败产物可能包含页面中的个人信息。
+首次匹配缺失的基准会创建文件并报告失败。核对内容后重跑。只检查已有基准时用 `expect.configure({updateSnapshots: "none"})`。否定断言不会创建基准。普通 `run` 在基准旁另存实际内容和可用的差异图。`ch test` 把诊断文件放在本次尝试的输出目录，关联到断言和用例附件。基准和失败产物可能包含页面中的个人信息。
 
 `toHaveScreenshot` 默认隐藏光标、禁用动画并按 CSS 像素截图，可用 `stylePath` 提供截图样式。支持 PNG 和无损 WebP。首帧匹配已有基准时立即通过。缺少基准或首帧不匹配时，等待两次连续截图稳定后再判断。超时仍在变化时保留实际图、可用的前一帧和差异图，不会把不稳定的画面保存为基准。否定断言在首次观察到差异时通过。
 
@@ -944,6 +944,10 @@ JUnit 用 `includeRetries: true` 分开记录各次执行的耗时、输出和�
 HTML 报告可以按项目或文件分组、按耗时排序，并逐次查看步骤、错误、输出、截图和附件。搜索支持 `s:failed`、`p:chromium`、`@标签`、`annot:注解`、引号和 `!` 排除。用 `mergeFiles: true` 默认合并文件列表，用 `noSnippets`、`noCopyPrompt` 隐藏源码片段和复制提示按钮。附件按内容保存在报告的 `data/` 下，单件不超过 128 MiB，累计不超过 1 GiB。`attachmentsBaseURL` 只修改链接前缀，使用带结尾斜杠的相对路径或 HTTP(S) 地址。设置 `doNotInlineAssets: true` 会把脚本和样式单独放入 `assets/`，拷贝时保留这些目录。可用对应的 `PLAYWRIGHT_HTML_*` 环境变量覆盖设置，例如 `PLAYWRIGHT_HTML_DO_NOT_INLINE_ASSETS=1`。
 
 默认只生成文件。交互终端中显式配置 `open: "always"` 或 `open: "on-failure"` 可在结束时启动报告窗口，`host` 只接受回环地址，`port: 0` 选择空闲端口。CI、MCP、测试服务器和测试面板不会自动弹窗。
+
+图片断言失败时，在 HTML 报告、测试界面或追踪查看器的附件中打开 `Image comparison`。用 `Expected`、`Actual`、`Diff` 切换基准、实拍和差异图。`Slider` 可以拖动分界线，`Blink` 交替展示两帧，再按一次暂停。截图未稳定时用 `Previous` 对比上一帧。原图仍可单独下载。
+
+启用 `use.trace` 时，主追踪 ZIP 包含测试步骤、标准输出、标准错误、断言诊断图和用 `testInfo.attach()` 或 `step.attach()` 保存的附件。没有创建浏览器的测试也能留下测试追踪。多个上下文各自录制，测试信息只写入主追踪。设为 `{mode: "retain-on-failure", attachments: false}` 可以只保留意外失败的追踪，并排除测试附件。此设置不影响浏览器自身的截图和快照。
 
 运行 `ch show-report` 打开当前工作区和控制者最近生成的 HTML 报告。也可以提供 HTML 文件、目录或根目录包含 `index.html` 的 ZIP。默认使用独立的临时浏览器和回环端口 9323。可用 `--browser firefox`、`--executable PATH`、`--host localhost` 和 `--port 0` 选择浏览器及本地端口。指定 `--no-open` 时仅打印含私有地址的 JSON，关闭服务用 Ctrl+C。通过此查看器可以直接打开 CyberHand 报告中的 trace 附件，离线打开 HTML 时可下载追踪 ZIP 交给 `ch show-trace`。HTML 报告可包含脚本，只打开可信来源的报告。
 

@@ -117,8 +117,7 @@ struct Active {
     stdout: Vec<Value>,
     stderr: Vec<Value>,
     log_bytes: usize,
-    deferred: Vec<(tempfile::NamedTempFile, PathBuf)>,
-    trace_bytes: u64,
+    traces: super::trace::Traces,
 }
 
 struct Worker<'a> {
@@ -233,8 +232,7 @@ impl Worker<'_> {
             stdout: vec![],
             stderr: vec![],
             log_bytes: 0,
-            deferred: Vec::new(),
-            trace_bytes: 0,
+            traces: Default::default(),
         });
         Ok(info)
     }
@@ -243,7 +241,7 @@ impl Worker<'_> {
         super::report::order_steps(&mut active.steps);
         row["steps"] = Value::Array(active.steps);
         if row.get("attachments").is_none() {
-            row["attachments"] = Value::Array(active.attachments);
+            row["attachments"] = Value::Array(active.attachments.clone());
         }
         let elapsed = active.start.elapsed();
         row["duration"] = json!(elapsed.as_millis());
@@ -254,19 +252,7 @@ impl Worker<'_> {
         if !active.stderr.is_empty() {
             row["stderr"] = Value::Array(active.stderr)
         }
-        if unexpected(&row) && !active.deferred.is_empty() {
-            if row.get("attachments").is_none() {
-                row["attachments"] = json!([]);
-            }
-            let attachments = row["attachments"]
-                .as_array_mut()
-                .context("invalid test attachments")?;
-            for (file, path) in active.deferred {
-                file.persist_noclobber(&path)?;
-                attachments
-                    .push(json!({"name":"trace","contentType":"application/zip","path":path}));
-            }
-        }
+
         if active.review {
             row["snapshotReview"] = json!(true)
         }
@@ -328,6 +314,13 @@ impl Worker<'_> {
                 Err(error) => row["errorContextFailure"] = json!(error.to_string()),
             }
         }
+        active.traces.publish(
+            &self.run.options.root,
+            &active.paths.output,
+            &active.attachments,
+            &mut row,
+            self.cases[self.rows.len()].title(),
+        )?;
         if let Some(ui) = &self.run.options.ui {
             ui.artifacts(&self.cases[self.rows.len()].key, &active.paths.output, &row);
         }
@@ -363,6 +356,7 @@ impl Worker<'_> {
         }
         let current = self.current.as_mut().context("no running test")?;
         match event {
+            "trace" => current.traces.configure(&p),
             "unwatchBody" => {
                 let watch = current.watch.take().context("test body was not running")?;
                 let _ = watch.send(Ok(Value::Null));
@@ -530,12 +524,10 @@ impl Worker<'_> {
             .context("browser operation outside a test")?;
         let options = self.run.options;
         if p["action"] == "tracing-stop" && p["_deferTrace"] == true {
-            // An early context close precedes afterEach and the final
-            // test status. Never send this binary through the interpreter
-            // or allow the script to choose the staging or output path.
-            use std::io::Write;
-            ensure!(current.deferred.len() < 64, "too many deferred traces");
-            for name in ["path", "filename", "_deferTrace"] {
+            // The outcome can still change in teardown. Stage the ZIP
+            // privately and add the runner log only once the case ends.
+            let prefix = p["_tracePrefix"].take();
+            for name in ["path", "filename", "_deferTrace", "_tracePrefix"] {
                 p.as_object_mut().unwrap().remove(name);
             }
             p["discard"] = json!(false);
@@ -545,20 +537,12 @@ impl Worker<'_> {
             let encoded = data["result"]["base64"]
                 .as_str()
                 .context("missing deferred trace")?;
-            let bytes = STANDARD.decode(encoded)?;
-            current.trace_bytes += bytes.len() as u64;
-            ensure!(
-                current.trace_bytes <= super::blob::TOTAL_LIMIT,
-                "deferred traces exceed 1 GiB"
-            );
-            let path = current
-                .paths
-                .output
-                .join(format!("trace-{}.zip", uuid::Uuid::new_v4().simple()));
-            let dest = super::report::destination(&options.root, &path)?;
-            let mut file = tempfile::NamedTempFile::new_in(dest.parent().unwrap())?;
-            file.write_all(&bytes)?;
-            current.deferred.push((file, dest));
+            current.traces.stage(
+                &options.root,
+                &current.paths.output,
+                &prefix,
+                STANDARD.decode(encoded)?,
+            )?;
             return Ok(json!({"result":null}));
         }
         if p["action"] == "compare-snapshot" {
@@ -591,10 +575,34 @@ impl Worker<'_> {
             let name = p["name"].as_str().context("expected a snapshot name")?;
             p["name"] = json!(current.paths.snapshot_path(Path::new(name), &p)?);
             let path = p["name"].clone();
-            let result =
-                crate::agent::browser::test_snapshot(&options.root, p, options.update_snapshots)
-                    .await?;
-            let row = &result["result"];
+            let step = p["stepId"].as_str().and_then(|id| id.parse::<usize>().ok());
+            let mut result = crate::agent::browser::test_snapshot(
+                &options.root,
+                &current.paths.output,
+                p,
+                options.update_snapshots,
+            )
+            .await?;
+            let row = &mut result["result"];
+            let mut diagnostics = Vec::new();
+            for key in ["expected", "previous", "actual", "diff"] {
+                let Some(path) = row[key].as_str().map(Path::new) else {
+                    continue;
+                };
+                let mime = cyberhand_computer_use::browser::file_content_type(path);
+                diagnostics.push(json!({"name":path.file_name().unwrap().to_str(),
+                    "contentType":mime,"path":options.root.join(path)}));
+            }
+            if !diagnostics.is_empty() {
+                if let Some(id) = step.filter(|id| current.running.contains_key(id))
+                    && let Some(list) = current.steps[id]["attachments"].as_array_mut()
+                {
+                    list.extend_from_slice(&diagnostics);
+                    row["stepId"] = json!(id);
+                }
+                current.attachments.extend_from_slice(&diagnostics);
+                row["attachments"] = Value::Array(diagnostics);
+            }
             current.review |= row["review"] == true;
             if row["created"] == true || row["updated"] == true {
                 current

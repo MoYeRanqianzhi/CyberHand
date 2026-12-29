@@ -1651,6 +1651,11 @@ test('fresh',async({browser,context,page})=>{
         assert files["screenshot"].read_bytes().startswith(b"\x89PNG")
         with ZipFile(files["trace"]) as archive:
             assert "trace.trace" in archive.namelist()
+            if test["title"] == "page":
+                # A saved trace remains usable after the test output directory is gone.
+                events = map(json.loads, archive.read("test.trace").splitlines())
+                sample = next(a for e in events for a in e.get("attachments", []) if a["name"] == "sample")
+                assert "path" not in sample and archive.read(sample["file"]) == files["sample"].read_bytes()
             if test["title"] == "fresh":
                 # Both children use about:srcdoc. Their owner references
                 # must survive independently, even when URLs coincide.

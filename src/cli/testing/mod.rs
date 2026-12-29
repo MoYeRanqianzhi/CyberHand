@@ -18,6 +18,7 @@ mod reporter;
 pub(in crate::cli) mod server;
 mod source;
 pub(crate) use source::{page_modules, run_modules};
+mod trace;
 mod tsconfig;
 mod ui;
 mod web_server;

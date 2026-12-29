@@ -160,6 +160,7 @@ for(const label of ['Source','Results','Steps','Output','Artifacts']){
 }
 
 function fileLinks(files){
+    compareImages(panel,files,item=>'image/'+item.id)
     for(const item of files){
         const row=el('div',null,'row')
         row.append(el('span',item.name,'cut'))

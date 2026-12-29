@@ -137,6 +137,9 @@ impl Recording {
             ["requests"] => Asset::json(&Value::Array(model.network().collect()))?,
             ["attachments"] => Asset::json(&Value::Array(model.attachments()))?,
             ["request", id] => Asset::json(&request(source, nth(&model.requests, id.parse()?)?))?,
+            ["attachment-image", id] => {
+                Asset::image(content(source, nth(&model.attachments, id.parse()?)?)?)?
+            }
             ["attachment", id] => Asset::new(
                 BINARY,
                 content(source, nth(&model.attachments, id.parse()?)?)?,
@@ -200,17 +203,7 @@ impl Recording {
                     )?,
                     "image" => {
                         let file = model.image(row, Some(phase))?;
-                        let bytes = content(source, file)?;
-                        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                            "image/png"
-                        } else {
-                            ensure!(
-                                bytes.starts_with(b"\xff\xd8\xff"),
-                                "invalid trace screenshot"
-                            );
-                            "image/jpeg"
-                        };
-                        Asset::new(mime, bytes)
+                        Asset::image(content(source, file)?)?
                     }
                     _ => return Ok(None),
                 }
@@ -275,7 +268,17 @@ impl Site for Viewer {
     fn get(&self, path: &str) -> Result<Option<Asset>> {
         let response = match path {
             "" | "index.html" => Asset::new(HTML, include_str!("show.html")),
-            "viewer.js" => Asset::new(SCRIPT, include_str!("show.js")),
+            "viewer.js" => Asset::new(
+                SCRIPT,
+                concat!(
+                    include_str!("show.js"),
+                    "\n",
+                    include_str!("../comparison.js")
+                ),
+            ),
+            "comparison.css" => {
+                Asset::new("text/css; charset=utf-8", include_str!("../comparison.css"))
+            }
             "status" => self.status()?,
             _ => {
                 let Some((version, route)) = path.split_once('/') else {

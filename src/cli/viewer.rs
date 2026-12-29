@@ -212,6 +212,21 @@ impl Asset {
             bytes: body.into(),
         }
     }
+    /// Never accept an attachment's claimed type as the response type.
+    /// Standalone documents and vector markup stay download-only.
+    pub fn image(body: impl Into<Bytes>) -> Result<Self> {
+        let bytes = body.into();
+        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if bytes.starts_with(b"\xff\xd8\xff") {
+            "image/jpeg"
+        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            "image/webp"
+        } else {
+            bail!("invalid preview image")
+        };
+        Ok(Self::new(mime, bytes))
+    }
     pub fn json(value: &Value) -> Result<Self> {
         Ok(Self::new("application/json", serde_json::to_vec(value)?))
     }

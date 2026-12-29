@@ -30,7 +30,7 @@ function __chSnapshots(host,delay){
         }
         if(!name || typeof name!=="string")throw new TypeError("Expected a snapshot name")
         if(opts.snapshotDir)name=opts.snapshotDir+"/"+name
-        const request={name,update,suffix:opts.suffix,comparator,tolerance:{threshold,maxDiffPixels,maxDiffPixelRatio}}
+        const request={name,update,suffix:opts.suffix,stepId:defaults._owner?._assertionId(),comparator,tolerance:{threshold,maxDiffPixels,maxDiffPixelRatio}}
         return {opts,request}
     }
     function compare(request){
@@ -66,6 +66,12 @@ function __chSnapshots(host,delay){
             return
         }
         function check(matcher,request,row){
+            // Keep diagnostics in TestInfo before a hard matcher can
+            // throw, and let later hooks inspect soft failures too.
+            if(row.attachments && settings._case){
+                settings._case.attachments.push(...row.attachments)
+                if(row.stepId!==undefined)settings._case.steps[row.stepId].attachments.push(...row.attachments)
+            }
             if(row.updated)return
             // Default test mode collects all missing baselines in one
             // attempt. A retry must not silently turn that review green.
