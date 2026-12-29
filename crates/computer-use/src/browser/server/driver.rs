@@ -54,7 +54,12 @@ impl Started {
         guest.electron = self.browser.electron.clone();
         let (shutdown, closing) = watch::channel(());
         let (_published, visible) = watch::channel(guest.contexts.values().cloned().collect());
+        // A channel usually borrows a browser. Only its local launching
+        // parent may request process-level changes. The process itself
+        // stays here, outside all page and shared-connection views.
+        let (terminate, mut requested) = tokio::sync::oneshot::channel();
         let access = Access {
+            process_owner: (!self.attached && self.browser.owned()).then_some(terminate),
             driver: Some(self.reply),
             ..Default::default()
         };
@@ -66,7 +71,11 @@ impl Started {
                 serve.await
             }
         };
-        result.and(Box::pin(self.browser.close()).await)
+        if requested.try_recv().is_ok() {
+            result.and(Box::pin(self.browser.kill_owned()).await)
+        } else {
+            result.and(Box::pin(self.browser.close()).await)
+        }
     }
 }
 

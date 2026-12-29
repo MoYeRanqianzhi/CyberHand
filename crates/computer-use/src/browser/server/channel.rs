@@ -45,6 +45,7 @@ pub(super) struct Object {
 pub(super) struct Access {
     pub device: Option<super::android::ContextOwner>,
     pub driver: Option<super::driver::LaunchReply>,
+    pub process_owner: Option<tokio::sync::oneshot::Sender<()>>,
     pub member: Option<super::room::Member>,
     pub forward: Option<Box<super::forward::Forward>>,
 }
@@ -73,6 +74,7 @@ pub(super) struct Channel {
     outgoing: Vec<Value>,
     closing: bool,
     device_child: bool,
+    process_owner: Option<tokio::sync::oneshot::Sender<()>>,
     persistent: bool,
     pub(super) member: Option<super::room::Member>,
     forward: Option<Box<super::forward::Forward>>,
@@ -169,6 +171,7 @@ impl Channel {
             outgoing: Vec::new(),
             closing: false,
             device_child: access.device.is_some(),
+            process_owner: access.process_owner,
             persistent: access.driver.as_ref().is_some_and(|d| d.persistent),
             member: access.member,
             forward: access.forward,
@@ -1009,7 +1012,20 @@ impl Channel {
                 Box::pin(self.browser.unbind()).await?;
                 json!({})
             }
-            ("Browser", "close") => {
+            ("Browser", "close" | "killForTests") => {
+                if method == "killForTests" {
+                    // A process kill skips profile flushing. Persistent
+                    // profiles must always follow the normal close path.
+                    ensure!(
+                        !self.persistent,
+                        "a persistent browser requires graceful close"
+                    );
+                    self.process_owner
+                        .take()
+                        .context("only the launching local SDK can terminate a test browser")?
+                        .send(())
+                        .map_err(|_| anyhow::anyhow!("browser owner closed"))?;
+                }
                 self.emit(guid, "close", json!({}));
                 self.closing = true;
                 json!({})
@@ -1036,6 +1052,23 @@ impl Channel {
                 | "unregisterLocatorHandler"
                 | "resolveLocatorHandlerNoReply",
             ) => self.locator_handler(scope, method, params)?,
+            ("Page", "setDockTile") => {
+                // The icon is application-wide despite being addressed
+                // through a page. Only Chromium implements this command.
+                if !self.browser.engine().inspector() {
+                    ensure!(
+                        self.process_owner.is_some(),
+                        "only the launching local SDK can change the browser icon"
+                    );
+                    let image = text(params, "image")?;
+                    ensure!(image.len() <= 4 << 20, "dock icon exceeds 4 MiB");
+                    self.browser
+                        .page(Some(&scope.tab))?
+                        .call("Browser.setDockTile", json!({"image":image}))
+                        .await?;
+                }
+                Value::Null
+            }
             ("Page", "expectScreenshot") => {
                 return super::expect::screenshot(self, &object, params);
             }
