@@ -1,5 +1,5 @@
 name: Prepare native codec tools
-description: Build the bundled codecs for the native x86-64 runner
+description: Build the bundled codecs using the native runner toolchain
 runs:
   using: composite
   steps:
@@ -18,6 +18,30 @@ runs:
         echo "CLANG_HASH=$(sha256sum "$(command -v clang)" | cut -d' ' -f1)" >> "$GITHUB_ENV"
         cmake --version
         nasm -v
+    - name: Select the Xcode toolchain and native JPEG assembler
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Select the real compiler instead of Apple's /usr/bin dispatcher.
+        # This gives the JPEG cache and the package check the same identity.
+        cc=$(xcrun --find clang)
+        echo "CC=$cc" >> "$GITHUB_ENV"
+        echo "CXX=$(xcrun --find clang++)" >> "$GITHUB_ENV"
+        echo "CLANG_HASH=$(shasum -a 256 "$cc" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+        echo "MACOSX_DEPLOYMENT_TARGET=14.0" >> "$GITHUB_ENV"
+        echo "CMAKE_POLICY_VERSION_MINIMUM=3.5" >> "$GITHUB_ENV"
+        "$cc" --version
+        cmake --version
+        # ARM uses NEON. Intel needs a modern NASM rather than the
+        # legacy assembler supplied by some versions of Xcode.
+        if [[ $(uname -m) == x86_64 ]]; then
+          if ! brew list --versions nasm >/dev/null; then brew install nasm; fi
+          nasm="$(brew --prefix nasm)/bin/nasm"
+          "$nasm" -v
+          echo "ASM_NASM=$nasm" >> "$GITHUB_ENV"
+          dirname "$nasm" >> "$GITHUB_PATH"
+        fi
     - name: Select clang-cl, Ninja and a verified x64 assembler
       if: runner.os == 'Windows'
       shell: pwsh

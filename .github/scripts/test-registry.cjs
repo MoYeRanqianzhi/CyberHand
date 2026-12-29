@@ -10,9 +10,13 @@ const [tag] = process.argv.slice(2)
 const version = tag.slice(1)
 const components = ['cyberhand-cli', 'cyberhand-harness']
 const entries = [...components, 'cyberhand']
-const targets = { 'linux-x64-gnu': 'linux-x64', 'win32-x64': 'windows-x64' }
+const targets = {
+  'linux-x64-gnu': 'linux-x64', 'win32-x64': 'windows-x64',
+  'darwin-arm64': 'macos-arm64', 'darwin-x64': 'macos-x64',
+}
 const levels = ['', '-v2', '-v3', '-v4']
-const host = process.platform === 'win32' ? 'win32-x64' : 'linux-x64-gnu'
+const mac = process.platform === 'darwin'
+const host = process.platform === 'linux' ? 'linux-x64-gnu' : process.platform + '-' + process.arch
 const dist = 'target/dist/'
 const hash = (algo, file, format) => createHash(algo).update(readFileSync(dist + file)).digest(format)
 
@@ -28,12 +32,15 @@ const assets = new Map()
 const probes = {}
 for (const [target, platform] of Object.entries(targets)) {
   const ext = target === 'win32-x64' ? '.exe' : ''
-  const probe = nativePackage('cyberhand-cpu', target)
-  probes[probe] = version
-  assets.set(probe, 'cyberhand-cpu-' + platform + ext)
+  const apple = target.startsWith('darwin-')
+  if (!apple) {
+    const probe = nativePackage('cyberhand-cpu', target)
+    probes[probe] = version
+    assets.set(probe, 'cyberhand-cpu-' + platform + ext)
+  }
   for (const name of components) {
     const program = name === 'cyberhand-cli' ? 'cyberhand' : name
-    for (const level of levels) {
+    for (const level of apple ? [''] : levels) {
       assets.set(nativePackage(name, target) + level, program + '-' + platform + level + ext)
     }
   }
@@ -41,7 +48,7 @@ for (const [target, platform] of Object.entries(targets)) {
 const hostProbe = nativePackage('cyberhand-cpu', host)
 const detector = dist + assets.get(hostProbe)
 if (process.platform === 'linux') chmodSync(detector, 0o755)
-const cpu = execFileSync(detector, { encoding: 'utf8' }).trim()
+const cpu = mac ? 'v1' : execFileSync(detector, { encoding: 'utf8' }).trim()
 assert.match(cpu, /^v[1-4]$/)
 const suffix = cpu === 'v1' ? '' : '-' + cpu
 
@@ -79,7 +86,7 @@ server.listen(0, '127.0.0.1', () => {
       const program = cli ? 'cyberhand' : 'cyberhand-harness'
       let command = 'bin/' + program
       if (cli && name.includes('-win32-')) command += '.exe'
-      else if (!name.includes('-linux-')) command += '.cmd'
+      else if (entries.includes(name) || name.includes('-win32-')) command += '.cmd'
       assert.deepEqual(manifest.bin, { [program]: command, [cli ? 'ch' : 'chh']: command })
     }
     if (entries.includes(name)) {
@@ -95,8 +102,9 @@ server.listen(0, '127.0.0.1', () => {
         'Duplicate CPU builds for ' + name)
     } else {
       const linux = name.includes('-linux-x64-gnu')
-      assert.deepEqual(manifest.os, [linux ? 'linux' : 'win32'])
-      assert.deepEqual(manifest.cpu, ['x64'])
+      const apple = name.includes('-darwin-')
+      assert.deepEqual(manifest.os, [linux ? 'linux' : apple ? 'darwin' : 'win32'])
+      assert.deepEqual(manifest.cpu, [name.endsWith('-arm64') ? 'arm64' : 'x64'])
       assert.deepEqual(manifest.libc, linux ? ['glibc'] : undefined)
       assert.equal(manifest.scripts, undefined)
     }
@@ -107,14 +115,14 @@ server.listen(0, '127.0.0.1', () => {
       name, versions: { [version]: manifest }, 'dist-tags': { latest: version },
     }))
   }
-  const test = spawn('pwsh', ['-NoProfile', '-File', '.github/scripts/test-install.ps1', tag, registry, cpu],
+  const test = spawn('pwsh', ['-NoProfile', '-File', '.github/scripts/test-install.ps1', tag, registry, cpu, targets[host]],
     { stdio: 'inherit' })
   test.on('exit', code => {
     server.close()
     process.exitCode = code ?? 1
     if (code === 0) {
       const native = components.map(name => nativePackage(name, host) + suffix)
-      assert.deepEqual(downloads, new Set([...entries, hostProbe, ...native]))
+      assert.deepEqual(downloads, new Set([...entries, ...(mac ? [] : [hostProbe]), ...native]))
       console.log('Downloaded packages:', [...downloads].sort().join(', '))
     }
   })

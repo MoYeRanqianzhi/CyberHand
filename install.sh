@@ -36,8 +36,22 @@ case "$selection" in
     both) programs='cyberhand cyberhand-harness' ;;
     *) fail "$usage" ;;
 esac
-[ "$(uname -sm)" = 'Linux x86_64' ] || fail 'The prebuilt programs require x86-64 Linux with glibc.'
 case "$cpu" in auto|v[1-4]) ;; *) fail "$usage" ;; esac
+case "$(uname -sm)" in
+    'Linux x86_64') platform=linux-x64 ;;
+    'Darwin arm64'|'Darwin x86_64')
+        # A translated shell reports x86_64 even on Apple Silicon. The
+        # installed programs run independently, so prefer the native slice.
+        [ "$(uname -r | cut -d. -f1)" -ge 23 ] || fail 'CyberHand requires macOS 14 or later.'
+        [ "$cpu" = auto ] || fail 'CPU levels are only available on Linux and Windows.'
+        if [ "$(uname -m)" = arm64 ] || [ "$(sysctl -in sysctl.proc_translated 2>/dev/null || :)" = 1 ]; then
+            platform=macos-arm64
+        else
+            platform=macos-x64
+        fi
+        cpu=v1 ;;
+    *) fail 'Expected x86-64 Linux (glibc) or macOS 14+ (Apple Silicon or Intel).' ;;
+esac
 case "$dir" in /*) ;; *) dir=$PWD/$dir ;; esac
 case "$from" in ''|/*) ;; *) from=$PWD/$from ;; esac
 mkdir -p -- "$dir"
@@ -73,7 +87,10 @@ fetch() {
 verified() {
     fetch "$1"
     expected=$(awk -v name="$1" '$2 == name { print $1 }' "$stage/SHA256SUMS")
-    actual=$(sha256sum < "$stage/$1")
+    case "$platform" in
+        macos-*) actual=$(shasum -a 256 < "$stage/$1") ;;
+        *) actual=$(sha256sum < "$stage/$1") ;;
+    esac
     [ "$expected" = "${actual%% *}" ] || fail "SHA256 mismatch for $1"
     chmod 755 "$stage/$1"
 }
@@ -92,7 +109,7 @@ fi
 suffix=
 if [ "$cpu" != v1 ]; then suffix=-$cpu; fi
 for program in $programs; do
-    asset=$program-linux-x64$suffix
+    asset=$program-$platform$suffix
     verified "$asset"
     mv -- "$stage/$asset" "$stage/$program"
     [ "$("$stage/$program" --version)" = "$program ${tag#v}" ] || fail "Unexpected version for $program"
@@ -116,13 +133,25 @@ for program in $programs; do
         [ "$force" = yes ] || cmp -s "$stage/$program" "$path" || fail "Use --force to replace $path"
     fi
 done
+# BSD mv lacks GNU -T. Refuse directory targets and never follow a
+# directory symlink when renaming the verified file within this prefix.
+install_file() {
+    case "$platform" in
+        macos-*)
+            [ ! -d "$2" ] || fail "Refusing to replace directory $2"
+            mv -fh "$1" "$2" ;;
+        *) mv -fT -- "$1" "$2" ;;
+    esac
+}
 for program in $programs; do
-    mv -fT -- "$stage/$program" "$dir/$program"
+    install_file "$stage/$program" "$dir/$program"
 done
 for name in ch chh; do
     if [ -L "$stage/$name" ] && [ ! -L "$dir/$name" ]; then
-        mv -T -- "$stage/$name" "$dir/$name"
+        install_file "$stage/$name" "$dir/$name"
     fi
 done
-printf 'Installed %s %s (x86-64-%s) in %s\n' "$selection" "$tag" "$cpu" "$dir"
+build=$platform
+if [ "$platform" = linux-x64 ]; then build=x86-64-$cpu; fi
+printf 'Installed %s %s (%s) in %s\n' "$selection" "$tag" "$build" "$dir"
 case ":$PATH:" in *":$dir:"*) ;; *) printf 'Add %s to PATH to use these commands.\n' "$dir" ;; esac

@@ -1,13 +1,13 @@
 {
   "name": "cyberhand-harness",
-  "description": "CyberHand desktop Harness for Windows and Linux X11",
+  "description": "CyberHand desktop Harness for Windows, macOS and Linux",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/MoYeRanqianzhi/CyberHand.git"
   },
-  "os": ["linux", "win32"],
-  "cpu": ["x64"],
+  "os": ["linux", "win32", "darwin"],
+  "cpu": ["x64", "arm64"],
   "bin": {
     "cyberhand-harness": "bin/cyberhand-harness.cmd",
     "chh": "bin/cyberhand-harness.cmd"
