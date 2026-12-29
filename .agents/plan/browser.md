@@ -163,9 +163,11 @@ Windows 上 `d50adad` 至 `5dbe294` 核对三引擎两种服务端的定位器�
 
 从 `8f7e0d2` 到 `103c8e5`，直接 CLI 的显式配置和预设与 MCP 共用初始化与连接规则。Windows 空 PATH 调试构建在临时 Chromium 和本机 Playwright 协议服务核对了首个文档、多个上下文、配置及会话优先级、注册与撤销、协议冲突和外接时拒绝来源限制。直接 CLI、run-code、run 依次通过同一页面闭包，计数为 1、2、3，新标签从 1 开始。`open` 会为无上下文的服务创建私有页，`attach` 和 `connect` 保持原有页面清单。自动发现的文件不授权初始化、外接或发布。回归入口为 `tests/browser.py` 的 `check_direct_options` 与 `check_servers`，后一项只单独核对了新增的连接行为。
 
+2026-12-29，`103c8e5` 的 Windows x64 Release CLI（Rust 1.100.1，Clang-cl，Ryzen 9 9950X，Chrome for Testing 159.0.8154.112，无头默认视口及回环 HTTP）为 78,216,704 字节，独立目录只放该文件，`.github/scripts/package.py` 核对动态导入仅系统库。空 PATH 运行 `return 6*7`，复制后首次 2660.089 ms，后续 6 次中位数/P95 为 72.479/74.423 ms。脚本内启动浏览器到导航完成 730 ms，点击按钮后读取文本 24 次中位数/P95 为 2/4 ms。空闲 1.75 秒期间仅采样 run 进程，RSS 18.45 MiB，CPU 时间增量为 0 ms。复制后首次启动偏慢的原因未定。本次未重测 Linux，也不代表托管服务或其他引擎的性能。
+
 ## 后续核验
 
 - 固定版本的脚本与通道对照覆盖 34 种协议接口、326 个方法，29 种运行时对象检查过 526 个成员。仍需区分名称对应与实际行为。`f5a2cbf` 已核对异步监听和路由清理的等待、忽略错误与回退。
 - 固定 Playwright 核心 `packages/playwright-core/src/tools/cli-daemon/commands.ts` 中的 100 个公开命令均有入口，另有隐藏命令 config-print。4 个存储查询和清空命令在 `settings.rs` 及 `client/operations.rs` 按前缀分发。隐藏的 tray 只有声明，未计入公开命令。此项为源码对照，不能据此推断全部选项和输出相同。
 - 固定 MCP README 的 72 个工具、158 个参数名已对应。原生浏览器及 Rust HTTP 请求保留证书验证，测试 CA 只在明确指定的来源生效，与官方 `--ignore-https-errors` 不同。
-- 后续按真实环境核对 Android Chrome、真机 WebKit、IDE 和托管 Grid。上述新增功能使用 Windows 调试构建，旧的 Release 数据不能代表这些提交。
+- 后续按真实环境核对 Android Chrome、真机 WebKit、IDE 和托管 Grid。新增功能主要在 Windows 调试构建核对。Release 数据只对应上面注明的版本和操作。
