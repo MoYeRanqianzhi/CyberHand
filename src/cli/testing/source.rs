@@ -470,6 +470,7 @@ fn synchronous(units: &[Unit], paths: &[PathBuf]) -> Result<BTreeSet<usize>> {
 struct Unit {
     common: CommonJs,
     top_level_await: bool,
+    resources: Option<bool>,
     literals: Vec<Literal>,
     imports: Vec<usize>,
     required: Vec<(usize, String)>,
@@ -518,7 +519,9 @@ impl Unit {
 // Keep one mapping per edit boundary. The interpreter counts UTF-16
 // columns, including the prefix of a call on the same line as an import.
 fn rewrite(source: &mut Source, mut edits: Vec<(Span, String)>) -> Result<String> {
-    edits.sort_unstable_by_key(|(span, _)| span.start);
+    // Insert scope and initializer prefixes before any import reference
+    // replaced at the same position. Preserve the order of nested edits.
+    edits.sort_by_key(|(span, _)| (span.start, span.end));
     let mut body = String::new();
     let mut pos = 0;
     let (mut line, mut from, mut to) = (1, 1, 1);
@@ -576,6 +579,82 @@ fn json_attributes(options: &Expression<'_>) -> bool {
     outer.properties.len()==1 && !attribute.computed && inner.properties.len()==1 &&
         inner.find_property("type").is_some_and(|prop| !prop.computed &&
         matches!(&prop.value,Expression::StringLiteral(s) if s.value.as_str()==Some("json")))
+}
+
+// Psychoscript parses resource declarations as lexical bindings. Lower
+// them before entering the VM so return, throw, break and continue all
+// run the same cleanup. Each initializer registers immediately, including
+// the first one in a declaration whose second initializer later throws.
+fn resource_block(id: u32, asynchronous: bool) -> (String, String) {
+    let var = format!("__chResource{id}");
+    let release = if asynchronous {
+        format!("await {var}.closeAsync()")
+    } else {
+        format!("{var}.close()")
+    };
+    (
+        format!("const {var}=__chResources();try{{"),
+        format!("}}catch(e){{{var}.fail(e)}}finally{{{release}}}"),
+    )
+}
+
+fn resources(
+    declaration: &oxc_ast::ast::VariableDeclaration<'_>,
+    parent: AstKind<'_>,
+    module: &mut Option<bool>,
+    blocks: &mut BTreeMap<(u32, u32), bool>,
+    edits: &mut Vec<(Span, String)>,
+) -> Result<()> {
+    let asynchronous = declaration.kind == VariableDeclarationKind::AwaitUsing;
+    let first = &declaration.declarations[0];
+    edits.push((
+        Span::new(declaration.span.start, first.id.span().start),
+        "const ".into(),
+    ));
+    let span = match parent {
+        AstKind::Program(_) => {
+            *module.get_or_insert(false) |= asynchronous;
+            None
+        }
+        AstKind::FunctionBody(body) => Some(body.span),
+        AstKind::BlockStatement(block) => Some(block.span),
+        AstKind::ForOfStatement(stmt) => {
+            // An iteration owns its value only until the next continue.
+            let body = stmt.body.span();
+            let id = declaration.span.start;
+            let name = first
+                .id
+                .get_identifier_name()
+                .context("expected a resource name")?;
+            let (open, close) = resource_block(id, asynchronous);
+            edits.push((
+                Span::new(body.start, body.start),
+                format!("{{{open}__chResource{id}.take({name},{asynchronous});"),
+            ));
+            edits.push((Span::new(body.end, body.end), format!("{close}}}")));
+            return Ok(());
+        }
+        _ => bail!("use a block for this resource declaration"),
+    };
+    let id = if let Some(block) = span {
+        *blocks.entry((block.start, block.end)).or_default() |= asynchronous;
+        block.start
+    } else {
+        0
+    };
+    for binding in &declaration.declarations {
+        let init = binding
+            .init
+            .as_ref()
+            .context("resource requires an initializer")?
+            .span();
+        edits.push((
+            Span::new(init.start, init.start),
+            format!("__chResource{id}.take("),
+        ));
+        edits.push((Span::new(init.end, init.end), format!(",{asynchronous})")));
+    }
+    Ok(())
 }
 
 fn parse(
@@ -644,6 +723,7 @@ fn parse(
         ..Unit::default()
     };
     let mut edits = vec![];
+    let mut blocks = BTreeMap::new();
     let mut aliases = BTreeMap::new();
     let mut locals = vec![];
     let mut added = 0;
@@ -846,6 +926,20 @@ fn parse(
             AstKind::AwaitExpression(_)
             | AstKind::ForOfStatement(_)
             | AstKind::VariableDeclaration(_) => {
+                if let AstKind::VariableDeclaration(v) = node.kind()
+                    && matches!(
+                        v.kind,
+                        VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing
+                    )
+                {
+                    resources(
+                        v,
+                        semantic.nodes().parent_kind(node.id()),
+                        &mut unit.resources,
+                        &mut blocks,
+                        &mut edits,
+                    )?;
+                }
                 let is_await = match node.kind() {
                     AstKind::ForOfStatement(f) => f.r#await,
                     AstKind::VariableDeclaration(v) => {
@@ -883,6 +977,11 @@ fn parse(
             Import::File(i) => format!("__chDynamic(__chLoad{i},()=>__chModule{i})"),
         };
         edits.push((expr.span, expression));
+    }
+    for ((start, end), asynchronous) in blocks {
+        let (open, close) = resource_block(start, asynchronous);
+        edits.push((Span::new(start + 1, start + 1), open));
+        edits.push((Span::new(end - 1, end - 1), close));
     }
     unit.body = rewrite(source, edits)?;
     Ok(unit)
@@ -1089,6 +1188,12 @@ fn link(mut resolver: Modules<'_>, path: &Path, mut entry: Option<String>) -> Re
             code.push_str("async ");
         }
         write!(&mut code, "function __chInit{i}(__chChain){{")?;
+        // Export getters must be inside the same lexical scope as the
+        // declarations they read, including after a module has returned.
+        let scope = unit.resources.map(|a| resource_block(0, a));
+        if let Some((open, _)) = &scope {
+            code.push_str(open)
+        }
         unit.common.bindings(i, &paths[i], &mut code)?;
         write!(&mut code, "__chModule{i}={{")?;
         for (key, expr) in fields {
@@ -1117,6 +1222,9 @@ fn link(mut resolver: Modules<'_>, path: &Path, mut entry: Option<String>) -> Re
                 &mut code,
                 ";for(const key of Object.keys(__chCommon{i}.exports??{{}}))if(!Object.prototype.hasOwnProperty.call(__chModule{i},key))Object.defineProperty(__chModule{i},key,{{enumerable:true,get:()=>__chCommon{i}.exports[key]}});"
             )?;
+        }
+        if let Some((_, close)) = scope {
+            code.push_str(&close)
         }
         code.push_str("}\n");
         line += unit.body.matches('\n').count() as u32 + 3;

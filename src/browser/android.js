@@ -164,7 +164,7 @@ function __chAndroid(host,delay,errors,session){
                     stream[key]=(name,fn)=>{register(name,fn);if(name==="data")pump();return stream}
                 }
                 sockets.add(end)
-                return stream
+                return __chDisposable(stream,"close")
             },
             async close(){
                 if(closed)return
@@ -231,7 +231,7 @@ function __chAndroid(host,delay,errors,session){
             else if((await call("status")).closed)await finish()
             if(active())await delay(Math.min(100,remaining))
         })
-        return {api,update}
+        return {api:__chDisposable(api,"close"),update}
     }
     return {
         setDefaultTimeout(ms){defaultTimeout=duration(ms)},

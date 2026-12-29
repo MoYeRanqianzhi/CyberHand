@@ -132,7 +132,7 @@ function __chHandles() {
                     await obj.waitFor({...opts,state})
                 }
             }
-            return obj
+            return __chDisposable(obj)
         }
         async function evaluate(fn,arg,opts={},options={}){
             if(!options || typeof options!=="object" || Array.isArray(options))throw new TypeError("Expected evaluation options")

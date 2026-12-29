@@ -1209,6 +1209,22 @@ await preview.waitForLoadState()
 return {title: await preview.title(), tab: preview.id()}
 ```
 
+### 自动释放资源
+
+在脚本和测试中用 `await using` 声明资源。离开代码块时，即使执行了 `return` 或抛出异常，也会从最后一项开始依次等待释放。浏览器、上下文、页面、对象句柄、独立请求客户端、响应，以及初始化脚本、路由、追踪等操作返回的可释放句柄都支持这种写法。
+
+```js
+await using page = await context.newPage()
+{
+    await using rule = await page.route("**/status", route =>
+        route.fulfill({json: {ready: true}}))
+    await page.goto(args.url)
+}
+await page.reload()
+```
+
+重载时这条路由已经撤销。也可显式调用 `await rule.dispose()` 提前撤销单次注册，不影响同一地址的其他处理器。解释器用专用属性键实现 `Symbol.dispose` 和 `Symbol.asyncDispose`，不提供任意新建符号的功能。强制停止解释器时不能依赖脚本清理。
+
 `waitForEvent()` 可接受异步的 `predicate`。等待前一个事件的条件返回时，后续事件仍会进入判断，第一个满足条件并完成判断的事件会结束等待。超时包含条件运行的时间。Worker 和 WebSocket 关闭后，在它们上面等待其他事件的操作会收到关闭错误。
 
 `page.content()` 和 `frame.content()` 读取当前文档的 HTML，保留文档类型。传入 `{includeShadow: true}` 或使用 `ch browser content --include-shadow` 可将开放的 Shadow DOM 写成嵌套的 `<template shadowrootmode="open">`。这需要浏览器支持 `Element.getHTML()`。关闭的根不会被读取，子框架的内容要从对应的 `frame` 读取。Rust 宿主可以用 `Page::content(true)` 获取相同结果。

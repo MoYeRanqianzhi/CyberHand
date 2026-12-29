@@ -69,6 +69,14 @@ fn run_links_browser_imports_without_an_external_runtime() -> Result<()> {
         const other = require('playwright-core');
         const api = await import('playwright');
         expect(value).toBe(3);
+        const released = [];
+        const resource = n => ({[Symbol.asyncDispose]: async () => { released.push(n) }});
+        async function work() {
+            await using first=resource(1), second=resource(2);
+            return value;
+        }
+        expect(await work()).toBe(3);
+        expect(released).toEqual([2, 1]);
         return [engine.name(),other.firefox.name(),api.default.webkit.name(),typeof require]
     "#,
     )?;

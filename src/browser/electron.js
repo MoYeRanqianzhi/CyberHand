@@ -79,5 +79,5 @@ async function __chElectron(browser,launch,options,attach,delay) {
         await refresh()
         if(recordHar)await context._startHar(recordHar.path,recordHar,"context")
     }catch(error){await app.close();throw error}
-    return app
+    return __chDisposable(app,"close")
 }

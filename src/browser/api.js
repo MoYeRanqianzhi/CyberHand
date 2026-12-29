@@ -433,7 +433,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 let disposal
                 const result={dispose:()=>disposal??=raw(channelSocket?"unroute-websocket":"remove-init-script",{identifier}).then(()=>{handlers.delete(identifier)})}
                 if(callbackName)return {...result,callbackName,identifier}
-                return result
+                return __chDisposable(result)
             }
             owner.addInitScript=async(fn,arg,options={})=>{
                 const callbacks=options.exposeFunctions?new Map():undefined
@@ -458,7 +458,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     }
                     const {identifier}=await init("add-init-script",input)
                     let removal
-                    return {dispose:()=>removal??=init("remove-init-script",{identifier}).then(cleanup)}
+                    return __chDisposable({dispose:()=>removal??=init("remove-init-script",{identifier}).then(cleanup)})
                 }catch(error){
                     await cleanup()
                     throw error
@@ -526,6 +526,19 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     const accept=check?async url=>await check(url) && !entry.removed && await answer("claim"):null
                     return __chRoute(fn,req,answer,accept,entry)
                 })
+                // A handle owns only this registration. A later route
+                // can reuse both the predicate and the callback.
+                let disposal
+                const remove=async()=>{
+                    const entry=handlers.get(rule.id)
+                    if(!entry)return
+                    entry.removed=true
+                    try{
+                        if(!owner.isClosed())await raw("unroute",{id:rule.id})
+                        handlers.delete(rule.id)
+                    }catch(error){entry.removed=false;throw error}
+                }
+                return __chDisposable({dispose:()=>disposal??=remove()})
             }
             async function removeRoutes(match,fn,behavior){
                 const check=urlPredicate(match)
@@ -603,7 +616,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 if(route)handle.route=route
                 recordings.set(identifier,handle)
                 if(kind==="manual")manual=handle
-                return handle
+                return __chDisposable(handle)
             }
             async function finishArtifacts(){
                 // A trace still needs its live context when a test closes
@@ -831,7 +844,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 return target.page._decode(row)
             },true,()=>options.timeout??timeout,delay,undefined,listeners)
             contexts.set(key,ctx)
-            return ctx
+            return __chDisposable(ctx,"close")
         }
         function makePage(state,frames,frame) {
             const dialogs=new Map()
@@ -1123,7 +1136,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     async highlight(opts={}) {
                         const identifier=await op("highlight",{...opts,disposable:true})
                         let done
-                        return {dispose:()=>done??=act("hide-highlight",{identifier})}
+                        return __chDisposable({dispose:()=>done??=act("hide-highlight",{identifier})})
                     },
                     async hideHighlight(){await op("hide-highlight")},
                     async waitFor(opts){await op("wait-for",opts)},
@@ -1376,7 +1389,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     }})
                     state.screencast=info
                     let done
-                    return {dispose:()=>done??=(state.screencast===info?page.screencast.stop():Promise.resolve())}
+                    return __chDisposable({dispose:()=>done??=(state.screencast===info?page.screencast.stop():Promise.resolve())})
                 },
                 async stop(opts){
                     const info=state.screencast
@@ -1396,14 +1409,14 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 async showActions(opts){
                     await run("video-show-actions",opts)
                     let done
-                    return {dispose:()=>done??=page.screencast.hideActions()}
+                    return __chDisposable({dispose:()=>done??=page.screencast.hideActions()})
                 },
                 hideActions:()=>act("video-hide-actions"),
                 showChapter:(title,opts)=>act("video-chapter",{...opts,title,timeout:(opts?.duration??2000)+5000}),
                 async showOverlay(html,opts){
                     const identifier=await run("video-overlay",{...opts,html})
                     let done
-                    return {dispose:()=>done??=act("video-remove-overlay",{identifier})}
+                    return __chDisposable({dispose:()=>done??=act("video-remove-overlay",{identifier})})
                 },
                 showOverlays:()=>act("video-overlays",{visible:true}),
                 hideOverlays:()=>act("video-overlays",{visible:false})
@@ -1459,7 +1472,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 "setChecked","selectOption","setInputFiles","dispatchEvent","innerText","innerHTML","textContent","inputValue",
                 "isVisible","isHidden","isEnabled","isDisabled","isEditable","isChecked"])
                 page[action]=(selector,...args)=>loc(steps(selector),"one")[action](...args)
-            return page
+            return frame || frames.length?page:__chDisposable(page,"close")
         }
         async function createContext(opts,reuse) {
             // Tests also open contexts directly from the worker browser.
@@ -1572,7 +1585,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
         }
         const browserEvents=__chEmitter(api,null,null,false,()=>timeout,delay)
         sessions.set(name,api)
-        return api
+        return __chDisposable(api,"close")
     }
     function engine(browser) {
         function launchChannel(options){

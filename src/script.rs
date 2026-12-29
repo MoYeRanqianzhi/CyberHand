@@ -55,6 +55,7 @@ const SUITE: &str = concat!(
 const SUITE_PRELUDE: &str = "const process={env:args.env??{}};const __chTestAPI=__chSuite({browser,request,chromium,firefox,webkit,_electron,_android,expect,selectors,devices,errors},__chBrowserDefaults);const {test,mergeTests,mergeExpects,defineConfig,console}=__chTestAPI;";
 const LOCATOR_TEXT: &str = cyberhand_computer_use::browser::Locator::JAVASCRIPT_FORMATTER;
 const ARIA_MATCHER: &str = cyberhand_computer_use::browser::AriaOptions::JAVASCRIPT_MATCHER;
+const RESOURCES: &str = include_str!("resources.js");
 const BROWSER: &str = concat!(
     include_str!("browser/api.js"),
     "\n",
@@ -683,7 +684,9 @@ impl Script {
         slots: usize,
         file: Option<&str>,
     ) -> Result<Self> {
-        if tools.contains(&"browser") && (code.contains("import") || code.contains("require")) {
+        if tools.contains(&"browser")
+            && (code.contains("import") || code.contains("require") || code.contains("using"))
+        {
             return Self::modules(code, args, tools, slots, file, None);
         }
         let sources = if tools.contains(&"browser") {
@@ -795,6 +798,11 @@ impl Script {
             code.push('\n');
             code.push_str(FULL_CONFIG);
         }
+        if browser || testing {
+            code.insert_str(0, "__chResourceKeys();");
+            code.push('\n');
+            code.push_str(RESOURCES);
+        }
         if slots > 0 {
             // The helper is a hoisted declaration. Appending it leaves
             // every user line and column unchanged, including line one.
@@ -809,6 +817,8 @@ impl Script {
                 max_source_bytes: Some(
                     SOURCE_BYTES
                         + WORKFLOW.len()
+                        + RESOURCES.len()
+                        + 24
                         + BROWSER.len()
                         + LOCATOR_TEXT.len()
                         + ARIA_MATCHER.len()

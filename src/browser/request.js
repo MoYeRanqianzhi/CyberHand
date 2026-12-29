@@ -150,7 +150,7 @@ function __chApiResponse(row,command) {
             disposed=true
         }
     }
-    return response
+    return __chDisposable(response)
 }
 
 // A disposable belongs to the operation that created it. Stopping a
@@ -176,7 +176,7 @@ function __chTracing(command,startHar,stopHar) {
         }}
         if(full)trace=handle
         chunk=handle
-        return handle
+        return __chDisposable(handle)
     }
     async function groupEnd(){
         await command("tracing-group-end",{})
@@ -196,7 +196,7 @@ function __chTracing(command,startHar,stopHar) {
                 return pending
             }}
             groups.push(handle)
-            return handle
+            return __chDisposable(handle)
         },
         groupEnd
     }
@@ -290,7 +290,7 @@ function __chRequestContext(raw,shared,defaults) {
         }
         const handle={dispose:()=>pending??=finish()}
         active=handle
-        return handle
+        return __chDisposable(handle)
     }
     async function stopHar(){if(active)await active.dispose()}
     const api={
@@ -310,7 +310,7 @@ function __chRequestContext(raw,shared,defaults) {
     }
     for(const name of ["get","head","delete","patch","post","put"])
         api[name]=(url,options)=>fetch(url,{...options,method:name.toUpperCase()})
-    return api
+    return __chDisposable(api)
 }
 
 // Keep binary material as bytes until it crosses the JSON boundary.
