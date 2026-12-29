@@ -23,7 +23,7 @@ mod network;
 mod operations;
 mod recorder;
 pub(super) use recorder::{Inspector, parse_locator};
-pub use recorder::{RecorderMode, RecorderOptions};
+pub use recorder::{RecorderMode, RecorderOptions, RecorderOutput};
 mod recording;
 mod relay;
 mod reuse;

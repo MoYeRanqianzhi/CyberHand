@@ -17,7 +17,7 @@ use crate::browser::{
 };
 use anyhow::{Context, Result, ensure};
 pub(in crate::browser) use local::Inspector;
-pub use local::{RecorderMode, RecorderOptions};
+pub use local::{RecorderMode, RecorderOptions, RecorderOutput};
 use panel::Panel;
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
@@ -101,7 +101,7 @@ impl Language {
             Some("python" | "python-pytest") => Self::Python(false),
             Some("python-async") => Self::Python(true),
             Some("java" | "java-junit") => Self::Java,
-            Some("csharp" | "csharp-mstest" | "csharp-nunit") => Self::CSharp,
+            Some("csharp" | "csharp-mstest" | "csharp-nunit" | "csharp-xunit") => Self::CSharp,
             _ => Self::JavaScript,
         }
     }
@@ -127,6 +127,8 @@ impl Language {
                 }
                 out
             }
+            Self::Java if method == "goto" => "navigate".into(),
+            Self::CSharp if method == "dblclick" => "DblClick".into(),
             Self::CSharp => format!("{}{}", method[..1].to_ascii_uppercase(), &method[1..]),
             _ => method.to_owned(),
         }
@@ -174,7 +176,7 @@ impl Language {
         format!("{base}.{}({params})", self.method(method))
     }
 
-    fn click(self, button: &str, modifiers: u8) -> String {
+    fn click(self, button: &str, modifiers: u8, double: bool) -> String {
         let keys = ["Alt", "Control", "Meta", "Shift"]
             .into_iter()
             .enumerate()
@@ -212,7 +214,11 @@ impl Language {
         match self {
             Self::JavaScript => format!("{{ {} }}", opts.join(", ")),
             Self::Python(_) => opts.join(", "),
-            Self::Java => format!("new Locator.ClickOptions(){}", opts.concat()),
+            Self::Java => format!(
+                "new Locator.{}Options(){}",
+                if double { "Dblclick" } else { "Click" },
+                opts.concat()
+            ),
             Self::CSharp => format!("new() {{ {} }}", opts.join(", ")),
         }
     }
@@ -321,7 +327,7 @@ impl Listener {
                 (
                     "click",
                     input.action.as_str(),
-                    lang.click(button, input.modifiers),
+                    lang.click(button, input.modifiers, input.action == "dblclick"),
                 )
             }
             "fill" => {

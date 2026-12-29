@@ -1,6 +1,7 @@
 //! Foreground page commands own one native browser. Nothing is registered
 //! with the resident service, so a screenshot cannot reuse a session or
 //! change another controller's selection, cookies or artifact directories.
+mod generate;
 use super::{Access, Browser, Controller, Engine, command, profile::Profile};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -15,6 +16,21 @@ use std::{
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Open an isolated interactive browser until its last page is closed.
+    Open(Box<Interactive>),
+    /// Open an interactive Chromium window.
+    Cr(Box<Interactive>),
+    /// Open an interactive Firefox window.
+    Ff(Box<Interactive>),
+    /// Open an interactive WebKit window.
+    Wk(Box<Interactive>),
+    /// Record interactions and export the resulting program.
+    Codegen {
+        #[command(flatten)]
+        page: Box<Interactive>,
+        #[command(flatten)]
+        export: Box<generate::Export>,
+    },
     /// Save a page image in a new PNG, JPEG or WebP file.
     Screenshot {
         #[command(flatten)]
@@ -31,6 +47,19 @@ pub(crate) enum Command {
         #[arg(long)]
         paper_format: Option<String>,
     },
+}
+
+#[derive(Args)]
+pub(crate) struct Interactive {
+    #[command(flatten)]
+    settings: Settings,
+    url: Option<String>,
+    /// Run without a visible window, for a bounded capture or CI.
+    #[arg(long)]
+    headless: bool,
+    /// Finish after this many milliseconds instead of waiting for user exit.
+    #[arg(long)]
+    wait_for_timeout: Option<u64>,
 }
 
 #[derive(Args)]
@@ -406,9 +435,81 @@ impl Capture {
     }
 }
 
+impl Interactive {
+    async fn execute(
+        &self,
+        home: &Path,
+        engine: Option<Engine>,
+        export: Option<&generate::Export>,
+    ) -> Result<Value> {
+        let settings = &self.settings;
+        settings.outputs(export.and_then(|e| e.output.as_deref()))?;
+        let mut profile = settings.profile(home, !self.headless, engine)?;
+        let url = self
+            .url
+            .as_deref()
+            .map(|url| settings.address(&mut profile, url))
+            .transpose()?;
+        let mut browser = tokio::select! {
+            status=Box::pin(launch(&profile))=>status?,
+            _=tokio::signal::ctrl_c()=>anyhow::bail!("interrupted"),
+        };
+        let result=async {
+            let har=settings.begin_har(&browser)?;
+            let recorder=if let Some(export)=export {
+                Box::pin(browser.show_recorder(None,export.options())).await?;
+                Some(browser.recorder_output(None)?)
+            } else {None};
+            if let Some(url)=url {
+                tokio::select!{
+                    result=Box::pin(navigate(&mut browser,&url,settings.limit()))=>result?,
+                    _=tokio::signal::ctrl_c()=>anyhow::bail!("interrupted"),
+                }
+            }
+            // A popup can outlive its opener. The owner's tab list excludes
+            // the inspector and other controllers' private partitions.
+            let pages=async {
+                while browser.connected() {
+                    let Some(tab)=browser.tabs().into_iter().next() else {break};
+                    if let Ok(page)=browser.page(Some(&tab.id)) {
+                        page.wait_closed().await;
+                    }
+                }
+            };
+            tokio::select!{
+                _=pages=>{},
+                _=async{ if let Some(panel)=&recorder {panel.wait_closed().await} else {std::future::pending::<()>().await} }=>{},
+                _=async{ if let Some(delay)=self.wait_for_timeout {tokio::time::sleep(Duration::from_millis(delay)).await} else {std::future::pending::<()>().await} }=>{},
+                _=tokio::signal::ctrl_c()=>{},
+            }
+            let mut out=json!({"status":"ok","browser":profile.launch.browser,"result":"closed"});
+            if let (Some(handle),Some(export))=(recorder,export) {
+                let actions=handle.finish().await?;
+                export.publish(profile.launch.browser,&actions,&mut out)?;
+            }
+            settings.finish(&browser,har,&mut out).await?;
+            Ok::<_,anyhow::Error>(out)
+        }.await;
+        let closed = Box::pin(browser.close()).await;
+        let out = result?;
+        closed?;
+        Ok(out)
+    }
+}
+
 impl Command {
+    pub(crate) fn interactive(&self) -> bool {
+        !matches!(self, Self::Screenshot { .. } | Self::Pdf { .. })
+    }
     pub(crate) async fn execute(self, home: &Path) -> Result<Value> {
         match self {
+            Self::Open(page) => Box::pin(page.execute(home, None, None)).await,
+            Self::Cr(page) => Box::pin(page.execute(home, Some(Engine::Chromium), None)).await,
+            Self::Ff(page) => Box::pin(page.execute(home, Some(Engine::Firefox), None)).await,
+            Self::Wk(page) => Box::pin(page.execute(home, Some(Engine::WebKit), None)).await,
+            Self::Codegen { page, export } => {
+                Box::pin(page.execute(home, None, Some(&export))).await
+            }
             Self::Screenshot { page, full_page } => {
                 Box::pin(page.execute(home, json!({"action":"screenshot","fullPage":full_page})))
                     .await

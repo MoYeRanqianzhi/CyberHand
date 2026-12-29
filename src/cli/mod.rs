@@ -626,6 +626,9 @@ pub fn run_cli() {
     } else {
         Cli::try_parse()
     };
+    // An interactive page command owns Ctrl+C so its recorder and
+    // optional archives can be flushed before the process exits.
+    let foreground = matches!(&parsed, Ok(Cli::PageTools(cmd)) if cmd.interactive());
     let result = match parsed {
         Ok(cli) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -635,7 +638,7 @@ pub fn run_cli() {
                 runtime.insert(rt).block_on(async {
                     tokio::select! {
                         biased;
-                        _=tokio::signal::ctrl_c(), if !protocol=>Err(anyhow::anyhow!("interrupted")),
+                        _=tokio::signal::ctrl_c(), if !protocol && !foreground=>Err(anyhow::anyhow!("interrupted")),
                         r=Box::pin(execute(cli, &mut out))=>r,
                     }
                 })

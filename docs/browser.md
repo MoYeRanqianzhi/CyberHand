@@ -24,6 +24,19 @@ ch pdf https://example.com page.pdf --paper-format=A4 --wait-for-timeout=250
 
 可以指定 `--preset`、`--config`、`--executable-path`、`--user-data-dir`、`--device`、`--channel`、`--lang`、`--timezone`、`--geolocation`、`--color-scheme` 和 `--user-agent`。浏览器可写 `cr`、`ff` 或 `wk`，PDF 需要 Chromium。使用 `--save-storage` 保存状态，`--load-storage` 加载状态。用 `--save-har-glob` 限制归档的 URL，普通 HAR 内嵌正文，ZIP 单独存放正文。存储状态和归档可能包含登录信息，妥善保管。敏感的 HTTP 认证和代理配置建议放在私有预设，避免出现在命令行记录中。
 
+要在独立窗口操作页面，可用 `ch open [URL]`，或用 `ch cr`、`ch ff`、`ch wk` 直接选浏览器。关闭最后一个页面或在终端按 Ctrl+C 完成操作。需要保存归档或状态时，建议在窗口仍然打开时按 Ctrl+C。指定 `--headless --wait-for-timeout=2000` 可让无界面实例在导航后保留两秒。
+
+```sh
+ch codegen https://example.com --target=cyberhand -o flow.js
+ch run --file flow.js
+ch codegen https://example.com --test-id-attribute=data-key -o flow.spec.ts
+ch test flow.spec.ts
+```
+
+`codegen` 显示私有录制面板。关闭面板、关闭最后一个页面或按 Ctrl+C 后输出代码，省略 `-o` 时在 JSON 的 `result.code` 中返回。默认生成 `playwright-test`，其他目标有 `cyberhand`、`javascript`、`python`、`python-async`、`python-pytest`、`java`、`java-junit`、`csharp`、`csharp-mstest`、`csharp-nunit`、`csharp-xunit`。其他语言的源码供各自的 SDK 使用。
+
+回放前核对地址和输入。自动记录的起始地址仅限没有用户信息、查询串和片段的 HTTP(S) 地址。其余地址请自行补充。密码和文件使用占位符，普通表单的文本会进入源码。`cyberhand` 脚本使用 `args.secret`、`args.files` 和可选的 `args.preset`，外部 SDK 示例从 `TEST_SECRET`、`TEST_FILE` 取值。预设和资料目录不会写进代码。Rust 宿主在 `show_recorder` 后调用 `recorder_output` 取得句柄，以 `wait_closed()` 等待，以 `finish()` 停止并读取语句。
+
 `snapshot` 给出可操作的引用。下一步可以直接 `click 引用`，也可以传 CSS、XPath 或角色定位器。页面变化后，传 `snapshot --since=快照ID` 查看差异。发生超时或引用失效时先重新观察，避免重复提交表单。
 
 默认输出包含会话和实例信息的 JSON。用 `ch browser --raw eval "document.title"` 只输出命令结果。`find Save --max-results=3` 最多选三个命中项，并保留附近的节点和上级结构。需要限制包括上下文在内的总行数时另加 `--limit=N`。快照、查找和求值可以用 `--filename="<auto>"` 将结果写入临时文件，回执包含路径、字节数和内容类型。组合键既能传 JSON 数组，也能重复指定，如 `click button --modifiers=Shift --modifiers=Alt`。

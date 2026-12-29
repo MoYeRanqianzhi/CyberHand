@@ -3,7 +3,7 @@
 //! publishing a server or granting another browser client access.
 use super::{Store, panel};
 use crate::browser::Browser;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -23,7 +23,7 @@ pub enum RecorderMode {
 }
 
 /// Presentation and stepping options for [Browser::show_recorder].
-/// Code stays in the window until the user explicitly copies it.
+/// Code stays private to the host and the inspector window.
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecorderOptions {
@@ -44,8 +44,33 @@ struct Call {
     resume: oneshot::Sender<()>,
 }
 
+/// A bounded view of one private inspector's recorded actions. The
+/// view can outlive its window without retaining a browser connection.
+pub struct RecorderOutput {
+    stop: watch::Sender<()>,
+    view: watch::Receiver<panel::View>,
+}
+
+impl RecorderOutput {
+    /// Wait until the user closes the inspector or the context ends.
+    pub async fn wait_closed(&self) {
+        self.stop.closed().await
+    }
+
+    /// Stop accepting input and export the final statement list. Never
+    /// present a truncated sequence as a complete recording.
+    pub async fn finish(self) -> Result<Vec<String>> {
+        self.stop.send_replace(());
+        self.wait_closed().await;
+        let snapshot = self.view.borrow();
+        ensure!(snapshot.error.is_empty(), "{}", snapshot.error);
+        Ok(snapshot.lines.iter().cloned().collect())
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::browser) struct Inspector {
+    view: watch::Receiver<panel::View>,
     calls: mpsc::Sender<Call>,
     stop: watch::Sender<()>,
 }
@@ -93,11 +118,18 @@ impl Browser {
         Box::pin(store.start(&browser, run, "", attribute, true, &p)).await?;
         let (calls, rx) = mpsc::channel(32);
         let (stop, mut stopped) = watch::channel(());
-        self.inspectors.insert(id, Inspector { calls, stop });
+        let view = store.active[""].panel.as_ref().unwrap().view.subscribe();
+        let cursor = browser.event_cursor();
+        self.inspectors.insert(id, Inspector { calls, stop, view });
         tokio::spawn(async move {
             tokio::select! {
                 _=stopped.changed()=>{},
-                _=Box::pin(store.run_window(&browser,run,rx,options.pause_on_next_statement))=>{},
+                _=Box::pin(store.run_window(&browser,run,rx,options.pause_on_next_statement,cursor))=>{},
+            }
+            // Closing the window can race the renderer's last input.
+            // Drain before releasing the view retained by the host.
+            if let Some(listener) = store.active.get_mut("") {
+                listener.drain(|_, _| {});
             }
             if let Some(registration) = store.active.remove("").and_then(|l| l.registration) {
                 let effects = browser.wire.state(|s| s.remove_script(registration));
@@ -105,6 +137,20 @@ impl Browser {
             }
         });
         Ok(())
+    }
+
+    /// Subscribe to the private recorder for this context. Only the
+    /// embedding owner can obtain this handle, never a remote guest.
+    pub fn recorder_output(&self, context: Option<&str>) -> Result<RecorderOutput> {
+        ensure!(!self.guest, "a guest cannot export the host recorder");
+        let panel = self
+            .inspectors
+            .get(&self.context_id(context)?)
+            .context("no inspector for this context")?;
+        Ok(RecorderOutput {
+            stop: panel.stop.clone(),
+            view: panel.view.clone(),
+        })
     }
 
     /// Dismiss the inspector for a particular context, if open.
@@ -169,6 +215,55 @@ impl Browser {
     }
 }
 
+impl super::Listener {
+    // Consume signals in the same context as the recorder. A manual
+    // top-level navigation before the first action is useful for replay.
+    // Credentials, query strings, fragments and local paths stay private.
+    fn panel_events(&mut self, events: Vec<crate::browser::BrowserEvent>) {
+        if self.registration.is_none() || self.feed.inspect {
+            return;
+        }
+        self.drain(|_, _| {});
+        for item in events {
+            let event = match item.event.as_str() {
+                "close" => {
+                    self.pages.remove(&item.tab);
+                    continue;
+                }
+                "popup" => self.signal(&item.tab, "popup", item.data["id"].as_str()),
+                "dialog" | "download" => self.signal(&item.tab, &item.event, None),
+                "framenavigated" if self.last.is_none() && item.data.get("parentId").is_none() => {
+                    let Some(url) = item.data["url"]
+                        .as_str()
+                        .and_then(|s| url::Url::parse(s).ok())
+                    else {
+                        continue;
+                    };
+                    if !matches!(url.scheme(), "http" | "https")
+                        || !url.username().is_empty()
+                        || url.password().is_some()
+                        || url.query().is_some()
+                        || url.fragment().is_some()
+                    {
+                        continue;
+                    }
+                    let alias = self.page(&item.tab);
+                    let code =
+                        self.language
+                            .statement(&alias, "goto", &self.language.quote(url.as_str()));
+                    json!({"event":"actionAdded","code":code})
+                }
+                _ => continue,
+            };
+            self.panel
+                .as_ref()
+                .unwrap()
+                .view
+                .send_modify(|view| view.record(&event));
+        }
+    }
+}
+
 impl Store {
     async fn run_window(
         &mut self,
@@ -176,6 +271,7 @@ impl Store {
         run: Uuid,
         mut calls: mpsc::Receiver<Call>,
         mut armed: bool,
+        mut cursor: u64,
     ) {
         let mut pending: Option<Call> = None;
         let mut title = String::new();
@@ -186,6 +282,20 @@ impl Store {
             panel.update_debug(pending.as_ref().map(|p| p.title.as_str()), armed, &title);
             tokio::select! {
                 _=ready.notified()=>listener.drain(|_,_|{}),
+                batch=browser.wire.wait(|s| s.journal.advanced(cursor)
+                    .then(||s.journal.channel_events(cursor,&browser.contexts)))=>{
+                    match batch {
+                        Ok(Ok(events))=>{
+                            cursor=events.cursor;
+                            listener.panel_events(events.events);
+                        }
+                        Ok(Err(error))=>{
+                            cursor=browser.event_cursor();
+                            panel.view.send_modify(|v|v.error=error.to_string());
+                        }
+                        Err(_)=>break,
+                    }
+                }
                 _=async{
                     if let Some(call)=pending.as_mut(){
                         call.resume.closed().await
