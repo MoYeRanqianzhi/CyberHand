@@ -32,7 +32,7 @@ cargo run --release --locked -p cyberhand-harness
 
 同一桌面只运行一个常驻实例。再次启动和发送控制命令时，请使用相同的 `CYBERHAND_HOME`。目录不一致时会提示无法连接，并保持原窗口的状态。要切换目录，请先退出原实例。
 
-**macOS 环境**　用菜单栏图标或 **Option+X** 唤出输入框。下文和配置中的 Alt 对应 Option，编辑时用 Command+C、Command+V 和 Command+Z。全局快捷键区分 Control 与 Command。窗口通过 AppKit 和 Metal 渲染，录音与播放使用系统音频设备。需要操作其他应用、截屏或录音时，按需授予[对应权限](install.md#macos-权限)。
+**macOS 环境**　启动 Harness 前需开启[录屏权限](install.md#macos-权限)，未获授权时程序会退出。启动后用菜单栏图标或 **Option+X** 唤出输入框。下文和配置中的 Alt 对应 Option，编辑时用 Command+C、Command+V 和 Command+Z。全局快捷键区分 Control 与 Command。辅助功能、输入监控和麦克风权限按使用的功能单独申请。
 
 **Linux 环境**　支持原生 Wayland 与 X11，需要可用的 Vulkan 或 OpenGL ES 驱动，以及所用语言的字体。X11 另需 XKB 键盘库，精简的 Debian 或 Ubuntu 桌面可能要补装 `libxkbcommon-x11-0`。托盘通过 StatusNotifierItem 注册，桌面面板可以借助 DBusMenu 绘制菜单；没有托盘时，也能通过指令操作。
 
@@ -48,7 +48,7 @@ Wayland 下窗口的位置和焦点由合成器决定，半透明底色不采样
 
 运行 `chh providers`，或在浮窗输入 `/providers`，打开模型配置页。也可从 `/settings` 的“渠道与模型”或托盘的“主模型”菜单进入。未启动 Harness 时，命令只打开配置窗口，关闭后退出，不会启动语音唤醒或申请桌面控制权限。
 
-配置页沿用浮窗的[液态玻璃效果](#浮窗位置与玻璃效果)。拖动顶部空白处移动窗口，双击可最大化或还原，拖动边缘可调整大小。Windows 支持时由系统实时合成背景。macOS 由系统实时合成玻璃和文字对比度。X11 在打开时只对窗口所在区域取样，移动或调整大小后停用旧取样。Wayland 使用半透明材质，不读取桌面。
+配置页沿用浮窗的[液态玻璃效果](#浮窗位置与玻璃效果)。拖动顶部空白处移动窗口，双击可最大化或还原，拖动边缘可调整大小。Windows 支持时由系统实时合成背景。macOS 只采集窗口下方的画面，由 Harness 绘制玻璃和文字。X11 在打开时只对窗口所在区域取样，移动或调整大小后停用旧取样。Wayland 使用半透明材质，不读取桌面。
 
 1. **添加渠道**　初次使用时列表为空。填写渠道 ID、协议和服务地址。可以填写密钥环境变量名，或把密钥存到本机的 [`auth.json`](configuration.md#authjson)。环境变量优先。已有密钥不会回显，留空可保留原值。
 2. **添加模型**　选中渠道，填写服务端使用的模型 ID，按部署实际能力选择输入、输出、工具调用和思考强度。可单独指定协议，在“高级设置”中配置独立地址、流式桌面端点和价格。保存后，CLI 与 Harness 共用这份[模型目录](configuration.md#modelsjson)。
@@ -279,6 +279,9 @@ chh tasks
 | `shortcut [设置名] [组合键…]` | 列出或设置快捷键。设置名与 `app.json` 一致，如 `force_stop`。多个组合键表示按顺序触发，`--interval-ms` 默认为 400。用 `off` 禁用，`default` 恢复默认 |
 | `glass-cursor on`、`glass-cursor off` | 开关坐标操作的流光主光标 |
 | `glass-annotations on`、`glass-annotations off` | 单独开关流光批注，加 `--temporary` 仅本次生效 |
+| `traffic-lights on`、`traffic-lights off` | 切换到左上角的彩色玻璃按钮，或恢复右侧窗口按钮 |
+| `uniform-text on`、`uniform-text off` | 使用统一字色，或恢复随背景变化的字色 |
+| `frosted-glass on`、`frosted-glass off` | 启用磨砂背板，或恢复高通透玻璃 |
 | `smooth-pointer on`、`smooth-pointer off` | 设置下次任务是否平滑移动系统鼠标，加 `--temporary` 只在本次运行生效 |
 | `keep-open-after-send on`、`keep-open-after-send off` | 发送文字或原声后保留浮窗，或自动收起 |
 | `auto-record-next-turn on`、`auto-record-next-turn off` | 开关原声回复后的自动录音。`status` 中的 `next_recording_pending` 表示正在等待本轮结束 |
@@ -292,7 +295,7 @@ chh tasks
 | `user-voice [status]`、`user-voice set 文件.wav`、`user-voice on`、`user-voice off`、`user-voice clear` | 查看声样状态、导入并启用、启用、停用或清除。`set -` 从标准输入读取 Base64。这些命令在 Harness 未运行时也能使用 |
 | `annotate [--session UUID] [--display ID] 操作` | 操作 Harness 的[屏幕批注](desktop-control.md#屏幕批注)，例如 `chh annotate overview` 或 `chh annotate --session UUID undo`。省略会话时跟随固定会话；没有固定会话时，使用本次运行的临时画面 |
 
-模型、思考强度、麦克风、快捷键、流光、连续对话和语音唤醒设置默认都会保存，文件中原有的注释保持不变；加 `--temporary` 则只作用到下次重载或退出。即使写入文件失败，关闭语音唤醒或取消下一次录音也会立即生效。普通的 `status` 不包含设备 ID、草稿、密钥或服务地址。
+模型、思考强度、麦克风、快捷键、外观、连续对话和语音唤醒设置默认都会保存，文件中原有的注释保持不变。加 `--temporary` 则只作用到下次重载或退出。即使写入文件失败，关闭语音唤醒或取消下一次录音也会立即生效。普通的 `status` 不包含设备 ID、草稿、密钥或服务地址。
 
 ### 返回状态
 
@@ -358,11 +361,22 @@ Windows、macOS 与 X11 上，输入框默认位于指针所在屏幕工作区�
 
 文字框为 560 × 64，原声模式收窄到 352 × 64。点击玻璃轮廓之外的透明留白和圆角外侧时，点击会落到下方的应用；伸出输入框的附件仍然可以点选和拖动。
 
-macOS 26 使用系统的透明玻璃材质，输入框比菜单和配置页更通透。文字会随下方的明暗逐像素变色，同一个字横跨深浅背景时也能分别显示黑白。系统合成器处理背景，无需为玻璃效果开启录屏权限。较早的系统或开启“降低透明度”时，使用系统视觉效果材质。
+在 `/settings` 中可以单独切换以下三项，也可以组合使用。点击或按 Enter 保存到 [`app.json` 或 `app.jsonc`](configuration.md#appjson)，按 S 只试用到下次重载或退出。已打开的窗口会立即更新。
 
-Windows 与 X11 的玻璃中心会轻微放大下方的画面，圆边处的折射更明显。Windows 在显示期间异步更新背景并排除输入框自身，X11 使用打开前的局部画面。X11 通过 SHAPE 设置鼠标可操作的区域，没有合成器时用局部画面合成玻璃。浮窗移动后，原位置的取样会失效；收起后停止绘制和取样。背景只在本机内存中处理。
+| 设置 | 默认 | 效果 |
+| --- | --- | --- |
+| 红绿灯窗口按钮 | macOS 开启，其他平台关闭 | 将窗口按钮移到左上角。彩色玻璃中心透出背景，鼠标移入后显示操作符号 |
+| 统一文字颜色 | 关闭 | 默认根据背景明暗逐像素调整字色，同一个字可以一半黑、一半白。开启后跟随系统主题，浅色主题用深色字，深色主题用浅色字 |
+| 磨砂背板 | 关闭 | 默认使用高通透玻璃。背景较杂时可以开启磨砂，减弱下方的画面细节，图片和文字仍然清晰 |
 
-系统不允许读取桌面背景时，输入框、提问和菜单照常可用，只是玻璃折射效果会减弱；而请求实际截图时，采集失败会返回错误。
+在模型配置页，红灯关闭窗口，黄灯最小化，绿灯最大化或还原。关闭时仍会询问如何处理未保存的修改。实时 Show 卡片的黄灯暂时收起卡片，保留未读状态。历史卡片、`/show` 示例和认主录音窗口只显示红灯。
+
+例如，在 Windows 上运行 `chh traffic-lights on --temporary` 可以试用红绿灯。用 `chh status` 查看当前的 `traffic_lights`、`uniform_text` 和 `frosted_glass`。
+
+Windows、macOS 与 X11 上的玻璃中心会轻微放大下方的画面，圆边处的折射更明显。背景只在本机内存中处理，不保存到会话，也不发送给模型。浮窗移动后，原位置的取样会失效，收起后停止取样。
+
+- macOS 启动时需要[录屏权限](install.md#macos-权限)，拒绝授权会退出。显示玻璃时，ScreenCaptureKit 会排除 Harness 自身的窗口，只提供当前窗口区域的背景，不采集光标或声音。系统可能显示录屏指示。麦克风、辅助功能权限各自独立。
+- Windows 在显示期间异步更新背景并排除输入框自身。X11 使用打开前的局部画面，通过 SHAPE 设置鼠标可操作的区域，没有合成器时用局部画面合成玻璃。这两个平台无法读取背景时，玻璃折射效果会减弱，输入框、提问和菜单仍然可用。
 
 ### 流光与平滑移动
 

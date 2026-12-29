@@ -29,6 +29,7 @@ pub struct TrayMenu {
     anchor: [i32; 2],
     area: [i32; 4],
     scale: f32,
+    appearance: crate::render::Appearance,
 }
 
 impl TrayMenu {
@@ -61,9 +62,17 @@ impl TrayMenu {
             anchor,
             area,
             scale,
+            appearance: controls.appearance(),
         };
         view.show(events, canvas, cached)?;
         Ok(view)
+    }
+
+    pub fn appearance(&mut self, appearance: crate::render::Appearance) {
+        self.appearance = appearance;
+        if let Some(popup) = &mut self.panel.popup {
+            popup.appearance(appearance);
+        }
     }
 
     pub fn id(&self) -> WindowId {
@@ -82,6 +91,7 @@ impl TrayMenu {
         let window = Popup::window(events, at, size, true, false)?;
         let mut frame = Frame {
             scale: self.scale,
+            appearance: self.appearance,
             info: contents.info,
             ..Default::default()
         };

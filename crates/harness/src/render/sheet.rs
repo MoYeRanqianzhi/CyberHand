@@ -20,6 +20,11 @@ pub(crate) struct Sheet {
 }
 
 impl Sheet {
+    pub fn style(&mut self, appearance: super::Appearance, lights: Option<super::traffic::Lights>) {
+        self.frame.appearance = appearance;
+        self.frame.lights = lights;
+    }
+
     pub async fn new(
         window: Arc<Window>,
         cached: Option<&Graphics>,
@@ -32,8 +37,8 @@ impl Sheet {
             scale,
             ..Frame::default()
         };
-        // Try the host brush first. With live composition no desktop
-        // pixels need to enter the process, even in settings-only mode.
+        // Native blur or a live per-window sample can start after mapping.
+        // Never borrow a previous window's image in settings-only mode.
         let canvas = Canvas::new(window, line, &Backdrop::empty(), &mut frame, cached).await?;
         Ok(Self {
             canvas,
@@ -61,6 +66,13 @@ impl Sheet {
     }
 
     pub fn discard_sample(&mut self) {
+        // AppKit streams stop on occlusion. A hidden sheet can outlive
+        // them without another present() to consume the clear event.
+        // Release the GPU sample now and leave the edit buffer intact.
+        #[cfg(target_os = "macos")]
+        if self.canvas.renderer.backdrop.width() > 1 {
+            self.canvas.renderer.update_background(&Backdrop::empty());
+        }
         if self.sample.take().is_some() {
             // Dropping the binding matters for a parked form. It can keep
             // an unsaved draft for hours but needs no old desktop pixels.

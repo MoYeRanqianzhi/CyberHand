@@ -216,7 +216,7 @@ fn inline_aliases_are_searchable_selectable_and_read_only() -> Result<()> {
     };
     for search in ["", "other", "two", "config.jsonc"] {
         page.filter = search.into();
-        let geo = layout::paint(&mut p, &page, 800., 520.);
+        let geo = layout::paint(&mut p, &page, 800., 520., false);
         assert!(
             geo.hits
                 .iter()
@@ -400,7 +400,12 @@ fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
         r#"{"providers":{"lab":{"models":[{"id":"one"}]}}}"#,
     )?;
     let mut fonts = Fonts::new(crate::input::Line::new(800, 1.));
-    for (lang, w, h, maximized) in [(EN, 780, 500, false), (Language(true), 1030, 705, true)] {
+    for (lang, w, h, maximized, traffic_lights) in [
+        (EN, 780, 500, false, false),
+        (EN, 780, 500, false, true),
+        (Language(true), 1030, 705, true, false),
+        (Language(true), 1030, 705, true, true),
+    ] {
         let mut pix = tiny_skia::Pixmap::new(w, h).unwrap();
         let mut page = Page::new(Catalog::open(home.path())?, lang, "lab/one");
         let mut paint = |page: &Page| {
@@ -411,7 +416,7 @@ fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
                 scale: 1.,
                 clip: [0., h as f32],
             };
-            layout::paint(&mut p, page, w as f32, h as f32)
+            layout::paint(&mut p, page, w as f32, h as f32, traffic_lights)
         };
         let reachable = |geo: &Geometry, action: Action| {
             let b = geo.hits.iter().find(|h| h.action == action).unwrap().rect;
@@ -421,7 +426,15 @@ fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
         for action in [Action::Minimize, Action::Maximize, Action::Close] {
             reachable(&geo, action);
         }
-        let close = [w as f32 - 42., 41.];
+        let close = if traffic_lights {
+            assert_eq!(geo.hit([61., 36.]), Some(Action::Minimize));
+            assert_eq!(geo.hit([83., 36.]), Some(Action::Maximize));
+            assert_ne!(geo.hit([w as f32 - 42., 41.]), Some(Action::Close));
+            assert_eq!(geo.hit([39., 75.]), None);
+            [39., 36.]
+        } else {
+            [w as f32 - 42., 41.]
+        };
         assert_eq!(geo.hit(close), Some(Action::Close));
         assert!(geo.hit([w as f32 - 2., 2.]).is_none());
         reachable(&geo, Action::EditProvider);

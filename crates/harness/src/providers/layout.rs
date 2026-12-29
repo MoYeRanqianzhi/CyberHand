@@ -17,7 +17,13 @@ enum Style {
     Destructive,
 }
 
-pub fn paint(p: &mut Painter<'_>, page: &Page, width: f32, height: f32) -> Geometry {
+pub fn paint(
+    p: &mut Painter<'_>,
+    page: &Page,
+    width: f32,
+    height: f32,
+    traffic_lights: bool,
+) -> Geometry {
     let side = (width * 0.245).clamp(208., 295.).round();
     let mut ui = Ui {
         p,
@@ -26,6 +32,11 @@ pub fn paint(p: &mut Painter<'_>, page: &Page, width: f32, height: f32) -> Geome
         width,
         height,
         side,
+        // Reclaim the old right-hand caption for contextual actions.
+        // Move the sidebar content below the lights while the footer
+        // and the lower edge of its scroll viewport stay anchored.
+        sidebar_drop: if traffic_lights { 28. } else { 0. },
+        caption_space: if traffic_lights { 0. } else { 112. },
         area: None,
     };
     ui.p.clear();
@@ -34,7 +45,13 @@ pub fn paint(p: &mut Painter<'_>, page: &Page, width: f32, height: f32) -> Geome
         Some(form) => ui.editor(form),
         None => ui.overview(),
     }
-    ui.caption();
+    // Append the caption after the form in keyboard order. Both kinds
+    // of caption must be covered by the menu and dirty-form guard below.
+    if traffic_lights {
+        ui.traffic_lights();
+    } else {
+        ui.caption();
+    }
     if page.menu.is_some() {
         ui.menu();
     }
@@ -51,6 +68,8 @@ struct Ui<'a, 'b> {
     width: f32,
     height: f32,
     side: f32,
+    sidebar_drop: f32,
+    caption_space: f32,
     area: Option<usize>,
 }
 
@@ -276,16 +295,20 @@ impl Ui<'_, '_> {
         // The shared shader draws the same contact pointer as the bar.
         self.p
             .lens(r(16., 16., w - 16., h - 32.), 23., Lens::Sidebar);
-        self.p
-            .title(r(69., 25., w - 81., 26.), "CyberHand", 17., Ink::Strong);
+        self.p.title(
+            r(69., 25. + self.sidebar_drop, w - 81., 26.),
+            "CyberHand",
+            17.,
+            Ink::Strong,
+        );
         self.p.text(
-            r(69., 48., w - 81., 20.),
+            r(69., 48. + self.sidebar_drop, w - 81., 20.),
             tr("模型配置", "Model settings"),
             12.5,
             Ink::Body,
         );
         self.field(
-            r(27., 83., w - 38., 37.),
+            r(27., 83. + self.sidebar_drop, w - 38., 37.),
             "search",
             "",
             tr("搜索渠道或模型", "Find providers or models"),
@@ -293,7 +316,7 @@ impl Ui<'_, '_> {
         let catalog = &self.page.catalog;
         let sources = catalog.sources().count();
         self.p.title(
-            r(34., 135., w - 80., 25.),
+            r(34., 135. + self.sidebar_drop, w - 80., 25.),
             if catalog.inline_file.is_some() {
                 tr("模型来源", "Sources")
             } else {
@@ -303,13 +326,22 @@ impl Ui<'_, '_> {
             Ink::Body,
         );
         self.p.center(
-            r(w - 47., 136., 30., 25.),
+            r(w - 47., 136. + self.sidebar_drop, 30., 25.),
             &sources.to_string(),
             13.,
             Ink::Body,
         );
-        self.start(0, r(16., 166., w - 16., h - 245.));
-        let mut y = 171. - self.page.scroll[0];
+        self.start(
+            0,
+            r(
+                16.,
+                166. + self.sidebar_drop,
+                w - 16.,
+                h - 245. - self.sidebar_drop,
+            ),
+        );
+        let first = 171. + self.sidebar_drop - self.page.scroll[0];
+        let mut y = first;
         let current = catalog.source_for(&self.page.current);
         for name in catalog.sources().filter(|p| self.page.matches(p)) {
             let b = r(25., y, w - 38., 57.);
@@ -384,7 +416,7 @@ impl Ui<'_, '_> {
                 );
             }
         }
-        if y == 171. - self.page.scroll[0] {
+        if y == first {
             self.p.center(
                 r(25., y + 4., w - 38., 35.),
                 if sources == 0 {
@@ -411,9 +443,21 @@ impl Ui<'_, '_> {
         );
     }
 
-    /// Keep the window actions separate from the provider actions.
-    /// Appending them after the content preserves the initial Tab order
-    /// and lets the menu and confirmation replace their hit targets.
+    // The shader draws the lights directly over the same composited glass.
+    // Putting a second icon into the font mask would invert the desktop
+    // over the saturated lens and obscure its hover symbol.
+    fn traffic_lights(&mut self) {
+        use crate::render::traffic::{Light, SETTINGS};
+        for (light, action) in [
+            (Light::Close, Action::Close),
+            (Light::Minimize, Action::Minimize),
+            (Light::Zoom, Action::Maximize),
+        ] {
+            let [x, y, half] = SETTINGS.cell(light);
+            self.hit(r(x - half, y - half, half * 2., half * 2.), action);
+        }
+    }
+
     fn caption(&mut self) {
         let x = self.width - 127.;
         self.p.lens(r(x, 24., 102., 34.), 17., Lens::Clear);
@@ -488,7 +532,7 @@ impl Ui<'_, '_> {
         }
         if name.is_empty() {
             self.p.title(
-                r(x, 22., w - 119., 39.),
+                r(x, 22., w - 7. - self.caption_space, 39.),
                 c.source_label(name),
                 24.,
                 Ink::Strong,
@@ -514,10 +558,14 @@ impl Ui<'_, '_> {
         } else {
             let p = c.provider(name);
             let title = clean(name);
-            self.p
-                .title(r(x, 22., w - 262., 39.), &title, 24., Ink::Strong);
+            self.p.title(
+                r(x, 22., w - 150. - self.caption_space, 39.),
+                &title,
+                24.,
+                Ink::Strong,
+            );
             self.button(
-                r(x + w - 244., 24., 132., 34.),
+                r(x + w - 132. - self.caption_space, 24., 132., 34.),
                 tr("编辑渠道", "Edit provider"),
                 Some(Icon::Edit),
                 Style::Plain,
@@ -731,8 +779,12 @@ impl Ui<'_, '_> {
             (true, true) => tr("添加模型", "Add model"),
             (true, false) => tr("编辑模型", "Edit model"),
         };
-        self.p
-            .title(r(x + 44., 17., w - 289., 43.), title, 21., Ink::Strong);
+        self.p.title(
+            r(x + 44., 17., w - 177. - self.caption_space, 43.),
+            title,
+            21.,
+            Ink::Strong,
+        );
         let context = if f.model {
             format!("{}   /   {}", clean(&self.page.provider), f.effective_api())
         } else {
@@ -746,7 +798,7 @@ impl Ui<'_, '_> {
             .text(r(x + 44., 56., w - 50., 22.), &context, 12.5, Ink::Hint);
         if f.model && !new {
             self.button(
-                r(x + w - 233., 24., 119., 34.),
+                r(x + w - 121. - self.caption_space, 24., 119., 34.),
                 tr("复制为新模型", "Duplicate"),
                 Some(Icon::Copy),
                 Style::Plain,

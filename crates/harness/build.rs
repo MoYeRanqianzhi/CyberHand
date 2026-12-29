@@ -24,7 +24,6 @@ fn main() {
             "Carbon",
             "CoreAudio",
             "CoreGraphics",
-            "CoreImage",
             "Foundation",
             "ImageIO",
             "QuartzCore",

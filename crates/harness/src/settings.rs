@@ -19,6 +19,9 @@ pub enum Setting {
     Effort(String, Option<String>),
     Glass(bool),
     GlassAnnotations(bool),
+    TrafficLights(bool),
+    UniformText(bool),
+    FrostedGlass(bool),
     SmoothPointer(bool),
     KeepOpenAfterSend(bool),
     AutoRecordNextTurn(bool),
@@ -154,6 +157,21 @@ impl Controls {
                 tr("平滑移动鼠标", "Smooth pointer movement"),
                 self.app.smooth_pointer,
                 Setting::SmoothPointer(!self.app.smooth_pointer),
+            ),
+            (
+                tr("红绿灯窗口按钮", "Traffic light window buttons"),
+                self.app.traffic_lights,
+                Setting::TrafficLights(!self.app.traffic_lights),
+            ),
+            (
+                tr("统一文字颜色", "Uniform text color"),
+                self.app.uniform_text,
+                Setting::UniformText(!self.app.uniform_text),
+            ),
+            (
+                tr("磨砂背板", "Frosted glass"),
+                self.app.frosted_glass,
+                Setting::FrostedGlass(!self.app.frosted_glass),
             ),
         ] {
             rows.push(Item {
@@ -402,6 +420,9 @@ impl Setting {
             }
             Self::Glass(value) => ("glass_cursor", value.to_string()),
             Self::GlassAnnotations(value) => ("glass_annotations", value.to_string()),
+            Self::TrafficLights(value) => ("traffic_lights", value.to_string()),
+            Self::UniformText(value) => ("uniform_text", value.to_string()),
+            Self::FrostedGlass(value) => ("frosted_glass", value.to_string()),
             Self::SmoothPointer(value) => ("smooth_pointer", value.to_string()),
             Self::KeepOpenAfterSend(value) => ("keep_open_after_send", value.to_string()),
             Self::AutoRecordNextTurn(value) => ("auto_record_next_turn", value.to_string()),
@@ -737,6 +758,30 @@ mod tests {
             parse(&fs::read_to_string(path)?)?.1.wake,
             Some(Wake::default())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn appearance_defaults_and_independent_jsonc_updates() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("app.jsonc");
+        fs::write(&path, "{ // saved theme\n  \"glass_cursor\": false,\n}")?;
+        let read = || cyberhand_config::read_jsonc::<AppSettings>(home.path(), "app");
+        let original = read()?;
+        assert_eq!(original.traffic_lights, cfg!(target_os = "macos"));
+        assert!(!original.uniform_text && !original.frosted_glass);
+        Setting::UniformText(true).save(home.path())?;
+        let uniform = read()?;
+        assert!(uniform.uniform_text && !uniform.frosted_glass);
+        assert_eq!(uniform.traffic_lights, original.traffic_lights);
+        Setting::FrostedGlass(true).save(home.path())?;
+        Setting::TrafficLights(!original.traffic_lights).save(home.path())?;
+        Setting::UniformText(false).save(home.path())?;
+        let final_style = read()?;
+        assert_ne!(final_style.traffic_lights, original.traffic_lights);
+        assert!(final_style.frosted_glass && !final_style.uniform_text);
+        assert!(!final_style.glass_cursor);
+        assert!(fs::read_to_string(path)?.contains("// saved theme"));
         Ok(())
     }
 

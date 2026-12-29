@@ -70,7 +70,7 @@ fn embedded_stages_match_an_optimized_wgsl_draw() -> Result<()> {
     let module = gpu
         .device
         .create_shader_module(include_wgsl!("../glass.wgsl"));
-    gpu.pipeline = Graphics::pipeline(&gpu.device, format, (module.clone(), module), "fragment");
+    gpu.pipeline = Graphics::pipeline(&gpu.device, format, (module.clone(), module));
     let reference = render(gpu)?;
     assert!(
         reference
@@ -146,9 +146,9 @@ fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
         input.replace("Glass");
         line.layout(&input, &mut frame);
         let flat = Backdrop {
-            width: 1,
-            height: 1,
-            rgba: vec![32, 32, 32, 255],
+            width: 2,
+            height: 2,
+            rgba: [32, 32, 32, 255].repeat(4),
         };
         let mut renderer = Renderer::new(gpu.clone(), &line, &flat, &frame)?;
         let mut target =
@@ -159,18 +159,56 @@ fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
         let mask = at(0, h);
         let original = target.draw(&renderer, &frame)?.to_vec();
         assert!(original[mask..].iter().any(|&a| a > 190));
-        #[cfg(target_os = "macos")]
         {
-            // Metal uses a full-window mask. Compare its physical origin
-            // with the existing compact strip, including Retina scaling.
+            // A live Mac sample goes through the same inline ink pass as
+            // the other sampled backends. Metal must not allocate a mask
+            // strip or a tint over a uniform patch of dark desktop.
             let mut plane = offscreen::Offscreen::new(&gpu.device, w, h, format);
-            frame.blend = DesktopBlend::AppKitInk;
-            let coverage = plane.draw(&renderer, &frame)?;
-            let top = text_origin(h, scale, line.height)[1] as u32;
-            assert!(coverage[..at(0, top)].iter().all(|&v| v == 0));
-            assert!(coverage[at(0, top)..at(0, top + line.height)] == original[mask..]);
-            assert!(coverage[at(0, top + line.height)..].iter().all(|&v| v == 0));
+            frame.blend = DesktopBlend::Sampled;
+            frame.stale = true; // No pre-map sample, as in the Mac editor.
+            let glass = plane.draw(&renderer, &frame)?;
+            let i = at(center, mid);
+            assert!(glass[i + 3].abs_diff(128) <= 1);
+            assert!(glass[i..i + 3].iter().all(|v| v.abs_diff(16) <= 1));
+            // A single vertical stroke crosses a horizontal desktop edge.
+            // Sampling at the text midline would give both halves the same
+            // ink. Use a synthetic stroke to avoid font-dependent coverage.
+            let [x, y] = text_origin(h, scale, line.height);
+            let column = 15;
+            let mut stroke = line.mask.clone();
+            for row in stroke.chunks_exact_mut(line.width as usize) {
+                row[column] = 255;
+            }
+            std::mem::swap(&mut line.mask, &mut stroke);
+            renderer.update_text(&line);
+            let band = Backdrop {
+                width: 2,
+                height: h,
+                rgba: (0..h)
+                    .flat_map(|row| {
+                        if row < mid {
+                            [0, 0, 0, 255].repeat(2)
+                        } else {
+                            vec![255; 8]
+                        }
+                    })
+                    .collect(),
+            };
+            renderer.update_background(&band);
+            let image = plane.draw(&renderer, &frame)?;
+            let sx = x as u32 + column as u32;
+            let offset = (line.height / 4).min(7);
+            assert!(y as u32 + offset < mid);
+            assert!(image[at(sx, mid - offset)] > 230);
+            assert!(image[at(sx, mid + offset)] < 28);
+            renderer.update_background(&Backdrop::empty());
+            let cleared = plane.draw(&renderer, &frame)?;
+            assert_eq!(&cleared[i..i + 4], &[0; 4]);
+            std::mem::swap(&mut line.mask, &mut stroke);
+            renderer.update_text(&line);
+            renderer.update_background(&flat);
             frame.blend = DesktopBlend::Live;
+            frame.stale = false;
         }
 
         // A white strip with two vertical edges at equal offsets lets us
@@ -592,12 +630,16 @@ fn page_strip_transmits_the_same_desktop_as_the_show_card() -> Result<()> {
     let stroke = (15. * scale) as usize * w as usize + (394. * scale) as usize;
     line.mask[stroke] = 255;
     let white = Backdrop {
-        width: 1,
-        height: 1,
-        rgba: vec![255; 4],
+        width: 2,
+        height: 2,
+        rgba: vec![255; 16],
     };
     let renderer = Renderer::new(gpu, &line, &white, &Frame::default())?;
-    for blend in [DesktopBlend::Live, DesktopBlend::Alpha] {
+    for blend in [
+        DesktopBlend::Live,
+        DesktopBlend::Alpha,
+        DesktopBlend::Sampled,
+    ] {
         let mut frame = Frame {
             scale,
             blend,
@@ -696,6 +738,72 @@ fn settings_glass_keeps_controls_and_contrast_aligned_at_fractional_dpi() -> Res
     assert_eq!(layers[4 * at(208, 137 + h) + 3], 255);
     assert_eq!(layers[4 * at(281, 137 + h) + 3], 255);
     assert_eq!(layers[3], 0);
+    // The classic caption parks the translucent logo beneath the red
+    // light's future position. Preserve the full frame as the reference.
+    let original = layers.to_owned();
+
+    // Change material on this same surface. The mask must stay live
+    // under frost alone and disappear entirely for inline uniform ink.
+    // Any remaining coverage would invert the new glyphs a second time.
+    frame.appearance.frosted_glass = true;
+    let frost = live.draw(&renderer, &frame)?;
+    assert!((75..145).contains(&frost[4 * at(208, 110) + 3]));
+    assert_eq!(frost[4 * at(208, 137 + h) + 3], 255);
+    assert_eq!(frost[3], 0);
+    frame.appearance.uniform_text = true;
+    for dark in [false, true] {
+        frame.appearance.dark = dark;
+        for frosted in [false, true] {
+            frame.appearance.frosted_glass = frosted;
+            let ink = live.draw(&renderer, &frame)?;
+            assert!(ink[4 * at(0, h)..].iter().all(|&v| v == 0));
+            let left = ink[4 * at(208, 137)];
+            assert_eq!(left, ink[4 * at(281, 137)]);
+            assert!(if dark { left > 240 } else { left < 30 });
+            let sampled = target.draw(
+                &renderer,
+                &Frame {
+                    scale: frame.scale,
+                    info: frame.info,
+                    appearance: frame.appearance,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(left, sampled[4 * at(208, 137)]);
+            assert_eq!(left, sampled[4 * at(281, 137)]);
+        }
+    }
+    // Place the same centers used by the pointer hit map on the
+    // fractional-DPI sheet. Hovering any lens reveals the whole group.
+    frame.appearance = Appearance::default();
+    frame.lights = Some(traffic::SETTINGS);
+    let pixel = |light| {
+        let [x, y, _] = traffic::SETTINGS.cell(light);
+        at((x * 1.25) as u32, (y * 1.25) as u32) * 4
+    };
+    let buttons = live.draw(&renderer, &frame)?.to_owned();
+    let red = pixel(traffic::Light::Close);
+    let yellow = pixel(traffic::Light::Minimize);
+    let green = pixel(traffic::Light::Zoom);
+    // Measure the premultiplied layer before desktop composition. A
+    // solid pastel can look like tinted glass on one wallpaper but
+    // would hide the desktop on every other one. The side lip five
+    // points from center should carry substantially more pigment.
+    for center in [red, yellow, green] {
+        let alpha = buttons[center + 3];
+        assert!((65..117).contains(&alpha), "center alpha {alpha}");
+        assert!(buttons[center + 7 * 4 + 3] > alpha + 48);
+    }
+    assert!(buttons[red] > 2 * buttons[red + 1]);
+    assert!(buttons[yellow] > buttons[yellow + 1] && buttons[yellow + 1] > buttons[yellow + 2]);
+    assert!(buttons[green + 1] > 2 * buttons[green]);
+    frame.lights.as_mut().unwrap().hover = Some(traffic::Light::Zoom);
+    let hover = live.draw(&renderer, &frame)?;
+    assert!(hover[red] < buttons[red] / 2 && hover[yellow] < buttons[yellow] / 2);
+    frame.lights = None;
+    let clear = live.draw(&renderer, &frame)?;
+    assert!(clear == original);
+    assert_eq!(clear[4 * at(208, 137 + h) + 3], 255);
     Ok(())
 }
 

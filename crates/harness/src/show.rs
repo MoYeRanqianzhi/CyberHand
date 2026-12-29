@@ -61,8 +61,13 @@ impl Hit {
     }
 }
 
-fn hit([x, y]: [f32; 2], can_send: bool) -> Hit {
-    if (x - 410.).hypot(y - 46.) <= 15. {
+fn hit([x, y]: [f32; 2], can_send: bool, lights: bool) -> Hit {
+    let close = if lights {
+        crate::render::traffic::PREVIEW.hit([x, y]).is_some()
+    } else {
+        (x - 410.).hypot(y - 46.) <= 15.
+    };
+    if close {
         return Hit::Close;
     }
     // Match the rounded image and button silhouettes in the material.
@@ -145,6 +150,12 @@ impl Showcase {
         let mut frame = Frame {
             scale,
             info: contents.info,
+            appearance: parent.frame.appearance,
+            lights: parent
+                .frame
+                .appearance
+                .traffic_lights
+                .then_some(crate::render::traffic::PREVIEW),
             exhibit: [Hit::Sunset as u8 as f32, 0., 0., 0.],
             ..Frame::default()
         };
@@ -172,6 +183,21 @@ impl Showcase {
         view.layout(&mut parent.line, view.selected);
         view.canvas.draw(&view.frame)?;
         Ok(view)
+    }
+
+    pub fn appearance(&mut self, style: crate::render::Appearance) {
+        self.frame.appearance = style;
+        if self.frame.lights.is_some() != style.traffic_lights {
+            // The old close target becomes part of the photo. Recheck a
+            // stationary pointer so the system cursor is restored when
+            // the new close target appears under a glass pointer.
+            self.pressed = Hit::None;
+            self.frame.lights = style
+                .traffic_lights
+                .then_some(crate::render::traffic::PREVIEW);
+            self.point([self.frame.exhibit[2], self.frame.exhibit[3]]);
+        }
+        self.window.request_redraw();
     }
 
     fn layout(&mut self, line: &mut Line, selected: Hit) {
@@ -244,7 +270,11 @@ impl Showcase {
     }
 
     fn point(&mut self, point: [f32; 2]) {
-        let hover = hit(point, self.frame.action == Action::Send);
+        let hover = hit(
+            point,
+            self.frame.action == Action::Send,
+            self.frame.lights.is_some(),
+        );
         self.frame.exhibit[2..].copy_from_slice(&point);
         if hover != self.hover {
             self.hover = hover;
@@ -268,7 +298,14 @@ impl Showcase {
     // the original target cannot dismiss the window or select an answer.
     fn event(&mut self, event: WindowEvent, line: &mut Line) -> Result<Hit> {
         match event {
-            WindowEvent::RedrawRequested => self.canvas.draw(&self.frame)?,
+            WindowEvent::RedrawRequested => {
+                if let Some(lights) = &mut self.frame.lights {
+                    use crate::render::traffic::Light;
+                    lights.hover = (self.hover == Hit::Close).then_some(Light::Close);
+                    lights.pressed = (self.pressed == Hit::Close).then_some(Light::Close);
+                }
+                self.canvas.draw(&self.frame)?
+            }
             WindowEvent::CloseRequested => return Ok(Hit::Close),
             WindowEvent::CursorMoved { position, .. } => {
                 self.point([
@@ -333,6 +370,9 @@ impl Showcase {
             } => {
                 if state.is_pressed() {
                     self.pressed = self.hover;
+                    if self.frame.lights.is_some() && self.pressed == Hit::Close {
+                        self.window.request_redraw();
+                    }
                     if self.hover == Hit::Other {
                         self.reply.place(
                             self.frame.exhibit[2] * self.frame.scale,
@@ -408,6 +448,9 @@ mod tests {
     #[test]
     fn image_and_choices_have_separate_hit_regions() -> Result<()> {
         assert_eq!(landscape()?.dimensions(), (1200, 450));
+        assert_eq!(hit([40., 40.], false, true), Hit::Close);
+        assert_eq!(hit([410., 46.], false, true), Hit::Photo);
+        let hit = |point, can_send| hit(point, can_send, false);
         assert_eq!(hit([410., 46.], false), Hit::Close);
         assert_eq!(hit([20., 20.], false), Hit::None);
         assert_eq!(hit([228., 98.], false), Hit::Photo);

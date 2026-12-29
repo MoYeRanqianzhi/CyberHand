@@ -30,6 +30,8 @@ For saved preferences, click or press Enter to save. Press S to apply until relo
   "retake_recording": {"keys": ["alt+r"], "interval_ms": 400},
   "glass_cursor": true,
   "glass_annotations": true,
+  "uniform_text": false,
+  "frosted_glass": false,
   "smooth_pointer": true,
   "keep_open_after_send": false,
   "auto_record_next_turn": false,
@@ -42,6 +44,8 @@ For saved preferences, click or press Enter to save. Press S to apply until relo
 - Set any shortcut to `null` to disable it. Each entry is a chord. Use `["alt+x","alt+x"]` for two taps within the interval. Keep chords distinct across actions. Recording controls are registered only when available. Check `shortcut_conflicts` in `cyberhand-harness status` if another app uses a key.
 - Set `glass_cursor` to `false` for the ordinary coordinate pointer. `microphone` takes a device ID or `null` for the system default.
 - Set `glass_annotations` to `false` for plain [screen annotations](editor.md#screen-annotations). This setting defaults to true and is independent of the pointer. Pinned images keep their original colors.
+- Omit `traffic_lights` to follow the platform default, on for macOS and off elsewhere. Set it to `true` for translucent red, yellow and green controls. The provider window supports close, minimize and maximize or restore. Yellow hides the live Show stack without reading it. Fixed cards with only a close action show red alone.
+- Set `uniform_text` to `true` for one text color based on the system theme. The default adapts to the background under each pixel. Set `frosted_glass` to `true` to reduce background detail. These choices are independent and take effect immediately. Check all three appearance values with `chh status`.
 - Set `smooth_pointer` to `false` to move directly to targets. Motion is independent of pointer appearance. The setting applies to the next agent request, including its delegated desktop actions.
 - The first accepted task saves `pinned_session`. Use `/new`, `/resume` or `/pin` to change it, or set an existing main conversation UUID and reload.
 

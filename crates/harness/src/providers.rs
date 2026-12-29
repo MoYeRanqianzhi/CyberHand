@@ -49,6 +49,7 @@ impl App {
     }
 
     pub(super) fn open_providers(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        self.refresh_theme(events);
         if let Some(editor) = &mut self.providers
             && editor.visible()
         {
@@ -60,7 +61,12 @@ impl App {
                 .as_ref()
                 .map(|v| &v.canvas.renderer.gpu)
                 .or_else(|| self.resources.as_ref().map(|res| &res.gpu));
-            self.providers = Some(Editor::open(events, gpu, &self.controls.selected)?);
+            self.providers = Some(Editor::open(
+                events,
+                gpu,
+                &self.controls.selected,
+                self.controls.appearance(),
+            )?);
         }
         // The always-on-top bar would cover the save button on a short
         // screen. Parking it preserves the draft and releases its surface.
@@ -107,6 +113,9 @@ impl App {
         if let Err(e) = self.edit_provider(&mut editor, effect) {
             editor.page.notice = Some((format!("{e:#}"), true));
         }
+        // A repair can reload app.json while this editor is borrowed
+        // outside App. Pick up its settings before returning the form.
+        editor.appearance(self.controls.appearance());
         self.providers = Some(editor);
         if !self.providers_only {
             self.sync_tray();

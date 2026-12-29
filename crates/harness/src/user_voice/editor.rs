@@ -26,6 +26,11 @@ use zeroize::Zeroizing;
 
 const WIDTH: f32 = 488.;
 const HEIGHT: f32 = 286.;
+// The left close light frees the right-hand cell. Move the title and
+// both adjacent actions together so long status text retains its space.
+fn title_shift(lights: bool) -> f32 {
+    if lights { 26. } else { 0. }
+}
 // Each translation has its own line breaks. Keeping the line count fixed
 // lets a different sample sentence replace the old one without moving a
 // single recording control or re-centering the pointer.
@@ -96,15 +101,18 @@ const ORDER: [Button; 7] = [
 impl Button {
     // Center and half width in logical pixels drive glyph placement,
     // focus illumination and mouse targeting at every monitor scale.
-    fn rect(self, started: bool) -> [f32; 3] {
+    fn rect(self, started: bool, lights: bool) -> [f32; 3] {
         match self {
             Self::Record if !started => [244., 215., 96.],
             Self::Record => [99., 215., 69.],
             Self::Retake => [234., 215., 54.],
             Self::Save => [379., 215., 79.],
             Self::Shuffle => [411., 75., 47.],
-            Self::Toggle => [307., 37., 39.],
-            Self::Clear => [391., 37., 39.],
+            Self::Toggle => [307. + title_shift(lights), 37., 39.],
+            Self::Clear => [391. + title_shift(lights), 37., 39.],
+            Self::Close if lights => {
+                crate::render::traffic::VOICE.cell(crate::render::traffic::Light::Close)
+            }
             Self::Close => [450., 37., 15.],
         }
     }
@@ -122,6 +130,7 @@ enum Notice {
 
 struct Card {
     chinese: bool,
+    lights: bool,
     supported: bool,
     sentence: usize,
     saved: Status,
@@ -141,6 +150,7 @@ impl Card {
     fn new(chinese: bool, supported: bool) -> Self {
         Self {
             chinese,
+            lights: false,
             supported,
             sentence: random_line(None),
             saved: Status::default(),
@@ -191,7 +201,10 @@ impl Card {
 
     fn hit(&self, point: [f32; 2]) -> Option<Button> {
         ORDER.into_iter().find(|&b| {
-            let [x, y, half] = b.rect(self.state != State::Off);
+            if self.lights && b == Button::Close {
+                return crate::render::traffic::VOICE.hit(point).is_some();
+            }
+            let [x, y, half] = b.rect(self.state != State::Off, self.lights);
             self.enabled(b)
                 && (point[0] - x).abs() <= half
                 && (point[1] - y).abs() <= if y > 200. { 18. } else { 14. }
@@ -215,7 +228,14 @@ impl Card {
             b.shape_until_scroll(&mut line.fonts, true);
             labels.push((b, x, y - 12.));
         };
-        add(tr("认主", "User voice"), 32., 37., 18., 128., Align::Left);
+        add(
+            tr("认主", "User voice"),
+            32. + title_shift(self.lights),
+            37.,
+            18.,
+            128.,
+            Align::Left,
+        );
         let state = if self.busy {
             tr("处理中", "Working").to_owned()
         } else if self.saved.present {
@@ -235,7 +255,7 @@ impl Card {
         };
         add(
             &state,
-            if self.chinese { 91. } else { 162. },
+            title_shift(self.lights) + if self.chinese { 91. } else { 162. },
             37.,
             12.,
             104.,
@@ -340,9 +360,10 @@ impl Card {
                 Button::Toggle => tr("启用", "Enable"),
                 Button::Clear => tr("清除", "Clear"),
                 Button::Shuffle => tr("换一句", "Shuffle"),
+                Button::Close if self.lights => continue,
                 Button::Close => "×",
             };
-            let [x, y, half] = key.rect(self.state != State::Off);
+            let [x, y, half] = key.rect(self.state != State::Off, self.lights);
             let font = if key == Button::Close {
                 21.
             } else if y > 200. {
@@ -391,7 +412,8 @@ impl Editor {
         let scale = dpi
             .min((right - left) as f32 / WIDTH)
             .min((bottom - top) as f32 / HEIGHT);
-        let card = Card::new(view.line.chinese, supported);
+        let mut card = Card::new(view.line.chinese, supported);
+        card.lights = view.frame.appearance.traffic_lights;
         let ink = card.ink(&mut view.line, scale);
         let size = PhysicalSize::new(ink.width, ink.height);
         let origin = if crate::wayland() {
@@ -414,6 +436,8 @@ impl Editor {
             info: ink.info,
             wave: [0., 158.],
             voice: VoiceUi::Ready,
+            appearance: view.frame.appearance,
+            lights: card.lights.then_some(crate::render::traffic::VOICE),
             gesture: [0., 0., 0., -1.],
             ..Frame::default()
         };
@@ -438,6 +462,19 @@ impl Editor {
         };
         editor.focus()?;
         Ok(editor)
+    }
+
+    pub fn appearance(&mut self, style: crate::render::Appearance) {
+        self.popup.appearance(style);
+        if self.card.lights != style.traffic_lights {
+            self.card.lights = style.traffic_lights;
+            self.popup.frame.lights = self.card.lights.then_some(crate::render::traffic::VOICE);
+            self.pressed = None;
+            self.hover = self.pointer.and_then(|point| self.card.hit(point));
+            // Re-shape the title on the next draw without interrupting
+            // a take or changing the selected button.
+            self.dirty = true;
+        }
     }
 
     pub fn focus(&self) -> Result<()> {
@@ -590,8 +627,20 @@ impl Editor {
             State::Paused => VoiceUi::Paused,
         };
         let button = self.hover.unwrap_or(self.card.selected);
-        let [x, y, half] = button.rect(self.card.state != State::Off);
+        let [x, y, half] = button.rect(self.card.state != State::Off, self.card.lights);
         frame.gesture = [x, y, if self.card.enabled(button) { half } else { 0. }, -1.];
+        if let Some(lights) = &mut frame.lights {
+            use crate::render::traffic::Light;
+            lights.hover = (self.hover == Some(Button::Close)).then_some(Light::Close);
+            lights.pressed = (self.pressed == Some(Button::Close)).then_some(Light::Close);
+            lights.focus = (self.hover.is_none() && self.card.selected == Button::Close)
+                .then_some(Light::Close);
+            // The light supplies its own focus ring. A regular capsule
+            // highlight here would cover the clear gap around the lens.
+            if button == Button::Close {
+                frame.gesture[2] = 0.;
+            }
+        }
         frame.exhibit[1] = f32::from(self.card.ready && !self.card.busy);
         frame.exhibit[2] = f32::from(self.card.supported);
         self.popup.redraw()?;
@@ -665,6 +714,9 @@ impl Editor {
                 let hit = self.pointer.and_then(|p| self.card.hit(p));
                 if state == ElementState::Pressed {
                     self.pressed = hit;
+                    if self.card.lights && hit == Some(Button::Close) {
+                        self.popup.window.request_redraw();
+                    }
                 } else if let Some(key) = self.pressed.take()
                     && hit == Some(key)
                 {

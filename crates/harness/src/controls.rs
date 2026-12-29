@@ -38,6 +38,12 @@ pub struct AppSettings {
     pub retake_recording: Option<Wake>,
     pub glass_cursor: bool,
     pub glass_annotations: bool,
+    // Caption placement, glyph contrast and the backing material are
+    // independent. A reader can opt into any one without changing the
+    // default optics or the pointer and annotation preferences.
+    pub traffic_lights: bool,
+    pub uniform_text: bool,
+    pub frosted_glass: bool,
     pub smooth_pointer: bool,
     // Keeping an editor visible never grants permission to start a take.
     // Only a completed native voice turn can arm the next recording.
@@ -75,6 +81,9 @@ impl Default for AppSettings {
             retake_recording: Some(Shortcut::Retake.preset()),
             glass_cursor: true,
             glass_annotations: true,
+            traffic_lights: cfg!(target_os = "macos"),
+            uniform_text: false,
+            frosted_glass: false,
             smooth_pointer: true,
             keep_open_after_send: false,
             auto_record_next_turn: false,
@@ -386,11 +395,23 @@ pub struct Controls {
     pub summary_job: Option<u64>,
     pub wake_failed: bool,
     pub chinese: bool,
+    // The event loop owns the current system theme. Do not persist it
+    // or replace it when a provider catalog is reloaded.
+    pub dark_theme: bool,
     pub available: bool,
     pub failed: bool,
 }
 
 impl Controls {
+    pub fn appearance(&self) -> crate::render::Appearance {
+        crate::render::Appearance {
+            traffic_lights: self.app.traffic_lights,
+            uniform_text: self.app.uniform_text,
+            frosted_glass: self.app.frosted_glass,
+            dark: self.dark_theme,
+        }
+    }
+
     pub fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
         if self.chinese { zh } else { en }
     }

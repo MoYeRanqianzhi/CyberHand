@@ -222,6 +222,10 @@ Windows、macOS 和 X11 支持使用 `access::Action::Focus { r#ref: id }` 在�
 
 这个接口只读屏幕，不申请物理输入锁，不加载模型或启动编码器。`ScreenCapture::open()` 采集主屏，`ScreenCapture::for_display(&output)` 采集 `desktop::displays()` 中选定的屏幕。布局变化导致采集失败时，重新枚举并打开采集器。Windows 使用可复用的 DIB。X11 优先使用 MIT-SHM 共享内存，无法共享时使用原生 GetImage。
 
+macOS 宿主可在启动时调用 `ScreenCapture::request_access()?` 提前申请录屏权限。它只检查或请求当前进程的权限，不采集画面。未授权时返回包含设置路径的错误。Harness 在创建桌面实例前调用它，其他宿主可自行决定申请时机。
+
+macOS 上需要绘制透明窗口背景时，在 AppKit 主线程用 `desktop::WindowBackdrop::open(window_number)?` 传入本进程的 `NSWindow.windowNumber`。窗口可见时，ScreenCaptureKit 会排除宿主自身，背景变化会请求重绘内容视图。重绘时调用 `poll()`，收到 `BackdropUpdate::Frame(frame)` 后按 `frame.size()` 和 `frame.stride()` 读取 `frame.bgra()`，用完立即释放帧。收到 `Clear` 或错误时丢弃旧图，`Unchanged` 时可继续使用当前图。窗口隐藏时停止取样，释放 `WindowBackdrop` 后也会移除窗口监听。大窗口可能降低取样分辨率，精确定位请使用 `ScreenCapture`。
+
 Wayland 的 `ScreenCapture` 保留已授权的 PipeWire 视频流或复用合成器共享内存缓冲区。门户下，`frame()` 返回最近的完整帧，同一画面可能被读取多次。读屏和输入需要共用一次授权时，在操作循环内先调用 `desktop.authorize_input().await?`，再用 `let source = desktop.capture_source().await?` 取得 `desktop::CaptureSource`。将它传给采集线程，在该线程调用 `let mut screen = source.open()?`。只读时跳过 `authorize_input`。取消申请会关闭等待中的授权请求。所有读取器和授权持有者释放后，共享会话结束。
 
 需要独立持有整屏数据时，`desktop::Desktop::pixels()` 同步返回所选显示器的 BGRA 字节，每次都返回独立的 `Vec<u8>`。连续读取时，X11 复用连接和共享内存，Windows 复用 DIB，在同一显示器上读到第四帧时按下述面积条件尝试 DXGI。采集线程与 JPEG 截图共用两个名额，空闲 500 毫秒后释放。名额用尽时直接在当前线程读取一次。只在下一帧到来前使用像素时，`ScreenCapture::frame()` 可以省去复制。

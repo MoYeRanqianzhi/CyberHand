@@ -8,18 +8,9 @@ use winit::{
 };
 
 unsafe extern "C" {
-    fn ch_material_attach(view: *mut c_void, snip: bool) -> *mut c_void;
-    fn ch_material_ink(view: *mut c_void, editor: bool, sheet: bool) -> *mut c_void;
-    fn ch_material_region(
-        view: *mut c_void,
-        bands: *const [i32; 4],
-        count: usize,
-        lenses: *const [f32; 5],
-        n: usize,
-        editor: bool,
-        sheet: bool,
-    ) -> bool;
-    fn ch_dark_material() -> bool;
+    fn ch_surface_attach(view: *mut c_void, snip: bool) -> *mut c_void;
+    fn ch_surface_number(view: *mut c_void) -> u32;
+    fn ch_surface_region(view: *mut c_void, bands: *const [i32; 4], count: usize) -> bool;
     fn ch_visible_area(display: u32, insets: *mut i32) -> bool;
 }
 
@@ -38,7 +29,7 @@ pub fn surface(
     // SAFETY: the native helper installs a CAMetalLayer on a child view.
     // Canvas drops its presentation before InputRegion, which owns the
     // parent Arc<Window>. Metal retains the layer during presentation.
-    let layer = std::ptr::NonNull::new(unsafe { ch_material_attach(view(window)?, snip) })
+    let layer = std::ptr::NonNull::new(unsafe { ch_surface_attach(view(window)?, snip) })
         .context("cannot create the Harness Metal view")?;
     Ok(unsafe {
         instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
@@ -47,64 +38,21 @@ pub fn surface(
     })
 }
 
-/// Only Tahoe's clear material has the second live contrast plane. On
-/// earlier systems the standard vibrancy material supplies a predictable
-/// light or dark backing for the existing inline ink shader.
-pub fn ink_surface(
-    instance: &wgpu::Instance,
-    window: &Window,
-    editor: bool,
-    sheet: bool,
-) -> Result<Option<wgpu::Surface<'static>>> {
-    // SAFETY: Same lifetime as the foreground plane. AppKit retains the
-    // mask until Canvas drops its surfaces and then the owning window.
-    let Some(layer) =
-        std::ptr::NonNull::new(unsafe { ch_material_ink(view(window)?, editor, sheet) })
-    else {
-        return Ok(None);
-    };
-    Ok(Some(unsafe {
-        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
-            layer.as_ptr(),
-        ))?
-    }))
+// The selection window shows an already frozen screenshot. Only glass
+// surfaces open a live source, never a selection or a hidden tray item.
+pub fn background(window: &Window) -> Result<cyberhand_computer_use::desktop::WindowBackdrop> {
+    // SAFETY: Window owns its content view for the synchronous lookup.
+    let number = unsafe { ch_surface_number(view(window)?) };
+    cyberhand_computer_use::desktop::WindowBackdrop::open(number)
 }
 
-pub fn shape(
-    window: &Window,
-    bands: &[[i32; 4]],
-    lenses: &[[f32; 5]],
-    editor: bool,
-    sheet: bool,
-) -> Result<()> {
-    // SAFETY: AppKit copies the bands and consumes the geometry before return.
+pub fn shape(window: &Window, bands: &[[i32; 4]]) -> Result<()> {
+    // SAFETY: AppKit copies the physical bands before returning.
     ensure!(
-        unsafe {
-            ch_material_region(
-                view(window)?,
-                bands.as_ptr(),
-                bands.len(),
-                lenses.as_ptr(),
-                lenses.len(),
-                editor,
-                sheet,
-            )
-        },
-        "cannot align the glass material with its input region"
+        unsafe { ch_surface_region(view(window)?, bands.as_ptr(), bands.len()) },
+        "cannot align the glass surface with its input region"
     );
     Ok(())
-}
-
-/// The shader still draws the glass rims, ink, animation and attachments.
-/// AppKit supplies transmitted light. Never read a desktop to decorate a
-/// window or prompt for recording access before a genuine capture request.
-pub fn material() -> f32 {
-    // SAFETY: called during paint on the main thread, no retained pointers.
-    if unsafe { ch_dark_material() } {
-        3.
-    } else {
-        2.
-    }
 }
 
 pub fn work_area(monitor: &winit::monitor::MonitorHandle) -> Option<[i32; 4]> {

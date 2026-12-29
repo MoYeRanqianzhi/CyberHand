@@ -213,13 +213,24 @@ impl Document {
         }
     }
 
-    // The hide and close icons stay on every live card. Only the toolbar
-    // changes when the last notice behind a question disappears. Keep the
-    // title width and editable answer independent of the stack size.
-    fn header(&mut self, line: &mut Line, scale: f32, pages: Pages) {
+    // A history entry can only close. The live stack can also hide.
+    // Change only the title when switching captions so a history
+    // toolbar, a scrolled document and an in-progress reply survive.
+    fn caption(&mut self, line: &mut Line, frame: &Frame) {
+        let scale = frame.scale;
+        let (left, width) = if let Some(lights) = frame.lights {
+            let left = lights.title_start();
+            (left, WIDTH - left - 30.)
+        } else {
+            (30., if frame.pages.count > 0 { 322. } else { 350. })
+        };
+        self.fixed[0].1 = left;
         let title = &mut self.fixed[0].0;
-        title.set_size(&mut line.fonts, Some(322. * scale), None);
+        title.set_size(&mut line.fonts, Some(width * scale), None);
         title.shape_until_scroll(&mut line.fonts, true);
+    }
+
+    fn header(&mut self, line: &mut Line, scale: f32, pages: Pages) {
         self.toolbar.clear();
         if pages.count > 1 {
             let caption = if line.chinese {
@@ -346,9 +357,6 @@ impl Document {
     }
 
     fn hit(&self, [x, y]: [f32; 2], voice: bool) -> Hit {
-        if (x - 416.).hypot(y - 38.) <= 16. {
-            return Hit::Close;
-        }
         let visible = (self.start..self.start + self.height).contains(&y);
         if visible && self.limit > 0. && (x - 436.).abs() <= 9. {
             return Hit::Scroll;
@@ -403,6 +411,31 @@ fn header_button(dx: f32, dy: f32, radius: f32) -> bool {
 }
 
 impl Pages {
+    // Body coordinates already exclude the stack or history toolbar.
+    // Hiding the stack preserves unread cards and any unfinished answer.
+    // Only a live stack owns that action, even when it has a single page.
+    fn caption_hit(
+        self,
+        x: f32,
+        y: f32,
+        lights: Option<crate::render::traffic::Lights>,
+    ) -> Option<Hit> {
+        if let Some(lights) = lights {
+            use crate::render::traffic::Light;
+            match lights.hit([x, y]) {
+                Some(Light::Close) => Some(Hit::Close),
+                Some(Light::Minimize) => Some(Hit::Hide),
+                _ => None,
+            }
+        } else if self.count > 0 && (x - 378.).hypot(y - 38.) <= 16. {
+            Some(Hit::Hide)
+        } else if (x - 416.).hypot(y - 38.) <= 16. {
+            Some(Hit::Close)
+        } else {
+            None
+        }
+    }
+
     fn toolbar_hit(self, x: f32, y: f32) -> Hit {
         if self.count > 1 && header_button(x - HEADER_ACTION_X, y - self.top() * 0.5, Self::RADIUS)
         {
@@ -545,6 +578,7 @@ struct Surface {
 // the very same bounded pixels that went into the session journal.
 #[derive(Default)]
 struct Contents {
+    appearance: crate::render::Appearance,
     photo: Option<Arc<image::RgbaImage>>,
     review: Option<Review>,
     pages: Pages,
@@ -703,6 +737,8 @@ impl Window {
         }
         self.pressed = Hit::None;
         self.hovered = Hit::None;
+        self.x = -1.;
+        self.update_lights();
         self.frame.exhibit[1] = 0.;
         self.modifiers = ModifiersState::empty();
         self.editor.input.pending.clear();
@@ -713,6 +749,7 @@ impl Window {
             return;
         }
         self.frame.pages = pages;
+        self.update_lights();
         let scale = self.frame.scale;
         self.page.header(&mut self.line, scale, pages);
         let last_row = self.page.first + (self.page.rows - 1) as f32 * ROW_STEP;
@@ -731,10 +768,27 @@ impl Window {
         if matches!(self.pressed, Hit::Page(_) | Hit::CloseAll) {
             self.pressed = Hit::None;
         }
-        if self.y < 0. {
+        if self.x >= 0. && self.y < 0. {
             self.set_hover(pages.toolbar_hit(self.x / self.frame.scale, self.y + pages.top()));
         }
         self.surface.as_ref().unwrap().window.request_redraw();
+    }
+
+    fn update_lights(&mut self) {
+        if !self.frame.appearance.traffic_lights {
+            self.frame.lights = None;
+            return;
+        }
+        use crate::render::traffic::{Light, card};
+        let light = |hit| match hit {
+            Hit::Close => Some(Light::Close),
+            Hit::Hide => Some(Light::Minimize),
+            _ => None,
+        };
+        let mut lights = card(self.frame.pages.count > 0);
+        lights.hover = light(self.hovered);
+        lights.pressed = light(self.pressed);
+        self.frame.lights = Some(lights);
     }
 
     // An incoming page can change the local slot of a hovered notice even
@@ -807,6 +861,7 @@ impl Window {
         photo: Option<image::RgbaImage>,
         review: Review,
         gpu: &Graphics,
+        appearance: crate::render::Appearance,
     ) -> Result<Self> {
         let mut view = Self::prepare(
             events,
@@ -817,6 +872,7 @@ impl Window {
             true,
             Contents {
                 review: Some(review),
+                appearance,
                 photo: photo.map(Arc::new),
                 ..Default::default()
             },
@@ -838,6 +894,7 @@ impl Window {
         let monitor = monitor_at(events, point).context("missing result display")?;
         let [l, t, r, b] = usable(&monitor);
         let Contents {
+            appearance,
             review,
             photo,
             pages,
@@ -878,6 +935,10 @@ impl Window {
         let mut frame = Frame {
             scale,
             pages,
+            appearance,
+            lights: appearance
+                .traffic_lights
+                .then(|| crate::render::traffic::card(pages.count > 0)),
             info: [page.first, photo_height],
             exhibit: [-1., 0., 0., 0.],
             gesture: [
@@ -888,6 +949,7 @@ impl Window {
             ],
             ..Default::default()
         };
+        page.caption(&mut line, &frame);
         if let Some(review) = &review {
             page.review_toolbar(&mut line, &mut frame, review);
         }
@@ -911,7 +973,7 @@ impl Window {
             selected: 0,
             hovered: Hit::None,
             pressed: Hit::None,
-            x: 0.,
+            x: -1.,
             y: 0.,
             grab: 0.,
             modifiers: ModifiersState::empty(),
@@ -1221,6 +1283,9 @@ impl Window {
         event: WindowEvent,
         clipboard: &crate::clipboard::Clipboard,
     ) -> Result<Decision> {
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.update_lights();
+        }
         let Some(surface) = &self.surface else {
             return Ok(Decision::Stay);
         };
@@ -1254,8 +1319,8 @@ impl Window {
                         Some(review) => review.hit(x, y),
                         None => pages.toolbar_hit(x, y),
                     }
-                } else if pages.count > 0 && (x - 378.).hypot(self.y - 38.) <= 16. {
-                    Hit::Hide
+                } else if let Some(button) = pages.caption_hit(x, self.y, self.frame.lights) {
+                    button
                 } else {
                     self.page.hit([x, self.y], self.voice != Voice::Unavailable)
                 };
@@ -1269,6 +1334,10 @@ impl Window {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                // A negative body y still refers to the floating toolbar.
+                // Invalidate x instead so remote style or page changes
+                // cannot resurrect a hover after leaving the window.
+                self.x = -1.;
                 self.hovered = Hit::None;
                 self.pressed = Hit::None;
                 self.frame.exhibit[1] = 0.;
@@ -1286,6 +1355,10 @@ impl Window {
                 if state.is_pressed() {
                     // Notifications arrive without taking focus. Clicking
                     // the document lets the reader page with the keyboard.
+                    if self.frame.lights.is_some() && matches!(self.hovered, Hit::Close | Hit::Hide)
+                    {
+                        surface.window.request_redraw();
+                    }
                     if self.frame.pages.count > 0 && !self.waiting() && self.hovered == Hit::None {
                         self.focus()?;
                     }
@@ -1473,6 +1546,42 @@ impl Window {
 }
 
 impl App {
+    pub(super) fn style_deliveries(&mut self, style: crate::render::Appearance) {
+        // Both can exist while a question is behind an older notice.
+        // Rebuild the hidden title mask too, before the next mount.
+        for view in [self.delivery.as_mut(), self.shows.window.as_deref_mut()]
+            .into_iter()
+            .flatten()
+        {
+            let moved = view.frame.appearance.traffic_lights != style.traffic_lights;
+            view.frame.appearance = style;
+            if moved {
+                if matches!(view.pressed, Hit::Close | Hit::Hide) {
+                    view.pressed = Hit::None;
+                }
+                if view.surface.is_some() && view.x >= 0. && view.y >= 0. {
+                    let x = view.x / view.frame.scale;
+                    let lights = style
+                        .traffic_lights
+                        .then(|| crate::render::traffic::card(view.frame.pages.count > 0));
+                    let hit = view
+                        .frame
+                        .pages
+                        .caption_hit(x, view.y, lights)
+                        .unwrap_or_else(|| {
+                            view.page.hit([x, view.y], view.voice != Voice::Unavailable)
+                        });
+                    view.set_hover(hit);
+                }
+                view.update_lights();
+                view.page.caption(&mut view.line, &view.frame);
+                view.repaint_body();
+            } else if let Some(surface) = &view.surface {
+                surface.window.request_redraw();
+            }
+        }
+    }
+
     // A keyboard can deliver its first chord as soon as the window maps,
     // before the next event-loop sleep. Register contextual shortcuts
     // after drawing the hidden surface but before it can receive text.
@@ -1984,6 +2093,24 @@ mod tests {
                 .map(|i| format!("result-{i}.txt").into())
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn card_lights_follow_the_body_below_the_toolbar() {
+        for count in [0, 1, 2, 40] {
+            let pages = Pages { index: 0, count };
+            let lights = Some(crate::render::traffic::card(count > 0));
+            assert_eq!(pages.caption_hit(36., 38., lights), Some(Hit::Close));
+            assert_eq!(
+                pages.caption_hit(58., 38., lights),
+                (count > 0).then_some(Hit::Hide)
+            );
+            assert_eq!(pages.caption_hit(80., 38., lights), None);
+            assert_eq!(pages.caption_hit(416., 38., lights), None);
+            assert_eq!(pages.caption_hit(36., 10. - pages.top(), lights), None);
+            assert_eq!(pages.caption_hit(36., 38., None), None);
+            assert_eq!(pages.caption_hit(416., 38., None), Some(Hit::Close));
         }
     }
 

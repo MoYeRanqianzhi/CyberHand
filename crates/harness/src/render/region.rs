@@ -37,16 +37,7 @@ impl InputRegion {
         };
         #[cfg(target_os = "macos")]
         {
-            let (body, header) = Glass::new(self.size, frame.scale, frame.popup()).with_header(
-                frame.pages,
-                frame.history,
-                frame.scale,
-            );
-            let lenses = std::iter::once(body)
-                .chain(header.into_iter().flatten())
-                .map(|g| g.lens(frame.scale))
-                .collect::<Vec<_>>();
-            crate::macos::shape(&self.window, bands, &lenses, !frame.popup(), frame.sheet())
+            crate::macos::shape(&self.window, bands)
         }
         #[cfg(windows)]
         {
@@ -237,6 +228,23 @@ mod tests {
         bands
             .iter()
             .any(|&[l, t, r, b]| l <= x && x < r && t <= y && y < b)
+    }
+
+    #[test]
+    fn changing_glass_finish_does_not_rebuild_native_hit_geometry() {
+        let size = PhysicalSize::new(520, 106);
+        let mut outline = Outline::default();
+        let mut frame = Frame {
+            scale: 1.,
+            ..Default::default()
+        };
+        assert!(outline.update(size, &frame).is_some());
+        for frosted in [true, false] {
+            frame.appearance.frosted_glass = frosted;
+            // The shared shader owns both finishes. A material toggle
+            // should never affect which window receives the next click.
+            assert!(outline.update(size, &frame).is_none());
+        }
     }
 
     #[test]

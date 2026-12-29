@@ -43,7 +43,7 @@ pub(super) struct Composition {
     root: ContainerVisual,
     shape: CompositionRoundedRectangleGeometry,
     backdrop: SpriteVisual,
-    refracting: bool,
+    blur_opacity: f32,
     overlay: SpriteVisual,
     ink: SpriteVisual,
     _target: DesktopWindowTarget,
@@ -96,11 +96,12 @@ impl Composition {
         // Crossfade between actual and defocused desktop pixels. Neither
         // surface needs a colored wash. Denser popup text needs more blur
         // while the input bar preserves fine detail through the center.
-        backdrop.SetOpacity(if ink_height == window.inner_size().height {
+        let blur_opacity = if ink_height == window.inner_size().height {
             0.88
         } else {
             0.50
-        })?;
+        };
+        backdrop.SetOpacity(blur_opacity)?;
         root.Children()?.InsertAtBottom(&backdrop)?;
 
         // Both brushes read the same presentation. Align the material to
@@ -129,7 +130,7 @@ impl Composition {
             root,
             shape,
             backdrop,
-            refracting: false,
+            blur_opacity,
             overlay,
             ink,
             _target: target,
@@ -144,10 +145,22 @@ impl Composition {
     // A wide host blur under the narrower optical field leaves bright
     // bands beside high-contrast edges. Use one blur at a time. The
     // independent contrast brush remains live throughout the switch.
-    pub fn refract(&mut self, enabled: bool) -> Result<()> {
-        if enabled != self.refracting {
-            self.backdrop.SetOpacity(if enabled { 0. } else { 0.50 })?;
-            self.refracting = enabled;
+    pub fn finish(&mut self, frame: &super::Frame) -> Result<()> {
+        // Frost uses the full host blur. The matching shader bypasses
+        // the sharper refracted sample, keeping old desktop detail from
+        // showing through the new finish on the very first frame.
+        let opacity = if frame.appearance.frosted_glass {
+            1.
+        } else if frame.popup() {
+            0.88
+        } else if frame.stale {
+            0.50
+        } else {
+            0.
+        };
+        if self.blur_opacity != opacity {
+            self.backdrop.SetOpacity(opacity)?;
+            self.blur_opacity = opacity;
         }
         Ok(())
     }

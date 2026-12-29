@@ -19,6 +19,9 @@ struct Frame {
     viewport: vec2f, matte: f32, pageTop: f32,
     pages: vec4f, // visible cells, local selection, overflow bits, pitch
     toolbar: vec4f, // inset, history navigation end, optional player center, action half-width
+    lights: vec4f, // first center in card points, pitch and visible count
+    lightState: vec4f, // hovered, keyboard-focused, pressed (one-based), zoomed
+    uniformText: f32, frosted: f32, darkTheme: f32, reserved: f32,
     bars: array<vec4f, 8>,
     items: array<Item, 76>,
 }
@@ -71,25 +74,40 @@ fn luminance(c: vec3f) -> f32 {
     return dot(c, vec3f(.2126, .7152, .0722));
 }
 
-// A single glyph or icon may deliberately be partly white and partly
-// dark. The glass has no solid text background, so a stroke can cross
-// from a bright window into a dark one. A single color chosen for the
+// In the default adaptive mode a single glyph or icon may deliberately
+// be partly white and partly dark. With no solid text background a stroke
+// can cross from a bright window into a dark one. A color chosen for the
 // whole control would hide part of the stroke. Use the same .47 midpoint
 // as the live desktop contrast brush. Smooth the mask edges independently
 // so thin strokes need not fade through gray at a background boundary.
+fn uniformInk() -> bool { return u.uniformText > .5; }
+fn themeInk() -> vec3f {
+    return select(vec3f(.035, .053, .099), vec3f(.975, .987, 1.), u.darkTheme > .5);
+}
 fn popupInk(transmitted: vec3f) -> vec3f {
+    if uniformInk() { return themeInk(); }
     return select(vec3f(.99, .99, 1.), vec3f(.04, .065, .14), luminance(transmitted) > .47);
 }
 
-// AppKit material modes 2 and 3 use real compositor glass. The theme is
-// a contrast hint only. ScreenCaptureKit is never used for decoration.
-// Mode 1 carries DirectComposition ink in a separate presentation strip.
-// Mode 4 submits the same coverage to a dedicated Metal layer mask.
-fn appKitMaterial() -> bool { return u.desktopBlend > 1.5; }
-fn separateInk() -> bool { return (u.desktopBlend > .5 && !appKitMaterial()) || u.desktopBlend > 3.5; }
+// DirectComposition puts a live blur below the surface and consumes a
+// strip of glyph coverage. ScreenCaptureKit supplies a clean texture, so
+// Metal can use the same inline contrast and refraction as sampled X11.
+// Never add a system material underneath the sample. An active AppKit
+// material would turn a dark background gray even on a flat, clear face.
+fn hostBlur() -> bool { return u.desktopBlend == 1.; }
+fn separateInk() -> bool { return !uniformInk() && hostBlur(); }
+
+// A live sample can replace sharp desktop detail with the same colors
+// after diffusion. The older pre-map snapshots must leave more of the
+// real window visible in case its contents change while a menu is open.
+// Share this weight across the card and the detached controls above it.
+fn panelTransmission() -> f32 {
+    if hostBlur() || u.stale > .5 { return 0.; }
+    if u.matte > .5 && u.info.x == SHEET { return .68; }
+    return select(.88, .985, u.desktopBlend == 2.);
+}
 
 fn behind(uv: vec2f) -> vec3f {
-    if appKitMaterial() { return select(vec3f(.86), vec3f(.16), u.desktopBlend > 2.5); }
     // A compositor that owns placement cannot supply a pre-map sample.
     // Use a light tint of known brightness to keep text legible over
     // both dark and light windows without requesting a screen share.
@@ -128,7 +146,7 @@ fn resolveGlass(layer: vec4f, uv: vec2f, coverage: f32) -> vec4f {
 // around the circular ends. All distances here are logical pixels.
 fn refractDesktop(p: vec2f, uv: vec2f, normal: vec2f, d: f32, radius: f32) -> vec4f {
     if u.matte > .5 { return vec4f(behind(uv), 1.) * .72; }
-    if u.stale > .5 || appKitMaterial() { return vec4f(0.); }
+    if u.stale > .5 || (u.frosted > .5 && hostBlur()) { return vec4f(0.); }
     let band = min(14., radius * .46);
     let roll = clamp(1. + d / band, 0., 1.);
     let slope = roll * roll;
@@ -161,14 +179,33 @@ fn refractDesktop(p: vec2f, uv: vec2f, normal: vec2f, d: f32, radius: f32) -> ve
     let nearby = .25 * (behind(uv - dx) + behind(uv + dx) + behind(uv - dy) + behind(uv + dy));
     let diff = max(abs(bent - original), abs(nearby - original));
     let detail = smoothstep(.003, .055, max(diff.x, max(diff.y, diff.z)));
-    let amount = mix(select(.50, 0., u.desktopBlend > .5), .985, detail);
+    // Only DirectComposition has already blurred the desktop under the
+    // window. Sampled surfaces need a little diffusion even on a patch
+    // whose fine detail disappeared during reduction, without adding tint.
+    let amount = mix(select(.50, 0., hostBlur()), .985, detail);
     return vec4f(bent, 1.) * amount;
+}
+
+// Scatter through the backing, before rim reflections, photos or ink.
+// The live contrast mask sees the original desktop. Keep the neutral
+// frost near its crossover so black and white stay readable on either
+// side. Uniform ink can take a denser, theme-matched backing. Anchor the
+// fine grain to physical pixels so idle glass never needs an animation.
+fn backing(base: vec4f, p: vec2f) -> vec4f {
+    if u.frosted < .5 { return base; }
+    let pos = floor(p * u.scale);
+    let grain = fract(52.982 * fract(dot(pos, vec2f(.06711, .005837)))) - .5;
+    let tint = select(vec3f(.61,.65,.72), vec3f(.28,.32,.39), u.darkTheme > .5);
+    let paper = select(vec3f(.935,.955,.985), vec3f(.085,.105,.16), u.darkTheme > .5);
+    let tone = select(tint, paper, uniformInk()) + .039 * grain;
+    return coat(base, tone, select(.40,.62,uniformInk()));
 }
 
 // A thin dark return and two opposing highlights make a rounded edge
 // readable on both light and dark desktops. The pointer changes where
 // the light catches the rim, never the shape or its hit targets.
-fn polishedRim(base: vec4f, p: vec2f, n: vec2f, d: f32, light: vec3f) -> vec4f {
+fn polishedRim(surface: vec4f, p: vec2f, n: vec2f, d: f32, light: vec3f) -> vec4f {
+    let base = backing(surface, p);
     if d < -12. { return base; }
     let r = p - light.xy;
     let proximity = light.z * exp2(-dot(r, r) / 7800.);
@@ -388,16 +425,17 @@ fn inkEdge(label: vec2f, size: vec2f) -> vec2f {
     return vec2f(max(peak.x, peak.y), dot(corners, vec4f(.25)));
 }
 
-// AppKit does not expose arbitrary pixels from the other applications
-// behind this window to Metal. Limit the contrasting underprint to a
-// subpixel fringe around each stroke. A full-strength tint across a menu
-// would obscure the same desktop colors the clear lens should transmit.
+// An unavailable image and a fixed text color both need a fine opposite
+// edge. Keep that edge on the glyph, never across the transparent lens.
 fn popupLetter(layer: vec4f, pixel: vec2f, light: vec3f, alpha: f32) -> vec4f {
     var base = layer;
-    if appKitMaterial() {
+    if uniformInk() || u.stale > .5 {
         let fringe = inkEdge(pixel, vec2f(textureDimensions(ink)));
-        let under = select(vec3f(1.), vec3f(.02,.03,.06), u.desktopBlend > 2.5);
-        base = coat(base, under, .53 * fringe.x + .19 * fringe.y);
+        let lightInk = uniformInk() && u.darkTheme > .5;
+        let under = select(vec3f(1.), vec3f(.02,.03,.06), lightInk);
+        let opacity = select(min(.93, .77 * fringe.x + .43 * fringe.y),
+                             .12 * fringe.x, u.frosted > .5);
+        base = coat(base, under, opacity);
     }
     return coat(base, popupInk(light), alpha);
 }
@@ -407,8 +445,9 @@ fn popupLetter(layer: vec4f, pixel: vec2f, light: vec3f, alpha: f32) -> vec4f {
 // rasterized mask as the editor, only within the bounds of the label.
 fn glassLabel(base: vec4f, y: f32, label: vec2f, size: vec2f) -> vec4f {
     if any(label < vec2f(0.)) || any(label >= size) { return base; }
-    let edge = inkEdge(label, size);
     let coverage = textureLoad(ink, vec2i(label), 0).r;
+    if uniformInk() { return popupLetter(base, label, vec3f(0.), coverage); }
+    let edge = inkEdge(label, size);
     let outline = min(.76, .35 * max(edge.x, coverage) + .83 * edge.y);
     let layer = coat(base, vec3f(.05, .11, .38), outline);
     let pearl = mix(vec3f(.72, .93, 1.), vec3f(1.), smoothstep(-7., 3., -y));
@@ -618,7 +657,11 @@ fn submitButton(p: vec2f, frag: vec2f, base: vec4f) -> vec4f {
     if d > 1. { return under; }
     let hue = smoothstep(-50., 48., p.x + .58 * p.y);
     let tint = mix(vec3f(.17, .38, .78), vec3f(.37, .31, .75), hue);
-    let face = select(vec3f(.22, .26, .40), tint, enabled);
+    // The return arrow and its label share a capsule. Give dark uniform
+    // ink a lighter blue face so the enabled state keeps its contrast.
+    let darkLabel = uniformInk() && u.darkTheme < .5;
+    let face = mix(select(vec3f(.22, .26, .40), tint, enabled),
+                   vec3f(.83,.93,1.), select(0., .72, darkLabel));
     var lens = coat(under, face, select(.40, .80, enabled));
     let light = .5 - p.y / 34.;
     let glint = bell((p.x + 33. + p.y * .75) / 24.);
@@ -637,7 +680,8 @@ fn submitButton(p: vec2f, frag: vec2f, base: vec4f) -> vec4f {
     let head = segment(vec2f(arrow.x, abs(arrow.y - 2.)), vec2f(-5., 0.), vec2f(-1.8, 3.2));
     let mark = min(head, min(shaft, select(10., elbow, all(turn > vec2f(0.))))) - .82;
     let coverage = max(textureLoad(ink, vec2i(frag), 0).r, .94 * inside(mark));
-    lens = coat(lens, vec3f(1.), coverage * select(.48, 1., enabled));
+    let label = select(vec3f(1.), themeInk(), uniformInk());
+    lens = coat(lens, label, coverage * select(.48, 1., enabled));
     return mix(under, lens, inside(d));
 }
 
@@ -718,6 +762,7 @@ fn showcase(q: vec2f, base: vec4f) -> vec4f {
         }
         layer = coat(layer, photo, inside(dist));
         layer = coat(layer, pearl, .18 * bell((dist + .5) / .62));
+        if u.lights.w > 0. { return layer; }
         let delta = q - vec2f(410., 46.);
         let close = length(delta) - 13.;
         layer = coat(layer, shadow, inside(close) * select(.38, .57, u.exhibit.y == 4.));
@@ -880,7 +925,7 @@ fn toolbar(pixel: vec2f, mask: bool) -> vec4f {
     let uv = pixel / u.pixels;
     let n = normal / max(.001, length(normal));
     let transmitted = headerLight(p, uv, n, d);
-    let base = vec4f(transmitted, 1.) * select(.88, 0., u.desktopBlend > .5);
+    let base = vec4f(transmitted, 1.) * panelTransmission();
     var lens = polishedRim(base, p, n, d, vec3f(0.));
     lens = coat(lens, vec3f(.86,.93,1.), select(.065, 0., stack) + .17 * hover);
     lens = coat(lens, vec3f(.09,.13,.26), .07 * hover);
@@ -906,7 +951,7 @@ fn pageStrip(p: vec2f, uv: vec2f) -> vec4f {
     // Keep the gaps as clear as the card. Only the little squares need
     // a dark return for contrast on white, so confine it to their edges.
     let transmitted = headerLight(p, uv, n, d);
-    let base = vec4f(transmitted, 1.) * select(.88, 0., u.desktopBlend > .5);
+    let base = vec4f(transmitted, 1.) * panelTransmission();
     var lens = polishedRim(base, p, n, d, vec3f(0.));
     let slot = clamp(floor((p.x + width) / u.pages.w), 0., u.pages.x - 1.);
     let local = p - vec2f((slot + .5) * u.pages.w - width, 0.);
@@ -924,20 +969,86 @@ fn pageStrip(p: vec2f, uv: vec2f) -> vec4f {
     return resolveGlass(lens*inside(d),uv,inside(d));
 }
 
+// Small colored lenses share the backdrop of their host.
+// Draw them after the content so the preview photograph is visible
+// through the glass. The separate ink plane must never invert a light.
+fn trafficLights(q: vec2f, base: vec4f) -> vec4f {
+    let delta = q - u.lights.xy;
+    let pitch = u.lights.z;
+    if abs(delta.y) > 12. || delta.x < -12. || delta.x > (u.lights.w - 1.) * pitch + 12. {
+        return base;
+    }
+    let i = clamp(floor(delta.x / pitch + .5), 0., u.lights.w - 1.);
+    let p = delta - vec2f(i * pitch, 0.);
+    let r = length(p);
+    let hot = u.lightState.x == i + 1.;
+    let focus = u.lightState.y == i + 1.;
+    let down = hot && u.lightState.z == i + 1.;
+    let radius = select(select(7., 7.4, hot), 6.7, down);
+    let d = r - radius;
+    let pearl = vec3f(1.,.995,.98);
+    let dark = vec3f(.05,.055,.09);
+    // Confine the return shadow to the lip. An opaque disc or a shared
+    // pill behind the three lights would interrupt the sidebar material.
+    var layer = coat(base, dark, .21 * bell((length(p-vec2f(0.,.55))-radius)/.85));
+    if focus {
+        layer = coat(layer, vec3f(.24,.64,1.), .98 * inside(abs(d - 2.3) - .84));
+    }
+    if d > 1. { return layer; }
+    var tint = vec3f(1.,.065,.12);
+    if i == 1. { tint = vec3f(1.,.65,.015); }
+    if i == 2. { tint = vec3f(.01,.84,.27); }
+    let n = p / radius;
+    let slope = dot(n,vec2f(.36,.93));
+    // Transmit about two thirds of the host through the center. The
+    // longer path through the bevel concentrates color at the edge.
+    // Keep this in premultiplied alpha so a live compositor can show
+    // the actual wallpaper moving underneath, even without a sample.
+    let bevel = smoothstep(.42, .97, r / radius);
+    let fill = tint * (1. - .085 * bevel - select(0.,.2,down));
+    var lens = coat(layer, fill, .34 + .43 * bevel);
+    // Broken reflections along opposite arcs preserve the clear center
+    // and the tinted rim at 1x. A white ring would wash out the yellow.
+    let glint = smoothstep(.18,.92,-slope) * bell((d+.93)/.52);
+    let caustic = smoothstep(.22,.86,slope) * bell((d+1.38)/.78);
+    lens = coat(lens, pearl, .72 * glint + .48 * caustic);
+    layer = mix(layer,lens,inside(d));
+    // Hover reveals the whole group, as on a native title bar. Reverse
+    // the diagonal arrows when the next action will restore the window.
+    if u.lightState.x > 0. || u.lightState.y > 0. {
+        var symbol = segment(abs(p),vec2f(0.),vec2f(2.6)) - .78;
+        if i == 1. { symbol = box(p,vec2f(3.95,.8),.65); }
+        if i == 2. {
+            let corner = abs(p.x + p.y);
+            let outer = max(abs(p.x),abs(p.y));
+            let expand = max(outer - 3.15, 1.1 - corner);
+            let shrink = max(outer - 3.9, max(corner - 5., .75 - min(abs(p.x),abs(p.y))));
+            symbol = select(expand, max(shrink,-p.x*p.y), u.lightState.w > .5);
+        }
+        // A fine lit edge helps the dark glyph stay readable over a
+        // dark window without filling the lens during a group hover.
+        layer = coat(layer, pearl, .45 * bell((symbol - .33)/.44));
+        layer = coat(layer, dark, .87 * inside(symbol));
+    }
+    return layer;
+}
+
 // The result surface sizes itself around the content. Its picture is
 // fitted as a whole and is never recolored by the sample palette.
 fn resultCard(q: vec2f, base: vec4f) -> vec4f {
     var layer = base;
     let shadow = vec3f(.12,.17,.35);
-    let cap = q - vec2f(416., 38.);
-    let cross = segment(abs(cap), vec2f(0.), vec2f(3.8)) - .86;
-    layer = coat(layer, shadow, select(.19,.4,u.exhibit.y==4.) * inside(length(cap) - 13.));
-    layer = coat(layer, vec3f(.98,.99,1.), inside(cross));
-    if u.pages.x > 0. && q.y < 56. {
-        let hide = q - vec2f(378.,38.);
-        let dash = segment(hide,vec2f(-4.5,0.),vec2f(4.5,0.)) - .95;
-        layer = coat(layer, shadow, select(.19,.4,u.exhibit.y==2.) * inside(length(hide) - 13.));
-        layer = coat(layer, vec3f(.98,.99,1.), inside(dash));
+    if u.lights.w == 0. && q.y < 56. {
+        let cap = q - vec2f(416., 38.);
+        let cross = segment(abs(cap), vec2f(0.), vec2f(3.8)) - .86;
+        layer = coat(layer, shadow, select(.19,.4,u.exhibit.y==4.) * inside(length(cap) - 13.));
+        layer = coat(layer, vec3f(.98,.99,1.), inside(cross));
+        if u.pages.x > 0. {
+            let hide = q - vec2f(378.,38.);
+            let dash = segment(hide,vec2f(-4.5,0.),vec2f(4.5,0.)) - .95;
+            layer = coat(layer, shadow, select(.19,.4,u.exhibit.y==2.) * inside(length(hide) - 13.));
+            layer = coat(layer, vec3f(.98,.99,1.), inside(dash));
+        }
     }
     if u.info.y > 0. {
         let dims = vec2f(textureDimensions(photos));
@@ -975,6 +1086,9 @@ fn details(frag: vec2f) -> vec4f {
     let extent = u.pixels / u.scale - vec2f(0.,u.pageTop);
     let mask = frag.y >= u.pixels.y;
     let pixel = frag - vec2f(0., select(0., u.pixels.y, mask));
+    // Clear the native coverage even on the first frame after switching
+    // to inline ink. Otherwise an old title or toolbar stays visible.
+    if mask && uniformInk() { return vec4f(0.); }
     // The lower half of a live surface stores coverage for the same
     // desktop pixels as the upper half. Remove that offset before testing
     // the header, or the compositor would lose its text and arrow masks.
@@ -1007,13 +1121,12 @@ fn details(frag: vec2f) -> vec4f {
     // A native popup has its own compositor blur, independent of the
     // editor texture. Never displace a photograph or its caption.
     var split = vec3f(0.);
-    if !separateInk() {
+    if !hostBlur() {
         split = behind(uv - (n * bell(d / 5.) * 11. + p * .012) / extent);
     }
     // With no sample the neutral fallback needs only enough light for
     // dark text. Let a compositor transmit the real desktop through it.
-    let transmission = select(.88, .68, u.matte > .5 && u.info.x == SHEET);
-    var layer = polishedRim(vec4f(split, 1.) * select(transmission, 0., u.desktopBlend > .5), p, n, d, vec3f(0.));
+    var layer = polishedRim(vec4f(split, 1.) * panelTransmission(), p, n, d, vec3f(0.));
     layer = mix(outer, layer, inside(d));
     layer = resolveGlass(layer, uv, inside(d));
     // A settings sheet uses the popup optics and live contrast mask,
@@ -1023,7 +1136,8 @@ fn details(frag: vec2f) -> vec4f {
     if u.info.x == SHEET {
         let controls = textureLoad(photos, vec2i(pixel), 0);
         layer = controls + layer * (1. - controls.a);
-        let mark = q - vec2f(46., 47.);
+        // Match the sidebar's 28-point drop below the Mac caption.
+        let mark = q - vec2f(46., select(47.,75.,u.lights.w > 0.));
         if all(abs(mark) < vec2f(23.)) {
             let logo = emblem(mark / 1.15, 0.);
             layer = logo + layer * (1. - logo.a);
@@ -1082,6 +1196,7 @@ fn details(frag: vec2f) -> vec4f {
             layer = coat(layer, vec3f(.93,.99,1.), .9*bell((dNode+.6)/.78));
         }
     }
+    if u.lights.w > 0. { layer = trafficLights(q, layer); }
     if separateInk() { return layer; }
     return popupLetter(layer, pixel, split, coverage);
 }
@@ -1118,23 +1233,14 @@ fn snip(p: vec2f) -> vec4f {
     return vec4f(color, 1.);
 }
 
-// Share coverage across the Windows strip and the full-size macOS mask.
+// DirectComposition consumes the coverage strip below the editor.
 // Spoken controls paint their own pearlescent glyphs in the color pass.
 fn editorInk(pos: vec2f) -> vec4f {
     let size = vec2f(textureDimensions(ink));
-    if (nativeVoice() && u.wave.y > u.wave.x) || any(pos < vec2f(0.)) || any(pos >= size) {
+    if uniformInk() || (nativeVoice() && u.wave.y > u.wave.x) || any(pos < vec2f(0.)) || any(pos >= size) {
         return vec4f(0.);
     }
     return vec4f(textureLoad(ink, vec2i(pos), 0).r * (.75 + .25 * u.filled));
-}
-
-@fragment
-fn appKitInk(vertexIn: Vertex) -> @location(0) vec4f {
-    let pixel = vertexIn.position.xy;
-    // details chooses the mask half before testing any of the toolbar
-    // geometry. Do not invert photos, the waveform or the submit button.
-    if u.info.x != 0. { return details(pixel + vec2f(0., u.pixels.y)); }
-    return editorInk(pixel - u.textOrigin);
 }
 
 @fragment
@@ -1219,21 +1325,25 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
         let waveX = label.x / u.scale - (u.wave.x + u.wave.y) * .5;
         body = waveform(vec2f(waveX, p.y + u.rise), body);
     } else if !spoken && all(label >= vec2f(0.)) && label.x < u.textWidth && label.y < maskSize.y {
-        // Read the defocused field along the text midline. A local ink
-        // choice leaves unused space completely clear, even across a split
-        // desktop. Give only the glyph edges a little opposing light.
-        let mid = vec2f(uv.x, u.centerY / u.pixels.y);
-        let darkInk = step(.43, luminance(behind(mid)));
-        let foreground = mix(vec3f(.99, .995, 1.), vec3f(.028, .037, .065), darkInk);
+        // Follow the refracted light at the actual stroke, not a sample
+        // on the line's midline. A horizontal window boundary can cross
+        // one glyph. Its upper and lower halves intentionally differ.
+        let through = body.rgb + behind(uv) * (1. - body.a);
+        let darkInk = select(step(.47, luminance(through)), 1. - u.darkTheme, uniformInk());
+        let adaptive = mix(vec3f(.99, .995, 1.), vec3f(.028, .037, .065), darkInk);
+        let foreground = select(adaptive, themeInk(), uniformInk());
         let lineY = p.y + u.rise;
         let ends = vec2f(min(u.caret, u.anchor), max(u.caret, u.anchor));
         if label.x > ends.x && label.x < ends.y && abs(lineY) < 11. {
             body = coat(body, vec3f(.20, .52, 1.), .38);
         }
-        if !separateInk() {
+        if uniformInk() {
+            let coverage = textureLoad(ink, vec2i(label), 0).r;
+            body = popupLetter(body, label, vec3f(0.), coverage * (.76 + .24 * u.filled));
+        } else if !separateInk() {
             let coverage = textureLoad(ink, vec2i(label), 0).r;
             let fringe = inkEdge(label, maskSize).x;
-            let contrast = abs(luminance(body.rgb + behind(uv) * (1. - body.a)) - luminance(foreground));
+            let contrast = abs(luminance(through) - luminance(foreground));
             let outline = fringe * (.06 + .62 * max(u.stale, 1. - smoothstep(.12, .61, contrast)));
             body = coat(body, vec3f(darkInk), outline);
             let strength = .76 + .24 * u.filled;

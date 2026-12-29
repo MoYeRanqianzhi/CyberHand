@@ -204,6 +204,7 @@ impl Preview {
         }
         let mut frame = Frame {
             scale,
+            appearance: controls.appearance(),
             ..Frame::default()
         };
         let (mut line, graphics, mut lens, mut thumbnails) = match resources {
@@ -1383,6 +1384,7 @@ impl App {
     }
 
     fn reveal(&mut self, events: &ActiveEventLoop, activation: Activation) -> Result<()> {
+        self.refresh_theme(events);
         self.cancel_spoken_turn();
         // A hotkey can arrive during attachment I/O. It may refocus
         // the editor, but cannot start a second take before admission.
@@ -1672,6 +1674,53 @@ impl App {
         Ok(())
     }
 
+    // A resident process with no mapped windows can miss ThemeChanged
+    // while the machine switches appearance. Sample again at reveal,
+    // never on an animation tick, and retain a known theme if unavailable.
+    fn refresh_theme(&mut self, events: &ActiveEventLoop) {
+        if let Some(theme) = events.system_theme() {
+            self.update_theme(theme);
+        }
+    }
+
+    fn update_theme(&mut self, theme: winit::window::Theme) {
+        let dark = theme == winit::window::Theme::Dark;
+        if self.controls.dark_theme != dark {
+            self.controls.dark_theme = dark;
+            self.sync_appearance();
+        }
+    }
+
+    // Settings can arrive over IPC while a recorder, an unsaved provider
+    // form or a parked question still owns state. Repaint those surfaces
+    // in place. Recreating them would discard edits or disturb focus.
+    fn sync_appearance(&mut self) {
+        let style = self.controls.appearance();
+        if let Some(view) = &mut self.preview {
+            view.frame.appearance = style;
+            view.window.request_redraw();
+            if let Some(popup) = &mut view.panel.popup {
+                popup.appearance(style);
+            }
+            if let Some(popup) = &mut view.tooltip.visible {
+                popup.appearance(style);
+            }
+            if let Some(show) = &mut view.showcase {
+                show.appearance(style);
+            }
+        }
+        if let Some(menu) = &mut self.menu {
+            menu.appearance(style);
+        }
+        if let Some(editor) = &mut self.providers {
+            editor.appearance(style);
+        }
+        if let Some(editor) = &mut self.user_voice {
+            editor.appearance(style);
+        }
+        self.style_deliveries(style);
+    }
+
     fn reload(&mut self) -> Result<()> {
         self.clear_listener();
         self.voice_failed = false;
@@ -1689,6 +1738,7 @@ impl App {
             self.controls
                 .reload(|keys| Self::bind(&mut self.tray, keys))
         };
+        self.sync_appearance();
         annotations::material(
             &self.engine.annotations,
             self.controls.app.glass_annotations,
@@ -1755,6 +1805,18 @@ impl App {
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
             Setting::GlassAnnotations(enabled) => self.controls.app.glass_annotations = enabled,
+            Setting::TrafficLights(enabled) => {
+                self.controls.app.traffic_lights = enabled;
+                self.sync_appearance();
+            }
+            Setting::UniformText(enabled) => {
+                self.controls.app.uniform_text = enabled;
+                self.sync_appearance();
+            }
+            Setting::FrostedGlass(enabled) => {
+                self.controls.app.frosted_glass = enabled;
+                self.sync_appearance();
+            }
             Setting::SmoothPointer(enabled) => self.controls.app.smooth_pointer = enabled,
             Setting::KeepOpenAfterSend(enabled) => self.controls.app.keep_open_after_send = enabled,
             Setting::AutoRecordNextTurn(true) => self.set_auto_record(true),
@@ -2947,6 +3009,7 @@ impl ApplicationHandler<Event> for App {
                 Some(Command::Show)
             }
             Event::Popup(x, y) => {
+                self.refresh_theme(events);
                 if let Some(editor) = &self.user_voice {
                     let _ = editor.focus();
                     return;
@@ -2990,6 +3053,9 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let WindowEvent::ThemeChanged(theme) = event {
+            self.update_theme(theme);
+        }
         #[cfg(target_os = "linux")]
         if matches!(event, WindowEvent::Focused(false) | WindowEvent::Destroyed)
             && self.unmapping.as_ref().is_some_and(|w| w.id() == id)
@@ -3115,6 +3181,14 @@ pub fn run() -> Result<()> {
         Some(Operation::Control(command)) => return remote::call(command),
         None => false,
     };
+    // A Mac desktop instance needs screen access for both the glass and
+    // computer use. Fail before creating a tray item, microphone listener
+    // or IPC endpoint, including --background and standalone providers.
+    // A short-lived client controlling an existing owner needs none of
+    // those resources and must not prompt under a different TCC identity.
+    #[cfg(target_os = "macos")]
+    cyberhand_computer_use::desktop::ScreenCapture::request_access()
+        .context("CyberHand Harness requires Screen Recording permission on macOS")?;
     let mut builder = EventLoop::<Event>::with_user_event();
     #[cfg(target_os = "linux")]
     if wayland() {
