@@ -23,6 +23,10 @@ pub(super) struct Input {
     pub node: Value,
     #[serde(default)]
     pub modifiers: u8,
+    #[serde(default)]
+    pub position: Option<[i32; 2]>,
+    #[serde(default)]
+    pub count: u8,
 }
 
 // The registration is installed in all current and future documents of
@@ -71,13 +75,71 @@ impl Feed {
     }
 }
 
+// Preserve the channel bit order for both pointer and keyboard input.
+// In particular a literal plus key does not have to be split out of a chord.
+pub(super) fn modifier_names(flags: u8) -> Vec<&'static str> {
+    ["Alt", "Control", "Meta", "Shift"]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, k)| (flags & (1 << i) != 0).then_some(k))
+        .collect()
+}
+
+pub(super) fn chord(flags: u8, key: &str) -> String {
+    let mut keys = modifier_names(flags);
+    keys.push(key);
+    keys.join("+")
+}
+
 struct Step {
+    clicks: u8,
     target: String,
     action: &'static str,
     argument: String,
 }
 
 impl Step {
+    fn click(
+        target: String,
+        button: &str,
+        flags: u8,
+        count: u64,
+        position: Option<Value>,
+    ) -> Option<Self> {
+        let mut args = json!({});
+        match button {
+            "left" => {}
+            "right" | "middle" => args["button"] = json!(button),
+            _ => return None,
+        }
+        if flags != 0 {
+            args["modifiers"] = json!(modifier_names(flags))
+        }
+        if let Some(point) = position {
+            args["position"] = point
+        }
+        let action = match count {
+            1 => "click",
+            2 => "dblclick",
+            3..=64 => {
+                args["clickCount"] = json!(count);
+                "click"
+            }
+            _ => return None,
+        };
+        let argument = if args.as_object()?.is_empty() {
+            String::new()
+        } else {
+            args.to_string()
+        };
+        Some(Self {
+            target,
+            action,
+            argument,
+            clicks: count as u8,
+        })
+    }
+
     fn bytes(&self) -> usize {
         // Reserve room for syntax and input names in the interpreter's
         // source limit. Even a truncated recording must still compile.
@@ -156,8 +218,8 @@ impl Recording {
             && last.target == step.target
             && ((last.action == step.action
                 && matches!(step.action, "fill" | "secret" | "selectOption" | "files"))
-                || (last.action == "click"
-                    && matches!(step.action, "dblclick" | "fill" | "secret")))
+                || (last.clicks > 0 && step.clicks == last.clicks + 1)
+                || (last.action == "click" && matches!(step.action, "fill" | "secret")))
         {
             self.bytes -= self.steps.pop().unwrap().bytes()
         }
@@ -202,6 +264,7 @@ impl Recording {
             })
             || address.fragment().is_some();
         self.append(Step {
+            clicks: 0,
             target: "page".into(),
             action: if sensitive { "address" } else { "goto" },
             argument: if sensitive {
@@ -232,19 +295,18 @@ impl Recording {
             _ => return,
         });
         let (action, argument) = match input.action.as_str() {
-            "click" | "dblclick" => {
-                let button = match input.value.as_str() {
-                    Some("middle" | "right") => format!("{{button:{}}}", input.value),
-                    _ => String::new(),
-                };
-                (
-                    if input.action == "dblclick" {
-                        "dblclick"
-                    } else {
-                        "click"
-                    },
-                    button,
-                )
+            "click" => {
+                let point = input.position.map(|[x, y]| json!({"x":x,"y":y}));
+                if let Some(step) = Step::click(
+                    target,
+                    input.value.as_str().unwrap_or(""),
+                    input.modifiers,
+                    input.count.into(),
+                    point,
+                ) {
+                    self.append(step)
+                }
+                return;
             }
             "check" => ("check", String::new()),
             "uncheck" => ("uncheck", String::new()),
@@ -252,10 +314,16 @@ impl Recording {
             "secret" => ("secret", String::new()),
             "files" => ("files", String::new()),
             "select" => ("selectOption", input.value.to_string()),
-            "press" => ("press", input.value.to_string()),
+            "press" => {
+                let Some(key) = input.value.as_str() else {
+                    return;
+                };
+                ("press", json!(chord(input.modifiers, key)).to_string())
+            }
             _ => return,
         };
         self.append(Step {
+            clicks: 0,
             target,
             action,
             argument,
@@ -353,42 +421,21 @@ fn remote_step(data: &Value) -> Option<Step> {
     if flags > 15 {
         return None;
     }
-    let modifiers = ["Alt", "Control", "Meta", "Shift"]
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, k)| (flags & (1 << i) != 0).then_some(k))
-        .collect::<Vec<_>>();
+    let flags = flags as u8;
     let (action, argument) = match data["name"].as_str()? {
         "click" => {
-            let mut args = json!({});
-            match data["button"].as_str().unwrap_or("left") {
-                "left" => {}
-                "middle" | "right" => args["button"] = data["button"].clone(),
-                _ => return None,
-            }
-            if !modifiers.is_empty() {
-                args["modifiers"] = json!(modifiers);
-            }
-            if let Some(point) = data.get("position") {
-                args["position"] = json!({"x":point["x"].as_f64()?,"y":point["y"].as_f64()?});
-            }
-            let action = match data["clickCount"].as_u64().unwrap_or(1) {
-                1 => "click",
-                2 => "dblclick",
-                n @ 3..=64 => {
-                    args["clickCount"] = json!(n);
-                    "click"
-                }
-                _ => return None,
+            let position = if let Some(p) = data.get("position") {
+                Some(json!({"x":p["x"].as_f64()?,"y":p["y"].as_f64()?}))
+            } else {
+                None
             };
-            (
-                action,
-                if args.as_object()?.is_empty() {
-                    String::new()
-                } else {
-                    args.to_string()
-                },
-            )
+            return Step::click(
+                target,
+                data["button"].as_str().unwrap_or("left"),
+                flags,
+                data["clickCount"].as_u64().unwrap_or(1),
+                position,
+            );
         }
         "check" => ("check", String::new()),
         "uncheck" => ("uncheck", String::new()),
@@ -401,14 +448,14 @@ fn remote_step(data: &Value) -> Option<Step> {
         "select" if data["options"].as_array()?.iter().all(Value::is_string) => {
             ("selectOption", data["options"].to_string())
         }
-        "press" => {
-            let mut keys = modifiers;
-            keys.push(data["key"].as_str()?);
-            ("press", json!(keys.join("+")).to_string())
-        }
+        "press" => (
+            "press",
+            json!(chord(flags, data["key"].as_str()?)).to_string(),
+        ),
         _ => return None,
     };
     Some(Step {
+        clicks: 0,
         target,
         action,
         argument,

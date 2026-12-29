@@ -1447,6 +1447,8 @@ Harness 的浏览器在浮窗里管理。用 `/tasks` 选择「审阅」，或�
 
 在需要演示的标签上执行 `recording-start`，操作页面后用 `recording-read` 检查步骤。用 `recording-stop` 获取页面函数，或指定一个新文件保存。录制会忽略网页合成的点击，浏览器接收的自动化输入也会被录入。脚本中的 `page.recording.start()`、`read()`、`stop()` 也使用这一机制，脚本启动的录制只允许本次运行读取或停止，退出时自动释放。命令行启动的录制可以跨命令使用，脚本中的操作会被录入，但脚本不能结束这次录制。
 
+画布点击会保存相对于画布的 CSS 像素位置，其他控件在回放时重新定位。点击会保留鼠标键、修饰键和连击次数。录制普通文本编辑时按输入结果合并，非编辑区域的快捷键和单键操作记录为 `press`。
+
 连接远程 Playwright 服务端后，同一上下文中的多个标签可以分别开始和结束录制。最后一个标签停止时才会解除上下文订阅。回放函数由 Rust 根据结构化动作和定位器生成，忽略服务端附带的代码。对端没有明确标记为非敏感的填充值都需要在回放时传入，包括官方服务端录制的普通文本。遇到无法转换的操作时，只保留此前的步骤，并返回 `truncated: true`。
 
 在带界面的原生浏览器中，用 `ch browser show-recorder --options='{"mode":"recording"}'` 打开录制面板。默认针对当前标签所在的上下文，可用 `--isolated-context=名称` 指定其他上下文。点击面板里的关闭按钮或执行 `ch browser close-recorder` 结束。脚本用 `await context.showRecorder({mode:"recording"})` 和 `await context.closeRecorder()`。嵌入 Rust 程序时使用 `Browser::show_recorder`、`RecorderOptions` 和 `Browser::close_recorder`。启用浏览器控制的 MCP 提供 `browser_show_recorder` 与 `browser_close_recorder`。扩展连接无法创建面板所需的独立窗口。

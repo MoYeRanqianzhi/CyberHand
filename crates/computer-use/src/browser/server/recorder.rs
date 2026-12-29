@@ -14,7 +14,7 @@ use super::channel::{Channel, Object, reference};
 use crate::browser::{
     Engine, aria,
     init::Registration,
-    record::{Feed, Input, Observation, Recording},
+    record::{Feed, Input, Observation, Recording, chord, modifier_names},
 };
 use anyhow::{Context, Result, ensure};
 pub(in crate::browser) use local::Inspector;
@@ -81,9 +81,9 @@ impl Action {
         }
         let name = &self.data["name"];
         (name == "click"
-            && self.data["clickCount"] == 2
             && previous.data["name"] == "click"
-            && previous.data["clickCount"] == 1)
+            && self.data["clickCount"].as_u64()
+                == previous.data["clickCount"].as_u64().map(|n| n + 1))
             || (name == "fill"
                 && (previous.data["name"] == "fill" || previous.data["name"] == "click"))
             || (name == "select" && previous.data["name"] == "select")
@@ -194,13 +194,26 @@ impl Language {
         format!("{base}.{}({params})", self.method(method))
     }
 
-    fn click(self, button: &str, modifiers: u8, double: bool) -> String {
-        let keys = ["Alt", "Control", "Meta", "Shift"]
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, k)| (modifiers & (1 << i) != 0).then_some(k))
-            .collect::<Vec<_>>();
+    fn click(self, button: &str, input: &Input) -> String {
+        let keys = modifier_names(input.modifiers);
         let mut opts = Vec::new();
+        if let Some([x, y]) = input.position {
+            opts.push(match self {
+                Self::JavaScript => format!("position: {{ x: {x}, y: {y} }}"),
+                Self::Python(_) => format!("position={{\"x\": {x}, \"y\": {y}}}"),
+                Self::Java => format!(".setPosition({x}, {y})"),
+                Self::CSharp => format!("Position = new() {{ X = {x}, Y = {y} }}"),
+            });
+        }
+        if input.count > 2 {
+            let n = input.count;
+            opts.push(match self {
+                Self::JavaScript => format!("clickCount: {n}"),
+                Self::Python(_) => format!("click_count={n}"),
+                Self::Java => format!(".setClickCount({n})"),
+                Self::CSharp => format!("ClickCount = {n}"),
+            });
+        }
         if button != "left" {
             opts.push(match self {
                 Self::JavaScript => format!("button: {}", self.quote(button)),
@@ -234,7 +247,11 @@ impl Language {
             Self::Python(_) => opts.join(", "),
             Self::Java => format!(
                 "new Locator.{}Options(){}",
-                if double { "Dblclick" } else { "Click" },
+                if input.count == 2 {
+                    "Dblclick"
+                } else {
+                    "Click"
+                },
                 opts.concat()
             ),
             Self::CSharp => format!("new() {{ {} }}", opts.join(", ")),
@@ -388,17 +405,24 @@ impl Listener {
             data["ariaSnapshot"] = json!(aria::render(&input.node));
         }
         let (kind, method, args) = match input.action.as_str() {
-            "click" | "dblclick" => {
+            "click" if (1..=64).contains(&input.count) => {
                 let button = match value.as_str()? {
                     b @ ("left" | "right" | "middle") => b,
                     _ => return None,
                 };
                 data["button"] = json!(button);
-                data["clickCount"] = json!(if input.action == "dblclick" { 2 } else { 1 });
+                data["clickCount"] = json!(input.count);
+                if let Some([x, y]) = input.position {
+                    data["position"] = json!({"x":x,"y":y});
+                }
                 (
                     "click",
-                    input.action.as_str(),
-                    lang.click(button, input.modifiers, input.action == "dblclick"),
+                    if input.count == 2 {
+                        "dblclick"
+                    } else {
+                        "click"
+                    },
+                    lang.click(button, &input),
                 )
             }
             "fill" => {
@@ -420,20 +444,8 @@ impl Listener {
             "check" | "uncheck" => (input.action.as_str(), input.action.as_str(), String::new()),
             "press" => {
                 let key = value.as_str()?;
-                let mut modifiers = 0;
-                let mut parts = key.rsplit('+');
-                data["key"] = json!(parts.next()?);
-                for part in parts {
-                    modifiers |= match part {
-                        "Alt" => 1,
-                        "Control" => 2,
-                        "Meta" => 4,
-                        "Shift" => 8,
-                        _ => return None,
-                    }
-                }
-                data["modifiers"] = json!(modifiers);
-                ("press", "press", lang.quote(key))
+                data["key"] = json!(key);
+                ("press", "press", lang.quote(&chord(input.modifiers, key)))
             }
             "select" => {
                 data["options"] = value.clone();

@@ -71,7 +71,13 @@
     }
     function emit(el,action,value,event){
         const target=locate(el)
-        if(!semantics){report(JSON.stringify({target,action,value}));return}
+        const modifiers=event?(event.altKey?1:0)|(event.ctrlKey?2:0)|(event.metaKey?4:0)|(event.shiftKey?8:0):0
+        // Most targets use a fresh action point on replay. On a canvas the
+        // pixel is the target, so preserve the padding-relative CSS offset.
+        const position=action==="click" && el.localName==="canvas"?[Math.round(event.offsetX),Math.round(event.offsetY)]:undefined
+        const count=action==="click"?Math.min(event.detail,64):undefined
+        const data={target,action,value,modifiers,position,count}
+        if(!semantics){report(JSON.stringify(data));return}
         ref(document.body||document.documentElement)
         const node={role:semantics.role(el),ref:ref(el)}
         if(el.type==="password")node.role="textbox"
@@ -82,8 +88,7 @@
         if(el.getRootNode().activeElement===el)node.active=true
         if(el.checked)node.checked=true
         if(action==="fill" && value)node.text=value
-        const modifiers=event?(event.altKey?1:0)|(event.ctrlKey?2:0)|(event.metaKey?4:0)|(event.shiftKey?8:0):0
-        report(JSON.stringify({target,action,value,node,modifiers}))
+        report(JSON.stringify({...data,node}))
     }
     // A new visible control between two trusted actions can become a
     // replay assertion. Only take the bounded snapshots when requested.
@@ -144,7 +149,7 @@
         if(!e.isTrusted)return
         const source=e.composedPath().find(n=>n instanceof Element)
         if(!source)return
-        const el=source.closest("button,a[href],input,select,textarea,[role=button],[contenteditable=true]")||source
+        const el=source.closest("button,a[href],input,select,textarea,canvas,[role=button],[role=checkbox],[role=radio],[role=switch],[contenteditable=true]")||source
         if(inspect){
             // Inspecting must not activate a link, edit the selection
             // or emit input values. Keep picking across page changes.
@@ -184,18 +189,24 @@
             // Native select controls report the final option through
             // change. Replaying the arrows as well can skip an option.
             if(el.localName==="select" && e.key!=="Tab")return
-            if(["Enter","Tab","Escape","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","PageUp","PageDown","Home","End"].includes(e.key)){
-                const keys=[]
-                if(e.ctrlKey)keys.push("Control")
-                if(e.metaKey)keys.push("Meta")
-                if(e.altKey)keys.push("Alt")
-                if(e.shiftKey)keys.push("Shift")
-                emit(el,"press",[...keys,e.key].join("+"))
+            if(e.isComposing || e.key==="Process" || e.getModifierState?.("AltGraph"))return
+            const editing=el.isContentEditable || el.localName==="input" || el.localName==="textarea"
+            if(e.key==="Enter" && (el.isContentEditable || el.localName==="textarea"))return
+            const printable=e.key.length===1
+            if(printable){
+                // Editing, IME and paste are recorded by the resulting
+                // input event. Never export keystrokes typed into secrets.
+                if(sensitive(el) || editing && !(e.altKey || e.ctrlKey || e.metaKey))return
+                if((e.ctrlKey || e.metaKey) && e.key.toLowerCase()==="v")return
+            }else{
+                if(e.key==="Insert" && e.shiftKey || editing && ["Backspace","Delete"].includes(e.key))return
+                if(!/^(Enter|Tab|Escape|Arrow(Up|Down|Left|Right)|PageUp|PageDown|Home|End|Backspace|Delete|Insert|F([1-9]|1[0-9]|2[0-4]))$/.test(e.key))return
             }
+            emit(el,"press",e.key===" "?"Space":e.key,e)
         }else if(e.type==="click" || e.type==="auxclick"){
             if(!e.detail || el.localName==="select" || el.type==="file")return
             if(el.type==="checkbox"||el.type==="radio")emit(el,el.checked?"check":"uncheck")
-            else emit(el,e.detail===2?"dblclick":"click",e.button===1?"middle":e.button===2?"right":"left",e)
+            else emit(el,"click",e.button===1?"middle":e.button===2?"right":"left",e)
         }else if(e.type==="input"||e.type==="change"){
             // A field edited before recording began can still emit a
             // trusted change on blur. Only input identifies a new edit.
