@@ -3082,6 +3082,18 @@ enum Operation {
 /// Run Harness on the main thread. Handle aliases and skills before
 /// connecting to the display or touching a running instance.
 pub fn run() -> Result<()> {
+    // Both standalone and bundled entry points call this function. A
+    // bin-specific linker flag in the Harness crate would leave the
+    // bundle without its microphone purpose string and TCC could abort
+    // it on first use. Retain the exact bytes through full LTO here.
+    #[cfg(target_os = "macos")]
+    {
+        const PLIST: &[u8] = include_bytes!("macos/Info.plist");
+        #[used]
+        #[unsafe(link_section = "__TEXT,__info_plist")]
+        static INFO: [u8; PLIST.len()] = *include_bytes!("macos/Info.plist");
+        std::hint::black_box(&INFO);
+    }
     let Args {
         background,
         command,

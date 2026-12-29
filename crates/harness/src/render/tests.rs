@@ -70,7 +70,7 @@ fn embedded_stages_match_an_optimized_wgsl_draw() -> Result<()> {
     let module = gpu
         .device
         .create_shader_module(include_wgsl!("../glass.wgsl"));
-    gpu.pipeline = Graphics::pipeline(&gpu.device, format, (module.clone(), module));
+    gpu.pipeline = Graphics::pipeline(&gpu.device, format, (module.clone(), module), "fragment");
     let reference = render(gpu)?;
     assert!(
         reference
@@ -159,6 +159,19 @@ fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
         let mask = at(0, h);
         let original = target.draw(&renderer, &frame)?.to_vec();
         assert!(original[mask..].iter().any(|&a| a > 190));
+        #[cfg(target_os = "macos")]
+        {
+            // Metal uses a full-window mask. Compare its physical origin
+            // with the existing compact strip, including Retina scaling.
+            let mut plane = offscreen::Offscreen::new(&gpu.device, w, h, format);
+            frame.blend = DesktopBlend::AppKitInk;
+            let coverage = plane.draw(&renderer, &frame)?;
+            let top = text_origin(h, scale, line.height)[1] as u32;
+            assert!(coverage[..at(0, top)].iter().all(|&v| v == 0));
+            assert!(coverage[at(0, top)..at(0, top + line.height)] == original[mask..]);
+            assert!(coverage[at(0, top + line.height)..].iter().all(|&v| v == 0));
+            frame.blend = DesktopBlend::Live;
+        }
 
         // A white strip with two vertical edges at equal offsets lets us
         // measure magnification from pixels independently of the shader.

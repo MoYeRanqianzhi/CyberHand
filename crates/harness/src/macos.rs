@@ -9,13 +9,15 @@ use winit::{
 
 unsafe extern "C" {
     fn ch_material_attach(view: *mut c_void, snip: bool) -> *mut c_void;
+    fn ch_material_ink(view: *mut c_void, editor: bool, sheet: bool) -> *mut c_void;
     fn ch_material_region(
         view: *mut c_void,
         bands: *const [i32; 4],
         count: usize,
         lenses: *const [f32; 5],
         n: usize,
-        clear: bool,
+        editor: bool,
+        sheet: bool,
     ) -> bool;
     fn ch_dark_material() -> bool;
     fn ch_visible_area(display: u32, insets: *mut i32) -> bool;
@@ -45,7 +47,36 @@ pub fn surface(
     })
 }
 
-pub fn shape(window: &Window, bands: &[[i32; 4]], lenses: &[[f32; 5]], clear: bool) -> Result<()> {
+/// Only Tahoe's clear material has the second live contrast plane. On
+/// earlier systems the standard vibrancy material supplies a predictable
+/// light or dark backing for the existing inline ink shader.
+pub fn ink_surface(
+    instance: &wgpu::Instance,
+    window: &Window,
+    editor: bool,
+    sheet: bool,
+) -> Result<Option<wgpu::Surface<'static>>> {
+    // SAFETY: Same lifetime as the foreground plane. AppKit retains the
+    // mask until Canvas drops its surfaces and then the owning window.
+    let Some(layer) =
+        std::ptr::NonNull::new(unsafe { ch_material_ink(view(window)?, editor, sheet) })
+    else {
+        return Ok(None);
+    };
+    Ok(Some(unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
+            layer.as_ptr(),
+        ))?
+    }))
+}
+
+pub fn shape(
+    window: &Window,
+    bands: &[[i32; 4]],
+    lenses: &[[f32; 5]],
+    editor: bool,
+    sheet: bool,
+) -> Result<()> {
     // SAFETY: AppKit copies the bands and consumes the geometry before return.
     ensure!(
         unsafe {
@@ -55,7 +86,8 @@ pub fn shape(window: &Window, bands: &[[i32; 4]], lenses: &[[f32; 5]], clear: bo
                 bands.len(),
                 lenses.as_ptr(),
                 lenses.len(),
-                clear,
+                editor,
+                sheet,
             )
         },
         "cannot align the glass material with its input region"

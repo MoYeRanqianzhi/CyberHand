@@ -24,18 +24,13 @@ fn main() {
             "Carbon",
             "CoreAudio",
             "CoreGraphics",
+            "CoreImage",
             "Foundation",
             "ImageIO",
             "QuartzCore",
         ] {
             println!("cargo::rustc-link-lib=framework={framework}");
         }
-        // TCC needs a purpose string even when launching the standalone
-        // binary from a terminal rather than through Launch Services.
-        let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-        println!(
-            "cargo::rustc-link-arg-bin=cyberhand-harness=-Wl,-sectcreate,__TEXT,__info_plist,{root}/src/macos/Info.plist"
-        );
     }
     println!("cargo::rerun-if-changed=icon.rs");
     icon::main();

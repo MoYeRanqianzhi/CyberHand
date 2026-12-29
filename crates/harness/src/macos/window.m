@@ -2,13 +2,16 @@
 // Put a click-through native material and a transparent Metal plane *inside*
 // that view. Replacing it breaks IME, file drops and winit's view identity.
 #import <AppKit/AppKit.h>
-#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
+#import <CoreImage/CoreImage.h>
 
 typedef struct { int32_t left, top, right, bottom; } CHBand;
 typedef struct { float x, y, width, height, radius; } CHLens;
 
 @interface CHSurface : NSView
 @property(nonatomic,strong) NSView *plane;
+@property(nonatomic,strong) NSView *ink;
+@property(nonatomic,strong) CAMetalLayer *coverage;
 @property(nonatomic,strong) NSMutableArray<NSView *> *materials;
 @property(nonatomic,strong) NSData *bands;
 @property(nonatomic,strong) id local;
@@ -22,6 +25,18 @@ typedef struct { float x, y, width, height, radius; } CHLens;
 - (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)isFlipped { return YES; }
+- (void)layout {
+    [super layout];
+    // A mask is not a subview. Its model layer needs the same logical
+    // extent as the glass when a sheet resizes or the bar changes mode.
+    if (self.coverage) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.coverage.frame = self.ink.bounds;
+        self.coverage.contentsScale = self.window.backingScaleFactor;
+        [CATransaction commit];
+    }
+}
 - (void)refresh {
     NSWindow *window = self.window;
     if (!self.bands || !window || self.passive || !window.visible) return;
@@ -76,7 +91,13 @@ typedef struct { float x, y, width, height, radius; } CHLens;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(changed:) name:name object:self.window];
     }
 }
-- (void)changed:(NSNotification *)note { [self refresh]; }
+- (void)changed:(NSNotification *)note {
+    [self refresh];
+    if ([note.name isEqualToString:NSWindowDidChangeOcclusionStateNotification] &&
+        (self.window.occlusionState & NSWindowOcclusionStateVisible)) {
+        [self.superview setNeedsDisplay:YES];
+    }
+}
 - (void)dealloc {
     if (_local) [NSEvent removeMonitor:_local];
     if (_global) [NSEvent removeMonitor:_global];
@@ -135,20 +156,99 @@ void *ch_material_attach(void *ptr, bool snip) {
 - (void)setCornerRadius:(CGFloat)corner;
 @end
 
-static NSView *material(NSRect frame, CGFloat corner, bool editor) {
+static NSView *clearGlass(NSRect frame, CGFloat corner) {
+    // Honor the user's system preference on the next window creation.
+    // Standard vibrancy lets AppKit choose an accessible opaque material.
+    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency) return nil;
     Class glassClass = NSClassFromString(@"NSGlassEffectView");
-    if (glassClass && [glassClass instancesRespondToSelector:@selector(setStyle:)] &&
-        [glassClass instancesRespondToSelector:@selector(setCornerRadius:)]) {
-        NSView<CHGlassView> *glass = [[glassClass alloc] initWithFrame:frame];
-        [glass setCornerRadius:corner];
-        // Regular glass washes the colors out of large settings sheets.
-        // Clear keeps the desktop visible under the moving lens. Only
-        // the compositor sees those pixels. Metal draws the foreground.
-        // Public NSGlassEffectViewStyleClear raw value. Older SDKs lack
-        // this declaration even when the resulting build runs on Tahoe.
-        const NSInteger clearStyle = 1;
-        [glass setStyle:clearStyle];
-        return glass;
+    if (!glassClass || ![glassClass instancesRespondToSelector:@selector(setStyle:)] ||
+        ![glassClass instancesRespondToSelector:@selector(setCornerRadius:)]) return nil;
+    NSView<CHGlassView> *glass = [[glassClass alloc] initWithFrame:frame];
+    [glass setCornerRadius:corner];
+    // Public NSGlassEffectViewStyleClear raw value. Older SDKs lack
+    // this declaration even when the resulting build runs on Tahoe.
+    [glass setStyle:1];
+    glass.wantsLayer = YES;
+    return glass;
+}
+
+static CIFilter *soften(CGFloat radius) {
+    CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];
+    [blur setValue:@(radius) forKey:kCIInputRadiusKey];
+    return blur;
+}
+
+// On compact windows Tahoe can lift a dark background toward gray even
+// in Clear style. Restore a little local contrast without imposing a
+// light or dark appearance. Large sheets already preserve the full range.
+static NSArray<CIFilter *> *optics(CGFloat radius, bool compact) {
+    CIFilter *blur = soften(radius);
+    if (!blur) return @[];
+    if (!compact) return @[blur];
+    CIFilter *contrast = [CIFilter filterWithName:@"CIColorControls"];
+    if (!contrast) return @[blur];
+    [contrast setValue:@1.09 forKey:@"inputContrast"];
+    [contrast setValue:@1.07 forKey:@"inputSaturation"];
+    [contrast setValue:@(-0.016) forKey:@"inputBrightness"];
+    return @[blur, contrast];
+}
+
+// Keep text sharp on both halves of a light/dark split without asking
+// for Screen Recording. A second glass view sees the same live desktop.
+// Filter that *view*, then clip it to the antialiased Metal glyphs. A
+// backgroundFilter on the mask layer would invert the entire window.
+void *ch_material_ink(void *ptr, bool editor, bool sheet) {
+    @autoreleasepool {
+        CHSurface *host = surface((__bridge NSView *)ptr);
+        if (!host || !NSThread.isMainThread) return NULL;
+        if (host.coverage) return (__bridge void *)host.coverage;
+        NSView *ink = clearGlass(host.bounds, 0);
+        CIFilter *tone = [CIFilter filterWithName:@"CIColorMatrix"];
+        if (!ink || !tone) return NULL;
+        NSArray *source = optics(editor ? 4.0 : 6.0, !sheet);
+        // Match the DirectComposition crossover. A stroke can intentionally
+        // switch color midway over two adjacent windows. Blur only the
+        // source light, never the glyph coverage or the foreground icons.
+        const CGFloat gain = 255.0, bias = 0.5 + gain * 0.47;
+        CIVector *gray = [CIVector vectorWithX:-0.2126*gain Y:-0.7152*gain Z:-0.0722*gain W:0];
+        [tone setValue:gray forKey:@"inputRVector"];
+        [tone setValue:gray forKey:@"inputGVector"];
+        [tone setValue:gray forKey:@"inputBVector"];
+        [tone setValue:[CIVector vectorWithX:bias Y:bias Z:bias W:0] forKey:@"inputBiasVector"];
+        CAMetalLayer *coverage = [CAMetalLayer layer];
+        coverage.opaque = NO;
+        coverage.contentsScale = host.window.backingScaleFactor;
+        coverage.frame = ink.bounds;
+        ink.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [host addSubview:ink positioned:NSWindowAbove relativeTo:host.plane];
+        ink.layer.filters = [source arrayByAddingObject:tone];
+        ink.layer.mask = coverage;
+        host.ink = ink;
+        host.coverage = coverage;
+        return (__bridge void *)coverage;
+    }
+}
+
+static NSView *material(NSRect frame, CGFloat corner, bool editor, bool sheet) {
+    NSView *glass = clearGlass(frame, corner);
+    if (glass) {
+        // Clear glass transmits the desktop colors, but on an active
+        // window it can also transmit every line of a terminal. Give
+        // dense popups a little more blur than the compact input bar.
+        // The outer clip contains the filter's expanding sample footprint.
+        NSView *clip = [[NSView alloc] initWithFrame:frame];
+        clip.wantsLayer = YES;
+        clip.layer.cornerRadius = corner;
+        clip.layer.masksToBounds = YES;
+        glass.frame = clip.bounds;
+        glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [clip addSubview:glass];
+        // Only attenuate the material. Changing window.alphaValue would
+        // also wash out text and icons. Allow a little direct light in the
+        // editor, keeping dense menus closer to the defocused glass.
+        glass.alphaValue = editor ? 0.79 : (sheet ? 1.0 : 0.91);
+        glass.layer.filters = optics(editor ? 2.3 : 4.5, !sheet);
+        return clip;
     }
     // Sonoma and Sequoia still have behind-window vibrancy. Use a real
     // composited blur, not a captured desktop that can go stale or prompt.
@@ -163,7 +263,7 @@ static NSView *material(NSRect frame, CGFloat corner, bool editor) {
 }
 
 bool ch_material_region(void *ptr, const CHBand *bands, size_t count,
-                         const CHLens *lenses, size_t n, bool clear) {
+                         const CHLens *lenses, size_t n, bool editor, bool sheet) {
     @autoreleasepool {
         CHSurface *host = surface((__bridge NSView *)ptr);
         if (!host || n>4) return false;
@@ -178,16 +278,15 @@ bool ch_material_region(void *ptr, const CHBand *bands, size_t count,
             CHLens rect = lenses[i];
             NSRect frame = NSMakeRect(rect.x,rect.y,rect.width,rect.height);
             if (i>=host.materials.count) {
-                NSView *lens = material(frame,rect.radius,clear);
+                NSView *lens = material(frame,rect.radius,editor,sheet);
                 [host addSubview:lens positioned:NSWindowBelow relativeTo:host.plane];
                 [host.materials addObject:lens];
             } else {
                 NSView *lens = host.materials[i];
                 lens.frame = frame;
-                if ([lens isKindOfClass:NSVisualEffectView.class]) {
-                    lens.layer.cornerRadius = rect.radius;
-                } else {
-                    [(id<CHGlassView>)lens setCornerRadius:rect.radius];
+                lens.layer.cornerRadius = rect.radius;
+                if (![lens isKindOfClass:NSVisualEffectView.class]) {
+                    [(id<CHGlassView>)lens.subviews.firstObject setCornerRadius:rect.radius];
                 }
             }
         }
@@ -270,6 +369,15 @@ void ch_order(void *ptr) {
         // editor, but never replace its text responder or cancel the IME.
         NSWindow *window = ((__bridge NSView *)ptr).window;
         [window orderFrontRegardless];
+        [window.contentView layoutSubtreeIfNeeded];
         [surface(window.contentView) refresh];
+        // Ordering a new popup can replace its pre-map Metal drawable.
+        // The first winit redraw may run inside that same transaction.
+        // Invalidate the owning view after the transaction commits so a
+        // static menu never waits for the next pointer or arrow key.
+        __weak NSView *content = window.contentView;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (content.window.visible) [content setNeedsDisplay:YES];
+        });
     }
 }

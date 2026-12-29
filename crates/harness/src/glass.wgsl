@@ -84,8 +84,9 @@ fn popupInk(transmitted: vec3f) -> vec3f {
 // AppKit material modes 2 and 3 use real compositor glass. The theme is
 // a contrast hint only. ScreenCaptureKit is never used for decoration.
 // Mode 1 carries DirectComposition ink in a separate presentation strip.
+// Mode 4 submits the same coverage to a dedicated Metal layer mask.
 fn appKitMaterial() -> bool { return u.desktopBlend > 1.5; }
-fn separateInk() -> bool { return u.desktopBlend > .5 && !appKitMaterial(); }
+fn separateInk() -> bool { return (u.desktopBlend > .5 && !appKitMaterial()) || u.desktopBlend > 3.5; }
 
 fn behind(uv: vec2f) -> vec3f {
     if appKitMaterial() { return select(vec3f(.86), vec3f(.16), u.desktopBlend > 2.5); }
@@ -1117,6 +1118,25 @@ fn snip(p: vec2f) -> vec4f {
     return vec4f(color, 1.);
 }
 
+// Share coverage across the Windows strip and the full-size macOS mask.
+// Spoken controls paint their own pearlescent glyphs in the color pass.
+fn editorInk(pos: vec2f) -> vec4f {
+    let size = vec2f(textureDimensions(ink));
+    if (nativeVoice() && u.wave.y > u.wave.x) || any(pos < vec2f(0.)) || any(pos >= size) {
+        return vec4f(0.);
+    }
+    return vec4f(textureLoad(ink, vec2i(pos), 0).r * (.75 + .25 * u.filled));
+}
+
+@fragment
+fn appKitInk(vertexIn: Vertex) -> @location(0) vec4f {
+    let pixel = vertexIn.position.xy;
+    // details chooses the mask half before testing any of the toolbar
+    // geometry. Do not invert photos, the waveform or the submit button.
+    if u.info.x != 0. { return details(pixel + vec2f(0., u.pixels.y)); }
+    return editorInk(pixel - u.textOrigin);
+}
+
 @fragment
 fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     // Fragment coordinates start at the surface origin even when the
@@ -1135,11 +1155,7 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     if frag.y >= u.pixels.y {
         // The compositor uses this strip as a mask over its live contrast
         // brush. Keep it in the same swap chain as the animated glass.
-        let pos = frag.xy - vec2f(origin.x, u.pixels.y);
-        if spoken || pos.x < 0. || pos.x >= maskSize.x { return vec4f(0.); }
-        let inkStrength = (.75 + .25 * u.filled);
-        let a = textureLoad(ink, vec2i(pos), 0).r * inkStrength;
-        return vec4f(a);
+        return editorInk(frag.xy - vec2f(origin.x, u.pixels.y));
     }
     let size = u.pixels / u.scale;
     let p = (frag.xy - vec2f(u.pixels.x * .5, u.centerY)) / u.scale;

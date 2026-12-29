@@ -46,7 +46,7 @@ impl InputRegion {
                 .chain(header.into_iter().flatten())
                 .map(|g| g.lens(frame.scale))
                 .collect::<Vec<_>>();
-            crate::macos::shape(&self.window, bands, &lenses, !frame.popup())
+            crate::macos::shape(&self.window, bands, &lenses, !frame.popup(), frame.sheet())
         }
         #[cfg(windows)]
         {
