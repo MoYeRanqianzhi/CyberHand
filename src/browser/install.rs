@@ -98,7 +98,7 @@ pub(super) fn dependencies(names: Vec<String>, dry: bool) -> Result<Value> {
     let selected = packages(&json!({"browsers":names}))?;
     #[cfg(target_os = "linux")]
     let deps = system_packages(&selected, if dry { Apt::Check } else { Apt::Install })?;
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     let deps: Vec<String> = vec![];
     Ok(json!({"status":"ok","result":{"browsers":selected,"dryRun":dry,"systemPackages":deps}}))
 }
@@ -297,7 +297,7 @@ fn system_packages(packages: &[Package], mode: Apt) -> Result<Vec<String>> {
 // Keep the package revision explicit so previews are stable and offline.
 fn url(package: Package) -> Result<String> {
     let cdn = "https://cdn.playwright.dev/builds";
-    let arm = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+    let arm = cfg!(all(unix, target_arch = "aarch64"));
     ensure!(
         cfg!(any(target_arch = "x86_64", target_arch = "aarch64")),
         "supply a browser archive for this architecture"
@@ -305,6 +305,8 @@ fn url(package: Package) -> Result<String> {
     if matches!(package, Package::Chromium | Package::ChromiumHeadlessShell) {
         let platform = if cfg!(windows) {
             "win64"
+        } else if cfg!(target_os = "macos") {
+            if arm { "mac-arm64" } else { "mac-x64" }
         } else if arm {
             "linux-arm64"
         } else {
@@ -323,6 +325,14 @@ fn url(package: Package) -> Result<String> {
     let platform = "win64";
     #[cfg(target_os = "linux")]
     let platform = format!("{}{}", distribution()?, if arm { "-arm64" } else { "" });
+    #[cfg(target_os = "macos")]
+    let platform = if package == Package::Firefox {
+        if arm { "mac-arm64" } else { "mac" }
+    } else if arm {
+        "mac-26-arm64"
+    } else {
+        "mac-26"
+    };
     let revision = if package == Package::Firefox {
         1589
     } else {
@@ -708,7 +718,7 @@ pub(crate) async fn browsers(home: &Path, p: &Value) -> Result<Value> {
     } else {
         Vec::new()
     };
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     let deps: Vec<String> = Vec::new();
     let mut rows = Vec::new();
     for package in packages {

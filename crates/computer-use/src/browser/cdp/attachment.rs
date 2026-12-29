@@ -145,6 +145,20 @@ fn default_data(engine: Engine) -> Result<PathBuf> {
             _ => "Chromium/User Data",
         })
     };
+    #[cfg(target_os = "macos")]
+    let path = dirs::data_dir()
+        .context("no Application Support directory")?
+        .join(match engine {
+            Engine::Chrome => "Google/Chrome",
+            Engine::Msedge => "Microsoft Edge",
+            Engine::ChromeBeta => "Google/Chrome Beta",
+            Engine::ChromeDev => "Google/Chrome Dev",
+            Engine::ChromeCanary => "Google/Chrome Canary",
+            Engine::MsedgeBeta => "Microsoft Edge Beta",
+            Engine::MsedgeDev => "Microsoft Edge Dev",
+            Engine::MsedgeCanary => "Microsoft Edge Canary",
+            _ => "Chromium",
+        });
     #[cfg(target_os = "linux")]
     let path = {
         let setting = |key: &str| {

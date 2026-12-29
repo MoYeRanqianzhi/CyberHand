@@ -97,7 +97,7 @@ pub(super) enum Socket {
     },
     #[cfg(windows)]
     Local(crate::ipc::LocalListener),
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     Local(tokio::net::UnixListener, tempfile::TempDir),
 }
 
@@ -105,7 +105,7 @@ enum Incoming {
     Web(TcpStream, String, String, std::sync::Arc<[String]>),
     #[cfg(windows)]
     Local(tokio::net::windows::named_pipe::NamedPipeServer),
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     Local(tokio::net::UnixStream),
 }
 
@@ -145,7 +145,7 @@ impl Socket {
                 let address = listener.pipe_address().to_owned();
                 return Ok((Self::Local(listener), address));
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             {
                 // A filesystem socket also works with Node versions
                 // that do not support Linux abstract socket names.
@@ -153,7 +153,14 @@ impl Socket {
                 let dir = tempfile::Builder::new()
                     .prefix("ch-browser-")
                     .permissions(std::fs::Permissions::from_mode(0o700))
-                    .tempdir()?;
+                    // Darwin limits socket paths to 103 bytes, shorter
+                    // than some per-user TMPDIR values. Keep the random
+                    // private directory short enough for a Node client too.
+                    .tempdir_in(if cfg!(target_os = "macos") {
+                        std::path::PathBuf::from("/tmp")
+                    } else {
+                        std::env::temp_dir()
+                    })?;
                 let path = dir.path().join("browser.sock");
                 let socket = tokio::net::UnixListener::bind(&path)?;
                 let address = path
@@ -232,7 +239,7 @@ impl Socket {
             }
             #[cfg(windows)]
             Self::Local(listener) => Ok(Incoming::Local(listener.accept_pipe().await?)),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Self::Local(listener, _directory) => loop {
                 let (socket, _) = listener.accept().await?;
                 if socket

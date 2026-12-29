@@ -30,6 +30,9 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `shortcut [NAME] [CHORD...]` | Read bindings or set a sequence. Use a field name from [settings](settings.md), for example `shortcut wake alt+x alt+x --interval-ms 400`. Use `off` to disable or `default` to reset |
 | `glass-cursor on`, `glass-cursor off` | Switch the Harness coordinate cursor |
 | `glass-annotations on`, `glass-annotations off` | Switch glass highlights on ink. Add `--temporary` for this run |
+| `traffic-lights on`, `traffic-lights off` | Use tinted glass window controls at the top left or the original controls on the right |
+| `uniform-text on`, `uniform-text off` | Use one text color for the system theme or restore local contrast |
+| `frosted-glass on`, `frosted-glass off` | Soften background detail or restore clear glass |
 | `annotate overview`, `annotate [--session UUID] [--display ID] OPERATION` | Inspect or edit the running app's [screen annotations](#screen-annotations) |
 | `smooth-pointer on`, `smooth-pointer off` | Choose eased or instant pointer travel for new tasks. Use `--temporary` for this session |
 | `keep-open-after-send on`, `keep-open-after-send off` | Keep the editor visible after sending or restore automatic hiding |
@@ -40,7 +43,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `continue`, `retry` | Resume a stopped request |
 | `context`, `usage`, `compact [focus]` | Inspect token usage or request a checkpoint |
 
-Model, effort, mic, shortcut, glass cursor, glass annotation, continuous input and voice wake changes save by default. Add `--temporary` to apply only until reload or exit. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
+Model, effort, mic, shortcut, appearance, continuous input and voice wake changes save by default. Add `--temporary` to apply only until reload or exit. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
 
 Only submit a parked draft or answer a user question when the person has explicitly asked you to do so. Use the ID returned by `question`. If it goes stale, discard the reply. A prompt starting with `/` is sent literally. Use explicit attachment flags for files, relative to your working directory.
 
@@ -64,7 +67,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 | `/messages` | View the latest card or speech. Left and Right step through messages. Space plays or stops recorded speech. Esc opens the timeline |
 | `/timeline` | Use Up and Down to select a message and Enter to view it. Tab switches between the pin and all local conversations |
 | `/move` | Move with arrows, Shift for precision, Tab for another display, Home for default placement. Enter accepts and Esc restores the original position |
-| `/quote`, `/selected` | Insert editable quoted text or attach files from the application active before wake. Text uses UI Automation or X11 PRIMARY with an AT-SPI fallback. Neither action sends the draft or changes the clipboard |
+| `/quote`, `/selected` | Insert editable quoted text or attach files from the application active before wake. Text uses UI Automation, macOS Accessibility or X11 PRIMARY with an AT-SPI fallback. Neither action sends the draft or changes the clipboard |
 | `/snip` | Freeze the display under the pointer and drag to attach a region as an in-memory PNG. For keyboard selection, move with arrows, mark each corner with Enter, switch displays with Tab or cancel with Esc. Shift moves 10 pixels and Ctrl moves 100 |
 | `/context`, `/usage`, `/compact [focus]` | View context, usage and cache hits or request compaction. Between turns, use `/stop` to cancel a running summary |
 | `/reload` | Reload files and clear temporary overrides |
@@ -76,13 +79,13 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 
 ## Run a task
 
-On Windows and X11, Alt+X opens the editor and can submit a visible draft even after focus moves elsewhere. Alt+Z restores only the editor without starting a recording or sending. Enter or the arrow sends a draft. During a task, send more content to steer it.
+On Windows, macOS and X11, Alt+X opens the editor and can submit a visible draft even after focus moves elsewhere. Alt+Z restores only the editor without starting a recording or sending. Enter or the arrow sends a draft. During a task, send more content to steer it.
 
 Open cards stay together until dismissed, the pin changes or Harness exits. Click the square markers above a card or focus it with `/shows` and press Left or Right. Use Alt+Left or Alt+Right when editing an answer. Closed cards remain available through `/messages`.
 
 Alt+H hides all windows and pauses manual recording. During a full-duplex call it ends the call. The minus button hides just the cards. Press Alt+H again to restore hidden cards, including notices that arrived while hidden. Alt+D closes the current card. On a question it warns first. Press it again within three seconds to skip. Editing or hiding the question clears the warning. Press Alt+Shift+D or click **Close all** to the right of the page markers to dismiss all notices and keep the pending question and reply.
 
-With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. On Windows and X11, two Esc taps within 400 ms stop the task group by default. On Wayland use `/stop` or end desktop sharing. Use `/force-stop` to also cancel the closing model request and pause voice wake. Windows and X11 bind this to Ctrl+Alt+X. Once stopped, click the triangle or use `/continue` or `/retry`. Switch models, conversations or reload when idle or stopped.
+With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. On Windows, macOS and X11, two Esc taps within 400 ms stop the task group by default. On Wayland use `/stop` or end desktop sharing. Use `/force-stop` to also cancel the closing model request and pause voice wake. Windows, macOS and X11 bind this to Ctrl+Alt+X. Once stopped, click the triangle or use `/continue` or `/retry`. Switch models, conversations or reload when idle or stopped.
 
 ## Browser controllers
 
@@ -122,11 +125,13 @@ Use `w.tools` for foreground calls that should stop with this group. Outer `tool
 
 Tab and Shift+Tab cycle and preview attachments when no menu is open. Use Alt+Left or Alt+Right to reorder the selection. Ctrl+C and Ctrl+X copy or cut plain text selections. Page Up and Page Down scroll a result. Press Ctrl+Shift+C repeatedly to copy successive file paths.
 
-Use Up and Down in an empty editor to reuse text from this conversation. Type `@` to pick files or paste with Ctrl+V. Wayland accepts UTF-8 text, PNG and local file URI lists. On Windows and X11 you can also drop files or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
+Use Up and Down in an empty editor to reuse text from this conversation. Type `@` to pick files or paste with Ctrl+V. Wayland accepts UTF-8 text, PNG and local file URI lists. On Windows, macOS and X11 you can also drop files or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.
 
 Press Left in an empty editor to see the latest model message. Use the arrows above the card to browse. Click the vertical timeline icon between them or press Esc to open the timeline. Recorded speech also has a **Play** button beside **Quote**.
 
 Click **Quote** above a past message or use the same `attach` shortcut while a card or timeline row has focus. A quote behaves like one file in the draft, including while recording. On submission a card contributes its text, table, choices and file names, plus one image part for any saved preview. Attach the actual files separately if needed. A speech quote contributes only its script.
+
+On macOS, Option+Shift+X reads local file URLs exposed through Accessibility by Finder or another file view. When the view does not expose them, drag files or paste with Command+V. Use Option for Alt in global shortcuts.
 
 On X11, direct file selection requires the active view to offer local file URIs through PRIMARY. For Thunar and PCManFM, use a file manager action with `cyberhand-harness attach --focus -- %F` or copy and paste explicitly. Pass each file as a separate argument.
 

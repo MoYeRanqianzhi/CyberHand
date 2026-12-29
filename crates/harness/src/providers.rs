@@ -49,18 +49,29 @@ impl App {
     }
 
     pub(super) fn open_providers(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        if let Some(editor) = &mut self.providers {
-            editor.show();
-            return Ok(());
+        self.refresh_theme(events);
+        if let Some(editor) = &mut self.providers
+            && editor.visible()
+        {
+            return editor.show();
         }
-        let gpu = self
-            .preview
-            .as_ref()
-            .map(|v| &v.canvas.renderer.gpu)
-            .or_else(|| self.resources.as_ref().map(|res| &res.gpu));
-        let editor = Editor::open(events, gpu, &self.controls.selected)?;
+        if self.providers.is_none() {
+            let gpu = self
+                .preview
+                .as_ref()
+                .map(|v| &v.canvas.renderer.gpu)
+                .or_else(|| self.resources.as_ref().map(|res| &res.gpu));
+            self.providers = Some(Editor::open(
+                events,
+                gpu,
+                &self.controls.selected,
+                self.controls.appearance(),
+            )?);
+        }
         // The always-on-top bar would cover the save button on a short
         // screen. Parking it preserves the draft and releases its surface.
+        // Do this before the first paint, including after Alt+H, so the
+        // X11 backdrop cannot bake the input bar into the model list.
         if self.controls.available
             && self.preview.is_some()
             && self.input().device_state() == audio::State::Off
@@ -69,8 +80,10 @@ impl App {
         {
             self.execute(events, Command::Hide)?;
         }
-        self.providers = Some(editor);
-        Ok(())
+        self.providers
+            .as_mut()
+            .context("model settings unavailable")?
+            .show()
     }
 
     pub(super) fn provider_event(
@@ -100,6 +113,9 @@ impl App {
         if let Err(e) = self.edit_provider(&mut editor, effect) {
             editor.page.notice = Some((format!("{e:#}"), true));
         }
+        // A repair can reload app.json while this editor is borrowed
+        // outside App. Pick up its settings before returning the form.
+        editor.appearance(self.controls.appearance());
         self.providers = Some(editor);
         if !self.providers_only {
             self.sync_tray();

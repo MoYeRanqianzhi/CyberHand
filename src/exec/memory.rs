@@ -374,6 +374,13 @@ impl Memory {
 fn open(path: &Path) -> Result<Connection> {
     // Precreate with the log's private permissions and reject links before
     // SQLite opens the same file. Disable URI options and database attachment.
+    // SQLite rejects symlinks even in path components above the app
+    // directory. On Darwin /var and /tmp are aliases for /private.
+    // Preserve NOFOLLOW for user-controlled links under either root.
+    #[cfg(target_os = "macos")]
+    let physical = session::macos_system_path(&std::path::absolute(path)?)?.into_owned();
+    #[cfg(target_os = "macos")]
+    let path = physical.as_path();
     let _file = session::private_file(path, false)?;
     #[cfg(windows)]
     {
@@ -921,7 +928,7 @@ mod tests {
             ok(&mut memory, json!({"type":"grep","pattern":"a.md"})).await["items"],
             json!([])
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             assert_eq!(std::fs::metadata(memory.path)?.mode() & 0o077, 0);
@@ -938,7 +945,7 @@ mod tests {
         db.execute("INSERT INTO notes VALUES('a','original')", [])?;
         drop(db);
         let before = std::fs::read(&original)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             let mut linked = Memory::new(&dir.path().join("linked.jsonl"));
             std::os::unix::fs::symlink(&original, &linked.path)?;

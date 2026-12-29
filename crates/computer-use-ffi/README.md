@@ -11,17 +11,26 @@ cargo build --manifest-path crates/computer-use-ffi/Cargo.toml --target-dir targ
 python -B crates/computer-use-ffi/bundle.py target/release target/desktop-abi1.zip
 ```
 
+- On macOS 14 or later, link `target/release/libcyberhand_computer_use.dylib` for the host architecture. The install name uses `@rpath`. A host that displays cursors or annotations needs a running AppKit main loop. Call the blocking API from a worker and keep each handle on its creating thread. System privacy permissions apply to the host.
 - Linux x86-64 hosts link `target/release/libcyberhand_computer_use.so`.
 - Windows x64 hosts load `target/release/cyberhand_computer_use.dll`. MSVC links the corresponding `.dll.lib` import library.
 
 Copy the matching library, header and license notices together. The [C example](examples/capture.c) reads a screenshot and two raw frames. Give it a writable absolute state directory. The [Python example](examples/capture.py) uses the standard library and a temporary state directory.
 
-The optional bundle command checks the ABI, exported symbols, system imports and archive integrity. Run it on a trusted local build with LLVM tools on Windows or binutils on Linux. Choose a new archive path. From the extracted directory, use `-Iinclude`, `examples/capture.c` and `-L.` on Linux or `/Iinclude`, `examples/capture.c` and the local import library on Windows. Keep the example executable next to the library. For Python, pass the library path to `examples/capture.py`.
+The optional bundle command checks the ABI, exported symbols, system imports and archive integrity. Run it on a trusted local build with Xcode Command Line Tools on macOS, LLVM tools on Windows or binutils on Linux. Choose a new archive path. From the extracted directory, use `-Iinclude`, `examples/capture.c` and `-L.` on Linux or `/Iinclude`, `examples/capture.c` and the local import library on Windows. Keep the example executable next to the library. For Python, pass the library path to `examples/capture.py`.
 
 ```sh
 cc -std=c11 -Icrates/computer-use-ffi/include crates/computer-use-ffi/examples/capture.c -Ltarget/release -lcyberhand_computer_use -Wl,-rpath,'$ORIGIN' -o target/release/capture
 target/release/capture "$HOME/.cyberhand"
 python3 crates/computer-use-ffi/examples/capture.py target/release/libcyberhand_computer_use.so
+```
+
+On macOS the host can locate a sibling dylib through its own run path.
+
+```sh
+cc -std=c11 -Icrates/computer-use-ffi/include crates/computer-use-ffi/examples/capture.c -Ltarget/release -lcyberhand_computer_use -Wl,-rpath,@executable_path -o target/release/capture
+target/release/capture "$HOME/.cyberhand"
+python3 crates/computer-use-ffi/examples/capture.py target/release/libcyberhand_computer_use.dylib
 ```
 
 ```powershell

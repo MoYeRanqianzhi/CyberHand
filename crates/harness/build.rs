@@ -5,6 +5,32 @@
 mod icon;
 
 fn main() {
+    // Cargo runs build scripts on the host even when targeting a Mac.
+    // Keep Objective-C, Core Audio and Metal entirely out of the CLI.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo::rerun-if-changed=src/macos");
+        cc::Build::new()
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .file("src/macos/window.m")
+            .file("src/macos/tray.m")
+            .file("src/macos/paste.m")
+            .file("src/macos/audio.m")
+            .compile("cyberhand_harness_apple");
+        for framework in [
+            "AppKit",
+            "AVFoundation",
+            "AudioToolbox",
+            "Carbon",
+            "CoreAudio",
+            "CoreGraphics",
+            "Foundation",
+            "ImageIO",
+            "QuartzCore",
+        ] {
+            println!("cargo::rustc-link-lib=framework={framework}");
+        }
+    }
     println!("cargo::rerun-if-changed=icon.rs");
     icon::main();
     println!("cargo::rustc-check-cfg=cfg(glass_dxbc)");

@@ -8,15 +8,15 @@ const path = require('node:path')
 const { version, bin, optionalDependencies, cyberhandSha256 } = require('./package.json')
 
 const linux = process.platform === 'linux'
+const windows = process.platform === 'win32'
+const mac = process.platform === 'darwin'
 if (linux && !process.report.getReport().header.glibcVersionRuntime) {
   throw new Error('The CyberHand Linux binaries require glibc')
 }
 const target = process.platform + '-' + process.arch + (linux ? '-gnu' : '')
 // The Windows detector and CLI use the MSVC package suffix. Harness
 // packages use the original platform name on both systems.
-const cliTarget = process.platform === 'win32' ? target + '-msvc' : target
-const probe = 'cyberhand-cpu-' + cliTarget
-if (optionalDependencies[probe] !== version) throw new Error('Unsupported CyberHand target: ' + target)
+const cliTarget = windows ? target + '-msvc' : target
 
 function matches(file, pkg) {
   // Pin bytes independently of registry metadata, including when a project
@@ -38,22 +38,31 @@ function matches(file, pkg) {
   }
 }
 
-let manifest
-try {
-  manifest = require.resolve(probe + '/package.json')
-} catch (cause) {
-  throw new Error(`Missing ${probe}@${version}. Reinstall with --include=optional.`, { cause })
+// macOS uses one native build per architecture. Keep the Intel detector
+// local to platforms that actually publish multiple instruction levels.
+function detectTier() {
+  const probe = 'cyberhand-cpu-' + cliTarget
+  if (optionalDependencies[probe] !== version) throw new Error('Unsupported CyberHand target: ' + target)
+  let manifest
+  try {
+    manifest = require.resolve(probe + '/package.json')
+  } catch (cause) {
+    throw new Error(`Missing ${probe}@${version}. Reinstall with --include=optional.`, { cause })
+  }
+  const dependency = JSON.parse(fs.readFileSync(manifest, 'utf8'))
+  const detector = path.join(path.dirname(manifest), 'bin', linux ? 'cyberhand-cpu' : 'cyberhand-cpu.exe')
+  if (dependency.name !== probe || dependency.version !== version || !matches(detector, probe)) {
+    throw new Error(`Expected the verified ${probe}@${version} CPU detector`)
+  }
+  // A nested global dependency can exceed Windows MAX_PATH even when
+  // the install prefix and public command paths fit. Node can read the
+  // file in that case but CreateProcess needs the extended-length path.
+  const tier = execFileSync(path.toNamespacedPath(detector), { encoding: 'utf8' }).trim()
+  if (!/^v[1-4]$/.test(tier)) throw new Error('Invalid CyberHand CPU level')
+  return tier
 }
-const dependency = JSON.parse(fs.readFileSync(manifest, 'utf8'))
-const detector = path.join(path.dirname(manifest), 'bin', linux ? 'cyberhand-cpu' : 'cyberhand-cpu.exe')
-if (dependency.name !== probe || dependency.version !== version || !matches(detector, probe)) {
-  throw new Error(`Expected the verified ${probe}@${version} CPU detector`)
-}
-// A nested global dependency can exceed Windows MAX_PATH even when
-// the install prefix and public command paths fit. Node can read the
-// file in that case but CreateProcess needs the extended-length path.
-const tier = execFileSync(path.toNamespacedPath(detector), { encoding: 'utf8' }).trim()
-if (!/^v[1-4]$/.test(tier)) throw new Error('Invalid CyberHand CPU level')
+
+const tier = mac ? 'v1' : detectTier()
 // Each entry declares its own public commands. Select by the long names so
 // the two aliases never cause a second download or a second executable.
 const pending = []
@@ -61,8 +70,9 @@ for (const program of ['cyberhand', 'cyberhand-harness']) {
   if (!bin[program]) continue
   const base = program === 'cyberhand' ? 'cyberhand-cli-' + cliTarget : program + '-' + target
   const native = base + (tier === 'v1' ? '' : '-' + tier)
-  const file = program + (linux ? '' : '.exe')
-  const installed = path.join(__dirname, linux ? bin[program] : 'bin/' + file)
+  if (!Object.hasOwn(cyberhandSha256, native)) throw new Error('Unsupported CyberHand target: ' + target)
+  const file = program + (windows ? '.exe' : '')
+  const installed = path.join(__dirname, windows ? 'bin/' + file : bin[program])
   if (!matches(installed, native)) pending.push({ native, file, installed })
 }
 
@@ -87,7 +97,7 @@ if (pending.length) {
     const verified = pending.map(({ native, file, installed }) => {
       const binary = path.join(stage, 'node_modules', native, 'bin', file)
       if (!matches(binary, native)) throw new Error(`SHA256 mismatch for ${native}@${version}`)
-      if (linux) fs.chmodSync(binary, 0o755)
+      if (!windows) fs.chmodSync(binary, 0o755)
       return { binary, installed }
     })
     for (const { binary, installed } of verified) fs.renameSync(binary, installed)

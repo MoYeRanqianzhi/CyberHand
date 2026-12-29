@@ -2,7 +2,7 @@
 //! presentation surface. It is discarded on edit, leave or focus change.
 use crate::{
     Preview,
-    placement::{TEXT_INSET, usable},
+    placement::TEXT_INSET,
     render::{Canvas, Frame},
 };
 use anyhow::{Context, Result};
@@ -32,6 +32,9 @@ pub struct Popup {
     pub window: Arc<Window>,
     pub canvas: Canvas,
     pub frame: Frame,
+    // The surface may retain older pixels after a timeout. For inline
+    // menus only a successful parent presentation sets this flag.
+    pub submitted: bool,
 }
 
 #[derive(Default)]
@@ -107,8 +110,8 @@ impl Preview {
             events,
             parent,
             canvas,
-            scale,
-            contents,
+            frame,
+            &contents,
             Some(center),
             info.picture.as_ref(),
         )?);
@@ -124,7 +127,7 @@ impl Popup {
             window.focus_window();
             return Ok(());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crate::focus::activate(window);
         #[cfg(target_os = "linux")]
         {
@@ -137,8 +140,80 @@ impl Popup {
         Ok(())
     }
 
+    pub fn appearance(&mut self, appearance: crate::render::Appearance) {
+        self.frame.appearance = appearance;
+        self.window.request_redraw();
+    }
+
     pub fn redraw(&mut self) -> Result<()> {
-        self.canvas.draw(&self.frame)
+        self.submitted = self.canvas.draw_frame(&self.frame)?;
+        Ok(())
+    }
+
+    /// Refresh an existing non-activating picker only. No attachment,
+    /// tray menu or question may inherit another window's input focus.
+    pub fn update_panel(
+        &mut self,
+        parent: &Window,
+        parent_frame: &Frame,
+        contents: &Contents,
+        previous_ink: &[u8],
+    ) -> Result<bool> {
+        let scale = parent_frame.scale;
+        let size = PhysicalSize::new(contents.width, contents.height);
+        let previous = self.canvas.panel_size();
+        if self.frame.scale != scale || previous.width != size.width {
+            if !crate::wayland() {
+                self.window.set_visible(false);
+            }
+            return Ok(false);
+        }
+        let mut sample = self.frame.panel_sample;
+        if size != previous {
+            if !crate::wayland() {
+                let position = Self::position(parent, &self.canvas, size, scale, None)?;
+                // AppKit refreshes its own live crop after a resize.
+                // Only a pre-map desktop sample can run out of pixels.
+                if self.frame.blend != crate::render::DesktopBlend::Live
+                    && !cfg!(target_os = "macos")
+                {
+                    // Never capture a mapped menu or stretch a sample
+                    // when changing sides near the edge of a monitor.
+                    sample = sample.and_then(|s| s.crop(position, size));
+                    if sample.is_none() {
+                        self.window.set_visible(false);
+                        return Ok(false);
+                    }
+                }
+                self.canvas.place_window(
+                    &self.window,
+                    &crate::placement::Placement {
+                        position,
+                        size,
+                        scale,
+                    },
+                )?;
+            }
+            self.canvas.resize_panel(size, scale)?;
+        }
+        // A reused picker might follow a different panel type. Only its
+        // surface properties survive. Recompute gestures and highlights
+        // from the current choices before presenting.
+        self.frame = Frame {
+            scale,
+            // A hidden picker can outlive an appearance change.
+            appearance: parent_frame.appearance,
+            info: contents.info,
+            blend: self.frame.blend,
+            matte: self.frame.matte,
+            panel_sample: sample,
+            ..Default::default()
+        };
+        self.canvas
+            .renderer
+            .update_changed(previous_ink, &contents.mask);
+        self.submitted = false;
+        Ok(true)
     }
 
     // Both surfaces use the existing device and font system. An inspector
@@ -148,14 +223,16 @@ impl Popup {
         events: &ActiveEventLoop,
         parent: &Arc<Window>,
         canvas: &Canvas,
-        scale: f32,
-        contents: Contents,
+        parent_frame: &Frame,
+        contents: &Contents,
         center: Option<f32>,
         photo: Option<&image::RgbaImage>,
     ) -> Result<Self> {
         let size = PhysicalSize::new(contents.width, contents.height);
+        let scale = parent_frame.scale;
         let mut frame = Frame {
             scale,
+            appearance: parent_frame.appearance,
             info: contents.info,
             ..Default::default()
         };
@@ -167,11 +244,25 @@ impl Popup {
                 window: parent.clone(),
                 canvas: canvas.inline(size, &contents.mask, photo),
                 frame,
+                submitted: false,
             });
         }
+        let at = Self::position(parent, canvas, size, scale, center)?;
+        let window = Self::window(events, at, size, false, center.is_some())?;
+        let canvas = canvas.detail(window.clone(), &contents.mask, photo, &mut frame)?;
+        Self::present(window, canvas, frame)
+    }
+
+    fn position(
+        parent: &Window,
+        canvas: &Canvas,
+        size: PhysicalSize<u32>,
+        scale: f32,
+        center: Option<f32>,
+    ) -> Result<PhysicalPosition<i32>> {
         let origin = parent.inner_position()?;
         let monitor = parent.current_monitor().context("no monitor for popup")?;
-        let [left, top, right, bottom] = usable(&monitor);
+        let [left, top, right, bottom] = canvas.panel_bounds(&monitor);
         // Match the editor's separate pixel rounding for the inset and
         // attachment. Only a centered popup needs the native window width.
         let anchor = match center {
@@ -182,13 +273,10 @@ impl Popup {
         let above = origin.y + (ABOVE * scale).round() as i32 - size.height as i32;
         let below = origin.y + (BELOW * scale).round() as i32;
         let y = if above < top { below } else { above };
-        let at = PhysicalPosition::new(
+        Ok(PhysicalPosition::new(
             x.clamp(left, (right - size.width as i32).max(left)),
             y.clamp(top, (bottom - size.height as i32).max(top)),
-        );
-        let window = Self::window(events, at, size, false, center.is_some())?;
-        let canvas = canvas.detail(window.clone(), &contents.mask, photo, &mut frame)?;
-        Self::present(window, canvas, frame)
+        ))
     }
 
     pub fn window(
@@ -234,6 +322,11 @@ impl Popup {
                 }])
                 .with_override_redirect(true)
         };
+        #[cfg(target_os = "macos")]
+        let attrs = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs.with_accepts_first_mouse(true).with_has_shadow(false)
+        };
         let window = Arc::new(events.create_window(attrs)?);
         #[cfg(windows)]
         if !active {
@@ -258,13 +351,14 @@ impl Popup {
     }
 
     pub fn present(window: Arc<Window>, mut canvas: Canvas, frame: Frame) -> Result<Self> {
-        canvas.draw(&frame)?;
-        window.set_visible(true);
+        let submitted = canvas.draw_frame(&frame)?;
+        crate::focus::present(&window)?;
         window.request_redraw();
         Ok(Self {
             window,
             canvas,
             frame,
+            submitted,
         })
     }
 }

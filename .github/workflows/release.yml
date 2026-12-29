@@ -112,6 +112,13 @@ jobs:
         # GLIBC_2.39 imports that print loader warnings on Debian 12.
         os: [ubuntu-22.04, windows-2025]
         cpu: [v1, v2, v3, v4]
+        # Macs select by architecture. Build each on its own native
+        # runner so the installer, empty PATH and alias checks run there.
+        include:
+          - os: macos-26
+            cpu: v1
+          - os: macos-26-intel
+            cpu: v1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -138,6 +145,9 @@ jobs:
               ext=
               rustflags='-C link-arg=-l:libstdc++.a'
               march="-march=x86-64-$CPU_LEVEL" ;;
+            aarch64-apple-darwin|x86_64-apple-darwin)
+              echo 'runnable=true' >> "$GITHUB_OUTPUT"
+              exit 0 ;;
             *) exit 1 ;;
           esac
           read -ra flags <<< "$rustflags"
@@ -207,15 +217,15 @@ jobs:
           test "$(chh --version)" = "cyberhand-harness ${TAG#v}"
       - name: Verify the optimized JPEG build
         shell: bash
-        run: python .github/scripts/package.py --check-jpeg "target/$HOST_TRIPLE/release"
+        run: ${{ runner.os == 'macOS' && 'python3' || 'python' }} .github/scripts/package.py --check-jpeg "target/$HOST_TRIPLE/release"
       - name: Verify and stage both standalone executables
         env:
           TAG: ${{ needs.version.outputs.tag }}
         shell: bash
-        run: python .github/scripts/package.py "$TAG" target/installed/bin
+        run: ${{ runner.os == 'macOS' && 'python3' || 'python' }} .github/scripts/package.py "$TAG" target/installed/bin
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-${{ runner.os }}-${{ matrix.cpu }}
+          name: native-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cpu }}
           path: target/dist/*
           if-no-files-found: error
           compression-level: 0
@@ -254,6 +264,7 @@ jobs:
             cd target/dist
             sha256sum cyberhand{,-harness}-linux-x64{,-v2,-v3,-v4} \
                       cyberhand{,-harness}-windows-x64{,-v2,-v3,-v4}.exe \
+                      cyberhand{,-harness}-macos-{arm64,x64} \
                       cyberhand-cpu-{linux-x64,windows-x64.exe} \
                       CyberHand.ico install.sh install.ps1 LICENSE.txt > SHA256SUMS
             sha256sum --check --strict SHA256SUMS
@@ -261,7 +272,7 @@ jobs:
           bash .github/scripts/pack-npm.sh "$TAG"
           cd target/dist
           files=(*.tgz)
-          test "${#files[@]}" -eq 21
+          test "${#files[@]}" -eq 25
           sha512sum -- "${files[@]}" > npm.sha512
       - name: Write changes and verify the binary download guide
         env:
@@ -286,6 +297,7 @@ jobs:
             target/dist/cyberhand*-linux-x64
             target/dist/cyberhand*-linux-x64-v?
             target/dist/cyberhand*-windows-x64*.exe
+            target/dist/cyberhand*-macos-*
             target/dist/CyberHand.ico
             target/dist/install.sh
             target/dist/install.ps1
@@ -310,7 +322,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-2025]
+        os: [ubuntu-22.04, windows-2025, macos-26, macos-26-intel]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -329,7 +341,11 @@ jobs:
         env:
           TAG: ${{ needs.version.outputs.tag }}
         run: |
-          (cd target/dist && sha256sum --check --strict SHA256SUMS && sha512sum --check --strict npm.sha512)
+          if [[ $RUNNER_OS == macOS ]]; then
+            (cd target/dist && shasum -a 256 -c SHA256SUMS && shasum -a 512 -c npm.sha512)
+          else
+            (cd target/dist && sha256sum --check --strict SHA256SUMS && sha512sum --check --strict npm.sha512)
+          fi
           node .github/scripts/test-registry.cjs "$TAG"
 
   # Only tag pushes can enter the release environment. Neither publisher
@@ -420,6 +436,7 @@ jobs:
           for name in cyberhand-cpu-{linux-x64-gnu,win32-x64-msvc} \
                       cyberhand-cli-{linux-x64-gnu,win32-x64-msvc}{,-v2,-v3,-v4} \
                       cyberhand-harness-{linux-x64-gnu,win32-x64}{,-v2,-v3,-v4} \
+                      cyberhand-{cli,harness}-darwin-{arm64,x64} \
                       cyberhand-cli cyberhand-harness cyberhand; do
             test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$COMMIT"
             file="$name-${TAG#v}.tgz"
@@ -470,5 +487,6 @@ jobs:
             --title "CyberHand $TAG" --notes-file notes/notes.md \
             cyberhand{,-harness}-linux-x64{,-v2,-v3,-v4} \
             cyberhand{,-harness}-windows-x64{,-v2,-v3,-v4}.exe \
+            cyberhand{,-harness}-macos-{arm64,x64} \
             cyberhand-cpu-{linux-x64,windows-x64.exe} \
             CyberHand.ico install.sh install.ps1 LICENSE.txt SHA256SUMS

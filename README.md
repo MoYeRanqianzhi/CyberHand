@@ -24,13 +24,13 @@
 
 ## 为什么是 CyberHand
 
-- **单文件，零依赖**　读屏（Windows GDI 与 DXGI、X11 MIT-SHM、Wayland PipeWire 与 wlroots 协议）、键鼠注入、UI Automation 与 AT-SPI 全部由 CyberHand 自行实现，libjpeg-turbo（含 NASM SIMD）、OpenH264、libaom、Rust VP9 编码器与 SQLite 一并编入程序。每个程序都能独立运行，无需另装桌面自动化工具、FFmpeg 或其他编解码库；CI 会检查可执行文件的动态依赖，并在空 `PATH` 下单独启动 CLI。
+- **单文件，零依赖**　读屏（Windows GDI 与 DXGI、macOS ScreenCaptureKit、X11 MIT-SHM、Wayland PipeWire 与 wlroots 协议）、键鼠注入、UI Automation、macOS 辅助功能与 AT-SPI 全部由 CyberHand 自行实现，libjpeg-turbo（含 NASM SIMD）、OpenH264、libaom、Rust VP9 编码器与 SQLite 一并编入程序。每个程序都能独立运行，无需另装桌面自动化工具、FFmpeg 或其他编解码库；CI 会检查可执行文件的动态依赖，并在空 `PATH` 下单独启动 CLI。
 - **静如处子，动如脱兔**　空闲时全由系统事件驱动，不抓屏，也不轮询指针。一旦动手，复用长连接后，Windows 2560×1600 整屏截图（含 JPEG 编码与写盘）的中位耗时只需 20.38 ms，Linux X11 1280×800 只需 1.30 ms，Windows 指针查询更是低至 0.08 ms。大图按 16 行切段，由多个线程并行编码。
 - **天下大事，必作于细**　为了让静止画面的 JPEG 分段不必重复编码，我们给像素校验写了 AVX2 向量化路径，又在 15 种场景、19,800 帧上逐帧对照手写汇编与 Rust 内建函数。手写版没能稳定胜出，于是保留了 Rust 版；关键路径上的汇编尝试仍会继续。[完整报告](docs/jpeg-avx2.md)记下了每一组数据。
-- **坐标与无障碍，双管齐下**　坐标通道驱动真实的键盘和鼠标，支持修饰键组合、长按，以及最多 2,048 个点的连续笔画；无障碍通道直连 Windows UI Automation 与 Linux AT-SPI，按控件语义操作，既不抢鼠标，也不会退化成坐标点击。多个任务可以同时操作互不相干的控件，各用一枚不同颜色的光标标出目标，各司其职；坐标任务则共用一把输入锁，依次进行。
+- **坐标与无障碍，双管齐下**　坐标通道驱动真实的键盘和鼠标，支持修饰键组合、长按，以及最多 2,048 个点的连续笔画；无障碍通道直连 Windows UI Automation、macOS 辅助功能与 Linux AT-SPI，按控件语义操作，既不抢鼠标，也不会退化成坐标点击。多个任务可以同时操作互不相干的控件，各用一枚不同颜色的光标标出目标，各司其职；坐标任务则共用一把输入锁，依次进行。
 - **点击穿透的屏幕批注**　箭头、高亮、聚光灯、编号、激光笔，以及可缩放的贴图，都能直接画在任意应用上方。批注不抢焦点、不动指针，用户照常点击下方的控件；每个会话各有图层、撤回与暂存，互不干扰。
-- **随时叫停，收放自如**　在 Windows 与 X11 上，400 ms 内连按两下 Esc，CyberHand 便尝试松开它按住的键和鼠标按钮、撤下批注，把控制权交还给你。它只排除自己发出的按键，远程控制、无障碍键盘和其他软件发出的按键照样能叫停。Wayland 上可在系统门户中停止共享，嵌入宿主也能从另一个线程随时取消。
-- **召之即来的桌面浮窗**　在 Windows 与 X11 上按 Alt+X 唤出玻璃质感的 Harness，用文字、语音、附件、选中的文字或截屏，把任务交给内置 Agent。它还能朗读结果，借一段声样分辨你的声音，通过你自备的服务语音唤醒，并在千问实时模型上进行全双工语音通话（`/duplex`）与主屏实时共享（`/live`）。
+- **随时叫停，收放自如**　在 Windows、macOS 与 X11 上，400 ms 内连按两下 Esc，CyberHand 便尝试松开它按住的键和鼠标按钮、撤下批注，把控制权交还给你。它只排除自己发出的按键，远程控制、无障碍键盘和其他软件发出的按键照样能叫停。Wayland 上可在系统门户中停止共享，嵌入宿主也能从另一个线程随时取消。
+- **召之即来的桌面浮窗**　在 Windows 与 X11 上按 Alt+X、在 Mac 上按 Option+X 唤出玻璃质感的 Harness，用文字、语音、附件、选中的文字或截屏，把任务交给内置 Agent。它还能朗读结果，借一段声样分辨你的声音，通过你自备的服务语音唤醒，并在千问实时模型上进行全双工语音通话（`/duplex`）与主屏实时共享（`/live`）。
 
 ## 实机展示
 
@@ -77,14 +77,14 @@ Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/main/.agents/ski
 
 ### 手动安装
 
-用 npm 一次装好 CLI（`ch`）与 Harness（`chh`）。安装脚本会检测 CPU 支持的指令集档位，只下载匹配的原生程序，程序运行时不需要 Node.js。
+用 npm 一次装好 CLI（`ch`）与 Harness（`chh`）。安装脚本会根据系统和处理器选择版本，只下载匹配的原生程序，程序运行时不需要 Node.js。
 
 ```sh
 npm i -g --include=optional --allow-scripts=cyberhand cyberhand
 ```
 
 <details>
-<summary>按组件安装：Linux 与 Windows 安装脚本、npm 和 Cargo 命令</summary>
+<summary>按组件安装，含 macOS、Linux 和 Windows 脚本、npm 和 Cargo 命令</summary>
 
 安装脚本和 npm 默认安装最新发布的版本；Cargo 默认不选预发布版，所以示例写明了版本号。使用脚本前请先[下载对应脚本](docs/install.md#直接安装)；用 Cargo 安装前请先[配置静态链接](docs/install.md#npm-与-cargo)，装好后运行一次 `cyberhand install-aliases` 创建短命令。
 
@@ -96,14 +96,17 @@ npm i -g --include=optional --allow-scripts=cyberhand cyberhand
 
 | 方式 | 只装 CLI | 只装 Harness | 两者都装 |
 | --- | --- | --- | --- |
+| macOS 14+ | `sh install.sh cli` | `sh install.sh harness` | `sh install.sh both` |
 | Linux x86-64 | `sh install.sh cli` | `sh install.sh harness` | `sh install.sh both` |
 | Windows x64 | `.\install.ps1 cli -Dir "$HOME\.local\bin"` | `.\install.ps1 harness -Dir "$HOME\.local\bin"` | `.\install.ps1 both -Dir "$HOME\.local\bin"` |
 | npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand` |
 | Cargo | `cargo install --locked --version 0.1.0-alpha.15 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.15 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.15 cyberhand` |
 
-Linux 的短命令是相对符号链接，Windows 使用小型转发文件，PowerShell、cmd 与 Git Bash 都能调用，无需 Python。把安装目录加入 `PATH` 后，运行 `ch --version` 或 `chh --version` 验证。
+macOS 和 Linux 的短命令是相对符号链接，Windows 使用小型转发文件，PowerShell、cmd 与 Git Bash 都能调用，无需 Python。把安装目录加入 `PATH` 后，运行 `ch --version` 或 `chh --version` 验证。
 
 </details>
+
+**macOS 14 及以上**　支持 Apple Silicon 和 Intel。Harness 启动需要[录屏权限](docs/install.md#macos-权限)。授权后重新打开，按 **Option+X** 唤出输入框。辅助功能、输入监控和麦克风权限按需开启。
 
 ### 三十秒上手
 
@@ -119,7 +122,7 @@ ch skill install both     # 可选：把配套的 Agent Skill 离线装到 ~/.ag
 
 ### x86-64 指令集
 
-安装脚本与 npm 入口包会检测处理器指令，以及操作系统保存寄存器状态的能力，自动选择本机支持的最高档位。每个组件只下载这一档的程序。
+以下档位仅供 Windows 与 Linux 使用。安装脚本与 npm 入口包会检测处理器指令，以及操作系统保存寄存器状态的能力，自动选择本机支持的最高档位。每个组件只下载这一档的程序。
 
 | 档位 | 主要要求（逐档累加） | Linux CLI 文件示例 |
 | --- | --- | --- |

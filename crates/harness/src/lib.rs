@@ -9,6 +9,8 @@ mod delivery;
 mod focus;
 mod glass;
 mod input;
+#[cfg(target_os = "macos")]
+mod macos;
 mod messages;
 mod palette;
 mod picker;
@@ -67,8 +69,15 @@ fn wayland() -> bool {
             std::sync::LazyLock::new(cyberhand_computer_use::desktop::is_wayland);
         *WAYLAND
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     false
+}
+
+// Command is the native editing modifier on macOS. Keep Ctrl available
+// for existing bindings and use the original modifier bits for global
+// shortcuts, where Ctrl and Command must remain distinguishable.
+fn edit_modifier(modifiers: ModifiersState) -> bool {
+    modifiers.control_key() || (cfg!(target_os = "macos") && modifiers.super_key())
 }
 
 struct Preview {
@@ -80,6 +89,10 @@ struct Preview {
     recorder: audio::Recorder,
     compact: bool,
     line: Line,
+    // Hit testing and IME positioning need the newest layout immediately.
+    // The GPU only needs the last edit in a batch of native events.
+    uploaded: Vec<u8>,
+    ink_dirty: bool,
     frame: Frame,
     opened: Instant,
     changed: Instant,
@@ -96,6 +109,9 @@ struct Preview {
     tooltip: tooltip::Tooltip,
     occluded: bool,
     panel: Panel,
+    // Only a recently dismissed, non-activating live command window.
+    // Its selection, input, cached labels and query never leave Panel.
+    spare_panel: Option<(Instant, Box<tooltip::Popup>)>,
     picker: picker::Picker,
     recall: picker::Recall,
     showcase: Option<show::Showcase>,
@@ -176,6 +192,11 @@ impl Preview {
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             attrs.with_x11_window_type(vec![WindowType::Utility])
         };
+        #[cfg(target_os = "macos")]
+        let attrs = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs.with_accepts_first_mouse(true).with_has_shadow(false)
+        };
         let window = Arc::new(events.create_window(attrs)?);
         #[cfg(target_os = "linux")]
         if !wayland() {
@@ -190,6 +211,7 @@ impl Preview {
         }
         let mut frame = Frame {
             scale,
+            appearance: controls.appearance(),
             ..Frame::default()
         };
         let (mut line, graphics, mut lens, mut thumbnails) = match resources {
@@ -227,6 +249,8 @@ impl Preview {
             input,
             recorder,
             compact,
+            uploaded: line.mask.clone(),
+            ink_dirty: false,
             line,
             frame,
             opened: now,
@@ -244,6 +268,7 @@ impl Preview {
             tooltip: tooltip::Tooltip::default(),
             occluded: false,
             panel: Panel::default(),
+            spare_panel: None,
             picker: Default::default(),
             recall: Default::default(),
             showcase: None,
@@ -314,8 +339,36 @@ impl Preview {
         }
     }
 
-    fn update(&mut self) {
+    // Both input lines invalidate queued paste results, pointer previews
+    // and the current command selection. Schedule the paint now. Winit
+    // delivers it after this event, once the actions have been refreshed.
+    fn invalidate_edit(&mut self) {
         self.refresh = true;
+        self.tooltip.aim(None);
+        self.frame.hovered = None;
+        self.changed = Instant::now();
+        self.window.request_redraw();
+    }
+
+    // A Ctrl+/ edit changes only the separate footer. Keep the parked
+    // draft, attachments, recorder and platform caret untouched. A mode
+    // change or an empty editor can transfer ownership of the command
+    // back to the main line, which still needs a full update.
+    fn update_edit(&mut self) {
+        if self.picker.line.is_some()
+            && (!self.input.inline_commands() || !self.input.empty())
+            && self.input.native() == self.compact
+            && !self.files_changed
+            && self.frame.hovered.is_none()
+        {
+            self.invalidate_edit();
+        } else {
+            self.update();
+        }
+    }
+
+    fn update(&mut self) {
+        self.invalidate_edit();
         if self
             .picker
             .line
@@ -332,22 +385,18 @@ impl Preview {
             self.microphone_notice();
         }
         self.files_changed = false;
-        self.tooltip.aim(None);
-        self.frame.hovered = None;
-        self.changed = Instant::now();
         // The next paint resizes the surface and shapes its new line
         // together. Never upload the wide draft to the compact surface.
         if self.input.native() == self.compact {
-            self.line.layout(&self.input, &mut self.frame);
+            self.ink_dirty |= self.line.layout(&self.input, &mut self.frame);
             self.thumbnails.sync(&mut self.frame.cards);
-            self.canvas.renderer.update_text(&self.line);
             self.ime_location();
         }
-        self.window.request_redraw();
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>, scale: f32) -> Result<()> {
         self.panel.popup = None;
+        self.spare_panel = None;
         self.showcase = None;
         self.tooltip.aim(None);
         self.frame.scale = scale;
@@ -355,6 +404,8 @@ impl Preview {
         self.line.layout(&self.input, &mut self.frame);
         self.thumbnails.sync(&mut self.frame.cards);
         self.canvas.resize(size, &self.line, &self.frame)?;
+        self.uploaded.clone_from(&self.line.mask);
+        self.ink_dirty = false;
         self.pressed = None;
         self.hover = false;
         self.ime_location();
@@ -379,7 +430,7 @@ impl Preview {
                 self.window.inner_size().width,
                 bounds,
             );
-            self.canvas.place_editor(&self.window, &layout)?;
+            self.canvas.place_window(&self.window, &layout)?;
         }
         self.lens.moved(layout.position);
         self.resize(layout.size, layout.scale)
@@ -426,14 +477,27 @@ impl Preview {
             // The timer is the only changing glyph. Keep thumbnail slots,
             // focus and hover delays stable across a second boundary.
             self.line.voice_label(&self.input, &mut self.frame);
-            self.canvas.renderer.update_text(&self.line);
+            self.ink_dirty = true;
+        }
+        if std::mem::take(&mut self.ink_dirty) {
+            self.canvas
+                .renderer
+                .update_changed(&self.uploaded, &self.line.mask);
+            self.uploaded.clone_from(&self.line.mask);
         }
         let now = Instant::now();
         // Build a filtered panel before sizing the surface. Presenting
         // just the editor for one frame would collapse and expand the
         // inline Wayland window on every keystroke.
+        if self
+            .spare_panel
+            .as_ref()
+            .is_some_and(|(until, _)| now >= *until)
+        {
+            self.spare_panel = None;
+        }
         if self.panel.expires.is_some_and(|until| now >= until) {
-            self.panel = Panel::default();
+            self.dismiss_panel();
             self.refresh = true;
         }
         if self.panel.active() {
@@ -479,7 +543,7 @@ impl Preview {
         if self.window.is_visible() == Some(true)
             && let Some(bg) = self.lens.refresh(&self.window, size, self.frame.scale)
         {
-            self.canvas.renderer.update_background(&self.line, &bg);
+            self.canvas.renderer.update_background(&bg);
         }
         let range = self.lens.fraction(size);
         self.frame.stale = range.is_none();
@@ -500,19 +564,25 @@ impl Preview {
         self.frame.ripple = self.dropped.map_or(0., |start| {
             (1. - (now - start).as_secs_f32() / 0.65).max(0.)
         });
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.canvas.draw(&self.frame)?;
         #[cfg(target_os = "linux")]
         if wayland() && self.panel.popup.is_some() {
             self.panel.redraw(&mut self.line)?;
         }
         #[cfg(target_os = "linux")]
-        self.canvas.draw_editor(
+        let submitted = self.canvas.draw_editor(
             &self.window,
             size,
             &self.frame,
             self.panel.popup.as_ref().or(self.tooltip.visible.as_ref()),
         )?;
+        #[cfg(target_os = "linux")]
+        if wayland()
+            && let Some(popup) = self.panel.popup.as_mut().or(self.tooltip.visible.as_mut())
+        {
+            popup.submitted = submitted;
+        }
         // Keep the material moving when focus belongs to another app.
         // Slow reflections need fewer frames without the text caret.
         // Editing and pointer feedback still request an immediate redraw.
@@ -551,7 +621,6 @@ impl Preview {
                 // it. A menu choice alone only fills in the command name.
                 if text.is_empty() {
                     self.set_query(&format!("/{} ", controls::LIVE_COMMAND));
-                    self.update();
                     return;
                 }
             } else if self.picker.line.is_some() {
@@ -559,12 +628,11 @@ impl Preview {
             } else if self.panel.source.is_some() {
                 self.input.set_command("");
             }
-            self.panel = Panel::default();
+            self.dismiss_panel();
             self.update();
             self.request = Some(cmd);
         } else if let Some(text) = self.panel.completion() {
             self.set_query(&text);
-            self.update();
         }
     }
 
@@ -652,14 +720,17 @@ impl Preview {
         {
             return self.show_event(event);
         }
-        if !self
-            .panel
-            .popup
-            .as_ref()
-            .is_some_and(|p| p.window.id() == id)
-        {
+        if !self.panel.mapped().is_some_and(|p| p.window.id() == id) {
             if matches!(event, WindowEvent::RedrawRequested) {
-                self.tooltip.redraw(id);
+                if let Some(popup) = self.panel.popup.as_mut().filter(|p| p.window.id() == id) {
+                    // An expose can fall between the edit and the editor
+                    // paint. Invalidate the old presentation even if the
+                    // next filter ends up with exactly the same labels.
+                    // Never draw the new actions with the previous mask.
+                    popup.submitted = false;
+                } else {
+                    self.tooltip.redraw(id);
+                }
             }
             return Ok(());
         }
@@ -737,6 +808,7 @@ impl Preview {
                 self.occluded = value;
                 #[cfg(windows)]
                 if value {
+                    self.spare_panel = None;
                     self.lens.suspend();
                 }
             }
@@ -756,6 +828,7 @@ impl Preview {
                 self.showcase = None;
                 self.tooltip.aim(None);
                 self.panel.popup = None;
+                self.spare_panel = None;
             }
             // Enter and leave affect only visual feedback. A drop can
             // deliver a batch of paths, so shape the final line once
@@ -850,6 +923,7 @@ impl Preview {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(false) => {
                 self.tooltip.aim(None);
+                self.spare_panel = None;
                 self.dragging = false;
                 self.pressed = None;
                 self.modifiers = ModifiersState::empty();
@@ -859,7 +933,7 @@ impl Preview {
             // for the old editor. The voice strip has its own byte offsets.
             WindowEvent::Ime(event) if self.picker.line.is_some() => {
                 if self.picker.line.as_mut().unwrap().ime(event) {
-                    self.update();
+                    self.update_edit();
                 }
             }
             WindowEvent::Ime(event) if !self.input.native() => {
@@ -905,7 +979,7 @@ impl Preview {
                             if self.panel.source.is_some() {
                                 self.input.set_command("");
                             }
-                            self.panel = Panel::default();
+                            self.dismiss_panel();
                             self.update();
                         } else if self.input.cancel_voice() {
                             self.update();
@@ -925,7 +999,6 @@ impl Preview {
                             self.choose();
                         } else if let Some(text) = self.panel.completion() {
                             self.set_query(&text);
-                            self.update();
                         }
                         return Ok(());
                     }
@@ -946,7 +1019,9 @@ impl Preview {
                         }
                         return Ok(());
                     }
-                    Key::Character("c" | "C" | "x" | "X") if self.modifiers.control_key() => {
+                    Key::Character("c" | "C" | "x" | "X")
+                        if crate::edit_modifier(self.modifiers) =>
+                    {
                         let line = self.picker.line.as_mut().unwrap_or(&mut self.input);
                         if !key.repeat
                             && line.copy_selection(
@@ -955,20 +1030,21 @@ impl Preview {
                                 matches!(key.logical_key.as_ref(), Key::Character("x" | "X")),
                             )
                         {
-                            self.update();
+                            self.update_edit();
                         }
                         return Ok(());
                     }
                     _ if self.picker.line.is_some() => {
                         let line = self.picker.line.as_mut().unwrap();
                         if line.edit_key(&key, self.modifiers) {
-                            self.update();
+                            self.update_edit();
                         }
                         return Ok(());
                     }
                     Key::Character("/")
                         if !key.repeat
-                            && (!self.input.inline_commands() || self.modifiers.control_key()) =>
+                            && (!self.input.inline_commands()
+                                || crate::edit_modifier(self.modifiers)) =>
                     {
                         self.start_picker("/");
                         return Ok(());
@@ -1073,7 +1149,7 @@ impl Preview {
                 if let Some(id) = card
                     && !self.frame.cards.iter().any(|c| c.id == id)
                 {
-                    self.line.layout(&self.input, &mut self.frame);
+                    self.ink_dirty |= self.line.layout(&self.input, &mut self.frame);
                     self.thumbnails.sync(&mut self.frame.cards);
                 }
                 self.tooltip.aim(card.filter(|_| {
@@ -1366,6 +1442,7 @@ impl App {
     }
 
     fn reveal(&mut self, events: &ActiveEventLoop, activation: Activation) -> Result<()> {
+        self.refresh_theme(events);
         self.cancel_spoken_turn();
         // A hotkey can arrive during attachment I/O. It may refocus
         // the editor, but cannot start a second take before admission.
@@ -1655,6 +1732,53 @@ impl App {
         Ok(())
     }
 
+    // A resident process with no mapped windows can miss ThemeChanged
+    // while the machine switches appearance. Sample again at reveal,
+    // never on an animation tick, and retain a known theme if unavailable.
+    fn refresh_theme(&mut self, events: &ActiveEventLoop) {
+        if let Some(theme) = events.system_theme() {
+            self.update_theme(theme);
+        }
+    }
+
+    fn update_theme(&mut self, theme: winit::window::Theme) {
+        let dark = theme == winit::window::Theme::Dark;
+        if self.controls.dark_theme != dark {
+            self.controls.dark_theme = dark;
+            self.sync_appearance();
+        }
+    }
+
+    // Settings can arrive over IPC while a recorder, an unsaved provider
+    // form or a parked question still owns state. Repaint those surfaces
+    // in place. Recreating them would discard edits or disturb focus.
+    fn sync_appearance(&mut self) {
+        let style = self.controls.appearance();
+        if let Some(view) = &mut self.preview {
+            view.frame.appearance = style;
+            view.window.request_redraw();
+            if let Some(popup) = &mut view.panel.popup {
+                popup.appearance(style);
+            }
+            if let Some(popup) = &mut view.tooltip.visible {
+                popup.appearance(style);
+            }
+            if let Some(show) = &mut view.showcase {
+                show.appearance(style);
+            }
+        }
+        if let Some(menu) = &mut self.menu {
+            menu.appearance(style);
+        }
+        if let Some(editor) = &mut self.providers {
+            editor.appearance(style);
+        }
+        if let Some(editor) = &mut self.user_voice {
+            editor.appearance(style);
+        }
+        self.style_deliveries(style);
+    }
+
     fn reload(&mut self) -> Result<()> {
         self.clear_listener();
         self.voice_failed = false;
@@ -1672,6 +1796,7 @@ impl App {
             self.controls
                 .reload(|keys| Self::bind(&mut self.tray, keys))
         };
+        self.sync_appearance();
         annotations::material(
             &self.engine.annotations,
             self.controls.app.glass_annotations,
@@ -1738,6 +1863,18 @@ impl App {
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
             Setting::GlassAnnotations(enabled) => self.controls.app.glass_annotations = enabled,
+            Setting::TrafficLights(enabled) => {
+                self.controls.app.traffic_lights = enabled;
+                self.sync_appearance();
+            }
+            Setting::UniformText(enabled) => {
+                self.controls.app.uniform_text = enabled;
+                self.sync_appearance();
+            }
+            Setting::FrostedGlass(enabled) => {
+                self.controls.app.frosted_glass = enabled;
+                self.sync_appearance();
+            }
             Setting::SmoothPointer(enabled) => self.controls.app.smooth_pointer = enabled,
             Setting::KeepOpenAfterSend(enabled) => self.controls.app.keep_open_after_send = enabled,
             Setting::AutoRecordNextTurn(true) => self.set_auto_record(true),
@@ -1767,8 +1904,7 @@ impl App {
         {
             // Never let a tray action silently discard a partially typed
             // credential. Resolve this window before quitting the resident.
-            editor.confirm_close();
-            return Ok(());
+            return editor.confirm_close();
         }
         // The modal recorder owns the microphone. In particular, a second
         // wake gesture cannot turn its sample or the parked draft into a
@@ -2622,7 +2758,7 @@ impl App {
         {
             let editor = self.preview.as_ref().filter(|v| {
                 v.window.id() == id
-                    && v.modifiers.control_key()
+                    && crate::edit_modifier(v.modifiers)
                     && v.input.pending.is_empty()
                     && !v.panel.settings
                     && v.showcase.is_none()
@@ -2710,19 +2846,14 @@ impl App {
         }
         let task = v.input.task;
         let picking = v.panel.settings;
+        v.sync_picker(&self.controls, false);
         if v.window.id() == id {
             v.handle(event, events, &self.clipboard)?;
         } else {
             v.popup_event(id, event)?;
         }
         let command = v.request.take();
-        if std::mem::take(&mut v.refresh) {
-            let query = v.input.command();
-            if query.is_some() || !v.input.empty() || v.input.native() || task != v.input.task {
-                v.showcase = None;
-            }
-            v.refresh_picker(&self.controls);
-        }
+        v.sync_picker(&self.controls, task != v.input.task);
         if task != v.input.task {
             self.sync_tray();
         }
@@ -2873,11 +3004,10 @@ impl ApplicationHandler<Event> for App {
                             Ok(clipboard::Clip::Files(paths)) => v.input.attach_files(paths),
                             Err(_) => false,
                         };
-                        v.update();
-                        if v.picker.line.is_some() {
-                            v.refresh_picker(&self.controls);
-                        }
-                        if !pasted {
+                        v.update_edit();
+                        if pasted {
+                            v.sync_picker(&self.controls, false);
+                        } else {
                             v.notice("无法粘贴此内容", "Cannot paste this content");
                         }
                     }
@@ -2931,6 +3061,7 @@ impl ApplicationHandler<Event> for App {
                 Some(Command::Show)
             }
             Event::Popup(x, y) => {
+                self.refresh_theme(events);
                 if let Some(editor) = &self.user_voice {
                     let _ = editor.focus();
                     return;
@@ -2974,6 +3105,9 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let WindowEvent::ThemeChanged(theme) = event {
+            self.update_theme(theme);
+        }
         #[cfg(target_os = "linux")]
         if matches!(event, WindowEvent::Focused(false) | WindowEvent::Destroyed)
             && self.unmapping.as_ref().is_some_and(|w| w.id() == id)
@@ -3066,6 +3200,18 @@ enum Operation {
 /// Run Harness on the main thread. Handle aliases and skills before
 /// connecting to the display or touching a running instance.
 pub fn run() -> Result<()> {
+    // Both standalone and bundled entry points call this function. A
+    // bin-specific linker flag in the Harness crate would leave the
+    // bundle without its microphone purpose string and TCC could abort
+    // it on first use. Retain the exact bytes through full LTO here.
+    #[cfg(target_os = "macos")]
+    {
+        const PLIST: &[u8] = include_bytes!("macos/Info.plist");
+        #[used]
+        #[unsafe(link_section = "__TEXT,__info_plist")]
+        static INFO: [u8; PLIST.len()] = *include_bytes!("macos/Info.plist");
+        std::hint::black_box(&INFO);
+    }
     let Args {
         background,
         command,
@@ -3087,6 +3233,14 @@ pub fn run() -> Result<()> {
         Some(Operation::Control(command)) => return remote::call(command),
         None => false,
     };
+    // A Mac desktop instance needs screen access for both the glass and
+    // computer use. Fail before creating a tray item, microphone listener
+    // or IPC endpoint, including --background and standalone providers.
+    // A short-lived client controlling an existing owner needs none of
+    // those resources and must not prompt under a different TCC identity.
+    #[cfg(target_os = "macos")]
+    cyberhand_computer_use::desktop::ScreenCapture::request_access()
+        .context("CyberHand Harness requires Screen Recording permission on macOS")?;
     let mut builder = EventLoop::<Event>::with_user_event();
     #[cfg(target_os = "linux")]
     if wayland() {
@@ -3095,6 +3249,16 @@ pub fn run() -> Result<()> {
     } else {
         use winit::platform::x11::EventLoopBuilderExtX11;
         builder.with_x11();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        // The status item owns the resident lifetime. Do not add a Dock
+        // window or take activation when starting in background mode.
+        builder
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(!background)
+            .with_default_menu(false);
     }
     let events = builder.build()?;
     // A standalone settings page has no microphone, global bindings or

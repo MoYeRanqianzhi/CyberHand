@@ -47,7 +47,7 @@ a standalone recording is also awaited.
 Only --module-root enables local imports. No Node, shell or general file API.
 Review scripts and imports before running them. They can operate real
 applications and pages can use the network. Ctrl+C stops the script.
-Windows and X11 also listen for the stop shortcut during desktop operation."#;
+Windows, macOS and X11 also listen for the stop shortcut during desktop operation."#;
 
 #[derive(clap::Args)]
 pub(super) struct Args {

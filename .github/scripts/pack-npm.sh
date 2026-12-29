@@ -24,15 +24,23 @@ for component in cpu cli harness; do
         template=npm/cli/package.json
         tiers=("")
     fi
-    for target in linux-x64-gnu win32-x64; do
+    for target in linux-x64-gnu win32-x64 darwin-x64 darwin-arm64; do
         platform=linux-x64
         extension=
         if [[ $target == win32-x64 ]]; then platform=windows-x64; extension=.exe; fi
+        # Each Mac architecture has one native build and no detector.
+        # Keep this list separate so the four x86 levels stay intact.
+        builds=("${tiers[@]}")
+        if [[ $target == darwin-* ]]; then
+            if [[ $component == cpu ]]; then continue; fi
+            platform=macos-${target#darwin-}
+            builds=("")
+        fi
         # Windows names include the toolchain for the detector and CLI.
         # Harness keeps its existing win32-x64 package family.
         package_target=$target
         if [[ $target == win32-x64 && $component != harness ]]; then package_target+=-msvc; fi
-        for tier in "${tiers[@]}"; do
+        for tier in "${builds[@]}"; do
             package=$name-$package_target$tier
             stage=$work/$package
             mkdir -p "$stage/bin"
@@ -54,11 +62,13 @@ for component in cpu cli harness; do
             jq --arg version "$version" --arg package "$package" --arg target "$target" \
                --arg command "bin/$command" --arg component "$component" --arg level "x86-64${tier:--v1}" '
                 ($target | split("-")) as $parts | .bin as $bin |
-                (if $parts[0] == "linux" then "Linux (glibc)" else "Windows" end) as $os |
+                (if $parts[0] == "linux" then "Linux (glibc)"
+                 elif $parts[0] == "darwin" then "macOS" else "Windows" end) as $os |
                 (if $component == "cli" then "CLI" else "Harness" end) as $app |
                 {name: $package, version: $version, license, repository,
                  description: (if $component == "cpu" then "CyberHand x86-64 CPU detector for " + $os
-                               else "CyberHand " + $app + " for " + $os + " " + $level end),
+                               else "CyberHand " + $app + " for " + $os + " " +
+                                    (if $parts[0] == "darwin" then $parts[1] else $level end) end),
                  os: [$parts[0]], cpu: [$parts[1]]} |
                 if $parts[0] == "linux" then .libc = ["glibc"] else . end |
                 if $component == "cpu" then . else .bin = ($bin | map_values($command)) end
@@ -85,8 +95,8 @@ entry() {
         templates+=("npm/$component/package.json")
         cat "$work/$component.sha256" >> "$work/$name.sha256"
         cp -R ".agents/skills/cyberhand-$component" "$stage/skills/"
-        # Each pair of names has one bin target. On Linux preinstall
-        # replaces the batch command with the ELF before npm links it.
+        # Each pair of names has one bin target. On Unix preinstall
+        # replaces the batch command with the binary before npm links it.
         program=cyberhand
         if [[ $component == harness ]]; then program=cyberhand-harness; fi
         printf '@"%%~dp0%s.exe" %%*\r\n' "$program" > "$stage/bin/$program.cmd"
@@ -97,7 +107,7 @@ entry() {
             {key: .[0], value: .[1]}) | from_entries;
         (map(.bin) | add) as $commands | .[0] | .bin = $commands |
         if $name == "cyberhand" then
-            .name = $name | .description = "CyberHand CLI and desktop Harness for Windows and Linux X11"
+            .name = $name | .description = "CyberHand CLI and desktop Harness for Windows, macOS and Linux"
         else . end |
         .version = $version | .optionalDependencies = ($cpu | hashes | map_values($version)) |
         .cyberhandSha256 = (($cpu + $native) | hashes)

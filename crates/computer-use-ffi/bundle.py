@@ -27,6 +27,11 @@ def verify(lib):
     if os.name == "nt":
         exports = subprocess.check_output(["llvm-readobj", "--coff-exports", lib], text=True)
         names = set(re.findall(r"\bName: (\w+)", exports))
+    elif sys.platform == "darwin":
+        # Apple nm prefixes C symbols with one underscore. Ignore
+        # undefined framework references but keep every public export.
+        exports = subprocess.check_output(["nm", "-gUj", lib], text=True)
+        names = {line.removeprefix("_") for line in exports.splitlines() if line}
     else:
         exports = subprocess.check_output(["nm", "-D", "--defined-only", lib], text=True)
         names = {line.split()[-1] for line in exports.splitlines()}
@@ -41,10 +46,11 @@ def main():
     parser.add_argument("profile", type=Path, help="release directory containing the native build")
     parser.add_argument("archive", type=Path, help="output zip file (must not exist)")
     args = parser.parse_args()
-    if sys.platform not in ("win32", "linux"):
-        parser.error("packaging currently supports x86-64 Windows and Linux")
+    if sys.platform not in ("win32", "linux", "darwin"):
+        parser.error("expected Windows, Linux or macOS")
     windows = os.name == "nt"
     lib = args.profile.resolve() / ("cyberhand_computer_use.dll" if windows
+                                    else "libcyberhand_computer_use.dylib" if sys.platform == "darwin"
                                     else "libcyberhand_computer_use.so")
     major = verify(lib)
     dll = ctypes.CDLL(str(lib))

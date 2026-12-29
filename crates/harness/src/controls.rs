@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use cyberhand_config::{Config, Exec, Modality, Model};
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
 
 // Only the desktop application reads this file. Credentials are resolved
 // by the worker at request time, never by the tray or command picker.
@@ -38,6 +38,12 @@ pub struct AppSettings {
     pub retake_recording: Option<Wake>,
     pub glass_cursor: bool,
     pub glass_annotations: bool,
+    // Caption placement, glyph contrast and the backing material are
+    // independent. A reader can opt into any one without changing the
+    // default optics or the pointer and annotation preferences.
+    pub traffic_lights: bool,
+    pub uniform_text: bool,
+    pub frosted_glass: bool,
     pub smooth_pointer: bool,
     // Keeping an editor visible never grants permission to start a take.
     // Only a completed native voice turn can arm the next recording.
@@ -75,6 +81,9 @@ impl Default for AppSettings {
             retake_recording: Some(Shortcut::Retake.preset()),
             glass_cursor: true,
             glass_annotations: true,
+            traffic_lights: cfg!(target_os = "macos"),
+            uniform_text: false,
+            frosted_glass: false,
             smooth_pointer: true,
             keep_open_after_send: false,
             auto_record_next_turn: false,
@@ -276,6 +285,27 @@ impl Item {
     }
 }
 
+/// Borrow public metadata while a model query is being ranked. Copy the
+/// real routing identifier into an owned action only after a match. The
+/// displayed label can be shortened or sanitized independently of it.
+pub(super) struct ModelChoice<'a> {
+    pub label: Cow<'a, str>,
+    pub hint: &'a str,
+    id: &'a str,
+    checked: bool,
+}
+
+impl ModelChoice<'_> {
+    pub fn into_item(self) -> Item {
+        Item::choice(
+            self.label.into_owned(),
+            self.hint.into(),
+            Command::Apply(Setting::Model(self.id.into()), true),
+            self.checked,
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct Menu {
     pub title: String,
@@ -384,13 +414,29 @@ pub struct Controls {
     // A summary between turns leaves both the draft and the agent's
     // continue button usable. Its menu action targets that worker alone.
     pub summary_job: Option<u64>,
+    // A physical stop releases input before the report releases the
+    // journal. The editor can already offer Continue during this gap,
+    // but the tray and slash picker must still keep the pin unchanged.
+    pub finishing_session: bool,
     pub wake_failed: bool,
     pub chinese: bool,
+    // The event loop owns the current system theme. Do not persist it
+    // or replace it when a provider catalog is reloaded.
+    pub dark_theme: bool,
     pub available: bool,
     pub failed: bool,
 }
 
 impl Controls {
+    pub fn appearance(&self) -> crate::render::Appearance {
+        crate::render::Appearance {
+            traffic_lights: self.app.traffic_lights,
+            uniform_text: self.app.uniform_text,
+            frosted_glass: self.app.frosted_glass,
+            dark: self.dark_theme,
+        }
+    }
+
     pub fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
         if self.chinese { zh } else { en }
     }
@@ -518,7 +564,9 @@ impl Controls {
                         }),
                         ttl: m.cache_ttl_minutes,
                         window: m.context_window,
-                        name: m.name.clone(),
+                        // Profile names are display-only. Sanitize once
+                        // per load, before any picker or tray queries.
+                        name: clean(&m.name),
                         levels: m.efforts.clone(),
                         default: m.default_effort.clone(),
                         level,
@@ -842,18 +890,13 @@ impl Controls {
         )
     }
 
-    pub fn models(&self) -> Vec<Item> {
-        self.profiles
-            .iter()
-            .map(|(id, p)| {
-                Item::choice(
-                    clean(id),
-                    clean(&p.name),
-                    Command::Apply(Setting::Model(id.clone()), true),
-                    *id == self.selected,
-                )
-            })
-            .collect()
+    pub fn models(&self) -> impl ExactSizeIterator<Item = ModelChoice<'_>> {
+        self.profiles.iter().map(|(id, p)| ModelChoice {
+            label: menu_label(id),
+            hint: &p.name,
+            id,
+            checked: *id == self.selected,
+        })
     }
 
     pub fn efforts(&self) -> Vec<Item> {
@@ -903,9 +946,21 @@ impl Controls {
         }
     }
 
-    pub fn commands(&self, task: Task) -> Vec<Item> {
+    pub fn can_switch_session(&self, task: Task) -> bool {
+        !task.active() && !self.finishing_session
+    }
+
+    // The catalog is rebuilt from current capabilities on every query.
+    // Hand out static names and hints so the tray and slash picker only
+    // allocate strings for the rows they actually include.
+    pub fn commands(
+        &self,
+        task: Task,
+    ) -> impl Iterator<Item = (&'static str, &'static str, Command)> {
         use Command::*;
-        let mut items = vec![
+        // Leave room for the task-, profile- and desktop-specific tail.
+        let mut items = Vec::with_capacity(48);
+        items.extend([
             ("model", self.tr("切换主模型", "Main model"), Models),
             ("effort", self.tr("思考强度", "Reasoning effort"), Efforts),
             (
@@ -1051,7 +1106,7 @@ impl Controls {
                 self.tr("重新读取配置", "Reload configuration"),
                 Reload,
             ),
-        ];
+        ]);
         if self.voice() != crate::input::Voice::Unavailable {
             items.extend([
                 ("voice", self.tr("语音输入", "Voice input"), Voice(true)),
@@ -1137,6 +1192,8 @@ impl Controls {
                     Live(String::new()),
                 ));
             }
+        }
+        if self.can_switch_session(task) {
             items.extend([
                 ("new", self.tr("新建并固定会话", "New conversation"), New),
                 (
@@ -1164,11 +1221,6 @@ impl Controls {
             // The compositor owns global bindings on Wayland. Keep the
             // direct command in sync with the settings menu there.
             .filter(|(_, _, command)| *command != Shortcuts || !crate::wayland())
-            .map(|(name, hint, command)| Item {
-                hint: hint.into(),
-                ..Item::new(format!("/{name}"), command)
-            })
-            .collect()
     }
 
     pub fn menu(&self, task: Task, visible: bool) -> Menu {
@@ -1176,7 +1228,8 @@ impl Controls {
         let title = format!("CyberHand    {}", clean(&self.status(task)));
         // Give a fresh installation an actionable model menu without
         // pushing stop or quit below the tray's first visible screen.
-        let mut models = self.models();
+        let mut models = Vec::with_capacity(self.profiles.len() + 1);
+        models.extend(self.models().map(ModelChoice::into_item));
         models.push(Item::new(
             self.tr("配置渠道与模型", "Manage providers and models"),
             Providers,
@@ -1214,7 +1267,7 @@ impl Controls {
                 Messages(crate::messages::View::TIMELINE),
             ),
         ];
-        if !task.active() {
+        if self.can_switch_session(task) {
             conversations.extend([
                 Item::new(self.tr("新建并固定", "New conversation"), New),
                 Item::new(self.tr("恢复并固定", "Resume and pin"), Sessions),
@@ -1229,19 +1282,25 @@ impl Controls {
         if visible {
             items.push(Item::new(self.tr("收起输入框", "Hide input"), Hide));
         }
-        for item in self.commands(task) {
-            if item.label == "/retry" {
+        for (name, hint, command) in self.commands(task) {
+            if name == "retry" {
                 continue;
             }
-            if let Some(
-                command @ (Settings | Microphones | Reload | Help | Stop | CancelCompaction(_)
-                | Continue | Quit),
-            ) = item.command
-            {
+            if matches!(
+                command,
+                Settings
+                    | Microphones
+                    | Reload
+                    | Help
+                    | Stop
+                    | CancelCompaction(_)
+                    | Continue
+                    | Quit
+            ) {
                 let label = if command == Settings {
-                    self.tr("设置", "Settings").to_owned()
+                    self.tr("设置", "Settings")
                 } else {
-                    item.hint
+                    hint
                 };
                 items.push(Item::new(label, command));
             }
@@ -1258,17 +1317,30 @@ impl Controls {
 // Menu labels cross UTF-16 and D-Bus boundaries. Only the displayed string
 // is sanitized, never the actual profile id sent back by a selection.
 pub fn clean(value: &str) -> String {
-    value
-        .chars()
-        .take(200)
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
+    menu_label(value).into_owned()
+}
+
+fn menu_label(value: &str) -> Cow<'_, str> {
+    const LIMIT: usize = 200;
+    // Short printable ASCII identifiers already have their exact menu
+    // representation. Most can be searched without allocating a label.
+    if value.len() <= LIMIT && value.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(
+        value
+            .chars()
+            .take(LIMIT)
+            .map(|c| {
+                if c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

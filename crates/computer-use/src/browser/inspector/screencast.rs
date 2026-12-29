@@ -47,7 +47,7 @@ impl State {
                 if firefox {
                     return epoch - stamp;
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 {
                     use rustix::time::{ClockId, clock_gettime};
                     let t = clock_gettime(ClockId::Monotonic);

@@ -46,6 +46,8 @@ impl App {
                 let value = if Previous::capture() != Some(source) {
                     Err(anyhow::anyhow!("selection window lost focus"))
                 } else if quote {
+                    #[cfg(target_os = "macos")]
+                    let text = cyberhand_computer_use::access::selected_text(source.pid);
                     #[cfg(windows)]
                     let text = cyberhand_computer_use::access::selected_text(source.handle);
                     #[cfg(target_os = "linux")]
@@ -108,6 +110,11 @@ impl App {
 #[cfg(target_os = "linux")]
 fn selected(source: Previous) -> Result<Vec<PathBuf>> {
     crate::clipboard::selected_files(source.target)
+}
+
+#[cfg(target_os = "macos")]
+fn selected(source: Previous) -> Result<Vec<PathBuf>> {
+    cyberhand_computer_use::access::selected_files(source.pid)
 }
 
 #[cfg(windows)]

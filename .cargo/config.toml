@@ -21,3 +21,9 @@ X86_64_PC_WINDOWS_MSVC_TURBOJPEG_SOURCE = { value = "vendor", force = true }
 X86_64_PC_WINDOWS_MSVC_TURBOJPEG_STATIC = { value = "1", force = true }
 X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_SOURCE = { value = "vendor", force = true }
 X86_64_UNKNOWN_LINUX_GNU_TURBOJPEG_STATIC = { value = "1", force = true }
+X86_64_APPLE_DARWIN_TURBOJPEG_SOURCE = { value = "vendor", force = true }
+X86_64_APPLE_DARWIN_TURBOJPEG_STATIC = { value = "1", force = true }
+AARCH64_APPLE_DARWIN_TURBOJPEG_SOURCE = { value = "vendor", force = true }
+AARCH64_APPLE_DARWIN_TURBOJPEG_STATIC = { value = "1", force = true }
+# SCScreenshotManager is available starting with macOS Sonoma.
+MACOSX_DEPLOYMENT_TARGET = { value = "14.0" }

@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
+        os: [ubuntu-24.04, windows-2025, macos-26, macos-26-intel]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,7 +43,7 @@ jobs:
             ~/.cargo/registry/cache
             target/debug
           # A restored CMake cache can keep a previous compiler even after CC changes.
-          key: ci-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ env.CLANG_HASH }}-${{ hashFiles('Cargo.lock', '.github/actions/native-tools/action.yml', '.cargo/config.toml', 'crates/computer-use/msvc-jpeg.cmake') }}
+          key: ci-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ env.CLANG_HASH }}-${{ hashFiles('Cargo.lock', '.github/actions/native-tools/action.yml', '.cargo/config.toml', 'crates/computer-use/msvc-jpeg.cmake') }}
       - name: Check formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
@@ -69,9 +69,14 @@ jobs:
       - name: Verify a single executable without a search path
         run: |
           cargo build --locked --bin cyberhand
-          python .github/scripts/package.py --check-cli target/debug/cyberhand
+          ${{ runner.os == 'macOS' && 'python3' || 'python' }} .github/scripts/package.py --check-cli target/debug/cyberhand
       - name: Verify the optimized JPEG build
-        run: python .github/scripts/package.py --check-jpeg target/debug
+        run: ${{ runner.os == 'macOS' && 'python3' || 'python' }} .github/scripts/package.py --check-jpeg target/debug
+      - name: Verify the relocatable Mac library against its public header
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --manifest-path crates/computer-use-ffi/Cargo.toml --locked --target-dir target
+          python3 -B crates/computer-use-ffi/bundle.py target/debug target/mac-abi.zip
       - name: Link the documented Rust host outside the workspace
         if: runner.os == 'Windows'
         run: python -B .github/scripts/embedding.py

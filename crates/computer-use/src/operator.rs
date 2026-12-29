@@ -96,6 +96,10 @@ impl Operator {
                 .monitor(stop, token)
                 .await
         }
+        #[cfg(target_os = "macos")]
+        {
+            crate::desktop::macos::monitor_accessibility(stop, token).await
+        }
         #[cfg(target_os = "linux")]
         {
             crate::desktop::linux::monitor_accessibility(stop, token).await

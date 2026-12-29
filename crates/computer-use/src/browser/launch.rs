@@ -75,6 +75,26 @@ impl BrowserPackage {
     pub fn relative_executable(self, headed: bool) -> Option<&'static str> {
         match self {
             Self::ChromiumHeadlessShell if headed => None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Chromium => Some(
+                "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            ),
+            #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+            Self::Chromium => Some(
+                "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            ),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::ChromiumHeadlessShell => {
+                Some("chrome-headless-shell-mac-arm64/chrome-headless-shell")
+            }
+            #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+            Self::ChromiumHeadlessShell => {
+                Some("chrome-headless-shell-mac-x64/chrome-headless-shell")
+            }
+            #[cfg(target_os = "macos")]
+            Self::Firefox => Some("firefox/Nightly.app/Contents/MacOS/firefox"),
+            #[cfg(target_os = "macos")]
+            Self::WebKit => Some("Playwright.app/Contents/MacOS/Playwright"),
             #[cfg(windows)]
             Self::Chromium => Some("chrome-win64/chrome.exe"),
             #[cfg(windows)]
@@ -134,6 +154,8 @@ impl BrowserPackage {
         let cache = env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+        #[cfg(target_os = "macos")]
+        let cache = dirs::cache_dir();
         let root = env::var_os("PLAYWRIGHT_BROWSERS_PATH")
             .map(PathBuf::from)
             .or_else(|| cache.map(|p| p.join("ms-playwright")))?;
@@ -259,6 +281,34 @@ impl Engine {
                 Self::MsedgeCanary => vec![],
                 Self::Firefox | Self::WebKit => vec![],
             }
+        };
+        #[cfg(target_os = "macos")]
+        let paths: Vec<_> = {
+            // Launch the actual bundle executable so that the browser
+            // process retains its private pipe endpoints and profile.
+            let apps: &[&str] = match self {
+                Self::Chromium => &["Chromium", "Google Chrome", "Microsoft Edge"],
+                Self::Chrome => &["Google Chrome"],
+                Self::ChromeBeta => &["Google Chrome Beta"],
+                Self::ChromeDev => &["Google Chrome Dev"],
+                Self::ChromeCanary => &["Google Chrome Canary"],
+                Self::Msedge => &["Microsoft Edge"],
+                Self::MsedgeBeta => &["Microsoft Edge Beta"],
+                Self::MsedgeDev => &["Microsoft Edge Dev"],
+                Self::MsedgeCanary => &["Microsoft Edge Canary"],
+                Self::Firefox | Self::WebKit => &[],
+            };
+            [
+                Some(PathBuf::from("/Applications")),
+                dirs::home_dir().map(|p| p.join("Applications")),
+            ]
+            .into_iter()
+            .flatten()
+            .flat_map(|root| {
+                apps.iter()
+                    .map(move |name| root.join(format!("{name}.app/Contents/MacOS/{name}")))
+            })
+            .collect()
         };
         paths
             .into_iter()
@@ -858,7 +908,7 @@ impl Launch {
         } else {
             command(&exe)?
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let mut cmd = command(&exe)?;
         cmd.envs(&self.env);
         if self.browser.inspector() {
@@ -906,7 +956,7 @@ impl Launch {
                     if !proxy.bypass.is_empty() {
                         #[cfg(windows)]
                         cmd.arg(format!("--curl-noproxy={}", proxy.bypass));
-                        #[cfg(target_os = "linux")]
+                        #[cfg(unix)]
                         cmd.args(
                             proxy
                                 .bypass

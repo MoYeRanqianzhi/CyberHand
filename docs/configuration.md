@@ -89,7 +89,7 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
 | `mcp` | `{}` | 以服务名为键的 stdio MCP 服务，每项含 `command`（必填）、`args` 和可选的 `description` |
 | `skills` | `[]` | Skill 目录或其上一级目录。相对路径从配置目录解析 |
 
-`shell_program` 设为 `auto` 时，Windows 依次查找 Git Bash、PowerShell 7、Windows PowerShell 和 cmd，Linux 优先 Bash，找不到时用 sh。自定义解释器按文件名识别 PowerShell 和 cmd，其他程序须支持 `-c`。`file_access` 不限制 Shell、MCP 或桌面操作，工作目录也不能隔离这些进程的系统权限。各项行为详见[模型、工作目录与权限](agent-and-exec.md#模型工作目录与权限)和[搜索、MCP 与 Skill](agent-and-exec.md#搜索mcp-与-skill)。
+`shell_program` 设为 `auto` 时，Windows 依次查找 Git Bash、PowerShell 7、Windows PowerShell 和 cmd，macOS 和 Linux 优先 Bash，找不到时用 sh。自定义解释器按文件名识别 PowerShell 和 cmd，其他程序须支持 `-c`。`file_access` 不限制 Shell、MCP 或桌面操作，工作目录也不能隔离这些进程的系统权限。各项行为详见[模型、工作目录与权限](agent-and-exec.md#模型工作目录与权限)和[搜索、MCP 与 Skill](agent-and-exec.md#搜索mcp-与-skill)。
 
 ### exec
 
@@ -103,7 +103,7 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
 
 ### cursor
 
-Agent 光标的显示策略，适用于 Windows 与 X11。Wayland 始终使用系统指针。
+Agent 光标的显示策略，适用于 Windows、macOS 与 X11。Wayland 始终使用系统指针。
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -117,7 +117,7 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 
 ### stop
 
-停止手势，适用于 Windows 与 X11。Wayland 没有全局按键监听。
+停止手势，适用于 Windows、macOS 与 X11。Wayland 没有全局按键监听。
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -285,6 +285,9 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 | 14 个快捷键字段 | 见快捷键表 | `wake`、`focus`、`dismiss`、`dismiss_all`、`hide_all`、`force_stop`、`attach`、`toggle_input`、`voice_once`、`pause_recording`、`resume_recording`、`retake_recording`、`quote`、`snip`。每项为 `{"keys": [...], "interval_ms": 400}`，设为 `null` 即关闭。`quote` 与 `snip` 默认不绑定 | [快捷键与外观](harness.md#快捷键与外观) |
 | `glass_cursor` | `true` | 坐标操作使用流光主光标 | [快捷键与外观](harness.md#快捷键与外观) |
 | `glass_annotations` | `true` | 批注使用流光效果 | [快捷键与外观](harness.md#快捷键与外观) |
+| `traffic_lights` | macOS 为 `true`，其他平台为 `false` | 在窗口左上角显示半透明彩色玻璃按钮，只显示当前窗口可用的操作 | [浮窗位置与玻璃效果](harness.md#浮窗位置与玻璃效果) |
+| `uniform_text` | `false` | 开启后文字统一使用系统主题对应的深色或浅色，关闭时根据背景明暗自动调整 | [浮窗位置与玻璃效果](harness.md#浮窗位置与玻璃效果) |
+| `frosted_glass` | `false` | 开启磨砂背板，减弱玻璃下方的画面细节 | [浮窗位置与玻璃效果](harness.md#浮窗位置与玻璃效果) |
 | `smooth_pointer` | `true` | 坐标操作前平滑移动系统鼠标 | [快捷键与外观](harness.md#快捷键与外观) |
 | `keep_open_after_send` | `false` | 发送文字或原声后保留浮窗 | [语音输入与转写](harness.md#语音输入与转写) |
 | `auto_record_next_turn` | `false` | 原声对话中，回复播完后自动开始下一段录音 | [语音输入与转写](harness.md#语音输入与转写) |
@@ -294,7 +297,7 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 | `voice_wake` | 无，即关闭 | `url` 与 `keywords` 必填；`enabled` 默认 `false`；可选 `turn_url` 与 `api_key_env` | [语音播报与语音唤醒](harness.md#语音播报与语音唤醒) |
 | `idle_compact` | 无，即关闭 | `before_minutes` 默认 5，`min_tokens` 默认 16384，`allow_cache_ttl_under_10_minutes` 默认 `false`。写空对象 `{}` 即采用这些默认值 | [闲时压缩](harness.md#闲时压缩) |
 
-全局快捷键和流光光标只在 Windows 与 X11 上生效。Wayland 保留已保存的设置，但不注册全局按键。
+全局快捷键和流光光标只在 Windows、macOS 与 X11 上生效。Wayland 保留已保存的设置，但不注册全局按键。
 
 ## 个人指令
 
@@ -315,7 +318,7 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 | `CYBERHAND_HARNESS_EXE` | 由 Harness 为内置 Agent 的 `shell` 工具设置，指向当前运行的 Harness 程序 |
 | `XDG_SESSION_TYPE`、`WAYLAND_DISPLAY` | Linux 据此选择 Wayland 或 X11 后端。显式的 `XDG_SESSION_TYPE=wayland` 或 `x11` 优先，否则根据 `WAYLAND_DISPLAY` 判断 |
 | `DISPLAY`、`XAUTHORITY` | X11 连接。会过滤环境变量的 MCP 客户端需要转发它们 |
-| `TMPDIR` | Linux 截图临时目录的起点，未设置时使用 `/tmp` |
+| `TMPDIR` | Linux 和 macOS 截图临时目录的起点，未设置时使用 `/tmp` |
 
 测试脚本另用 `CYBERHAND_TEST_URL`、`CYBERHAND_TEST_KEY` 等变量，见[自动化与实机测试](benchmarks.md#自动化与实机测试)。
 

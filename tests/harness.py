@@ -38,12 +38,12 @@ MARGINS = [(12, 60, True), (37, 33, True), (311, 19, True), (585, 87, True),
            (611, 60, True), (114, 104, True), (311, 60, False)]
 
 
-def until(predicate, message, timeout=12):
+def until(predicate, message, timeout=12, *, interval=.002):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if result := predicate():
             return result
-        time.sleep(.002)
+        time.sleep(interval)
     raise TimeoutError(message)
 
 
@@ -295,6 +295,9 @@ class Xvfb:
         hwnd = self.foreground()
         if hwnd <= 1 or hwnd == self.baseline:
             return False
+        return self.owned(hwnd, pid, title)
+
+    def owned(self, hwnd, pid, title):
         # A second launch must recall the original process. A window
         # title alone cannot distinguish two instances of the editor.
         kind, size, count, left = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong()
@@ -315,6 +318,55 @@ class Xvfb:
             return name.value == title.encode()
         finally:
             self.lib.XFree(name)
+
+    def commands(self, pid, height):
+        """Find the editor's non-activating picker at a given logical height."""
+        x, d = self.lib, self.display
+        root, parent = c.c_ulong(), c.c_ulong()
+        children = c.POINTER(c.c_ulong)()
+        count = c.c_uint()
+        scale = self.editor()[3]
+        assert x.XQueryTree(d, x.XDefaultRootWindow(d), c.byref(root), c.byref(parent),
+                            c.byref(children), c.byref(count))
+        try:
+            for i in reversed(range(count.value)):
+                hwnd = children[i]
+                if not self.owned(hwnd, pid, "CyberHand commands"):
+                    continue
+                # The picker can disappear between the title and geometry
+                # replies. Ignore an obsolete ID and observe the next paint.
+                fields = [c.c_int() for _ in range(6)]
+                if x.XGetGeometry(d, c.c_ulong(hwnd), c.byref(root),
+                                  *(c.byref(field) for field in fields)):
+                    if abs(fields[3].value - height * scale) > 1:
+                        continue
+                    # XQueryTree also reports unmapped windows. The child
+                    # must be visible at its center before its first paint
+                    # counts. Otherwise first-use driver work is charged
+                    # to the key following the slash, or missed entirely.
+                    px = fields[0].value + fields[2].value // 2
+                    py = fields[1].value + fields[3].value // 2
+                    child = c.c_ulong()
+                    if x.XTranslateCoordinates(d, root, root, px, py, c.byref(c.c_int()),
+                                               c.byref(c.c_int()), c.byref(child)) and child.value == hwnd:
+                        return hwnd
+        finally:
+            x.XFree(children)
+
+    def command_pixels(self, send, hwnd, top, height):
+        """Compare the same visible strip after an edit with unchanged geometry."""
+        # Use actual window coordinates. The facing edge can change sides
+        # on a short display. Skip the side shadows and the scroll thumb.
+        fields = [c.c_int() for _ in range(6)]
+        assert self.lib.XGetGeometry(self.display, c.c_ulong(hwnd), c.byref(c.c_ulong()),
+                                     *(c.byref(field) for field in fields))
+        scale = self.editor()[3]
+        margin = round(22 * scale)
+        region = (fields[0].value + margin, fields[1].value + round(top * scale),
+                  fields[2].value - 2 * margin, round(height * scale))
+        result = send("--no-cursor", "screenshot", "--region", *map(str, region), "--base64")
+        assert result["status"] == "ok"
+        return result["jpeg_base64"]
 
 
 class Exchange:
@@ -722,7 +774,29 @@ def exercise_pipeline(control, pending, pid):
         before_mib=before["rss_mib"], after_mib=after["rss_mib"])
 
 
-def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
+def command_navigation(pid, seconds, press, *, same_choices=False):
+    """Alternate two selections or two filters with identical visible results."""
+    keys = ("o", "backspace") if same_choices else ("down", "up")
+    for rate in (30, 60):
+        count = seconds * rate
+        before = resources(pid)
+        start = time.perf_counter()
+        for i in range(count):
+            press(keys[i % 2])
+            # Pace from the same origin. Count delivered key presses,
+            # not displayed frames, since slow renderers can coalesce.
+            delay = start + (i + 1) / rate - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+        elapsed = time.perf_counter() - start
+        after = resources(pid)
+        totals = {"filter_keys" if same_choices else "navigation_keys": count}
+        log(**totals, keys_per_second=rate, elapsed_ms=round(elapsed * 1000, 3),
+            cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3), rss_mib=after["rss_mib"])
+
+
+def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, expect_reuse,
+             cold_commands, navigation):
     root = Path(env["CYBERHAND_HOME"])
     settings = root / "app.jsonc"
     # No enabled flag means no connections, even across a restart.
@@ -836,6 +910,50 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         assert proc.wait(timeout=12) == 0
 
     assert not control("status", error="not_running")["running"]
+    if cold_commands:
+        # A warm shader cache can conceal a second driver compilation
+        # when opening the first popup. Keep the input connection warm
+        # while giving each new process its own empty graphics cache.
+        launches, slashes, cpu = [], [], []
+        for index in range(samples):
+            with tempfile.TemporaryDirectory(prefix="harness-cache-") as cache:
+                env = dict(env, XDG_CACHE_HOME=cache, MESA_SHADER_CACHE_DIR=cache)
+                start = time.perf_counter_ns()
+                proc = launch()
+                try:
+                    until(focused, "cold editor did not acquire focus", 30)
+                    launches.append((time.perf_counter_ns() - start) / 1e6)
+                    time.sleep(.2)
+                    if not index and idle:
+                        log(phase="visible_editor")
+                        observe_idle(proc.pid, idle, connected=False)
+                    before = resources(proc.pid)
+                    start = time.perf_counter_ns()
+                    gesture("press", "/")
+                    until(lambda: desk.commands(proc.pid, 432), "cold slash did not map",
+                          interval=.0004)
+                    slashes.append((time.perf_counter_ns() - start) / 1e6)
+                    cpu.append(resources(proc.pid)["cpu_ms"] - before["cpu_ms"])
+                    if not index and idle:
+                        time.sleep(.2)
+                        log(phase="visible_commands")
+                        observe_idle(proc.pid, idle, connected=False)
+                    gesture("press", "esc")
+                    until(lambda: not desk.commands(proc.pid, 432), "cold menu stayed visible")
+                    close()
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=10)
+
+        def distribution(values):
+            return dict(p50=round(statistics.median(values), 3),
+                        p95=round(sorted(values)[math.ceil(.95 * len(values)) - 1], 3),
+                        maximum=round(max(values), 3))
+
+        log(samples=samples, cold_focus_ms=distribution(launches),
+            first_slash_ms=distribution(slashes), first_slash_cpu_ms=distribution(cpu))
+        return
     start = time.perf_counter_ns()
     proc = launch()
     if isinstance(desk, Windows):
@@ -1164,8 +1282,188 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
     assert control("messages", message_id)["message"] == original
     until(restored, "submission kept focus")
     wake()
+    if isinstance(desk, Xvfb):
+        # Measure the real CLI, input guards and X server replies together.
+        # Each edit changes the row count in this fixed local catalog. Do
+        # not use an elapsed sleep as evidence that a query was handled.
+        editor = desk.foreground()
+
+        def filter_cycle():
+            changed, edits = 0, []
+            for token, height in [("/", 432), ("n", 330), ("e", 160), ("w", 92),
+                                  ("backspace", 160), ("w", 92)]:
+                start = time.perf_counter_ns()
+                gesture("press", token)
+                hwnd = until(lambda: desk.commands(proc.pid, height),
+                             f"missing picker after {token} at {height} DIPs", interval=.0004)
+                ms = (time.perf_counter_ns() - start) / 1e6
+                if token == "/":
+                    original_picker = hwnd
+                    open_ms = ms
+                else:
+                    changed += hwnd != original_picker
+                    edits.append(ms)
+                assert desk.foreground() == editor
+                time.sleep(.06)
+            gesture("press", "esc")
+            until(lambda: not desk.commands(proc.pid, 92), "Esc left /new visible")
+            if expect_reuse:
+                assert not changed, "filtering recreated the picker"
+            return open_ms, edits, changed
+
+        # Keep the first draw and the first five edits out of both
+        # repeated-call distributions and their CPU interval. A driver
+        # can compile another shader variant on first use in this process.
+        first_slash, first_edits, _ = filter_cycle()
+        opened, filtered, changed = [], [], 0
+        before = resources(proc.pid)
+        for _ in range(samples):
+            ms, edits, changes = filter_cycle()
+            opened.append(ms)
+            filtered.extend(edits)
+            changed += changes
+        assert pin() == first and focused()
+        log(command_edits=len(filtered), changed_window=changed,
+            first_slash_ms=round(first_slash, 3),
+            first_five_filter_ms=[round(t, 3) for t in first_edits],
+            open_p50_ms=round(statistics.median(opened), 3),
+            open_p95_ms=round(sorted(opened)[math.ceil(.95 * len(opened)) - 1], 3),
+            open_max_ms=round(max(opened), 3),
+            filter_p50_ms=round(statistics.median(filtered), 3),
+            filter_p95_ms=round(sorted(filtered)[math.ceil(.95 * len(filtered)) - 1], 3),
+            filter_max_ms=round(max(filtered), 3),
+            start=before, end=resources(proc.pid))
+        if navigation:
+            gesture("press", "/")
+            current = until(lambda: desk.commands(proc.pid, 432), "missing navigation picker")
+
+            def selection():
+                return desk.command_pixels(send, current, 44, 68)
+
+            time.sleep(.1)
+            first_row = selection()
+            gesture("press", "down")
+            until(lambda: selection() != first_row, "selection never moved")
+            gesture("press", "up")
+            until(lambda: selection() == first_row, "selection left stale pixels")
+            command_navigation(proc.pid, navigation, lambda key: gesture("press", key))
+            until(lambda: selection() == first_row, "selection drifted during repeats")
+            assert current == desk.commands(proc.pid, 432) and desk.foreground() == editor
+            gesture("press", "esc")
+            until(lambda: not desk.commands(proc.pid, 432), "navigation picker stayed open")
+
+            # A resize can reach the X server before the new glyphs.
+            # Compare the bottom row at the same desktop point across
+            # /ne and /new. Require a settled reference for each, then
+            # count the cost of input, polling, capture and JPEG encoding.
+            # Keep this separate from the lighter geometry measurements.
+            def bottom_row(height):
+                hwnd = desk.commands(proc.pid, height)
+                if hwnd:
+                    return desk.command_pixels(send, hwnd, height - 48, 34)
+
+            reference = {}
+            for text, height in [("/ne", 160), ("w", 92)]:
+                gesture("text", text)
+                until(lambda: desk.commands(proc.pid, height), "missing reference menu")
+                time.sleep(.1)
+                reference[height] = bottom_row(height)
+            assert all(reference.values()) and reference[160] != reference[92]
+            times = []
+            for _ in range(samples):
+                for key, height in [("backspace", 160), ("w", 92)]:
+                    start = time.perf_counter_ns()
+                    gesture("press", key)
+                    until(lambda: bottom_row(height) == reference[height],
+                          f"stale command pixels after {key}", interval=.0004)
+                    times.append((time.perf_counter_ns() - start) / 1e6)
+            log(verified_rows=len(times), pixel_p50_ms=round(statistics.median(times), 3),
+                pixel_p95_ms=round(sorted(times)[math.ceil(.95 * len(times)) - 1], 3),
+                pixel_max_ms=round(max(times), 3))
+            assert pin() == first and focused()
+            # A case change keeps the same candidates. An exact /new
+            # followed by a folded /NEW may share pixels but must lose
+            # the right to run. Enter completes it. A subsequent edit
+            # must still operate on the input, not on a pin notice.
+            gesture("press", "ctrl+a")
+            gesture("text", "/NEW")
+            time.sleep(.06)
+            assert bottom_row(92) == reference[92]
+            gesture("press", "enter")
+            gesture("press", "backspace")
+            until(lambda: bottom_row(160) == reference[160], "stale action after case edit")
+            assert pin() == first and focused()
+            gesture("press", "esc")
+            until(lambda: not desk.commands(proc.pid, 160), "pixel test picker stayed open")
+
+            # Both models have the local/ prefix. Filtering from "l" to
+            # "lo" must reset a selected second row. Further edits need
+            # only the editor paint while the menu looks the same.
+            gesture("text", "/model l")
+            models = until(lambda: desk.commands(proc.pid, 126), "missing model choices")
+
+            def model_rows():
+                hwnd = desk.commands(proc.pid, 126)
+                if hwnd:
+                    if expect_reuse:
+                        assert hwnd == models
+                    return desk.command_pixels(send, hwnd, 44, 68)
+
+            time.sleep(.1)
+            choices = model_rows()
+            assert choices
+            gesture("press", "down")
+            until(lambda: (rows := model_rows()) and rows != choices, "second model never highlighted")
+            gesture("press", "o")
+            until(lambda: model_rows() == choices, "model highlight survived filtering")
+            gesture("press", "backspace")
+            time.sleep(.06)
+            assert model_rows() == choices
+            command_navigation(proc.pid, navigation, lambda key: gesture("press", key),
+                               same_choices=True)
+            until(lambda: model_rows() == choices, "model rows drifted during repeated edits")
+            assert focused()
+            gesture("text", "ocal/other")
+            until(lambda: desk.commands(proc.pid, 92), "missing exact model after repeated edits")
+            gesture("press", "esc")
+            until(lambda: not desk.commands(proc.pid, 92), "model picker stayed open")
     second = switch("/new")
     assert second != first, "no fresh pinned session"
+    if isinstance(desk, Xvfb):
+        if navigation:
+            # Send a complete edit and Enter through the real keyboard
+            # path without waiting for any intermediate menu geometry.
+            # Check the committed pin, even if a fast sequence coalesced
+            # into a single paint. Each command needs its own consent.
+            seen = {first, second}
+            times = []
+            for _ in range(samples):
+                start = time.perf_counter_ns()
+                second = switch("/new")
+                times.append((time.perf_counter_ns() - start) / 1e6)
+                assert second not in seen and focused()
+                seen.add(second)
+            log(rapid_confirmations=len(times), confirm_p50_ms=round(statistics.median(times), 3),
+                confirm_p95_ms=round(sorted(times)[math.ceil(.95 * len(times)) - 1], 3),
+                confirm_max_ms=round(max(times), 3))
+        # At the fixed facing edge, the last row of /ne and the single
+        # row of /new occupy the same desktop point. Resize under the
+        # stationary pointer and click once. The new label must own the
+        # click even when no MotionNotify follows the resize.
+        gesture("text", "/ne")
+        until(lambda: desk.commands(proc.pid, 160), "expected three /ne choices")
+        left, top, width, scale = desk.editor()
+        point = str(left + width // 2), str(top - round(4 * scale))
+        assert send("--no-cursor", "move", *point)["status"] == "ok"
+        gesture("press", "w")
+        until(lambda: desk.commands(proc.pid, 92), "expected just /new")
+        # The geometry checkpoint precedes the software frame submission.
+        # Do not depend on an early, deliberately ignored pointer event.
+        time.sleep(.06)
+        assert send("--no-cursor", "click", *point)["status"] == "ok"
+        until(lambda: pin() != second, "click after filtering missed /new")
+        assert focused() and pin() != first
+        log(command_click="stationary pointer after filtering")
     for command, sid in [("/resume", first), ("/pin", second)]:
         assert switch(f"{command} {sid}") == sid, f"{command} selected the wrong session"
     close()
@@ -1207,14 +1505,19 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         desk.check_glass(receiver, send, MARGINS)
         assert control("pin", first)["pinned_session"] == first
         (root / "case sample.txt").write_text("attachment-value-842")
+        (root / "case other.txt").write_text("unselected-file-209")
         gesture("press", "up")
         # Loading the journal and enumerating the directory each complete
         # asynchronously. Verify the resulting message at the model edge.
         time.sleep(.25)
         gesture("press", "up")
         gesture("press", "down")
-        gesture("text", "-reused @case sample")
-        time.sleep(.35)
+        gesture("text", "-reused @case")
+        pair = until(lambda: desk.commands(proc.pid, 126), "missing two file choices")
+        gesture("text", " sample")
+        single = until(lambda: desk.commands(proc.pid, 92), "missing filtered file choice")
+        if expect_reuse:
+            assert pair == single, "file filtering recreated the picker"
         gesture("press", "enter")
         # The thumbnail extends below the bar. Clicking its body selects
         # the file, while the space beside it still belongs to the desktop.
@@ -1234,7 +1537,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         gesture("press", "alt+x")
         request = next_request()
         assert "after-restart-reused" in request.text and "attachment-value-842" in request.text
-        assert "@case sample" not in request.text
+        assert "@case sample" not in request.text and "unselected-file-209" not in request.text
         request.call("shell", command='"$CYBERHAND_HARNESS_EXE" status')
         request = next_request()
         receipt = next(json.loads(m["content"]) for m in reversed(request.payload["messages"])
@@ -1251,6 +1554,46 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         settled()
         log(history="ok", file_picker="ok", self_status="ok", cancel_task="ok")
 
+        # Hold a real request across the entire edit. Enter while the
+        # worker owns the journal must neither steer it nor queue a switch.
+        # Releasing that worker must replace the explanation with the one
+        # actionable row, without requiring another keystroke to refresh.
+        busy = control("new")["pinned_session"]
+        wake()
+        enter("hold-session")
+        held = next_request()
+        until(restored, "editor stayed open after admission")
+        wake()
+        editor = desk.foreground()
+        enter("/new")
+        waiting = until(lambda: desk.commands(proc.pid, 54), "busy /new did not show its explanation")
+        if expect_reuse:
+            # An unavailable command and a typo have identical geometry.
+            # The actual rendered explanations must differ and come back
+            # exactly on Backspace without clearing the editor or its pin.
+            def heading():
+                return desk.command_pixels(send, waiting, 10, 34)
+
+            time.sleep(.08)
+            explanation = heading()
+            gesture("press", "z")
+            until(lambda: heading() != explanation, "busy /new looks like a typo")
+            gesture("press", "backspace")
+            until(lambda: heading() == explanation, "busy command explanation stayed stale")
+            gesture("press", "enter")
+        assert control("status")["active"] and pin() == busy and server.pending.empty()
+        held.finish("session-released")
+        settled()
+        until(lambda: desk.commands(proc.pid, 92), "idle /new was not refreshed")
+        assert focused() and desk.foreground() == editor and pin() == busy and server.pending.empty()
+        gesture("press", "enter")
+        until(lambda: control("status")["pinned_session"] != busy, "second Enter did not run /new")
+        assert pin() not in (first, busy) and server.pending.empty()
+        assert control("pin", first)["pinned_session"] == first
+        control("hide-all")
+        until(restored, "confirmation retained focus")
+        log(busy_command="requires a fresh confirmation")
+
         wake()
         enter("hold-open")
         pending = next_request()
@@ -1264,6 +1607,15 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic):
         assert not report.payload.get("tools")
         until(lambda: control("status")["task"] == "stopped", "stopped button stayed stale")
         assert focused() and desk.foreground() == before
+        if expect_reuse:
+            # The stop signal releases native input while the private
+            # report is still outstanding. The old worker owns the pin.
+            stopped_pin = pin()
+            enter("/new")
+            until(lambda: desk.commands(proc.pid, 54), "closing worker offered a new session")
+            assert pin() == stopped_pin and focused() and server.pending.empty()
+            gesture("press", "esc")
+            until(lambda: not desk.commands(proc.pid, 54), "explanation did not dismiss")
         # Click the button on the same window before the closing model
         # returns. Reopening the editor would mask a stale action or hitbox.
         assert send("--no-cursor", "click", *desk.action_center())["status"] == "ok"
@@ -2166,12 +2518,24 @@ def main():
     parser.add_argument("app", type=Path)
     parser.add_argument("--samples", type=int, default=12)
     parser.add_argument("--idle", type=float, default=5)
+    parser.add_argument("--expect-reuse", action="store_true",
+                        help="verify retained picker IDs and busy-command feedback on Xvfb")
+    parser.add_argument("--cold-commands", action="store_true",
+                        help="only measure fresh Xvfb launches and the first slash in each")
+    parser.add_argument("--navigation", type=int, default=0,
+                        help="seconds per command navigation rate on Xvfb")
     parser.add_argument("--virtual-mic", action="store_true",
                         help="exercise a private PulseAudio source named cyberhand_test_mic on Xvfb")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--xvfb", action="store_true")
     mode.add_argument("--interactive", action="store_true")
     args = parser.parse_args()
+    if args.expect_reuse and not args.xvfb:
+        parser.error("--expect-reuse requires --xvfb")
+    if args.navigation < 0 or (args.navigation and (not args.xvfb or args.cold_commands)):
+        parser.error("--navigation requires non-negative seconds and a regular --xvfb run")
+    if args.cold_commands and (not args.xvfb or args.expect_reuse or args.virtual_mic):
+        parser.error("--cold-commands requires --xvfb without --expect-reuse or --virtual-mic")
     if not __debug__ or args.samples < 1 or not math.isfinite(args.idle) or args.idle < 0:
         parser.error("enable assertions, use positive samples and a non-negative idle interval")
     if args.virtual_mic and (not args.xvfb or os.getenv("PULSE_SOURCE") != "cyberhand_test_mic"
@@ -2202,7 +2566,8 @@ def main():
             driver = environment(home)
             with service(cli, driver), connection(cli, driver) as send, ExitStack() as cleanup:
                 exercise(args.app.resolve(strict=True), env, server, desk, send,
-                         args.samples, args.idle, cleanup, args.virtual_mic)
+                         args.samples, args.idle, cleanup, args.virtual_mic, args.expect_reuse,
+                         args.cold_commands, args.navigation)
         finally:
             server.shutdown()
             worker.join()

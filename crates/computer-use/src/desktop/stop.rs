@@ -102,7 +102,7 @@ pub(super) struct Sequence {
     keys: Vec<u8>,
     interval: u32,
     held: State,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     initial: State,
     matched: usize,
     last: u32,
@@ -128,7 +128,7 @@ impl Sequence {
 
     // A tagged release can retire a tap caught halfway through the initial
     // snapshot. It must never erase a later, independently observed press.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn release_snapshot(&mut self, code: u8) {
         if self.initial.has_key(code) {
             self.initial.set_key(code, false);
@@ -150,7 +150,7 @@ impl Sequence {
             keys,
             interval: policy.interval_ms,
             held,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             initial: held,
             matched: 0,
             last: 0,
@@ -160,7 +160,7 @@ impl Sequence {
     /// Both platforms timestamp input in wrapping 32-bit milliseconds.
     /// Match on the last down so release of the final key cannot delay stop.
     pub fn event(&mut self, code: u8, down: bool, time: u32) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.initial.set_key(code, false);
         if !down {
             self.held.set_key(code, false);

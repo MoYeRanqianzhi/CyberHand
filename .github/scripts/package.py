@@ -1,5 +1,7 @@
 """Verify the native build and check the executable in isolation."""
 import os
+import platform
+import plistlib
 from pathlib import Path
 import re
 import shutil
@@ -17,7 +19,10 @@ def check_jpeg(profile):
         raise SystemExit(f"No bundled libjpeg-turbo build under {profile}")
     windows = sys.platform == "win32"
     driver = "clang-cl" if windows else "clang"
-    expected = shutil.which(driver)
+    # /usr/bin/clang can be a dispatcher. Compare against the selected
+    # Xcode toolchain itself, which is also what CMake records on macOS.
+    expected = (subprocess.check_output(["xcrun", "--find", driver], text=True).strip()
+                if sys.platform == "darwin" else shutil.which(driver))
     if not expected:
         raise SystemExit(f"Missing native compiler: {driver}")
     required = {"CMAKE_BUILD_TYPE": "Release", "WITH_SIMD_INT": "1",
@@ -43,7 +48,7 @@ def check_jpeg(profile):
         # A Rust CPU flag alone does not select the native codec's target.
         # A stale CMake cache must not silently mix two instruction sets.
         tier = os.environ.get("CPU_LEVEL")
-        if tier:
+        if tier and sys.platform != "darwin":
             march = ("/clang:" if windows else "") + f"-march=x86-64-{tier}"
             # The baseline uses the toolchain default. Also reject a
             # second flag that could override the requested level.
@@ -82,6 +87,37 @@ def check_imports(binary):
             system.update({"coremessaging.dll", "dcomp.dll", "imm32.dll",
                            "magnification.dll", "setupapi.dll"})
         unexpected = {s for s in imports - system if not s.startswith("api-ms-win-core-")}
+    elif sys.platform == "darwin":
+        # An ARM runner can execute an Intel binary under Rosetta. Never
+        # publish a translated build under the Apple Silicon filename.
+        arch = subprocess.check_output(["lipo", "-archs", binary], text=True).strip()
+        if arch != platform.machine() or arch not in {"x86_64", "arm64"}:
+            raise SystemExit(f"Unexpected Mach-O architecture {arch} for {platform.machine()}")
+        report = subprocess.check_output(["otool", "-L", binary], text=True)
+        lines = report.splitlines()[1:]
+        if binary.suffix == ".dylib":
+            # The first entry for a dylib is its own install name. No
+            # other @rpath dependencies are allowed in a standalone build.
+            if not lines or lines[0].strip().split(" (", 1)[0] != "@rpath/" + binary.name:
+                raise SystemExit("Expected a relocatable CyberHand library install name")
+            lines = lines[1:]
+        imports = {line.strip().split(" (compatibility version", 1)[0]
+                   for line in lines if line.strip()}
+        unexpected = {path for path in imports
+                      if not path.startswith(("/usr/lib/", "/System/Library/"))}
+        if binary.stem == "cyberhand-harness":
+            # The CLI and the two Harness entry points have different
+            # link graphs. Check the installed binary, not the source plist.
+            commands = subprocess.check_output(["otool", "-l", binary], text=True)
+            section = re.search(r"sectname __info_plist\s+segname __TEXT\s+addr \S+"
+                                r"\s+size (0x[\da-fA-F]+)\s+offset (\d+)", commands)
+            if not section:
+                raise SystemExit("Missing embedded Harness Info.plist")
+            with binary.open("rb") as f:
+                f.seek(int(section[2]))
+                info = plistlib.loads(f.read(int(section[1], 16)).rstrip(b"\0"))
+            if not info.get("NSMicrophoneUsageDescription"):
+                raise SystemExit("Missing microphone usage description")
     else:
         report = subprocess.check_output(["readelf", "-h", "-dW", binary], text=True,
                                          env=dict(os.environ, LC_ALL="C"))
@@ -153,6 +189,8 @@ def package(tag, source=Path("target/release")):
     platform, extension = {
         "x86_64-pc-windows-msvc": ("windows-x64", ".exe"),
         "x86_64-unknown-linux-gnu": ("linux-x64", ""),
+        "x86_64-apple-darwin": ("macos-x64", ""),
+        "aarch64-apple-darwin": ("macos-arm64", ""),
     }[host]
     output = Path("target/dist").resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -162,13 +200,20 @@ def package(tag, source=Path("target/release")):
     # The detector itself is compiled once per job for the baseline ISA.
     tier = os.environ.get("CPU_LEVEL", "v1")
     suffix = {"v1": "", "v2": "-v2", "v3": "-v3", "v4": "-v4"}[tier]
-    probe = Path("target") / ("cyberhand-cpu" + extension)
-    check_imports(probe)
-    supported = subprocess.check_output([probe], text=True).strip()
-    if not re.fullmatch("v[1-4]", supported):
-        raise SystemExit("Invalid CPU level")
-    if tier == "v1":
-        shutil.copy2(probe, output / f"cyberhand-cpu-{platform}{extension}")
+    if host.endswith("-apple-darwin"):
+        # One native file per architecture. A v2+ suffix would imply a
+        # selectable CPU level that the Mac installer never requests.
+        if suffix:
+            raise SystemExit("macOS builds have no x86-64 tier selector")
+        supported = tier
+    else:
+        probe = Path("target") / ("cyberhand-cpu" + extension)
+        check_imports(probe)
+        supported = subprocess.check_output([probe], text=True).strip()
+        if not re.fullmatch("v[1-4]", supported):
+            raise SystemExit("Invalid CPU level")
+        if tier == "v1":
+            shutil.copy2(probe, output / f"cyberhand-cpu-{platform}{extension}")
 
     # Check the installed name used by the command and its aliases. The
     # release URL carries the version and the filename identifies the CPU.

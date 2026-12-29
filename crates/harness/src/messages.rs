@@ -857,6 +857,7 @@ impl App {
             detail.photo,
             detail.review,
             &view.canvas.renderer.gpu,
+            view.frame.appearance,
         )?;
         self.install_delivery(card, true)?;
         if play {

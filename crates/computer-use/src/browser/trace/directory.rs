@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat, unlinkat};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
@@ -70,6 +70,11 @@ impl Directory {
         let mut temp = None;
         let path = if let Some(path) = path {
             let absolute = std::path::absolute(path)?;
+            // macOS returns /var/folders/... for a normal temporary
+            // directory. Expand the OS alias before the namespace check
+            // and before walking any missing components from their parent.
+            #[cfg(target_os = "macos")]
+            let absolute = crate::session::macos_system_path(&absolute)?.into_owned();
             // Create missing parents from an already verified handle.
             // A new link in an ancestor must not receive even an empty
             // subdirectory as a side effect of a rejected recording.
@@ -97,7 +102,7 @@ impl Directory {
             // follow a link installed between launch and tracing.start.
             #[cfg(windows)]
             let matches = matches_directory(&absolute, &actual);
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             let matches = actual == absolute;
             ensure!(matches, "trace directory changed or contains a link");
             actual
@@ -133,7 +138,7 @@ impl Directory {
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .open(path)
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             Ok(rustix::fs::open(
                 path,
@@ -149,7 +154,7 @@ impl Directory {
             self.path.canonicalize()? == self.path && self.handle.metadata()?.is_dir(),
             "trace directory changed"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let a = self.handle.metadata()?;
@@ -176,7 +181,7 @@ impl Directory {
         let path = self.path.join(name);
         #[cfg(windows)]
         let result = std::fs::create_dir(&path);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let result = mkdirat(&self.handle, name, Mode::RWXU).map_err(io::Error::from);
         if let Err(error) = result
             && error.kind() != io::ErrorKind::AlreadyExists
@@ -185,7 +190,7 @@ impl Directory {
         }
         #[cfg(windows)]
         let handle = Self::directory(&path)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let handle = openat(
             &self.handle,
             name,
@@ -213,7 +218,7 @@ impl Directory {
                 .share_mode(FILE_SHARE_READ)
                 .open(self.path.join(name))
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             let flags = if create {
                 OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY
@@ -306,7 +311,7 @@ impl Entry {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn identity(file: &File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let m = file.metadata()?;
@@ -335,9 +340,11 @@ impl Drop for Entry {
         if self.keep {
             return;
         }
-        #[cfg(target_os = "linux")]
+        // Darwin dev_t is signed, whereas MetadataExt::dev returns u64.
+        #[cfg(unix)]
+        #[allow(clippy::unnecessary_cast)]
         if let Ok(m) = statat(&self.parent.handle, &self.name, AtFlags::SYMLINK_NOFOLLOW)
-            && (m.st_dev, m.st_ino) == self.id
+            && (m.st_dev as u64, m.st_ino) == self.id
         {
             let _ = unlinkat(&self.parent.handle, &self.name, AtFlags::empty());
         }

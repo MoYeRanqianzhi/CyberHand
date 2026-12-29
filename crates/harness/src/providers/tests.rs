@@ -188,7 +188,7 @@ fn saving_an_unrelated_provider_cannot_activate_an_external_route_change() -> Re
 #[test]
 fn inline_aliases_are_searchable_selectable_and_read_only() -> Result<()> {
     use super::{
-        draw::{Fonts, Painter, Theme},
+        draw::{Fonts, Painter},
         layout,
         page::{Action, Page},
     };
@@ -205,18 +205,18 @@ fn inline_aliases_are_searchable_selectable_and_read_only() -> Result<()> {
     let mut page = Page::new(Catalog::open(home.path())?, EN, "mine");
     assert!(page.provider.is_empty());
     assert_eq!(page.catalog.names.len(), 1);
-    let mut fonts = Fonts::new(crate::input::Line::new(800, 1.).into_fonts());
+    let mut fonts = Fonts::new(crate::input::Line::new(800, 1.));
     let mut pix = tiny_skia::Pixmap::new(800, 520).unwrap();
     let mut p = Painter {
         pix: &mut pix,
-        theme: Theme::new(false),
+        maximized: false,
         fonts: &mut fonts,
         scale: 1.,
         clip: [0., 520.],
     };
     for search in ["", "other", "two", "config.jsonc"] {
         page.filter = search.into();
-        let geo = layout::paint(&mut p, &page, 800., 520.);
+        let geo = layout::paint(&mut p, &page, 800., 520., false);
         assert!(
             geo.hits
                 .iter()
@@ -390,7 +390,7 @@ fn failed_validation_or_an_external_edit_never_publishes_the_draft() -> Result<(
 #[test]
 fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
     use super::{
-        draw::{Fonts, Painter, Theme},
+        draw::{Fonts, Painter},
         layout,
         page::{Action, Geometry, Page},
     };
@@ -399,25 +399,44 @@ fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
         home.path().join("models.json"),
         r#"{"providers":{"lab":{"models":[{"id":"one"}]}}}"#,
     )?;
-    let mut fonts = Fonts::new(crate::input::Line::new(800, 1.).into_fonts());
-    for (lang, w, h, dark) in [(EN, 800, 520, false), (Language(true), 1030, 705, true)] {
+    let mut fonts = Fonts::new(crate::input::Line::new(800, 1.));
+    for (lang, w, h, maximized, traffic_lights) in [
+        (EN, 780, 500, false, false),
+        (EN, 780, 500, false, true),
+        (Language(true), 1030, 705, true, false),
+        (Language(true), 1030, 705, true, true),
+    ] {
         let mut pix = tiny_skia::Pixmap::new(w, h).unwrap();
         let mut page = Page::new(Catalog::open(home.path())?, lang, "lab/one");
         let mut paint = |page: &Page| {
             let mut p = Painter {
                 pix: &mut pix,
-                theme: Theme::new(dark),
+                maximized,
                 fonts: &mut fonts,
                 scale: 1.,
                 clip: [0., h as f32],
             };
-            layout::paint(&mut p, page, w as f32, h as f32)
+            layout::paint(&mut p, page, w as f32, h as f32, traffic_lights)
         };
         let reachable = |geo: &Geometry, action: Action| {
             let b = geo.hits.iter().find(|h| h.action == action).unwrap().rect;
             assert_eq!(geo.hit([b.x + b.w / 2., b.y + b.h / 2.]), Some(action));
         };
         let geo = paint(&page);
+        for action in [Action::Minimize, Action::Maximize, Action::Close] {
+            reachable(&geo, action);
+        }
+        let close = if traffic_lights {
+            assert_eq!(geo.hit([61., 36.]), Some(Action::Minimize));
+            assert_eq!(geo.hit([83., 36.]), Some(Action::Maximize));
+            assert_ne!(geo.hit([w as f32 - 42., 41.]), Some(Action::Close));
+            assert_eq!(geo.hit([39., 75.]), None);
+            [39., 36.]
+        } else {
+            [w as f32 - 42., 41.]
+        };
+        assert_eq!(geo.hit(close), Some(Action::Close));
+        assert!(geo.hit([w as f32 - 2., 2.]).is_none());
         reachable(&geo, Action::EditProvider);
         reachable(&geo, Action::NewModel);
         reachable(&geo, Action::NewProvider);
@@ -428,6 +447,10 @@ fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
         page.choose(Action::Select("api"), &geo);
         let pick = paint(&page);
         reachable(&pick, Action::Pick(1));
+        reachable(&pick, Action::Pick(10));
+        // Clicking the caption first dismisses the menu. It must not
+        // also submit a close event to the form under that menu.
+        assert!(pick.hit(close).is_none());
         let save = geo
             .hits
             .iter()
@@ -443,12 +466,45 @@ fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
         let geo = paint(&page);
         reachable(&geo, Action::Field("cost_write"));
         reachable(&geo, Action::Save);
-        page.choose(Action::Close, &geo);
+        page.choose(geo.hit(close).unwrap(), &geo);
         let geo = paint(&page);
+        assert_eq!(page.confirm, Some(Action::Close));
+        assert!(geo.hit(close).is_none());
         reachable(&geo, Action::Confirm);
         reachable(&geo, Action::Cancel);
     }
     Ok(())
+}
+
+#[test]
+fn a_glass_menu_removes_underlying_controls_and_glyphs_only_inside_its_rim() {
+    use super::draw::{Fonts, Painter, r};
+    let mut fonts = Fonts::new(crate::input::Line::new(225, 1.25));
+    let mut pix = tiny_skia::Pixmap::new(225, 140).unwrap();
+    let mut p = Painter {
+        pix: &mut pix,
+        fonts: &mut fonts,
+        scale: 1.25,
+        maximized: false,
+        clip: [0., 112.],
+    };
+    p.clear();
+    p.wash(r(0., 0., 180., 112.), 0., 0xff0000, 210);
+    p.fonts.line.mask.fill(233);
+    p.popover(r(20., 20., 140., 72.), 22.);
+    let at = |x: usize, y: usize| y * 225 + x;
+    // A transparent fill alone would leave both old layers visible.
+    // The new lens transmits the desktop, not the row behind the menu.
+    let center = at(110, 65);
+    assert_eq!(p.fonts.line.mask[center], 0);
+    assert!((1..100).contains(&p.pix.pixels()[center].alpha()));
+    for outside in [at(10, 10), at(25, 25)] {
+        assert_eq!(p.fonts.line.mask[outside], 233);
+        assert_eq!(p.pix.pixels()[outside].alpha(), 210);
+    }
+    p.clear();
+    assert!(p.pix.data().iter().all(|&v| v == 0));
+    assert!(p.fonts.line.mask.iter().all(|&v| v == 0));
 }
 
 #[test]

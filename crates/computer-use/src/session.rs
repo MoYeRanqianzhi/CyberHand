@@ -245,7 +245,7 @@ pub struct SessionWriter {
     _lock: File,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Drop for SessionWriter {
     fn drop(&mut self) {
         // flock belongs to the open file description. A concurrent fork
@@ -364,7 +364,7 @@ fn open_file(path: &Path, opts: &mut OpenOptions) -> Result<File> {
 // Logs, lock files and cursor generations can already exist. Opening a link
 // normally would redirect a later append or truncate to an unrelated file.
 fn checked_file(path: &Path, opts: &mut OpenOptions) -> Result<(File, u64)> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use rustix::fs::OFlags;
         use std::os::unix::fs::OpenOptionsExt;
@@ -381,7 +381,7 @@ fn checked_file(path: &Path, opts: &mut OpenOptions) -> Result<(File, u64)> {
     let file = opts.open(path)?;
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "expected a regular file");
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         ensure!(
@@ -421,7 +421,7 @@ pub fn valid(id: &str) -> bool {
 // directly, retaining their full resolution on each filesystem.
 #[cfg(windows)]
 type LogTime = u64;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 type LogTime = (i64, u32);
 type LogFile = (LogTime, usize, OsString);
 const LOG_SUFFIX: &[u8; 6] = b".jsonl";
@@ -443,7 +443,7 @@ fn listed_logs(root: &Path) -> Result<Vec<LogFile>> {
         }
         #[cfg(windows)]
         let modified = std::os::windows::fs::MetadataExt::last_write_time(&file.metadata()?);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let modified = {
             use std::os::unix::fs::MetadataExt;
             let status = file.metadata()?;
@@ -554,6 +554,14 @@ fn paged_logs(root: &Path) -> Result<Option<Vec<LogFile>>> {
     }
 }
 
+// Darwin has no Linux getdents ABI. std::fs::read_dir already uses
+// Darwin's buffered readdir. Return the owned list once so resume uses
+// the same path and timestamp rules even on a directory with time ties.
+#[cfg(target_os = "macos")]
+fn paged_logs(root: &Path) -> Result<Option<Vec<LogFile>>> {
+    listed_logs(root).map(Some)
+}
+
 // Directory entries borrow this page until the next read. Skip locks
 // and cursor markers before copying names or fetching timestamps. Ask
 // for metadata relative to the same directory, without following links.
@@ -635,6 +643,25 @@ fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
         }
     }
     anyhow::bail!("no matching task to continue; specify --session or start a new task")
+}
+
+/// Expand only the sealed macOS aliases used by the system temporary
+/// directory. SQLite NOFOLLOW and trace directory ownership checks must
+/// still see and reject links *inside* a caller's path. Canonicalizing
+/// the entire input here would turn such links into trusted filenames.
+#[cfg(target_os = "macos")]
+pub fn macos_system_path(path: &Path) -> Result<Cow<'_, Path>> {
+    for (alias, physical) in [("/var", "/private/var"), ("/tmp", "/private/tmp")] {
+        if let Ok(rest) = path.strip_prefix(alias) {
+            let real = fs::canonicalize(alias)?;
+            ensure!(
+                real == Path::new(physical),
+                "unexpected macOS system directory"
+            );
+            return Ok(Cow::Owned(real.join(rest)));
+        }
+    }
+    Ok(Cow::Borrowed(path))
 }
 
 pub fn directory() -> Result<String> {

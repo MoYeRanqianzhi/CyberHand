@@ -9,6 +9,12 @@ pub use render::{PointerFrame, PointerPainter};
 mod windows;
 #[cfg(windows)]
 use windows::Image;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::Image;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{Wake, Window};
 #[cfg(windows)]
 pub use windows::Magnification;
 #[cfg(windows)]
@@ -376,7 +382,7 @@ impl Overlay {
                     } else {
                         None
                     };
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     let initial = None;
                     render_loop(rx, &marker, &token, initial, painter, || {
                         tx.send(()).context("cursor owner closed")
@@ -522,7 +528,7 @@ impl Surface {
     fn new(painter: Option<PointerPainter>) -> Result<Self> {
         #[cfg(windows)]
         let window = Window::new()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let window = Window::new(painter.is_some())?;
         Ok(Self {
             animation: painter
@@ -564,7 +570,7 @@ impl Surface {
             // A model can observe the desktop immediately after any action.
             // On bare X11, protect the pixels under that pointer just as for
             // a connected client's next screenshot.
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             let position = self
                 .window
                 .point(view.connected || view.settle.is_some(), refresh)?;

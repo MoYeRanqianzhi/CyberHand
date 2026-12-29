@@ -18,6 +18,9 @@ use zeroize::{Zeroize, Zeroizing};
 #[cfg(target_os = "linux")]
 #[path = "audio/linux.rs"]
 mod platform;
+#[cfg(target_os = "macos")]
+#[path = "audio/macos.rs"]
+mod platform;
 #[cfg(windows)]
 #[path = "audio/windows.rs"]
 mod platform;
@@ -25,12 +28,14 @@ mod platform;
 /// Endpoint IDs are opaque and scoped to the local audio service. Labels
 /// can change or collide and must never be used to route a recording.
 #[derive(Debug, Default)]
+#[cfg_attr(target_os = "macos", derive(serde::Deserialize))]
 pub struct Inputs {
     pub default: Option<String>,
     pub devices: Vec<Device>,
 }
 
 #[derive(Debug)]
+#[cfg_attr(target_os = "macos", derive(serde::Deserialize))]
 pub struct Device {
     pub id: String,
     pub name: String,

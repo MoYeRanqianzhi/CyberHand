@@ -6,13 +6,15 @@ use crate::placement::{
 use anyhow::{Result, bail};
 use std::{
     os::windows::io::{FromRawHandle, OwnedHandle},
+    rc::Rc,
     sync::Arc,
 };
 use windows::{
     System::{DispatcherQueue, DispatcherQueueController},
     UI::Composition::{
-        CompositionRoundedRectangleGeometry, CompositionStretch, Compositor, ContainerVisual,
-        Desktop::DesktopWindowTarget, SpriteVisual,
+        CompositionEffectFactory, CompositionRoundedRectangleGeometry, CompositionStretch,
+        CompositionSurfaceBrush, Compositor, ContainerVisual, Desktop::DesktopWindowTarget,
+        SpriteVisual,
     },
     Win32::{
         Foundation::HWND,
@@ -37,23 +39,62 @@ use winit::{
     window::Window,
 };
 
+// A command window belongs to the same UI thread as its editor. Share
+// the compositor and compiled contrast graph across its short-lived
+// targets, but never a visual, swap chain, HWND or desktop sample.
+// The last target releases the queue even if the parent closes first.
+struct Host {
+    contrast: CompositionEffectFactory,
+    compositor: Compositor,
+    _queue: Option<DispatcherQueueController>,
+}
+
+impl Host {
+    fn new() -> Result<Self> {
+        let queue = if DispatcherQueue::GetForCurrentThread().is_ok() {
+            None
+        } else {
+            // Winit pumps this thread's messages and owns its COM apartment.
+            Some(unsafe {
+                CreateDispatcherQueueController(DispatcherQueueOptions {
+                    dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                    threadType: DQTYPE_THREAD_CURRENT,
+                    apartmentType: DQTAT_COM_NONE,
+                })?
+            })
+        };
+        let compositor = Compositor::new()?;
+        Ok(Self {
+            contrast: super::contrast::factory(&compositor)?,
+            compositor,
+            _queue: queue,
+        })
+    }
+}
+
 /// Kept after the wgpu surface in Canvas so its borrowed handle stays
 /// valid until DXGI has released the swap chain, including on errors.
 pub(super) struct Composition {
     root: ContainerVisual,
     shape: CompositionRoundedRectangleGeometry,
     backdrop: SpriteVisual,
-    refracting: bool,
+    blur_opacity: f32,
     overlay: SpriteVisual,
     ink: SpriteVisual,
+    coverage: CompositionSurfaceBrush,
     _target: DesktopWindowTarget,
     _handle: OwnedHandle,
-    _queue: Option<DispatcherQueueController>,
+    host: Rc<Host>,
     _window: Arc<Window>,
 }
 
 impl Composition {
-    pub fn attach(window: Arc<Window>, scale: f32, ink_height: u32) -> Result<Self> {
+    pub fn attach(
+        window: Arc<Window>,
+        scale: f32,
+        ink_height: u32,
+        parent: Option<&Self>,
+    ) -> Result<Self> {
         let RawWindowHandle::Win32(raw) = window.window_handle()?.as_raw() else {
             bail!("native composition needs a Win32 window");
         };
@@ -69,19 +110,11 @@ impl Composition {
                 size_of_val(&enabled) as u32,
             )?;
         }
-        let queue = if DispatcherQueue::GetForCurrentThread().is_ok() {
-            None
-        } else {
-            // Winit pumps this thread's messages and owns its COM apartment.
-            Some(unsafe {
-                CreateDispatcherQueueController(DispatcherQueueOptions {
-                    dwSize: size_of::<DispatcherQueueOptions>() as u32,
-                    threadType: DQTYPE_THREAD_CURRENT,
-                    apartmentType: DQTAT_COM_NONE,
-                })?
-            })
+        let host = match parent {
+            Some(owner) => owner.host.clone(),
+            None => Rc::new(Host::new()?),
         };
-        let compositor = Compositor::new()?;
+        let compositor = &host.compositor;
         let interop: ICompositorInterop = compositor.cast()?;
         let access = (COMPOSITIONOBJECT_READ | COMPOSITIONOBJECT_WRITE) as u32;
         let raw = unsafe { DCompositionCreateSurfaceHandle(access, None)? };
@@ -96,16 +129,17 @@ impl Composition {
         // Crossfade between actual and defocused desktop pixels. Neither
         // surface needs a colored wash. Denser popup text needs more blur
         // while the input bar preserves fine detail through the center.
-        backdrop.SetOpacity(if ink_height == window.inner_size().height {
+        let blur_opacity = if ink_height == window.inner_size().height {
             0.88
         } else {
             0.50
-        })?;
+        };
+        backdrop.SetOpacity(blur_opacity)?;
         root.Children()?.InsertAtBottom(&backdrop)?;
 
-        // Both brushes read the same presentation. Align the material to
-        // the top of the surface and the extra glyph-mask strip to the
-        // bottom. A single present keeps the caret and letters in sync.
+        // Both brushes read the same presentation. The mask begins just
+        // after the visible material, even if a filtered menu uses only
+        // part of the swap chain. One present keeps caret and ink in sync.
         let glass = compositor.CreateSurfaceBrushWithSurface(&surface)?;
         glass.SetStretch(CompositionStretch::None)?;
         glass.SetVerticalAlignmentRatio(0.)?;
@@ -117,7 +151,7 @@ impl Composition {
         coverage.SetVerticalAlignmentRatio(1.)?;
         let mask = compositor.CreateMaskBrush()?;
         mask.SetMask(&coverage)?;
-        mask.SetSource(&super::contrast::ink(&compositor, &desktop_blur)?)?;
+        mask.SetSource(&super::contrast::ink(&host.contrast, &desktop_blur)?)?;
         let ink = compositor.CreateSpriteVisual()?;
         ink.SetBrush(&mask)?;
         root.Children()?.InsertAtTop(&ink)?;
@@ -129,12 +163,13 @@ impl Composition {
             root,
             shape,
             backdrop,
-            refracting: false,
+            blur_opacity,
             overlay,
             ink,
+            coverage,
             _target: target,
             _handle: handle,
-            _queue: queue,
+            host,
             _window: window,
         };
         layers.resize(size, scale, ink_height)?;
@@ -144,10 +179,22 @@ impl Composition {
     // A wide host blur under the narrower optical field leaves bright
     // bands beside high-contrast edges. Use one blur at a time. The
     // independent contrast brush remains live throughout the switch.
-    pub fn refract(&mut self, enabled: bool) -> Result<()> {
-        if enabled != self.refracting {
-            self.backdrop.SetOpacity(if enabled { 0. } else { 0.50 })?;
-            self.refracting = enabled;
+    pub fn finish(&mut self, frame: &super::Frame) -> Result<()> {
+        // Frost uses the full host blur. The matching shader bypasses
+        // the sharper refracted sample, keeping old desktop detail from
+        // showing through the new finish on the very first frame.
+        let opacity = if frame.appearance.frosted_glass {
+            1.
+        } else if frame.popup() {
+            0.88
+        } else if frame.stale {
+            0.50
+        } else {
+            0.
+        };
+        if self.blur_opacity != opacity {
+            self.backdrop.SetOpacity(opacity)?;
+            self.blur_opacity = opacity;
         }
         Ok(())
     }
@@ -186,5 +233,17 @@ impl Composition {
     pub fn surface_target(&self) -> wgpu::SurfaceTargetUnsafe {
         use std::os::windows::io::AsRawHandle;
         wgpu::SurfaceTargetUnsafe::SurfaceHandle(self._handle.as_raw_handle())
+    }
+
+    /// A filtered popup still uses one presentation for the material
+    /// and ink. Pin coverage to the first pixel after the visible glass
+    /// instead of following the bottom of a now oversized swap chain.
+    /// An ordinary editor or result keeps its original bottom alignment.
+    pub fn resize_panel(&self, size: PhysicalSize<u32>, scale: f32) -> Result<()> {
+        self.resize(size, scale, size.height)?;
+        self.coverage.SetVerticalAlignmentRatio(0.)?;
+        self.coverage
+            .SetOffset(Vector2::new(0., -(size.height as f32)))?;
+        Ok(())
     }
 }

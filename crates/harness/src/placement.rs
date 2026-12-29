@@ -563,6 +563,10 @@ pub fn monitor_at(events: &ActiveEventLoop, point: Option<[i32; 2]>) -> Option<M
 }
 
 pub fn usable(monitor: &MonitorHandle) -> [i32; 4] {
+    monitor_work_area(monitor, work_area(monitor))
+}
+
+pub(super) fn monitor_work_area(monitor: &MonitorHandle, work: Option<[i32; 4]>) -> [i32; 4] {
     let origin = monitor.position();
     let size = monitor.size();
     intersection(
@@ -572,7 +576,7 @@ pub fn usable(monitor: &MonitorHandle) -> [i32; 4] {
             origin.x + size.width as i32,
             origin.y + size.height as i32,
         ],
-        work_area(monitor),
+        work,
     )
 }
 
@@ -634,6 +638,9 @@ impl Placement {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub use crate::macos::work_area;
+
 #[cfg(windows)]
 pub fn work_area(monitor: &MonitorHandle) -> Option<[i32; 4]> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
@@ -653,12 +660,19 @@ pub fn work_area(_: &MonitorHandle) -> Option<[i32; 4]> {
     if crate::wayland() {
         return None;
     }
-    use x11rb::{
-        connection::Connection,
-        protocol::xproto::{AtomEnum, ConnectionExt},
-    };
+    use x11rb::connection::Connection;
     let (conn, screen) = x11rb::connect(None).ok()?;
-    let root = conn.setup().roots[screen].root;
+    x11_work_area(&conn, conn.setup().roots[screen].root)
+}
+
+// Re-read both properties on placement. Switching desktops and moving a
+// dock can change their contents while the same picker stays open.
+#[cfg(target_os = "linux")]
+pub(super) fn x11_work_area(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+) -> Option<[i32; 4]> {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
     let read = |name: &[u8], offset, length| {
         let atom = conn.intern_atom(true, name).ok()?.reply().ok()?.atom;
         if atom == 0 {
@@ -683,7 +697,7 @@ pub fn work_area(_: &MonitorHandle) -> Option<[i32; 4]> {
 }
 
 // Xlib and XCB expose the same X11 window ID on the display selected
-// by winit. Use that ID on a short-lived connection for window metadata.
+// by winit. The input region's connection can address the same client.
 #[cfg(target_os = "linux")]
 pub fn x11_id(window: &winit::window::Window) -> anyhow::Result<u32> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
