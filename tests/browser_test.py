@@ -2,7 +2,8 @@
 
 Set CH_TEST_BROWSER, CH_TEST_FIREFOX and CH_TEST_WEBKIT to include the
 corresponding real browsers. Configuration, fixtures and HTTP-only tests
-do not require any browser installation.
+do not require any browser installation. Set CH_TEST_ELECTRON to the
+runtime executable to include the disposable Electron app.
 """
 
 import http.client
@@ -1191,6 +1192,76 @@ export function hook(name:string) {
     assert [e["stage"] for e in r["errors"]] == ["globalSetup", "globalTeardown"], r
     assert len(ElementTree.parse(r["reports"]["junit"]).findall(".//error")) == 2
     print("Global hooks, retained closures, teardown ordering and failure reports passed.")
+
+    if os.environ.get("CH_TEST_ELECTRON"):
+        # The runtime under test is the app itself. Its controller gets
+        # no Node executable, Playwright, helper driver or default profile.
+        write("app/main.cjs", """const {app, BrowserWindow}=require('electron')
+const windows=[]
+app.whenReady().then(()=>{
+    const first=new BrowserWindow({show:false,width:540,height:380})
+    windows.push(first)
+    first.loadURL("data:text/html,<button onclick='this.textContent=42'>Go</button>")
+})
+app.on("window-all-closed",()=>app.quit())
+setTimeout(()=>app.quit(),30000).unref()
+""")
+        launch = {"executablePath":os.environ["CH_TEST_ELECTRON"],
+                  "args":["main.cjs"],"cwd":str(root/"app"),"env":{"CH_APP_PARAM":"test"}}
+        write("settings/browser.json", json.dumps({"presets":{
+             "app":{"electron":dict(launch,allowMainProcess=True)}, "pages":{"electron":launch}}}))
+        write("app/application.spec.ts", """import {test, expect, _electron} from '@playwright/test'
+test("isolated app and renderer", async()=>{
+    let denied=false
+    try{await _electron.launch({preset:"app",args:["another.js"]})}
+    catch(e){denied=e.message.includes("preset")}
+    expect(denied).toBe(true)
+    const app=await _electron.launch({preset:"app"})
+    try{
+        const first=await app.firstWindow()
+        expect(first.context()===app.context()).toBe(true)
+        const button=first.getByRole("button")
+        await button.click()
+        await expect(button).toHaveText("42")
+        const window=await app.browserWindow(first)
+        expect(await app.evaluate(({app},win)=>[process.pid,process.env.CH_APP_PARAM,
+            app.getPath('userData').includes('cyberhand-browser-'),win.isVisible()],window))
+            .toEqual([app.process().pid,"test",true,false])
+        await window.dispose()
+        const record=await app.evaluateHandle(()=>({name:"proof"}))
+        expect(await (await record.getProperty("name")).jsonValue()).toBe("proof")
+        await record.dispose()
+        const waiting=app.waitForEvent("window",{timeout:8000})
+        let value
+        app.on("console",async message=>{
+            if(message.type()==="log")value=await message.args()[0].jsonValue()
+        })
+        await app.evaluate(async({BrowserWindow})=>{
+            console.log({from:"main"})
+            const other=new BrowserWindow({show:false})
+            await other.loadURL("data:text/html,<title>Two</title>")
+        })
+        const second=await waiting
+        expect(value).toEqual({from:"main"})
+        expect(await second.title()).toBe("Two")
+        expect(app.windows().length).toBe(2)
+        await second.close()
+    }finally{await app.close()}
+    const limited=await _electron.launch({preset:"pages"})
+    try{
+        const first=await limited.firstWindow()
+        let blocked=false
+        try{await limited.evaluate(()=>42)}catch(e){blocked=e.message.includes("allowMainProcess")}
+        expect(blocked).toBe(true)
+        const closed=limited.waitForEvent("close",{timeout:8000})
+        await first.close()
+        expect(await closed===limited).toBe(true)
+        expect(limited.windows().length).toBe(0)
+    }finally{await limited.close()}
+})
+""")
+        assert run("app")["expected"] == 1
+        print("Electron preset, window, main process, console and natural exit passed.")
 
     presets = {}
     for name, suffix in [("chromium", "BROWSER"), ("firefox", "FIREFOX"), ("webkit", "WEBKIT")]:

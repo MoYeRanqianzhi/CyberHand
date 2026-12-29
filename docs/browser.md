@@ -379,6 +379,44 @@ Rust 使用 `Browser::connect_webkit(endpoint, CdpOptions::default()).await?`。
 
 页面协议可用于主框架导航、定位、表单操作、求值、回调、网络拦截和截图。WebKit 限制顶层 `data:` 跳转，CyberHand 在新的不透明来源中加载这类内容，最终地址为临时 `blob:` URL。输入通过页面合成事件，无法满足要求 `isTrusted` 的网站。定位和脚本共享页面环境，只连接可信应用。上下文 Cookie 操作限于发现顺序中首个仍连接页面可见的范围。不支持新建标签、私有上下文、原生录屏、隔离环境录制或本地文件路径共享。需要独立资料和完整控制时，使用 `webkit.launch()`。
 
+### 操作 Electron 测试应用
+
+把测试应用写入配置目录的 `browser.jsonc`。应用使用自己的 Electron 运行时。每次启动都分配独立的临时资料目录。可执行文件和工作目录相对于配置目录解析，应用参数相对于工作目录解释。普通浏览器预设不能启动 Electron 应用。
+
+```json
+{
+  "presets": {
+    "shop": {
+      "electron": {
+        "executablePath": "C:/apps/electron/electron.exe",
+        "cwd": "C:/projects/shop",
+        "args": ["main.cjs"],
+        "env": {"APP_MODE": "test"}
+      }
+    }
+  }
+}
+```
+
+脚本可以选择预设，不能更改可执行文件、参数、工作目录和环境。应用需要支持主进程检查器和 Chromium 的调试端口。不要在宿主参数中指定自己的调试地址或用户资料目录。应用仍可自行访问系统文件或修改自己的资料路径，请仅运行可信应用。
+
+```js
+const app = await _electron.launch({preset: "shop"})
+try {
+    const page = await app.firstWindow({timeout: 10000})
+    await page.getByRole("button", {name: "结账"}).click()
+    return {pid: app.process().pid, title: await page.title()}
+} finally {
+    await app.close()
+}
+```
+
+在测试文件中可用 `import {test, _electron} from "@playwright/test"`。`app.context()`、`app.windows()` 返回当前上下文和已知窗口。创建新窗口前先登记 `app.waitForEvent("window")`，应用退出时可等待 `close`。`process()` 返回只读 PID。脚本启动的应用随所属运行结束而关闭。需要跨命令控制页面时，可直接用 `ch browser open --electron --preset=shop` 启动，用 `ch browser close` 退出。
+
+默认只允许操作页面。**主进程求值具有应用的系统权限**，可以访问文件、网络和本机进程。仅在专供可信脚本使用的配置目录中给该预设的 `electron` 对象增加 `"allowMainProcess": true`。这会启用 `app.evaluate(({app}) => app.getVersion())`、`app.evaluateHandle()`、`await app.browserWindow(page)` 和 `console` 事件。主进程句柄不能传给另一个应用或渲染进程。用完后通过 `dispose()` 释放。
+
+Rust 宿主通过 `Browser::launch_electron(ElectronLaunch)` 启动应用，使用 `first_electron_window` 获取窗口，使用 `page(Some(&tab.id))` 取得页面。显式开启 `allow_main_process` 后可通过 `electron_evaluate` 传递 JSON 参数。应用与浏览器的关闭都由 `Browser::close` 负责。
+
 ### 连接 Playwright 服务器
 
 宿主在 `browser.jsonc` 的 `presets` 下配置命名预设，例如给 `lab` 设置 `browserName`、`wsEndpoint` 和 `contextOptions`。需要握手请求头时在同一预设使用 `wsHeaders`。每个新建的上下文独立应用这些默认设置。可以直接用 `tab-new URL --isolated-context=review` 创建首个页面，之后在同一连接中再次指定这个名称会复用该上下文。借用已打开的上下文会保留其原有设置和页面。

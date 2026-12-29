@@ -59,7 +59,7 @@ impl Handles {
 
 // An argument is either a reference or a protocol scalar. Undefined
 // intentionally carries no value field.
-fn argument(data: &Value) -> Value {
+pub(super) fn argument(data: &Value) -> Value {
     let mut arg = json!({});
     for key in ["objectId", "unserializableValue", "value"] {
         if let Some(value) = data.get(key) {

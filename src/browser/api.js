@@ -129,7 +129,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
     function session(name) {
         if (sessions.has(name)) return sessions.get(name)
         let id, timeout, navigationTimeout, selected, initial,baseURL, userAgent, product, family, connected=false
-        let channel=false
+        let channel=false,applicationEvents
         const pages = new Map()
         // A delayed context event may refer to a page whose close has
         // already returned. Reuse its handle without resurrecting it.
@@ -255,7 +255,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             }
             if (row.browserId) id = row.browserId
             if (row.baseURL)baseURL=row.baseURL
-            if (action === "close" || action === "detach") {
+            if (action === "close" || action === "detach" || (action==="electron-events" && row.result.closed)) {
                 connected=false
                 await cdp.close()
                 sessions.delete(name)
@@ -738,6 +738,9 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     if(events.active())await events.after()
                     if(tab!==events && tab.active())await tab.after()
                     if(parent.active() && !state.page.context().isClosed())await parent.after()
+                    // A renderer gesture can open a window or log from
+                    // the main process through the app's own IPC.
+                    if(applicationEvents)await applicationEvents()
                 }
             }
             // Locator descriptors serialize regular expressions and nested
@@ -1224,6 +1227,11 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             newBrowserCDPSession:()=>cdp.open(),
             startTracing:cdp.startTracing,stopTracing:cdp.stopTracing,
             async open(opts={}) {await send("open",typeof opts==="string"?{url:opts}:__chClientOptions(opts));return api},
+            async _openApp(opts,drain){
+                const result=await send("open",__chClientOptions(opts))
+                applicationEvents=drain
+                return result.result
+            },
             async attach(opts={}) {
                 await send("attach",opts)
                 context()
@@ -1338,8 +1346,14 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
         }
     }
     const engines={chromium:engine("chromium"),firefox:engine("firefox"),webkit:engine("webkit")}
+    const _electron={
+        launch(options={}){
+            const app=session(options.session||autoName("electron"))
+            return __chElectron(app,app._openApp,options,attachHandles,delay,errors)
+        }
+    }
     const browser=session()
-    return {browser,page:browser.page(),request:__chRequestFactory(host,undefined,defaults),...engines,expect:__chExpect(delay,host),selectors,devices,errors}
+    return {browser,_electron,page:browser.page(),request:__chRequestFactory(host,undefined,defaults),...engines,expect:__chExpect(delay,host),selectors,devices,errors}
 }
 
 // Registrations are private to the live page object in this interpreter.

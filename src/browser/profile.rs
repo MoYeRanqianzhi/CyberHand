@@ -29,6 +29,7 @@ pub(super) struct Defaults {
 #[derive(Clone)]
 pub(super) struct Profile {
     pub launch: Launch,
+    pub electron: Option<Box<cyberhand_computer_use::browser::ElectronLaunch>>,
     #[cfg(windows)]
     managed: bool,
     pub connection: super::connection::Connection,
@@ -422,7 +423,46 @@ impl Profile {
             isolated != Some(true) || profile.is_none(),
             "isolated conflicts with a persistent profile"
         );
-        let mut executable = if direct {
+        // Names identify a complete host-owned app launch. A normal
+        // Chromium preset never authorizes an Electron process, and
+        // providing an app path cannot turn an arbitrary file into one.
+        let electron = if p["electron"] == true {
+            ensure!(
+                p["action"] == "open" && browser == Engine::Chromium && profile.is_none(),
+                "Electron requires a new isolated Chromium session"
+            );
+            ensure!(
+                host.is_none_or(|h| h.origin_policy.is_none()),
+                "Electron application launches cannot enforce host origin filtering"
+            );
+            let settings = defaults
+                .get("electron")
+                .context("Electron requires a trusted electron preset")?;
+            for field in ["args", "cwd", "env", "allowMainProcess", "executablePath"] {
+                ensure!(
+                    p.get(field).is_none_or(|v| v == &settings[field]),
+                    "Electron {field} must match the host preset"
+                );
+            }
+            let mut app: cyberhand_computer_use::browser::ElectronLaunch =
+                serde_json::from_value(settings.clone())?;
+            if let Some(ms) = p.get("timeout") {
+                app.timeout = Some(
+                    ms.as_u64()
+                        .context("expected an Electron timeout in milliseconds")?,
+                );
+            }
+            Some(Box::new(app))
+        } else {
+            ensure!(
+                defaults.get("electron").is_none(),
+                "use an Electron launch for this preset"
+            );
+            None
+        };
+        let mut executable = if electron.is_some() {
+            None
+        } else if direct {
             find("executable").or_else(|| find("executablePath"))
         } else {
             defaults
@@ -433,7 +473,10 @@ impl Profile {
         }
         .map(read_path)
         .transpose()?;
-        if !direct && let Some(path) = p.get("executablePath") {
+        if !direct
+            && electron.is_none()
+            && let Some(path) = p.get("executablePath")
+        {
             // Never launch the supplied string. It can only confirm a
             // channel selected by the host or the browser preset.
             let expected = match executable.take() {
@@ -654,7 +697,7 @@ impl Profile {
             p["action"] != "attach" || context.get("device").is_none(),
             "device presets require a new browser. Use a separate isolated session"
         );
-        if p["action"] != "attach" && context.get("viewport").is_none() {
+        if p["action"] != "attach" && electron.is_none() && context.get("viewport").is_none() {
             context["viewport"] = json!({"width":1280,"height":720});
         }
         if p["action"] == "open"
@@ -670,8 +713,16 @@ impl Profile {
             })
             .transpose()?
             .unwrap_or_default();
+        if electron.is_some() {
+            ensure!(
+                launch.proxy.is_none() && launch.extensions.is_empty(),
+                "Electron configures proxies and extensions in the application"
+            );
+            launch.headed = true;
+        }
         let profile = Self {
             launch,
+            electron,
             scripts: host.map(|h| h.scripts.clone()).unwrap_or_default(),
             #[cfg(windows)]
             managed: configured_dir.is_none(),

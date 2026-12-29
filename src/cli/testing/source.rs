@@ -38,7 +38,7 @@ pub(super) fn read(path: &Path) -> Result<String> {
 }
 
 const EXTENSIONS: [&str; 7] = ["ts", "js", "mts", "mjs", "cts", "cjs", "json"];
-const API: [&str; 12] = [
+const API: [&str; 13] = [
     "test",
     "mergeTests",
     "mergeExpects",
@@ -48,6 +48,7 @@ const API: [&str; 12] = [
     "chromium",
     "firefox",
     "webkit",
+    "_electron",
     "request",
     "selectors",
     "errors",

@@ -36,6 +36,7 @@ pub(crate) const HELP: &str = r##"Examples
   ch browser attach --preset=lab --no-defaults
   ch browser attach --cdp=remote-debugging://chromium --profile=DIR
   ch browser attach --cdp=extension://chrome
+  ch browser open --electron --preset=shop
   ch browser connect --preset=lab
   ch browser connect ENDPOINT --browser=firefox [--expose-network=HOST:PORT]
   ch browser attach --endpoint=ENDPOINT
@@ -205,6 +206,7 @@ pub(super) fn resolve_files(base: &Path, value: &mut Value) -> Result<()> {
         "/browser",
         "/launchOptions",
         "/browser/launchOptions",
+        "/electron",
         "/contextOptions",
         "/browser/contextOptions",
     ] {
@@ -212,6 +214,7 @@ pub(super) fn resolve_files(base: &Path, value: &mut Value) -> Result<()> {
             for key in [
                 "executable",
                 "executablePath",
+                "cwd",
                 "profile",
                 "userDataDir",
                 "artifactsDir",
@@ -438,6 +441,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "enabled"
                     | "acceptDownloads"
                     | "headed"
+                    | "electron"
                     | "webmcp"
                     | "allowFileNavigation"
                     | "chromiumSandbox"

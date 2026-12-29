@@ -28,6 +28,7 @@ mod coverage;
 mod credentials;
 mod devices;
 mod download;
+mod electron;
 mod events;
 mod extension;
 mod handles;
@@ -84,6 +85,7 @@ pub use coverage::{
 pub use credentials::{CredentialOptions, VirtualCredential, VirtualCredentials};
 pub use devices::{Device, Viewport, devices};
 pub use download::Download;
+pub use electron::ElectronLaunch;
 pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};
 pub use har::{HarArchive, HarContent, HarFilter, HarMode, HarOptions, read_har};
@@ -169,6 +171,8 @@ fn pattern(glob: &str) -> Result<regex::Regex> {
 pub struct Browser {
     wire: Wire,
     process: Option<launch::Process>,
+    // Only the owning browser can evaluate in its application process.
+    electron: Option<Box<electron::Main>>,
     id: String,
     selected: String,
     contexts: BTreeMap<String, String>,
@@ -228,6 +232,7 @@ impl Browser {
         Self {
             wire: self.wire.clone(),
             process: None,
+            electron: None,
             id: self.id.clone(),
             selected: self.selected.clone(),
             contexts: self.contexts.clone(),
@@ -401,6 +406,7 @@ impl Browser {
         Ok(Self {
             wire,
             process: None,
+            electron: None,
             id: Uuid::new_v4().to_string(),
             selected,
             contexts: BTreeMap::new(),
@@ -782,15 +788,24 @@ impl Browser {
             let _ = timeout(Duration::from_millis(250), tab.title()).await;
         }
         Box::pin(self.video_before_close(None, Some(id))).await;
-        self.wire
-            .call("", "Target.closeTarget", json!({"targetId":native}))
-            .await?;
-        timeout(
+        if let Some(app) = &self.electron {
+            app.close_contents(&native, false).await?;
+        } else {
+            self.wire
+                .call("", "Target.closeTarget", json!({"targetId":native}))
+                .await?;
+        }
+        let closed = timeout(
             Duration::from_secs(10),
             self.wire
                 .wait(|s| s.find(&tab.session).is_none().then_some(())),
         )
-        .await??;
+        .await?;
+        // Closing an Electron window can also close the whole app
+        // before Chromium emits the final per-target detach event.
+        if self.electron.is_none() || self.connected() {
+            closed?;
+        }
         if id == self.selected {
             self.selected.clear();
         }
@@ -805,11 +820,17 @@ impl Browser {
         let videos = Box::pin(self.video_after_close(None, None)).await;
         let traces = Box::pin(self.finish_traces(None)).await;
         if let Some(process) = &mut self.process {
-            let _ = timeout(
-                Duration::from_secs(3),
-                self.wire.call("", "Browser.close", json!({})),
-            )
-            .await;
+            if let Some(main) = self.electron.take() {
+                // Electron's main process owns the window lifecycle. A
+                // connected Node inspector can itself prevent final exit.
+                main.quit().await;
+            } else {
+                let _ = timeout(
+                    Duration::from_secs(3),
+                    self.wire.call("", "Browser.close", json!({})),
+                )
+                .await;
+            }
             timeout(Duration::from_secs(10), process.leader.wait())
                 .await
                 .context("browser did not exit")??;
@@ -881,6 +902,11 @@ impl Page<'_> {
         );
         if self.attached(|t| t.auto_video)? {
             Box::pin(self.browser.video_before_close(None, Some(&self.id))).await;
+        }
+        if let Some(app) = &self.browser.electron {
+            return app
+                .close_contents(&self.attached(|t| t.native.clone())?, true)
+                .await;
         }
         let wire = &self.browser.wire;
         if self.browser.engine() == Engine::WebKit {

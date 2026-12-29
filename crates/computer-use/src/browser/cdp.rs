@@ -200,6 +200,14 @@ impl Browser {
         request.headers_mut().extend(headers);
         let (socket, _) = tokio_tungstenite::connect_async(request).await?;
         let wire = Wire::websocket(socket);
+        Self::from_cdp(wire, owned, policy).await
+    }
+
+    pub(super) async fn from_cdp(
+        wire: Wire,
+        owned: bool,
+        policy: Option<super::OriginPolicy>,
+    ) -> Result<Self> {
         wire.state(|s| s.origin_policy = policy);
         // Discovery is browser-wide, including incognito targets created
         // by unrelated clients. Establish the default identity before

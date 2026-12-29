@@ -400,6 +400,95 @@ pub(super) struct Process {
     pub(super) temporary: Option<TempDir>,
 }
 
+// Reserve a profile before the first process starts. App runtimes and
+// regular browsers use the same exclusive ownership and cleanup rules.
+fn reserve(profile: Option<&Path>) -> Result<(Option<TempDir>, File)> {
+    let temporary = profile
+        .is_none()
+        .then(|| {
+            tempfile::Builder::new()
+                .prefix("cyberhand-browser-")
+                .tempdir()
+        })
+        .transpose()?;
+    let dir = profile
+        .or_else(|| temporary.as_ref().map(TempDir::path))
+        .unwrap();
+    ensure!(dir.is_absolute(), "browser profile path must be absolute");
+    fs::create_dir_all(dir)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("CyberHand.lock"))?;
+    lock.try_lock()
+        .context("browser profile in use by another controller")?;
+    Ok((temporary, lock))
+}
+
+impl Process {
+    pub(super) fn electron(
+        options: &super::ElectronLaunch,
+    ) -> Result<(Self, tokio::process::ChildStderr)> {
+        let (temporary, lock) = reserve(None)?;
+        let dir = temporary.as_ref().unwrap().path();
+        let mut cmd = command(&options.executable_path)?;
+        // Both inspector endpoints belong to this child. A command-line
+        // switch supplied after the application path could override one.
+        for arg in &options.args {
+            let key = arg
+                .split('=')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            ensure!(
+                !key.starts_with("--inspect")
+                    && !key.starts_with("--remote-debugging")
+                    && !matches!(
+                        key.as_str(),
+                        "--user-data-dir" | "--profile-directory" | "--debug" | "--debug-brk"
+                    ),
+                "Electron owns its profile and debugging switches"
+            );
+        }
+        cmd.arg("--inspect=0").arg("--remote-debugging-port=0");
+        let mut path = std::ffi::OsString::from("--user-data-dir=");
+        path.push(dir);
+        cmd.arg(path)
+            .args(&options.args)
+            .envs(&options.env)
+            .env_remove("NODE_OPTIONS")
+            .env_remove("ELECTRON_RUN_AS_NODE")
+            .stderr(Stdio::piped());
+        let cwd = options
+            .cwd
+            .as_deref()
+            .unwrap_or_else(|| options.executable_path.parent().unwrap());
+        ensure!(
+            cwd.is_absolute() && cwd.is_dir(),
+            "expected an absolute Electron working directory"
+        );
+        cmd.current_dir(cwd);
+        let mut leader = Leader::spawn(&mut cmd)?;
+        let stderr = match &mut leader {
+            Leader::Standard { child, .. } => child
+                .stderr
+                .take()
+                .context("missing Electron startup pipe")?,
+            #[cfg(windows)]
+            _ => unreachable!(),
+        };
+        Ok((
+            Self {
+                leader,
+                _lock: lock,
+                temporary,
+            },
+            stderr,
+        ))
+    }
+}
+
 // Browsers receive the user's desktop and OS settings, never the API keys
 // or shell environment of the embedding agent.
 pub(super) fn command(exe: &Path) -> Result<Command> {
@@ -537,29 +626,12 @@ impl Launch {
             Some(exe) => exe.clone(),
             None => self.browser.executable_for(self.headed)?,
         };
-        let temporary = self
-            .profile
-            .is_none()
-            .then(|| {
-                tempfile::Builder::new()
-                    .prefix("cyberhand-browser-")
-                    .tempdir()
-            })
-            .transpose()?;
+        let (temporary, lock) = reserve(self.profile.as_deref())?;
         let dir = self
             .profile
             .as_deref()
             .or_else(|| temporary.as_ref().map(TempDir::path))
             .unwrap();
-        ensure!(dir.is_absolute(), "browser profile path must be absolute");
-        fs::create_dir_all(dir)?;
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("CyberHand.lock"))?;
-        lock.try_lock()
-            .context("browser profile in use by another controller")?;
         #[cfg(target_os = "linux")]
         let mut cmd = if self.browser == Engine::WebKit {
             webkit_command(&exe)?

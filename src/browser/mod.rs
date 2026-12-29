@@ -126,6 +126,9 @@ pub(crate) enum Access {
 }
 
 struct Instance {
+    // An app's privileged inspector lives only for its launching run.
+    // A direct CLI session instead has an explicit close lifecycle.
+    electron_owner: Option<uuid::Uuid>,
     binding: Option<Rc<server::Binding>>,
     control: Option<review::Control>,
     debugger: debug::Debugger,
@@ -261,6 +264,13 @@ impl Pool {
             let Some(instance) = state.as_mut() else {
                 return;
             };
+            if instance.electron_owner.is_some()
+                && (run.is_none() || instance.electron_owner == run)
+            {
+                let app = state.take().unwrap();
+                let _ = Box::pin(app.browser.close()).await;
+                return;
+            }
             if let Some(binding) = instance.binding.as_ref().filter(|b| b.expires_with(run)) {
                 if binding.dedicated {
                     let server = state.take().unwrap();
@@ -643,7 +653,11 @@ impl Pool {
             entries.entry(key).or_default().clone()
         };
         let mut state = slot.state.lock().await;
-        if state.as_ref().is_some_and(|i| !i.browser.connected()) {
+        if state.as_ref().is_some_and(|i| {
+            !i.browser.connected()
+                && !(i.profile.electron.is_some()
+                    && matches!(action.as_str(), "electron-events" | "close"))
+        }) {
             *state = None;
         }
         if opening {
@@ -660,6 +674,19 @@ impl Pool {
                 "HTTP origin filtering requires a locally launched browser"
             );
             let profile = profile::Profile::configured(home, owner, &name, &p, access, defaults)?;
+            let electron_owner = if profile.electron.is_some() && access != Access::Direct {
+                ensure!(
+                    p.get("preset").is_some(),
+                    "a script requires a named Electron preset"
+                );
+                Some(uuid::Uuid::parse_str(
+                    p["_site"]["run"]
+                        .as_str()
+                        .context("launch Electron from a script")?,
+                )?)
+            } else {
+                None
+            };
             // The browser's native profile lock is authoritative, including
             // when another controller runs in a different OS process.
             if !matches!(action.as_str(), "attach" | "connect")
@@ -684,7 +711,9 @@ impl Pool {
                 let client = Box::pin(self.connect_playwright(owner, &profile, &p, access)).await?;
                 (Session::Playwright(Box::new(client)), None)
             } else {
-                let mut browser = if action == "attach" {
+                let mut browser = if let Some(options) = &profile.electron {
+                    Box::pin(Browser::launch_electron((**options).clone())).await?
+                } else if action == "attach" {
                     Box::pin(connection::attach(&profile, &label, remote, &p, access)).await?
                 } else {
                     #[cfg(windows)]
@@ -712,7 +741,9 @@ impl Pool {
                         .await
                         .map(Some);
                     }
-                    if !profile.no_defaults && !browser.selected().is_empty() {
+                    if !profile.no_defaults
+                        && (profile.electron.is_some() || !browser.selected().is_empty())
+                    {
                         profile.configure(&mut browser, None, true).await?;
                     }
                     if p.get("url").is_some() {
@@ -765,6 +796,7 @@ impl Pool {
             let debugger = debug::Debugger::default();
             let browser_has_page = !browser.selected().is_empty();
             *state = Some(Instance {
+                electron_owner,
                 binding: binding.map(Rc::new),
                 control: None,
                 scripts: Default::default(),
@@ -811,6 +843,9 @@ impl Pool {
             }
             row["tab"] = json!(entry.browser.selected());
             row["result"] = json!({"tabs":entry.browser.tabs()});
+            if entry.profile.electron.is_some() {
+                row["result"]["pid"] = json!(entry.browser.native()?.process_id());
+            }
             if let Session::Playwright(client) = &entry.browser {
                 row["result"]["contexts"] = json!(client.contexts());
             }
@@ -836,6 +871,15 @@ impl Pool {
         let entry = state
             .as_mut()
             .context("browser disconnected. Explicitly reopen the session")?;
+        if entry.profile.electron.is_some() && access != Access::Direct {
+            let run = p["_site"]["run"]
+                .as_str()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok());
+            ensure!(
+                run.is_some() && run == entry.electron_owner,
+                "Electron belongs to another run"
+            );
+        }
         if let Some(expected) = p.get("browserId") {
             ensure!(
                 expected == entry.browser.id(),
@@ -1147,6 +1191,9 @@ fn stabilize_webkit_upload(folder: &tempfile::TempDir) -> Result<()> {
 impl Instance {
     async fn perform(&mut self, action: &str, mut p: Value) -> Result<Value> {
         match action {
+            action if action.starts_with("electron-") => {
+                return Box::pin(self.browser.native_mut()?.execute(p)).await;
+            }
             "get-config" => {
                 return Ok(json!({"browserId":self.browser.id(),"result":self.profile.describe()}));
             }

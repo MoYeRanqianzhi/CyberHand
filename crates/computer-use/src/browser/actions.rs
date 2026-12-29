@@ -129,6 +129,15 @@ impl Browser {
     /// instance and tab alongside the result. An explicit ID always wins
     /// over selection and a stale explicit ID never falls back to it.
     pub async fn execute(&mut self, request: Value) -> Result<Value> {
+        // The app may not have a renderer yet. Main-process calls never
+        // fall back to the selected page or enter a page's tracing data.
+        if let Some(action) = request["action"]
+            .as_str()
+            .filter(|s| s.starts_with("electron-"))
+        {
+            let result = Box::pin(self.electron_command(action, &request)).await?;
+            return Ok(json!({"browserId":self.id,"result":result}));
+        }
         let pause = request["action"].as_str().is_some_and(|action| {
             uses_input(action) || matches!(action, "goto" | "go-back" | "go-forward" | "reload")
         });

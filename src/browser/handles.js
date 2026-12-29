@@ -176,11 +176,13 @@ function __chHandles() {
                 return ["hidden","detached"].includes(opts.state)?null:item.elementHandle(opts)
             }
         }
+        page.evaluateHandle=(fn,arg,options)=>evaluate(fn,arg,{remote:true},options)
+        page.evaluate=(fn,arg,options)=>evaluate(fn,arg,{},options)
+        // App inspectors have a JavaScript realm but no DOM.
+        if(!loc)return handle
         selectors(page)
         page._frameOwner=async child=>handle(await run("handle-frame-owner",{child}))
         page._chooserElement=async chooserId=>handle(await run("handle-chooser",{chooserId}))
-        page.evaluateHandle=(fn,arg,options)=>evaluate(fn,arg,{remote:true},options)
-        page.evaluate=(fn,arg,options)=>evaluate(fn,arg,{},options)
         page.waitForFunction=(fn,arg,opts)=>evaluate(fn,arg,{...opts,wait:true})
         return (locator,target,query)=>{
             locator.elementHandle=async opts=>handle(await locator._run("handle-node",opts))
