@@ -503,6 +503,15 @@ pub(super) async fn execute(
     let scripted = command::return_contents(&p);
     let resources = p["resourcesDir"].as_str().map(PathBuf::from);
     let mut data = client.call(p, transfer).await?;
+    // Transport turns carry protocol requests only. Publish the artifact
+    // when the original operation supplies its final, authorized result.
+    if data.get("_cdpTurn").is_some() {
+        ensure!(
+            command::within_result_limit(&data, false),
+            "browser transport output too large"
+        );
+        return Ok(Output::data(data));
+    }
     let mut media = Vec::new();
     let path = video_output(&root, access, path, &action, &data)?;
     if let Some(path) = path {

@@ -5640,6 +5640,25 @@ def check_cdp(cli, root, origin):
         assert len(denials)==6 and all(key in message for key,message in zip(
             ["cdpEndpoint","cdpEndpoint","configured CDP header","Chromium","host preset","host preset"],denials)),denials
         assert cli("-s","source","eval","window.count")["result"]==3
+        # A custom transport has no filesystem or socket grant. The
+        # handshake must yield to its own callbacks before a page exists.
+        custom=cli("run-code",r"""async ()=>{
+            let opened=0,closed=0
+            const stream={
+                open(){opened++},
+                send({id,method}){
+                    const result=method==="Browser.getVersion"?{product:"Fixture/1"}:
+                        method==="Target.getBrowserContexts"?{defaultBrowserContextId:"fixture"}:{}
+                    this.onmessage({id,result})
+                },
+                close(){closed++}
+            }
+            const attached=await chromium.connectOverCDP(stream,{timeout:2500})
+            const version=attached.version()
+            await attached.close()
+            return [opened,version,closed]
+        }""")["result"]
+        assert custom==[1,"1",1],custom
         check_cdp_files(cli,root)
         check_cdp_downloads(cli,root,origin)
         # A performance trace can include all renderers, even with an

@@ -131,6 +131,79 @@ function __chCDP(send,timeout,delay,errors){
     }
 }
 
+// The adapter owns protocol objects only. It cannot request a host
+// socket, bypass an endpoint grant or replace the interpreter's run ID.
+// Serialize individual host exchanges, leaving the outer callback loop
+// free to run a nested page action after each completed exchange.
+function __chCDPTransport(host,stream,lost) {
+    let port,failure,disposed=false,tail=Promise.resolve()
+    const messages=[]
+    function failed(reason){
+        if(disposed || failure)return
+        failure=new Error(String(reason||"Browser transport closed"))
+        lost()
+    }
+    stream.onmessage=message=>{
+        if(disposed || failure)return
+        if(!message || typeof message!=="object" || Array.isArray(message))
+            return failed("Expected a browser protocol object")
+        if(messages.length>=256)return failed("Browser transport queue overflow")
+        messages.push(message)
+    }
+    stream.onclose=failed
+    async function dispose(){
+        if(disposed)return
+        disposed=true
+        __chTransports.delete(dispose)
+        messages.length=0
+        try{await stream.close()}finally{stream.onmessage=stream.onclose=undefined}
+    }
+    __chTransports.add(dispose)
+    async function exchange(request){
+        if(disposed)throw failure||new Error("Browser transport closed")
+        const {action,session,browserId,_bytes}=request
+        const resume={action,session,browserId,_bytes}
+        // A final artifact still goes through the host's normal output
+        // authorization. Input files were consumed on the first turn.
+        if(["pdf","state-save","api-storage-state","screenshot","har-stop","har-save",
+            "download-save","tracing-stop","tracing-stop-chunk","cdp-tracing-stop",
+            "recording-stop","video-stop","page-video-save"].includes(action)){
+            for(const key of ["path","filename","resourcesDir","recordingKind","content"])
+                if(request[key]!==undefined)resume[key]=request[key]
+        }
+        let ticket
+        for(;;){
+            if(failure){
+                if(port)try{await host({...resume,_cdpTurn:{port,ticket,abort:true}})}catch{}
+                await dispose()
+                throw failure
+            }
+            const turn={port,ticket}
+            if(messages.length)turn.messages=messages.splice(0,32)
+            const row=await host({...(ticket?resume:request),_cdpTurn:turn})
+            if(!row._cdpTurn){
+                if(row._cdpPort)port=row._cdpPort
+                return row
+            }
+            port=row._cdpTurn.port
+            ticket=row._cdpTurn.ticket
+            for(const command of row._cdpTurn.commands){
+                if(failure)break
+                try{await stream.send(command)}catch(error){failed(error.message??error)}
+            }
+        }
+    }
+    return {
+        async open(){await stream.open?.()},
+        submit(request){
+            const result=tail.then(()=>exchange(request))
+            tail=result.then(()=>{},()=>{})
+            return result
+        },
+        dispose
+    }
+}
+
 function __chCheckSignal(signal){
     if(!signal?.aborted)return
     const error=new Error("The operation was aborted")

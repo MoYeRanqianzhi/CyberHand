@@ -342,6 +342,10 @@ try {
 
 可用 `ch browser -s live attach --preset=lab --no-defaults`、MCP 的 `browser_attach` 或 Rust 的 `Browser::connect_over_cdp`。脚本也接受 `chromium.connectOverCDP(address, {preset: "lab"})`，地址必须匹配预设。每次接入产生独立的浏览器 ID。连接到同一端点的控制者共享默认资料及其中的标签，其他连接新建的隔离上下文不会出现在当前连接中。需要独立登录和缓存时用 `newContext()` 或独立的浏览器资料目录。关闭连接时保留原浏览器和默认标签。
 
+也可以调用 `chromium.connectOverCDP(transport, options)` 或 `webkit.connectOverCDP(transport, options)`。前者接收浏览器级 CDP 消息，后者连接单个 Web Inspector 页面。适配器实现 `send(message)` 和 `close()`，可选实现 `open()`。连接时会先设置 `transport.onmessage` 和 `transport.onclose`，再调用 `open()`。把响应和事件按顺序交给 `onmessage(object)`，断开时调用 `onclose(reason)`。同一连接的协议回调内不要等待该连接上的其他页面操作。
+
+脚本适配器仅在本次 `run` 内有效，不能附带连接预设、握手头或 `isLocal: true`，外部读写仍走宿主授权的工具。使用地址连接时支持旧选项 `wsEndpoint`，优先使用 `endpointURL`。Rust 宿主可实现 `CdpTransport`，调用 `Browser::connect_cdp_transport` 或 `Browser::connect_webkit_transport`。
+
 `noDefaults: true` 跳过对默认上下文和它后续新标签的预设设置，新建的隔离上下文仍继承预设。启动或接入时指定 `slowMo` 或 `--slow-mo=300`，可以在输入和导航操作结束后增加相应毫秒数的观察时间。
 
 需要多个控制者接入同一个本机浏览器并各自下载时，使用 `{isLocal: true, noDefaults: true}`，分别调用 `newContext()`。同名上下文的文件也互相隔离。显式启用 `isLocal: true` 且未指定 `noDefaults` 时还会接管共享资料的下载，直到断开。已经有 CyberHand 控制者管理它时会拒绝再次接管。远程连接和浏览器扩展不接管下载。

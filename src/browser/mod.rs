@@ -31,6 +31,7 @@ mod request;
 mod review;
 mod server;
 mod session;
+mod transport;
 
 pub(crate) fn workspace(root: Option<std::path::PathBuf>) -> Result<Option<std::path::PathBuf>> {
     let root = root.map(std::fs::canonicalize).transpose()?;
@@ -176,6 +177,7 @@ pub(crate) struct Pool(
     // host can grant access to a launch path, profile or initial state.
     Option<Rc<profile::Defaults>>,
     Rc<RefCell<android::Store>>,
+    Rc<RefCell<transport::Store>>,
 );
 
 fn session_name(p: &Value) -> Result<&str> {
@@ -218,6 +220,7 @@ impl Pool {
             Default::default(),
             defaults,
             Default::default(),
+            Default::default(),
         )
     }
     pub async fn release_all(&self, owner: &Controller) {
@@ -227,6 +230,7 @@ impl Pool {
     // No final browser command is required. An interrupted script may
     // have registrations in several sessions or only an API request.
     async fn release_sessions(&self, owner: &Controller, run: Option<uuid::Uuid>) {
+        self.5.borrow_mut().release(owner, run);
         self.4.borrow_mut().release(owner, run);
         self.2
             .borrow_mut()
@@ -245,6 +249,7 @@ impl Pool {
 
     pub async fn shutdown(&self) {
         self.2.borrow_mut().clear();
+        *self.5.borrow_mut() = Default::default();
         *self.4.borrow_mut() = Default::default();
         let entries = std::mem::take(&mut *self.0.borrow_mut());
         futures_util::future::join_all(entries.into_values().map(|slot| async move {
@@ -257,6 +262,7 @@ impl Pool {
 
     pub async fn release_run(&self, owner: &Controller, name: &str, run: Option<uuid::Uuid>) {
         if let Some(id) = run {
+            self.5.borrow_mut().release(owner, Some(id));
             self.4.borrow_mut().release(owner, Some(id));
             self.2.borrow_mut().remove(&(owner.key.clone(), id));
         }
@@ -497,6 +503,9 @@ impl Pool {
         };
         let resources = p["resourcesDir"].as_str().map(std::path::PathBuf::from);
         let mut answer = Box::pin(self.transfer(home, owner, access, p, transfer)).await?;
+        if answer.get("_cdpTurn").is_some() {
+            return Ok(answer);
+        }
         if let Some(root) = root
             && let Some(path) = agent::browser::video_output(root, files, out, &action, &answer)?
         {
@@ -525,8 +534,34 @@ impl Pool {
         home: &Path,
         owner: &Controller,
         access: Access,
+        p: Value,
+        upload: Option<tempfile::TempDir>,
+    ) -> Result<Value> {
+        // The script may be the sole producer of replies required by a
+        // suspended command. Never wait on its own locked session here.
+        if p.get("_cdpTurn").is_some() {
+            return Box::pin(self.custom_transport(home, owner, access, p, upload)).await;
+        }
+        let target = if p["action"] == "close-all" {
+            None
+        } else {
+            Some(session_name(&p)?)
+        };
+        ensure!(
+            !self.5.borrow().pending(owner, target),
+            "script transport awaiting a response"
+        );
+        Box::pin(self.dispatch(home, owner, access, p, upload, None)).await
+    }
+
+    async fn dispatch(
+        &self,
+        home: &Path,
+        owner: &Controller,
+        access: Access,
         mut p: Value,
         upload: Option<tempfile::TempDir>,
+        stream: Option<transport::Stream>,
     ) -> Result<Value> {
         let mobile = p.get("androidDevice").is_some() && p["action"] == "open";
         if mobile {
@@ -688,7 +723,9 @@ impl Pool {
                 "HTTP origin filtering requires a locally launched browser"
             );
             let profile = profile::Profile::configured(home, owner, &name, &p, access, defaults)?;
-            let script_owner = if mobile {
+            let script_owner = if let Some(stream) = &stream {
+                Some(stream.run())
+            } else if mobile {
                 ensure!(
                     profile.electron.is_none()
                         && profile.launch.profile.is_none()
@@ -741,7 +778,9 @@ impl Pool {
                 let client = Box::pin(self.connect_playwright(owner, &profile, &p, access)).await?;
                 (Session::Playwright(Box::new(client)), None)
             } else {
-                let mut browser = if let Some(options) = &profile.electron {
+                let mut browser = if let Some(stream) = stream {
+                    Box::pin(stream.attach(&profile, &p)).await?
+                } else if let Some(options) = &profile.electron {
                     Box::pin(Browser::launch_electron((**options).clone())).await?
                 } else if action == "attach" {
                     Box::pin(connection::attach(&profile, &label, remote, &p, access)).await?

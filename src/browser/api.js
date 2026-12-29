@@ -129,7 +129,16 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
     function session(name) {
         if (sessions.has(name)) return sessions.get(name)
         let id, timeout, navigationTimeout, selected, initial,baseURL, userAgent, product, family, connected=false
-        let channel=false,applicationEvents
+        let channel=false,applicationEvents,transport
+        const submit=options=>transport?transport.submit(options):host(options)
+        async function disconnected(){
+            connected=false
+            await cdp.close()
+            sessions.delete(name)
+            for(const ctx of Array.from(contexts.values()))await ctx._didClose()
+            for (const state of pages.values())retire(state)
+            await browserEvents.emit("disconnected",api)
+        }
         const pages = new Map()
         // A delayed context event may refer to a page whose close has
         // already returned. Reuse its handle without resurrecting it.
@@ -199,7 +208,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             }
             let row
             try {
-                row = await host(options)
+                row = await submit(options)
                 while(row.continuation){
                     if(row.browserId)id=row.browserId
                     const resume={continuation:row.continuation,browserId:id}
@@ -207,7 +216,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     // A callback may serve an unrelated request in this
                     // run. Answer it before abandoning a timer handoff.
                     if(signal?.aborted && !row.callback){
-                        await host({...resume,action:"abandon-operation"})
+                        await submit({...resume,action:"abandon-operation"})
                         checkSignal(signal)
                     }
                     if(cdp.active() || debuggerEvents){
@@ -215,20 +224,20 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                             if(cdp.active())await cdp.drain()
                             if(debuggerEvents)await debuggerEvents.drain()
                         }catch(error){
-                            await host({...resume,action:"abandon-operation"})
+                            await submit({...resume,action:"abandon-operation"})
                             throw error
                         }
                     }
                     if(row.locatorCheck){
                         try{await check()}catch(error){
-                            await host({...resume,action:"abandon-operation"})
+                            await submit({...resume,action:"abandon-operation"})
                             throw error
                         }
-                        row=await host({...resume,action:"resume-operation",_locatorChecks:overlays.active()})
+                        row=await submit({...resume,action:"resume-operation",_locatorChecks:overlays.active()})
                         continue
                     }
                     if(!row.callback){
-                        row=await host({...resume,action:"resume-operation"})
+                        row=await submit({...resume,action:"resume-operation"})
                         continue
                     }
                     try{
@@ -239,11 +248,11 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                             await handler.invoke(row.callback)
                         }
                     }catch(error){
-                        await host({...resume,action:"abandon-operation"})
+                        await submit({...resume,action:"abandon-operation"})
                         handlers.clear()
                         throw error
                     }
-                    row=await host({...resume,action:"resume-operation"})
+                    row=await submit({...resume,action:"resume-operation"})
                 }
             }
             catch (error) {
@@ -256,12 +265,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             if (row.browserId) id = row.browserId
             if (row.baseURL)baseURL=row.baseURL
             if (action === "close" || action === "detach" || (action==="electron-events" && row.result.closed)) {
-                connected=false
-                await cdp.close()
-                sessions.delete(name)
-                for(const ctx of Array.from(contexts.values()))await ctx._didClose()
-                for (const state of pages.values())retire(state)
-                await browserEvents.emit("disconnected",api)
+                try{await transport?.dispose()}finally{await disconnected()}
             }
             const refresh=["open","attach","connect","info","tab-list"].includes(action)
             const meta=refresh?row.result:row.browserInfo
@@ -1232,6 +1236,20 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 applicationEvents=drain
                 return result.result
             },
+            async _attachTransport(stream,opts) {
+                if(id || transport)throw new Error("Session already in use")
+                transport=__chCDPTransport(host,stream,()=>{
+                    if(connected)disconnected().catch(()=>{})
+                })
+                try{
+                    await transport.open()
+                    return await api.attach(opts)
+                }catch(error){
+                    sessions.delete(name)
+                    await transport.dispose()
+                    throw error
+                }
+            },
             async attach(opts={}) {
                 await send("attach",opts)
                 context()
@@ -1328,9 +1346,12 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             },
             async connectOverCDP(endpoint,opts={}) {
                 if(browser==="firefox")throw new Error("Firefox requires a Playwright endpoint")
+                if(typeof endpoint?.send==="function" && typeof endpoint.close==="function")
+                    return session(opts.session || autoName("cdp"))._attachTransport(endpoint,{...opts,browser,overCDP:true})
                 const params=typeof endpoint==="string"?{...opts,endpointURL:endpoint}:endpoint
                 if(!params || typeof params!=="object")throw new TypeError("Expected an endpoint or connection options")
-                return session(params.session || autoName("cdp")).attach({...params,browser,overCDP:true})
+                const endpointURL=params.endpointURL??params.wsEndpoint
+                return session(params.session || autoName("cdp")).attach({...params,endpointURL,browser,overCDP:true})
             },
             async launchPersistentContext(userDataDir,options={}){
                 if(typeof userDataDir!=="string")throw new TypeError("Expected a profile name or empty string")

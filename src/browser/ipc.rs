@@ -210,6 +210,7 @@ impl ScriptClient {
         // Page methods consume the raw bytes, including when the caller
         // also asked for a file. Plain tool calls keep artifact receipts.
         let bytes = super::command::return_contents(&p);
+        self.published |= p.get("_cdpTurn").is_some();
         let mut row = request(pipe, p, Access::Tool, &self.owner, self.root.as_deref()).await?;
         self.published |= matches!(
             action.as_str(),
@@ -219,7 +220,8 @@ impl ScriptClient {
                 | "android-devices"
                 | "android-launch-server"
         );
-        if !bytes
+        if row.get("_cdpTurn").is_none()
+            && !bytes
             && matches!(
                 action.as_str(),
                 "screenshot"

@@ -51,7 +51,7 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/websocket.js"),
 );
-const PRELUDE: &str = "const {Blob,File,FormData,multipart:__chMultipart}=__chFormTypes();const __chBrowserDefaults={};const {browser,page,request,chromium,firefox,webkit,_electron,_android,expect,selectors,devices,errors}=__browserAPI(tools.browser,__chDelay,__chBrowserDefaults);const {AbortController,AbortSignal,setTimeout,clearTimeout}=__chAbortTypes();";
+const PRELUDE: &str = "const {Blob,File,FormData,multipart:__chMultipart}=__chFormTypes();const __chBrowserDefaults={};const __chTransports=new Set();const {browser,page,request,chromium,firefox,webkit,_electron,_android,expect,selectors,devices,errors}=__browserAPI(tools.browser,__chDelay,__chBrowserDefaults);const {AbortController,AbortSignal,setTimeout,clearTimeout}=__chAbortTypes();";
 
 /// Workflow identity is captured in Rust closures, never read from JS
 /// arguments. A retained method cannot reopen a finished group.
@@ -140,6 +140,16 @@ const BROWSER_BYTES: usize = 12 << 20;
 const IN_FLIGHT_BYTES: usize = 24 << 20;
 
 fn browser_data(args: &mut Value) -> bool {
+    // Only protocol replies can use the large transfer allowance while
+    // resuming a transport. Preserve the ordinary cap for all its options.
+    if args["_cdpTurn"]["messages"].is_array() {
+        let batch = args["_cdpTurn"]["messages"].take();
+        let fits = args.to_string().len() <= SOURCE_BYTES;
+        args["_cdpTurn"]["messages"] = batch;
+        if fits {
+            return true;
+        }
+    }
     let (nested, fields): (bool, &[&str]) = match args["action"].as_str() {
         Some("api-fetch") => (
             true,
@@ -653,7 +663,7 @@ impl Script {
                 code.insert_str(0, "const __chTestAPI={chromium,firefox,webkit,_electron,_android,expect,selectors,devices,request,errors};");
             }
             code.insert_str(0, PRELUDE);
-            code.push_str("\n}finally{expect._finish()}\n");
+            code.push_str("\n}finally{try{expect._finish()}finally{for(const close of __chTransports)await close()}}\n");
             code.push_str(BROWSER);
             code.push('\n');
             code.push_str(LOCATOR_TEXT);
@@ -699,7 +709,7 @@ impl Script {
                         + if testing {
                             SUITE_PRELUDE.len() + SUITE.len() + FULL_CONFIG.len() + 128
                         } else {
-                            32
+                            128
                         },
                 ),
                 max_heap_bytes: Some(32 << 20),
