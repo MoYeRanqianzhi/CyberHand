@@ -29,6 +29,9 @@ impl Lens {
         scale: f32,
     ) -> Backdrop {
         self.moved(position);
+        // The Mac window owns a live, self-excluding crop. A pre-map
+        // synchronous screenshot here would stall every wake and could
+        // capture a sibling panel still leaving the desktop.
         if crate::wayland() || cfg!(target_os = "macos") {
             self.sample = None;
             return Backdrop::empty();
@@ -163,6 +166,19 @@ impl Backdrop {
     /// Distribute partial blocks across the texture so the last texel
     /// stays aligned with the desktop at fractional monitor scales.
     pub fn blur(bgra: &[u8], width: u32, height: u32, scale: f32) -> Self {
+        Self::blur_strided(bgra, width, height, width as usize * 4, scale)
+    }
+
+    // Core Video may align each BGRA scanline. Borrow its locked image
+    // only for the shared reduction, skipping all trailing row padding.
+    // Packed Windows and X11 sources keep the same reduction and kernel.
+    pub(crate) fn blur_strided(
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        scale: f32,
+    ) -> Self {
         let block = (2.5 * scale).round().max(1.) as usize;
         let (w, h) = (width as usize, height as usize);
         let (cols, rows) = (w.div_ceil(block), h.div_ceil(block));
@@ -173,12 +189,12 @@ impl Backdrop {
         for y in 0..rows {
             let top = (y * h + rows / 2) / rows;
             let bottom = ((y + 1) * h + rows / 2) / rows;
-            let band = &bgra[top * w * 4..bottom * w * 4];
+            let band = &bgra[top * stride..bottom * stride];
             let mut start = 0;
             for x in 0..cols {
                 let mut sum = [0u32; 3];
                 let end = ((x + 1) * w + cols / 2) / cols;
-                for row in band.chunks_exact(w * 4) {
+                for row in band.chunks_exact(stride) {
                     for p in row[start * 4..end * 4].as_chunks::<4>().0 {
                         sum[0] += p[2] as u32;
                         sum[1] += p[1] as u32;
@@ -221,6 +237,24 @@ impl Backdrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_row_padding_never_enters_the_glass() {
+        let (w, h, stride) = (53, 21, 256);
+        let packed: Vec<_> = (0u8..=254).cycle().take(w * h * 4).collect();
+        let mut padded = vec![255; stride * h];
+        for (src, dst) in packed
+            .chunks_exact(w * 4)
+            .zip(padded.chunks_exact_mut(stride))
+        {
+            dst[..src.len()].copy_from_slice(src);
+        }
+        for scale in [1., 1.5, 2.] {
+            let expected = Backdrop::blur(&packed, w as u32, h as u32, scale);
+            let actual = Backdrop::blur_strided(&padded, w as u32, h as u32, stride, scale);
+            assert!(expected == actual);
+        }
+    }
 
     #[test]
     fn only_use_a_centered_crop_from_the_same_desktop_region() {

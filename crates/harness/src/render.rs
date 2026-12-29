@@ -81,8 +81,6 @@ pub struct Graphics {
     device: Device,
     queue: Queue,
     pipeline: RenderPipeline,
-    #[cfg(target_os = "macos")]
-    ink_pipeline: RenderPipeline,
     lost: Arc<AtomicBool>,
 }
 
@@ -102,7 +100,9 @@ enum Presentation {
     Native {
         surface: Surface<'static>,
         #[cfg(target_os = "macos")]
-        ink: Option<Surface<'static>>,
+        // A crop belongs to one visible native window. A reused device
+        // or popup renderer must never inherit the parent window's feed.
+        backdrop: Option<cyberhand_computer_use::desktop::WindowBackdrop>,
         #[cfg(windows)]
         composition: Option<composition::Composition>,
         config: SurfaceConfiguration,
@@ -192,15 +192,16 @@ impl Canvas {
             instance.create_surface(window)?
         };
         #[cfg(target_os = "macos")]
-        let (surface, ink) = {
+        let (surface, backdrop) = {
             let snip = frame.info == Frame::SNIP;
             let surface = crate::macos::surface(&instance, &window, snip)?;
-            let ink = if snip {
+            let backdrop = if snip {
                 None
             } else {
-                frame.attach_ink(&instance, &window)?
+                frame.blend = DesktopBlend::Sampled;
+                Some(crate::macos::background(&window)?)
             };
-            (surface, ink)
+            (surface, backdrop)
         };
         #[cfg(any(windows, target_os = "macos"))]
         let adapter = match cached {
@@ -289,16 +290,12 @@ impl Canvas {
         let gpu = Graphics::get(instance, adapter, config.format, cached).await?;
         let renderer = Renderer::new(gpu, line, bg, frame)?;
         surface.configure(&renderer.gpu.device, &config);
-        #[cfg(target_os = "macos")]
-        if let Some(ink) = &ink {
-            ink.configure(&renderer.gpu.device, &config);
-        }
         Ok(Self {
             input,
             presentation: Presentation::Native {
                 surface,
                 #[cfg(target_os = "macos")]
-                ink,
+                backdrop,
                 #[cfg(windows)]
                 composition,
                 config,
@@ -330,7 +327,11 @@ impl Canvas {
         // A popup samples its own desktop region, never the pixels behind
         // the input bar. Native blur needs no second screen capture.
         frame.matte = crate::wayland();
-        let bg = if frame.live() || frame.matte || cfg!(target_os = "macos") {
+        let bg = if cfg!(target_os = "macos") {
+            // Start with no desktop content, including when child and
+            // parent happen to have equal texture dimensions.
+            Some(Backdrop::empty())
+        } else if frame.live() || frame.matte {
             None
         } else {
             Some(Backdrop::behind(&window, frame.scale))
@@ -358,16 +359,15 @@ impl Canvas {
                 config.height = size.height * if frame.live() { 2 } else { 1 };
                 surface.configure(&renderer.gpu.device, &config);
                 #[cfg(target_os = "macos")]
-                let ink = frame.attach_ink(instance, &window)?;
-                #[cfg(target_os = "macos")]
-                if let Some(ink) = &ink {
-                    ink.configure(&renderer.gpu.device, &config);
-                }
+                let backdrop = {
+                    frame.blend = DesktopBlend::Sampled;
+                    Some(crate::macos::background(&window)?)
+                };
                 Presentation::Native {
                     surface,
                     config,
                     #[cfg(target_os = "macos")]
-                    ink,
+                    backdrop,
                     #[cfg(windows)]
                     composition,
                 }
@@ -404,18 +404,13 @@ impl Canvas {
             Presentation::Native {
                 surface,
                 config,
-                #[cfg(target_os = "macos")]
-                ink,
                 #[cfg(windows)]
                 composition,
+                ..
             } => {
                 config.width = size.width;
                 config.height = size.height + if frame.live() { line.height } else { 0 };
                 surface.configure(&self.renderer.gpu.device, config);
-                #[cfg(target_os = "macos")]
-                if let Some(ink) = ink {
-                    ink.configure(&self.renderer.gpu.device, config);
-                }
                 #[cfg(windows)]
                 if let Some(layers) = composition {
                     layers.resize(size, frame.scale, line.height)?;
@@ -487,25 +482,47 @@ impl Canvas {
     }
 
     fn present(&mut self, state: &Frame, panel: Option<&crate::tooltip::Popup>) -> Result<()> {
-        // Acquire both drawables before submission. Dropping a delayed
-        // frame as a pair avoids showing old labels on newly moved controls.
+        // A menu may update without an editor animation. ScreenCaptureKit
+        // invalidates that window's content view when a new frame arrives.
+        // Never block the first paint waiting for the desktop compositor.
         #[cfg(target_os = "macos")]
-        let ink_frame = match &self.presentation {
-            Presentation::Native {
-                ink: Some(ink),
-                config,
-                ..
-            } => match ink.get_current_texture() {
-                CurrentSurfaceTexture::Success(f) | CurrentSurfaceTexture::Suboptimal(f) => Some(f),
-                CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(()),
-                CurrentSurfaceTexture::Outdated => {
-                    ink.configure(&self.renderer.gpu.device, config);
-                    return Ok(());
+        if let Presentation::Native {
+            backdrop: Some(source),
+            config,
+            ..
+        } = &mut self.presentation
+        {
+            use cyberhand_computer_use::desktop::BackdropUpdate;
+            let background = match source.poll() {
+                Ok(BackdropUpdate::Unchanged) => None,
+                Ok(BackdropUpdate::Clear) => Some(Backdrop::empty()),
+                Ok(BackdropUpdate::Frame(frame)) => {
+                    let [width, height] = frame.size();
+                    // The system may pre-reduce a large sheet. Its texture
+                    // still spans the same logical width as the Metal target.
+                    let scale = state.scale * width as f32 / config.width as f32;
+                    // A full-height card puts several lines of small type
+                    // over a much larger field than the input capsule.
+                    // Diffuse background lettering a little further here,
+                    // without whitening the desktop or blurring the UI.
+                    let diffusion = if state.popup() { 1.5 } else { 1. };
+                    Some(Backdrop::blur_strided(
+                        frame.bgra(),
+                        width,
+                        height,
+                        frame.stride(),
+                        scale * diffusion,
+                    ))
                 }
-                _ => bail!("lost the glass text mask"),
-            },
-            _ => None,
-        };
+                Err(error) => {
+                    eprintln!("Cannot refresh glass background: {error:#}");
+                    Some(Backdrop::empty())
+                }
+            };
+            if let Some(background) = background {
+                self.renderer.update_background(&background);
+            }
+        }
         let (surface, config) = match &mut self.presentation {
             #[cfg(target_os = "linux")]
             Presentation::Inline => return Ok(()),
@@ -555,16 +572,7 @@ impl Canvas {
             queue.submit([menu.finish()]);
         } else {
             let encoder = self.renderer.encode(&frame.texture, state);
-            #[cfg(target_os = "macos")]
-            let encoder = match &ink_frame {
-                Some(ink) => self.renderer.encode_ink(encoder, &ink.texture),
-                None => encoder,
-            };
             queue.submit([encoder.finish()]);
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(ink) = ink_frame {
-            ink.present();
         }
         frame.present();
         Ok(())
@@ -582,11 +590,10 @@ pub enum DesktopBlend {
     #[default]
     Alpha = 0,
     Live = 1,
-    #[cfg(target_os = "macos")]
-    AppKit = 2,
-    // 3 is reserved for the dark AppKit fallback in macos::material.
-    #[cfg(target_os = "macos")]
-    AppKitInk = 4,
+    #[cfg(any(target_os = "macos", test))]
+    // A live texture with inline contrast. Unlike DirectComposition
+    // there is no second mask and no native layer below the shader.
+    Sampled = 2,
 }
 
 /// A snapshot shared by the editor, its popups and independent windows.
@@ -679,23 +686,7 @@ impl Frame {
         self.info[0] > 0. || self.sheet()
     }
 
-    #[cfg(target_os = "macos")]
-    fn attach_ink(
-        &mut self,
-        instance: &Instance,
-        window: &Window,
-    ) -> Result<Option<Surface<'static>>> {
-        let ink = crate::macos::ink_surface(instance, window, !self.popup(), self.sheet())?;
-        self.blend = if ink.is_some() {
-            DesktopBlend::AppKitInk
-        } else {
-            DesktopBlend::AppKit
-        };
-        Ok(ink)
-    }
-
-    // Only DirectComposition appends coverage to the color surface.
-    // A Metal mask has its own drawable at the exact window dimensions.
+    // DirectComposition appends a glyph coverage strip to its swap chain.
     fn live(&self) -> bool {
         self.blend == DesktopBlend::Live
     }
@@ -816,9 +807,7 @@ impl Graphics {
             })
             .await?;
         let stages = glass_stages(&device);
-        #[cfg(target_os = "macos")]
-        let ink_pipeline = Self::pipeline(&device, format, stages.clone(), "appKitInk");
-        let pipeline = Self::pipeline(&device, format, stages, "fragment");
+        let pipeline = Self::pipeline(&device, format, stages);
         // Sleep and display reconfiguration can invalidate an idle device.
         // Do not bind its pipeline to the next window after a loss.
         let lost = Arc::new(AtomicBool::new(false));
@@ -831,8 +820,6 @@ impl Graphics {
             device,
             queue,
             pipeline,
-            #[cfg(target_os = "macos")]
-            ink_pipeline,
             lost,
         })
     }
@@ -841,7 +828,6 @@ impl Graphics {
         device: &Device,
         format: TextureFormat,
         (vertex, fragment): (ShaderModule, ShaderModule),
-        fragment_entry: &'static str,
     ) -> RenderPipeline {
         device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("Harness glass"),
@@ -854,7 +840,7 @@ impl Graphics {
             },
             fragment: Some(FragmentState {
                 module: &fragment,
-                entry_point: Some(fragment_entry),
+                entry_point: Some("fragment"),
                 targets: &[Some(ColorTargetState {
                     format,
                     blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
@@ -1215,33 +1201,6 @@ impl Renderer {
         self.encode_area(target, f, [0, 0, target.width(), target.height()])
     }
 
-    // Coverage is generated from the same frame constants and shaped
-    // atlas as the main pass. The compositor consumes the drawable
-    // directly, with no GPU readback, polling or capture permission.
-    #[cfg(target_os = "macos")]
-    fn encode_ink(&self, mut encoder: CommandEncoder, target: &Texture) -> CommandEncoder {
-        let view = target.create_view(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("Glass glyph coverage"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(Color::TRANSPARENT),
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.gpu.ink_pipeline);
-            pass.set_bind_group(0, &self.bindings, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        encoder
-    }
-
     fn encode_area(
         &self,
         target: &Texture,
@@ -1254,15 +1213,16 @@ impl Renderer {
         // The first four rows contain pixel coordinates and state. Send the
         // logical dimensions separately so hit testing and the clip share
         // exactly the same layout as the shader.
-        // Only mapped glass windows have a native backdrop. Offscreen
-        // tests provide their own texture, and a snip must show exactly
-        // its captured image without substituting a system appearance.
         let blend = f.blend as i8 as f32;
-        #[cfg(target_os = "macos")]
-        let blend = if f.blend == DesktopBlend::AppKit {
-            crate::macos::material()
+        let stale = f.stale;
+        // ScreenCaptureKit supplies the exact current window, including
+        // the narrower voice bar. A 1x1 empty binding means no valid crop
+        // yet. Offscreen tests and frozen snips own their own textures.
+        #[cfg(any(target_os = "macos", test))]
+        let stale = if f.blend == DesktopBlend::Sampled {
+            self.backdrop.width() == 1 && self.backdrop.height() == 1
         } else {
-            blend
+            stale
         };
         let mut data = [0.; FRAME_FLOATS];
         data[..48].copy_from_slice(&[
@@ -1317,7 +1277,7 @@ impl Renderer {
             f.light[0],
             f.light[1],
             f.light[2],
-            u8::from(f.stale) as f32,
+            u8::from(stale) as f32,
             x as f32,
             y as f32,
             u8::from(f.matte) as f32,

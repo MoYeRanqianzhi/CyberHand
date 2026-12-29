@@ -717,6 +717,8 @@ impl Editor {
             WindowEvent::Occluded(true) => {
                 self.scrolling = None;
                 self.page.target = self.page.scroll;
+                #[cfg(target_os = "macos")]
+                self.sheet.discard_sample();
             }
             WindowEvent::Occluded(false) => self.window.request_redraw(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {

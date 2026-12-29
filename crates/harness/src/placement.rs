@@ -183,18 +183,6 @@ pub struct Glass {
 }
 
 impl Glass {
-    // AppKit places each native glass lens in logical content coordinates.
-    // Reuse the shader silhouette so headers and attachment gaps line up.
-    #[cfg(target_os = "macos")]
-    pub fn lens(&self, scale: f32) -> [f32; 5] {
-        [
-            (self.center[0] - self.half[0]) / scale,
-            (self.center[1] - self.half[1]) / scale,
-            self.half[0] * 2. / scale,
-            self.half[1] * 2. / scale,
-            self.radius / scale,
-        ]
-    }
     /// Keep the card bottom fixed. Separate lenses are ordered by x so
     /// the native region can leave the desktop between them interactive.
     pub fn with_header(

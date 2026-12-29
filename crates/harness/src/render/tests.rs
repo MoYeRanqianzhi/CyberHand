@@ -70,7 +70,7 @@ fn embedded_stages_match_an_optimized_wgsl_draw() -> Result<()> {
     let module = gpu
         .device
         .create_shader_module(include_wgsl!("../glass.wgsl"));
-    gpu.pipeline = Graphics::pipeline(&gpu.device, format, (module.clone(), module), "fragment");
+    gpu.pipeline = Graphics::pipeline(&gpu.device, format, (module.clone(), module));
     let reference = render(gpu)?;
     assert!(
         reference
@@ -146,9 +146,9 @@ fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
         input.replace("Glass");
         line.layout(&input, &mut frame);
         let flat = Backdrop {
-            width: 1,
-            height: 1,
-            rgba: vec![32, 32, 32, 255],
+            width: 2,
+            height: 2,
+            rgba: [32, 32, 32, 255].repeat(4),
         };
         let mut renderer = Renderer::new(gpu.clone(), &line, &flat, &frame)?;
         let mut target =
@@ -159,18 +159,56 @@ fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
         let mask = at(0, h);
         let original = target.draw(&renderer, &frame)?.to_vec();
         assert!(original[mask..].iter().any(|&a| a > 190));
-        #[cfg(target_os = "macos")]
         {
-            // Metal uses a full-window mask. Compare its physical origin
-            // with the existing compact strip, including Retina scaling.
+            // A live Mac sample goes through the same inline ink pass as
+            // the other sampled backends. Metal must not allocate a mask
+            // strip or a tint over a uniform patch of dark desktop.
             let mut plane = offscreen::Offscreen::new(&gpu.device, w, h, format);
-            frame.blend = DesktopBlend::AppKitInk;
-            let coverage = plane.draw(&renderer, &frame)?;
-            let top = text_origin(h, scale, line.height)[1] as u32;
-            assert!(coverage[..at(0, top)].iter().all(|&v| v == 0));
-            assert!(coverage[at(0, top)..at(0, top + line.height)] == original[mask..]);
-            assert!(coverage[at(0, top + line.height)..].iter().all(|&v| v == 0));
+            frame.blend = DesktopBlend::Sampled;
+            frame.stale = true; // No pre-map sample, as in the Mac editor.
+            let glass = plane.draw(&renderer, &frame)?;
+            let i = at(center, mid);
+            assert!(glass[i + 3].abs_diff(128) <= 1);
+            assert!(glass[i..i + 3].iter().all(|v| v.abs_diff(16) <= 1));
+            // A single vertical stroke crosses a horizontal desktop edge.
+            // Sampling at the text midline would give both halves the same
+            // ink. Use a synthetic stroke to avoid font-dependent coverage.
+            let [x, y] = text_origin(h, scale, line.height);
+            let column = 15;
+            let mut stroke = line.mask.clone();
+            for row in stroke.chunks_exact_mut(line.width as usize) {
+                row[column] = 255;
+            }
+            std::mem::swap(&mut line.mask, &mut stroke);
+            renderer.update_text(&line);
+            let band = Backdrop {
+                width: 2,
+                height: h,
+                rgba: (0..h)
+                    .flat_map(|row| {
+                        if row < mid {
+                            [0, 0, 0, 255].repeat(2)
+                        } else {
+                            vec![255; 8]
+                        }
+                    })
+                    .collect(),
+            };
+            renderer.update_background(&band);
+            let image = plane.draw(&renderer, &frame)?;
+            let sx = x as u32 + column as u32;
+            let offset = (line.height / 4).min(7);
+            assert!(y as u32 + offset < mid);
+            assert!(image[at(sx, mid - offset)] > 230);
+            assert!(image[at(sx, mid + offset)] < 28);
+            renderer.update_background(&Backdrop::empty());
+            let cleared = plane.draw(&renderer, &frame)?;
+            assert_eq!(&cleared[i..i + 4], &[0; 4]);
+            std::mem::swap(&mut line.mask, &mut stroke);
+            renderer.update_text(&line);
+            renderer.update_background(&flat);
             frame.blend = DesktopBlend::Live;
+            frame.stale = false;
         }
 
         // A white strip with two vertical edges at equal offsets lets us
@@ -592,12 +630,16 @@ fn page_strip_transmits_the_same_desktop_as_the_show_card() -> Result<()> {
     let stroke = (15. * scale) as usize * w as usize + (394. * scale) as usize;
     line.mask[stroke] = 255;
     let white = Backdrop {
-        width: 1,
-        height: 1,
-        rgba: vec![255; 4],
+        width: 2,
+        height: 2,
+        rgba: vec![255; 16],
     };
     let renderer = Renderer::new(gpu, &line, &white, &Frame::default())?;
-    for blend in [DesktopBlend::Live, DesktopBlend::Alpha] {
+    for blend in [
+        DesktopBlend::Live,
+        DesktopBlend::Alpha,
+        DesktopBlend::Sampled,
+    ] {
         let mut frame = Frame {
             scale,
             blend,
