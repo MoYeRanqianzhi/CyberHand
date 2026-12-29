@@ -372,6 +372,30 @@ ch browser -s live detach
 
 `attach --extension` 选择官方扩展，`--extension=chrome`、`--extension=msedge` 同时指定浏览器。默认 `detach` 保留标签。只有直接 CLI 可以用 `detach --close-tabs` 关闭该扩展连接当前获准操作的标签。人工接管期间、直接 CDP 和 Playwright 服务器连接均拒绝这项操作。
 
+### 在 Selenium Grid 上启动 Chrome 或 Edge
+
+已有 Selenium Grid 4 时，可让它分配独立浏览器。CyberHand 通过 Grid 返回的 `se:cdp` 地址直接控制浏览器。把下面的内容放入宿主的 `browser.jsonc`。
+
+```json
+{
+  "presets": {
+    "grid": {
+      "channel": "chrome",
+      "seleniumGrid": {
+        "url": "http://127.0.0.1:4444",
+        "capabilities": { "se:name": "checkout" }
+      }
+    }
+  }
+}
+```
+
+运行 `ch browser open --preset=grid`，或在脚本里用 `const b = await chromium.launch({preset:"grid"})`。Edge 选 `"channel": "msedge"`。每次启动单独分配，`close` 或 `await b.close()` 会等待 Grid 释放本次会话。Rust 嵌入者用 `Browser::launch_grid(SeleniumGrid::new(url), options)`。关闭 Tokio 运行时前应等待 `browser.close().await`。
+
+也可以在启动客户端的环境中设置 `SELENIUM_REMOTE_URL`，可选 `SELENIUM_REMOTE_CAPABILITIES` 和 `SELENIUM_REMOTE_HEADERS` 均为 JSON 对象。预设中的 `seleniumGrid` 优先。脚本不能直接指定 Grid 地址和请求头。本机可执行文件和持久资料不会自动转发到 Grid。Rust 的 `Browser::launch` 始终在本机启动，需显式调用 `SeleniumGrid::from_env()` 才读取这些变量。
+
+请只连接可信的 Grid。需要额外请求头时，在宿主的 `seleniumGrid.headers` 中配置。默认要求 CDP 与 Grid 同源。如果节点使用独立地址，在 `seleniumGrid.cdpOrigin` 中明确填写该节点的 HTTP(S) 来源，单独节点不会收到 Grid 请求头。旧节点返回 `debuggerAddress` 时也按来源核对。远程实例不共享本机文件系统，不能使用本机资料目录、扩展目录或浏览器进程环境。需要限制访问来源时请使用本机启动的浏览器。
+
 ### 通过 CDP 连接 Chromium
 
 调试端点对整个浏览器拥有广泛权限。需要只共享部分标签时用上面的扩展。主机上的直接 CLI 可以用 `attach --cdp=http://127.0.0.1:9222` 或传入浏览器 WebSocket 地址。HTTP(S) 发现请求不跟随跳转，要求返回的 WebSocket 使用同一主机和端口并保留传输安全级别。代理公布了另一个地址时，直接配置可信的 WebSocket。

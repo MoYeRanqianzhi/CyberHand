@@ -32,6 +32,7 @@ mod download;
 mod electron;
 mod events;
 mod extension;
+mod grid;
 mod handles;
 mod har;
 mod init;
@@ -89,6 +90,7 @@ pub use download::Download;
 pub use electron::ElectronLaunch;
 pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};
+pub use grid::SeleniumGrid;
 pub use har::{HarArchive, HarContent, HarFilter, HarMode, HarOptions, read_har};
 pub use launch::{
     ArtifactDirectories, BrowserPackage, BrowserPreference, Engine, IgnoreDefaultArgs, Launch,
@@ -296,6 +298,9 @@ fn pattern(glob: &str) -> Result<regex::Regex> {
 pub struct Browser {
     wire: Wire,
     process: Option<launch::Process>,
+    // A remote lease belongs only to the original owner. Browser
+    // views share the protocol wire, never the right to release it.
+    grid: Option<Box<grid::Lease>>,
     // Only the owning browser can evaluate in its application process.
     electron: Option<Box<electron::Main>>,
     id: String,
@@ -357,6 +362,7 @@ impl Browser {
         Self {
             wire: self.wire.clone(),
             process: None,
+            grid: None,
             electron: None,
             id: self.id.clone(),
             selected: self.selected.clone(),
@@ -427,13 +433,20 @@ impl Browser {
 
     async fn launch_default(options: Launch) -> Result<Self> {
         let browser = Box::pin(Self::launch_ready(&options)).await?;
-        if let Some(proxy) = options.proxy {
-            let proxy = std::sync::Arc::new(proxy);
-            browser.wire.state(|s| s.launch_proxy = Some(proxy.clone()));
-            let id = browser.setting_context(&browser.selected, &json!({"context":""}))?;
-            browser.install_proxy(&id, proxy).await?;
-        }
+        browser.configure_launch_proxy(options.proxy).await?;
         Ok(browser)
+    }
+
+    // A newly allocated Chromium session inherits the launch proxy in
+    // its existing profile and in future isolated contexts.
+    async fn configure_launch_proxy(&self, proxy: Option<Proxy>) -> Result<()> {
+        if let Some(proxy) = proxy {
+            let proxy = std::sync::Arc::new(proxy);
+            self.wire.state(|s| s.launch_proxy = Some(proxy.clone()));
+            let id = self.setting_context(&self.selected, &json!({"context":""}))?;
+            self.install_proxy(&id, proxy).await?;
+        }
+        Ok(())
     }
 
     async fn launch_ready(options: &Launch) -> Result<Self> {
@@ -562,6 +575,7 @@ impl Browser {
         Ok(Self {
             wire,
             process: None,
+            grid: None,
             electron: None,
             id: Uuid::new_v4().to_string(),
             selected,
@@ -594,9 +608,10 @@ impl Browser {
     pub fn extension(&self) -> Option<Extension> {
         self.extension
     }
-    /// Whether this connection owns the browser process and its initial profile.
+    /// Whether this connection owns the local process or remote Grid
+    /// allocation. File access is a separate property of the transport.
     pub fn owned(&self) -> bool {
-        self.process.is_some()
+        self.process.is_some() || self.grid.is_some()
     }
     /// Whether native browser commands can use files from this host.
     /// The extension still enforces its own per-connection file grants.
@@ -989,7 +1004,9 @@ impl Browser {
         Box::pin(self.video_before_close(None, None)).await;
         let videos = Box::pin(self.video_after_close(None, None)).await;
         let traces = Box::pin(self.finish_traces(None)).await;
-        if let Some(process) = &mut self.process {
+        if let Some(lease) = self.grid.take() {
+            lease.release().await?;
+        } else if let Some(process) = &mut self.process {
             if let Some(main) = self.electron.take() {
                 // Electron's main process owns the window lifecycle. A
                 // connected Node inspector can itself prevent final exit.

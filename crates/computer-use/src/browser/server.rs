@@ -172,6 +172,11 @@ impl Browser {
     /// A browser attached via CDP or an extension is never eligible.
     pub async fn kill_owned(mut self) -> Result<()> {
         self.unbind().await?;
+        // Grid owns the native process. Its session release is the
+        // only termination authority granted by that allocation.
+        if let Some(lease) = self.grid.take() {
+            return lease.release().await;
+        }
         let process = self
             .process
             .as_mut()

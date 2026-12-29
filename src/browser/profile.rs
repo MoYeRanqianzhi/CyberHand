@@ -19,6 +19,9 @@ pub(super) struct Defaults {
     pub remote: Option<super::connection::Remote>,
     pub registry: Option<super::server::registry::Registry>,
     pub file: Option<Value>,
+    // A resident service has no client environment. Carry the
+    // caller's Grid grant for one launch, outside script arguments.
+    pub grid: Option<cyberhand_computer_use::browser::SeleniumGrid>,
     pub overrides: Value,
     pub scripts: std::rc::Rc<[String]>,
     pub disable_webmcp: bool,
@@ -29,6 +32,7 @@ pub(super) struct Defaults {
 #[derive(Clone)]
 pub(super) struct Profile {
     pub launch: Launch,
+    pub grid: Option<cyberhand_computer_use::browser::SeleniumGrid>,
     pub electron: Option<Box<cyberhand_computer_use::browser::ElectronLaunch>>,
     #[cfg(windows)]
     managed: bool,
@@ -255,6 +259,7 @@ impl Profile {
         if !direct {
             for key in [
                 "executable",
+                "seleniumGrid",
                 "profile",
                 "userDataDir",
                 "extensions",
@@ -853,8 +858,23 @@ impl Profile {
             );
             launch.headed = true;
         }
+        // Scripts can select a preset but cannot manufacture a Grid
+        // endpoint, credentials or arbitrary remote capabilities. An
+        // explicit local executable always stays on the local machine.
+        let grid = if let Some(grid) = defaults.get("seleniumGrid") {
+            ensure!(local, "seleniumGrid requires a browser launch");
+            Some(serde_json::from_value(grid.clone()).context("invalid seleniumGrid settings")?)
+        } else if local && launch.executable.is_none() && launch.profile.is_none() {
+            match host.and_then(|h| h.grid.as_ref()) {
+                Some(grid) => Some(grid.clone()),
+                None => cyberhand_computer_use::browser::SeleniumGrid::from_env()?,
+            }
+        } else {
+            None
+        };
         let profile = Self {
             launch,
+            grid,
             electron,
             scripts: host.map(|h| h.scripts.clone()).unwrap_or_default(),
             #[cfg(windows)]
@@ -1000,6 +1020,9 @@ impl Profile {
         // Return only non-secret fields, never arbitrary configuration JSON.
         let mut description = json!({"browser":self.launch.browser,"config":self.name,"headed":self.launch.headed,
             "persistent":self.launch.profile.is_some(),"idleTimeout":self.idle_timeout});
+        if self.grid.is_some() {
+            description["seleniumGrid"] = json!(true);
+        }
         if self.launch.browser.family() == "chromium"
             && let Some(enabled) = self.launch.chromium_sandbox
         {

@@ -804,6 +804,8 @@ impl Pool {
                     Box::pin(Browser::launch_electron((**options).clone())).await?
                 } else if action == "attach" {
                     Box::pin(connection::attach(&profile, &label, remote, &p, access)).await?
+                } else if let Some(grid) = &profile.grid {
+                    Box::pin(Browser::launch_grid(grid.clone(), profile.launch.clone())).await?
                 } else {
                     #[cfg(windows)]
                     let _reservation = profile.reserve_launch()?;

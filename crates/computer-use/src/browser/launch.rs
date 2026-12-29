@@ -700,7 +700,7 @@ impl Launch {
     // Environment entries can contain secrets and flags can contain
     // file paths. Keep their values out of diagnostics. Process control,
     // user data and the debugger must remain bound to this controller.
-    fn validate_process(&self) -> Result<()> {
+    pub(super) fn validate_process(&self) -> Result<()> {
         for (key, value) in &self.env {
             ensure!(
                 !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0'),
@@ -742,6 +742,58 @@ impl Launch {
             );
         }
         Ok(())
+    }
+
+    // A Grid slot and a local Chrome use the same presentation and
+    // network settings. Only a local process receives host paths and
+    // the debugging address reserved by the process launcher.
+    pub(super) fn chromium_switches(&self) -> Vec<String> {
+        let mut args = [
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-component-update",
+            "--disable-default-apps",
+            "--disable-popup-blocking",
+        ]
+        .into_iter()
+        .filter(|flag| {
+            self.ignore_default_args
+                .as_ref()
+                .is_none_or(|ignore| !ignore.includes(flag))
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        // No other launch option, including headless mode, a missing
+        // helper or a failed launch, implicitly disables the sandbox.
+        if self.chromium_sandbox == Some(false) {
+            args.push("--no-sandbox".into());
+        }
+        if !self.headed {
+            args.push("--headless=new".into());
+        }
+        // Chrome consumes a single features switch. Merge the host's
+        // explicit feature list so adding WebMCP preserves other entries.
+        let mut features = Vec::new();
+        for arg in &self.args {
+            if let Some(list) = arg.strip_prefix("--enable-features=") {
+                features.extend(list.split(',').filter(|s| !s.is_empty()));
+            } else {
+                args.push(arg.clone());
+            }
+        }
+        if self.webmcp && !features.contains(&"WebMCP") {
+            features.push("WebMCP");
+        }
+        if !features.is_empty() {
+            args.push(format!("--enable-features={}", features.join(",")));
+        }
+        if let Some(proxy) = &self.proxy {
+            args.push(format!("--proxy-server={}", proxy.server));
+            args.push(format!("--proxy-bypass-list={}", proxy.chromium_bypass()));
+        }
+        args
     }
 
     fn default_args(&self, command: &mut Command, args: &[&str]) {
@@ -889,46 +941,7 @@ impl Launch {
             "--remote-debugging-address=127.0.0.1",
             "--remote-debugging-port=0",
         ]);
-        self.default_args(
-            &mut cmd,
-            &[
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--disable-component-update",
-                "--disable-default-apps",
-                "--disable-popup-blocking",
-            ],
-        );
-        // No other launch option, including headless mode, a missing
-        // helper or a failed launch, implicitly disables the sandbox.
-        if self.chromium_sandbox == Some(false) {
-            cmd.arg("--no-sandbox");
-        }
-        if !self.headed {
-            cmd.arg("--headless=new");
-        }
-        // Chrome consumes a single features switch. Merge the host's
-        // explicit feature list so adding WebMCP preserves other entries.
-        let mut features = Vec::new();
-        for arg in &self.args {
-            if let Some(list) = arg.strip_prefix("--enable-features=") {
-                features.extend(list.split(',').filter(|s| !s.is_empty()));
-            } else {
-                cmd.arg(arg);
-            }
-        }
-        if self.webmcp && !features.contains(&"WebMCP") {
-            features.push("WebMCP");
-        }
-        if !features.is_empty() {
-            cmd.arg(format!("--enable-features={}", features.join(",")));
-        }
-        if let Some(proxy) = &self.proxy {
-            cmd.arg(format!("--proxy-server={}", proxy.server))
-                .arg(format!("--proxy-bypass-list={}", proxy.chromium_bypass()));
-        }
+        cmd.args(self.chromium_switches());
         if !startup_page {
             // Even an empty profile can start background extensions.
             // A dedicated server has no owner tab and must keep its

@@ -336,6 +336,14 @@ async fn launch(
                         return Err(error);
                     }
                     browser
+                } else if let Some(grid) = (settings.executable.is_none())
+                    .then(crate::browser::SeleniumGrid::from_env)
+                    .transpose()?
+                    .flatten()
+                {
+                    // This pipe is owned by the local SDK process. An
+                    // ordinary browser server never inherits this grant.
+                    Box::pin(Browser::launch_grid(grid, settings)).await?
                 } else {
                     Box::pin(Browser::launch_for_server(settings)).await?
                 }

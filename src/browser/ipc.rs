@@ -122,6 +122,14 @@ async fn request(
     let review = access == Access::Direct && p["action"] == "show";
     let interactive = p.get("_site").is_some() || review;
     let mut envelope = json!({"owner":owner,"direct":access==Access::Direct,"root":root});
+    // The service deliberately starts with a clean environment. A
+    // client can grant its own Grid for this launch without disclosing
+    // the hub address and credentials to any other script or controller.
+    if matches!(p["action"].as_str(), Some("open" | "launch-server"))
+        && let Some(grid) = cyberhand_computer_use::browser::SeleniumGrid::from_env()?
+    {
+        envelope["grid"] = serde_json::to_value(grid)?;
+    }
     envelope["request"] = p;
     timeout(Duration::from_secs(10), send(pipe, &envelope, REQUEST)).await??;
     let mut response = if interactive {
@@ -309,6 +317,16 @@ async fn exchange(
     let result = async {
         loop {
             let mut p = envelope["request"].take();
+            // Use a temporary view of the shared session directory.
+            // Never change the service defaults or debugger grants.
+            let mut pool = pool.clone();
+            if test.is_none() && pool.3.is_none() && envelope.get("grid").is_some() {
+                let grid = serde_json::from_value(envelope["grid"].take())?;
+                pool.3 = Some(std::rc::Rc::new(super::profile::Defaults {
+                    grid: Some(grid),
+                    ..Default::default()
+                }));
+            }
             if let Some(target) = test && let Err(e) = target.pin(&mut p, access) {
                 return send(&mut pipe, &json!({"error":format!("{e:#}")}), RESPONSE).await;
             }
