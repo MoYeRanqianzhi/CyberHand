@@ -13,6 +13,67 @@ use std::{
     time::Duration,
 };
 
+/// The top-level browser installer and the session CLI use one package
+/// selector. Omitted archive and checksum options stay absent because
+/// their presence opts out of cache reuse.
+#[derive(clap::Args, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Install {
+    /// chromium, chromium-headless-shell, firefox or webkit. Defaults to all.
+    browsers: Vec<String>,
+    /// Also install the operating system libraries for the chosen targets.
+    #[arg(long)]
+    with_deps: bool,
+    /// Print the installation plan without downloading or changing files.
+    #[arg(long)]
+    dry_run: bool,
+    /// Show installed targets and reusable Playwright browser locations.
+    #[arg(long)]
+    list: bool,
+    /// Install a fresh generation even when a browser is available.
+    #[arg(long)]
+    force: bool,
+    /// Select only the headless shell when installing Chromium.
+    #[arg(long, conflicts_with = "no_shell")]
+    only_shell: bool,
+    /// Omit Chromium's headless shell.
+    #[arg(long)]
+    no_shell: bool,
+    /// Suppress progress bars. JSON output already does this.
+    #[arg(long)]
+    #[serde(skip)]
+    no_progress: bool,
+    /// Keep existing versions. CyberHand always retains them on install.
+    #[arg(long)]
+    #[serde(skip)]
+    no_remove: bool,
+    /// Supply a local ZIP of one target browser.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive: Option<PathBuf>,
+    /// Verify a single archive against its SHA-256 digest.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
+impl Install {
+    pub(super) async fn execute(self, home: &Path) -> Result<Value> {
+        let mut out = browsers(home, &serde_json::to_value(self)?).await?;
+        out["status"] = json!("ok");
+        Ok(out)
+    }
+}
+
+pub(super) fn dependencies(names: Vec<String>, dry: bool) -> Result<Value> {
+    let selected = packages(&json!({"browsers":names}))?;
+    #[cfg(target_os = "linux")]
+    let deps = system_packages(&selected, if dry { Apt::Check } else { Apt::Install })?;
+    #[cfg(windows)]
+    let deps: Vec<String> = vec![];
+    Ok(json!({"status":"ok","result":{"browsers":selected,"dryRun":dry,"systemPackages":deps}}))
+}
+
 /// Prepare a project without loading executable configuration from it.
 /// Keep private browser output ignored even when the workspace is moved
 /// into a Git checkout later. Leave existing project ignore rules alone.
@@ -100,12 +161,18 @@ fn distribution() -> Result<String> {
     Ok(format!("{distro}-{version}"))
 }
 
-/// Only an explicit --with-deps invocation may ask the native OS package
-/// manager for the target applications' system libraries. Never run a
-/// shell or request elevation. Host names, paths and user strings cannot
-/// enter the fixed set of package-manager arguments.
 #[cfg(target_os = "linux")]
-fn system_packages(packages: &[Package], dry: bool) -> Result<Vec<String>> {
+enum Apt {
+    Plan,
+    Check,
+    Install,
+}
+
+/// Keep a download preview offline. The separate dependency check asks
+/// APT what it would change, without elevating or invoking a shell.
+/// No user-supplied path or argument is passed to the package manager.
+#[cfg(target_os = "linux")]
+fn system_packages(packages: &[Package], mode: Apt) -> Result<Vec<String>> {
     let platform = distribution()?;
     let distro = platform.as_str();
     let t64 = !matches!(distro, "ubuntu-22.04" | "debian-12");
@@ -151,23 +218,48 @@ fn system_packages(packages: &[Package], dry: bool) -> Result<Vec<String>> {
             }
         }
     }
-    if !dry {
-        let status = std::process::Command::new("/usr/bin/apt-get")
-            .env_clear()
+    if !matches!(mode, Apt::Plan) {
+        let mut apt = std::process::Command::new("/usr/bin/apt-get");
+        apt.env_clear()
             .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
             .env("DEBIAN_FRONTEND", "noninteractive")
+            .env("LC_ALL", "C")
             .args(["install", "--no-remove", "--no-install-recommends", "-y"])
             .args(&deps)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::from(
-                std::os::fd::AsFd::as_fd(&io::stderr()).try_clone_to_owned()?,
-            ))
-            .status()
-            .context("installing target browser system packages")?;
-        ensure!(
-            status.success(),
-            "system package installation failed ({status})"
-        );
+            .stdin(std::process::Stdio::null());
+        if matches!(mode, Apt::Check) {
+            let preview = apt
+                .arg("--simulate")
+                .output()
+                .context("checking target browser packages")?;
+            ensure!(
+                preview.status.success(),
+                "cannot resolve browser dependencies: {}",
+                String::from_utf8_lossy(&preview.stderr).trim()
+            );
+            // APT returns success if a transaction is possible, including
+            // when libraries still need to be installed or upgraded.
+            let required = String::from_utf8_lossy(&preview.stdout)
+                .lines()
+                .filter_map(|line| line.strip_prefix("Inst ")?.split_ascii_whitespace().next())
+                .collect::<Vec<_>>()
+                .join(", ");
+            ensure!(
+                required.is_empty(),
+                "browser dependencies require installation: {required}"
+            );
+        } else {
+            let status = apt
+                .stdout(std::process::Stdio::from(
+                    std::os::fd::AsFd::as_fd(&io::stderr()).try_clone_to_owned()?,
+                ))
+                .status()
+                .context("installing target browser system packages")?;
+            ensure!(
+                status.success(),
+                "system package installation failed ({status})"
+            );
+        }
     }
     Ok(deps.into_iter().collect())
 }
@@ -447,7 +539,7 @@ pub(crate) async fn browsers(home: &Path, p: &Value) -> Result<Value> {
     );
     #[cfg(target_os = "linux")]
     let deps = if p["withDeps"] == true {
-        system_packages(&packages, dry)?
+        system_packages(&packages, if dry { Apt::Plan } else { Apt::Install })?
     } else {
         Vec::new()
     };

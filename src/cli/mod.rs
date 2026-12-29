@@ -81,7 +81,7 @@ enum Cli {
     /// Launch one browser and serve private Playwright contexts on loopback.
     LaunchServer(browser_server::Launch),
     /// Operate a named browser, isolated context or approved extension tab.
-    #[command(after_help = crate::browser::command::HELP)]
+    #[command(visible_alias = "cli", after_help = crate::browser::command::HELP)]
     Browser(crate::browser::command::Args),
     /// Serve desktop observations on stdio. Browser control and HTTP transport are opt-in.
     #[command(

@@ -1,4 +1,4 @@
-//! Foreground page commands own one native browser. Nothing is registered
+//! Foreground commands provision browsers or own one native instance. Nothing is registered
 //! with the resident service, so a screenshot cannot reuse a session or
 //! change another controller's selection, cookies or artifact directories.
 mod generate;
@@ -16,6 +16,16 @@ use std::{
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Install or locate independent target browsers.
+    Install(super::install::Install),
+    /// Install or check the system libraries required by browser applications.
+    InstallDeps {
+        /// chromium, chromium-headless-shell, firefox or webkit. Defaults to all.
+        browsers: Vec<String>,
+        /// On Linux, ask APT if the dependencies are already satisfied.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Open an isolated interactive browser until its last page is closed.
     Open(Box<Interactive>),
     /// Open an interactive Chromium window.
@@ -499,10 +509,17 @@ impl Interactive {
 
 impl Command {
     pub(crate) fn interactive(&self) -> bool {
-        !matches!(self, Self::Screenshot { .. } | Self::Pdf { .. })
+        matches!(
+            self,
+            Self::Open(_) | Self::Cr(_) | Self::Ff(_) | Self::Wk(_) | Self::Codegen { .. }
+        )
     }
     pub(crate) async fn execute(self, home: &Path) -> Result<Value> {
         match self {
+            Self::Install(options) => Box::pin(options.execute(home)).await,
+            Self::InstallDeps { browsers, dry_run } => {
+                super::install::dependencies(browsers, dry_run)
+            }
             Self::Open(page) => Box::pin(page.execute(home, None, None)).await,
             Self::Cr(page) => Box::pin(page.execute(home, Some(Engine::Chromium), None)).await,
             Self::Ff(page) => Box::pin(page.execute(home, Some(Engine::Firefox), None)).await,

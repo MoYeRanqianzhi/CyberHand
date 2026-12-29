@@ -46,18 +46,21 @@ ch test flow.spec.ts
 已有浏览器时直接启动即可。以下管理命令只在本地 CLI 提供。查看安装情况和安装计划都不会下载文件。
 
 ```sh
-ch browser install-browser --list
-ch browser install-browser chromium --dry-run
+ch install --list
+ch install chromium --dry-run
+ch install-deps firefox --dry-run
 ch browser install-browser chromium --no-shell
 ch browser install-browser firefox --archive=firefox.zip
 ch browser install --skills
 ```
 
-`install-browser` 显式安装目标应用，省略名称时选择 Chromium、Firefox 和 WebKit。Chromium 默认包含完整浏览器和仅无头模式的 shell，可传 `--only-shell` 或 `--no-shell`。启动有界面窗口需要完整浏览器。可复用已有的 Playwright 缓存。`--force` 创建独立的新版本并切换后续启动，保留原版本供运行中的浏览器使用。安装位置在配置目录的 `browser/targets` 下。
+`ch install` 和 `ch browser install-browser` 显式安装目标应用，省略名称时选择 Chromium、Firefox 和 WebKit。Chromium 默认包含完整浏览器和仅无头模式的 shell，可传 `--only-shell` 或 `--no-shell`。启动有界面窗口需要完整浏览器。可复用已有的 Playwright 缓存。`--force` 创建独立的新版本并切换后续启动，保留原版本供运行中的浏览器使用。安装位置在配置目录的 `browser/targets` 下。
 
 使用可信来源的本地 ZIP 时指定一个目标和 `--archive`。可加 `--sha256=摘要` 核对单个压缩包。没有本地包时，安装命令从 Playwright 官方分发站获取指定版本的目标浏览器。普通启动和脚本不会触发下载。Debian 12、13 和 Ubuntu 22.04、24.04、26.04 可用 `--with-deps --dry-run` 查看系统包清单。去掉 `--dry-run` 会调用系统的 APT 安装这些包，需已有相应权限。Windows 不更改系统组件。
 
-`install` 初始化当前工作目录，`--skills` 另将内置的 `cyberhand-cli` 指南安装到 `.agents/skills`。可用 `--skills=claude` 改用 `.claude/skills`，加 `--global` 时只在用户主目录安装技能。已有的自定义技能不会被覆盖。
+`ch install-deps [浏览器...]` 只处理系统依赖。Linux 下加 `--dry-run` 会用 APT 模拟安装，缺包或无法解析依赖时返回非零退出码。传 `ch install --with-deps --dry-run` 可离线查看计划。安装命令默认不显示进度条并保留已有版本，接受 `--no-progress` 和 `--no-remove`。
+
+`ch cli` 是 `ch browser` 的别名。`ch browser install` 初始化当前工作目录，`--skills` 另将内置的 `cyberhand-cli` 指南安装到 `.agents/skills`。可用 `--skills=claude` 改用 `.claude/skills`，加 `--global` 时只在用户主目录安装技能。已有的自定义技能不会被覆盖。
 
 Chromium 系列可选已安装的 `chrome`、`chrome-beta`、`chrome-dev`、`chrome-canary`、`msedge`、`msedge-beta`、`msedge-dev` 和 `msedge-canary`。用 `ch browser install-browser --list` 查看当前机器可用的通道。例如 `ch browser open --browser=chrome-beta` 或 `await chromium.launch({channel: "msedge-dev"})`。预览版使用独立的自动资料目录。未安装指定通道时启动会报错。
 
