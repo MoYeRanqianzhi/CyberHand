@@ -743,9 +743,32 @@ impl PlaywrightBrowser {
     /// Dropping the command requests cancellation from the peer. A
     /// pending video frame must still be acknowledged to resume capture.
     pub async fn interrupt_input(&self, tab: &str) -> Result<()> {
+        self.cancel_where(|p| p.input_tab.as_deref() == Some(tab))
+            .await
+    }
+
+    /// Cancel a suspended run while leaving completed browser objects
+    /// available for teardown. An outstanding callback must also release
+    /// the corresponding remote registrations to unblock the page.
+    pub async fn interrupt_run(&self, run: Uuid) -> Result<()> {
+        let unanswered = self
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .any(|p| p.run == run && !p.yielded);
+        if unanswered {
+            self.release(Some(run)).await;
+            return Ok(());
+        }
+        self.release_owned_input(Some(run));
+        self.cancel_where(|p| p.run == run).await
+    }
+
+    async fn cancel_where(&self, cancel: impl Fn(&Pending) -> bool) -> Result<()> {
         let mut frames = Vec::new();
         self.pending.lock().unwrap().retain(|_, p| {
-            if p.input_tab.as_deref() != Some(tab) {
+            if !cancel(p) {
                 return true;
             }
             frames.extend(p.frame);

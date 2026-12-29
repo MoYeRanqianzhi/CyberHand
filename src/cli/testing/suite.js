@@ -319,7 +319,7 @@ function __chSuite(api,browserDefaults) {
             const err=failure(e)
             info.error??=err
             info.errors.push(err)
-            info.status="failed"
+            if(info.status!=="timedOut")info.status="failed"
         }
         info._elapsed=()=>{info.duration=Date.now()-start}
         return info
@@ -422,12 +422,33 @@ function __chSuite(api,browserDefaults) {
                         suite.extra=info.annotations.filter(a=>!previous.has(a))
                     }
                 }
-                await scope.auto()
-                for(const suite of item.groups){
-                    entered.push(suite)
-                    await hooks(suite,"beforeEach",false)
+                const body=async()=>{
+                    await scope.auto()
+                    for(const suite of item.groups){
+                        entered.push(suite)
+                        await hooks(suite,"beforeEach",false)
+                    }
+                    await scope.invoke(item.fn)
                 }
-                await scope.invoke(item.fn)
+                // Register before calling the test so its first browser
+                // operation also has a cancellation boundary. Rust retires
+                // all pending timers and replies before notifying cleanup.
+                const watch=signal({event:"watchBody"})
+                try{
+                    const timeout=await Promise.race([watch,body()])
+                    if(timeout){
+                        signal({event:"cleanupBody"})
+                        running.clear()
+                        invoking=undefined
+                        info._record(new Error(timeout.message))
+                        info.status="timedOut"
+                    }
+                }finally{
+                    if(info.status!=="timedOut"){
+                        signal({event:"unwatchBody"})
+                        await watch
+                    }
+                }
             }catch(e){info._record(e)}
             if(aborted && !info.errors.length)info._record(aborted)
             info._elapsed()

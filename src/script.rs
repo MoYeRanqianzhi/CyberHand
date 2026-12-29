@@ -182,10 +182,24 @@ struct Budget {
     browser_run: uuid::Uuid,
     sources: Arc<[Source]>,
     calls: AtomicUsize,
-    pending: AtomicUsize,
-    deadlines: AtomicUsize,
+    // A timed-out test retires the worker after its cleanup. Counters
+    // for incomplete calls must not consume the cleanup's own capacity.
+    cleanup: AtomicBool,
+    phases: [Pending; 2],
     workflows: AtomicUsize,
     transfers: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Pending {
+    calls: AtomicUsize,
+    deadlines: AtomicUsize,
+}
+
+impl Budget {
+    fn phase(&self) -> usize {
+        usize::from(self.cleanup.load(Ordering::Acquire))
+    }
 }
 
 // A large request body or in-memory fixture can cross the browser
@@ -299,10 +313,11 @@ impl Budget {
             // A deadline belongs to the interpreter. A completed script
             // must not have to wait for its unused AbortSignal to fire.
             // Keep the number of these passive timers bounded separately.
+            let phase = budget.phase();
             let counter = if deadline {
-                &budget.deadlines
+                &budget.phases[phase].deadlines
             } else {
-                &budget.pending
+                &budget.phases[phase].calls
             };
             if counter.load(Ordering::Relaxed) >= PENDING {
                 return Returned::Now(Err(HostValue::from("too many pending operations")));
@@ -342,11 +357,16 @@ impl Budget {
                     false
                 };
                 let counter = if deadline {
-                    &budget.deadlines
+                    &budget.phases[phase].deadlines
                 } else {
-                    &budget.pending
+                    &budget.phases[phase].calls
                 };
                 counter.fetch_sub(1, Ordering::Release);
+                // Neither success nor rejection may restart a timed-out
+                // callback. Hold its continuation until the VM is dropped.
+                if phase != budget.phase() {
+                    return std::future::pending().await;
+                }
                 if cancelled {
                     Err(HostValue::from("workflow is closed"))
                 } else {
@@ -370,6 +390,7 @@ impl Budget {
             // Closing a group must work even if every tool slot is
             // occupied. Each open handle reserves one control message.
             let control = name == "close";
+            let phase = budget.phase();
             if !control {
                 // A reporter's synchronous pull can only receive the next
                 // host-generated event. Large suites may emit far more
@@ -377,7 +398,7 @@ impl Budget {
                 if name != "report" && budget.calls.fetch_add(1, Ordering::Relaxed) >= CALLS {
                     return fail("4096 calls per script");
                 }
-                if budget.pending.load(Ordering::Relaxed) >= PENDING {
+                if budget.phases[phase].calls.load(Ordering::Relaxed) >= PENDING {
                     return fail("at most 64 outstanding calls. Await earlier work first.");
                 }
             }
@@ -389,6 +410,9 @@ impl Budget {
             // The synchronous snapshot matcher suspends this interpreter
             // until the host answers. Only one such payload can be in
             // flight, so larger image bytes cannot fill the tool queue.
+            // The test runner holds this one asynchronous reply while
+            // the body runs. All other test control is synchronous.
+            let watch = name == "testRunner" && args["event"] == "watchBody";
             let snapshot = (name == "browser" && args["action"] == "compare-snapshot")
                 || (name == "pageHook" && args.get("base64").is_some());
             let mut transfer = None;
@@ -540,15 +564,21 @@ impl Budget {
             let budget = budget.clone();
             let scope = scope.clone();
             if !control {
-                budget.pending.fetch_add(1, Ordering::Relaxed);
+                budget.phases[phase].calls.fetch_add(1, Ordering::Relaxed);
             }
             let reply = async move {
-                let receipt = rx.await.map_err(|_| HostValue::Interrupt)?;
+                let receipt = rx.await;
+                if !watch && phase != budget.phase() {
+                    // Dropping an old browser request must not interrupt
+                    // the cleanup VM or resume the abandoned JS branch.
+                    return std::future::pending().await;
+                }
+                let receipt = receipt.map_err(|_| HostValue::Interrupt)?;
                 drop(transfer);
                 if control {
                     return Ok(HostValue::Bool(abandoned));
                 }
-                budget.pending.fetch_sub(1, Ordering::Relaxed);
+                budget.phases[phase].calls.fetch_sub(1, Ordering::Relaxed);
                 if let Some(scope) = scope {
                     scope.pending.fetch_sub(1, Ordering::Release);
                 }
@@ -557,7 +587,7 @@ impl Budget {
                     .map(HostValue::from_json)
                     .map_err(HostValue::from_json)
             };
-            if snapshot || matches!(name, "testRunner" | "report") {
+            if snapshot || !watch && matches!(name, "testRunner" | "report") {
                 Returned::Block(Box::pin(reply))
             } else {
                 Returned::Pending(Box::pin(reply))
@@ -626,6 +656,7 @@ pub(crate) struct Script {
     // interpreter before its first browser reply.
     pub browser_run: uuid::Uuid,
     rx: mpsc::Receiver<Call>,
+    budget: Arc<Budget>,
     running: Pin<Box<dyn Future<Output = Result<Value>>>>,
 }
 
@@ -970,7 +1001,9 @@ impl Script {
                 }
                 globals
             });
+        let runtime_budget = budget.clone();
         let running = Box::pin(async move {
+            let budget = runtime_budget;
             let output = runtime
                 .execute_async(
                     code.as_str(),
@@ -1001,7 +1034,7 @@ impl Script {
                 "Await handle.wait() or handle.stop() for every workflow before returning."
             );
             ensure!(
-                budget.pending.load(Ordering::Relaxed) == 0,
+                budget.phases[budget.phase()].calls.load(Ordering::Relaxed) == 0,
                 "script finished with pending calls. Await each promise and check for partial effects before retrying."
             );
             Ok(value)
@@ -1009,8 +1042,16 @@ impl Script {
         Ok(Self {
             browser_run,
             rx,
+            budget,
             running,
         })
+    }
+
+    /// Only a suspended test body may hand off to teardown. Synchronous
+    /// requests cannot be left waiting for replies, so a queued request
+    /// requires the normal hard stop. This worker never runs another case.
+    pub fn retire_body(&self) -> bool {
+        self.rx.is_empty() && !self.budget.cleanup.swap(true, Ordering::AcqRel)
     }
 
     /// Dropping this future between polls leaves the interpreter intact.

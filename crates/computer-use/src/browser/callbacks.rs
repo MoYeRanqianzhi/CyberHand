@@ -73,8 +73,34 @@ impl ScriptCommands {
     /// Dropping the future releases a half-finished click or chord.
     /// Evaluations, network requests and sibling pages keep their waits.
     pub fn interrupt_input(&mut self, browser: &Browser, tab: &str) {
+        self.cancel_where(browser, |work| work.input_tab.as_deref() == Some(tab));
+    }
+
+    /// Discard an interrupted operation without losing the contexts or
+    /// element handles needed by teardown. An unanswered page callback
+    /// requires the same full unwind as abandoning that operation.
+    pub fn interrupt_run(&mut self, browser: &Browser, run: Uuid) {
+        if self.pending.values().any(|p| {
+            p.browser == browser.id() && p.run == run && !p.checking && !p.cdp && !p.yielded
+        }) {
+            self.release(browser, Some(run));
+            return;
+        }
+        self.cancel_where(browser, |p| p.run == run);
+        let mut effects = Vec::new();
+        browser.wire.state(|s| {
+            for target in &mut s.targets {
+                target
+                    .input
+                    .release(&target.session, browser.id(), true, Some(run), &mut effects);
+            }
+        });
+        browser.wire.release_all(effects);
+    }
+
+    fn cancel_where(&mut self, browser: &Browser, cancel: impl Fn(&Pending) -> bool) {
         self.pending.retain(|_, work| {
-            if work.browser != browser.id() || work.input_tab.as_deref() != Some(tab) {
+            if work.browser != browser.id() || !cancel(work) {
                 return true;
             }
             if let Some(frame) = work.frame {

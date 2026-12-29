@@ -1005,6 +1005,10 @@ test.describe.serial('serial',()=>{
     test('b',({},info)=>expect(info.retry).toBe(1))
     test('c',()=>expect(count).toBe(1))
 })
+// A timed-out poll must leave setup state available to cleanup.
+test.afterEach(async ({},info)=>{
+    if(info.status==='timedOut')await info.attach('cleanup',{body:info.status})
+})
 test('timeout', async ()=>test.step('deadline',async()=>await expect.poll(()=>false,{timeout:5000}).toBe(true),{timeout:70}))
 test('soft',()=>expect.soft(1).toBe(0))
 test('next',({},info)=>expect(info.retry).toBe(0))
@@ -1017,6 +1021,8 @@ test.fail('known',()=>expect(1).toBe(0))
     assert a[1]["workerIndex"] == b[1]["workerIndex"] != a[0]["workerIndex"]
     assert a[0]["parallelIndex"] == b[1]["parallelIndex"]
     assert timeout[0]["status"] == "timedOut", timeout
+    assert any(s["title"]=="deadline" and s["status"]=="timedOut" for s in timeout[0]["steps"]), timeout
+    assert any(a["name"]=="cleanup" for a in timeout[0]["attachments"]), timeout
     assert run("rerun", "--last-failed", fail=True)["total"] == 2
     assert run("rerun", "-g", "serial", "--fail-on-flaky-tests", fail=True)["flaky"] == 1
     assert run("rerun", "-x", fail=True)["unexpected"] == 1

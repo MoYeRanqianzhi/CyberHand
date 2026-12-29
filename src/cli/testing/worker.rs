@@ -102,6 +102,11 @@ struct Active {
     // Parallel steps may finish in any order, including equal titles.
     running: BTreeMap<usize, RunningStep>,
     steps: Vec<Value>,
+    // The notification can fire only once. Cleanup that exceeds
+    // its own allowance always retires the entire interpreter.
+    watch: Option<crate::script::Reply>,
+    awaiting_cleanup: bool,
+    expired: Option<Value>,
     attachments: Vec<Value>,
     report_bytes: usize,
     paths: Paths,
@@ -134,7 +139,45 @@ pub(super) fn unexpected(row: &Value) -> bool {
     row["status"] != "skipped" && row["status"] != row["expectedStatus"]
 }
 
+impl Active {
+    fn timeout_message(&self) -> String {
+        let timer = deadline(self.timer.start, self.timer.timeout);
+        if let Some((_, id, ms)) = self
+            .running
+            .iter()
+            .filter_map(|(&id, step)| Some((step.end?, id, step.timeout)))
+            .min()
+            .filter(|(end, _, _)| timer.is_none_or(|t| *end < t))
+        {
+            let title = self.steps[id]["title"].as_str().unwrap_or_default();
+            format!("Step \"{title}\" timed out after {ms} ms")
+        } else {
+            let label = self.timer.label.as_deref().unwrap_or("Test");
+            format!("{label} timed out after {} ms", self.timer.timeout)
+        }
+    }
+}
+
 impl Worker<'_> {
+    // The VM will never deliver a finally block for these steps.
+    // Close children first, before any teardown step can begin.
+    async fn interrupt_steps(&mut self, stopped: Instant, status: &str, issue: &Value) {
+        let Some(case) = &mut self.current else {
+            return;
+        };
+        for (id, step) in std::mem::take(&mut case.running).into_iter().rev() {
+            let row = &mut case.steps[id];
+            row["duration"] = json!((stopped - step.started).as_millis());
+            row["status"] = json!(status);
+            row["error"] = issue.clone();
+            if let Some(tx) = &self.run.stream {
+                let _ = tx
+                    .send(json!({"event":"stepEnd","id":self.cases[self.rows.len()].key,"row":row}))
+                    .await;
+            }
+        }
+    }
+
     fn begin(&mut self, p: &Value) -> Result<Value> {
         // A fresh worker may finish a retry and then continue the file.
         // Only serial suites repeat every case at the same retry index.
@@ -177,6 +220,9 @@ impl Worker<'_> {
             suspended: Vec::new(),
             running: BTreeMap::new(),
             steps: vec![],
+            watch: None,
+            awaiting_cleanup: false,
+            expired: None,
             attachments: vec![],
             report_bytes: 0,
             paths,
@@ -317,6 +363,17 @@ impl Worker<'_> {
         }
         let current = self.current.as_mut().context("no running test")?;
         match event {
+            "unwatchBody" => {
+                let watch = current.watch.take().context("test body was not running")?;
+                let _ = watch.send(Ok(Value::Null));
+            }
+            "cleanupBody" => {
+                ensure!(
+                    current.awaiting_cleanup,
+                    "unexpected cleanup acknowledgement"
+                );
+                current.awaiting_cleanup = false;
+            }
             "performBegin" => {
                 return current
                     .generation
@@ -429,7 +486,8 @@ impl Worker<'_> {
             }
             "end" => {
                 ensure!(
-                    matches!(p["status"].as_str(), Some("passed" | "failed" | "skipped"))
+                    (matches!(p["status"].as_str(), Some("passed" | "failed" | "skipped"))
+                        || p["status"] == "timedOut" && current.expired.is_some())
                         && matches!(
                             p["expectedStatus"].as_str(),
                             Some("passed" | "failed" | "skipped")
@@ -566,6 +624,7 @@ impl Worker<'_> {
             // Suspend just its local budget, never a global deadline,
             // the Stop command, or the timeout of a subsequent call.
             let pausing = Cell::new(false);
+            let synchronous = Cell::new(false);
             let global = self.run.global;
             let stop = async {
                 if let Some(time) = local
@@ -597,6 +656,29 @@ impl Worker<'_> {
                         return Ok(true);
                     }
                     Event::Call(call) => {
+                        let control = call.name == "testRunner";
+                        // No command from the expired body can reach an
+                        // external resource during the handoff.
+                        if self
+                            .current
+                            .as_ref()
+                            .is_some_and(|case| case.awaiting_cleanup)
+                        {
+                            ensure!(
+                                control && call.args["event"] == "cleanupBody",
+                                "test or step timed out"
+                            );
+                        }
+                        if control && call.args["event"] == "watchBody" {
+                            let case = self.current.as_mut().context("no active test")?;
+                            ensure!(
+                                case.watch.is_none() && case.expired.is_none(),
+                                "duplicate body timer"
+                            );
+                            case.watch = Some(call.reply);
+                            return Ok(false);
+                        }
+                        synchronous.set(control || call.args["action"] == "compare-snapshot");
                         let answer = if call.name == "browser" {
                             let pause = (call.args["action"] == "pause").then(Instant::now);
                             pausing.set(pause.is_some());
@@ -673,7 +755,29 @@ impl Worker<'_> {
                 biased;
                 _=run.stop.notified()=>bail!("test run stopped"),
                 _=super::ui::interrupted(run.options)=>bail!("test run interrupted"),
-                _=stop=>bail!("test or step timed out"),
+                _=stop=>{
+                    // Cancellation and global deadlines never extend
+                    // execution. A blocked synchronous VM cannot receive
+                    // an asynchronous handoff, so it too must stop here.
+                    let watch = self.current.as_mut()
+                        .filter(|c|!synchronous.get() && c.suspended.is_empty() && !run.stopped())
+                        .and_then(|c|c.watch.take()).context("test or step timed out")?;
+                    ensure!(script.retire_body(), "test or step timed out");
+                    let case=self.current.as_mut().unwrap();
+                    let issue=json!({"message":case.timeout_message()});
+                    case.awaiting_cleanup=true;
+                    case.expired=Some(issue.clone());
+                    // Bound a non-yielding VM before it can acknowledge.
+                    // The actual teardown installs its own fresh slot.
+                    case.timer=TimeSlot::new(1000,Some("Timeout handoff".into()));
+                    self.interrupt_steps(Instant::now(),"timedOut",&issue).await;
+                    // A cooperative browser command can be parked on a
+                    // callback ticket even after the waiting VM has gone.
+                    tokio::time::timeout(Duration::from_secs(1),
+                        Box::pin(pool.interrupt_body(owner,script.browser_run)))
+                        .await.context("test or step timed out")??;
+                    let _=watch.send(Ok(issue));
+                },
                 result=next=>if result?{return Ok(())}
             }
             if self.current.is_some() {
@@ -702,40 +806,21 @@ impl Worker<'_> {
                 "interrupted"
             } else if message == "test or step timed out" {
                 if let Some(case) = &self.current {
-                    let timer = deadline(case.timer.start, case.timer.timeout);
-                    if let Some((_, id, ms)) = case
-                        .running
-                        .iter()
-                        .filter_map(|(&id, step)| Some((step.end?, id, step.timeout)))
-                        .min()
-                        .filter(|(end, _, _)| timer.is_none_or(|t| *end < t))
-                    {
-                        let row = &case.steps[id];
-                        let title = row["title"].as_str().unwrap_or_default();
-                        message = format!("Step \"{title}\" timed out after {ms} ms");
-                    } else {
-                        let label = case.timer.label.as_deref().unwrap_or("Test");
-                        message = format!("{label} timed out after {} ms", case.timer.timeout);
-                    }
+                    message = case.timeout_message();
                 }
                 "timedOut"
             } else {
                 "failed"
             };
             let issue = json!({"message":message});
-            if let Some(case) = &mut self.current {
-                // Close children before their parents. The JS execution
-                // is gone, so only the host can balance these events.
-                for (id, step) in case.running.iter().rev() {
-                    let row = &mut case.steps[*id];
-                    row["duration"] = json!((stopped - step.started).as_millis());
-                    row["status"] = json!(status);
-                    row["error"] = issue.clone();
-                    if let Some(tx) = &self.run.stream {
-                        let _ = tx.send(json!({"event":"stepEnd","id":self.cases[self.rows.len()].key,"row":row})).await;
-                    }
+            if self.current.is_some() {
+                self.interrupt_steps(stopped, status, &issue).await;
+                let mut errors = Vec::new();
+                if let Some(first) = self.current.as_mut().and_then(|case| case.expired.take()) {
+                    errors.push(first);
                 }
-                self.finish(json!({"status":status,"expectedStatus":"passed","errors":[issue]}))?;
+                errors.push(issue);
+                self.finish(json!({"status":status,"expectedStatus":"passed","errors":errors}))?;
                 self.publish_last().await;
             } else if let Some(last) = self.rows.last_mut() {
                 last["status"] = json!(status);

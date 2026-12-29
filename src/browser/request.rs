@@ -147,6 +147,33 @@ impl Requests {
 }
 
 impl Pool {
+    // The test still owns its contexts and completed responses during
+    // teardown. Discard suspended fetches and browser actions only for
+    // this interpreter, never for another worker of the same project.
+    pub(crate) async fn interrupt_body(&self, owner: &Controller, run: Uuid) -> Result<()> {
+        if let Some(requests) = self.2.borrow_mut().get_mut(&(owner.key.clone(), run)) {
+            requests.pending.clear();
+        }
+        let slots: Vec<_> = self
+            .0
+            .borrow()
+            .iter()
+            .filter(|((id, _), _)| id == &owner.key)
+            .map(|(_, slot)| slot.clone())
+            .collect();
+        for slot in slots {
+            let mut locked = slot.state.lock().await;
+            let Some(instance) = locked.as_mut() else {
+                continue;
+            };
+            match &instance.browser {
+                Session::Native(browser) => instance.scripts.interrupt_run(browser, run),
+                Session::Playwright(browser) => browser.interrupt_run(run).await?,
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn forget_context(&self, browser: &str, context: &str) {
         let key = (browser.to_owned(), context.to_owned());
         for run in self.2.borrow_mut().values_mut() {
