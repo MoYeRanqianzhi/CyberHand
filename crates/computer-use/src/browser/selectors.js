@@ -372,7 +372,19 @@ function (steps, operation, options, ...refs) {
   }
   const editable = el => !disabled(el) && !el.readOnly && el.getAttribute("aria-readonly")!=="true" &&
     (el.isContentEditable || ["INPUT","TEXTAREA","SELECT"].includes(el.tagName))
-  const checked = el => el.checked ?? (el.getAttribute("aria-checked")?.toLowerCase()==="true")
+  // Labels may contain spans as well as independent interactive
+  // descendants. Stop at the nearest control before following a label.
+  function control(node){
+    if(node.isContentEditable)return node
+    const owner=node.closest("input, textarea, select, option, optgroup, button, a, label, [role=checkbox], [role=radio], [role=button], [role=link], [role=switch]")
+    return owner?.localName==="label"?owner.control||node:owner||node
+  }
+  function checked(node){
+    const field=control(node)
+    if(!stateRoles.checked.has(role(field)))
+      throw Error("Not a checkbox or radio button")
+    return field.checked??(field.getAttribute("aria-checked")?.toLowerCase()==="true")
+  }
   const rect = el => {
     const {x,y,width,height}=el.getBoundingClientRect()
     return {x,y,width,height}
@@ -784,7 +796,7 @@ function (steps, operation, options, ...refs) {
   // Classification needs no form value. In particular a label can
   // direct input to a password field in a different part of the tree.
   function sensitive(el) {
-    const field=el.control||el
+    const field=control(el)
     const hint=[field.autocomplete,field.id,field.name,field.getAttribute("aria-label"),
       field.getAttribute("placeholder"),field.getAttribute("title"),
       idRefs(field,"aria-labelledby").map(el=>el.textContent).join(" "),
@@ -865,29 +877,33 @@ function (steps, operation, options, ...refs) {
   // attribute, an empty string and a real false value.
   const reads={
     attached:()=>true,detached:()=>false,hovered:node=>node.matches(":hover"),
-    visible,hidden:node=>!visible(node),enabled:node=>!disabled(node),disabled,editable,checked,
+    visible,hidden:node=>!visible(node),enabled:node=>!disabled(control(node)),
+    disabled:node=>disabled(control(node)),editable:node=>editable(control(node)),checked,
     focused:node=>node.getRootNode().activeElement===node,
     "bounding-box":node=>visible(node)?rect(node):null,
     "text-content":node=>node.textContent,"inner-text":node=>node.innerText,
     "inner-html":node=>node.innerHTML,"outer-html":node=>node.outerHTML,
     attribute:node=>node.getAttribute(options.name),
     css:node=>getComputedStyle(node,options.pseudo||null).getPropertyValue(options.name),
-    "input-value":node=>(node.control||node).value,
+    "input-value":node=>{
+      const field=control(node)
+      if(!field.matches("input, textarea, select"))throw Error("Expected an input, textarea or select")
+      return field.value
+    },
     "accessible-name":node=>label(node),"accessible-description":node=>description(node),
     "accessible-error":errorMessage,role,
     class:node=>node.getAttribute("class")||"",
     text:node=>options.inner?node.innerText:elementText(node),
     empty:node=>["INPUT","TEXTAREA"].includes(node.tagName)?!node.value:!tidy(node.textContent),
     values:node=>{
-      const field=node.control||node
+      const field=control(node)
       if(field.localName!=="select"||!field.multiple)throw Error("Expected a multiple select")
       return Array.from(field.selectedOptions,option=>option.value)
     },
     "check-state":node=>{
-      const field=node.control||node
-      if(!["checkbox","radio","switch","menuitemcheckbox","menuitemradio","treeitem","option"].includes(role(field)))
-        throw Error("Expected a checkbox or radio button")
-      return field.indeterminate||field.getAttribute("aria-checked")==="mixed"?"mixed":checked(field)
+      const field=control(node)
+      const value=checked(field)
+      return field.indeterminate||field.getAttribute("aria-checked")==="mixed"?"mixed":value
     }
   }
   if(operation==="assertion-value"){
@@ -966,12 +982,32 @@ function (steps, operation, options, ...refs) {
     if (!field.isConnected || field.getRootNode().activeElement!==field)
       throw Error("Target did not retain focus for input")
   }
+  // A paragraph inside a rich text editor owns its range, but
+  // keyboard focus belongs to the outer editing host. Focus first so
+  // a focus handler cannot collapse a range that we are about to fill.
+  function editingHost(node){
+    while(node.isContentEditable && node.parentElement?.isContentEditable)node=node.parentElement
+    return node
+  }
+  function selectContent(node){
+    const host=editingHost(node)
+    host.focus()
+    if(node.matches("input,textarea"))node.select()
+    else {
+      const range=document.createRange()
+      range.selectNodeContents(node)
+      const selection=getSelection()
+      selection.removeAllRanges()
+      selection.addRange(range)
+    }
+    return host
+  }
   if(Object.prototype.hasOwnProperty.call(reads,operation))return reads[operation](el)
   switch (operation) {
     case "node": return el
     case "debug-input": return true
     case "file-input": {
-      const input=el.control??el
+      const input=control(el)
       if(input.localName!=="input"||input.type!=="file")throw Error("Expected a file input")
       if(options.directory&&!input.webkitdirectory)throw Error("File input does not accept a directory")
       if(!options.directory&&input.webkitdirectory)throw Error("Directory input requires a directory")
@@ -982,7 +1018,7 @@ function (steps, operation, options, ...refs) {
     case "read": return list()[0]
     case "focus": el.focus(); return true
     case "focus-input": {
-      const field=el.control||el
+      const field=editingHost(control(el))
       field.focus()
       requireFocus(field)
       return true
@@ -998,13 +1034,8 @@ function (steps, operation, options, ...refs) {
     }
     case "scroll": el.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});return true
     case "select-text": {
-      if (el.select) el.select()
-      else {
-        const range=document.createRange()
-        range.selectNodeContents(el)
-        getSelection().removeAllRanges()
-        getSelection().addRange(range)
-      }
+      if(!options.force && !visible(el))return {retry:"Element is not visible"}
+      selectContent(control(el))
       return true
     }
     case "dispatch": {
@@ -1016,32 +1047,33 @@ function (steps, operation, options, ...refs) {
     case "describe-locator": return {steps:normalized(el),sensitive:sensitive(el)}
   }
   if (!options.force && !visible(el)) return {retry:"Element is not visible"}
-  if (!options.force && inert(el.control||el))return {retry:"Element is inert"}
-  if (!options.force && !["hover","scroll","drop","drag"].includes(operation) && disabled(el))
+  const field=control(el)
+  if (!options.force && inert(field))return {retry:"Element is inert"}
+  if (!options.force && !["hover","scroll","drop","drag"].includes(operation) && disabled(field))
     return {retry:"Element is disabled"}
   if (operation==="fill") {
-    const field=el.control||el
-    if (!editable(field)) return {retry:"Element is not editable"}
-    field.focus()
-    if (field.isContentEditable) {
-      const range=document.createRange()
-      range.selectNodeContents(field)
-      getSelection().removeAllRanges()
-      getSelection().addRange(range)
-    } else if (field.localName==="textarea" || (field.localName==="input" && ["text","search","url","password","email","tel","number"].includes(field.type))) {
-      field.select()
-    } else if (field.localName==="input" && ["color","date","datetime-local","month","range","time","week"].includes(field.type)) {
-      field.value=options.text
-      if (field.value!==options.text) throw new Error("Invalid field value")
-      field.dispatchEvent(new Event("input",{bubbles:true}))
-      field.dispatchEvent(new Event("change",{bubbles:true}))
-      return {done:true}
-    } else throw new Error("Expected an editable text field")
-    requireFocus(field)
+    if(!field.matches("input,textarea") && !field.isContentEditable)
+      throw Error("Expected an input, textarea or contenteditable element")
+    if(!editable(field))return {retry:"Element is not editable"}
+    if(field.localName==="input"){
+      if(field.type==="number" && !Number.isFinite(Number(options.text.trim())))
+        throw Error("Cannot type text into input[type=number]")
+      if(["color","date","datetime-local","month","range","time","week"].includes(field.type)){
+        field.focus()
+        field.value=options.text.trim()
+        field.dispatchEvent(new Event("input",{bubbles:true,composed:true}))
+        field.dispatchEvent(new Event("change",{bubbles:true}))
+        return {done:true}
+      }
+      if(!["text","search","url","password","email","tel","number"].includes(field.type))
+        throw Error("Cannot fill input of type "+field.type)
+    }
+    const host=selectContent(field)
+    requireFocus(host)
+    if(!field.isConnected || !host.contains(field))throw Error("Editing target was detached")
     return {insert:true}
   }
   if (operation==="select") {
-    const field=el.control||el
     if (field.localName!=="select") throw new Error("Expected a select element")
     // Walk in DOM order. A single-select takes the first matching
     // option, even if a later choice came first in the input. For a
@@ -1093,5 +1125,9 @@ function (steps, operation, options, ...refs) {
     for (; hit && hit!==el; hit=parent(hit)) {}
     if (!hit) return {retry:"Another element intercepts pointer events"}
   }
-  return {x,y,box:r,checked:checked(el)}
+  // Validate checkability before the first pointer event. A failed
+  // check on an ordinary button must not trigger its click handler.
+  const result={x,y,box:r}
+  if(operation==="check"||operation==="uncheck")result.checked=checked(field)
+  return result
 }

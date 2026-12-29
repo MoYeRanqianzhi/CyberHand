@@ -1206,6 +1206,12 @@ await page.unroute(order)
 
 也可以先调用 `page.waitForEvent("dialog")`，在收到确认框后决定。拒绝时文档和已有句柄仍可用。接受后可通过 `page.waitForEvent("close")` 确认页面已关闭。`browser.newPage()` 创建的单页上下文在关闭时会直接释放整个上下文。
 
+### 表单和富文本
+
+用 `page.getByLabel("数量").fill("25")` 填写表单。标签内的文字也可以定位到关联的输入框。数字框拒绝非数字文本。用 `check()` 或 `uncheck()` 设置复选框时，脚本会先核对控件类型，再决定是否点击。
+
+富文本可将定位器缩小到一个段落。例如 `await page.frameLocator("#editor").locator("p").first().fill("新标题")` 只替换第一段的内容。焦点由外层可编辑区域接收。如果网页把焦点移到其他输入框，脚本会停止这次输入。
+
 ### 下拉框和多选框
 
 `await field.selectOption("北京")` 按值或标签匹配。用 `{value: "bj"}`、`{label: "北京"}` 或 `{index: 1}` 指定匹配方式，索引从 0 开始。选项有相同的值时，可以用 `await field.selectOption(await field.locator("option").nth(1).elementHandle())` 选中第二项。已释放的句柄无法使用。

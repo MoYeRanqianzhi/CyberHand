@@ -1515,10 +1515,19 @@ def check_targeted_input(cli):
             catch(e){result.push(e.message.includes("retain focus"))}
         }
         result.push(await parent.inputValue(),await field.inputValue())
+        // Select the paragraph while its editing host owns focus.
+        // A failed check on an ordinary button must never activate it.
+        await page.setContent('<button onclick="this.textContent=1">0</button><input type=number value=6><iframe srcdoc="<body contenteditable><p>old</p><div>keep</div></body>"></iframe>')
+        const editor=page.frameLocator("iframe")
+        await editor.locator("p").fill("new")
+        for(const act of [()=>page.check("button"),()=>page.fill("input","not numeric")]){
+            try{await act();result.push(false)}catch{result.push(true)}
+        }
+        result.push(await editor.locator("body").textContent(),await page.innerText("button"),await page.inputValue("input"))
         await page.goto("/first")
         return result
     }""")["result"]
-    assert focus==["parent","child123",True,True,"parent",""],focus
+    assert focus==["parent","child123",True,True,"parent","",True,True,"newkeep","0","6"],focus
     check_keyboard(cli)
     # Inspect the actual press and release inside the two documents.
     # Coordinates from a parent cannot be reused inside an offset iframe.
