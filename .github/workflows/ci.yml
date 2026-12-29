@@ -97,6 +97,11 @@ jobs:
             xargs -r sudo apt-get install -y --no-install-recommends --no-remove --
           webkit=$(target/debug/cyberhand install webkit --force | jq -er '.result.packages[0].installed')
           test -x "$webkit"
+          # Resolve the target browser's dependencies with the same two
+          # directories as webkit_command. A missing library otherwise
+          # closes the inspector socket before it can send any diagnostic.
+          wpe=${webkit%/bin/MiniBrowser}
+          LD_LIBRARY_PATH="$wpe/lib:$wpe/sys/lib" /lib64/ld-linux-x86-64.so.2 --list "$webkit" >/dev/null
           echo "CH_TEST_WEBKIT=$webkit" >> "$GITHUB_ENV"
       - name: Exercise the CLI on an isolated X11 desktop
         if: runner.os == 'Linux'

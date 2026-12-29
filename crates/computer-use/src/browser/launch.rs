@@ -720,6 +720,12 @@ fn webkit_command(exe: &Path) -> Result<Command> {
         return command(exe);
     }
     let mut cmd = command(&bin.join("MiniBrowser"))?;
+    // The real-browser tests use disposable profiles. Keep startup
+    // diagnostics in their captured logs so a loader or renderer failure
+    // is distinguishable from a broken inspector pipe. A library caller
+    // must never inherit output from a user's browsing session.
+    #[cfg(test)]
+    cmd.stderr(Stdio::inherit());
     cmd.env("WEBKIT_EXEC_PATH", bin)
         .env("WEBKIT_INJECTED_BUNDLE_PATH", &lib)
         .env("WEBKIT_INSPECTOR_RESOURCES_PATH", root.join("share"))

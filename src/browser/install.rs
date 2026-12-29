@@ -230,6 +230,13 @@ fn system_packages(packages: &[Package], mode: Apt) -> Result<Vec<String>> {
                 });
             }
             Package::WebKit => {
+                // Even the headless WPE build links the Wayland server,
+                // EGL and both WebP container libraries. Xvfb only
+                // supplies a display, and minimal desktop images can
+                // provide the WebP decoder without its muxer.
+                add(
+                    "libwayland-client0 libwayland-egl1 libwayland-server0 libwebpmux3 libxkbcommon0 libepoxy0 libdrm2 liblcms2-2 libopus0",
+                );
                 add(
                     "libgtk-4-1 libatk-bridge2.0-0* libevent-2.1-7* libpng16-16* libegl1 libgles2 libgbm1 libglx0 libatomic1 libharfbuzz-icu0 libhyphen0 libmanette-0.2-0 libenchant-2-2 libnotify4 libsecret-1-0 libwebpdemux2 libwoff1 libxslt1.1 libsoup-3.0-0 libopenjp2-7 libproxy1v5 libopengl0 libgstreamer-gl1.0-0 gstreamer1.0-libav gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad",
                 );
