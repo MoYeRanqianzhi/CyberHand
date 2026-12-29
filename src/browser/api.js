@@ -239,7 +239,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             if(cdp.active() && !action.startsWith("cdp-"))options._cdp=true
             if (name !== undefined) options.session = name
             if (id && !["open","attach","connect"].includes(action)) options.browserId = id
-            const limit = ["goto","reload","go-back","go-forward","wait-for-url"].includes(action)
+            const limit = ["goto","reload","go-back","go-forward","set-content","wait-for-url"].includes(action)
                 ? navigationTimeout ?? timeout : timeout
             if (limit !== undefined && options.timeout === undefined) options.timeout = limit
             const check=overlays?.prepare(action,options)
@@ -306,7 +306,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             catch (error) {
                 checkSignal(signal)
                 const message=error.error || error.message || String(error)
-                if(["handle-wait","handle-node","wait-for"].includes(action) && /timed out|timeout .* exceeded|deadline has elapsed/i.test(message))
+                if(["handle-wait","handle-node","wait-for","set-content"].includes(action) && /timed out|timeout .* exceeded|deadline has elapsed/i.test(message))
                     throw new errors.TimeoutError(message)
                 throw new Error(message)
             }
@@ -775,7 +775,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 if(frame?.parentId)p.frameId=frame.id
                 if (state.tab) p.tab=state.tab
                 const opts=context(state.ctx)._options
-                const nav=["goto","reload","go-back","go-forward","wait-for-url"].includes(action)
+                const nav=["goto","reload","go-back","go-forward","set-content","wait-for-url"].includes(action)
                 const limit=(nav ? state.navigationTimeout ?? opts.navigationTimeout : undefined) ?? state.timeout ?? opts.timeout
                 if (limit !== undefined && p.timeout===undefined) p.timeout=limit
                 // The signal is local to this interpreter. Only a pending
@@ -1053,7 +1053,8 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 get request(){return page.context().request},
                 goto:(url,opts)=>navigate("goto",{...opts,url}),
                 title:()=>run("title"),url:()=>frame?.url??state.url, currentURL:()=>run("url"),
-                content:()=>run("content"),setContent:(html,opts)=>run("set-content",{...opts,html}),
+                content:({includeShadow}={})=>run("content",{includeShadow}),
+                async setContent(html,opts){await run("set-content",{...opts,html})},
                 reload:opts=>navigate("reload",opts),goBack:opts=>navigate("go-back",opts),goForward:opts=>navigate("go-forward",opts),
                 async close(options={}){
                     if(state.closed)return

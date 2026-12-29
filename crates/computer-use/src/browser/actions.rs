@@ -192,6 +192,17 @@ pub(super) fn form_actions(p: &Value) -> Result<Vec<(&'static str, Value)>> {
     Ok(actions)
 }
 
+fn validate_load_state(state: &str) -> Result<()> {
+    ensure!(
+        matches!(
+            state,
+            "load" | "domcontentloaded" | "commit" | "networkidle"
+        ),
+        "unknown wait state"
+    );
+    Ok(())
+}
+
 pub(super) fn duration(p: &Value) -> Duration {
     Duration::from_millis(p["timeout"].as_u64().unwrap_or(30_000).min(300_000))
 }
@@ -796,18 +807,15 @@ impl Page<'_> {
             }
             "url" => return Ok(json!(self.url().await?)),
             "content" => {
-                return self
-                    .evaluate("new XMLSerializer().serializeToString(document)")
-                    .await;
+                let include = p
+                    .get("includeShadow")
+                    .map(|value| value.as_bool().context("expected a boolean includeShadow"))
+                    .transpose()?
+                    .unwrap_or(false);
+                return Ok(json!(self.content(include).await?));
             }
             "set-content" => {
-                self.evaluate_on(
-                    None,
-                    "html => {document.open();document.write(html);document.close()}",
-                    p["html"].clone(),
-                )
-                .await?;
-                self.wait_ready(until).await?;
+                self.set_content(text(p, "html")?, until).await?;
             }
             "go-back" | "go-forward" | "reload" => {
                 let previous = self.attached(|t| t.loader.clone())?;
@@ -1219,14 +1227,67 @@ impl Page<'_> {
         Ok(Value::Null)
     }
 
+    /// Serialize this frame as HTML, including its document type.
+    /// When requested, include open shadow trees as declarative templates.
+    /// Closed roots and the contents of child frames stay private.
+    pub async fn content(&self, include_shadow: bool) -> Result<String> {
+        // Use the native HTML serializer in the isolated world so page
+        // overrides cannot supply a different document. XML serialization
+        // is useful for the doctype alone. Applying it to the entire
+        // document would insert namespaces and rewrite void elements.
+        const READ: &str = r#"function(include){
+            const prefix=document.doctype?new XMLSerializer().serializeToString(document.doctype):""
+            const root=document.documentElement
+            if(!root)return prefix
+            if(!include)return prefix+root.outerHTML
+            // Walk each tree iteratively. The explicit list also keeps
+            // serializable but closed roots out of the result.
+            const roots=[]
+            for(let i=-1;i<roots.length;i++){
+                const tree=document.createTreeWalker(i<0?document:roots[i],NodeFilter.SHOW_ELEMENT)
+                for(let host=tree.nextNode();host;host=tree.nextNode()){
+                    if(host.shadowRoot)roots.push(host.shadowRoot)
+                }
+            }
+            if(!roots.length)return prefix+root.outerHTML
+            if(!root.getHTML)throw Error("This browser cannot serialize open shadow roots")
+            const contents=root.getHTML({shadowRoots:roots})
+            // Preserve root attributes and their browser-specific
+            // escaping. Use a callback so dollar signs stay literal.
+            const shell=root.cloneNode(false).outerHTML
+            return prefix+shell.replace(/<\/[^<>]+>$/,end=>contents+end)
+        }"#;
+        let world = self.world(false).await?;
+        let reply = self
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "executionContextId":world,"functionDeclaration":READ,
+                    "arguments":[{"value":include_shadow}],"returnByValue":true
+                }),
+            )
+            .await?;
+        match super::value(reply)? {
+            Value::String(html) => Ok(html),
+            _ => bail!("unable to read the document during navigation"),
+        }
+    }
+
+    /// Replace the document in this frame. Check the requested load
+    /// milestone before changing anything on the page.
+    pub async fn set_content(&self, html: &str, until: &str) -> Result<()> {
+        validate_load_state(until)?;
+        self.evaluate_on(
+            None,
+            "html => {document.open();document.write(html);document.close()}",
+            json!(html),
+        )
+        .await?;
+        self.wait_ready(until).await
+    }
+
     async fn wait_ready(&self, state: &str) -> Result<()> {
-        ensure!(
-            matches!(
-                state,
-                "load" | "domcontentloaded" | "commit" | "networkidle"
-            ),
-            "unknown wait state"
-        );
+        validate_load_state(state)?;
         if state == "networkidle" {
             return self.wait_network_idle(None).await;
         }

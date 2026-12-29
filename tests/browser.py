@@ -2914,6 +2914,8 @@ def check_selector_engines(cli, root):
             const host=document.body.appendChild(document.createElement("aside"))
             host.attachShadow({mode:"open"}).innerHTML="<em>nested</em>"
         })
+        expect((await p.content()).includes("<em>nested</em>")).toBe(false)
+        expect(await p.content({includeShadow:true})).toContain('<template shadowrootmode="open"><em>nested</em></template>')
         await expect(p.locator('css=main >> role=button[name="Cancel"]')).toHaveCount(1)
         await expect(p.locator('main >> button >> nth=0')).toHaveText("Pay")
         await expect(p.locator('main >> text=/canCel/i')).toHaveCount(1)

@@ -57,7 +57,7 @@ Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  s
              --args=JSON  --env=JSON  --ignore-default-args=JSON  --timeout=MS
              --is-local  --no-defaults  --artifacts-dir=DIR  --downloads-path=DIR  --traces-dir=DIR
              --browser-id=ID rejects a session that has since been replaced
-Pages        goto URL  go-back  go-forward  reload  title  url  content  set-content HTML
+Pages        goto URL  go-back  go-forward  reload  title  url  content [--include-shadow]  set-content HTML
              tab-list  tab-new [URL]  tab-select ID|INDEX  tab-close [ID|INDEX]
              context-new NAME [--reuse] [--options=JSON]  context-close NAME [--release]
              frames  --frame=SELECTOR
@@ -463,6 +463,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "secure"
                     | "httpOnly"
                     | "omitBackground"
+                    | "includeShadow"
                     | "noTabGroup"
                     | "noDefaults"
                     | "isLocal"

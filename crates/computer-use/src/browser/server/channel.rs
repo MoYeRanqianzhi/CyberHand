@@ -1323,7 +1323,7 @@ impl Channel {
             }
             // Void operations omit the result field. The selector
             // overloads instead have a result with an optional handle.
-            "waitForElementState" | "waitForTimeout" => Value::Null,
+            "waitForElementState" | "waitForTimeout" | "setContent" => Value::Null,
             "waitForFunction" if result.is_null() => json!({}),
             "evaluateExpressionHandle" | "getProperty" | "waitForFunction" | "browserWindow" => {
                 json!({"handle":self.handle(scope,&result)?})

@@ -212,7 +212,10 @@ fn locator_action(method: &str, p: &Value, out: &mut Value, first: bool) -> Resu
             "set-content"
         }
         "title" => "title",
-        "content" => "content",
+        "content" => {
+            copy(p, out, "includeShadow");
+            "content"
+        }
         "ariaSnapshot" | "ariaSnapshotJSON" => {
             copy(p, out, "mode depth boxes");
             if method == "ariaSnapshot" {
