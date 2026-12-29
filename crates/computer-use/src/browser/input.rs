@@ -24,6 +24,103 @@ pub(super) struct Input {
     keys: Vec<(String, Value)>,
 }
 
+// Only a navigation requested during this input may delay its result.
+// Keep a single pending top-level document per tab, independent of
+// response logging, redirects, and the lifetime of child frames.
+#[derive(Default)]
+pub(super) struct InputNavigation {
+    requested: u64,
+    committed: u64,
+    link: u64,
+    loader: Option<String>,
+    request: Option<String>,
+}
+
+impl InputNavigation {
+    pub(super) fn observe(&mut self, main: &str, sequence: u64, method: &str, p: &Value) {
+        match method {
+            // Firefox dispatches the actual navigation in a later
+            // task bracketed by two link notifications.
+            "Page.linkClicked" => self.link = if p["phase"] == "before" { sequence } else { 0 },
+            "Page.frameRequestedNavigation"
+                if p["frameId"] == main && p["disposition"] == "currentTab" =>
+            {
+                if !p["url"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("javascript:"))
+                {
+                    self.requested = sequence;
+                    self.loader = None;
+                    self.request = None;
+                }
+            }
+            "Page.frameStartedNavigating" if p["frameId"] == main => {
+                self.requested = sequence;
+                self.loader = p["loaderId"].as_str().map(String::from);
+                self.request = None;
+            }
+            "Network.requestWillBeSent" if p["type"] == "Document" && p["frameId"] == main => {
+                if self.requested == 0 {
+                    self.requested = sequence;
+                }
+                self.loader = p["loaderId"].as_str().map(String::from);
+                self.request = p["requestId"].as_str().map(String::from);
+            }
+            "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
+                self.committed = sequence;
+                self.commit();
+            }
+            _ if self.requested == 0 => {}
+            "Page.navigatedWithinDocument" if p["frameId"] == main => self.commit(),
+            // An outgoing document may finish loading while a new
+            // request is already in flight. Follow that request's own
+            // response, failure or commit once it has an identity.
+            "Page.frameStoppedLoading" if p["frameId"] == main && self.request.is_none() => {
+                self.commit()
+            }
+            "Page.navigationFailed"
+                if p.get("frameId").is_none_or(|id| id == main)
+                    && self
+                        .loader
+                        .as_deref()
+                        .is_none_or(|id| p["loaderId"].is_null() || p["loaderId"] == id) =>
+            {
+                self.commit()
+            }
+            "Network.loadingFailed"
+                if self
+                    .request
+                    .as_ref()
+                    .is_some_and(|id| p["requestId"] == *id) =>
+            {
+                self.commit()
+            }
+            // A no-content response keeps the current document. No
+            // frame commit or load event can be expected for it.
+            "Network.responseReceived"
+                if self
+                    .request
+                    .as_ref()
+                    .is_some_and(|id| p["requestId"] == *id)
+                    && matches!(p["response"]["status"].as_f64(), Some(204.0 | 205.0)) =>
+            {
+                self.commit()
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn commit(&mut self) {
+        self.requested = 0;
+        self.loader = None;
+        self.request = None;
+    }
+
+    fn pending(&self, after: u64) -> bool {
+        self.link > after || self.requested > after
+    }
+}
+
 fn modifier(key: &str) -> u8 {
     match key {
         "Alt" | "AltLeft" | "AltRight" => 1,
@@ -574,6 +671,74 @@ impl Page<'_> {
         Ok(())
     }
 
+    // A click can cause a form submission, an in-page URL update,
+    // or a full renderer swap. Only wait for the navigation decision.
+    // Resources can continue loading, and a modal prompt must remain
+    // answerable by the controller.
+    pub(super) fn navigation_start(&self, options: &Value) -> Option<u64> {
+        (options["noWaitAfter"] != true).then(|| self.browser.wire.state(|s| s.sequence))
+    }
+
+    pub(super) async fn after_input(&self, after: Option<u64>, options: &Value) -> Result<()> {
+        let Some(after) = after else { return Ok(()) };
+        let wire = &self.browser.wire;
+        let wait = async {
+            // Default form submission can be queued behind mouseup.
+            // Give the renderer a task boundary in its isolated world,
+            // independent of a page's simulated clock. A navigation or
+            // prompt can retire or suspend that world before it replies.
+            if self.browser.engine() != super::Engine::Firefox {
+                let turn = async {
+                    let world = self.world(false).await?;
+                    self.call(
+                        "Runtime.evaluate",
+                        json!({
+                            "contextId":world,"awaitPromise":true,"returnByValue":true,
+                            "expression":r#"new Promise(done=>{
+                                const {port1,port2}=new MessageChannel()
+                                port1.onmessage=()=>{port1.close();port2.close();done()}
+                                port2.postMessage(0)
+                            })"#
+                        }),
+                    )
+                    .await
+                };
+                tokio::select! {
+                    biased;
+                    state = wire.wait(|s| match s.find(&self.top) {
+                        Some(t) if t.dialog.is_none() && !t.input_navigation.pending(after)
+                            && t.input_navigation.committed <= after => None,
+                        _ => Some(()),
+                    }) => state?,
+                    _ = turn => {}
+                }
+            }
+            // A frame can commit before the new global object is
+            // published. Do not expose the previous document's handles
+            // to the command immediately following this gesture.
+            wire.wait(|s| match s.find(&self.top) {
+                Some(t)
+                    if t.dialog.is_none()
+                        && (t.input_navigation.pending(after)
+                            || t.input_navigation.committed > after
+                                && !t.worlds.contains_key(&t.native)) =>
+                {
+                    None
+                }
+                _ => Some(()),
+            })
+            .await
+        };
+        let limit = super::actions::duration(options);
+        if limit.is_zero() {
+            wait.await
+        } else {
+            tokio::time::timeout(limit, wait)
+                .await
+                .context("timed out waiting for navigation after input")?
+        }
+    }
+
     pub async fn insert_text(&self, text: &str) -> Result<()> {
         let _input = self.sequence()?;
         self.inject("Input.insertText", json!({"text":text})).await
@@ -1009,6 +1174,11 @@ impl Page<'_> {
         if action == "hover" {
             return Ok(());
         }
+        let after = if action == "click" && target.is_some() {
+            self.navigation_start(options)
+        } else {
+            None
+        };
         for i in 1..=count {
             let mut held = Release {
                 page: self,
@@ -1039,6 +1209,7 @@ impl Page<'_> {
                 .await?;
             held.actions.clear();
         }
+        self.after_input(after, options).await?;
         if let (Some(expected), Some(target)) = (check, target) {
             ensure!(
                 self.query(target, "checked", json!({})).await? == expected,

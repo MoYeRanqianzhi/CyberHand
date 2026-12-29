@@ -159,6 +159,14 @@ class Page(BaseHTTPRequestHandler):
             # of an installed Brotli encoder.
             self.wfile.write(bytes.fromhex("0b03806465636f64656403") if brotli else gzip.compress(b"decoded"))
             return
+        if self.path.startswith("/form-result?"):
+            # Keep the old document alive past the input acknowledgement.
+            time.sleep(.15)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<title>submitted</title>")
+            return
         if self.path == "/idle-delay":
             # No headers for longer than the entire quiet interval.
             time.sleep(.8)
@@ -1553,6 +1561,20 @@ def check_targeted_input(cli):
     }""")["result"]
     assert focus==["parent","child123",True,True,"parent","",True,True,"newkeep","0","6"],focus
     check_keyboard(cli)
+    # Read the synchronous URL before any extra wait or protocol call.
+    urls = cli("run-code", r"""async page=>{
+        const result=[]
+        for(const kind of ["click","press"]){
+            await page.setContent('<form action="/form-result"><input name="kind" value="'+kind+'"><button>Submit</button></form>')
+            if(kind==="click")await page.locator("button").click()
+            else await page.locator("input").press("Enter")
+            result.push(new URL(page.url()).search)
+            await page.waitForLoadState()
+        }
+        await page.goto("/first")
+        return result
+    }""")["result"]
+    assert urls==["?kind=click","?kind=press"],urls
     # Inspect the actual press and release inside the two documents.
     # Coordinates from a parent cannot be reused inside an offset iframe.
     dragged = cli("run-code", r"""async page=>{

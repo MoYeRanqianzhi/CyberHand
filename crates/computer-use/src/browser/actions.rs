@@ -1136,7 +1136,15 @@ impl Page<'_> {
                     self.query(&target(p)?, "focus-input", p.clone()).await?;
                 }
                 match action {
-                    "press" => self.press_delayed(text(p, "key")?, delay).await?,
+                    "press" => {
+                        let after = if has_target {
+                            self.navigation_start(p)
+                        } else {
+                            None
+                        };
+                        self.press_delayed(text(p, "key")?, delay).await?;
+                        self.after_input(after, p).await?;
+                    }
                     "keydown" | "keyup" => self.key(text(p, "key")?, action == "keydown").await?,
                     "type" => self.type_text(text(p, "text")?, delay).await?,
                     _ => self.insert_text(text(p, "text")?).await?,

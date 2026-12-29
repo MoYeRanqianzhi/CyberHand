@@ -48,6 +48,7 @@ pub(super) struct Target {
     pub coverage: super::coverage::Coverage,
     pub authenticator: Option<super::credentials::Replica>,
     pub input: super::input::Input,
+    pub input_navigation: super::input::InputNavigation,
     pub settings: super::settings::Settings,
     pub video: Option<super::video::Video>,
     pub auto_video: bool,
@@ -210,6 +211,16 @@ impl State {
             }
             "Runtime.bindingCalled" => return self.binding_called(session, p),
             "Browser.downloadWillBegin" | "Browser.downloadProgress" => {
+                // A download can replace the requested navigation
+                // without ever creating a document.
+                if method == "Browser.downloadWillBegin"
+                    && let Some(t) = self
+                        .targets
+                        .iter_mut()
+                        .find(|t| t.info.kind == "page" && p["frameId"] == t.native)
+                {
+                    t.input_navigation.commit();
+                }
                 return self.download_event(method, p);
             }
             "Target.attachedToTarget" => {
@@ -261,6 +272,7 @@ impl State {
                     coverage: Default::default(),
                     authenticator: None,
                     input: Default::default(),
+                    input_navigation: Default::default(),
                     settings: Default::default(),
                     video: None,
                     auto_video: false,
@@ -436,6 +448,10 @@ impl State {
                 };
                 if method == "Network.loadingFailed" {
                     t.routes.certificates.cancel(&p["requestId"]);
+                }
+                if t.info.kind == "page" {
+                    t.input_navigation
+                        .observe(&t.native, self.sequence, method, p);
                 }
                 if !t.storage_document {
                     self.traffic.record(t, method, p, self.sequence);

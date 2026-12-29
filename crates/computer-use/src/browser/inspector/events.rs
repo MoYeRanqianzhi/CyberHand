@@ -355,13 +355,24 @@ impl State {
                     let frame = p["frame"].take();
                     (text(&frame, "id")?.to_owned(), frame)
                 };
+                let replaced = !firefox
+                    && page.frames.get(&id).is_some_and(|f| {
+                        f["loaderId"].is_string() && f["loaderId"] != frame["loaderId"]
+                    });
                 if let Some(parent) = frame["parentId"].as_str() {
                     frame["parentId"] = json!(page.frame(parent))
                 } else {
                     page.root = id.clone();
                     page.frames.clear()
                 }
-                frame["id"] = json!(page.frame(&id));
+                let frame_id = page.frame(&id);
+                // On a WebKit document change the old injected scripts
+                // stop working before the replacement worlds are sent.
+                // Ignore the initial tree replay during attachment.
+                if replaced {
+                    page.retire_worlds(sid, &frame_id, None, &mut self.events);
+                }
+                frame["id"] = json!(frame_id);
                 if id == page.root
                     && let Some(tx) = page.navigation.take()
                 {
@@ -370,9 +381,29 @@ impl State {
                 page.frames.insert(id, frame.clone());
                 emit("Page.frameNavigated", json!({"frame":frame}))
             }
+            "Page.linkClicked" if firefox => emit(method, p),
+            "Page.navigationStarted" if firefox => emit(
+                "Page.frameStartedNavigating",
+                json!({"frameId":page.frame(&raw),"loaderId":p["navigationId"]}),
+            ),
+            // A policy check in the outgoing WebKit renderer may
+            // transfer to a provisional target before it reports
+            // cancellation. In that case the replacement owns commit.
+            "Page.willCheckNavigationPolicy" if page.provisional.is_empty() => emit(
+                "Page.frameRequestedNavigation",
+                json!({"frameId":page.frame(&raw),"disposition":"currentTab","url":p["url"]}),
+            ),
+            "Page.didCheckNavigationPolicy"
+                if p["cancel"] == true && page.provisional.is_empty() =>
+            {
+                emit(
+                    "Page.navigationFailed",
+                    json!({"frameId":page.frame(&raw),"errorText":"Navigation cancelled by policy"}),
+                )
+            }
             "Page.navigationAborted" => emit(
                 "Page.navigationFailed",
-                json!({"loaderId":p["navigationId"],"errorText":p["errorText"]}),
+                json!({"frameId":page.frame(&raw),"loaderId":p["navigationId"],"errorText":p["errorText"]}),
             ),
             "Page.sameDocumentNavigation" | "Page.navigatedWithinDocument" => {
                 if let Some(frame) = page.frames.get_mut(&raw) {

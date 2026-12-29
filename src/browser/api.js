@@ -306,7 +306,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             catch (error) {
                 checkSignal(signal)
                 const message=error.error || error.message || String(error)
-                if(["handle-wait","handle-node","wait-for","set-content"].includes(action) && /timed out|timeout .* exceeded|deadline has elapsed/i.test(message))
+                if(["handle-wait","handle-node","wait-for","set-content","click","press"].includes(action) && /timed out|timeout .* exceeded|deadline has elapsed/i.test(message))
                     throw new errors.TimeoutError(message)
                 throw new Error(message)
             }

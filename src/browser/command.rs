@@ -73,7 +73,7 @@ Clock        clock-install [TIME]  clock-pause-at TIME  clock-resume
              clock-set-fixed-time TIME  clock-set-system-time TIME
              clock-run-for MS|HH:MM:SS  clock-fast-forward MS|HH:MM:SS
              clock-status  clock-reset
-Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
+Actions      click [--no-wait-after]  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              fill TARGET TEXT  clear TARGET  select TARGET VALUE  drag FROM TO
              upload PATH... [--target=SELECTOR]  drop TARGET --path=FILE
              downloads  download ID  download-save ID FILE  download-cancel ID  download-delete ID
@@ -89,7 +89,7 @@ Actions      click  dblclick  tap  check  uncheck  hover  focus  blur  scroll
              video-chapter TITLE [--description=TEXT] [--duration=MS]  video-stop [FILE]
              video-show-actions [--position=top-right] [--cursor=none]  video-hide-actions
              dialog  dialog-accept [TEXT]  dialog-dismiss  highlight  hide-highlight
-             press KEY  keydown KEY  keyup KEY  type TEXT  insert-text TEXT
+             press KEY [--target=SELECTOR] [--no-wait-after]  keydown KEY  keyup KEY  type TEXT  insert-text TEXT
              mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
 Scripting    eval EXPRESSION  eval FUNCTION TARGET  wait-for TEXT  wait-for-url URL
              run-code 'async page => await page.title()' or run-code --filename=task.js [--arg-file=inputs.json]
@@ -459,6 +459,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     | "submit"
                     | "force"
                     | "trial"
+                    | "noWaitAfter"
                     | "hide"
                     | "secure"
                     | "httpOnly"
