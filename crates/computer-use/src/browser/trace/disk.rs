@@ -403,7 +403,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[tokio::test]
     async fn linked_folders_and_replaced_action_logs_are_never_followed() -> Result<()> {
         use std::os::unix::fs::symlink;

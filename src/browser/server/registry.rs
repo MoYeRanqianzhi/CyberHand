@@ -27,6 +27,8 @@ fn directory() -> Result<PathBuf> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| env::home_dir().map(|home| home.join(".cache")));
+    #[cfg(target_os = "macos")]
+    let cache = env::home_dir().map(|p| p.join("Library/Caches"));
     let cache = cache
         .filter(|dir| dir.is_absolute())
         .context("no local browser cache")?;
@@ -141,7 +143,7 @@ impl Registry {
         }))?;
         let mut dirs = fs::DirBuilder::new();
         dirs.recursive(true);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             dirs.mode(0o700);
@@ -189,7 +191,7 @@ fn local(endpoint: &str) -> bool {
             .strip_prefix(r"\\.\pipe\")
             .is_some_and(|tail| !tail.is_empty() && !tail.contains(['/', '\\']))
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
         let path = Path::new(endpoint);

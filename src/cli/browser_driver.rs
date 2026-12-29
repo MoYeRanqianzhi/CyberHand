@@ -69,7 +69,7 @@ impl CdpTransport for Pipe {
 // out to the interested launches without stopping the driver's other
 // browsers, request contexts, Android devices or SDK transport.
 pub(super) async fn forward(signals: &DriverSignals) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut interrupt = signal(SignalKind::interrupt())?;

@@ -63,6 +63,20 @@ fn claim(name: &str) -> Result<Claim> {
     )
 }
 
+// Darwin does not have Linux's abstract datagram namespace. The lock
+// lives on an open file description and is released on process death.
+// Do not unlink a live lock file and create a second, unrelated inode.
+#[cfg(target_os = "macos")]
+type Claim = std::fs::File;
+
+#[cfg(target_os = "macos")]
+fn claim(name: &str) -> Result<Claim> {
+    crate::session::lock(
+        &std::env::temp_dir().join(name),
+        "default download policy already in use. Connect with noDefaults and use an isolated context",
+    )
+}
+
 pub(super) struct Directory {
     dir: tempfile::TempDir,
     _claim: Option<Claim>,

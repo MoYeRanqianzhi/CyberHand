@@ -313,6 +313,10 @@ mod native {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[path = "watch_macos.rs"]
+mod native;
+
 #[cfg(target_os = "linux")]
 mod native {
     use anyhow::Result;

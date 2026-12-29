@@ -84,7 +84,7 @@ x11rb = { version = "0.13", features = ["xtest", "shape", "xfixes", "shm", "rand
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "net", "process"] }
+rustix = { version = "1", features = ["fs", "net", "process", "time"] }
 
 # Only the Darwin target needs an Objective-C compiler and Apple frameworks.
 [build-dependencies]
