@@ -1163,6 +1163,19 @@ return (await reply).status()
 
 示例使用当前上下文的 `baseURL`。以 `*` 开头的模式跨来源匹配。单个 `*` 不跨越路径分隔符，`/**/` 可匹配零层或多层目录，`?` 代表查询分隔符，花括号内用逗号分隔备选值。URL 等待、框架查找、网络路由和 HAR 过滤共用这套规则。
 
+对于带命名参数的路径，可创建 `URLPattern`。它也能用于 `waitForURL`、`waitForNavigation`、`frame`、`waitForRequest`、`waitForResponse`、`routeWebSocket`、`routeFromHAR` 和 `toHaveURL`。只给出 `pathname` 时不限定主机。需要限制来源时，在规则中指定协议和主机，或使用带基准地址的字符串构造函数。
+
+```js
+const order = new URLPattern({pathname: "/orders/:id"})
+await page.route(order, (route, request) => {
+  const {id} = order.exec(request.url()).pathname.groups
+  return route.fulfill({json: {id}})
+})
+await page.goto("/orders/21")
+await expect(page).toHaveURL(order)
+await page.unroute(order)
+```
+
 事件等待可传入 `{signal: controller.signal}`。调用 `controller.abort(reason)` 会结束这一次等待并移除对应的临时监听器，异常名为 `AbortError`，`cause` 保留原始原因。设 `timeout: 0` 可以关闭超时，仍可主动取消。页面、上下文、调试会话、Worker、WebSocket 和 WebMCP 都支持这一用法。用 `prependListener` 将监听器放在同名事件的队首，`prependOnceListener` 只响应本对象的第一次匹配事件。
 
 也可以先调用 `page.waitForEvent("dialog")`，在收到确认框后决定。拒绝时文档和已有句柄仍可用。接受后可通过 `page.waitForEvent("close")` 确认页面已关闭。`browser.newPage()` 创建的单页上下文在关闭时会直接释放整个上下文。

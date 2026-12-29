@@ -93,6 +93,8 @@ tempfile = "3"
 time = { version = "0.3", default-features = false, features = ["formatting"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "signal", "sync", "net"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+# Compile URLPattern syntax in process for browser waits and routes.
+urlpattern = "0.6"
 uuid = { version = "1", features = ["v4"] }
 webrtc = "0.17.4"
 # Read target browser packages and test report bundles in process.

@@ -394,7 +394,7 @@ function __chChannelAssertions(actual,result,verify,negated,settings){
     for(const [name,property] of Object.entries(reads)){
         install(name,(input,opts={})=>{
             if(property==="url"){
-                if(typeof input==="function")return
+                if(typeof input==="function" || input instanceof URLPattern)return
                 const base=actual._baseURL()
                 if(typeof input==="string" && base)input=new URL(input,base).href
             }
@@ -474,6 +474,7 @@ function __chWebAssertions(actual,result,verify,negated,same,options,retryProbe)
         match(await actual._run("title",{timeout,_expect:true}),expected,opts,true))
     result.toHaveURL=(expected,opts)=>retry("toHaveURL",opts,async timeout=>{
         const current=await actual._run("url",{timeout,_expect:true})
+        if(expected instanceof URLPattern)return expected.test(current)
         if(typeof expected==="function")return expected(new URL(current))
         const base=actual._baseURL()
         const target=base && typeof expected==="string"?new URL(expected,base).href:expected

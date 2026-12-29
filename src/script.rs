@@ -13,6 +13,35 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+/// Parse patterns and candidate URLs with the same WHATWG component
+/// rules. The resulting regular expressions and named groups live in
+/// the interpreter heap, so no host-side pattern registry outlives a run.
+fn url_pattern_parts(input: &str) -> Result<Value> {
+    use urlpattern::{RegexSyntax, UrlPatternOptions, quirks};
+    ensure!(
+        input.len() <= SOURCE_BYTES,
+        "URLPattern input exceeds 128 KiB"
+    );
+    let (value, base, options): (quirks::StringOrInit<'_>, Option<String>, Option<bool>) =
+        serde_json::from_str(input)?;
+    if let Some(ignore_case) = options {
+        let init = quirks::process_construct_pattern_input(value, base.as_deref())?;
+        let parsed = quirks::parse_pattern::<quirks::EcmaRegexp>(
+            init,
+            UrlPatternOptions {
+                regex_syntax: RegexSyntax::EcmaScript,
+                ignore_case,
+            },
+        )?;
+        Ok(serde_json::to_value(parsed)?)
+    } else {
+        let Some((candidate, _)) = quirks::process_match_input(value, base.as_deref())? else {
+            return Ok(Value::Null);
+        };
+        Ok(serde_json::to_value(quirks::parse_match_input(candidate))?)
+    }
+}
+
 pub(crate) const SOURCE_BYTES: usize = 128 << 10;
 const CALLS: usize = 4096;
 pub(crate) const PENDING: usize = 64;
@@ -51,7 +80,7 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/websocket.js"),
 );
-const PRELUDE: &str = "const {Blob,File,FormData,multipart:__chMultipart}=__chFormTypes();const __chBrowserDefaults={};const __chTransports=new Set();const {browser,page,request,chromium,firefox,webkit,_electron,_android,expect,selectors,devices,errors}=__browserAPI(tools.browser,__chDelay,__chBrowserDefaults);const {AbortController,AbortSignal,setTimeout,clearTimeout}=__chAbortTypes();";
+const PRELUDE: &str = "const URLPattern=__chURLPatternType();const {Blob,File,FormData,multipart:__chMultipart}=__chFormTypes();const __chBrowserDefaults={};const __chTransports=new Set();const {browser,page,request,chromium,firefox,webkit,_electron,_android,expect,selectors,devices,errors}=__browserAPI(tools.browser,__chDelay,__chBrowserDefaults);const {AbortController,AbortSignal,setTimeout,clearTimeout}=__chAbortTypes();";
 
 /// Workflow identity is captured in Rust closures, never read from JS
 /// arguments. A retained method cannot reopen a finished group.
@@ -770,6 +799,21 @@ impl Script {
                     ));
                     // Host-side URL parsing is pure. A compiled expression
                     // can be used repeatedly without a tool call per event.
+                    globals.push((
+                        "__chURLParts",
+                        HostFunction::new(|args, _| {
+                            let [HostValue::String(input)] = args.as_slice() else {
+                                return Err(HostValue::from("expected URLPattern input"));
+                            };
+                            let input = input
+                                .as_str()
+                                .ok_or_else(|| HostValue::from("invalid URLPattern text"))?;
+                            url_pattern_parts(input)
+                                .map(|parts| HostValue::from_json(&parts))
+                                .map_err(|error| HostValue::from(error.to_string()))
+                        })
+                        .into(),
+                    ));
                     globals.push((
                         "__chURLGlob",
                         HostFunction::new(|args, _| {

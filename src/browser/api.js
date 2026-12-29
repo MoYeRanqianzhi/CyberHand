@@ -442,9 +442,12 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 const base=(owner._options??owner.context()._options).baseURL??baseURL
                 return expose(undefined,__chSocketRule(match,fn,base),true,"route-websocket")
             }
+            const urlPredicate=match=>match instanceof URLPattern?url=>match.test(url.href)
+                :typeof match==="function"?match:null
             owner.routeFromHAR=async(har,opts={})=>{
                 const {url,update,updateMode,updateContent,...options}=opts
-                const predicate=typeof url==="function"
+                const check=urlPredicate(url)
+                const predicate=!!check
                 const filter=predicate?"**/*":pattern(url)
                 let id
                 if(update){
@@ -459,27 +462,29 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     id=rule.id
                 }
                 if(predicate)handlers.set(id,{match:url,owner,invoke:async item=>{
-                    const accept=await url(new URL(item.request.url))
+                    const accept=await check(new URL(item.request.url))
                     await raw("route-answer",{ticket:item.ticket,decision:accept?"har-accept":"har-skip"})
                 }})
             }
             owner.route=async(match,fn,opts={})=>{
                 if(typeof fn!=="function")throw new TypeError("Expected a route handler")
-                const rule=await raw("route",{...opts,pattern:typeof match==="function"?"**/*":pattern(match),handler:true})
+                const check=urlPredicate(match)
+                const rule=await raw("route",{...opts,pattern:check?"**/*":pattern(match),handler:true})
                 handlers.set(rule.id,{match,fn,owner,invoke:async item=>{
                     const source=item.serviceWorker?owner._services.source(item.serviceWorker):pages.get(item.tab)?.page??owner
                     const req=__chTraffic(source,raw,true)(item.request).request
                     const answer=(decision,options)=>raw("route-answer",{ticket:item.ticket,decision,options})
-                    return __chRoute(fn,req,answer,typeof match==="function"?match:null,owner)
+                    return __chRoute(fn,req,answer,check,owner)
                 }})
             }
             owner.unroute=async(match,fn)=>{
-                if(fn===undefined && typeof match!=="function")await raw("unroute",match!==undefined?{pattern:pattern(match)}:{})
+                const check=urlPredicate(match)
+                if(fn===undefined && !check)await raw("unroute",match!==undefined?{pattern:pattern(match)}:{})
                 for(const [key,item] of handlers){
                     if(item.owner!==owner || (fn!==undefined && fn!==item.fn))continue
                     if(match!==undefined && match!==item.match &&
                        (!(match instanceof RegExp) || String(match)!==String(item.match)))continue
-                    if(fn!==undefined || typeof match==="function")await raw("unroute",{id:key})
+                    if(fn!==undefined || check)await raw("unroute",{id:key})
                     handlers.delete(key)
                 }
             }
@@ -1031,7 +1036,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 async clearConsoleMessages(){await run("console",{onlyMessages:true,clear:true})},
                 async clearPageErrors(){await run("page-errors",{clear:true})},
                 waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:ms+1000}),
-                waitForURL:(url,opts={})=>typeof url==="function" || url instanceof RegExp
+                waitForURL:(url,opts={})=>typeof url==="function" || url instanceof RegExp || url instanceof URLPattern
                     ?waitNavigation(url,opts,true):run("wait-for-url",{...opts,url:pattern(url)}),
                 waitForLoadState:(state="load",opts)=>run("wait-for-load-state",{...opts,state}),
                 requestGC:()=>run("request-gc"),dragAndDrop:(from,to,opts)=>loc(steps(from),"one").dragTo(to,opts),

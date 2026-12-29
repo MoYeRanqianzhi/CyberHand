@@ -197,9 +197,66 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
     }
 }
 
+// Keep capture arrays and regexp execution in this interpreter. Rust
+// normalizes both strings and URL component dictionaries, including
+// relative inputs, host names and default ports, before matching.
+function __chURLPatternType(){
+    const parts=["protocol","username","password","hostname","port","pathname","search","hash"]
+    const compiled=new WeakMap()
+    function parse(input,base,options){
+        if(input instanceof URL)input=input.href
+        else if(input && typeof input==="object"){
+            const init={}
+            for(const field of [...parts,"baseURL"]){
+                if(input[field]!==undefined)init[field]=String(input[field])
+            }
+            input=init
+        }else input=String(input)
+        try{return __chURLParts(JSON.stringify([input,base,options]))}
+        catch(error){throw new TypeError(error.message??String(error))}
+    }
+    return class URLPattern {
+        constructor(input={},base,options={}){
+            if(base && typeof base==="object" && !(base instanceof URL)){options=base;base=undefined}
+            if(base!==undefined)base=String(base)
+            const insensitive=!!options?.ignoreCase
+            const parsed=parse(input,base,insensitive)
+            const rules=[]
+            for(const name of parts){
+                const field=parsed[name]
+                Object.defineProperty(this,name,{value:field.patternString,enumerable:true})
+                rules.push({name,re:new RegExp(field.regexpString,insensitive?"iu":"u"),keys:field.groupNameList})
+            }
+            Object.defineProperty(this,"hasRegExpGroups",{value:parsed.hasRegexpGroups,enumerable:true})
+            compiled.set(this,rules)
+        }
+        exec(input={},base){
+            if(base!==undefined)base=String(base)
+            const data=parse(input,base,null)
+            if(!data)return null
+            const output={inputs:base===undefined?[input]:[input,base]}
+            for(const {name,re,keys} of compiled.get(this)){
+                const match=re.exec(data[name])
+                if(!match)return null
+                // A pattern may name a group "constructor" or "__proto__".
+                // Captures are data and must never affect object inheritance.
+                const groups=Object.create(null)
+                keys.forEach((key,index)=>{groups[key]=match[index+1]})
+                output[name]={input:data[name],groups}
+            }
+            return output
+        }
+        test(input={},base){
+            const data=parse(input,base,null)
+            return !!data && compiled.get(this).every(({name,re})=>re.test(data[name]))
+        }
+    }
+}
+
 // Request and response predicates receive their rich objects. A navigation
 // predicate instead receives the committed URL of the matching frame.
 function __chMatchURL(expected,base,asURL=false,socket=false) {
+    if(expected instanceof URLPattern)return value=>expected.test(value.url())
     if(typeof expected==="function")return asURL?value=>expected(new URL(value.url())):expected
     if(expected==null||expected==="")return ()=>true
     const re=expected instanceof RegExp?expected:new RegExp(__chURLGlob(String(expected),base,socket))
