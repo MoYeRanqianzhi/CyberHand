@@ -134,7 +134,7 @@ impl Registry {
         // client to load code from a path supplied by a workspace or VM.
         let data = serde_json::to_vec(&json!({
             "title":title, "workspaceDir":self.workspace, "endpoint":binding.endpoint,
-            "playwrightVersion":"1.67.0", "playwrightLib":"playwright-core",
+            "playwrightVersion":cyberhand_computer_use::browser::PLAYWRIGHT_VERSION, "playwrightLib":"playwright-core",
             "browser":{"guid":guid, "browserName":browser.engine().family(),
                        "launchOptions":{"headless":!profile.launch.headed}},
             "metadata":{"provider":"CyberHand","version":env!("CARGO_PKG_VERSION")}

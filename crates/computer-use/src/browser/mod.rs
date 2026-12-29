@@ -123,6 +123,10 @@ pub use video::{RecordedVideo, VideoOptions, VideoSize};
 pub use wire::Transport as CdpTransport;
 use wire::Wire;
 
+/// Playwright wire compatibility advertised by the SDK connection and
+/// local browser registry. The CyberHand release has its own version.
+pub const PLAYWRIGHT_VERSION: &str = "1.67.0";
+
 // A path describes a resource on the browser's own machine. Only an
 // explicitly authorized local launch may navigate there. Apply the same
 // scheme check before forwarding a URL over a Playwright connection.

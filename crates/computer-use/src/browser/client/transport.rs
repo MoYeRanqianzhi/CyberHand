@@ -307,7 +307,12 @@ impl Rpc {
         // servers reject a mismatch before granting browser access.
         out.insert(
             "user-agent",
-            concat!("Playwright/1.67.0 CyberHand/", env!("CARGO_PKG_VERSION")).parse()?,
+            format!(
+                "Playwright/{} CyberHand/{}",
+                crate::browser::PLAYWRIGHT_VERSION,
+                env!("CARGO_PKG_VERSION")
+            )
+            .parse()?,
         );
         let config = WebSocketConfig::default()
             .max_message_size(Some(64 << 20))

@@ -16,6 +16,14 @@ use std::{
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Publish the Playwright protocol version in a container image.
+    #[command(hide = true)]
+    MarkDockerImage {
+        /// Replace the first %version% with the SDK compatibility version.
+        docker_image_name_template: String,
+        #[arg(short, long, default_value = "/ms-playwright/.docker-info")]
+        output: PathBuf,
+    },
     /// Install or locate independent target browsers.
     Install(super::install::Install),
     /// Install or check the system libraries required by browser applications.
@@ -525,6 +533,10 @@ impl Command {
     }
     pub(crate) async fn execute(self, home: &Path) -> Result<Value> {
         match self {
+            Self::MarkDockerImage {
+                docker_image_name_template,
+                output,
+            } => super::install::mark_image(&docker_image_name_template, &output),
             Self::Uninstall { all, dry_run } => super::install::uninstall(home, all, dry_run),
             Self::Install(options) => Box::pin(options.execute(home)).await,
             Self::InstallDeps { browsers, dry_run } => {

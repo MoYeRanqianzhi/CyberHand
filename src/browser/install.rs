@@ -65,6 +65,35 @@ impl Install {
     }
 }
 
+/// The image builder and the test process can have different UIDs.
+/// Publish only the public SDK version and image name, never a local path,
+/// configuration or workspace value. Existing image metadata is immutable.
+pub(super) fn mark_image(template: &str, path: &Path) -> Result<Value> {
+    use cyberhand_computer_use::browser::PLAYWRIGHT_VERSION;
+    ensure!(
+        !template.is_empty() && !template.chars().any(char::is_whitespace),
+        "expected a container image name template"
+    );
+    let path = std::path::absolute(path)?;
+    let dir = path.parent().context("expected a metadata file")?;
+    fs::create_dir_all(dir)?;
+    let data = json!({
+        "driverVersion":PLAYWRIGHT_VERSION,
+        "dockerImageName":template.replacen("%version%",PLAYWRIGHT_VERSION,1)
+    });
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(&mut temp, &data)?;
+    temp.flush()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    temp.persist_noclobber(&path)?;
+    Ok(json!({"status":"ok","result":data,"path":path}))
+}
+
 pub(super) fn dependencies(names: Vec<String>, dry: bool) -> Result<Value> {
     let selected = packages(&json!({"browsers":names}))?;
     #[cfg(target_os = "linux")]

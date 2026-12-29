@@ -60,6 +60,8 @@ ch browser install --skills
 
 `ch install-deps [浏览器...]` 只处理系统依赖。Linux 下加 `--dry-run` 会用 APT 模拟安装，缺包或无法解析依赖时返回非零退出码。传 `ch install --with-deps --dry-run` 可离线查看计划。安装命令默认不显示进度条并保留已有版本，接受 `--no-progress` 和 `--no-remove`。
 
+构建容器镜像时，`ch mark-docker-image "example/web:v%version%"` 会把兼容的 Playwright 协议版本和镜像名写入 `/ms-playwright/.docker-info`，供镜像内的客户端检查版本。可以用 `--output` 指定暂存路径。该命令只创建新的元数据文件，浏览器需要单独安装。
+
 先用 `ch uninstall --dry-run` 查看当前选中的浏览器，`--all` 会包含保留的历史版本。去掉 `--dry-run` 即可卸载。只删除当前 CyberHand 配置目录中带安装凭据的版本，缺少凭据的目录列入 `unmanaged` 并保留。安装中或由 CyberHand 启动后仍在运行的浏览器会阻止卸载。浏览器资料、系统安装和 Playwright 缓存均保留。
 
 `ch cli` 是 `ch browser` 的别名。`ch browser install` 初始化当前工作目录，`--skills` 另将内置的 `cyberhand-cli` 指南安装到 `.agents/skills`。可用 `--skills=claude` 改用 `.claude/skills`，加 `--global` 时只在用户主目录安装技能。已有的自定义技能不会被覆盖。
