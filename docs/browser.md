@@ -415,7 +415,13 @@ try {
 }
 ```
 
-远端快照支持与本地相同的搜索、筛选、限制和差异计算。元素引用仅在取样的标签和文档内有效。页面或子框架导航后需要重新取样。文件上传传输授权后的文件内容，单次合计上限 10 MiB。当前客户端不支持 `exposeNetwork`。
+远端快照支持与本地相同的搜索、筛选、限制和差异计算。元素引用仅在取样的标签和文档内有效。页面或子框架导航后需要重新取样。文件上传传输授权后的文件内容，单次合计上限 10 MiB。
+
+连接按客户端启动浏览器的 Playwright 服务端时，可以让远程浏览器访问本机测试站点。例如在 `wsEndpoint` 所在预设加上 `"exposeNetwork": "local.playwright:3000"` 后，浏览器访问 `http://local.playwright:3000/` 会连到客户端的本机 3000 端口。也可在本地命令行用 `connect ENDPOINT --expose-network=local.playwright:3000`，或由 Rust 宿主设置 `ConnectOptions::expose_network`。
+
+规则用逗号分隔，可带端口，支持域名、`*.dev.test`、IPv4、方括号内的 IPv6、`<loopback>` 和 `*`。这项授权让对端通过客户端建立 TCP 连接。请只指定测试所需的主机和端口。`*` 会授权整个客户端可达网络。规则只控制转发，远程浏览器仍能使用服务端自己的网络。
+
+默认不转发。只允许 WSS 或回环 IP 上的 WebSocket，服务端须提供转发通道。CyberHand 的 `launch-server` 和 `bind` 使用预先打开的浏览器，不提供这项通道。脚本使用预设授权，可传入完全相同的规则或 `exposeNetwork: ""` 取消本次转发。每条连接最多同时转发 32 个套接字，断开时全部关闭。
 
 #### Rust 接口
 
@@ -1560,7 +1566,7 @@ ch mcp --browser chrome --extension cyberhand --background --profile-dir-name "P
 
 - `--bind [名称]` 把宿主选定的默认浏览器登记到本机 Playwright 浏览器目录，供 Dashboard 或另一个客户端接入。不指定名称时使用 MCP 客户端名，同一服务内同时使用的同名浏览器会追加编号。配置项 `browser.bind` 可填布尔值或名称。显式换用其他预设时不自动登记。浏览器关闭或服务正常退出时撤销登记。
 - 登记会允许可读该目录的本机客户端控制共享页面。只在信任这些客户端时启用。登记包含工作目录、标题、浏览器类型、是否无头和私有管道地址，不写入可执行文件路径、资料目录或环境变量。普通工具结果只返回绑定名，控制地址不会出现在会话列表。`browser_unbind` 不能解除宿主的登记。
-- `--endpoint` 连接 Playwright 浏览器服务。可用本机已登记的唯一名称、管道路径或 WebSocket 地址。直接连接服务端时可重复使用 `--remote-header "Name: value"` 设置握手头。名称在启动时解析，重名时请改用明确的地址。经名称查找只接入本机，不支持向它转发握手头和客户端证书。配置中的 `browser.remoteEndpoint` 可为地址或含 `endpoint`、`headers`、`slowMo` 和 `timeout` 的对象。无上下文的服务会为每条连接新建私有默认上下文。已有上下文的服务会暴露共享页面，指定 `--isolated` 时拒绝这类连接。显式工具 `browser_connect` 仍由调用者自行创建上下文。
+- `--endpoint` 连接 Playwright 浏览器服务。可用本机已登记的唯一名称、管道路径或 WebSocket 地址。直接连接服务端时可重复使用 `--remote-header "Name: value"` 设置握手头。名称在启动时解析，重名时请改用明确的地址。经名称查找只接入本机，不支持向它转发握手头和客户端证书。配置中的 `browser.remoteEndpoint` 可为地址或含 `endpoint`、`headers`、`slowMo`、`timeout` 和 `exposeNetwork` 的对象。仅显式地址可授权[转发本地测试服务](#连接-playwright-服务器)。无上下文的服务会为每条连接新建私有默认上下文。已有上下文的服务会暴露共享页面，指定 `--isolated` 时拒绝这类连接。显式工具 `browser_connect` 仍由调用者自行创建上下文。
 - `--cdp-endpoint` 可接 Chromium 调试地址、`remote-debugging://chrome` 或 `extension://chrome/Default`。选择 `--browser webkit` 可指定 Web Inspector 地址。用 `--cdp-header "Name: value"` 设置握手头，可重复。对应字段为 `browser.cdpEndpoint`、`browser.cdpHeaders` 和 `browser.cdpTimeout`。命令行替换地址后不会转发配置文件中的握手头。连接已有浏览器不会重置其默认配置，另一个连接可能看到相同页面和存储。
 - `--extension` 默认使用 Playwright 扩展。用 `--extension cyberhand` 选择 CyberHand 扩展。用户在浏览器中确认授权。可用 `--background`、`--no-tab-group`、`--session-color` 和 `--profile-dir-name` 设置分组和前后台行为。配合 `--session-name` 使用 `--resume-session` 时，CyberHand 扩展会在控制端断开后将完整保留的分组标为灰色。下次只有一个同名空闲灰色分组时，点击 `Select previous group` 可勾选上次的标签，核对后仍需点击 `Allow`。有多个同名候选时请逐个选择标签。官方扩展自行决定恢复条件，CyberHand 不代替用户批准连接。`--close-tabs-on-disconnect` 会请求在断开时关闭已共享的标签，包括手动选择的标签。默认保留这些标签。
 - 调试地址和扩展不支持 `--isolated`。外接浏览器不支持服务级来源过滤。服务端地址、握手头和资料路径只在宿主配置中提供，勿放进模型输入。

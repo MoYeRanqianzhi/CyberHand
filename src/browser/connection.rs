@@ -76,6 +76,7 @@ impl Remote {
             "endpointURL",
             "wsEndpoint",
             "wsHeaders",
+            "exposeNetwork",
             "extension",
             "profileKey",
             "binding",
@@ -110,6 +111,7 @@ pub(super) struct Connection {
     endpoint: Option<String>,
     headers: BTreeMap<String, String>,
     allow_client_certificates: bool,
+    expose_network: Option<String>,
 }
 
 impl Connection {
@@ -137,6 +139,18 @@ impl Connection {
             ("cdpEndpoint", "cdpHeaders")
         };
         let settings = Self {
+            expose_network: if playwright {
+                field("exposeNetwork")
+                    .map(|v| {
+                        v.as_str()
+                            .context("expected exposeNetwork pattern")
+                            .map(str::to_owned)
+                    })
+                    .transpose()?
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            },
             allow_client_certificates: playwright
                 && field("allowClientCertificates")
                     .map(|v| {
@@ -159,7 +173,9 @@ impl Connection {
                 .unwrap_or_default(),
         };
         ensure!(
-            (settings.headers.is_empty() && !settings.allow_client_certificates)
+            (settings.headers.is_empty()
+                && !settings.allow_client_certificates
+                && settings.expose_network.is_none())
                 || settings.endpoint.is_some(),
             "{headers} and server grants require a {address} in the same preset"
         );
@@ -245,10 +261,22 @@ impl super::Pool {
             p.get("url").is_none(),
             "navigate after connecting to a browser context"
         );
+        // Only a direct operator can introduce new network exposure.
+        // Scripts can opt out or repeat the host's endpoint-bound grant.
+        let supplied_network = p
+            .get("exposeNetwork")
+            .map(|v| v.as_str().context("expected exposeNetwork pattern"))
+            .transpose()?;
         ensure!(
-            p.get("exposeNetwork").is_none(),
-            "network forwarding is not available on this connection"
+            access == Access::Direct
+                || supplied_network
+                    .is_none_or(|s| s.is_empty() || Some(s) == config.expose_network.as_deref()),
+            "exposeNetwork requires the same grant in a trusted wsEndpoint preset"
         );
+        let expose_network = supplied_network
+            .or(config.expose_network.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let mut headers = config.headers.clone();
         if access == Access::Direct {
             if let Some(fields) = p.get("headers") {
@@ -294,6 +322,7 @@ impl super::Pool {
                 timeout,
                 slow_mo: profile.slow_mo,
                 allow_client_certificates: config.allow_client_certificates,
+                expose_network,
             },
         )
         .await

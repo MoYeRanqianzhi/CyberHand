@@ -37,7 +37,7 @@ pub(crate) const HELP: &str = r##"Examples
   ch browser attach --cdp=remote-debugging://chromium --profile=DIR
   ch browser attach --cdp=extension://chrome
   ch browser connect --preset=lab
-  ch browser connect ENDPOINT --browser=firefox
+  ch browser connect ENDPOINT --browser=firefox [--expose-network=HOST:PORT]
   ch browser attach --endpoint=ENDPOINT
   ch browser -s guest attach TITLE
   ch browser --raw eval "document.title"

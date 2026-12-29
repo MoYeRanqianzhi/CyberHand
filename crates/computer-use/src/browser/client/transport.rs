@@ -1,7 +1,11 @@
 //! The peer owns the browser. Disconnect by dropping the transport, never
 //! by invoking Browser.close on its process. One reader consumes events
 //! even while a caller is waiting for a navigation or a callback.
-use super::{ConnectOptions, state::State};
+use super::{
+    ConnectOptions,
+    forward::{Forward, Rules},
+    state::State,
+};
 use crate::browser::{cdp, server::Pipe, wire::Transport};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -107,6 +111,7 @@ enum Work {
         method: &'static str,
         params: Value,
     },
+    Network(Box<Forward>),
     Writers(Vec<String>),
     Flush(oneshot::Sender<()>),
 }
@@ -205,19 +210,24 @@ pub(super) struct Rpc {
 
 impl Rpc {
     pub async fn open(endpoint: &str, o: &ConnectOptions) -> Result<Self> {
+        let network = o.expose_network.as_deref().filter(|s| !s.is_empty());
         if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
             let url = url::Url::parse(endpoint)?;
             cdp::validate(&url)?;
-            if o.allow_client_certificates && url.scheme() != "wss" {
+            if (o.allow_client_certificates || network.is_some()) && url.scheme() != "wss" {
                 // Resolve no name here. Only numeric loopback addresses
-                // can be granted private key transport over cleartext WS.
+                // can be granted privileged access over cleartext WS.
                 ensure!(
                     match url.host() {
                         Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
                         Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
                         _ => false,
                     },
-                    "client certificates require WSS, a loopback IP or a local pipe"
+                    if network.is_some() {
+                        "exposeNetwork requires WSS or a loopback IP"
+                    } else {
+                        "client certificates require WSS, a loopback IP or a local pipe"
+                    }
                 );
             }
             let mut request = url.as_str().into_client_request()?;
@@ -231,6 +241,13 @@ impl Rpc {
             let out = request.headers_mut();
             out.extend(headers);
             out.insert("x-playwright-browser", o.browser.family().parse()?);
+            if let Some(pattern) = network {
+                ensure!(
+                    !url.query_pairs().any(|(key, _)| key == "proxy"),
+                    "exposeNetwork conflicts with endpoint proxy settings"
+                );
+                out.insert("x-playwright-proxy", pattern.parse()?);
+            }
             // The matching major and minor protocol version lets official
             // servers reject a mismatch before granting browser access.
             out.insert(
@@ -250,6 +267,10 @@ impl Rpc {
                 })?;
             return Ok(Self::start(stream));
         }
+        ensure!(
+            network.is_none(),
+            "exposeNetwork requires a WebSocket endpoint"
+        );
         ensure!(
             o.headers.is_empty(),
             "a browser pipe has no upgrade headers"
@@ -367,6 +388,13 @@ impl Rpc {
             permit: Some(permit),
             action: None,
         })
+    }
+    pub async fn enable_network(&self, playwright: &str, rules: Rules) -> Result<()> {
+        let network = self.state(|state| Forward::new(state, playwright, rules))?;
+        self.commands
+            .send(Work::Network(Box::new(network)))
+            .await
+            .map_err(|_| self.error())
     }
     pub async fn flush(&self) {
         let (done, wait) = oneshot::channel();
@@ -518,14 +546,22 @@ async fn drive(
     notify: &watch::Sender<()>,
 ) -> Result<()> {
     let mut pending = HashMap::<String, Reply>::new();
+    let mut network = None;
     // Stopping an abandoned remote recorder produces a new artifact.
     // Retire only the result of that specific stop on this browser.
     let mut discarded = HashMap::<String, (String, u64)>::new();
     loop {
         tokio::select! {
+            outgoing=Forward::next(&mut network)=>{
+                timeout(Duration::from_secs(10),async{stream.send(outgoing).await?;stream.flush().await}).await??;
+            }
             work=rx.recv()=>{
                 let message=match work{
                     None=>break,
+                    Some(Work::Network(forward))=>{
+                        if forward.live(&state.lock().unwrap()){network=Some(forward)}
+                        continue;
+                    }
                     Some(Work::Flush(done))=>{
                         let _=done.send(());
                         continue;
@@ -615,9 +651,18 @@ async fn drive(
                     }else{Ok(message.get_mut("result").map(Value::take).unwrap_or_else(||json!({})))};
                     reply.send(state,result);
                 }else if message["method"].is_string(){
+                    if matches!(message["method"].as_str(),Some("socksRequested"|"socksData"|"socksClosed")){
+                        if let Some(forward)=network.as_mut()
+                            && let Some(response)=forward.incoming(&message)? {
+                            timeout(Duration::from_secs(5),async{stream.send(response).await?;stream.flush().await}).await??;
+                        }
+                        continue;
+                    }
                     let effects={
                         let mut data=state.lock().unwrap();
+                        let disposal=message["method"]=="__dispose__";
                         if !data.event(message)?{break}
+                        if disposal && network.as_ref().is_some_and(|n|!n.live(&data)){network=None;}
                         std::mem::take(&mut data.effects)
                     };
                     notify.send_replace(());

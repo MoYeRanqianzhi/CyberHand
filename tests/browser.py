@@ -6034,6 +6034,56 @@ def check_channel_assertions(peer):
     assert receipt["invalid"] and receipt["aborted"]==["AbortError", True],receipt
 
 
+def check_forwarding(cli, catalog, origin, local):
+    """The reserved hostname only reaches this test site via the connecting client."""
+    import uuid
+    from urllib.parse import urlencode, urlsplit
+
+    browser = local["browser"]
+    engine = browser["browserName"]
+    source = Path(os.environ["CH_TEST_PLAYWRIGHT_CORE"]) / "cli.js"
+    port = urlsplit(origin).port
+    rule = f"local.playwright:{port}"
+    url = f"http://{rule}/first"
+    # The per-connection server can assign a different client to each
+    # browser. Test mode lets it use our explicit, disposable executable.
+    with subprocess.Popen(["node", source, "run-server", "--host", "127.0.0.1",
+                           "--port", "0", "--path", "/" + uuid.uuid4().hex],
+                          env=dict(os.environ, PWTEST_UNDER_TEST="1"),
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as peer:
+        try:
+            message = peer.stdout.readline().strip()
+            assert message.startswith("Listening on ws://127.0.0.1:"), message
+            endpoint = message.split()[-1] + "?" + urlencode({
+                "launch-options": json.dumps(dict(browser["launchOptions"], headless=True))
+            })
+            remote = {"browserName":engine, "wsEndpoint":endpoint, "exposeNetwork":rule}
+            catalog.write_text(json.dumps({"presets":{"local":local, "forward":remote}}))
+            rejected = cli('await ' + engine + '.connect({preset:"forward",exposeNetwork:"*"})',
+                           entry="run", fail=True)
+            assert "exposeNetwork" in json.dumps(rejected), rejected
+            data = cli("""
+                const b = await ENGINE.connect({preset:"forward"})
+                const page = await b.newPage()
+                await page.goto(args.url, {timeout:10000})
+                const title = await page.title()
+                await b.close()
+                return title
+            """.replace("ENGINE", engine), "--args=" + json.dumps({"url":url}), entry="run")
+            assert data["result"] == "Local only", data
+            cli("-s", "forward", "connect", endpoint, "--browser=" + engine,
+                "--expose-network=" + rule)
+            try:
+                cli("-s", "forward", "tab-new", url, "--isolated-context=private")
+                assert cli("-s", "forward", "title")["result"] == "Local only"
+            finally:
+                cli("-s", "forward", "detach")
+        finally:
+            peer.stdin.close()
+            assert peer.wait(timeout=25) == 0
+    print(engine, "client-side service forwarding and host permissions passed.")
+
+
 def check_clients(cli,root,origin,config):
     """Connect through the same service as local sessions, without a driver."""
     engine=config["browser"]["browserName"]
@@ -6161,6 +6211,10 @@ def check_clients(cli,root,origin,config):
                 assert endpoint.startswith("ws://127.0.0.1:")
                 remote["browser"]["wsEndpoint"]=endpoint
                 catalog.write_text(json.dumps({"presets":{"local":local,"remote":remote}}))
+                # launchServer already owns its browser. Do not silently
+                # continue when the requested client network is absent.
+                denied = peer("connect", "--preset=remote", "--expose-network=local.playwright:3000", fail=True)
+                assert "does not support exposeNetwork" in json.dumps(denied), denied
                 peer("connect","--preset=remote")
                 peer("context-new","same")
                 remote_page=peer("tab-new",origin+"/first","--isolated-context=same")
@@ -6193,6 +6247,7 @@ def check_clients(cli,root,origin,config):
             finally:
                 source.stdin.close()
                 assert source.wait(timeout=25)==0
+        check_forwarding(cli, catalog, origin, local)
         print("Official Playwright server and isolated CyberHand scripts passed.")
 
 

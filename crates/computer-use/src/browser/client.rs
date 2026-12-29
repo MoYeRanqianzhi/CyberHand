@@ -10,6 +10,7 @@ mod commands;
 mod debugger;
 mod expect;
 pub use expect::PlaywrightAssertion;
+mod forward;
 mod input;
 mod network;
 mod operations;
@@ -50,6 +51,11 @@ const DEFAULT: Duration = Duration::from_secs(30);
 pub struct ConnectOptions {
     pub browser: Engine,
     pub headers: BTreeMap<String, String>,
+    /// Test services this trusted server may reach through the client.
+    /// A comma-separated list of host patterns with optional ports,
+    /// e.g. `<loopback>:3000,*.test.example:443`. Off by default.
+    /// Requires a supporting endpoint on a loopback IP or verified WSS.
+    pub expose_network: Option<String>,
     pub timeout: Duration,
     pub slow_mo: Duration,
     /// Permit this specific server to receive inline TLS identities,
@@ -62,6 +68,7 @@ impl Default for ConnectOptions {
         Self {
             browser: Engine::Chromium,
             headers: BTreeMap::new(),
+            expose_network: None,
             timeout: DEFAULT,
             slow_mo: Duration::ZERO,
             allow_client_certificates: false,
@@ -104,6 +111,12 @@ impl Browser {
         options: ConnectOptions,
     ) -> Result<PlaywrightBrowser> {
         let opening = async {
+            let rules = options
+                .expose_network
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(forward::Rules::parse)
+                .transpose()?;
             let rpc = Rpc::open(endpoint, &options).await?;
             let result = rpc
                 .call(
@@ -147,6 +160,11 @@ impl Browser {
                         contexts,
                     ))
                 })?;
+            // No connection to a client-side service before both the
+            // server identity and its forwarding capability are known.
+            if let Some(rules) = rules {
+                rpc.enable_network(&playwright, rules).await?;
+            }
             let selected = rpc.state(|s| {
                 s.tabs(&root)
                     .into_iter()

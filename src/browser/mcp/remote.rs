@@ -152,7 +152,10 @@ impl Destination {
                     .context("expected a Playwright address or connection options")?;
                 for key in object.keys() {
                     ensure!(
-                        matches!(key.as_str(), "endpoint" | "timeout" | "headers" | "slowMo"),
+                        matches!(
+                            key.as_str(),
+                            "endpoint" | "timeout" | "headers" | "slowMo" | "exposeNetwork"
+                        ),
                         "unsupported remoteEndpoint option {key}"
                     );
                 }
@@ -170,28 +173,31 @@ impl Destination {
                 let (name, value) = header.split_once(':').unwrap_or((header, ""));
                 insert(&mut fields, name.trim(), value.trim())?;
             }
+            let network = setting::<String>(&remote, "/exposeNetwork")?.filter(|s| !s.is_empty());
             let certificates = self.endpoint.is_none()
                 && setting::<bool>(file, "/browser/allowClientCertificates")?.unwrap_or(false);
             // Resolve a title once, before accepting client traffic.
             // A local registry entry may never inherit the credentials
             // granted to an explicitly configured server address.
-            let endpoint =
-                if endpoint.contains("://") || std::path::Path::new(&endpoint).is_absolute() {
-                    endpoint
-                } else {
-                    ensure!(
-                        fields.is_empty() && !certificates,
-                        "named connections do not accept headers or certificate grants"
-                    );
-                    let (endpoint, engine) = crate::browser::server::registry::find(&endpoint)?;
-                    overrides["browserName"] = json!(engine);
-                    endpoint
-                };
-            let connection = Connection::configured(
-                &json!({"wsEndpoint":endpoint,"wsHeaders":fields,
-                "allowClientCertificates":certificates}),
-                true,
-            )?;
+            let endpoint = if endpoint.contains("://")
+                || std::path::Path::new(&endpoint).is_absolute()
+            {
+                endpoint
+            } else {
+                ensure!(
+                    fields.is_empty() && !certificates && network.is_none(),
+                    "named connections do not accept headers or certificate grants or exposeNetwork"
+                );
+                let (endpoint, engine) = crate::browser::server::registry::find(&endpoint)?;
+                overrides["browserName"] = json!(engine);
+                endpoint
+            };
+            let mut settings = json!({"wsEndpoint":endpoint,"wsHeaders":fields,
+                "allowClientCertificates":certificates});
+            if let Some(pattern) = network {
+                settings["exposeNetwork"] = json!(pattern);
+            }
+            let connection = Connection::configured(&settings, true)?;
             return Ok(Some(Remote {
                 mode: Transport::Playwright { isolated },
                 connection,
