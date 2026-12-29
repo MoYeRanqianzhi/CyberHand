@@ -67,9 +67,32 @@ impl Run<'_> {
     }
 }
 
-struct Active {
+// A fixture with its own timeout suspends the surrounding test or hook.
+// Keep wall time for reports, but charge only time in the active slot.
+// Splitting those clocks also keeps a debug pause out of every timeout.
+struct TimeSlot {
+    entered: Instant,
     start: Instant,
     timeout: u64,
+    label: Option<String>,
+}
+
+impl TimeSlot {
+    fn new(timeout: u64, label: Option<String>) -> Self {
+        let start = Instant::now();
+        Self {
+            entered: start,
+            start,
+            timeout,
+            label,
+        }
+    }
+}
+
+struct Active {
+    start: Instant,
+    timer: TimeSlot,
+    suspended: Vec<TimeSlot>,
     steps: Vec<Instant>,
     paths: Paths,
     review: bool,
@@ -137,7 +160,8 @@ impl Worker<'_> {
         }
         self.current = Some(Active {
             start: Instant::now(),
-            timeout: case.timeout,
+            timer: TimeSlot::new(case.timeout, None),
+            suspended: Vec::new(),
             steps: vec![],
             paths,
             review: false,
@@ -279,7 +303,22 @@ impl Worker<'_> {
                     p["source"].as_str().context("missing callback")?
                 )?));
             }
-            "timeout" => current.timeout = number(&p, "timeout", 0)?,
+            "timeout" => current.timer.timeout = number(&p, "timeout", 0)?,
+            "slot" => {
+                let label = p["label"].as_str().context("missing timer label")?;
+                let timer = TimeSlot::new(number(&p, "timeout", 0)?, Some(label.to_owned()));
+                current
+                    .suspended
+                    .push(std::mem::replace(&mut current.timer, timer));
+            }
+            "slotEnd" => {
+                let mut outer = current.suspended.pop().context("no suspended timer")?;
+                let now = Instant::now();
+                outer.start += now - current.timer.entered;
+                let elapsed = now - current.timer.start;
+                current.timer = outer;
+                return Ok(json!(elapsed.as_millis()));
+            }
             "step" | "stepEnd" => {
                 let ms = number(&p, "timeout", 0)?;
                 if ms != 0 {
@@ -453,7 +492,7 @@ impl Worker<'_> {
                 if self.run.options.debug.is_some() {
                     return None;
                 }
-                deadline(case.start, case.timeout)
+                deadline(case.timer.start, case.timer.timeout)
                     .into_iter()
                     .chain(case.steps.iter().copied())
                     .min()
@@ -510,10 +549,7 @@ impl Worker<'_> {
                                     .await?;
                                 if let (Some(start), Some(case)) = (pause, &mut self.current) {
                                     let delay = start.elapsed();
-                                    if case.timeout != 0 {
-                                        case.timeout =
-                                            case.timeout.saturating_add(delay.as_millis() as u64);
-                                    }
+                                    case.timer.start += delay;
                                     for end in &mut case.steps {
                                         *end += delay;
                                     }
@@ -549,7 +585,9 @@ impl Worker<'_> {
                             };
                             // This pause is between the test body and its
                             // cleanup. Charge neither phase for inspection.
-                            current.start += start.elapsed();
+                            let paused = start.elapsed();
+                            current.start += paused;
+                            current.timer.start += paused;
                             result
                         } else {
                             if call.args["event"] == "end" {
@@ -590,10 +628,17 @@ impl Worker<'_> {
         if let Err(error) = result.and(closed) {
             // A deadline also interrupts a browser call or a non-yielding
             // script. A new interpreter handles any remaining tests.
-            let message = format!("{error:#}");
+            let mut message = format!("{error:#}");
             let status = if self.run.stopped() {
                 "interrupted"
             } else if message == "test or step timed out" {
+                if let Some(case) = &self.current
+                    && let Some(label) = &case.timer.label
+                    && let Some(end) = deadline(case.timer.start, case.timer.timeout)
+                    && case.steps.iter().all(|step| end <= *step)
+                {
+                    message = format!("{label} timed out after {} ms", case.timer.timeout);
+                }
                 "timedOut"
             } else {
                 "failed"

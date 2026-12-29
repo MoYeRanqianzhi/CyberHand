@@ -234,9 +234,33 @@ impl Report<'_> {
             "<details class=steps><summary>Steps ({})</summary><ol>",
             steps.len()
         )?;
+        // A boxed fixture folds its setup work into a single summary.
+        // The flat report still retains nested steps and failures, so
+        // opening the group reveals every individual action.
+        let mut folded = Vec::new();
         for step in steps {
-            let title = label(&step["title"]);
-            let depth = items(&step["titlePath"]).len().saturating_sub(1).min(24);
+            let mut title = label(&step["title"]);
+            if let Some(subtitle) = step["subtitle"].as_str() {
+                title.push_str(" · ");
+                title.push_str(&clean(subtitle));
+            }
+            let depth = items(&step["titlePath"]).len().saturating_sub(1);
+            while folded.last().is_some_and(|parent| *parent >= depth) {
+                self.text.push_str("</ol></details></li>");
+                folded.pop();
+            }
+            if step["group"] == "configuration" {
+                let open = if step["status"] == "failed" {
+                    " open"
+                } else {
+                    ""
+                };
+                write!(
+                    self.text,
+                    "<li><details{open}><summary>{title}</summary><ol>"
+                )?;
+                folded.push(depth);
+            }
             let time = seconds(step["duration"].as_u64().unwrap_or_default());
             let status = match step["status"].as_str() {
                 Some("failed") => "failed",
@@ -246,7 +270,7 @@ impl Report<'_> {
             write!(
                 self.text,
                 "<li><div class=step><span class=\"{status}\">{status}</span><span>{}{title}</span><small>{time}</small></div>",
-                "› ".repeat(depth)
+                "› ".repeat(depth.min(24))
             )?;
             let loc = &step["location"];
             if let Some(file) = loc["file"].as_str() {
@@ -269,6 +293,9 @@ impl Report<'_> {
                 self.error(&step["error"])?;
             }
             self.text.push_str("</li>");
+        }
+        for _ in folded {
+            self.text.push_str("</ol></details></li>");
         }
         self.text.push_str("</ol></details>");
         Ok(())

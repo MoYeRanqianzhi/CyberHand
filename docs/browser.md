@@ -990,6 +990,8 @@ export default defineConfig({
 
 首个参数解构声明所需的夹具。只用 `request` 的测试无需安装浏览器。浏览器由 Worker 共享，`context`、`page` 和独立的 `request` 随用例释放。用 `test.extend()` 定义夹具，`await use(value)` 前面准备资源，后面释放资源。依赖按逆序释放。可在 `beforeAll` 和 `afterAll` 中使用 Worker 夹具。项目可以用 `dependencies` 指定前置项目，用 `teardown` 指定清理项目。
 
+自定义夹具可写为 `[async ({}, use) => { await use(value) }, {title: "准备订单", timeout: 10000}]`。准备和清理合用这 10 秒，用例使用夹具的时间单独计算。Worker 夹具默认使用项目时限。单独为每个 `beforeAll` 和 `afterAll` 计时，`afterEach` 与普通夹具清理共享新的清理时限。报告显示钩子名、夹具名和准备或清理阶段。设置 `box: true` 在 HTML 报告里折叠夹具，`box: "self"` 只显示里面的步骤。
+
 用 `mount` 测试组件时，把 `use.baseURL` 指向自己的组件展示页。该页面提供 `window.mount({story, props})`，把组件渲染到 `#root` 下，也可提供 `window.unmount()`。每次调用夹具都会重新导航到展示页。返回的定位器支持 `update(props)`，它在原页面再次渲染同一组件，状态能否保留取决于展示页。传入的回调会在测试解释器内执行，只使用可信的展示页。
 
 ```ts

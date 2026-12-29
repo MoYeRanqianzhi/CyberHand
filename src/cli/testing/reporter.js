@@ -106,7 +106,7 @@ async function __chReport(Reporter){
         if(enter){
             const parent=stack.at(-1)
             const entry={title:row.title,subtitle:row.subtitle,location:row.location,category:row.category??"test.step",
-                params:row.params,get parent(){return parent},steps:[],duration:-1,annotations:[],attachments:[],
+                params:row.params,group:row.group,get parent(){return parent},steps:[],duration:-1,annotations:[],attachments:[],
                 startTime:new Date(row.startTime??result.startTime.getTime()),
                 titlePath:()=>[...(parent?.titlePath()??[]),row.title]}
             ;(parent??result).steps.push(entry)

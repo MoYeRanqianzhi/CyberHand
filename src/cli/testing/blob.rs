@@ -190,7 +190,7 @@ impl Log {
             }
             let mut begin = json!({"id":i.to_string(),"title":step["title"],"category":step["category"].as_str().unwrap_or("test.step"),
                 "startTime":step.get("startTime").unwrap_or(start)});
-            for field in ["params", "subtitle"] {
+            for field in ["params", "subtitle", "group"] {
                 if let Some(value) = step.get(field) {
                     begin[field] = value.clone();
                 }

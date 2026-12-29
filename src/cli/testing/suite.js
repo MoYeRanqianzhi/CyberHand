@@ -146,11 +146,33 @@ function __chSuite(api,browserDefaults) {
         }
         return rows
     }
-    async function step(title,fn,options={}){
+    // Hooks can acquire fixtures with independent clocks, and a worker
+    // fixture can be released by a later test. Always use the active test
+    // for the report and preserve the caller's original time allowance.
+    const locations=new Map()
+    async function timed(budget,label,fn){
+        if(budget.timeout===undefined)return fn()
+        const info=here(),prior=info.timeout
+        signal({event:"slot",label,timeout:budget.timeout})
+        info.timeout=budget.timeout
+        try{return await fn()}
+        finally{
+            const elapsed=signal({event:"slotEnd"})
+            budget.timeout=info.timeout?Math.max(1,info.timeout-elapsed):0
+            info.timeout=prior
+        }
+    }
+    function phase(title,category,location,boxed,budget,part,fn){
+        const details={category}
+        if(boxed===true)details.group="configuration"
+        const label=part?title+" "+part:title
+        return timed(budget,label,()=>boxed==="self"?fn():step(title,fn,{location,subtitle:part},details))
+    }
+    async function step(title,fn,options={},details){
         const info=here()
         const prefix=stepPath
         const path=[...prefix,title]
-        const row={title,titlePath:path,location:options.location??__chCallLocation(),annotations:[],attachments:[]}
+        const row={title,titlePath:path,location:options.location??__chCallLocation(),annotations:[],attachments:[],...details}
         // Capture the metadata now so later edits to a parameter object
         // do not change the step between live reporting and blob replay.
         if(options.subtitle!==undefined)row.subtitle=String(options.subtitle)
@@ -193,7 +215,10 @@ function __chSuite(api,browserDefaults) {
     function create(definitions){
         const test=(...args)=>addCase(definitions,null,...args)
         test._definitions=definitions
-        test.extend=fixtures=>create([...definitions,fixtures])
+        test.extend=fixtures=>{
+            locations.set(fixtures,__chCallLocation())
+            return create([...definitions,fixtures])
+        }
         test.only=(...args)=>addCase(definitions,"only",...args)
         for(const name of ["skip","fixme","fail","slow"]){
             test[name]=(value,...rest)=>{
@@ -210,7 +235,7 @@ function __chSuite(api,browserDefaults) {
             test[hook]=(...args)=>{
                 const fn=args.at(-1)
                 if(typeof fn!=="function")throw new TypeError("Expected a hook function")
-                collecting()[hook].push({fn,title:args.length>1?args[0]:hook,definitions})
+                collecting()[hook].push({fn,title:args.length>1?args[0]:hook,definitions,location:__chCallLocation()})
             }
         }
         test.use=options=>Object.assign(collecting().use,options)
@@ -290,7 +315,7 @@ function __chSuite(api,browserDefaults) {
             for(let i=0;i<cases.length;i+=32)signal({event:"collect",cases:cases.slice(i,i+32).map(metadata)})
             return cases.length
         }
-        const worker=__chFixtures(api,signal,browserDefaults)
+        const worker=__chFixtures(api,signal,browserDefaults,phase,locations)
         const selected=args.ids.map(id=>cases[id])
         for(let index=0;index<selected.length;index++){
             const item=selected[index]
@@ -302,7 +327,10 @@ function __chSuite(api,browserDefaults) {
             const entered=[]
             async function hooks(suite,name,cleanup){
                 for(const hook of suite[name]){
-                    try{await scope.invoke(hook.fn,name.endsWith("All"),hook.definitions)}
+                    const all=name.endsWith("All")
+                    const budget={timeout:all?info.project.timeout:undefined}
+                    try{await phase(hook.title,"hook",hook.location,false,budget,undefined,
+                        ()=>scope.invoke(hook.fn,all,hook.definitions))}
                     catch(e){
                         if(!cleanup)throw e
                         info._record(e)
@@ -355,6 +383,10 @@ function __chSuite(api,browserDefaults) {
                     }else if(info._checkpoint==="seed")throw new Error("The seed test must leave its page fixture open")
                 }catch(e){if(info._checkpoint==="seed")info._record(e)}
             }
+            // Cleanup receives a fresh allowance even when the body
+            // consumed almost all of its own timeout. Zero is unlimited.
+            const allowance=info.timeout && info.project.timeout?Math.max(info.timeout,info.project.timeout):0
+            signal({event:"slot",label:"Test cleanup",timeout:allowance})
             for(const suite of entered.reverse())await hooks(suite,"afterEach",true)
             try{api.expect._finish(true)}catch(e){info._record(e)}
             // Prefer the receiver at the time of a failed assertion.
@@ -376,6 +408,7 @@ function __chSuite(api,browserDefaults) {
             while(stages.length && (unexpected()||!next?.groups.includes(stages.at(-1))))
                 await hooks(stages.pop(),"afterAll",true)
             if(!next||unexpected())await worker.close(info)
+            signal({event:"slotEnd"})
             try{api.expect._finish(true)}catch(e){info._record(e)}
             info._elapsed()
             const {status,expectedStatus,errors,steps,attachments,annotations}=info

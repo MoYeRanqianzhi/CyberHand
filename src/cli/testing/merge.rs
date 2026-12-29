@@ -126,7 +126,7 @@ impl Attempt {
             );
             let mut row = json!({"titlePath":titles,"title":title,"category":step["category"],
                 "startTime":step["startTime"],"location":step["location"],"status":"interrupted"});
-            for field in ["params", "subtitle"] {
+            for field in ["params", "subtitle", "group"] {
                 if let Some(value) = step.get(field) {
                     row[field] = value.clone();
                 }

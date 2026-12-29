@@ -236,7 +236,7 @@ impl State {
                     let id = current.sequence.to_string();
                     current.sequence += 1;
                     let mut step = json!({"id":id,"title":row["title"],"category":row["category"].as_str().unwrap_or("test.step"),"startTime":row["startTime"]});
-                    for field in ["params", "subtitle"] {
+                    for field in ["params", "subtitle", "group"] {
                         if let Some(value) = row.get(field) {
                             step[field] = value.clone()
                         }

@@ -426,7 +426,9 @@ test.describe.skip('disabled',()=>test('not run',()=>{throw Error('must skip')})
     assert attempts[0]["workerIndex"] == attempts[1]["workerIndex"] != attempts[3]["workerIndex"]
     assert {a["parallelIndex"] for a in attempts} == {0, 1}
     for attempt in attempts[::3]:
-        steps = attempt["steps"]
+        assert any(s.get("category")=="fixture" and s.get("subtitle")=="teardown" for s in attempt["steps"])
+        assert any(s.get("category")=="hook" and s["title"]=="beforeEach" for s in attempt["steps"])
+        steps = [s for s in attempt["steps"] if s.get("category","test.step")=="test.step"]
         assert [s["status"] for s in steps] == ["passed", "skipped"]
         assert Path(steps[0]["attachments"][0]["path"]).read_bytes() == bytes([0, 255])
     print("TypeScript, collection, projects, hooks, fixture teardown, attachments and reports passed.")

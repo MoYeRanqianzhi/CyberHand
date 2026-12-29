@@ -1,7 +1,7 @@
 // Fixture descriptors keep their identity across tests. Each invocation
 // has its own test cache and reads only the worker fixtures it needs.
 // A suspended use() holds the fixture's lexical state until teardown.
-function __chFixtures(api,signal,browserDefaults){
+function __chFixtures(api,signal,browserDefaults,phase,locations){
     const workers=new Map(),cleanup=[],params=new Map(),layers=new Map()
     const system={}
     const optionNames=["acceptDownloads","baseURL","bypassCSP","clientCertificates","colorScheme","contrast",
@@ -22,7 +22,11 @@ function __chFixtures(api,signal,browserDefaults){
                 ["scope","auto","option","timeout","title","box"].some(k=>Object.hasOwn(input[1],k))
             const [value,options]=pair?input:[input,{}]
             if(options.scope!==undefined && !["worker","test"].includes(options.scope))throw new Error("Invalid fixture scope for "+name)
-            entries.set(name,{value,options})
+            if(options.timeout!==undefined && (!Number.isInteger(options.timeout)||options.timeout<0||options.timeout>4294967295))
+                throw new TypeError("Invalid fixture timeout for "+name)
+            if(options.title!==undefined && typeof options.title!=="string")throw new TypeError("Invalid fixture title for "+name)
+            if(options.box!==undefined && ![true,false,"self"].includes(options.box))throw new TypeError("Invalid fixture box for "+name)
+            entries.set(name,{value,options,location:locations.get(layer)})
         }
         layers.set(layer,entries)
         return entries
@@ -120,7 +124,12 @@ function __chFixtures(api,signal,browserDefaults){
                 const scope=entry.options.scope
                 if(previous && scope!==undefined && previous.worker!==(scope==="worker"))
                     throw new Error("Cannot change fixture scope for "+name)
-                map.set(name,{name,entry,previous,worker:scope===undefined?(previous?.worker??worker):scope==="worker"})
+                // Preserve the fixture's identity for caching. Plain
+                // overrides inherit the registration's execution settings.
+                // Visibility is local to this declaration, so overriding
+                // a boxed fixture makes the replacement visible by default.
+                const settings={...previous?.settings,box:undefined,...entry.options}
+                map.set(name,{name,entry,previous,settings,worker:scope===undefined?(previous?.worker??worker):scope==="worker"})
             }
             for(const name of [...optionNames,...workerOptions,...Object.keys(defaults),"playwright","browser","context","request","page","mount"]){
                 if(map.has(name))continue
@@ -200,17 +209,26 @@ function __chFixtures(api,signal,browserDefaults){
                         ready(value)
                         return held
                     }
-                    const task=Promise.resolve().then(()=>entry.value(deps,use,worker?workerInfo:info)).then(()=>{
-                        if(!called)fail(new Error(name+" finished without calling use()"))
-                        else if(!finished)issue=new Error(name+" must await use()")
-                    },error=>{if(called)issue=error;else fail(error)})
-                    const value=await setup
-                    dispose.push(async()=>{
+                    // Setup and teardown share a fixture budget. Nothing
+                    // between use() and its release belongs to that budget.
+                    const {timeout,title,box}=record.settings
+                    const budget={timeout:timeout??(worker?project.timeout:undefined)}
+                    const label="Fixture "+JSON.stringify(title||name)
+                    const run=(part,fn)=>phase(label,"fixture",entry.location,box,budget,part,fn)
+                    let task
+                    const value=await run("setup",()=>{
+                        task=Promise.resolve().then(()=>entry.value(deps,use,worker?workerInfo:info)).then(()=>{
+                            if(!called)fail(new Error(name+" finished without calling use()"))
+                            else if(!finished)issue=new Error(name+" must await use()")
+                        },error=>{if(called)issue=error;else fail(error)})
+                        return setup
+                    })
+                    dispose.push(()=>run("teardown",async()=>{
                         finished=true
                         release()
                         await task
                         if(issue!==undefined)throw issue
-                    })
+                    }))
                     return value
                 }
                 if(name==="playwright")return api
@@ -337,7 +355,7 @@ function __chFixtures(api,signal,browserDefaults){
                         testIdAttribute:await get("testIdAttribute")
                     })
                 }
-                for(const record of primary.values())if(record.entry.options.auto && (!workerOnly||record.worker))
+                for(const record of primary.values())if(record.settings.auto && (!workerOnly||record.worker))
                     await build(record,primary,workerOnly,[])
             },
             async invoke(fn,workerOnly=false,definitions=item.definitions){
