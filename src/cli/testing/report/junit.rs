@@ -1,7 +1,7 @@
 //! JUnit keeps one testcase per logical test. The optional Surefire
 //! retry elements carry their own duration and streams, so retry output
 //! is never attributed to the attempt counted by the test runner.
-use super::{Options, escape, stream, strip_ansi, timestamp};
+use super::{Options, diagnostics, escape, stream, strip_ansi, timestamp};
 use anyhow::Result;
 use serde_json::Value;
 use std::{fmt::Write, path::Path, sync::LazyLock};
@@ -84,32 +84,6 @@ impl Problem {
             escape(&strip_ansi(details))
         )
     }
-}
-
-fn diagnostics(error: &Value) -> String {
-    let mut content = String::new();
-    let mut row = Some(error);
-    while let Some(issue) = row {
-        let message = issue["message"]
-            .as_str()
-            .or_else(|| issue["value"].as_str())
-            .unwrap_or_default();
-        let stack = issue["stack"].as_str().unwrap_or_default();
-        if !message.is_empty() && !stack.contains(message) {
-            content.push_str(message);
-            content.push('\n');
-        }
-        content.push_str(stack);
-        if let Some(snippet) = issue["snippet"].as_str() {
-            content.push('\n');
-            content.push_str(snippet);
-        }
-        row = issue.get("cause");
-        if row.is_some() {
-            content.push_str("\nCaused by: ");
-        }
-    }
-    content
 }
 
 struct Writer<'a> {

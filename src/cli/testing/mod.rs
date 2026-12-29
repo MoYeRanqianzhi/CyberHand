@@ -288,11 +288,32 @@ impl Args {
         if self.list {
             let cases = plan
                 .iter()
-                .flat_map(|group| group.cases.iter().map(|case| group.describe(case)))
+                .flat_map(|group| {
+                    group.cases.iter().map(|case| {
+                        let mut item = group.describe(case);
+                        // A declaration has no attempts. Report it as unexecuted
+                        // without manufacturing a result, a duration or a worker.
+                        item["outcome"] = json!("skipped");
+                        item["results"] = json!([]);
+                        item
+                    })
+                })
                 .collect::<Vec<_>>();
-            *out = json!({"status":"ok","total":count,"tests":cases,"seed":options.seed,"result":"passed",
-                "startTime":report::start_time(start.elapsed()),"duration":start.elapsed().as_millis()});
+            let elapsed = start.elapsed();
+            *out = report::summary(
+                &options,
+                cases,
+                vec![],
+                false,
+                elapsed,
+                report::start_time(elapsed),
+            );
+            out["listed"] = json!(true);
             reporters.end(out).await?;
+            let base = options
+                .output
+                .join(uuid::Uuid::new_v4().simple().to_string());
+            report::write_reports(&options, &base, out)?;
             return reporters.exit(&options.root, out).await;
         }
         // Dropping the invocation releases owned jobs even while a

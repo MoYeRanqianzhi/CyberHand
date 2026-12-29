@@ -390,7 +390,7 @@ impl Reporters {
 // Prefix every line so output originating in a test cannot inject a
 // workflow command. Strip terminal controls while retaining Unicode.
 pub(super) fn print_log(label: &str, text: &str) {
-    for line in text.lines() {
+    for line in report::strip_ansi(text).lines() {
         let line = line
             .chars()
             .filter(|c| !c.is_control() || *c == '\t')

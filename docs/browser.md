@@ -903,6 +903,8 @@ ch browser --controller review -s "$session" resume
 
 `attach` 返回测试浏览器的当前信息。后续命令直接使用同一短期名称，可用 `--tab` 指定暂停的标签，用 `--pause-id` 和 `--browser-id` 核对目标。调试通道随用例结束撤销，无法用它发布、关闭或替换工作进程的浏览器。中途关闭暂停的标签会使该次操作报告错误。
 
+用 `ch test --list --reporter=json` 导出本次筛选后的清单，不启动测试。清单中的用例没有执行记录，报告按跳过计数，忽略 `onlyFailures`。终端报告写到标准错误，标准输出保留 JSON 回执。`list` 支持 `printSteps` 和 `printFailuresInline`，`failures` 列出失败尝试及后续恢复，`dot` 用 `×` 标出后续有重试的失败尝试，用 `±` 标出重试通过。`list`、`line`、`failures`、`dot` 和 `github` 可用 `omitTags` 省略额外标签。GitHub 批注优先使用错误的源码位置。
+
 报告器可在配置中使用 `reporter: [["html", {outputFolder: "site", title: "Checkout"}], ["json", {outputFile: "data/run.json"}], ["junit", {outputFile: "data/run.xml", includeProjectInTestName: true}]]`。输出路径相对于配置根目录，目标文件须为新文件。JSON 同时提供 `tests`、按项目和用例组织的 `suites` 以及 `stats`。`suites` 中的失败尝试有源码映射时会给出 `errorLocation`，分片运行的 `shardIndex` 从 1 开始，合并 blob 报告时保留。选择 `github` 时向标准错误写入带文件和行号的工作流批注。
 
 JSON、HTML、JUnit 的 `onlyFailures: true` 仅保留失败、重试后通过或有中断记录的用例。每份报告独立统计，不改变退出状态或其他报告。可用 `PLAYWRIGHT_JSON_ONLY_FAILURES`、`PLAYWRIGHT_HTML_ONLY_FAILURES`、`PLAYWRIGHT_JUNIT_ONLY_FAILURES` 覆盖。报告器的 `PLAYWRIGHT_<格式>_OUTPUT_DIR` 以及 JSON、JUnit、blob 的 `_OUTPUT_FILE`、`_OUTPUT_NAME` 遵守同一工作区限制。环境中的目录和文件路径从启动目录解析。

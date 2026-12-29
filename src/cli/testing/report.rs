@@ -396,7 +396,37 @@ pub(super) fn escape(text: &str) -> String {
 pub(super) mod html;
 mod junit;
 
-fn strip_ansi(text: &str) -> std::borrow::Cow<'_, str> {
+fn diagnostics(issue: &Value) -> String {
+    let mut text = String::new();
+    let mut error = Some(issue);
+    while let Some(e) = error {
+        if let Some(message) = e["message"]
+            .as_str()
+            .or_else(|| e["value"].as_str())
+            .or_else(|| e.as_str())
+        {
+            text.push_str(message);
+        } else {
+            text.push_str(&e.to_string());
+        }
+        for field in ["snippet", "stack", "errorContext"] {
+            if let Some(value) = e[field]
+                .as_str()
+                .filter(|v| !v.is_empty() && !text.contains(*v))
+            {
+                text.push('\n');
+                text.push_str(value);
+            }
+        }
+        error = e.get("cause");
+        if error.is_some() {
+            text.push_str("\nCaused by: ");
+        }
+    }
+    strip_ansi(&text).into_owned()
+}
+
+pub(super) fn strip_ansi(text: &str) -> std::borrow::Cow<'_, str> {
     // Strip complete terminal sequences before removing individual XML
     // control characters. Otherwise colour codes remain visible as [31m.
     static ANSI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -592,7 +622,12 @@ fn json_report(options: &Options, out: &Value) -> Result<Vec<u8>> {
             let expected = attempts
                 .last()
                 .and_then(|r| r["expectedStatus"].as_str())
-                .unwrap_or("passed");
+                .or_else(|| test["expectedStatus"].as_str())
+                .unwrap_or(if test["skip"].is_null() {
+                    "passed"
+                } else {
+                    "skipped"
+                });
             spec["tests"].as_array_mut().unwrap().push(json!({"timeout":test["timeout"],"annotations":test["annotations"],
                 "expectedStatus":expected,"projectName":test["project"],"projectId":test["project"],"status":test["outcome"],"results":attempts}));
             break;
@@ -602,56 +637,10 @@ fn json_report(options: &Options, out: &Value) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec_pretty(&data)?)
 }
 
-fn github(out: &Value) {
-    // A newline or a percent escape in an error must not be interpreted
-    // by the runner as a second workflow command.
-    let escape = |v: &str| {
-        v.replace('%', "%25")
-            .replace('\r', "%0D")
-            .replace('\n', "%0A")
-    };
-    for error in out["errors"].as_array().unwrap() {
-        eprintln!("::error::{}", escape(&error.to_string()));
-    }
-    for test in out["tests"].as_array().unwrap() {
-        let level = match test["outcome"].as_str() {
-            Some("unexpected") => "error",
-            Some("flaky") => "warning",
-            _ => continue,
-        };
-        let file = escape(test["file"].as_str().unwrap_or_default())
-            .replace(':', "%3A")
-            .replace(',', "%2C");
-        let message = test["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .rev()
-            .find_map(|row| row["errors"][0]["message"].as_str())
-            .unwrap_or("unexpected test result");
-        eprintln!(
-            "::{level} file={file},line={},col={}::{}",
-            test["line"].as_u64().unwrap_or(1),
-            test["column"].as_u64().unwrap_or(1),
-            escape(message)
-        );
-    }
-}
+pub(super) mod terminal;
 
 pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> Result<()> {
-    if !options.quiet
-        && options
-            .reporters
-            .iter()
-            .any(|r| matches!(r.name.as_str(), "line" | "list" | "dot" | "failures"))
-    {
-        for item in out["slowTestFiles"].as_array().into_iter().flatten() {
-            eprintln!(
-                "Slow test file [{}] {} ({} ms)",
-                item["project"], item["file"], item["duration"]
-            );
-        }
-    }
+    terminal::finish(options, out);
     for (index, reporter) in options.reporters.iter().enumerate() {
         let name = reporter.name.as_str();
         let settings = &reporter.settings;
@@ -682,7 +671,7 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
             "junit" => "junit.xml",
             "json" => "report.json",
             "github" => {
-                github(out);
+                terminal::github(options, reporter, out);
                 continue;
             }
             _ => continue,
@@ -706,7 +695,8 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
             super::blob::write(options, out, &dest)?
         } else {
             let filtered = (matches!(name, "html" | "junit" | "json")
-                && settings["onlyFailures"] == true)
+                && settings["onlyFailures"] == true
+                && out["listed"] != true)
                 .then(|| failures(options, out));
             let data = filtered.as_ref().unwrap_or(out);
             let bytes = match name {

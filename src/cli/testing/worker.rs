@@ -93,7 +93,7 @@ struct Worker<'a> {
     rows: Vec<Value>,
 }
 
-fn unexpected(row: &Value) -> bool {
+pub(super) fn unexpected(row: &Value) -> bool {
     row["status"] != "skipped" && row["status"] != row["expectedStatus"]
 }
 
@@ -332,6 +332,13 @@ impl Worker<'_> {
         let row = &mut self.rows[index];
         if retries.conditional() && unexpected(row) {
             row["retries"] = json!(retries.limit(row));
+        }
+        if super::report::terminal::enabled(self.run.options) {
+            super::report::terminal::attempt(
+                self.run.options,
+                &self.group.describe(&self.cases[index]),
+                row,
+            );
         }
         if let Some(tx) = &self.run.stream {
             let _ = tx
@@ -696,6 +703,13 @@ async fn execute(run: &Run<'_>, group: &Group, slot: usize, job: Job) -> Result<
         if cases[offset].skip().is_some() {
             let row =
                 json!({"status":"skipped","expectedStatus":"skipped","retry":retry,"duration":0});
+            if super::report::terminal::enabled(run.options) {
+                super::report::terminal::attempt(
+                    run.options,
+                    &group.describe(&cases[offset]),
+                    &row,
+                );
+            }
             if let Some(tx) = &run.stream {
                 let _ = tx
                     .send(json!({"event":"finish","id":cases[offset].key,"row":row}))
@@ -779,34 +793,6 @@ async fn execute(run: &Run<'_>, group: &Group, slot: usize, job: Job) -> Result<
         rows: attempts,
         later,
     })
-}
-
-pub(super) fn progress(options: &Options, tests: &[Value]) {
-    if options.quiet {
-        return;
-    }
-    for reporter in &options.reporters {
-        let reporter = reporter.name.as_str();
-        if !matches!(reporter, "dot" | "line" | "list" | "failures") {
-            continue;
-        }
-        for test in tests {
-            let status = test["outcome"].as_str().unwrap();
-            if reporter == "dot" {
-                eprint!(
-                    "{}",
-                    match status {
-                        "expected" => ".",
-                        "flaky" => "±",
-                        "skipped" => "°",
-                        _ => "F",
-                    }
-                );
-            } else if reporter != "failures" || status == "unexpected" {
-                eprintln!("[{}] {} {}", test["project"], status, test["titlePath"]);
-            }
-        }
-    }
 }
 
 pub(super) async fn run(
@@ -928,16 +914,14 @@ pub(super) async fn run(
             continue;
         }
         let output = describe(&groups[index], std::mem::take(&mut history[index]));
-        progress(options, &output);
+        super::report::terminal::dots(options, &output);
         remaining[id] -= 1;
         failed[id] |= output.iter().any(|row| {
             row["outcome"] == "unexpected" || options.fail_flaky && row["outcome"] == "flaky"
         });
         results.insert(index, output);
     }
-    if !options.quiet && options.reporters.iter().any(|v| v.name == "dot") {
-        eprintln!()
-    }
+
     drop(running);
     Ok(Results {
         revisions: run.revisions.into_inner(),

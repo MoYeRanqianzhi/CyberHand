@@ -412,8 +412,10 @@ test.describe.skip('disabled',()=>test('not run',()=>{throw Error('must skip')})
     r = run("fixtures", "--list", "--project=e*", "--grep=@a")
     assert r["total"] == 1 and r["tests"][0]["line"] == 16, r
     assert not (root / "fixtures/test-results").exists()
-    r = run("fixtures", "group.spec.ts:16", "--list")
-    assert r["total"] == 2
+    r = run("fixtures", "group.spec.ts:16", "--list", "--reporter=json")
+    assert r["total"] == 2 and r["listed"]
+    inventory=json.loads(Path(r["reports"]["json"]).read_bytes())
+    assert inventory["skipped"]==2 and all(not case["results"] for case in inventory["tests"])
     r = run("fixtures", "--reporter=html,junit,json")
     assert (r["expected"], r["skipped"]) == (4, 2), r
     html = Path(r["reports"]["html"]).read_text(encoding="utf-8")

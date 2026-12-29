@@ -192,7 +192,10 @@ pub(super) struct Reporter {
 /// still receives only the environment explicitly allowed by its host.
 fn reporter_environment(reporter: &mut Reporter, root: &Path) -> Result<()> {
     let name = reporter.name.as_str();
-    if !matches!(name, "html" | "junit" | "json" | "blob") {
+    if !matches!(
+        name,
+        "html" | "junit" | "json" | "blob" | "list" | "failures" | "dot" | "line" | "github"
+    ) {
         return Ok(());
     }
     let prefix = format!("PLAYWRIGHT_{}_", name.to_ascii_uppercase());
@@ -209,6 +212,14 @@ fn reporter_environment(reporter: &mut Reporter, root: &Path) -> Result<()> {
         flag(settings, key)?;
         Ok(())
     };
+    if matches!(name, "list" | "failures" | "dot" | "line" | "github") {
+        boolean("OMIT_TAGS", "omitTags")?;
+        if name == "list" {
+            boolean("PRINT_STEPS", "printSteps")?;
+            boolean("PRINT_FAILURES_INLINE", "printFailuresInline")?;
+        }
+        return Ok(());
+    }
     if name != "blob" {
         boolean("ONLY_FAILURES", "onlyFailures")?;
     }

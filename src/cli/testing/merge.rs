@@ -601,7 +601,7 @@ impl Args {
             data["result"] = json!("failed");
         }
         let mut reporters = super::reporter::Reporters::new(&mut options).await?;
-        worker::progress(&options, data["tests"].as_array().unwrap());
+        report::terminal::replay(&options, data["tests"].as_array().unwrap());
         reporters.replay(&options, &data).await?;
         reporters.end(&mut data).await?;
         report::write_reports(&options, &base, &mut data)?;
