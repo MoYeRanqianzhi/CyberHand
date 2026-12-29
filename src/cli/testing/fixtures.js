@@ -3,7 +3,7 @@
 // A suspended use() holds the fixture's lexical state until teardown.
 function __chFixtures(api,signal,browserDefaults,phase,locations){
     const workers=new Map(),cleanup=[],params=new Map(),layers=new Map()
-    const system={}
+    const system=Object.create(null)
     const optionNames=["acceptDownloads","baseURL","bypassCSP","clientCertificates","colorScheme","contrast",
         "deviceScaleFactor","extraHTTPHeaders","forcedColors","geolocation","hasTouch","httpCredentials",
         "ignoreHTTPSErrors","isMobile","javaScriptEnabled","locale","locateOnlyVisible","offline","permissions","proxy",
@@ -11,8 +11,9 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
     const workerOptions=["browserName","defaultBrowserType","headless","channel","launchOptions","connectOptions","preset","reuseContext"]
     const requestOptions=["baseURL","extraHTTPHeaders","httpCredentials","ignoreHTTPSErrors","proxy","storageState","userAgent","clientCertificates"]
     function dependencies(fn){
-        if(!params.has(fn))params.set(fn,signal({event:"dependencies",source:String(fn)}))
-        return params.get(fn)
+        const source=String(fn)
+        if(!params.has(source))params.set(source,signal({event:"dependencies",source}))
+        return params.get(source)
     }
     function describe(layer){
         if(layers.has(layer))return layers.get(layer)
@@ -26,7 +27,10 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
                 throw new TypeError("Invalid fixture timeout for "+name)
             if(options.title!==undefined && typeof options.title!=="string")throw new TypeError("Invalid fixture title for "+name)
             if(options.box!==undefined && ![true,false,"self"].includes(options.box))throw new TypeError("Invalid fixture box for "+name)
-            entries.set(name,{value,options,location:locations.get(layer)})
+            if(options.auto!==undefined && ![false,true,"all-hooks-included"].includes(options.auto))
+                throw new TypeError("Invalid auto setting for "+name)
+            if(options.option!==undefined && typeof options.option!=="boolean")throw new TypeError("Invalid option setting for "+name)
+            entries.set(name,{value,options,pair,location:locations.get(layer)})
         }
         layers.set(layer,entries)
         return entries
@@ -38,7 +42,7 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
     }
     function scope(item,info){
         const tests=new Map(),teardown=[]
-        const {config,project,parallelIndex,workerIndex}=info
+        const {config,project,parallelIndex,workerIndex}=info??{project:{use:{}}}
         const workerInfo={config,project,parallelIndex,workerIndex}
         const options={...project.use}
         for(const group of item.groups)for(const [name,entry] of describe(group.use)){
@@ -121,19 +125,23 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
             const map=new Map()
             function add(name,entry,worker){
                 const previous=map.get(name)
-                const scope=entry.options.scope
+                const scope=entry.pair?(entry.options.scope??"test"):entry.options.scope
                 if(previous && scope!==undefined && previous.worker!==(scope==="worker"))
                     throw new Error("Cannot change fixture scope for "+name)
+                if(previous && entry.pair && (entry.options.auto??false)!==(previous.settings.auto??false))
+                    throw new Error("Cannot change automatic fixture mode for "+name)
+                if(previous && entry.options.option!==undefined && entry.options.option!==!!previous.settings.option)
+                    throw new Error("Cannot change fixture option mode for "+name)
                 // Preserve the fixture's identity for caching. Plain
                 // overrides inherit the registration's execution settings.
                 // Visibility is local to this declaration, so overriding
                 // a boxed fixture makes the replacement visible by default.
-                const settings={...previous?.settings,box:undefined,...entry.options}
+                const settings=entry.pair?entry.options:{...previous?.settings,box:undefined,...entry.options}
                 map.set(name,{name,entry,previous,settings,worker:scope===undefined?(previous?.worker??worker):scope==="worker"})
             }
             for(const name of [...optionNames,...workerOptions,...Object.keys(defaults),"playwright","browser","context","request","page","mount"]){
                 if(map.has(name))continue
-                system[name]??={options:{option:true},builtin:true}
+                system[name]??={options:{option:!["browser","context","request","page","mount","playwright"].includes(name)},builtin:true}
                 add(name,system[name],workerOptions.includes(name)||name==="browser"||name==="playwright")
             }
             for(const layer of definitions)
@@ -142,16 +150,51 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
             // undefined in test.use restores the project value.
             for(const [name,record] of map){
                 if(record.entry.builtin)continue
-                if(record.entry.options.option && options[name]!==undefined)
+                if(record.settings.option && options[name]!==undefined)
                     add(name,{value:options[name],options:{}},record.worker)
             }
             for(const g of item.groups)for(const [name,entry] of describe(g.use)){
+                if(g!==item.groups[0] && map.get(name)?.worker)
+                    throw new Error("Set worker fixture "+name+" at the file or project level")
                 if(entry.value!==undefined && (!map.get(name)?.entry.builtin || typeof entry.value==="function"))
                     add(name,entry,false)
             }
             return map
         }
         const primary=registrations(item.definitions)
+        // Discovery uses the same overrides as execution, but never calls
+        // a fixture. Resolve a self-reference against its previous layer
+        // and follow other references through the final registration.
+        if(!info){
+            function validate(map,fn,title,worker){
+                const complete=new Set(),path=[]
+                function visit(record){
+                    if(complete.has(record))return
+                    if(path.includes(record))throw new Error("Fixture cycle: "+[...path,record].map(x=>x.name).join(" -> "))
+                    path.push(record)
+                    if(typeof record.entry.value==="function")check(record.entry.value,record.name,record.worker,record)
+                    path.pop()
+                    complete.add(record)
+                }
+                function check(callback,owner,workerOnly,record){
+                    for(const name of dependencies(callback)){
+                        const dep=record?.name===name?record.previous:map.get(name)
+                        if(!dep)throw new Error("Unknown fixture "+name+" required by "+owner)
+                        if(workerOnly&&!dep.worker)throw new Error("Worker scope "+owner+" cannot depend on test fixture "+name)
+                        visit(dep)
+                    }
+                }
+                for(const record of map.values())visit(record)
+                check(fn,title,worker)
+            }
+            validate(primary,item.fn,item.title,false)
+            for(const group of item.groups){
+                for(const key of ["beforeEach","beforeAll","afterEach","afterAll"])for(const hook of group[key])
+                    validate(hook.definitions===item.definitions?primary:registrations(hook.definitions),hook.fn,hook.title,key.endsWith("All"))
+                for(const m of group.modifiers)if(typeof m.condition==="function")validate(primary,m.condition,m.name,false)
+            }
+            return
+        }
         // Test-scoped defaults also apply to manual newContext calls.
         // Filter the independent HTTP client's settings to avoid passing
         // it page-only options or artifact paths. A new case replaces

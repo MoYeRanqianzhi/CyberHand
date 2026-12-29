@@ -198,6 +198,32 @@ async fn collect(code: &source::Program, config: bool, env: Value) -> Result<Val
                     return Ok(Value::Array(cases));
                 }
                 Event::Call(mut call) => {
+                    if !config
+                        && call.name == "testRunner"
+                        && call.args["event"] == "discoveryError"
+                    {
+                        let location = &call.args["location"];
+                        bail!(
+                            "{}:{}:{}: {}",
+                            location["file"].as_str().unwrap_or("test"),
+                            location["line"].as_u64().unwrap_or(1),
+                            location["column"].as_u64().unwrap_or(1),
+                            call.args["message"]
+                                .as_str()
+                                .unwrap_or("invalid fixture declaration")
+                        );
+                    }
+                    // Parse dependency names from the function text only.
+                    // A listing never invokes a fixture or acquires resources.
+                    if !config && call.name == "testRunner" && call.args["event"] == "dependencies"
+                    {
+                        let source = call.args["source"].as_str().context("missing callback")?;
+                        let parsed = source::dependencies(source)
+                            .map(|names| json!(names))
+                            .map_err(|error| json!({"error":error.to_string()}));
+                        let _ = call.reply.send(parsed);
+                        continue;
+                    }
                     ensure!(
                         !config && call.name == "testRunner" && call.args["event"] == "collect",
                         "test collection and configuration cannot perform external operations"

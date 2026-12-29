@@ -12,8 +12,8 @@ use oxc_ast::{
     AstKind,
     ast::{
         Argument, BindingPattern, Declaration, ExportDefaultDeclarationKind as DefaultExport,
-        Expression, ImportDeclarationSpecifier as Specifier, Statement, VariableDeclarationKind,
-        WithClause,
+        Expression, ImportDeclarationSpecifier as Specifier, ObjectPropertyKind, Statement,
+        VariableDeclarationKind, WithClause,
     },
 };
 use oxc_parser::Parser;
@@ -1060,18 +1060,32 @@ pub(crate) fn page_modules(paths: &[PathBuf]) -> Result<(String, Arc<[Source]>)>
 /// function is evaluated to decide which fixtures to set up.
 pub(super) fn dependencies(source: &str) -> Result<Vec<String>> {
     let arena = Allocator::default();
-    let source = format!("({source}\n)");
-    let parsed = Parser::new(&arena, &source, SourceType::ts()).parse();
-    ensure!(
-        parsed.diagnostics.errors().next().is_none(),
-        "cannot parse fixture callback"
-    );
+    let direct = format!("({source}\n)");
+    let object;
+    let mut parsed = Parser::new(&arena, &direct, SourceType::ts()).parse();
+    // Function.toString() preserves method shorthand. A method only
+    // parses inside an object literal. Never execute its key or body.
+    if parsed.diagnostics.errors().next().is_some() {
+        object = format!("({{{source}\n}})");
+        parsed = Parser::new(&arena, &object, SourceType::ts()).parse();
+        ensure!(
+            parsed.diagnostics.errors().next().is_none(),
+            "cannot parse fixture callback"
+        );
+    }
     let Some(Statement::ExpressionStatement(expr)) = parsed.program.body.first() else {
         bail!("expected a fixture callback")
     };
     let params = match expr.expression.get_inner_expression() {
         Expression::ArrowFunctionExpression(f) => &f.params,
         Expression::FunctionExpression(f) => &f.params,
+        Expression::ObjectExpression(object)
+            if let [ObjectPropertyKind::ObjectProperty(prop)] = object.properties.as_slice()
+                && prop.method
+                && let Expression::FunctionExpression(f) = &prop.value =>
+        {
+            &f.params
+        }
         _ => bail!("expected a fixture function"),
     };
     let Some(param) = params.items.first() else {

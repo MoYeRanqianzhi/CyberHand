@@ -311,11 +311,20 @@ function __chSuite(api,browserDefaults) {
     }
     async function run(){
         active=true
+        const worker=__chFixtures(api,signal,browserDefaults,phase,locations)
         if(args.collect){
+            for(const item of cases){
+                try{worker.scope(item)}
+                catch(error){
+                    // An exception in the library has a generated line
+                    // number. Attribute discovery failures to the test
+                    // declaration in the original module instead.
+                    signal({event:"discoveryError",location:item.location,message:String(error?.message??error)})
+                }
+            }
             for(let i=0;i<cases.length;i+=32)signal({event:"collect",cases:cases.slice(i,i+32).map(metadata)})
             return cases.length
         }
-        const worker=__chFixtures(api,signal,browserDefaults,phase,locations)
         const selected=args.ids.map(id=>cases[id])
         for(let index=0;index<selected.length;index++){
             const item=selected[index]
@@ -457,6 +466,6 @@ function __chSuite(api,browserDefaults) {
     const log=output("stdout"),error=output("stderr")
     const console={log,info:log,debug:log,warn:error,error}
     const test=create([])
-    return {...api,test,console,defineConfig,run,mergeTests:(...tests)=>create(tests.flatMap(t=>t._definitions)),
+    return {...api,test,console,defineConfig,run,mergeTests:(...tests)=>create(Array.from(new Set(tests.flatMap(t=>t._definitions)))),
         mergeExpects:(...checks)=>checks.reduce((base,item)=>base.extend(item._matchers??{}),api.expect)}
 }
