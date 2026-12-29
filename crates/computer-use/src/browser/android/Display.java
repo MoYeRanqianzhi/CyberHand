@@ -7,7 +7,6 @@ import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.UiAutomation;
 import android.graphics.Rect;
 import android.os.Bundle;
-import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.InputDevice;
@@ -253,19 +252,29 @@ public final class Display {
         }
     }
 
-    public static void main(String[] args) throws Exception {
-        HandlerThread callbacks = new HandlerThread("CyberHandDisplay");
-        callbacks.start();
-        try {
-            Display display = new Display(callbacks.getLooper());
+    // app_process omits the application's main looper. The framework's
+    // accessibility client posts to it even when UiAutomation receives a
+    // separate callback looper. Keep the blocking ADB reads off that thread.
+    @SuppressWarnings("deprecation")
+    public static void main(String[] args) {
+        Looper.prepareMainLooper();
+        new Thread(() -> {
             try {
-                display.serve();
-            } finally {
-                display.cancel();
-                UiAutomation.class.getMethod("disconnect").invoke(display.ui);
+                Display display = new Display(Looper.getMainLooper());
+                try {
+                    display.serve();
+                } finally {
+                    display.cancel();
+                    UiAutomation.class.getMethod("disconnect").invoke(display.ui);
+                }
+            } catch (Exception problem) {
+                problem.printStackTrace();
+                System.exit(1);
             }
-        } finally {
-            callbacks.quitSafely();
-        }
+            // The non-quittable main looper belongs solely to this
+            // short-lived process. EOF ends its lifetime with the stream.
+            System.exit(0);
+        }, "CyberHandDisplay").start();
+        Looper.loop();
     }
 }
