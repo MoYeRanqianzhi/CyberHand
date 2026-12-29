@@ -816,7 +816,10 @@ impl Pool {
                     }
                 };
                 browser.set_slow_mo(profile.slow_mo);
-                let initial = async {
+                // Publishing and configuring the first page include
+                // their own protocol state. Avoid reserving both on
+                // the command dispatch stack throughout a launch.
+                let initial = Box::pin(async {
                     if dedicated {
                         ensure!(
                             p.get("url").is_none(),
@@ -835,7 +838,7 @@ impl Pool {
                     if !profile.no_defaults
                         && (profile.electron.is_some() || !browser.selected().is_empty())
                     {
-                        profile.configure(&mut browser, None, true).await?;
+                        Box::pin(profile.configure(&mut browser, None, true)).await?;
                     }
                     if p.get("url").is_some() {
                         profile.resolve_url(&mut p)?;
@@ -846,12 +849,12 @@ impl Pool {
                         .await?;
                     }
                     Ok(None)
-                }
+                })
                 .await;
                 let binding = match initial {
                     Ok(binding) => binding,
                     Err(error) => {
-                        let _ = browser.close().await;
+                        let _ = Box::pin(browser.close()).await;
                         return Err(error);
                     }
                 };

@@ -252,7 +252,7 @@ impl Browser {
         validate(&parsed)?;
         tokio::time::timeout(
             Duration::from_secs(10),
-            Self::handshake(parsed, HeaderMap::new(), owned, policy),
+            Box::pin(Self::handshake(parsed, HeaderMap::new(), owned, policy)),
         )
         .await
         .context("browser connection timed out")?
@@ -270,7 +270,7 @@ impl Browser {
         );
         let mut request = url.as_str().into_client_request()?;
         request.headers_mut().extend(headers);
-        let (socket, _) = tokio_tungstenite::connect_async(request).await?;
+        let (socket, _) = Box::pin(tokio_tungstenite::connect_async(request)).await?;
         let wire = Wire::websocket(socket);
         Self::from_cdp(wire, owned, policy).await
     }

@@ -397,7 +397,10 @@ impl Browser {
     // exact process and private profile acquired for this attempt.
     async fn launch_with_deadline(mut options: Launch, server: bool) -> Result<Self> {
         let ms = options.timeout.unwrap_or(30_000);
-        let startup = async move {
+        // The launch task may include an inspector handshake and a
+        // complete retry. Keep it off small embedding thread stacks,
+        // including when no overall launch timeout is requested.
+        let startup = Box::pin(async move {
             if options.browser.inspector()
                 && let Some(policy) = options.origin_policy.clone()
             {
@@ -408,21 +411,21 @@ impl Browser {
                 && options.profile.is_none()
                 && options.extensions.is_empty()
             {
-                return Self::launch_empty(options).await;
+                return Box::pin(Self::launch_empty(options)).await;
             }
-            Self::launch_default(options).await
-        };
+            Box::pin(Self::launch_default(options)).await
+        });
         if ms == 0 {
             startup.await
         } else {
-            timeout(Duration::from_millis(ms), Box::pin(startup))
+            timeout(Duration::from_millis(ms), startup)
                 .await
                 .with_context(|| format!("browser launch timed out after {ms} ms"))?
         }
     }
 
     async fn launch_empty(options: Launch) -> Result<Self> {
-        let browser = Self::start(&options, false).await?;
+        let browser = Box::pin(Self::start(&options, false)).await?;
         browser.prepare_storage_target().await?;
         browser.wire.state(|s| {
             s.launch_proxy = options.proxy.map(std::sync::Arc::new);
@@ -450,7 +453,7 @@ impl Browser {
     }
 
     async fn launch_ready(options: &Launch) -> Result<Self> {
-        let mut browser = Self::start(options, true).await?;
+        let mut browser = Box::pin(Self::start(options, true)).await?;
         if !browser.inspector() {
             return Ok(browser);
         }
@@ -479,11 +482,10 @@ impl Browser {
                 }
                 Err(_) => {
                     Box::pin(browser.close()).await?;
-                    browser = Self::start(options, true)
+                    browser = Box::pin(Self::start(options, true))
                         .await
                         .context("restarting Firefox before its first document")?;
-                    browser
-                        .new_page(None)
+                    Box::pin(browser.new_page(None))
                         .await
                         .context("initializing Firefox after a silent first window")?;
                     return Ok(browser);
@@ -529,7 +531,12 @@ impl Browser {
         let (process, endpoint) = options.start(startup_page).await?;
         let mut browser = match endpoint {
             launch::Endpoint::WebSocket(url) => {
-                Self::connect_native(&url, true, options.origin_policy.clone()).await?
+                Box::pin(Self::connect_native(
+                    &url,
+                    true,
+                    options.origin_policy.clone(),
+                ))
+                .await?
             }
             launch::Endpoint::Pipe(pipe) => {
                 let wire = Wire::start(inspector::Inspector::new(pipe, options));
