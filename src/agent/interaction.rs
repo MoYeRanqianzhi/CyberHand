@@ -518,7 +518,7 @@ impl Interaction {
         )
     }
 
-    /// Enable the embedded Harness guide, its foreground scripting tool
+    /// Enable the embedded Harness guides, its foreground scripting tool
     /// and the running binary for authorized shell calls. Other embeddings
     /// keep their own tools and discovery scope.
     pub fn with_harness_skill(mut self) -> Self {

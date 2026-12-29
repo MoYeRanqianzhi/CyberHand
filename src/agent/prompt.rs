@@ -115,6 +115,16 @@ pub async fn live_audio(
 }
 
 impl Setup<'_> {
+    // Prompt discovery and read authorization must follow the same tool
+    // registration, including for children and full-duplex conversations.
+    pub(super) fn skill_scope(&self) -> files::SkillScope {
+        files::SkillScope {
+            browser: self.browser,
+            run: self.scripts,
+            workflows: self.scripts && self.config.agent.max_subagents > 0,
+        }
+    }
+
     pub(super) fn instructions(
         &self,
         client: &Client,
@@ -206,9 +216,11 @@ impl Setup<'_> {
             )
             .unwrap();
         }
-        if !skills.is_empty() {
+        let scope = self.skill_scope();
+        let mut listed = skills.iter().filter(|entry| scope.lists(entry)).peekable();
+        if listed.peek().is_some() {
             prompt.push_str("\n\n<skills>\nThe following skills provide specialized instructions and resources for particular tasks. You can read their files when relevant.\n");
-            for (file, name, description) in skills {
+            for (file, name, description) in listed {
                 writeln!(
                     prompt,
                     "\n<skill>\nName: {name}\nDescription: {description}\nLocation: {}\n</skill>",

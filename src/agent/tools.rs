@@ -259,7 +259,7 @@ impl super::prompt::Setup<'_> {
             tool(
                 "read",
                 "Read text, images, audio, video, directories, skills or session logs. Supply path or session, never both. For speech in your own log, use modality audio and the event ID as offset.",
-                json!({"path":{"type":"string","description":if restricted {"Workspace path, listed skill or authorized session log."} else {"Absolute path or path relative to the session workspace."}},
+                json!({"path":{"type":"string","description":if restricted {"Workspace path, listed skill or authorized session log."} else {"Listed skill location, absolute path or path relative to the session workspace."}},
                     "session":{"type":"string","description":"Your session UUID or a direct child's session UUID. Reads the JSONL history, including archived events. Omit path."},
                     "offset":{"type":"integer","minimum":0,"description":"Text byte offset from next_offset, or the speech event ID for session audio."},"modality":{"type":"string","enum":["audio","video"],"description":"Use audio for a session recording or audio-only WebM. WebM defaults to video."}}),
                 &[],
@@ -751,7 +751,9 @@ impl Host {
         let name = call.name.clone();
         let env = self.env.clone();
         let pages = self.pages.clone();
-        let search = self.setup().external_search();
+        let setup = self.setup();
+        let search = setup.external_search();
+        let scope = setup.skill_scope();
         let log = self.log.log_path().to_owned();
         async move {
             let args = args?;
@@ -767,7 +769,7 @@ impl Host {
                     let skills = env.skills.clone();
                     let access = env.config.agent.file_access;
                     tokio::task::spawn_blocking(move || {
-                        files::read(&root, access, &log, &skills, &args)
+                        files::read(&root, access, &log, &skills, scope, &args)
                     })
                     .await?
                 }

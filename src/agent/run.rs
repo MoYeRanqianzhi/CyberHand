@@ -77,13 +77,13 @@ pub(super) fn tool(setup: &Setup<'_>) -> Tool {
         String::new()
     } else {
         format!(
-            " For one child use const {{id}} = await tools.subagent({{action:'start',task}}), optionally await tools.subagent({{action:'send',id,task}}), then await tools.wait({{id}}) or tools.stop({{id}}). Only IDs started here work. For batches use const h = workflow(async w => w.pipeline(args.items, task => w.agent({{task}}), r => r.status === 'done' ? r.message : r.status)); return await h.wait(). w.agent accepts task, optional resume and model. It queues for one of {slots} shared slots and returns a report. Check status before using message or resuming session. Branch on results. Use w.tools for operations that must stop with the group. Outer tools stay independent. w.parallel([fn,fn]) and w.pipeline preserve input order. Await h.wait() or h.stop() on every handle within this run."
+            " For one child use const {{id}} = await tools.subagent({{action:'start',task}}) then await tools.wait({{id}}) or tools.stop({{id}}). For batches use const h = workflow(async w => w.pipeline(args.items, task => w.agent({{task}}))). Collect every handle with await h.wait() or await h.stop() in this run. All children share {slots} slots. Read cyberhand-workflows for scheduling and cancellation."
         )
     };
     Tool {
         name: "run".into(),
         description: format!(
-            "Run JavaScript with top-level await. Call await tools.NAME({{...}}) with the listed tool's arguments. Foreground methods are {}. Omit background and live. Use await browser.open({{url:args.url}}), await page.getByRole('button',{{name:'Save'}}).click(), await expect(page).toHaveTitle('Saved') or browser.session(name) for a separate browser. A workflow's w.browser and w.page own disposable sessions. Return compact JSON after filtering results, e.g. return (await tools.read({{path:args.path}})).text.length. Only the return value and receipt reach you as tool output. Media still goes to the next model turn. Foreground errors reject the promise. Await all calls. Imports use only the embedded Playwright API. No local modules or direct system access.{agents}",
+            "Combine foreground tools in JavaScript with top-level await. Use await tools.NAME({{...}}) with the listed arguments, omitting background and live. Available methods are {}. Browser globals include browser, page and expect. Use built-in modules only. Await all calls and handle rejected promises. Return compact JSON. You receive the selected result and receipt, plus media on the next model turn. Read cyberhand-run for examples and limits.{agents}",
             methods(setup).join(", ")
         ),
         parameters: json!({

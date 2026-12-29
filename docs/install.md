@@ -140,11 +140,11 @@ ch skill install both
 
 | Skill | 用途 | 单独安装 |
 | --- | --- | --- |
-| [`cyberhand-cli`](../.agents/skills/cyberhand-cli/SKILL.md) | 操作桌面、使用常驻服务、委托任务、配置模型 | `ch skill install cli` |
+| [`cyberhand-cli`](../.agents/skills/cyberhand-cli/SKILL.md) | 操作桌面和浏览器、编写脚本、运行测试、接入 MCP、委托任务与配置模型 | `ch skill install cli` |
 | [`cyberhand-harness`](../.agents/skills/cyberhand-harness/SKILL.md) | 控制浮窗、会话、附件、语音和快捷键 | `chh skill install harness` |
 | [`cyberhand-install`](../.agents/skills/cyberhand-install/SKILL.md) | 安装或升级程序，检查 `PATH` 和短命令冲突 | 复制单个 `SKILL.md`，见下方 |
 
-三份 Skill 均以 MIT 许可开源。运行 CyberHand 并不需要安装 Skill；Harness 的主模型可以按需读取 `builtin://cyberhand-harness/SKILL.md`，同名的本地版本优先。详见[搜索、MCP 与 Skill](agent-and-exec.md#搜索mcp-与-skill)。
+这三份公开 Skill 均以 MIT 许可开源。Harness 还会按模型可用的工具列出浏览器、脚本和工作流的内置 Skill，随程序提供，无需安装。`skill install` 只导出 CLI 和 Harness 两份公开使用指南。详见[搜索、MCP 与 Skill](agent-and-exec.md#搜索mcp-与-skill)。
 
 **升级使用指南**　更新程序不会覆盖已安装的 Skill。若提示 `differs from the bundled skill`，旧版本和本地修改都可能是原因。用 `ch skill install both --dir ./new-skills` 导出到新目录，与当前版本比对，备份并保留自定义内容后再更新。旧指南提到的预置模型可能已不在当前程序中，用 `ch models` 查看实际目录。
 

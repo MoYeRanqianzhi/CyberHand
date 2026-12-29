@@ -28,11 +28,14 @@ rust-version.workspace = true
 description = "Computer control and task delegation for agents, built on cyberhand-computer-use"
 repository.workspace = true
 license = "MIT"
-# Match the embedded files in src/install.rs. Cargo include patterns can
-# select ignored files, even in an otherwise clean checkout. Never include
+# Match the guides in src/install.rs and src/agent/files.rs. Cargo patterns
+# can select ignored files even in a clean checkout. Never include
 # an entire skill directory that can hold local notes alongside the guide.
 include = [
     "/src/", "/tests/*.rs", "/README.md", "/LICENSE", "/docs/native-notices.txt",
+    "/.agents/builtin/cyberhand-browser/SKILL.md",
+    "/.agents/builtin/cyberhand-run/SKILL.md",
+    "/.agents/builtin/cyberhand-workflows/SKILL.md",
     "/.agents/skills/cyberhand-cli/LICENSE",
     "/.agents/skills/cyberhand-cli/SKILL.md",
     "/.agents/skills/cyberhand-cli/agents/openai.yaml",

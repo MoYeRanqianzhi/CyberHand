@@ -46,8 +46,50 @@ pub(super) fn user_instructions() -> Result<Option<String>> {
     Ok((!text.trim().is_empty()).then_some(text))
 }
 
-const GUIDE: &str = "builtin://cyberhand-harness/SKILL.md";
-const GUIDE_ROOT: &str = "builtin://cyberhand-harness/";
+// The public app guide is also installable. Tool guides are private to
+// Harness so installing the CLI never advertises a workflow interpreter.
+// All virtual pages come from this manifest, never from a filesystem path.
+type Guide = (&'static str, &'static [(&'static str, &'static str)]);
+macro_rules! tool_guide {
+    ($name:literal) => {
+        (
+            $name,
+            &[(
+                "SKILL.md",
+                include_str!(concat!("../../.agents/builtin/", $name, "/SKILL.md")),
+            )],
+        )
+    };
+}
+
+const GUIDES: &[Guide] = &[
+    crate::install::HARNESS,
+    tool_guide!("cyberhand-browser"),
+    tool_guide!("cyberhand-run"),
+    tool_guide!("cyberhand-workflows"),
+];
+
+/// The request shares a snapshot of configured skills across descendants.
+/// Filter only bundled pages by the tools available to the current speaker.
+/// A configured guide with the same name remains an ordinary local skill.
+#[derive(Clone, Copy)]
+pub(super) struct SkillScope {
+    pub browser: bool,
+    pub run: bool,
+    pub workflows: bool,
+}
+
+impl SkillScope {
+    pub fn lists(self, (file, name, _): &(PathBuf, String, String)) -> bool {
+        file.is_absolute()
+            || match name.as_str() {
+                "cyberhand-browser" => self.browser,
+                "cyberhand-run" => self.run,
+                "cyberhand-workflows" => self.workflows,
+                _ => true,
+            }
+    }
+}
 
 fn metadata(head: &str) -> Option<(&str, &str)> {
     let mut lines = head.lines();
@@ -102,14 +144,19 @@ pub(super) fn discover(roots: &[PathBuf], harness: bool) -> Result<Vec<(PathBuf,
             }
         }
     }
-    let (name, pages) = crate::install::HARNESS;
-    if harness && !entries.iter().any(|(_, n, _)| n == name) {
-        let (_, description) = metadata(pages[0].1).context("invalid embedded Harness guide")?;
-        entries.push((
-            PathBuf::from(GUIDE),
-            name.to_string(),
-            description.to_string(),
-        ));
+    if harness {
+        for &(name, pages) in GUIDES {
+            if entries.iter().any(|(_, n, _)| n == name) {
+                continue;
+            }
+            let (key, description) = metadata(pages[0].1).context("invalid embedded skill")?;
+            ensure!(key == name, "embedded skill name mismatch for {name}");
+            entries.push((
+                PathBuf::from(format!("builtin://{name}/SKILL.md")),
+                name.to_string(),
+                description.to_string(),
+            ));
+        }
     }
     entries.sort_unstable();
     entries.dedup();
@@ -708,6 +755,7 @@ pub(super) fn read(
     access: FileAccess,
     log: &Path,
     skills: &[(PathBuf, String, String)],
+    scope: SkillScope,
     args: &Value,
 ) -> Result<Output> {
     ensure!(
@@ -723,16 +771,23 @@ pub(super) fn read(
     } else {
         string(args, "path")?
     };
-    if let Some(relative) = input.strip_prefix(GUIDE_ROOT) {
+    if let Some(uri) = input.strip_prefix("builtin://") {
         // Only an exact manifest key can name an embedded page. No disk
         // lookup or path normalization can widen this read-only grant.
+        let (name, relative) = uri.split_once('/').context("missing embedded skill page")?;
+        let (_, pages) = GUIDES
+            .iter()
+            .find(|(key, _)| *key == name)
+            .context("unknown embedded skill")?;
+        let guide = format!("builtin://{name}/SKILL.md");
         ensure!(
-            skills.iter().any(|(entry, ..)| entry == Path::new(GUIDE)),
+            skills
+                .iter()
+                .any(|entry| entry.0.as_os_str() == guide.as_str() && scope.lists(entry)),
             "skill not listed"
         );
         ensure!(args.get("modality").is_none(), "skill pages are text");
-        let (_, text) = crate::install::HARNESS
-            .1
+        let (_, text) = pages
             .iter()
             .find(|(key, _)| *key == relative)
             .context("unknown embedded skill page")?;
@@ -961,41 +1016,71 @@ mod tests {
     }
 
     #[test]
-    fn embedded_guide_is_lazy_read_only_and_does_not_grant_local_paths() -> Result<()> {
+    fn embedded_skills_are_lazy_read_only_and_scoped_to_available_tools() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("workspace");
         let log = dir.path().join("log.jsonl");
         let cli = discover(&[], false)?;
         let harness = discover(&[], true)?;
         assert!(cli.is_empty());
-        assert_eq!(harness.len(), 1);
-        assert_eq!(harness[0].1, "cyberhand-harness");
-        let read_guide =
-            |skills: &[_], args: &Value| read(&root, FileAccess::Full, &log, skills, args);
-        let args = json!({"path":GUIDE});
-        assert!(read_guide(&cli, &args).is_err());
-        let entry = read_guide(&harness, &args)?;
-        assert_eq!(entry.data["text"], crate::install::HARNESS.1[0].1);
-        for (key, content) in crate::install::HARNESS.1 {
-            let args = json!({"path":format!("{GUIDE_ROOT}{key}"), "offset": 1});
-            assert_eq!(read_guide(&harness, &args)?.data["text"], &content[1..]);
+        let main = SkillScope {
+            browser: true,
+            run: true,
+            workflows: true,
+        };
+        let read_guide = |skills: &[_], scope, args: &Value| {
+            read(&root, FileAccess::Workspace, &log, skills, scope, args)
+        };
+        for &(name, pages) in GUIDES {
+            for &(key, content) in pages {
+                let path = format!("builtin://{name}/{key}");
+                let args = json!({"path":path, "offset":1});
+                assert!(read_guide(&cli, main, &args).is_err());
+                assert_eq!(
+                    read_guide(&harness, main, &args)?.data["text"],
+                    &content[1..]
+                );
+                assert!(resolve(&root, FileAccess::Full, &[], &path, true).is_err());
+            }
         }
         for page in ["../secret", "references/../SKILL.md", "missing.md", ""] {
-            let args = json!({"path":format!("{GUIDE_ROOT}{page}")});
-            assert!(read_guide(&harness, &args).is_err());
+            let args = json!({"path":format!("builtin://cyberhand-harness/{page}")});
+            assert!(read_guide(&harness, main, &args).is_err());
         }
+        let run = json!({"path":"builtin://cyberhand-run/SKILL.md"});
+        let workflows = json!({"path":"builtin://cyberhand-workflows/SKILL.md"});
+        let browser = json!({"path":"builtin://cyberhand-browser/SKILL.md"});
+        let single = SkillScope {
+            workflows: false,
+            ..main
+        };
+        let child = SkillScope {
+            run: false,
+            ..single
+        };
+        let duplex = SkillScope {
+            browser: false,
+            ..child
+        };
+        assert!(read_guide(&harness, single, &workflows).is_err());
+        read_guide(&harness, single, &run)?;
+        assert!(read_guide(&harness, child, &run).is_err());
+        read_guide(&harness, child, &browser)?;
+        assert!(read_guide(&harness, duplex, &browser).is_err());
         assert!(!root.exists());
-        assert!(resolve(&root, FileAccess::Full, &[], GUIDE, true).is_err());
+        // A local replacement shadows only its own virtual directory.
         let custom = dir.path().join("custom");
         fs::create_dir(&custom)?;
         fs::write(
             custom.join("SKILL.md"),
-            "---\nname: cyberhand-harness\ndescription: Custom guide\n---\n",
+            "---\nname: cyberhand-run\ndescription: Custom guide\n---\n",
         )?;
         let selected = discover(&[custom], true)?;
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].2, "Custom guide");
-        assert!(read_guide(&selected, &args).is_err());
+        assert!(selected.iter().any(|(path, name, desc)| path.is_absolute()
+            && name == "cyberhand-run"
+            && desc == "Custom guide"));
+        assert!(read_guide(&selected, main, &run).is_err());
+        read_guide(&selected, main, &workflows)?;
         Ok(())
     }
 
