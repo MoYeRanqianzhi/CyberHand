@@ -33,6 +33,23 @@ mod server;
 mod session;
 mod transport;
 
+// The tool schemas and CLI accept the same installed application
+// channels. Keep the Edge spelling as a CLI alias, not a second target.
+pub(crate) const CHANNELS: [&str; 12] = [
+    "chromium",
+    "chrome",
+    "msedge",
+    "edge",
+    "chrome-beta",
+    "chrome-dev",
+    "chrome-canary",
+    "msedge-beta",
+    "msedge-dev",
+    "msedge-canary",
+    "webkit",
+    "firefox",
+];
+
 pub(crate) fn workspace(root: Option<std::path::PathBuf>) -> Result<Option<std::path::PathBuf>> {
     let root = root.map(std::fs::canonicalize).transpose()?;
     ensure!(

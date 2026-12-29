@@ -144,6 +144,7 @@ fn insert(root: &mut Value, key: &str, raw: &str) -> Result<()> {
         "isolated"
         | "headless"
         | "allowFileNavigation"
+        | "ignoreDefaultArgs"
         | "chromiumSandbox"
         | "handleSIGHUP"
         | "handleSIGINT"

@@ -1299,7 +1299,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
     function engine(browser) {
         function launchChannel(options){
             const channel=options.channel??browser
-            if(channel!==browser && !(browser==="chromium" && ["chrome","msedge","edge"].includes(channel)))
+            if(channel!==browser && !(browser==="chromium" && /^(?:(?:chrome|msedge)(?:-beta|-dev|-canary)?|edge)$/.test(channel)))
                 throw new Error("Invalid channel for "+browser)
             return channel
         }

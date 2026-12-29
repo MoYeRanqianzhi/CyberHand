@@ -36,6 +36,8 @@ ch browser install --skills
 
 `install` 初始化当前工作目录，`--skills` 另将内置的 `cyberhand-cli` 指南安装到 `.agents/skills`。可用 `--skills=claude` 改用 `.claude/skills`，加 `--global` 时只在用户主目录安装技能。已有的自定义技能不会被覆盖。
 
+Chromium 系列可选已安装的 `chrome`、`chrome-beta`、`chrome-dev`、`chrome-canary`、`msedge`、`msedge-beta`、`msedge-dev` 和 `msedge-canary`。用 `ch browser install-browser --list` 查看当前机器可用的通道。例如 `ch browser open --browser=chrome-beta` 或 `await chromium.launch({channel: "msedge-dev"})`。预览版使用独立的自动资料目录。未安装指定通道时启动会报错。
+
 ## Firefox 与 WebKit
 
 `--browser=firefox` 和 `--browser=webkit` 使用目标浏览器的原生检查器。可指定 `--executable` 绝对路径，也可复用本机已有的 Playwright 浏览器缓存。自动查找按 `PLAYWRIGHT_BROWSERS_PATH` 或系统默认缓存位置选择已安装的最高修订号。普通 Firefox 和 Safari 不提供这里使用的协议。自动查找不会下载浏览器。
@@ -122,6 +124,24 @@ ch browser -s docs close
 - 关闭持久会话后，`ch browser -s work delete-data --dry-run` 检查自动生成的资料是否存在、是否仍占用。去掉 `--dry-run` 才删除。沿用启动时的浏览器和预设参数。脚本创建的命名资料另传 `--profile-key=NAME`。指定过 `--profile` 或 `userDataDir` 的目录由使用者管理。
 - `--config=文件` 直接接收预设的内容，外层无需 `presets`。配置中的相对路径按所在文件的目录解析。命令行参数中的路径按当前工作目录解析。可在 `launchOptions.executablePath` 指定浏览器路径。
 - 登录态、HAR、网络日志和页面内容可能含有凭据。预设中的登录态会提供给能够选用该预设的调用者。请保管好配置目录和导出文件，避免把密钥放在命令行、控制者名称或模型消息中。
+
+在预设的 `launchOptions` 里可用 `args` 添加浏览器开关，`env` 设置子进程环境变量，`ignoreDefaultArgs` 指定要省略的默认开关列表或用 `true` 省略全部可选默认开关。每项作为单独参数传给应用，不经过 shell。资料目录、调试端点、扩展、代理、窗口模式和沙箱由相应专用选项管理。启动总超时 `timeout` 默认 30000 毫秒，设为 0 取消总时限。协议握手和页面初始化仍有各自的时限。
+
+```json
+{
+  "browser": {
+    "launchOptions": {
+      "channel": "chrome-beta",
+      "args": ["--window-size=1280,900", "--mute-audio"],
+      "env": {"LANG": "zh_CN.UTF-8"},
+      "ignoreDefaultArgs": ["--disable-popup-blocking"],
+      "timeout": 45000
+    }
+  }
+}
+```
+
+直接 CLI 也可用 `--args`、`--env`、`--ignore-default-args` 传 JSON，用 `--timeout` 传毫秒数。脚本和工具可选择宿主预设，或在预设没有指定时传入常见的 Chromium 显示、语言和静音开关。其他进程参数、环境变量和默认开关变更需与宿主配置一致。配置值可能出现在操作系统进程信息中，避免写入敏感数据。
 
 可以在预设的 `launchOptions` 下添加引擎设置，或者由主机直接传入 JSON。Firefox 的 `firefoxUserPrefs` 支持布尔值、字符串和有符号 32 位整数。WebKit 的 `webkitSettings` 还支持有限小数，可用的名称取决于浏览器构建。命令行按名称覆盖同一预设中的值。
 

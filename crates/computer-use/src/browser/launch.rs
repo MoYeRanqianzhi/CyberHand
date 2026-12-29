@@ -25,6 +25,18 @@ pub enum Engine {
     Chrome,
     #[serde(alias = "edge")]
     Msedge,
+    #[serde(rename = "chrome-beta")]
+    ChromeBeta,
+    #[serde(rename = "chrome-dev")]
+    ChromeDev,
+    #[serde(rename = "chrome-canary")]
+    ChromeCanary,
+    #[serde(rename = "msedge-beta")]
+    MsedgeBeta,
+    #[serde(rename = "msedge-dev")]
+    MsedgeDev,
+    #[serde(rename = "msedge-canary")]
+    MsedgeCanary,
     /// A Firefox build exposing the Juggler protocol.
     Firefox,
     /// The WebKit MiniBrowser or Windows WebKit inspector shell.
@@ -152,7 +164,7 @@ impl Engine {
         match self {
             Self::Firefox => "firefox",
             Self::WebKit => "webkit",
-            Self::Chrome | Self::Msedge | Self::Chromium => "chromium",
+            _ => "chromium",
         }
     }
     pub(super) fn inspector(self) -> bool {
@@ -204,6 +216,20 @@ impl Engine {
                     }
                     Self::Chrome => vec![chrome],
                     Self::Msedge => vec![edge],
+                    Self::ChromeBeta => {
+                        vec![root.join("Google/Chrome Beta/Application/chrome.exe")]
+                    }
+                    Self::ChromeDev => vec![root.join("Google/Chrome Dev/Application/chrome.exe")],
+                    Self::ChromeCanary => {
+                        vec![root.join("Google/Chrome SxS/Application/chrome.exe")]
+                    }
+                    Self::MsedgeBeta => {
+                        vec![root.join("Microsoft/Edge Beta/Application/msedge.exe")]
+                    }
+                    Self::MsedgeDev => vec![root.join("Microsoft/Edge Dev/Application/msedge.exe")],
+                    Self::MsedgeCanary => {
+                        vec![root.join("Microsoft/Edge SxS/Application/msedge.exe")]
+                    }
                     Self::Firefox | Self::WebKit => vec![],
                 }
             })
@@ -221,6 +247,12 @@ impl Engine {
                 ],
                 Self::Chrome => vec![chrome, "/opt/google/chrome/chrome".into()],
                 Self::Msedge => vec![edge, "/opt/microsoft/msedge/msedge".into()],
+                Self::ChromeBeta => vec!["/opt/google/chrome-beta/chrome".into()],
+                Self::ChromeDev => vec!["/opt/google/chrome-unstable/chrome".into()],
+                Self::ChromeCanary => vec!["/opt/google/chrome-canary/chrome".into()],
+                Self::MsedgeBeta => vec!["/opt/microsoft/msedge-beta/msedge".into()],
+                Self::MsedgeDev => vec!["/opt/microsoft/msedge-dev/msedge".into()],
+                Self::MsedgeCanary => vec![],
                 Self::Firefox | Self::WebKit => vec![],
             }
         };
@@ -256,14 +288,41 @@ pub enum BrowserPreference {
     Text(String),
 }
 
+/// Optional engine switches to omit. Protocol endpoints, profile
+/// ownership and explicit host settings are never optional defaults.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum IgnoreDefaultArgs {
+    All(bool),
+    List(Vec<String>),
+}
+
+impl IgnoreDefaultArgs {
+    fn includes(&self, argument: &str) -> bool {
+        match self {
+            Self::All(enabled) => *enabled,
+            Self::List(items) => items.iter().any(|value| value == argument),
+        }
+    }
+}
+
 /// Settings provided by the embedding application. Never deserialize path
 /// or preference overrides from page content, a model tool request or an
 /// uploaded script. Preferences can affect proxies, files and permissions.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Launch {
     pub browser: Engine,
     pub executable: Option<PathBuf>,
+    /// Extra arguments from the embedding host. Each is a single
+    /// argument to the executable and is never interpreted by a shell.
+    pub args: Vec<String>,
+    /// Explicit additions to the minimal OS and desktop environment.
+    pub env: BTreeMap<String, String>,
+    pub ignore_default_args: Option<IgnoreDefaultArgs>,
+    /// Total startup budget in milliseconds. Zero disables this budget.
+    /// Individual protocol operations retain their own deadlines.
+    pub timeout: Option<u64>,
     pub profile: Option<PathBuf>,
     pub headed: bool,
     /// Keep Chromium's process sandbox unless a trusted embedding host
@@ -287,6 +346,19 @@ pub struct Launch {
     pub allow_file_navigation: bool,
     pub extensions: Vec<PathBuf>,
     pub artifacts: ArtifactDirectories,
+}
+
+// Environment values and command-line switches can contain private
+// configuration. A debug dump only identifies the effective launch mode.
+impl std::fmt::Debug for Launch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launch")
+            .field("browser", &self.browser)
+            .field("headed", &self.headed)
+            .field("persistent", &self.profile.is_some())
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 pub(super) enum Leader {
@@ -586,6 +658,61 @@ pub(super) fn webkit_settings(
 }
 
 impl Launch {
+    // Environment entries can contain secrets and flags can contain
+    // file paths. Keep their values out of diagnostics. Process control,
+    // user data and the debugger must remain bound to this controller.
+    fn validate_process(&self) -> Result<()> {
+        for (key, value) in &self.env {
+            ensure!(
+                !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0'),
+                "invalid browser environment entry"
+            );
+        }
+        for arg in &self.args {
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(key, _)| key);
+            let key = flag.trim_start_matches('-').to_ascii_lowercase();
+            ensure!(
+                arg.starts_with('-')
+                    && !key.is_empty()
+                    && !arg.contains('\0')
+                    && !key.starts_with("remote-debugging")
+                    && !matches!(
+                        key.as_str(),
+                        "user-data-dir"
+                            | "profile-directory"
+                            | "profile"
+                            | "p"
+                            | "createprofile"
+                            | "juggler-pipe"
+                            | "inspector-pipe"
+                            | "no-startup-window"
+                            | "marionette"
+                            | "headless"
+                            | "no-sandbox"
+                            | "load-extension"
+                            | "disable-extensions-except"
+                            | "proxy-server"
+                            | "proxy-bypass-list"
+                            | "proxy-pac-url"
+                            | "no-proxy-server"
+                            | "curl-proxy"
+                            | "proxy"
+                            | "webkit-settings"
+                    ),
+                "browser args require switches. Use the dedicated profile, extension, proxy, headless or sandbox setting for reserved options"
+            );
+        }
+        Ok(())
+    }
+
+    fn default_args(&self, command: &mut Command, args: &[&str]) {
+        command.args(args.iter().filter(|arg| {
+            self.ignore_default_args
+                .as_ref()
+                .is_none_or(|ignore| !ignore.includes(arg))
+        }));
+    }
+
     // Validate before creating a profile directory or starting a child.
     // Juggler's integer setter cannot preserve fractions or wraparound.
     pub(super) fn validate_preferences(&self) -> Result<()> {
@@ -622,6 +749,7 @@ impl Launch {
 
     pub(super) async fn start(&self, startup_page: bool) -> Result<(Process, Endpoint)> {
         self.validate_preferences()?;
+        self.validate_process()?;
         let exe = match &self.executable {
             Some(exe) => exe.clone(),
             None => self.browser.executable_for(self.headed)?,
@@ -640,6 +768,7 @@ impl Launch {
         };
         #[cfg(windows)]
         let mut cmd = command(&exe)?;
+        cmd.envs(&self.env);
         if self.browser.inspector() {
             ensure!(self.extensions.is_empty(), "extensions require Chromium");
             ensure!(
@@ -655,7 +784,8 @@ impl Launch {
                     .env("MOZ_REMOTE_SETTINGS_DEVTOOLS", "1");
                 cmd.args(["-no-remote", "-profile"])
                     .arg(dir)
-                    .args(["-juggler-pipe", "-silent"]);
+                    .arg("-juggler-pipe");
+                self.default_args(&mut cmd, &["-silent"]);
                 if !self.headed {
                     cmd.arg("-headless");
                 }
@@ -694,6 +824,7 @@ impl Launch {
                     }
                 }
             }
+            cmd.args(&self.args);
             if self.browser == Engine::WebKit {
                 cmd.arg("about:blank");
             }
@@ -714,16 +845,21 @@ impl Launch {
             dir.to_str().context("browser profile must be UTF-8")?
         ))
         .args([
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-background-networking",
-            "--disable-sync",
-            "--disable-component-update",
             "--remote-debugging-address=127.0.0.1",
             "--remote-debugging-port=0",
-            "--disable-default-apps",
-            "--disable-popup-blocking",
         ]);
+        self.default_args(
+            &mut cmd,
+            &[
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-popup-blocking",
+            ],
+        );
         // No other launch option, including headless mode, a missing
         // helper or a failed launch, implicitly disables the sandbox.
         if self.chromium_sandbox == Some(false) {
@@ -732,8 +868,21 @@ impl Launch {
         if !self.headed {
             cmd.arg("--headless=new");
         }
-        if self.webmcp {
-            cmd.arg("--enable-features=WebMCP");
+        // Chrome consumes a single features switch. Merge the host's
+        // explicit feature list so adding WebMCP preserves other entries.
+        let mut features = Vec::new();
+        for arg in &self.args {
+            if let Some(list) = arg.strip_prefix("--enable-features=") {
+                features.extend(list.split(',').filter(|s| !s.is_empty()));
+            } else {
+                cmd.arg(arg);
+            }
+        }
+        if self.webmcp && !features.contains(&"WebMCP") {
+            features.push("WebMCP");
+        }
+        if !features.is_empty() {
+            cmd.arg(format!("--enable-features={}", features.join(",")));
         }
         if let Some(proxy) = &self.proxy {
             cmd.arg(format!("--proxy-server={}", proxy.server))

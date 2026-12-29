@@ -90,7 +90,9 @@ pub use electron::ElectronLaunch;
 pub use events::Tab;
 pub use extension::{Approval, Extension, Invitation};
 pub use har::{HarArchive, HarContent, HarFilter, HarMode, HarOptions, read_har};
-pub use launch::{ArtifactDirectories, BrowserPackage, BrowserPreference, Engine, Launch};
+pub use launch::{
+    ArtifactDirectories, BrowserPackage, BrowserPreference, Engine, IgnoreDefaultArgs, Launch,
+};
 pub use locator::{Locator, NormalizedLocator};
 pub use network::har::HarRecording;
 pub use observe::{BrowserEvent, EventBatch};
@@ -256,12 +258,38 @@ impl Browser {
     /// one guest. A persistent profile or an extension can have private
     /// background activity even before its first page appears.
     pub async fn launch_for_server(options: Launch) -> Result<Self> {
-        if options.browser.inspector()
-            || options.profile.is_some()
-            || !options.extensions.is_empty()
-        {
-            return Self::launch(options).await;
+        Self::launch_with_deadline(options, true).await
+    }
+
+    pub async fn launch(options: Launch) -> Result<Self> {
+        Self::launch_with_deadline(options, false).await
+    }
+
+    // One deadline covers process startup, protocol attachment, the
+    // initial page and any early retry. Dropping the future releases the
+    // exact process and private profile acquired for this attempt.
+    async fn launch_with_deadline(options: Launch, server: bool) -> Result<Self> {
+        let ms = options.timeout.unwrap_or(30_000);
+        let startup = async move {
+            if server
+                && !options.browser.inspector()
+                && options.profile.is_none()
+                && options.extensions.is_empty()
+            {
+                return Self::launch_empty(options).await;
+            }
+            Self::launch_default(options).await
+        };
+        if ms == 0 {
+            startup.await
+        } else {
+            timeout(Duration::from_millis(ms), Box::pin(startup))
+                .await
+                .with_context(|| format!("browser launch timed out after {ms} ms"))?
         }
+    }
+
+    async fn launch_empty(options: Launch) -> Result<Self> {
         let browser = Self::start(&options, false).await?;
         browser.prepare_storage_target().await?;
         browser.wire.state(|s| {
@@ -271,7 +299,7 @@ impl Browser {
         Ok(browser)
     }
 
-    pub async fn launch(options: Launch) -> Result<Self> {
+    async fn launch_default(options: Launch) -> Result<Self> {
         let browser = Box::pin(Self::launch_ready(&options)).await?;
         if let Some(proxy) = options.proxy {
             let proxy = std::sync::Arc::new(proxy);

@@ -486,8 +486,12 @@ pub(super) async fn browsers(home: &Path, p: &Value) -> Result<Value> {
         result["systemPackages"] = json!(deps);
     }
     if list {
-        result["channels"] = json!({"chrome":Engine::Chrome.executable().ok(),"msedge":Engine::Msedge.executable().ok(),
-            "chromium":Engine::Chromium.executable().ok(),"firefox":Engine::Firefox.executable().ok(),"webkit":Engine::WebKit.executable().ok()});
+        let mut channels = json!({});
+        for name in super::CHANNELS.into_iter().filter(|name| *name != "edge") {
+            let engine: Engine = serde_json::from_value(json!(name))?;
+            channels[name] = json!(engine.executable().ok());
+        }
+        result["channels"] = channels;
     }
     Ok(json!({"result":result}))
 }

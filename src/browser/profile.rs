@@ -43,6 +43,34 @@ pub(super) struct Profile {
     pub scripts: std::rc::Rc<[String]>,
 }
 
+// Untrusted scripts may request display geometry or a rendering mode.
+// Parse values in full so a second switch cannot be embedded in one.
+fn safe_switch(engine: Engine, flag: &str) -> bool {
+    if engine.family() != "chromium" {
+        return false;
+    }
+    if matches!(
+        flag,
+        "--mute-audio"
+            | "--hide-scrollbars"
+            | "--disable-gpu"
+            | "--start-maximized"
+            | "--enable-features=WebMCP"
+    ) {
+        return true;
+    }
+    if let Some(size) = flag.strip_prefix("--window-size=") {
+        return size.split_once(',').is_some_and(|(x, y)| {
+            [x, y]
+                .iter()
+                .all(|s| s.parse::<u16>().is_ok_and(|n| (1..=16384).contains(&n)))
+        });
+    }
+    flag.strip_prefix("--lang=").is_some_and(|s| {
+        !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 // Apply a device as one independent set of defaults. A new device
 // replaces an inherited screen even when its catalog record only
 // supplies a viewport. Explicit fields in the same options win.
@@ -308,8 +336,17 @@ impl Profile {
             "launchOptions must be an object"
         );
         let find = |key: &str| option(key).or_else(|| launch_options.get(key));
-        let browser = p
-            .get("browser")
+        // chromium.launch({preset}) selects the engine family. Let the
+        // preset choose its installed channel unless the script supplied
+        // one explicitly. A different engine never inherits this choice.
+        let inherited_channel = find("channel").filter(|v| {
+            p["browser"] == "chromium"
+                && p.get("channel").is_none()
+                && serde_json::from_value::<Engine>((*v).clone())
+                    .is_ok_and(|engine| engine.family() == "chromium")
+        });
+        let browser = inherited_channel
+            .or_else(|| p.get("browser"))
             .or_else(|| find("channel"))
             .or_else(|| defaults.get("browser").filter(|v| v.is_string()))
             .or_else(|| defaults["browser"].get("browserName"))
@@ -418,6 +455,10 @@ impl Profile {
             let mut root = home.join("browser/profiles");
             if browser.family() != "chromium" {
                 root.push(browser.family())
+            } else if !matches!(browser, Engine::Chromium | Engine::Chrome | Engine::Msedge) {
+                // Preview channels may use a newer profile schema. Never
+                // open those files with a stable channel automatically.
+                root.push(json!(browser).as_str().unwrap())
             }
             Some(root.join(key))
         } else {
@@ -546,8 +587,91 @@ impl Profile {
             }
             Ok(values)
         };
+        // Launch arguments and environment entries can select native
+        // code and change file or network access. A script may repeat a
+        // host grant or select a small set of presentation switches.
+        // An explicit preset cannot be silently replaced by other flags.
+        let local = electron.is_none()
+            && p.get("androidDevice").is_none()
+            && matches!(p["action"].as_str(), Some("open" | "launch-server"));
+        let launch_value = |key: &str| -> Result<Option<&Value>> {
+            if !local {
+                return Ok(None);
+            }
+            let configured = defaults.get(key).or_else(|| launch_options.get(key));
+            if let Some(value) = p.get(key) {
+                let safe = match key {
+                    "args" => value.as_array().is_some_and(|flags| {
+                        flags
+                            .iter()
+                            .all(|v| v.as_str().is_some_and(|flag| safe_switch(browser, flag)))
+                    }),
+                    "env" => value.as_object().is_some_and(|o| o.is_empty()),
+                    "ignoreDefaultArgs" => {
+                        value == false
+                            || value
+                                .as_array()
+                                .is_some_and(|a| a.iter().all(|v| v == "--disable-popup-blocking"))
+                    }
+                    _ => false,
+                };
+                ensure!(
+                    direct || Some(value) == configured || configured.is_none() && safe,
+                    "{key} requires a matching host browser preset"
+                );
+                return Ok(Some(value));
+            }
+            Ok(configured)
+        };
+        let mut args = launch_value("args")?
+            .map(|v| {
+                serde_json::from_value::<Vec<String>>(v.clone())
+                    .context("args must be an array of switches")
+            })
+            .transpose()?
+            .unwrap_or_default();
+        // The host's WebMCP decision applies to explicit feature lists
+        // too. Keep unrelated experimental features in the same switch.
+        if disable_webmcp {
+            args.retain_mut(|arg| {
+                for prefix in ["--enable-features=", "--enable-blink-features="] {
+                    if let Some(list) = arg.strip_prefix(prefix) {
+                        let remaining = list
+                            .split(',')
+                            .filter(|feature| !feature.starts_with("WebMCP"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        if remaining.is_empty() {
+                            return false;
+                        }
+                        *arg = format!("{prefix}{remaining}");
+                    }
+                }
+                true
+            });
+        }
         let mut launch = Launch {
             browser,
+            timeout: if local {
+                find("timeout")
+                    .map(|ms| {
+                        ms.as_u64()
+                            .context("expected a launch timeout in milliseconds")
+                    })
+                    .transpose()?
+            } else {
+                None
+            },
+            env: launch_value("env")?
+                .map(|v| serde_json::from_value(v.clone()).context("env must map names to strings"))
+                .transpose()?
+                .unwrap_or_default(),
+            ignore_default_args: launch_value("ignoreDefaultArgs")?
+                .map(|v| {
+                    serde_json::from_value(v.clone())
+                        .context("ignoreDefaultArgs must be a boolean or array of switches")
+                })
+                .transpose()?,
             // The grant belongs to a local launch. A controller cannot
             // carry it to a remote browser by switching the session type.
             allow_file_navigation: host.is_some_and(|h| h.allow_file_navigation)
@@ -562,12 +686,13 @@ impl Profile {
                 traces: directory("tracesDir")?,
             },
             webmcp: find("webmcp") == Some(&Value::Bool(true))
-                // Only extract the WebMCP switch from preset arguments.
-                // Never forward arbitrary command-line flags.
-                || (browser.family()=="chromium" && launch_options["args"]
-                    .as_array().is_some_and(|flags| flags.iter().filter_map(Value::as_str)
-                        .filter_map(|s|s.strip_prefix("--enable-features="))
-                        .flat_map(|s|s.split(',')).any(|feature|feature=="WebMCP"))),
+                || (browser.family() == "chromium"
+                    && args
+                        .iter()
+                        .filter_map(|s| s.strip_prefix("--enable-features="))
+                        .flat_map(|s| s.split(','))
+                        .any(|feature| feature == "WebMCP")),
+            args,
             profile,
             executable,
             headed: find("headed")

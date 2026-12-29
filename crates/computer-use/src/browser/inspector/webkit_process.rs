@@ -23,6 +23,8 @@ pub(super) struct Launcher {
     executable: Option<PathBuf>,
     headed: bool,
     settings: std::collections::BTreeMap<String, launch::BrowserPreference>,
+    args: Vec<String>,
+    env: std::collections::BTreeMap<String, String>,
     events: mpsc::Sender<Event>,
 }
 pub(super) struct Input {
@@ -67,6 +69,8 @@ impl Input {
                 executable: options.executable.clone(),
                 headed: options.headed,
                 settings: options.webkit_settings.clone(),
+                args: options.args.clone(),
+                env: options.env.clone(),
                 events,
             }),
             Self {
@@ -158,6 +162,7 @@ impl Launcher {
         if !self.headed {
             cmd.arg("--headless");
         }
+        cmd.args(&self.args).envs(&self.env);
         pipe::spawn(&mut cmd)
     }
 }

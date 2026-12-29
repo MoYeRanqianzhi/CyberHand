@@ -330,12 +330,13 @@ impl super::Pool {
 }
 
 fn channel(name: &str) -> Result<Engine> {
-    match name {
-        "chromium" => Ok(Engine::Chromium),
-        "chrome" => Ok(Engine::Chrome),
-        "msedge" | "edge" => Ok(Engine::Msedge),
-        _ => bail!("expected chrome, msedge or chromium"),
-    }
+    let channel: Engine =
+        serde_json::from_value(json!(name)).context("expected a Chromium channel")?;
+    ensure!(
+        channel.family() == "chromium",
+        "expected a Chromium channel"
+    );
+    Ok(channel)
 }
 
 fn default_data(engine: Engine) -> Result<PathBuf> {
@@ -346,6 +347,12 @@ fn default_data(engine: Engine) -> Result<PathBuf> {
         PathBuf::from(base).join(match engine {
             Engine::Chrome => "Google/Chrome/User Data",
             Engine::Msedge => "Microsoft/Edge/User Data",
+            Engine::ChromeBeta => "Google/Chrome Beta/User Data",
+            Engine::ChromeDev => "Google/Chrome Dev/User Data",
+            Engine::ChromeCanary => "Google/Chrome SxS/User Data",
+            Engine::MsedgeBeta => "Microsoft/Edge Beta/User Data",
+            Engine::MsedgeDev => "Microsoft/Edge Dev/User Data",
+            Engine::MsedgeCanary => "Microsoft/Edge SxS/User Data",
             _ => "Chromium/User Data",
         })
     };
@@ -366,6 +373,12 @@ fn default_data(engine: Engine) -> Result<PathBuf> {
             root.join(match engine {
                 Engine::Chrome => "google-chrome",
                 Engine::Msedge => "microsoft-edge",
+                Engine::ChromeBeta => "google-chrome-beta",
+                Engine::ChromeDev => "google-chrome-unstable",
+                Engine::ChromeCanary => "google-chrome-canary",
+                Engine::MsedgeBeta => "microsoft-edge-beta",
+                Engine::MsedgeDev => "microsoft-edge-dev",
+                Engine::MsedgeCanary => "microsoft-edge-canary",
                 _ => "chromium",
             })
         }

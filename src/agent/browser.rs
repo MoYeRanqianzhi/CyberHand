@@ -26,7 +26,7 @@ pub(super) fn tool() -> Tool {
             "type":"object","additionalProperties":false,"required":["action"],
             "properties":{
                 "action":{"type":"string"},"session":{"type":"string","description":"Name for this controller, default is default."},
-                "browserId":{"type":"string"},"tab":{"type":"string"},"browser":{"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]},
+                "browserId":{"type":"string"},"tab":{"type":"string"},"browser":{"type":"string","enum":crate::browser::CHANNELS},
                 "preset":{"type":"string"},"extension":{"enum":["cyberhand","playwright"]},
                 "device":{"type":"string","description":"Device preset for open. Use devices to list names."},
                 "mobile":{"type":"boolean","description":"Use a default phone on Chromium or WebKit."},

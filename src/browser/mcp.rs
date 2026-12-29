@@ -26,7 +26,7 @@ pub(crate) use startup::Transport;
 #[derive(Default, clap::Args)]
 pub(crate) struct Options {
     /// Enable browser tools, optionally selecting a default engine or channel.
-    #[arg(long,num_args=0..=1,value_name="ENGINE",value_parser=["chromium","chrome","msedge","edge","firefox","webkit"])]
+    #[arg(long,num_args=0..=1,value_name="ENGINE",value_parser=super::CHANNELS)]
     pub browser: Option<Option<String>>,
     #[command(flatten)]
     startup: startup::Startup,
@@ -702,8 +702,8 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
                     ("route_from_har","notFound")=>json!({"type":"string","enum":["abort","fallback"]}),
                     ("har_start"|"har_save","mode")=>json!({"type":"string","enum":["full","minimal"]}),
                     ("har_start"|"har_save"|"har_stop","content")=>json!({"type":"string","enum":["embed","attach","omit"]}),
-                    ("open"|"connect"|"launch_server","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge","firefox","webkit"]}),
-                    ("attach","browser")=>json!({"type":"string","enum":["chromium","chrome","msedge","edge","webkit"]}),
+                    ("open"|"connect"|"launch_server","browser")=>json!({"type":"string","enum":super::CHANNELS}),
+                    ("attach","browser")=>json!({"type":"string","enum":super::CHANNELS.into_iter().filter(|s|*s!="firefox").collect::<Vec<_>>()}),
                     ("credentials", "operation") => json!({"type":"string","enum":["install","create","get","delete"]}),
                     ("clock", "operation") => json!({"type":"string","enum":["install","pauseAt","resume","setFixedTime","setSystemTime","runFor","fastForward","status","reset"]}),
                     ("clock", "time" | "ticks") => json!({"type":["number","string"]}),
