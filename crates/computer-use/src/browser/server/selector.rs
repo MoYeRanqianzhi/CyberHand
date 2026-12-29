@@ -146,7 +146,7 @@ fn boundary(input: &str, delimiter: &str) -> usize {
     input.len()
 }
 
-fn matcher(raw: &str) -> Result<(Value, bool)> {
+pub(super) fn matcher(raw: &str) -> Result<(Value, bool)> {
     if let Some(body) = raw.strip_prefix('/')
         && let Some((regex, flags)) = body.rsplit_once('/')
     {

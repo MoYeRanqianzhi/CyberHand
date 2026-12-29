@@ -29,6 +29,29 @@ pub(super) fn number(p: &Value, name: &str) -> Result<f64> {
         .as_f64()
         .with_context(|| format!("expected number {name}"))
 }
+// A pasted locator may cross a frame boundary. Resolve its owners using
+// the normal frame path, before either transport queries the final DOM.
+// A structured target is already resolved into steps by the interpreter.
+pub(super) fn expand_locator(p: &mut Value) -> Result<()> {
+    let Some(source) = p["target"].as_str() else {
+        return Ok(());
+    };
+    if let Some(mut query) = super::server::parse_locator(source)? {
+        p["target"] = query["target"].take();
+        if let Some(frames) = query["frames"].as_array_mut().filter(|f| !f.is_empty()) {
+            if p.get("frames").is_none() {
+                p["frames"] = json!([]);
+            }
+            let path = p["frames"]
+                .as_array_mut()
+                .context("expected a frame path")?;
+            ensure!(path.len() + frames.len() <= 32, "too many nested frames");
+            path.append(frames);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn target(p: &Value) -> Result<Locator> {
     Locator::from_value(
         p.get("target")
@@ -128,7 +151,8 @@ impl Browser {
     /// Execute a JSON browser command. The returned object identifies the
     /// instance and tab alongside the result. An explicit ID always wins
     /// over selection and a stale explicit ID never falls back to it.
-    pub async fn execute(&mut self, request: Value) -> Result<Value> {
+    pub async fn execute(&mut self, mut request: Value) -> Result<Value> {
+        expand_locator(&mut request)?;
         // The app may not have a renderer yet. Main-process calls never
         // fall back to the selected page or enter a page's tracing data.
         if let Some(action) = request["action"]

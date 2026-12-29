@@ -6,7 +6,8 @@ mod controller;
 pub(super) use controller::Capture;
 mod local;
 mod locator;
-pub(super) use locator::{describe, parse_locator};
+pub(super) use locator::describe;
+pub(in crate::browser) use locator::parse_locator;
 mod panel;
 use super::channel::{Channel, Object, reference};
 use crate::browser::{

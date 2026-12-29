@@ -65,6 +65,13 @@ impl Locator {
     /// rules used on the Playwright channel. The result is pure data.
     /// Use a frame locator to cross into another document.
     pub fn parse(input: &str) -> Result<Self> {
+        if let Some(mut query) = super::server::parse_locator(input)? {
+            ensure!(
+                query["frames"].as_array().is_some_and(Vec::is_empty),
+                "enter frames with frameLocator or contentFrame"
+            );
+            return Ok(Self(serde_json::from_value(query["target"].take())?));
+        }
         super::server::read_steps(input.trim()).map(Self)
     }
 

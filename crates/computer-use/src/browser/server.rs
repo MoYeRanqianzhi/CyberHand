@@ -22,7 +22,7 @@ mod handlers;
 mod network;
 mod operations;
 mod recorder;
-pub(super) use recorder::Inspector;
+pub(super) use recorder::{Inspector, parse_locator};
 pub use recorder::{RecorderMode, RecorderOptions};
 mod recording;
 mod relay;

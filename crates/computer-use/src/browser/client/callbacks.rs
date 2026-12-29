@@ -377,7 +377,8 @@ impl PlaywrightBrowser {
     /// Execute a structured browser action. Explicit IDs always win over
     /// selection. Interpreters supply the run ID when enabling callbacks
     /// and release this run's resources through [Self::release].
-    pub async fn execute(&mut self, p: Value) -> Result<Value> {
+    pub async fn execute(&mut self, mut p: Value) -> Result<Value> {
+        crate::browser::actions::expand_locator(&mut p)?;
         let action = text(&p, "action")?;
         ensure!(
             p.get("browserId").is_none_or(|id| id == &self.id),

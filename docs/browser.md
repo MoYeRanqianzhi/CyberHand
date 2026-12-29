@@ -1143,6 +1143,8 @@ await page.locator("#drop-zone").drop({files: note, data: {"text/plain": "备注
 
 脚本、CLI 和 Rust 的 `Locator::parse` 都支持用 `>>` 串联选择器。例如 `main >> role=button[name="保存"] >> nth=0` 会在主区域的匹配按钮中选第一个。引号、正则和属性值里的 `>>` 按原文处理。`css:light=button` 只搜索当前 DOM 树，普通 CSS 还会搜索开放的 Shadow DOM。跨框架使用 `frameLocator()` 或 `contentFrame()`。本地还可以使用旧式 `text:light`、`id:light` 和 `data-testid:light`。部分 Playwright 服务端会拒绝这些旧式选择器。
 
+CLI 的目标参数和调试器高亮也能直接使用定位器表达式，例如 `page.frameLocator("iframe").getByRole("button", {name: /保存/}).first()`。支持嵌套的 `filter({has, hasNot, hasText, hasNotText, visible})`、`and()`、`or()` 和 `locator()`。可以把脚本的 `locator.toString()` 结果作为一个参数传给 CLI。只解析定位器调用和字面量，不能引用脚本变量。嵌套筛选在当前文档内执行。
+
 用 `article:has(> button:visible)` 查找带可见按钮的文章。用 `*css=article >> text=库存` 保留中间匹配的文章。中间匹配不能与 `nth=` 混用。CSS 的 `:nth-match(button, 2)` 从 1 开始计数，定位器的 `.nth(1)` 从 0 开始计数，两者都选第二个按钮。
 
 `:has-text("保存")` 会检查整个子树，`:text("保存")` 优先匹配包含该文本的最小元素。`:text-matches("^save$", "i")` 使用正则表达式。`:text-is("保存")` 和 `text="保存"` 只检查元素直接包含的连续文本。要精确匹配包含子元素的完整文本，使用 `getByText("保存", {exact:true})`。

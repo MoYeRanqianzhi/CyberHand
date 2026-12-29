@@ -40,8 +40,24 @@ pub(super) enum Spec {
     },
 }
 
+// Use the recorder's configured attribute in all nested locators while
+// preserving explicit attribute names in raw protocol selector strings.
+fn set_test_id(value: &mut Value, attribute: &str) {
+    if value["by"] == "testId" && value["options"]["attribute"].is_null() {
+        value["options"]["attribute"] = json!(attribute);
+    } else if let Some(items) = value.as_array_mut() {
+        for item in items {
+            set_test_id(item, attribute);
+        }
+    } else if let Some(map) = value.as_object_mut() {
+        for item in map.values_mut() {
+            set_test_id(item, attribute);
+        }
+    }
+}
+
 impl Spec {
-    pub fn parse(params: &Value, lang: &Value) -> Result<Self> {
+    pub fn parse(params: &Value, lang: &Value, test_id: Option<&str>) -> Result<Self> {
         if let Some(source) = params["ariaTemplate"].as_str() {
             ensure!(
                 !source.is_empty() && source.len() <= 64 << 10,
@@ -72,7 +88,10 @@ impl Spec {
         let source = params["selector"]
             .as_str()
             .context("expected selector or ARIA template")?;
-        let (parts, label) = if let Some(spec) = recorder::parse_locator(source)? {
+        let (parts, label) = if let Some(mut spec) = recorder::parse_locator(source)? {
+            if let Some(attr) = test_id {
+                set_test_id(&mut spec, attr);
+            }
             (spec, source.to_owned())
         } else {
             (

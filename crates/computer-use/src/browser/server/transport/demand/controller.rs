@@ -36,6 +36,7 @@ struct Controller {
     count: usize,
     paused: bool,
     language: Value,
+    test_id: Option<String>,
     recording: Option<Value>,
     out: Vec<Value>,
 }
@@ -147,7 +148,10 @@ impl Controller {
             matches!(mode, "inspecting" | "recording" | "none"),
             "invalid recorder mode"
         );
-        let attr = p["testIdAttributeName"].as_str().unwrap_or("data-testid");
+        let attr = p["testIdAttributeName"]
+            .as_str()
+            .or(self.test_id.as_deref())
+            .unwrap_or("data-testid");
         ensure!(
             !attr.is_empty()
                 && attr.len() <= 256
@@ -156,6 +160,10 @@ impl Controller {
                     .all(|c| c.is_alphanumeric() || "-_:.".contains(c)),
             "invalid test id attribute"
         );
+        let attr = attr.to_owned();
+        if mode != "none" {
+            self.test_id = Some(attr.clone());
+        }
         self.recording = None;
         for v in &mut self.views {
             Box::pin(v.capture.stop(&v.browser)).await?;
@@ -217,7 +225,11 @@ impl Controller {
             "setRecorderMode" => Box::pin(self.mode(pool, options, p)).await?,
             "highlight" | "hideHighlight" => {
                 let spec = if command["method"] == "highlight" {
-                    Some(highlight::Spec::parse(p, &self.language)?)
+                    Some(highlight::Spec::parse(
+                        p,
+                        &self.language,
+                        self.test_id.as_deref(),
+                    )?)
                 } else {
                     None
                 };

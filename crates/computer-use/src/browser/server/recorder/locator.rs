@@ -113,10 +113,14 @@ fn literal(s: &str) -> Result<String> {
     Ok(serde_json::from_str(&json)?)
 }
 
+// Split only at call boundaries. A regular expression may contain
+// arbitrary punctuation, escaped slashes and slash characters in sets.
 fn delimiter(s: &str, stop: char) -> usize {
     let mut quoted = None;
     let mut escape = false;
-    let mut depth = 0;
+    let mut depth = 0i32;
+    let mut class = false;
+    let mut previous = None;
     for (i, c) in s.char_indices() {
         if escape {
             escape = false;
@@ -127,34 +131,234 @@ fn delimiter(s: &str, stop: char) -> usize {
             continue;
         }
         if let Some(q) = quoted {
-            if c == q {
+            if q == '/' {
+                if c == '[' {
+                    class = true
+                }
+                if c == ']' {
+                    class = false
+                }
+            }
+            if c == q && !class {
                 quoted = None
             }
-        } else if matches!(c, '\'' | '"') {
+        } else if matches!(c, '\'' | '"')
+            || (c == '/' && matches!(previous, None | Some('(' | ':' | ',' | '=')))
+        {
             quoted = Some(c)
         } else if c == stop && depth == 0 {
             return i;
-        } else if c == '(' {
+        } else if matches!(c, '(' | '{' | '[') {
             depth += 1
-        } else if c == ')' {
+        } else if matches!(c, ')' | '}' | ']') {
             depth -= 1
+        }
+        if !c.is_whitespace() {
+            previous = Some(c);
         }
     }
     s.len()
 }
 
-pub(in crate::browser::server) fn parse_locator(input: &str) -> Result<Option<Value>> {
+fn matcher(raw: &str) -> Result<Value> {
+    let raw = raw.trim();
+    if raw.starts_with('/') {
+        let (value, _) = selector::matcher(raw)?;
+        ensure!(value.is_object(), "invalid locator regex");
+        return Ok(value);
+    }
+    // These constructors are recognized as data forms. No expression,
+    // interpolation, user-defined method or source module is evaluated.
+    for prefix in [
+        "new RegExp(",
+        "RegExp(",
+        "re.compile(",
+        "Pattern.compile(",
+        "new Regex(",
+    ] {
+        if let Some(body) = raw.strip_prefix(prefix) {
+            let body = body
+                .strip_suffix(')')
+                .context("expected a regular expression")?;
+            let comma = delimiter(body, ',');
+            let value = body[..comma].trim();
+            let pattern =
+                if let Some(val) = value.strip_prefix('r').filter(|_| prefix == "re.compile(") {
+                    let q = val.chars().next().context("missing regular expression")?;
+                    ensure!(matches!(q, '\'' | '"'), "invalid raw string");
+                    val[1..]
+                        .strip_suffix(q)
+                        .context("unterminated raw string")?
+                        .to_owned()
+                } else {
+                    literal(value)?
+                };
+            let mut flags = String::new();
+            if let Some(options) = body.get(comma + 1..) {
+                if matches!(prefix, "new RegExp(" | "RegExp(") {
+                    flags = literal(options)?;
+                    ensure!(
+                        flags.bytes().all(|f| b"dgimsuvy".contains(&f)),
+                        "invalid regular expression flags"
+                    );
+                } else {
+                    for flag in options.split('|').map(str::trim) {
+                        flags.push(match flag {
+                            "re.I"
+                            | "re.IGNORECASE"
+                            | "Pattern.CASE_INSENSITIVE"
+                            | "RegexOptions.IgnoreCase" => 'i',
+                            "re.M"
+                            | "re.MULTILINE"
+                            | "Pattern.MULTILINE"
+                            | "RegexOptions.Multiline" => 'm',
+                            "re.S" | "re.DOTALL" | "Pattern.DOTALL" | "RegexOptions.Singleline" => {
+                                's'
+                            }
+                            _ => bail!("unknown regular expression flag"),
+                        })
+                    }
+                }
+            }
+            return Ok(json!({"regex":pattern,"flags":flags}));
+        }
+    }
+    Ok(json!(literal(raw)?))
+}
+
+// Relative locators are evaluated below the current root. They cannot
+// escape a filter by changing the document of the outer expression.
+fn nested(input: &str, depth: usize) -> Result<Value> {
+    let mut query = chain(input, depth + 1)?.context("expected a nested locator")?;
+    ensure!(
+        query["frames"].as_array().is_some_and(Vec::is_empty),
+        "filters cannot enter another frame"
+    );
+    Ok(query["target"].take())
+}
+
+fn options(mut fields: &str, depth: usize) -> Result<Value> {
+    fields = fields.trim();
+    let mut out = json!({});
+    // Java builders contain a sequence of setter calls. Python kwargs
+    // and JavaScript/C# object literals are comma separated instead.
+    let builder = fields.starts_with("new ");
+    if builder {
+        let (ty, tail) = fields.split_once("()").context("invalid locator builder")?;
+        ensure!(
+            ty.ends_with("Options")
+                && ty[4..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.'),
+            "invalid locator builder"
+        );
+        fields = tail.trim();
+    } else {
+        fields = fields.strip_prefix("new()").unwrap_or(fields).trim();
+        if let Some(inner) = fields.strip_prefix('{') {
+            fields = inner
+                .strip_suffix('}')
+                .context("invalid locator options")?
+                .trim();
+        }
+    }
+    while !fields.is_empty() {
+        let (key, raw) = if builder {
+            let (key, rest) = fields
+                .strip_prefix(".set")
+                .and_then(|v| v.split_once('('))
+                .context("expected locator setter")?;
+            let end = delimiter(rest, ')');
+            fields = rest
+                .get(end + 1..)
+                .context("unclosed locator setter")?
+                .trim();
+            (key, &rest[..end])
+        } else {
+            let end = delimiter(fields, ',');
+            let pair = fields[..end]
+                .split_once([':', '='])
+                .context("expected locator option")?;
+            fields = fields.get(end + 1..).unwrap_or_default().trim();
+            pair
+        };
+        let key = key
+            .trim()
+            .trim_matches(['\'', '"'])
+            .replace('_', "")
+            .to_ascii_lowercase();
+        let key = match key.as_str() {
+            "hastext" | "hastextregex" => "hasText",
+            "hasnottext" | "hasnottextregex" => "hasNotText",
+            "hasnot" => "hasNot",
+            "includehidden" => "includeHidden",
+            "nameregex" => "name",
+            "descriptionregex" => "description",
+            "has" | "name" | "exact" | "visible" | "checked" | "disabled" | "level"
+            | "expanded" | "pressed" | "selected" | "description" | "busy" | "current" => &key,
+            _ => bail!("unknown locator option"),
+        };
+        let raw = raw.trim();
+        out[key] = match key {
+            "has" | "hasNot" => nested(raw, depth)?,
+            "hasText" | "hasNotText" | "name" | "description" => matcher(raw)?,
+            "level" => json!(raw.parse::<u32>()?),
+            "current" if raw.starts_with(['\'', '"']) => json!(literal(raw)?),
+            _ => match raw {
+                "True" | "true" => json!(true),
+                "False" | "false" => json!(false),
+                _ => bail!("expected a boolean locator option"),
+            },
+        };
+    }
+    Ok(out)
+}
+
+pub(in crate::browser) fn parse_locator(input: &str) -> Result<Option<Value>> {
     ensure!(input.len() <= 64 << 10, "locator too large");
-    let mut s = input.trim().strip_prefix("page.").unwrap_or(input.trim());
+    chain(input, 0)
+}
+
+fn chain(input: &str, depth: usize) -> Result<Option<Value>> {
+    ensure!(depth <= 16, "nested locator too deep");
+    let mut s = input.trim();
+    s = s
+        .strip_prefix("page.")
+        .or_else(|| s.strip_prefix("Page."))
+        .unwrap_or(s);
     let mut frames = vec![];
     let mut steps = vec![];
     let mut enter = false;
     while !s.is_empty() {
-        let Some((method, rest)) = s.split_once('(') else {
-            if steps.is_empty() {
-                return Ok(None);
+        // Python and C# expose first/last and contentFrame as properties.
+        let (method, args, tail) = match s.find(['(', '.']) {
+            Some(i) if s.as_bytes()[i] == b'(' => {
+                let rest = &s[i + 1..];
+                let end = delimiter(rest, ')');
+                (&s[..i], rest[..end].trim(), rest.get(end + 1..))
             }
-            bail!("invalid locator chain")
+            at => {
+                if steps.is_empty() {
+                    return Ok(None);
+                }
+                let n = at.unwrap_or(s.len());
+                let prop = &s[..n];
+                ensure!(
+                    matches!(
+                        prop,
+                        "first"
+                            | "First"
+                            | "last"
+                            | "Last"
+                            | "content_frame"
+                            | "ContentFrame"
+                            | "owner"
+                            | "Owner"
+                    ),
+                    "invalid locator property"
+                );
+                (prop, "", Some(&s[n..]))
+            }
         };
         let name = method.trim().replace('_', "").to_ascii_lowercase();
         let by = match name.as_str() {
@@ -162,13 +366,14 @@ pub(in crate::browser::server) fn parse_locator(input: &str) -> Result<Option<Va
             "getbyrole" => "role",
             "getbytext" => "text",
             "getbytestid" => "testId",
+            "getbyref" => "ref",
             "getbylabel" => "label",
             "getbytitle" => "title",
             "getbyalttext" => "altText",
             "getbyplaceholder" => "placeholder",
             "nth" | "first" | "last" => "nth",
             "contentframe" => "frame",
-            "filter" => "filter",
+            "filter" | "visible" | "and" | "or" | "within" | "describe" | "owner" => name.as_str(),
             _ if steps.is_empty() => return Ok(None),
             _ => bail!("unknown locator method"),
         };
@@ -176,94 +381,114 @@ pub(in crate::browser::server) fn parse_locator(input: &str) -> Result<Option<Va
             frames.len() < 32 && steps.len() < 128,
             "too many locator steps"
         );
-        let close = delimiter(rest, ')');
-        let args = rest[..close].trim();
-        s = rest
-            .get(close + 1..)
-            .context("unclosed locator expression")?
-            .trim_start();
+        s = tail.context("unclosed locator expression")?.trim_start();
+        if depth == 0 && s.starts_with(">>") {
+            // A mixed selector chain belongs to the selector grammar.
+            return Ok(None);
+        }
         if !s.is_empty() {
             s = s
                 .strip_prefix('.')
                 .context("invalid locator chain")?
-                .trim_start()
+                .trim_start();
+            ensure!(!s.is_empty(), "unfinished locator chain");
         }
-        if by == "frame" {
-            ensure!(
-                !steps.is_empty() && args.is_empty(),
-                "expected a frame locator"
-            );
-            enter = true;
-            continue;
-        }
-        if by == "nth" {
-            let index = match name.as_str() {
-                "first" => 0,
-                "last" => -1,
-                _ => args.parse::<i32>()?,
-            };
-            steps.push(json!({"by":"nth","value":index}));
-            continue;
+        match by {
+            "frame" | "owner" => {
+                ensure!(
+                    !steps.is_empty() && args.is_empty() && enter == (by == "owner"),
+                    "expected a frame locator"
+                );
+                enter = by == "frame";
+                continue;
+            }
+            "describe" => {
+                ensure!(!steps.is_empty(), "missing locator before describe");
+                literal(args)?;
+                continue;
+            }
+            "nth" => {
+                ensure!(!steps.is_empty(), "missing locator before index");
+                let index = match name.as_str() {
+                    "first" if args.is_empty() => 0,
+                    "last" if args.is_empty() => -1,
+                    "nth" => args.parse::<i32>()?,
+                    _ => bail!("unexpected locator index"),
+                };
+                steps.push(json!({"by":"nth","value":index}));
+                continue;
+            }
+            _ => {}
         }
         if enter {
             frames.push(std::mem::take(&mut steps));
             enter = false
         }
         let comma = delimiter(args, ',');
-        let arg = &args[..comma];
-        let value = if by == "filter" {
-            Value::Null
-        } else if let Some(role) = arg.strip_prefix("AriaRole.") {
-            json!(role.to_ascii_lowercase())
-        } else {
-            json!(literal(arg)?)
-        };
-        if by == "css" {
-            steps.extend(selector::read_steps(value.as_str().unwrap())?);
-            enter = name == "framelocator";
-            continue;
+        let arg = args[..comma].trim();
+        let fields = args.get(comma + 1..).unwrap_or_default();
+        match by {
+            "visible" => {
+                ensure!(
+                    !steps.is_empty() && args.is_empty(),
+                    "expected locator.visible()"
+                );
+                steps.push(json!({"by":"filter","value":{"visible":true}}));
+            }
+            "within" => {
+                // child.within(parent) reverses the displayed order.
+                // Keep the child's positional steps relative to each parent.
+                ensure!(!steps.is_empty(), "missing locator before within");
+                let child = std::mem::take(&mut steps);
+                steps = serde_json::from_value(nested(args, depth)?)?;
+                steps.push(json!({"by":"within","value":child}));
+            }
+            "filter" | "or" | "and" => {
+                ensure!(
+                    !steps.is_empty(),
+                    "expected a locator before a filter or combinator"
+                );
+                let value = if by == "filter" {
+                    options(args, depth)?
+                } else {
+                    nested(args, depth)?
+                };
+                steps.push(json!({"by":by,"value":value}));
+            }
+            "css" => {
+                if arg.starts_with(['\'', '"']) {
+                    steps.extend(selector::read_steps(&literal(arg)?)?);
+                } else {
+                    ensure!(
+                        !steps.is_empty() && name == "locator",
+                        "expected a string selector"
+                    );
+                    steps.push(json!({"by":"within","value":nested(arg,depth)?}));
+                }
+                if !fields.trim().is_empty() {
+                    steps.push(json!({"by":"filter","value":options(fields,depth)?}));
+                }
+                enter = name == "framelocator";
+            }
+            _ => {
+                let value =
+                    if let Some(role) = arg.strip_prefix("AriaRole.").filter(|_| by == "role") {
+                        json!(role.to_ascii_lowercase())
+                    } else {
+                        matcher(arg)?
+                    };
+                ensure!(
+                    value.is_string() || !matches!(by, "role" | "ref"),
+                    "expected a literal role or reference"
+                );
+                steps.push(json!({"by":by,"value":value,"options":options(fields,depth)?}));
+            }
         }
-        let mut fields = if by == "filter" {
-            args
-        } else {
-            args.get(comma + 1..).unwrap_or_default()
-        }
-        .trim();
-        fields = fields
-            .strip_prefix("new()")
-            .unwrap_or(fields)
-            .trim()
-            .trim_matches(['{', '}'])
-            .trim();
-        let mut options = json!({});
-        while !fields.is_empty() {
-            let end = delimiter(fields, ',');
-            let (key, raw) = fields[..end]
-                .split_once([':', '='])
-                .context("expected locator option")?;
-            let key = key.trim().replace('_', "").to_ascii_lowercase();
-            let key = match key.as_str() {
-                "hastext" => "hasText",
-                "hasnottext" => "hasNotText",
-                "includehidden" => "includeHidden",
-                "name" | "exact" | "visible" | "checked" | "disabled" | "level" | "expanded"
-                | "pressed" | "selected" | "description" => &key,
-                _ => bail!("unknown locator option"),
-            };
-            options[key] = match raw.trim() {
-                "True" | "true" => json!(true),
-                "False" | "false" => json!(false),
-                n if key == "level" => json!(n.parse::<u32>()?),
-                s => json!(literal(s)?),
-            };
-            fields = fields.get(end + 1..).unwrap_or_default().trim();
-        }
-        steps.push(if by == "filter" {
-            json!({"by":by,"value":options})
-        } else {
-            json!({"by":by,"value":value,"options":options})
-        });
+        ensure!(steps.len() <= 128, "too many locator steps");
     }
-    ensure!(!steps.is_empty(), "empty locator");
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    ensure!(!enter, "expected a locator within the frame");
     Ok(Some(json!({"frames":frames,"target":steps})))
 }

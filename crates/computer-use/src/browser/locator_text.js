@@ -29,8 +29,16 @@ function __chLocatorText(frames,steps) {
             const args=keys.map(k=>k+": "+print(options[k]))
             return "getBy"+by[0].toUpperCase()+by.slice(1)+"("+print(value)+(args.length?", { "+args.join(", ")+" }":"")+")"
         }
-        if(by==="and" || by==="or" || by==="within")return by+"("+value.map(render).join(".")+")"
-        return by==="filter"?"filter("+print(value)+")":"locator("+print([{by,value}])+")"
+        // Nested locators remain expressions, not JSON arrays containing
+        // private step fields. A within step already follows its parent.
+        const inner=target=>"page."+target.map(render).join(".")
+        if(by==="and" || by==="or" || by==="within")return (by==="within"?"locator":by)+"("+inner(value)+")"
+        if(by==="filter"){
+            const keys=["has","hasNot","hasText","hasNotText","visible"].filter(k=>value[k]!==undefined)
+            const fields=keys.map(k=>k+": "+(k==="has"||k==="hasNot"?inner(value[k]):print(value[k])))
+            return "filter({ "+fields.join(", ")+" })"
+        }
+        return "locator("+print([{by,value}])+")"
     }
     return [...frames.map(path=>path.map(render).join(".")+".contentFrame()"),...steps.map(render)].join(".")
 }
