@@ -41,7 +41,9 @@ JPEG path. Ink lasts until exit. Use screenshot:true for an image annotation.
 Await every call. A desktop failure ends the script. Inspect status, calls
 and executed before retrying. executed counts confirmed batch operations.
 With partial:true the last operation may also have affected the target.
-Import the embedded Playwright API or use the built-in browser globals.
+Import Playwright and the built-in path, url and buffer helpers, or use
+the browser globals. Await the work you start. A final async IIFE from
+a standalone recording is also awaited.
 Only --module-root enables local imports. No Node, shell or general file API.
 Review scripts and imports before running them. They can operate real
 applications and pages can use the network. Ctrl+C stops the script.
@@ -101,11 +103,15 @@ fn read(reader: impl Read) -> Result<String> {
 
 impl Args {
     pub async fn execute(mut self, home: PathBuf, out: &mut Value) -> Result<()> {
+        // Only a file explicitly selected by the CLI gets a host path.
+        // Inline code and stdin retain synthetic source names.
         let source = self
             .file
             .as_deref()
-            .and_then(|v| v.to_str())
-            .map(str::to_owned);
+            .filter(|v| *v != std::path::Path::new("-"))
+            .map(std::path::absolute)
+            .transpose()?
+            .and_then(|v| v.to_str().map(str::to_owned));
         let code = match self.file.take() {
             None => self.code.take().expect("required by clap"),
             Some(path) => {

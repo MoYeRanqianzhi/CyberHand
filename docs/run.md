@@ -42,6 +42,10 @@ ch run --file inspect.js --args '{"window":"窗口 ID"}'
 
 CLI 和 Harness 的 `run` 可以直接从 `playwright`、`playwright-core` 导入内置浏览器接口，从 `@playwright/test` 或 `playwright/test` 导入 `expect`。支持静态导入、`await import("playwright")` 和 `require("playwright")`。模块名需写成字符串字面量。使用 `test()`、夹具或测试配置时请用 `ch test`。
 
+可以直接运行录制器生成的独立 JavaScript。若入口的最后一条语句是 `(async () => { … })()` 或 `(async function () { … })()`，`run` 会等它完成并报告异常。需要返回数据时请写 `return`。其他并发任务仍需在脚本里显式等待。
+
+内置的 `buffer` 提供 `Buffer`，`url` 提供 `URL`、`URLSearchParams`、`fileURLToPath` 和 `pathToFileURL`。`path` 支持当前系统的路径拼接、解析、格式化和相对路径计算。三者都接受 `node:` 前缀。可用 `path.join(__dirname, "fixture.txt")` 或 `fileURLToPath(new URL("./fixture.txt", import.meta.url))` 指定脚本旁的文件。`path.resolve` 以项目根目录或单文件的所在目录为基准。未指定目录的内联脚本只处理相对路径和显式传入的绝对路径。路径计算不授予读写权限。
+
 ```js
 import { chromium } from "playwright"
 import { expect } from "@playwright/test"

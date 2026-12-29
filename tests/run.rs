@@ -66,6 +66,12 @@ fn run_links_browser_imports_without_an_external_runtime() -> Result<()> {
         import { chromium as engine } from 'playwright';
         import { expect } from '@playwright/test';
         import { value } from './helper.js';
+        import path from 'node:path';
+        import { fileURLToPath } from 'url';
+        const {Buffer} = require('node:buffer');
+        expect(fileURLToPath(import.meta.url)).toBe(__filename);
+        expect(path.join(__dirname, 'x', '..', 'entry.ts')).toBe(__filename);
+        expect(Buffer.from('abc').toString('hex')).toBe('616263');
         const other = require('playwright-core');
         const api = await import('playwright');
         expect(value).toBe(3);
@@ -94,6 +100,13 @@ fn run_links_browser_imports_without_an_external_runtime() -> Result<()> {
         json!(["chromium", "firefox", "webkit", "undefined"]),
         "{data}"
     );
+    // Standalone codegen scripts rely on a trailing async invocation.
+    // A clean exit before that promise settles hides the original error.
+    let failure = command(root.path())
+        .arg("const {chromium}=require('playwright'); (async()=>{await Promise.resolve(); throw Error(chromium.name()+' failed')})();")
+        .output()?;
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stdout).contains("chromium failed"));
     Ok(())
 }
 

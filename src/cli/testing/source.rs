@@ -4,7 +4,7 @@
 use super::{discover::External, inline::Literal, tsconfig::Resolver};
 use crate::{
     agent::files,
-    script::{SOURCE_BYTES, Script, Source},
+    script::{SOURCE_BYTES, Script, Source, library::Library},
 };
 use anyhow::{Context, Result, bail, ensure};
 use oxc_allocator::Allocator;
@@ -27,6 +27,18 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+// Match ordinary drive paths against Rust's canonical root
+// lexically. Never probe arbitrary client paths or network shares.
+pub(super) fn display_path(file: &Path) -> &Path {
+    #[cfg(windows)]
+    if let Some(plain) = file.to_str().and_then(|p| p.strip_prefix(r"\\?\"))
+        && Path::new(plain).is_absolute()
+    {
+        return Path::new(plain);
+    }
+    file
+}
 
 pub(super) fn read(path: &Path) -> Result<String> {
     let mut content = String::new();
@@ -323,9 +335,9 @@ impl<'a> Modules<'a> {
     fn project(&mut self) -> Result<&mut Resolver<'a>> {
         match self {
             Self::Tests(r) | Self::Script(Some(r)) => Ok(r),
-            Self::Script(None) => bail!(
-                "run only imports the built-in Playwright API. Use --module-root for project modules"
-            ),
+            Self::Script(None) => {
+                bail!("run only imports built-in modules. Use --module-root for project modules")
+            }
         }
     }
 }
@@ -333,6 +345,7 @@ impl<'a> Modules<'a> {
 #[derive(Clone, Copy)]
 enum Import {
     Builtin(bool),
+    Library(Library),
     File(usize),
 }
 
@@ -341,12 +354,18 @@ impl Import {
     /// A dynamic import discovers the file now but evaluates it only
     /// when execution reaches the expression in its own interpreter.
     fn resolve(
+        unit: &mut Unit,
         resolver: &mut Modules<'_>,
         file: &Path,
         paths: &mut Vec<PathBuf>,
         name: &str,
         json: bool,
     ) -> Result<Self> {
+        if let Some(library) = Library::named(name) {
+            ensure!(!json, "expected JSON module {name}");
+            unit.libraries.insert(library);
+            return Ok(Import::Library(library));
+        }
         match name {
             "@playwright/test" | "playwright/test" | "cyberhand/test" | "playwright"
             | "playwright-core" => {
@@ -375,6 +394,7 @@ impl Import {
     fn namespace(self) -> String {
         match self {
             Self::Builtin(_) => "__chTestAPI".into(),
+            Self::Library(library) => library.binding().into(),
             Self::File(i) => format!("__chModule{i}"),
         }
     }
@@ -403,6 +423,16 @@ impl Import {
                     bail!("use ch test and import {field} from @playwright/test")
                 }
                 Ok(format!("__chTestAPI.{field}"))
+            }
+            Self::Library(library) => {
+                if field == "default" {
+                    return Ok(self.namespace());
+                }
+                ensure!(
+                    library.fields().contains(&field),
+                    "unknown utility import {field}"
+                );
+                Ok(format!("{}.{field}", library.binding()))
             }
             Self::File(i) => {
                 unit.required.push((i, field.to_owned()));
@@ -479,6 +509,8 @@ fn synchronous(units: &[Unit], paths: &[PathBuf]) -> Result<BTreeSet<usize>> {
 #[derive(Default)]
 struct Unit {
     common: CommonJs,
+    libraries: BTreeSet<Library>,
+    import_meta: bool,
     top_level_await: bool,
     resources: Option<bool>,
     literals: Vec<Literal>,
@@ -508,7 +540,7 @@ impl Unit {
                 "unsupported import attributes for {name}"
             );
         }
-        let module = Import::resolve(resolver, file, paths, name, json.is_some())?;
+        let module = Import::resolve(self, resolver, file, paths, name, json.is_some())?;
         if let Import::File(index) = module
             && !self.imports.contains(&index)
         {
@@ -845,6 +877,28 @@ fn parse(
         ..Unit::default()
     };
     let mut edits = vec![];
+    // Standalone recordings start their work in a trailing async IIFE.
+    // The interpreter has no Node event loop keeping that promise alive.
+    // Join it before run releases its browsers, while leaving the return
+    // value opt-in and preserving concurrent work earlier in the script.
+    if entry
+        && let Some(Statement::ExpressionStatement(stmt)) = parsed
+            .program
+            .body
+            .iter()
+            .rev()
+            .find(|statement| !matches!(statement, Statement::EmptyStatement(_)))
+        && let Expression::CallExpression(call) = stmt.expression.get_inner_expression()
+        && match call.callee.get_inner_expression() {
+            Expression::ArrowFunctionExpression(function) => function.r#async,
+            Expression::FunctionExpression(function) => function.r#async && !function.generator,
+            _ => false,
+        }
+    {
+        let start = stmt.span.start;
+        edits.push((Span::new(start, start), ";await ".to_owned()));
+        unit.top_level_await = true;
+    }
     let mut blocks = BTreeMap::new();
     let mut aliases = BTreeMap::new();
     let mut locals = vec![];
@@ -977,7 +1031,11 @@ fn parse(
                 } else if let Import::File(i) = module {
                     unit.stars.push(i);
                 } else {
-                    for field in API {
+                    let fields = match module {
+                        Import::Library(library) => library.fields(),
+                        _ => &API,
+                    };
+                    for &field in fields {
                         if !module.provides(field) {
                             continue;
                         }
@@ -1005,6 +1063,10 @@ fn parse(
     // or local named require, exports, or module keeps its JS meaning.
     for node in semantic.nodes().iter() {
         match node.kind() {
+            AstKind::ImportMeta(meta) => {
+                unit.import_meta = true;
+                edits.push((meta.span, "__chMeta".to_owned()));
+            }
             AstKind::IdentifierReference(id) if semantic.is_reference_to_global_variable(id) => {
                 match id.name.as_str() {
                     "module" => unit.common.module = true,
@@ -1025,17 +1087,18 @@ fn parse(
                     bail!("require needs a literal project module name")
                 };
                 let name = specifier.value.as_str().context("invalid module name")?;
-                let replacement = match Import::resolve(resolver, path, paths, name, false)? {
-                    Import::Builtin(true) => "__chTestAPI".to_string(),
-                    Import::Builtin(false) => {
-                        unit.common.test = true;
-                        "__chRequireTest()".to_string()
-                    }
-                    Import::File(i) => {
-                        unit.common.requires.insert(i);
-                        format!("__chRequire{i}()")
-                    }
-                };
+                let replacement =
+                    match Import::resolve(&mut unit, resolver, path, paths, name, false)? {
+                        module @ (Import::Builtin(true) | Import::Library(_)) => module.namespace(),
+                        Import::Builtin(false) => {
+                            unit.common.test = true;
+                            "__chRequireTest()".to_string()
+                        }
+                        Import::File(i) => {
+                            unit.common.requires.insert(i);
+                            format!("__chRequire{i}()")
+                        }
+                    };
                 edits.push((call.span, replacement));
             }
             AstKind::AwaitExpression(_)
@@ -1086,9 +1149,18 @@ fn parse(
             "unsupported dynamic import options"
         );
         let name = specifier.value.as_str().context("invalid module name")?;
-        let module = Import::resolve(resolver, path, paths, name, expr.options.is_some())?;
+        let module = Import::resolve(
+            &mut unit,
+            resolver,
+            path,
+            paths,
+            name,
+            expr.options.is_some(),
+        )?;
         let expression = match module {
-            Import::Builtin(_) => "Promise.resolve(__chTestAPI)".to_owned(),
+            Import::Builtin(_) | Import::Library(_) => {
+                format!("Promise.resolve({})", module.namespace())
+            }
             Import::File(i) => format!("__chDynamic(__chLoad{i},()=>__chModule{i})"),
         };
         edits.push((expr.span, expression));
@@ -1211,7 +1283,13 @@ fn link(mut resolver: Modules<'_>, path: &Path, mut entry: Option<String>) -> Re
         );
         // Mere occurrences of "import" in strings or comments should
         // not give an ordinary script a module wrapper or Node globals.
-        if run && sources.is_empty() && source.columns.is_empty() {
+        if run
+            && sources.is_empty()
+            && source.columns.is_empty()
+            && !units[0].common.dirname
+            && !units[0].common.filename
+            && !units[0].common.active()
+        {
             source.first = 1;
             return Ok(Program {
                 code: units.pop().unwrap().body,
@@ -1236,6 +1314,19 @@ fn link(mut resolver: Modules<'_>, path: &Path, mut entry: Option<String>) -> Re
         // A default import and a namespace import share one browser API.
         // Keep the circular default non-enumerable for JSON results.
         code.push_str("const __chTestAPI={chromium,firefox,webkit,_electron,_android,expect,selectors,devices,request,errors};Object.defineProperty(__chTestAPI,'default',{get:()=>__chTestAPI});");
+    }
+    // Inline code has no ambient host directory. File-backed scripts
+    // and projects resolve relative names against the source they own.
+    let base = match &resolver {
+        Modules::Tests(project) | Modules::Script(Some(project)) => project.root,
+        Modules::Script(None) => path.parent().unwrap_or(Path::new(".")),
+    };
+    for library in units
+        .iter()
+        .flat_map(|u| &u.libraries)
+        .collect::<BTreeSet<_>>()
+    {
+        library.declare(&mut code, display_path(base))?;
     }
     let sync = synchronous(&units, &paths)?;
     if units.iter().any(|u| u.common.test) {
@@ -1310,7 +1401,17 @@ fn link(mut resolver: Modules<'_>, path: &Path, mut entry: Option<String>) -> Re
         if let Some((open, _)) = &scope {
             code.push_str(open)
         }
-        unit.common.bindings(i, &paths[i], &mut code)?;
+        let path = display_path(&paths[i]);
+        unit.common.bindings(i, path, &mut code)?;
+        if unit.import_meta {
+            // A synthetic source name is a label, never a route back to
+            // the launcher's directory or a file-loading primitive.
+            let url = reqwest::Url::from_file_path(path)
+                .map(|url| url.to_string())
+                .unwrap_or_else(|_| "cyberhand:run".to_owned());
+            let meta = serde_json::json!({"url":url, "filename":path, "dirname":path.parent(), "main":run && i==0});
+            write!(code, "const __chMeta={meta};")?;
+        }
         write!(&mut code, "__chModule{i}={{")?;
         for (key, expr) in fields {
             write!(

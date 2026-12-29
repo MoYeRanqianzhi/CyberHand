@@ -24,17 +24,8 @@ pub(super) struct Watch {
     dirty: bool,
 }
 
-// Match an editor's normal drive path against Rust's canonical root
-// lexically. Never probe arbitrary client paths or network shares.
-pub(super) fn display(file: &Path) -> &Path {
-    #[cfg(windows)]
-    if let Some(plain) = file.to_str().and_then(|p| p.strip_prefix(r"\\?\"))
-        && Path::new(plain).is_absolute()
-    {
-        return Path::new(plain);
-    }
-    file
-}
+pub(super) use super::super::source::display_path as display;
+
 fn input(root: &Path, file: &Path) -> Option<PathBuf> {
     let relative = if file.is_absolute() {
         display(file).strip_prefix(display(root)).ok()?

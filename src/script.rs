@@ -1,6 +1,8 @@
 //! A script owns only data and promises. The host installs a fixed list of
 //! operations for this invocation and services their requests on its own
 //! thread. No desktop lease, model client or filesystem handle enters JS.
+pub(crate) mod library;
+
 use anyhow::{Result, anyhow, ensure};
 use psychoscript::{HostFunction, HostValue, Limits, ProgramOptions, Returned, Runtime};
 use serde_json::{Value, json};
@@ -701,6 +703,9 @@ impl Script {
             && (code.contains("import")
                 || code.contains("require")
                 || code.contains("using")
+                || code.contains("async")
+                || code.contains("__dirname")
+                || code.contains("__filename")
                 || file.is_some_and(|name| {
                     [".ts", ".mts", ".cts", ".tsx", ".jsx"]
                         .iter()
@@ -876,6 +881,17 @@ impl Script {
                     ("args", HostValue::from_json(&args)),
                     ("require", HostValue::Undefined),
                 ];
+                if browser || testing {
+                    // The same pure path conversions are available to test
+                    // reporters without granting them any browser operations.
+                    globals.push((
+                        "__chNativePath",
+                        HostFunction::new(|args, _| {
+                            library::call(&args).map_err(|error| HostValue::from(error.to_string()))
+                        })
+                        .into(),
+                    ));
+                }
                 if browser {
                     globals.push(("__chDelay", functions.delay(None, None, false)));
                     globals.push(("__chDeadline", functions.delay(None, None, true)));

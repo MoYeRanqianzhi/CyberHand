@@ -179,7 +179,7 @@ struct Project {
 }
 
 pub(super) struct Resolver<'a> {
-    root: &'a Path,
+    pub(super) root: &'a Path,
     fixed: Option<&'a Path>,
     pub external: &'a External,
     projects: BTreeMap<PathBuf, Project>,
