@@ -5252,19 +5252,25 @@ def check_android(cli, root):
                 self.wfile.write(b"OKAY%04x"%len(data)+data)
                 self.rfile.read(1)
                 return
-            assert command=="host:transport-id:234",command
+            if command=="host:devices":
+                data=b"fixture\tdevice\n"
+                self.wfile.write(b"OKAY%04x"%len(data)+data)
+                return
+            assert command in ("host:transport-id:234","host:transport:fixture"),command
             self.wfile.write(b"OKAY")
             command=self.request_text()
             seen.append(command)
             self.wfile.write(b"OKAY")
-            if command=="exec:getprop ro.product.model":
+            if command in ("exec:getprop ro.product.model","shell:getprop ro.product.model"):
                 self.wfile.write(b"Mobile test\n")
-            elif command=="exec:cat /proc/net/unix":
+            elif command in ("exec:cat /proc/net/unix","shell:cat /proc/net/unix | grep webview_devtools_remote"):
                 if opened:
                     self.wfile.write(("0000: 0000 0000 00010000 0001 01 98 @"+view+"\n").encode())
             elif command=="exec:ps -A -o PID,NAME":
                 self.wfile.write(b"PID NAME\n425 example.app\n")
-            elif command=="exec:fixture":
+            elif command=="shell:ps -A | grep 425":
+                self.wfile.write(b"u0_a1 425 1 example.app\n")
+            elif command in ("exec:fixture","shell:fixture"):
                 opened=True
                 self.wfile.write(expected)
             elif command.startswith("exec:file=$(mktemp "):
@@ -5298,7 +5304,7 @@ def check_android(cli, root):
                         assert msg["op"]=="type",msg
                     reply=json.dumps({"result":result}).encode()
                     self.wfile.write(len(reply).to_bytes(4,"big")+reply)
-            elif command=="exec:screencap -p":
+            elif command in ("exec:screencap -p","shell:screencap -p"):
                 self.wfile.write(b"\x89PNG\r\n\x1a\n")
             elif command=="shell:echo":
                 self.wfile.write(self.rfile.readline())
@@ -5418,6 +5424,48 @@ def check_android(cli, root):
             assert actions[-1]==0 and actions.count(0)==actions.count(1)+1,actions
             assert 261 in actions and 262 in actions and actions.index(261)<actions.index(262),actions
             assert "exec:other" not in seen and "shell:other" not in seen
+            owned=cli("--browser-root=mobile",r"""
+                const server=await _android.launchServer()
+                const d=await _android.connect(server.wsEndpoint(),{timeout:4000})
+                const denied=[]
+                try{
+                    for(const op of [()=>d.shell("other"),()=>d.open("shell:other"),
+                        ()=>_android.connect(server.wsEndpoint()),()=>_android.connect("ws://127.0.0.1:2/untrusted")]){
+                        try{await op()}catch(error){denied.push(error.message)}
+                    }
+                    const page=await d.webViews()[0].page()
+                    await page.setContent('<button onclick="this.textContent=7">Go</button>')
+                    await page.getByRole("button").click()
+                    const ctx=await d.launchBrowser({colorScheme:"dark"})
+                    const sizes=[ctx.pages().length,page.context().pages().length]
+                    const value=await page.locator("button").textContent()
+                    await page.context().close()
+                    const dark=await ctx.pages()[0].evaluate(()=>matchMedia("(prefers-color-scheme:dark)").matches)
+                    await ctx.close()
+                    await d.fill({res:"name"},"Remote")
+                    const found=await d.info({hasChild:{selector:{text:/remote/i}}},{timeout:3000})
+                    await d.wait({text:"Name"},{state:"gone",timeout:3000})
+                    await d.input.swipe({x:1,y:2},[{x:4,y:7}],2)
+                    const stream=await d.open("shell:echo")
+                    await stream.write(new TextEncoder().encode("wire\n"))
+                    const result=await new Promise(resolve=>stream.once("data",b=>resolve(b.toString())))
+                    await stream.close()
+                    await d.push("input.txt","/data/local/tmp/test")
+                    await d.installApk(new TextEncoder().encode("package"))
+                    const image=await d.screenshot()
+                    await d.close()
+                    const next=await _android.connect(server.wsEndpoint(),{timeout:3500})
+                    const text=(await next.shell("fixture")).toString()
+                    await next.close()
+                    return [sizes,value,dark,found.children[0].text,result,image.length,text,denied]
+                }finally{
+                    await d.close()
+                    await server.close()
+                }
+            """,entry="run")["result"]
+            assert owned[:7]==[[1,1],"7",True,"Remote","wire\n",8,"fixture\n"] and len(owned[7])==4,owned
+            assert not failed,failed
+            print("CyberHand Android client, context isolation and reconnect passed.")
             if os.environ.get("CH_TEST_PLAYWRIGHT_CORE"):
                 # Use the official client solely as an interoperability
                 # peer. A local test service passes it the ephemeral URL.
@@ -5480,6 +5528,62 @@ def check_android(cli, root):
                         print("Official Android client against CyberHand passed.")
                     finally:
                         guest.shutdown()
+                # An official Android server talks to the fixture only.
+                # It may discover a WebView but must never receive a UI
+                # request or an unapproved package restart.
+                listener=r"""
+                    const {_android}=require(process.env.CH_TEST_PLAYWRIGHT_CORE)
+                    ;(async()=>{
+                        const server=await _android.launchServer({
+                            host:"127.0.0.1",adbHost:"127.0.0.1",adbPort:Number(process.argv[1]),
+                            deviceSerialNumber:"fixture",omitDriverInstall:true
+                        })
+                        console.log(server.wsEndpoint())
+                        process.stdin.resume()
+                        process.stdin.once("end",async()=>await server.close())
+                    })().catch(e=>{console.error(e);process.exitCode=1})
+                """
+                with subprocess.Popen(["node","-e",listener,str(adb.server_address[1])],
+                        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as peer_server:
+                    try:
+                        url=peer_server.stdout.readline().strip()
+                        assert url.startswith("ws://127.0.0.1:"),url
+                        grants={k:v for k,v in preset.items() if k not in ("port","ui")}
+                        remote={"wsEndpoint":url,"device":grants,"wsHeaders":{"X-Fixture":"ok"}}
+                        presets={"peer":{"androidConnect":remote},
+                            "other":{"androidConnect":dict(remote,device=dict(grants,serial="other"))}}
+                        (root/"home"/"browser.jsonc").write_text(json.dumps({"presets":presets}),encoding="utf8")
+                        data=cli("--browser-root=mobile",r"""
+                            const denied=[]
+                            for(const opts of [{preset:"other"},{preset:"peer",headers:{"X-Fixture":"bad"}}]){
+                                try{await _android.connect(args.url,{...opts,timeout:3000})}catch(error){denied.push(error.message)}
+                            }
+                            const d=await _android.connect(args.url,{preset:"peer",timeout:5000})
+                            try{
+                                for(const op of [()=>d.shell("other"),()=>d.tap({res:"name"}),()=>d.launchBrowser()]){
+                                    try{await op()}catch(error){denied.push(error.message)}
+                                }
+                                const v=await d.webView({pkg:"example.app"},{timeout:2000})
+                                const page=await v.page()
+                                await page.setContent('<button onclick="this.innerText=99">Click</button>')
+                                await page.getByRole("button").click()
+                                const text=await page.locator("button").textContent()
+                                await page.context().close()
+                                const socket=await d.open("shell:echo")
+                                await socket.write(new TextEncoder().encode("hello\n"))
+                                const echoed=await new Promise(resolve=>socket.once("data",b=>resolve(b.toString())))
+                                await socket.close()
+                                const image=await d.screenshot()
+                                const result=await d.shell("fixture")
+                                return [d.serial(),d.model(),v.pid(),text,echoed,image.length,result.toString(),denied]
+                            }finally{await d.close()}
+                        ""","--args="+json.dumps({"url":url}),entry="run")["result"]
+                        assert data[:7]==["fixture","Mobile test",425,"99","hello\n",8,"fixture\n"] and len(data[-1])==5,data
+                        assert not failed,failed
+                        print("CyberHand Android client against official Android server passed.")
+                    finally:
+                        peer_server.stdin.close()
+                        assert peer_server.wait(timeout=8)==0,peer_server.stderr.read()
             print("Android grants, device lease, binary transfers, browser launch and WebView page passed.")
         finally:
             adb.shutdown()

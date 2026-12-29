@@ -1,6 +1,7 @@
 //! In-process Playwright protocol client for an explicitly supplied
 //! endpoint. The remote browser owns contexts, pages and evaluation
 //! worlds. A connection never opens a second native debugger transport.
+pub(super) mod android;
 mod api;
 pub use api::PlaywrightApiRequestContext;
 mod artifact;
@@ -226,12 +227,15 @@ impl PlaywrightBrowser {
     /// Disconnect without sending a browser-wide shutdown command.
     pub async fn close(mut self) -> Result<()> {
         self.release_input();
-        // Only a private context with a requested local copy needs a
-        // graceful video flush. Shared contexts stay with their owner.
+        // Flush private video copies and release a device's single
+        // context before disconnecting. Shared contexts stay with their owner.
         let recording = self.rpc.state(|s| {
             self.contexts
                 .iter()
-                .filter(|(name, id)| self.private.contains(*name) && s.movies.saving(id))
+                .filter(|(name, id)| {
+                    self.private.contains(*name)
+                        && (s.movies.saving(id) || s.object(&self.root, "AndroidDevice").is_ok())
+                })
                 .map(|(name, _)| name.clone())
                 .collect::<Vec<_>>()
         });
@@ -385,6 +389,10 @@ impl PlaywrightBrowser {
             ensure!(self.contexts().is_empty(), "browser already has a context");
             ""
         };
+        ensure!(
+            self.rpc.state(|s| s.object(&self.root, "Browser").is_ok()),
+            "an Android browser exposes only its initial context"
+        );
         let isolated = reuse && self.isolated_reuse();
         let engines = if isolated {
             self.rpc

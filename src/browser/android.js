@@ -58,10 +58,10 @@ function __chAndroid(host,delay,errors,session){
             for(;;){
                 let reply
                 try{
-                    reply=await call("ui",{selector:query,operation:{kind,...params},
+                    reply=await call("ui",{selector:query,operation:{kind,...params,...(kind==="wait"?{gone:opts.state==="gone"}:{})},
                         timeout:ms?Math.max(1,end-Date.now()):0})
                 }catch(error){
-                    if(/Android (operation|command) timed out/.test(error.message))throw failed()
+                    if(/Android (operation|command|[a-zA-Z]+) timed out|Playwright \w+ timed out|Timeout .* exceeded/.test(error.message))throw failed()
                     throw error
                 }
                 if(kind==="snapshot")return reply
@@ -250,6 +250,13 @@ function __chAndroid(host,delay,errors,session){
     }
     return {
         setDefaultTimeout(ms){defaultTimeout=duration(ms)},
+        async connect(endpoint,options={}){
+            const row=await send("connect",{endpoint,preset:options.preset,headers:options.headers,
+                slowMo:Math.ceil(duration(options.slowMo??0)),timeout:Math.ceil(duration(options.timeout??defaultTimeout))})
+            const linked=device(row)
+            known.set(row.id,linked)
+            return linked.api
+        },
         async launchServer(options={}){
             const row=await send("launch-server",options)
             let closed=false,stopping

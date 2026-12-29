@@ -5,8 +5,11 @@ use super::{Controller, Pool};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cyberhand_computer_use::browser::{
-    Browser, ServerOptions,
-    android::{AndroidDevice, AndroidOptions, AndroidServer, AndroidSocket, AndroidWebView},
+    ServerOptions,
+    android::{
+        AndroidConnectOptions, AndroidDevice, AndroidOptions, AndroidServer, AndroidSocket,
+        AndroidWebView, PlaywrightAndroidDevice, PlaywrightAndroidSocket, PlaywrightAndroidWebView,
+    },
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,14 +30,119 @@ struct Server {
     _lease: File,
 }
 
+// The outer handle owns either a local ADB connection or a Playwright
+// connection. A view from a previous attachment can never choose which
+// transport receives a command.
+enum Link {
+    Local(Box<AndroidDevice>),
+    Remote(Box<PlaywrightAndroidDevice>),
+}
+#[derive(PartialEq, Eq, Clone)]
+enum View {
+    Local(AndroidWebView),
+    Remote(PlaywrightAndroidWebView),
+}
+enum Stream {
+    Local(AndroidSocket),
+    Remote(PlaywrightAndroidSocket),
+}
+impl Stream {
+    async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        match self {
+            Self::Local(s) => s.write(bytes).await,
+            Self::Remote(s) => s.write(bytes).await,
+        }
+    }
+    async fn read(&mut self) -> Result<Vec<u8>> {
+        match self {
+            Self::Local(s) => s.read().await,
+            Self::Remote(s) => s.read().await,
+        }
+    }
+}
+
+impl Link {
+    fn close(&self) {
+        match self {
+            Self::Local(d) => d.close(),
+            Self::Remote(d) => d.stop(),
+        }
+    }
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Local(d) => d.is_closed(),
+            Self::Remote(d) => d.is_closed(),
+        }
+    }
+    fn serial(&self) -> &str {
+        match self {
+            Self::Local(d) => d.serial(),
+            Self::Remote(d) => d.serial(),
+        }
+    }
+    fn model(&self) -> &str {
+        match self {
+            Self::Local(d) => d.model(),
+            Self::Remote(d) => d.model(),
+        }
+    }
+    async fn web_views(&self) -> Result<Vec<View>> {
+        Ok(match self {
+            Self::Local(d) => d.web_views().await?.into_iter().map(View::Local).collect(),
+            Self::Remote(d) => d.web_views()?.into_iter().map(View::Remote).collect(),
+        })
+    }
+    async fn screenshot(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Local(d) => d.screenshot().await,
+            Self::Remote(d) => d.screenshot().await,
+        }
+    }
+    async fn shell(&self, command: &str) -> Result<Vec<u8>> {
+        match self {
+            Self::Local(d) => d.shell(command).await,
+            Self::Remote(d) => d.shell(command).await,
+        }
+    }
+    async fn open(&self, command: &str) -> Result<Stream> {
+        Ok(match self {
+            Self::Local(d) => Stream::Local(d.open(command).await?),
+            Self::Remote(d) => Stream::Remote(d.open(command).await?),
+        })
+    }
+    async fn push(&self, bytes: &[u8], path: &str, mode: u32) -> Result<()> {
+        match self {
+            Self::Local(d) => d.push(bytes, path, mode).await,
+            Self::Remote(d) => d.push(bytes, path, mode).await,
+        }
+    }
+    async fn install_apk(&self, bytes: &[u8], args: Option<&[String]>) -> Result<()> {
+        match self {
+            Self::Local(d) => d.install_apk(bytes, args).await,
+            Self::Remote(d) => d.install_apk(bytes, args).await,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemotePreset {
+    ws_endpoint: String,
+    #[serde(default)]
+    ws_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    allow_device_ui: bool,
+    device: AndroidOptions,
+}
+
 struct Device {
     owner: String,
     run: Uuid,
     preset: String,
-    address: std::net::SocketAddr,
-    device: AndroidDevice,
-    views: RefCell<BTreeMap<Uuid, AndroidWebView>>,
-    sockets: RefCell<BTreeMap<Uuid, Rc<Mutex<AndroidSocket>>>>,
+    address: Option<std::net::SocketAddr>,
+    device: Link,
+    views: RefCell<BTreeMap<Uuid, View>>,
+    sockets: RefCell<BTreeMap<Uuid, Rc<Mutex<Stream>>>>,
     // The same ADB transport may be visible to several resident hosts.
     // Releasing the OS lock never removes another host's lock file.
     _lease: File,
@@ -105,7 +213,11 @@ impl Device {
                 .iter()
                 .find_map(|(k, v)| (*v == view).then_some(*k))
                 .unwrap_or_else(Uuid::new_v4);
-            rows.push(json!({"id":id.to_string(),"pkg":view.pkg,"pid":view.pid,"socketName":view.socket_name}));
+            let (pkg, pid, name) = match &view {
+                View::Local(v) => (&v.pkg, v.pid, &v.socket_name),
+                View::Remote(v) => (&v.pkg, v.pid, &v.socket_name),
+            };
+            rows.push(json!({"id":id.to_string(),"pkg":pkg,"pid":pid,"socketName":name}));
             views.insert(id, view);
         }
         Ok(Value::Array(rows))
@@ -124,10 +236,35 @@ impl Device {
                 let kind = string(&operation, "kind")?.to_owned();
                 let ms = p["timeout"].as_u64().context("expected Android timeout")?;
                 let work = async {
+                    let limit = Duration::from_millis(ms);
                     if matches!(kind.as_str(), "info" | "snapshot" | "wait") {
-                        let info = device
-                            .info(selector.as_ref().context("expected Android selector")?)
-                            .await?;
+                        let target = selector.as_ref().context("expected Android selector")?;
+                        let info = match device {
+                            Link::Local(d) => d.info(target).await?,
+                            Link::Remote(d) => {
+                                // Yield the IPC lane between misses, so a
+                                // concurrent fill can satisfy this waiter.
+                                let slice = Duration::from_millis(150);
+                                if kind == "wait" {
+                                    let gone = operation["gone"] == true;
+                                    return match timeout(slice, d.wait(target, gone, limit)).await {
+                                        Ok(result) => {
+                                            result?;
+                                            Ok(json!(!gone))
+                                        }
+                                        Err(_) => Ok(json!(gone)),
+                                    };
+                                }
+                                if kind == "snapshot" {
+                                    timeout(slice, d.info(target, limit))
+                                        .await
+                                        .ok()
+                                        .transpose()?
+                                } else {
+                                    Some(d.info(target, limit).await?)
+                                }
+                            }
+                        };
                         return if kind == "wait" {
                             Ok(json!(info.is_some()))
                         } else {
@@ -138,7 +275,14 @@ impl Device {
                         operation["kind"] = json!("press");
                     }
                     let action = serde_json::from_value(operation)?;
-                    Ok(json!(device.act(selector.as_ref(), action).await?))
+                    let done = match device {
+                        Link::Local(d) => d.act(selector.as_ref(), action).await?,
+                        Link::Remote(d) => {
+                            d.act(selector.as_ref(), action, limit).await?;
+                            true
+                        }
+                    };
+                    Ok(json!(done))
                 };
                 return if ms == 0 {
                     Box::pin(work).await
@@ -250,10 +394,10 @@ fn catalog<'a>(home: &Path, p: &'a Value) -> Result<(&'a str, Vec<AndroidOptions
 
 fn lease(home: &Path, grant: &AndroidOptions) -> Result<File> {
     let address = grant.address()?;
-    let key = format!(
-        "{:x}",
-        Sha256::digest(format!("{}\0{}", address, grant.serial))
-    );
+    lease_key(home, &format!("{}\0{}", address, grant.serial))
+}
+fn lease_key(home: &Path, identity: &str) -> Result<File> {
+    let key = format!("{:x}", Sha256::digest(identity));
     let path = home.join("browser-devices");
     std::fs::create_dir_all(&path)?;
     let lock = File::options()
@@ -267,6 +411,101 @@ fn lease(home: &Path, grant: &AndroidOptions) -> Result<File> {
 }
 
 impl Pool {
+    async fn connect_android(&self, home: &Path, owner: &Controller, p: &Value) -> Result<Value> {
+        let run = run_id(p)?;
+        let endpoint = string(p, "endpoint")?;
+        ensure!(!endpoint.is_empty(), "expected Android endpoint");
+        let ms = p["timeout"]
+            .as_u64()
+            .context("invalid Android connection timeout")?;
+        let timeout = Duration::from_millis(if ms == 0 { 300_000 } else { ms.min(300_000) });
+        let slow_mo = Duration::from_millis(
+            p["slowMo"]
+                .as_u64()
+                .filter(|&v| v <= 300_000)
+                .context("invalid Android slowMo")?,
+        );
+        // No persistent file is created for an address supplied only by a script.
+        let reserve = || lease_key(home, &format!("android-ws\0{endpoint}"));
+        let local = {
+            let store = self.4.borrow();
+            store
+                .servers
+                .values()
+                .find(|s| s.server.ws_endpoint() == endpoint)
+                .map(|s| {
+                    ensure!(
+                        s.owner == owner.key && s.run == run,
+                        "Android server belongs to another run"
+                    );
+                    ensure!(
+                        p.get("headers").is_none() && p.get("preset").is_none(),
+                        "a local Android publication uses its own settings"
+                    );
+                    Ok::<_, anyhow::Error>(s.server.connect(timeout, slow_mo))
+                })
+                .transpose()?
+        };
+        let (lock, device) = if let Some(open) = local {
+            (reserve()?, Box::pin(open).await?)
+        } else {
+            let preset = p
+                .get("preset")
+                .map(|_| string(p, "preset"))
+                .transpose()?
+                .unwrap_or("android");
+            let catalog: Value = crate::config::read_jsonc(home, "browser")?;
+            let settings: RemotePreset = serde_json::from_value(
+                catalog["presets"][preset]
+                    .get("androidConnect")
+                    .context(
+                        "use an androidConnect preset or an Android server published in this run",
+                    )?
+                    .clone(),
+            )?;
+            ensure!(
+                endpoint == settings.ws_endpoint,
+                "Android endpoint must match the host preset"
+            );
+            if let Some(headers) = p.get("headers") {
+                ensure!(
+                    headers == &serde_json::to_value(&settings.ws_headers)?,
+                    "Android headers must match the host preset"
+                )
+            }
+            (
+                reserve()?,
+                Box::pin(PlaywrightAndroidDevice::connect(
+                    &settings.ws_endpoint,
+                    AndroidConnectOptions {
+                        device: settings.device,
+                        headers: settings.ws_headers,
+                        allow_device_ui: settings.allow_device_ui,
+                        timeout,
+                        slow_mo,
+                    },
+                ))
+                .await?,
+            )
+        };
+        let id = Uuid::new_v4();
+        let d = Rc::new(Device {
+            owner: owner.key.clone(),
+            run,
+            preset: String::new(),
+            address: None,
+            device: Link::Remote(Box::new(device)),
+            views: Default::default(),
+            sockets: Default::default(),
+            _lease: lock,
+        });
+        let row = json!({"id":id.to_string(),"model":d.device.model(),"serial":d.device.serial(),"views":d.views().await?});
+        let mut store = self.4.borrow_mut();
+        ensure!(store.devices.len() < 32, "close an Android device first");
+        store.devices.insert(id, d);
+        Ok(row)
+    }
+
     async fn launch_android_server(
         &self,
         home: &Path,
@@ -352,7 +591,7 @@ impl Pool {
                 (d.owner == owner.key
                     && d.run == run
                     && d.preset == preset
-                    && d.address == address
+                    && d.address == Some(address)
                     && d.device.serial() == grant.serial
                     && !d.device.is_closed())
                 .then(|| (*id, d.clone()))
@@ -368,8 +607,8 @@ impl Pool {
                     owner: owner.key.clone(),
                     run,
                     preset: preset.to_owned(),
-                    address,
-                    device,
+                    address: Some(address),
+                    device: Link::Local(Box::new(device)),
                     views: Default::default(),
                     sockets: Default::default(),
                     _lease: lock,
@@ -402,7 +641,9 @@ impl Pool {
             self.3.as_ref().is_none_or(|d| d.origin_policy.is_none()),
             "Android cannot enforce HTTP origin filtering"
         );
-        let value = if action == "android-launch-server" {
+        let value = if action == "android-connect" {
+            self.connect_android(home, owner, p).await?
+        } else if action == "android-launch-server" {
             self.launch_android_server(home, owner, p).await?
         } else if action == "android-server-close" {
             let key = uuid(p, "server")?;
@@ -426,7 +667,10 @@ impl Pool {
             let (id, d) = self.4.borrow().device(owner, p)?;
             if action == "android-close" {
                 self.4.borrow_mut().devices.remove(&id);
-                d.device.close();
+                match &d.device {
+                    Link::Remote(remote) => remote.close().await,
+                    Link::Local(device) => device.close(),
+                }
                 Value::Null
             } else if action == "android-status" {
                 json!({"closed":d.device.is_closed()})
@@ -437,17 +681,30 @@ impl Pool {
         Ok(json!({"result":value}))
     }
 
-    pub(super) async fn android_browser(&self, owner: &Controller, p: &Value) -> Result<Browser> {
+    pub(super) async fn android_browser(
+        &self,
+        owner: &Controller,
+        p: &Value,
+        profile: &super::profile::Profile,
+    ) -> Result<super::Session> {
+        use super::Session;
         let (_, d) = self.4.borrow().device(owner, p)?;
         if let Some(launch) = p.get("androidLaunch") {
             ensure!(
                 p.get("androidView").is_none(),
                 "choose a browser or a WebView"
             );
-            return d
-                .device
-                .launch_browser(serde_json::from_value(launch.clone())?)
-                .await;
+            let launch = serde_json::from_value(launch.clone())?;
+            return Ok(match &d.device {
+                Link::Local(device) => {
+                    Session::Native(Box::new(device.launch_browser(launch).await?))
+                }
+                Link::Remote(device) => Session::Playwright(Box::new(
+                    device
+                        .launch_browser(launch, &profile.context_options())
+                        .await?,
+                )),
+            });
         }
         let view = d
             .views
@@ -455,6 +712,14 @@ impl Pool {
             .get(&uuid(p, "androidView")?)
             .cloned()
             .context("Android WebView closed")?;
-        d.device.connect_to_web_view(&view).await
+        match (&d.device, view) {
+            (Link::Local(device), View::Local(view)) => Ok(Session::Native(Box::new(
+                device.connect_to_web_view(&view).await?,
+            ))),
+            (Link::Remote(device), View::Remote(view)) => Ok(Session::Playwright(Box::new(
+                device.connect_to_web_view(&view).await?,
+            ))),
+            _ => bail!("WebView belongs to another Android connection"),
+        }
     }
 }

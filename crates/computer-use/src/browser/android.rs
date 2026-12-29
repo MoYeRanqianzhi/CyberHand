@@ -2,6 +2,10 @@
 //! speaks ADB's local server protocol itself. No adb process, USB
 //! enumeration, device pairing or driver installation occurs here.
 mod adb;
+pub use super::client::android::{
+    AndroidConnectOptions, PlaywrightAndroidDevice, PlaywrightAndroidSocket,
+    PlaywrightAndroidWebView,
+};
 pub use super::server::AndroidServer;
 mod input;
 mod launch;
@@ -31,7 +35,7 @@ use tokio::{
 };
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_BODY: usize = 64 << 20;
+pub(super) const MAX_BODY: usize = 64 << 20;
 
 /// Grants for one dedicated, already authenticated test device. The
 /// default grant allows identification only. Strings in command and
@@ -85,13 +89,67 @@ impl AndroidOptions {
         );
         Ok(SocketAddr::new(host, port))
     }
+
+    pub(super) fn stream_command(&self, command: &str) -> Result<&str> {
+        let command = self
+            .open
+            .get(command)
+            .context("Android socket not authorized")?;
+        ensure!(
+            command.starts_with("shell:")
+                || command.starts_with("exec:")
+                || command.starts_with("localabstract:"),
+            "unsupported Android stream"
+        );
+        Ok(command)
+    }
+
+    pub(super) fn destination(&self, path: &str, bytes: &[u8], mode: u32) -> Result<&str> {
+        let path = self
+            .push
+            .get(path)
+            .context("Android destination not authorized")?;
+        ensure!(
+            path.strip_prefix("/data/local/tmp/")
+                .is_some_and(|name| !name.is_empty()
+                    && !name.starts_with('.')
+                    && !name.contains(['/', ',', '\0', '\r', '\n'])),
+            "expected an Android test filename"
+        );
+        ensure!(
+            mode <= 0o777 && bytes.len() <= MAX_BODY,
+            "invalid Android file mode or size"
+        );
+        Ok(path)
+    }
+
+    pub(super) fn package_args(&self, bytes: &[u8], args: Option<&[String]>) -> Result<&[String]> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= MAX_BODY,
+            "invalid Android package size"
+        );
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let allowed = self
+            .install_apks
+            .get(&digest)
+            .context("Android package not authorized")?;
+        ensure!(
+            args.is_none_or(|a| a == allowed)
+                && allowed.iter().all(|v| !v.is_empty()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._=:".contains(&b)))
+                && !allowed.iter().any(|s| s == "-S"),
+            "Android package options must match the host preset"
+        );
+        Ok(allowed)
+    }
 }
 
 /// The ADB transport ID identifies one attachment, even when a new
 /// emulator later appears with the same serial number. A disconnected
 /// device is never reselected by name.
 pub struct AndroidDevice {
-    grant: AndroidOptions,
+    pub(super) grant: AndroidOptions,
     target: adb::Target,
     model: String,
     browser: tokio::sync::Mutex<Option<super::wire::WeakWire>>,
@@ -222,17 +280,7 @@ impl AndroidDevice {
     /// Only local fixture services and explicitly named shell processes
     /// are exposed. Host protocol commands cannot select a new device.
     pub async fn open(&self, command: &str) -> Result<AndroidSocket> {
-        let command = self
-            .grant
-            .open
-            .get(command)
-            .context("Android socket not authorized")?;
-        ensure!(
-            command.starts_with("shell:")
-                || command.starts_with("exec:")
-                || command.starts_with("localabstract:"),
-            "unsupported Android stream"
-        );
+        let command = self.grant.stream_command(command)?;
         Ok(AndroidSocket {
             stream: self.perform(self.target.service(command)).await?,
             closed: self.closed.subscribe(),
@@ -255,46 +303,14 @@ impl AndroidDevice {
     /// Write only to a predeclared file in the test device's temporary
     /// directory. The protocol uses binary frames, never shell redirection.
     pub async fn push(&self, bytes: &[u8], path: &str, mode: u32) -> Result<()> {
-        let path = self
-            .grant
-            .push
-            .get(path)
-            .context("Android destination not authorized")?;
-        ensure!(
-            path.strip_prefix("/data/local/tmp/")
-                .is_some_and(|name| !name.is_empty()
-                    && !name.starts_with('.')
-                    && !name.contains(['/', ',', '\0', '\r', '\n'])),
-            "expected an Android test filename"
-        );
-        ensure!(
-            mode <= 0o777 && bytes.len() <= MAX_BODY,
-            "invalid Android file mode or size"
-        );
+        let path = self.grant.destination(path, bytes, mode)?;
         self.perform(self.target.push(path, bytes, mode)).await
     }
 
     /// Package manager arguments are part of the host's approval of
     /// the APK. Never concatenate a caller's arguments into a command.
     pub async fn install_apk(&self, bytes: &[u8], args: Option<&[String]>) -> Result<()> {
-        ensure!(
-            !bytes.is_empty() && bytes.len() <= MAX_BODY,
-            "invalid Android package size"
-        );
-        let digest = format!("{:x}", Sha256::digest(bytes));
-        let allowed = self
-            .grant
-            .install_apks
-            .get(&digest)
-            .context("Android package not authorized")?;
-        ensure!(
-            args.is_none_or(|a| a == allowed)
-                && allowed.iter().all(|v| !v.is_empty()
-                    && v.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-._=:".contains(&b)))
-                && !allowed.iter().any(|s| s == "-S"),
-            "Android package options must match the host preset"
-        );
+        let allowed = self.grant.package_args(bytes, args)?;
         let command = format!(
             "exec:cmd package install {} -S {}",
             allowed.join(" "),
@@ -429,7 +445,7 @@ impl AndroidDevice {
     }
 }
 
-fn valid_socket(name: &str) -> bool {
+pub(super) fn valid_socket(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 107
         && name

@@ -726,7 +726,14 @@ impl Pool {
             }
             let label = format!("{} · {name}", owner.label);
             let attached = mobile || matches!(action.as_str(), "attach" | "connect");
-            let (mut browser, binding) = if action == "connect" {
+            let (mut browser, binding) = if mobile {
+                let mut session = Box::pin(self.android_browser(owner, &p, &profile)).await?;
+                if let Session::Native(browser) = &mut session {
+                    browser.set_slow_mo(profile.slow_mo);
+                    profile.configure(browser, None, true).await?;
+                }
+                (session, None)
+            } else if action == "connect" {
                 ensure!(
                     profile.launch.profile.is_none(),
                     "a Playwright connection cannot select a local user data directory"
@@ -734,9 +741,7 @@ impl Pool {
                 let client = Box::pin(self.connect_playwright(owner, &profile, &p, access)).await?;
                 (Session::Playwright(Box::new(client)), None)
             } else {
-                let mut browser = if mobile {
-                    Box::pin(self.android_browser(owner, &p)).await?
-                } else if let Some(options) = &profile.electron {
+                let mut browser = if let Some(options) = &profile.electron {
                     Box::pin(Browser::launch_electron((**options).clone())).await?
                 } else if action == "attach" {
                     Box::pin(connection::attach(&profile, &label, remote, &p, access)).await?

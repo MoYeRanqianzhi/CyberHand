@@ -501,6 +501,35 @@ cmp "$out/classes.dex" display.dex
 
 地址持有者可以使用预设授予的全部设备操作。不要将地址传入网页或共享日志。默认随机分配端口和路径。需要固定值时由宿主在 `androidServer` 中写入 `host`、`port` 和 `wsPath`，只支持回环地址。启动服务与直接使用设备互斥。
 
+用 `await _android.connect(server.wsEndpoint())` 接入本次运行发布的设备。关闭客户端只断开这条连接，服务端可以接受新连接。每个 WebView 和测试浏览器有自己的页面、事件和回调。Rust 应用可以用 `AndroidServer::connect` 或 `PlaywrightAndroidDevice::connect`。
+
+连接外部 Playwright 服务时，在宿主预设中配置 `androidConnect`。使用 WSS 或数字回环地址。脚本中的地址和可选请求头须与预设一致，`timeout` 和 `slowMo` 以毫秒为单位。
+
+```json
+{
+  "presets": {
+    "phone": {
+      "androidConnect": {
+        "wsEndpoint": "ws://127.0.0.1:9010/test-device",
+        "device": { "serial": "emulator-5554", "webViews": ["org.example.test"] }
+      }
+    }
+  }
+}
+```
+
+```js
+const d = await _android.connect("ws://127.0.0.1:9010/test-device", {preset: "phone"})
+try {
+  const view = await d.webView({pkg: "org.example.test"})
+  return await (await view.page()).title()
+} finally {
+  await d.close()
+}
+```
+
+可在 `androidConnect` 下指定 `wsHeaders`。设备授权沿用本机预设中的文件、命令、截图和 WebView 列表。外部服务自行操作设备，因此不接受 `host`、`port` 和按包名限制的 `ui`。仅对可信且可丢弃的测试设备启用 `androidConnect.allowDeviceUi`，这会允许整台设备的原生输入和控件读取。外部服务启动浏览器可能重启对应应用并替换设备命令行文件，须显式设置 `device.browser.restart`。
+
 ### 连接 Playwright 服务器
 
 宿主在 `browser.jsonc` 的 `presets` 下配置命名预设，例如给 `lab` 设置 `browserName`、`wsEndpoint` 和 `contextOptions`。需要握手请求头时在同一预设使用 `wsHeaders`。每个新建的上下文独立应用这些默认设置。可以直接用 `tab-new URL --isolated-context=review` 创建首个页面，之后在同一连接中再次指定这个名称会复用该上下文。借用已打开的上下文会保留其原有设置和页面。

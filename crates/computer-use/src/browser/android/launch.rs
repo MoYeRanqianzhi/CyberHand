@@ -32,7 +32,7 @@ pub struct AndroidLaunch {
 }
 
 impl AndroidBrowser {
-    fn command(&self, request: &AndroidLaunch, socket: &str) -> Result<String> {
+    pub(in crate::browser) fn validate(&self, request: &AndroidLaunch) -> Result<&str> {
         let pkg = self.pkg.as_deref().unwrap_or("com.android.chrome");
         ensure!(
             request.pkg.as_deref().is_none_or(|value| value == pkg)
@@ -56,6 +56,11 @@ impl AndroidBrowser {
                 && !arg.chars().any(char::is_control)),
             "invalid Android browser arguments"
         );
+        Ok(pkg)
+    }
+
+    fn command(&self, request: &AndroidLaunch, socket: &str) -> Result<String> {
+        let pkg = self.validate(request)?;
         let mut flags = format!(
             "_ --disable-fre --no-first-run --no-default-browser-check --remote-debugging-socket-name={socket}"
         );

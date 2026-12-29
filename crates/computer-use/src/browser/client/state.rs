@@ -28,6 +28,7 @@ pub(super) struct Object {
 #[derive(Default)]
 pub(super) struct State {
     pub error: Option<String>,
+    pub android: super::android::Events,
     pub journal: Journal,
     pub callbacks: super::callbacks::Callbacks,
     pub cdp: super::cdp::Store,
@@ -274,6 +275,9 @@ impl State {
                 .insert(guid.clone());
         }
         let id = Uuid::new_v4().to_string();
+        if kind == "AndroidSocket" {
+            self.android.open(&id)?;
+        }
         self.remote.insert(id.clone(), guid.clone());
         self.sequence += 1;
         self.bytes += bytes;
@@ -328,6 +332,9 @@ impl State {
         while let Some(id) = pending.pop() {
             self.views.remove(&id);
             if let Some(o) = self.objects.remove(&id) {
+                if o.kind == "AndroidSocket" {
+                    self.android.sockets.remove(&o.id);
+                }
                 self.callbacks.disposed(&id, &o);
                 self.movies.forget(&o.kind, &o.id);
                 if o.kind == "Page" {
@@ -400,10 +407,9 @@ impl State {
                 return Ok(true);
             }
             "__dispose__" => {
-                let terminal = self
-                    .objects
-                    .get(guid)
-                    .is_some_and(|o| o.kind == "Browser" || o.kind == "Playwright");
+                let terminal = self.objects.get(guid).is_some_and(|o| {
+                    matches!(o.kind.as_str(), "Browser" | "Playwright" | "AndroidDevice")
+                });
                 self.dispose(guid);
                 return Ok(!terminal);
             }
@@ -413,7 +419,14 @@ impl State {
             return Ok(true);
         };
         match (source.kind.as_str(), method) {
-            ("Browser", "close") => return Ok(false),
+            ("Browser" | "AndroidDevice", "close") => return Ok(false),
+            ("AndroidDevice", "webViewAdded" | "webViewRemoved") => {
+                self.android.view(&source.id, method, &p)?
+            }
+            ("AndroidSocket", "data") => self.android.data(&source.id, &p)?,
+            ("AndroidSocket", "close") => {
+                self.android.sockets.remove(&source.id);
+            }
             ("CDPSession", "close") => self.cdp.close(&source.id),
             ("CDPSession", "event") => self.cdp.event(&source.id, p)?,
             ("Page", "screencastFrame") => self.screencast_frame(guid, p)?,

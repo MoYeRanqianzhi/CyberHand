@@ -70,6 +70,7 @@ async fn connect(home: &Path, p: &Value, allow_test: bool) -> Result<Option<Box<
                         | "connect"
                         | "launch-server"
                         | "api-new"
+                        | "android-connect"
                         | "android-devices"
                         | "android-launch-server"
                 )
@@ -212,7 +213,11 @@ impl ScriptClient {
         let mut row = request(pipe, p, Access::Tool, &self.owner, self.root.as_deref()).await?;
         self.published |= matches!(
             action.as_str(),
-            "launch-server" | "bind" | "android-devices" | "android-launch-server"
+            "launch-server"
+                | "bind"
+                | "android-connect"
+                | "android-devices"
+                | "android-launch-server"
         );
         if !bytes
             && matches!(

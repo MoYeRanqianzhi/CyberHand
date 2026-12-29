@@ -38,6 +38,7 @@ struct Allocation {
     order: u64,
     dispose: &'static str,
     cleanup: Release,
+    socket: Option<(String, super::android::Inbox)>,
 }
 
 impl Allocation {
@@ -55,6 +56,19 @@ impl Allocation {
             {
                 self.cleanup
                     .arm(artifact.id.clone(), "Artifact", "delete", json!({}));
+            }
+        } else if self.kind == "AndroidDevice" {
+            if let Ok(socket) = state.target(response, "socket", "AndroidSocket")
+                && socket.order > self.order
+                && socket.parent == parent
+            {
+                self.cleanup
+                    .arm(socket.id.clone(), "AndroidSocket", "close", json!({}));
+                self.socket = state
+                    .android
+                    .sockets
+                    .get(&socket.id)
+                    .map(|inbox| (socket.id.clone(), inbox.clone()));
             }
         } else if self.kind == "Playwright" {
             if let Ok(api) = state.target(response, "request", "APIRequestContext")
@@ -209,63 +223,82 @@ pub(super) struct Rpc {
 }
 
 impl Rpc {
+    pub(super) async fn websocket(
+        endpoint: &str,
+        o: &ConnectOptions,
+        target: &str,
+    ) -> Result<impl Transport> {
+        let network = o.expose_network.as_deref().filter(|s| !s.is_empty());
+        ensure!(
+            endpoint.starts_with("ws://") || endpoint.starts_with("wss://"),
+            "expected a Playwright WebSocket endpoint"
+        );
+        let url = url::Url::parse(endpoint)?;
+        cdp::validate(&url)?;
+        if (o.allow_client_certificates || network.is_some() || target == "android")
+            && url.scheme() != "wss"
+        {
+            // Resolve no name here. Only numeric loopback addresses
+            // can be granted privileged access over cleartext WS.
+            ensure!(
+                match url.host() {
+                    Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+                    Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+                    _ => false,
+                },
+                if network.is_some() {
+                    "exposeNetwork requires WSS or a loopback IP"
+                } else if target == "android" {
+                    "Android requires WSS or a loopback IP"
+                } else {
+                    "client certificates require WSS, a loopback IP or a local pipe"
+                }
+            );
+        }
+        let mut request = url.as_str().into_client_request()?;
+        let headers = cdp::headers(&o.headers)?;
+        ensure!(
+            !headers
+                .keys()
+                .any(|k| k.as_str().starts_with("x-playwright-") || k == "user-agent"),
+            "reserved Playwright control header"
+        );
+        let out = request.headers_mut();
+        out.extend(headers);
+        out.insert("x-playwright-browser", target.parse()?);
+        if let Some(pattern) = network {
+            ensure!(
+                !url.query_pairs().any(|(key, _)| key == "proxy"),
+                "exposeNetwork conflicts with endpoint proxy settings"
+            );
+            out.insert("x-playwright-proxy", pattern.parse()?);
+        }
+        // The matching major and minor protocol version lets official
+        // servers reject a mismatch before granting browser access.
+        out.insert(
+            "user-agent",
+            concat!("Playwright/1.67.0 CyberHand/", env!("CARGO_PKG_VERSION")).parse()?,
+        );
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(64 << 20))
+            .max_frame_size(Some(64 << 20));
+        let (stream, _) = connect_async_with_config(request, Some(config), true)
+            .await
+            .map_err(|e| match e {
+                tokio_tungstenite::tungstenite::Error::Http(r) => {
+                    anyhow::anyhow!("browser handshake returned HTTP {}", r.status())
+                }
+                _ => anyhow::anyhow!("Playwright WebSocket connection failed"),
+            })?;
+        Ok(stream)
+    }
+
     pub async fn open(endpoint: &str, o: &ConnectOptions) -> Result<Self> {
         let network = o.expose_network.as_deref().filter(|s| !s.is_empty());
         if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
-            let url = url::Url::parse(endpoint)?;
-            cdp::validate(&url)?;
-            if (o.allow_client_certificates || network.is_some()) && url.scheme() != "wss" {
-                // Resolve no name here. Only numeric loopback addresses
-                // can be granted privileged access over cleartext WS.
-                ensure!(
-                    match url.host() {
-                        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
-                        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
-                        _ => false,
-                    },
-                    if network.is_some() {
-                        "exposeNetwork requires WSS or a loopback IP"
-                    } else {
-                        "client certificates require WSS, a loopback IP or a local pipe"
-                    }
-                );
-            }
-            let mut request = url.as_str().into_client_request()?;
-            let headers = cdp::headers(&o.headers)?;
-            ensure!(
-                !headers
-                    .keys()
-                    .any(|k| k.as_str().starts_with("x-playwright-") || k == "user-agent"),
-                "reserved Playwright control header"
-            );
-            let out = request.headers_mut();
-            out.extend(headers);
-            out.insert("x-playwright-browser", o.browser.family().parse()?);
-            if let Some(pattern) = network {
-                ensure!(
-                    !url.query_pairs().any(|(key, _)| key == "proxy"),
-                    "exposeNetwork conflicts with endpoint proxy settings"
-                );
-                out.insert("x-playwright-proxy", pattern.parse()?);
-            }
-            // The matching major and minor protocol version lets official
-            // servers reject a mismatch before granting browser access.
-            out.insert(
-                "user-agent",
-                concat!("Playwright/1.67.0 CyberHand/", env!("CARGO_PKG_VERSION")).parse()?,
-            );
-            let config = WebSocketConfig::default()
-                .max_message_size(Some(64 << 20))
-                .max_frame_size(Some(64 << 20));
-            let (stream, _) = connect_async_with_config(request, Some(config), true)
-                .await
-                .map_err(|e| match e {
-                    tokio_tungstenite::tungstenite::Error::Http(r) => {
-                        anyhow::anyhow!("browser handshake returned HTTP {}", r.status())
-                    }
-                    _ => anyhow::anyhow!("Playwright WebSocket connection failed"),
-                })?;
-            return Ok(Self::start(stream));
+            return Ok(Self::start(
+                Self::websocket(endpoint, o, o.browser.family()).await?,
+            ));
         }
         ensure!(
             network.is_none(),
@@ -304,7 +337,7 @@ impl Rpc {
         }
     }
 
-    fn start(mut stream: impl Transport) -> Self {
+    pub(super) fn start(mut stream: impl Transport) -> Self {
         let (commands, mut rx) = mpsc::channel(128);
         let (notify, changed) = watch::channel(());
         let (stop, mut shutdown) = watch::channel(());
@@ -408,10 +441,13 @@ impl Rpc {
     pub async fn disconnected(&self) {
         self.commands.closed().await
     }
-    pub async fn close(&self) {
+    pub fn stop(&self) {
         if let Some(stop) = &self.stop {
             stop.send_replace(());
         }
+    }
+    pub async fn close(&self) {
+        self.stop();
         self.disconnected().await
     }
     fn error(&self) -> anyhow::Error {
@@ -443,6 +479,35 @@ impl Rpc {
         params: Value,
         limit: Duration,
     ) -> Result<Value> {
+        let (value, mut allocation) = self.request(guid, method, params, limit).await?;
+        if let Some(allocation) = allocation.as_mut() {
+            allocation.cleanup.disarm()
+        }
+        Ok(value)
+    }
+
+    // A peer may push data and retire the stream immediately after the
+    // open reply. Carry its queue with the reply until the host takes it.
+    pub(super) async fn android_socket(
+        &self,
+        guid: &str,
+        command: &str,
+    ) -> Result<(String, super::android::Inbox, Release)> {
+        let (_, allocation) = self
+            .request(guid, "open", json!({"command":command}), super::DEFAULT)
+            .await?;
+        let allocation = allocation.context("expected Android socket allocation")?;
+        let (id, inbox) = allocation.socket.context("missing Android socket")?;
+        Ok((id, inbox, allocation.cleanup))
+    }
+
+    async fn request(
+        &self,
+        guid: &str,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<(Value, Option<Box<Allocation>>)> {
         let assertion = matches!(method, "expect" | "expectScreenshot");
         let operation = async {
             // These registration methods return the only identifier
@@ -452,6 +517,9 @@ impl Rpc {
             let owner_kind = match method {
                 "registerLocatorHandler" => Some(("Page", "unregisterLocatorHandler")),
                 "newRequest" => Some(("Playwright", "dispose")),
+                "open" if self.state(|s| s.object(guid, "AndroidDevice").is_ok()) => {
+                    Some(("AndroidDevice", "close"))
+                }
                 "newCDPSession" => Some(("BrowserContext", "detach")),
                 "newBrowserCDPSession" => Some(("Browser", "detach")),
                 "startRecording" => Some(("BrowserContext", "stopRecording")),
@@ -480,6 +548,7 @@ impl Rpc {
                     kind,
                     order,
                     dispose,
+                    socket: None,
                     cleanup: Release {
                         permit: Some(permit),
                         action: None,
@@ -516,11 +585,7 @@ impl Rpc {
             };
             let result = rx.await.map_err(|_| self.error())?;
             guard.permit = None;
-            let (value, mut allocation) = result?;
-            if let Some(allocation) = allocation.as_mut() {
-                allocation.cleanup.disarm()
-            }
-            Ok(value)
+            result
         };
         if limit.is_zero() {
             operation.await

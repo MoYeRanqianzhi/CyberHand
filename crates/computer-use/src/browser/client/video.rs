@@ -51,7 +51,9 @@ impl State {
         let artifact = self.target(&p.init, "video", "Artifact")?;
         let ctx = self.object(context, "BrowserContext")?;
         ensure!(
-            artifact.parent == ctx.parent && self.object(&ctx.parent, "Browser").is_ok(),
+            artifact.parent == ctx.parent
+                && (self.object(&ctx.parent, "Browser").is_ok()
+                    || self.object(&ctx.parent, "AndroidDevice").is_ok()),
             "foreign video artifact"
         );
         ensure!(

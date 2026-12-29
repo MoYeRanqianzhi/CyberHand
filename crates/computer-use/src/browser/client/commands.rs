@@ -33,7 +33,7 @@ pub(super) fn credentials(v: &Value) -> Value {
     }
 }
 
-fn context_options(p: &Value) -> Result<Value> {
+pub(super) fn context_options(p: &Value) -> Result<Value> {
     let mut out = fields(
         p,
         "screen ignoreHTTPSErrors javaScriptEnabled bypassCSP userAgent locale timezoneId geolocation permissions offline deviceScaleFactor isMobile hasTouch baseURL proxy storageState strictSelectors locateOnlyVisible serviceWorkers testIdAttributeName",

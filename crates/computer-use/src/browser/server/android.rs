@@ -69,6 +69,24 @@ impl AndroidServer {
             task,
         })
     }
+    /// Open a client under the exact same grant. The server enforces
+    /// package-level UI checks and non-destructive browser startup.
+    pub fn connect(
+        &self,
+        timeout: Duration,
+        slow_mo: Duration,
+    ) -> impl Future<Output = Result<crate::browser::android::PlaywrightAndroidDevice>> + use<>
+    {
+        let endpoint = self.endpoint.clone();
+        let grant = self.device.grant.clone();
+        async move {
+            crate::browser::android::PlaywrightAndroidDevice::local(
+                &endpoint, grant, timeout, slow_mo,
+            )
+            .await
+        }
+    }
+
     pub fn ws_endpoint(&self) -> &str {
         &self.endpoint
     }
@@ -193,9 +211,13 @@ async fn operate(
                 .get("args")
                 .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
                 .transpose()?;
-            device
-                .install_apk(&decode(&params)?, args.as_deref())
-                .await?;
+            // A Playwright client can include the final size switch.
+            // This endpoint supplies both that switch and the byte count.
+            let args = args.as_deref().map(|a| match a.split_last() {
+                Some((last, rest)) if last == "-S" => rest,
+                _ => a,
+            });
+            device.install_apk(&decode(&params)?, args).await?;
         }
         "connectToWebView" => {
             let browser = device
