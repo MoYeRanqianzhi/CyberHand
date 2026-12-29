@@ -910,6 +910,10 @@ function (steps, operation, options, ...refs) {
       if(!field.matches("input, textarea, select"))throw Error("Expected an input, textarea or select")
       return field.value
     },
+    // Resolve all requested texts against this same list, including
+    // custom widgets and open shadow trees. Extra rows are allowed.
+    "visible-items":node=>visible(node) && options.items.every(value=>
+      query(node,{by:"text",value}).some(visible)),
     "accessible-name":node=>label(node),"accessible-description":node=>description(node),
     "accessible-error":errorMessage,role,
     class:node=>node.getAttribute("class")||"",

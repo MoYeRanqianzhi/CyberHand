@@ -1150,11 +1150,17 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
         }
         "storage_state" => action = "state-save".into(),
         "set_storage_state" => action = "state-load".into(),
-        "verify_element_visible" => {
-            action = "wait-for".into();
-            p["target"] = json!({"role":p["role"],"name":p["accessibleName"],"exact":true});
+        "verify_element_visible" | "verify_text_visible" => {
+            // Verification asks whether any match is visible. Filter
+            // before choosing one so a hidden duplicate cannot mask it.
+            let selector = if name == "verify_element_visible" {
+                json!({"by":"role","value":p["role"],"options":{"name":p["accessibleName"]}})
+            } else {
+                json!({"by":"text","value":p["text"]})
+            };
+            p["target"] =
+                json!([selector,{"by":"filter","value":{"visible":true}},{"by":"nth","value":0}]);
         }
-        "verify_text_visible" => action = "wait-for".into(),
         _ => {}
     }
     if name == "network_request" {
@@ -1589,7 +1595,7 @@ impl Gateway {
         input: bool,
     ) -> Result<Value> {
         let mut p = json!({"action":"normalize-locator","target":target,"timeout":750,"_classifyInput":input});
-        for key in ["session", "browserId", "tab"] {
+        for key in ["session", "browserId", "tab", "frameId"] {
             if let Some(value) = args.get(key) {
                 p[key] = value.clone()
             }
@@ -1680,6 +1686,104 @@ impl Gateway {
         }
     }
 
+    // Each pass samples the current document once per frame. Keep the
+    // assertion bound to the first receipt's browser and tab even if a
+    // different client selects a tab while the page is still changing.
+    async fn verify(&self, owner: &Controller, name: &str, p: &mut Value) -> Result<Value> {
+        let search_frames = matches!(name, "verify_element_visible" | "verify_text_visible");
+        let ms = p["timeout"]
+            .as_u64()
+            .or(self.settings.timeout_expect)
+            .unwrap_or(5000);
+        ensure!(ms <= 9_007_199_254_740_991, "invalid assertion timeout");
+        let mut probe = json!({"action":"assertion-value","target":p["target"],"timeout":ms});
+        for key in ["session", "browserId", "tab"] {
+            if let Some(v) = p.get(key) {
+                probe[key] = v.clone();
+            }
+        }
+        // The expected form value stays on the host. Neither a failing
+        // assertion nor its diagnostics should expose a field's contents.
+        let (property, expected, message) = match name {
+            "verify_value" => match p["type"].as_str() {
+                Some("checkbox" | "radio") => (
+                    "checked",
+                    json!(p["value"].as_str().unwrap().parse::<bool>()?),
+                    "checked state did not match",
+                ),
+                Some("textbox" | "combobox" | "slider") => (
+                    "input-value",
+                    p["value"].clone(),
+                    "field value did not match",
+                ),
+                _ => bail!("expected a form control type"),
+            },
+            "verify_list_visible" => {
+                let items = p["items"].as_array().unwrap();
+                ensure!(
+                    items.len() <= 2048 && items.iter().all(Value::is_string),
+                    "expected up to 2048 text items"
+                );
+                probe["items"] = p["items"].clone();
+                (
+                    "visible-items",
+                    json!(true),
+                    "not all requested list items were visible",
+                )
+            }
+            _ => ("visible", json!(true), "no matching visible element"),
+        };
+        probe["property"] = json!(property);
+        let poll = async {
+            loop {
+                let mut row = self.command(owner, probe.clone()).await?;
+                for key in ["browserId", "tab"] {
+                    probe[key] = row[key].clone();
+                    p[key] = row[key].clone();
+                }
+                if search_frames && row["result"]["value"] != expected {
+                    // Enumerate again on a retry. A page may insert a child
+                    // frame or replace its document after the first probe.
+                    let mut realms = json!({"action":"realms","browserId":row["browserId"],"tab":row["tab"],"timeout":ms});
+                    if let Some(session) = p.get("session") {
+                        realms["session"] = session.clone();
+                    }
+                    let tree = self.command(owner, realms).await?;
+                    for frame in tree["result"]["frames"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|f| f["parentId"].is_string())
+                    {
+                        let mut child = probe.clone();
+                        child["frameId"] = frame["id"].clone();
+                        row = self.command(owner, child).await?;
+                        if row["result"]["value"] == expected {
+                            p["frameId"] = frame["id"].clone();
+                            break;
+                        }
+                    }
+                }
+                if row["result"]["value"] == expected {
+                    row["result"] = match property {
+                        "visible-items" => p["items"].clone(),
+                        "checked" => expected.clone(),
+                        _ => json!(true),
+                    };
+                    return Ok(row);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        if ms == 0 {
+            poll.await
+        } else {
+            tokio::time::timeout(Duration::from_millis(ms), poll)
+                .await
+                .with_context(|| format!("verification timed out after {ms} ms: {message}"))?
+        }
+    }
+
     async fn execute(&self, owner: &Controller, name: &str, mut p: Value) -> Result<Value> {
         if name == "annotate" {
             ensure!(
@@ -1724,43 +1828,7 @@ impl Gateway {
                 }
             }
         }
-        if name == "verify_value" {
-            ensure!(
-                matches!(
-                    p["type"].as_str(),
-                    Some("textbox" | "checkbox" | "radio" | "combobox" | "slider")
-                ),
-                "expected a form control type"
-            );
-            let value = p["value"].as_str().unwrap().to_owned();
-            let checked = matches!(p["type"].as_str(), Some("checkbox" | "radio"));
-            p["action"] = json!(if checked { "checked" } else { "input-value" });
-            let mut row = self.command(owner, p).await?;
-            let expected = if checked {
-                json!(value.parse::<bool>()?)
-            } else {
-                json!(value)
-            };
-            ensure!(row["result"] == expected, "field value did not match");
-            // Verification must not echo the contents of a password field.
-            if !checked {
-                row["result"] = json!(true);
-            }
-            return Ok(row);
-        }
-        if name == "verify_list_visible" {
-            let mut check = p.clone();
-            check["action"] = json!("wait-for");
-            self.command(owner, check).await?;
-            p["action"] = json!("eval");
-            p["code"] = json!(
-                "el=>Array.from(el.querySelectorAll('li,option,[role=listitem],[role=option]'),n=>n.innerText.trim())"
-            );
-            let items = p["items"].take();
-            let row = self.command(owner, p).await?;
-            ensure!(row["result"] == items, "list items did not match in order");
-            return Ok(row);
-        }
+
         let auto = matches!(
             name,
             "open"

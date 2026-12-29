@@ -45,6 +45,9 @@ pub(super) struct Settings {
     /// Default browser navigation timeout in milliseconds.
     #[arg(long,requires="browser",value_parser=clap::value_parser!(u64).range(1..=300000))]
     timeout_navigation: Option<u64>,
+    /// Shared deadline for a browser verification, including all frames.
+    #[arg(long,requires="browser",value_parser=clap::value_parser!(u64).range(0..=300000))]
+    pub(super) timeout_expect: Option<u64>,
     /// Wait this many milliseconds before observing the effects of an action.
     #[arg(long,requires="browser",value_parser=clap::value_parser!(u64).range(0..=300000))]
     pub(super) timeout_settle: Option<u64>,
@@ -125,6 +128,7 @@ impl Settings {
         for (limit, key, min) in [
             (&mut self.timeout_action, "/timeouts/action", 1),
             (&mut self.timeout_navigation, "/timeouts/navigation", 1),
+            (&mut self.timeout_expect, "/timeouts/expect", 0),
             (&mut self.timeout_settle, "/timeouts/settle", 0),
         ] {
             if limit.is_none() {

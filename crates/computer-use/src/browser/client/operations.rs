@@ -654,7 +654,7 @@ impl PlaywrightBrowser {
                     path.is_some() || handle.is_some(),
                     "expected an assertion target"
                 );
-                let options = fields(p, "property list name inner pseudo timeout");
+                let options = fields(p, "property list items name inner pseudo timeout");
                 let values = if path.is_some() { "items" } else { "[items]" };
                 args["expression"] = json!(format!(
                     "(items,args)=>({})(null,args[0],args[1],{values})",

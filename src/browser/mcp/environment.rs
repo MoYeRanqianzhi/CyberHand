@@ -94,6 +94,7 @@ fn merge(mut args: Vec<OsString>, read: impl Fn(&str) -> Option<String>) -> Vec<
         "storage-state",
         "test-id-attribute",
         "timeout-action",
+        "timeout-expect",
         "timeout-navigation",
         "timeout-settle",
         "user-agent",

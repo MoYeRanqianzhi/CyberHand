@@ -237,6 +237,20 @@ def check_form(browser, session, attribute="data-testid"):
     }""".replace("ATTRIBUTE",attribute))
     issue("type",target="#street",text="West",submit=True)
     issue("verify_text_visible",text="Submit")
+    # A visible match can follow a hidden duplicate or live in a child.
+    # Only the requested items have to appear in the selected container.
+    issue("evaluate",function="""()=>{
+        const panel=document.createElement('section')
+        panel.id='zones-panel'
+        document.body.append(panel)
+        panel.insertAdjacentHTML('beforeend','<div hidden>Inside delivery</div>'+
+          '<iframe srcdoc="<button>Inside delivery</button>"></iframe>'+
+          '<ul id=zones><li>East</li><li>Central</li><li>West</li></ul>')
+    }""")
+    issue("verify_text_visible",text="Inside delivery")
+    issue("verify_element_visible",role="button",accessibleName="inside")
+    issue("verify_list_visible",target="#zones",items=["west","East"])
+    issue("evaluate",function="()=>document.getElementById('zones-panel').remove()")
     issue("wait_for",text="Submit",textGone="No such item",time=.001)
     fields=[dict(type="textbox",target="data-testid=street",value="North"),
             dict(type="checkbox",target="#same",value="true"),

@@ -579,12 +579,22 @@ impl Gateway {
         {
             p["session"] = json!(session);
         }
+        // A verification can discover an element that was not present
+        // when the tool was called, possibly inside another frame.
+        let verified = if name.starts_with("verify_") {
+            Some(Box::pin(self.verify(owner, name, &mut p)).await?)
+        } else {
+            None
+        };
         let snippet = Box::pin(self.generate(owner, name, &p)).await;
         // Render code from aliases. Only the final form action is
         // allowed to see their expanded values, never script arguments.
         self.settings.inputs.resolve(name, &mut p)?;
         let part = (name == "network_request").then(|| p["action"].as_str().unwrap().to_owned());
-        let mut row = self.execute(owner, name, p).await?;
+        let mut row = match verified {
+            Some(row) => row,
+            None => self.execute(owner, name, p).await?,
+        };
         if let Some(part) = part {
             self.settings.filter_headers(&part, &mut row["result"]);
         }

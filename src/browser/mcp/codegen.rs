@@ -209,7 +209,7 @@ impl Renderer<'_> {
                 "toBeVisible" => "isVisible",
                 "toBeChecked" => "isChecked",
                 "toHaveValue" => "hasValue",
-                "toHaveText" => "hasText",
+
                 _ => unreachable!(),
             }
         } else {
@@ -508,26 +508,39 @@ impl Renderer<'_> {
                     )
                 }
             }
-            "verify_element_visible" => {
-                let loc = json!({"frames":[],"target":[{"by":"role","value":p["role"],"options":{"name":p["accessibleName"],"exact":true}}]});
-                self.assertion(&self.locator(&loc)?, "toBeVisible", false, "")
-            }
-            "verify_text_visible" => {
-                let loc = json!({"frames":[],"target":[{"by":"text","value":p["text"]}]});
-                self.assertion(&self.locator(&loc)?, "toBeVisible", false, "")
+            "verify_element_visible" | "verify_text_visible" => {
+                self.assertion(&target()?, "toBeVisible", false, "")
             }
             "verify_list_visible" => {
                 let receiver = target()?;
-                let items = format!(
-                    "{receiver}.{}({})",
-                    self.name("locator"),
-                    self.quote("li,option,[role=listitem],[role=option]")
+                let mut code = self.assertion(&receiver, "toBeVisible", false, "");
+                let filter = self.arguments(
+                    "Locator",
+                    "filter",
+                    String::new(),
+                    &[("visible", self.boolean(true))],
                 );
-                format!(
-                    "{}\n{}",
-                    self.assertion(&receiver, "toBeVisible", false, ""),
-                    self.assertion(&items, "toHaveText", false, &self.strings(&p["items"])?)
-                )
+                let first = match self.language {
+                    Python => ".first",
+                    Csharp => ".First",
+                    _ => ".first()",
+                };
+                for item in p["items"].as_array()? {
+                    let loc = format!(
+                        "{receiver}.{}({}).{}({filter}){first}",
+                        self.name("getByText"),
+                        self.quote(item.as_str()?),
+                        self.name("filter")
+                    );
+                    // A long frame path repeats for every item, so enforce
+                    // the output budget before building the next line.
+                    code.push('\n');
+                    code.push_str(&self.assertion(&loc, "toBeVisible", false, ""));
+                    if code.len() > 128 << 10 {
+                        return None;
+                    }
+                }
+                code
             }
             "wait_for" => {
                 let mut lines = vec![];
@@ -609,9 +622,13 @@ impl Gateway {
         let mut requested = Vec::new();
         match name {
             "type" | "verify_value" => requested.push((&p["target"], true)),
-            "click" | "hover" | "scroll_into_view" | "select_option" | "verify_list_visible" => {
-                requested.push((&p["target"], false))
-            }
+            "click"
+            | "hover"
+            | "scroll_into_view"
+            | "select_option"
+            | "verify_list_visible"
+            | "verify_element_visible"
+            | "verify_text_visible" => requested.push((&p["target"], false)),
             "take_screenshot" if p.get("target").is_some() => requested.push((&p["target"], false)),
             "drag" => requested.extend([(&p["target"], false), (&p["to"], false)]),
             "fill_form" => {

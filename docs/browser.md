@@ -2054,6 +2054,7 @@ ch mcp --browser --allowed-origins "https://*.example.org;http://localhost:*" --
 | `--console-level warning` | 读取警告和错误。可选 `debug`、`info`、`warning`、`error`，单次调用的 `level` 优先 |
 | `--test-id-attribute data-qa` | 为脚本的 `getByTestId`、生成的定位器和工具里的 `data-testid=值` 指定属性 |
 | `--timeout-action 5000 --timeout-navigation 60000` | 设置常规操作和导航的默认超时，单位为毫秒，单次调用的 `timeout` 优先 |
+| `--timeout-expect 5000` | 设置 `browser_verify_*` 的共用超时，配置文件写作 `timeouts.expect`。单次 `timeout` 优先，0 表示持续等待直到匹配或取消 |
 | `--timeout-settle 100` | 需要观察操作结果时，给页面额外留出指定毫秒数。默认不额外等待 |
 | `--redact-url-params code,ticket` | 遮盖文字回复和保存的快照、网络列表、控制台记录中的同名查询与片段参数 |
 
@@ -2064,6 +2065,8 @@ ch mcp --browser --allowed-origins "https://*.example.org;http://localhost:*" --
 例如在文件中写 `DISPLAY_NAME="Alex Example"`，调用 `browser_type` 时传 `text: "DISPLAY_NAME"`。整项匹配时才替换，`browser_fill_form` 中的文本框和滑块同样适用。复选框、选项、定位器、脚本和网址不会展开别名。生成的代码按别名引用回放环境中的变量。工具的文字结果、快照和控制台文件中匹配的原文会显示为 `<secret>DISPLAY_NAME</secret>`。
 
 遮盖只能减少意外显示。页面和脚本能读取实际输入及原始 URL，经过编码或拆分的内容、截图、下载、HAR、追踪、登录态等文件可能包含原始数据。仅对可信客户端和目标页面启用输入别名，并把配置文件放在可操作工作区以外。
+
+可见文本和角色校验会查找当前标签的主文档和各层 iframe。列表校验 `browser_verify_list_visible` 等待指定容器中的各项文字可见，允许有其他项，顺序不限。表单校验 `browser_verify_value` 等待值或勾选状态匹配，失败时不会回显表单值。
 
 打开代码生成时，导航、点击、填写、选择、等待、断言等工具可在文字回复里返回 `code` 和 `codeLanguage`。例如 `--codegen python` 会把按钮引用转成 `page.get_by_role("button", name="Submit").click()`。启动参数优先于 `PLAYWRIGHT_MCP_CODEGEN` 和 `PW_LANG_NAME`，默认使用 TypeScript。选择 `none` 可跳过额外的定位和生成步骤。只返回图片时没有代码。无法生成稳定定位器或没有可用片段时，仍返回操作本身的结果。
 
