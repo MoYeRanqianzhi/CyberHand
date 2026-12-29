@@ -12,12 +12,22 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+#[derive(Clone, Copy)]
+enum Element {
+    None,
+    Known(u64),
+    // A console event is delivered while the transport processes the
+    // browser's reply. Resolve the backend node on first use, never by
+    // waiting for another protocol reply inside that reader.
+    Console,
+}
+
 #[derive(Clone)]
 pub(super) struct Remote {
     run: Uuid,
     world: i64,
     pub argument: Value,
-    pub backend: Option<u64>,
+    element: Element,
     // Console objects belong to the renderer's console group. Separate
     // script capabilities can borrow the same object without one
     // observer's dispose invalidating another observer's reference.
@@ -44,13 +54,23 @@ impl Handles {
         if self.objects.len() + args.len() > 4096 {
             return vec![];
         }
-        args.iter().map(|data|{
-            let id=Uuid::new_v4();
-            self.objects.insert(id,Remote{run,world,argument:argument(data),backend:None,borrowed:true});
-            let preview=data.get("unserializableValue").or_else(||data.get("value"))
-                .filter(|v|v.to_string().len()<=256);
-            json!({"id":id.to_string(),"frameId":frame,"type":data.get("subtype").unwrap_or(&data["type"]),"preview":preview})
-        }).collect()
+        args.iter()
+            .map(|data| {
+                let id = Uuid::new_v4();
+                let node = data["type"] == "node" && data["objectId"].is_string();
+                let remote = Remote {
+                    run,
+                    world,
+                    argument: argument(data),
+                    element: if node { Element::Console } else { Element::None },
+                    borrowed: true,
+                };
+                self.objects.insert(id, remote);
+                let preview = data.get("unserializableValue").or_else(||data.get("value"))
+                    .filter(|v|v.to_string().len()<=256);
+                json!({"id":id.to_string(),"element":node,"frameId":frame,"type":data["type"],"preview":preview})
+            })
+            .collect()
     }
 
     pub fn clear(&mut self, world: Option<i64>) {
@@ -159,22 +179,38 @@ impl Page<'_> {
         Ok(remote)
     }
 
+    async fn node_backend(&self, object: &Value, borrowed: Option<i64>) -> Result<Option<u64>> {
+        let mut p = json!({"objectId":object, "depth":0});
+        if self.browser.inspector()
+            && let Some(world) = borrowed
+        {
+            p["_consoleWorld"] = json!(world);
+        }
+        let description = self.call("DOM.describeNode", p).await?;
+        let node = &description["node"];
+        Ok(if node["nodeType"] == 1 {
+            node["backendNodeId"].as_u64()
+        } else {
+            None
+        })
+    }
+
+    pub(super) async fn element_backend(&self, remote: &Remote) -> Result<Option<u64>> {
+        match remote.element {
+            Element::None => Ok(None),
+            Element::Known(id) => Ok(Some(id)),
+            Element::Console => {
+                self.node_backend(&remote.argument["objectId"], Some(remote.world))
+                    .await
+            }
+        }
+    }
+
     async fn remember_remote(&self, run: Uuid, world: i64, data: &Value) -> Result<Value> {
         let id = Uuid::new_v4();
         let argument = argument(data);
         let backend = if data["subtype"] == "node" {
-            let description = self
-                .call(
-                    "DOM.describeNode",
-                    json!({"objectId":data["objectId"],"depth":0}),
-                )
-                .await?;
-            let node = &description["node"];
-            if node["nodeType"] == 1 {
-                node["backendNodeId"].as_u64()
-            } else {
-                None
-            }
+            self.node_backend(&data["objectId"], None).await?
         } else {
             None
         };
@@ -194,7 +230,7 @@ impl Page<'_> {
                 Remote {
                     run,
                     world,
-                    backend,
+                    element: backend.map_or(Element::None, Element::Known),
                     argument,
                     borrowed: false,
                 },
@@ -313,12 +349,13 @@ impl Page<'_> {
             let remote = owner.context("expected object handle")?;
             let mut values = Vec::new();
             if let Some(id) = remote.argument.get("objectId") {
-                let list = self
-                    .call(
-                        "Runtime.getProperties",
-                        json!({"objectId":id,"ownProperties":true,"generatePreview":false}),
-                    )
-                    .await?;
+                let mut params =
+                    json!({"objectId":id,"ownProperties":true,"generatePreview":false});
+                if self.browser.inspector() && remote.borrowed {
+                    params["_consoleWorld"] = json!(world);
+                    params["objectGroup"] = json!(group);
+                }
+                let list = self.call("Runtime.getProperties", params).await?;
                 for pair in list["result"].as_array().context("expected properties")? {
                     if pair["enumerable"] != true || pair.get("value").is_none() {
                         continue;
@@ -369,8 +406,9 @@ impl Page<'_> {
                 args.push(remote.argument);
                 continue;
             }
-            let backend = remote
-                .backend
+            let backend = self
+                .element_backend(&remote)
+                .await?
                 .context("handle belongs to a different frame")?;
             let temporary = adopted.get_or_insert_with(|| super::locator::Group {
                 page: self,

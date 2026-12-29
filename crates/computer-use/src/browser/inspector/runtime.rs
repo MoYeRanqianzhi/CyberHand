@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 // value property denotes undefined, distinct from an explicit null.
 // Normalizing at the boundary keeps polling and property handles
 // consistent with the other engines.
-fn primitive(data: &mut Value) {
+pub(super) fn primitive(data: &mut Value) {
     if !data.is_object() || data.get("type").is_some() {
         return;
     }
@@ -73,7 +73,12 @@ impl Client {
     pub(super) fn world(&self, sid: &str, p: &Value) -> Result<(i64, World, String)> {
         self.page(sid, |page| {
             let mut group = p["objectGroup"].as_str().unwrap_or_default().to_owned();
-            let id = if let Some(object) = p["objectId"].as_str() {
+            // Console objects are borrowed from the journal. Resolve
+            // their native IDs in the verified source world without
+            // retaining every logged value in the script object table.
+            let id = if let Some(id) = p["_consoleWorld"].as_i64() {
+                id
+            } else if let Some(object) = p["objectId"].as_str() {
                 let (world, owner) = page.objects.get(object).context("remote object expired")?;
                 if group.is_empty() {
                     group.clone_from(owner)

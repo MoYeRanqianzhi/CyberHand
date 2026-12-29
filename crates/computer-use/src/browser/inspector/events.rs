@@ -511,6 +511,15 @@ impl State {
                 )
             }
             "Runtime.console" => {
+                let local = page
+                    .worlds
+                    .iter()
+                    .find(|(_, world)| world.raw == p["executionContextId"])
+                    .map(|(id, _)| *id);
+                p["executionContextId"] = json!(local.unwrap_or(-1));
+                for argument in p["args"].as_array_mut().into_iter().flatten() {
+                    super::runtime::primitive(argument);
+                }
                 p["stackTrace"] = json!({"callFrames":[p["location"]]});
                 emit("Runtime.consoleAPICalled", p)
             }
@@ -533,9 +542,28 @@ impl State {
                     } else {
                         json!([{"value":m["text"]}])
                     };
+                    // A WebKit page encodes the source world in its
+                    // object references. Workers have one implicit world.
+                    let source = args.as_array().and_then(|values| {
+                        values.iter().find_map(|value| value["objectId"].as_str())
+                    });
+                    let world = if let Some(object) = source
+                        && page.worker.is_none()
+                    {
+                        let raw = serde_json::from_str::<Value>(object)
+                            .ok()
+                            .and_then(|v| v["injectedScriptId"].as_i64());
+                        page.worlds
+                            .iter()
+                            .find(|(_, w)| raw.is_some() && w.raw.as_i64() == raw)
+                            .map(|(id, _)| *id)
+                    } else {
+                        page.world(&page.native, "").ok()
+                    };
                     emit(
                         "Runtime.consoleAPICalled",
-                        json!({"type":m["level"],"args":args,"stackTrace":m["stackTrace"]}),
+                        json!({"type":m["level"],"args":args,"stackTrace":m["stackTrace"],
+                            "executionContextId":world.unwrap_or(-1)}),
                     )
                 }
             }
