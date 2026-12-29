@@ -24,6 +24,31 @@ function collectAria(root,opts,semantics) {
     if(typeof value==="string" && typeof out.at(-1)==="string")out[out.length-1]+=value
     else if(value)out.push(value)
   }
+  // A short link must resolve to the same resource within this
+  // document, including its own <base> and any query or fragment.
+  // In particular a path beginning with // can change the authority.
+  function link(node){
+    const raw=node.getAttribute("href")
+    let value=raw
+    if(ai){
+      try{
+        const base=new URL(node.ownerDocument.baseURI)
+        const target=new URL(raw,base)
+        value=target.href
+        const candidates=[]
+        if(value.startsWith(base.href))candidates.push(value.slice(base.href.length))
+        if(base.origin===target.origin)candidates.push(target.pathname+target.search+target.hash)
+        for(const candidate of candidates){
+          if(new URL(candidate,base).href!==target.href)continue
+          value=candidate
+          break
+        }
+      }catch{ /* Keep the original spelling for non-resolvable links. */ }
+    }
+    // Inline payloads can dwarf the entire accessibility tree.
+    const comma=/^data:/i.test(value)?value.indexOf(","):-1
+    return text(comma<0?value:value.slice(0,comma+1)+"…")
+  }
   const attrHidden=node=>node.getAttribute("aria-hidden")?.toLowerCase()==="true"
   function flags(node,kind,item){
     if(ai && attrHidden(node))item.ariaHidden=true
@@ -34,7 +59,7 @@ function collectAria(root,opts,semantics) {
       if(value)item[key]=value
     }
     if((ai || node!==document.body) && node.getRootNode().activeElement===node)item.active=true
-    if(kind==="link" && node.hasAttribute("href"))item.url=text(node.getAttribute("href"))
+    if(kind==="link" && node.hasAttribute("href"))item.url=link(node)
     if(node.placeholder && tidy(node.placeholder)!==item.name)item.placeholder=text(node.placeholder)
     if(boxes){
       const r=node.getBoundingClientRect()
@@ -89,8 +114,7 @@ function collectAria(root,opts,semantics) {
           && node.value && !sensitive(node))append(content,node.value)
     }else if(tag!=="option" && kind!=="iframe"){
       append(content,pseudo(node,"::before"))
-      const items=tag==="details" && !node.open?Array.from(node.children).filter(el=>el.localName==="summary").slice(0,1):children(node)
-      for(const child of items)visit(child,content,nesting+1,pointer||hit)
+      for(const child of children(node))visit(child,content,nesting+1,pointer||hit)
       append(content,pseudo(node,"::after"))
     }
     if(omit){

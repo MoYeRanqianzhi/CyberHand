@@ -63,9 +63,26 @@ pub(super) fn header(cookies: &[Value], url: &Url) -> String {
     selected.sort_by_key(|c| std::cmp::Reverse(c["path"].as_str().unwrap_or("").len()));
     selected
         .into_iter()
-        .filter_map(|c| Some(format!("{}={}", c["name"].as_str()?, c["value"].as_str()?)))
+        .filter_map(|c| {
+            let name = c["name"].as_str()?;
+            let value = c["value"].as_str()?;
+            Some(if name.is_empty() {
+                value.to_owned()
+            } else {
+                format!("{name}={value}")
+            })
+        })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+// A nameless cookie is sent as a bare token. Never allow that token to
+// acquire a different name or a reserved prefix when serialized.
+fn bare(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains('=')
+        && !value.starts_with("__Host-")
+        && !value.starts_with("__Secure-")
 }
 
 // Ignore cookies a server has no authority to set, including attempts
@@ -74,15 +91,25 @@ pub(super) fn from_header(url: &Url, raw: &str) -> Option<Value> {
     if raw.len() > 4096 {
         return None;
     }
-    let c = Cookie::parse(raw).ok()?;
+    // The cookie parser requires a nonempty name. Supply one only
+    // while parsing the attributes of a bare value or an empty name.
+    let pair = raw.split(';').next()?.trim();
+    let unnamed = !pair.contains('=') || pair.starts_with('=');
+    let c = if unnamed {
+        let raw = raw.trim_start();
+        Cookie::parse(format!("x={}", raw.strip_prefix('=').unwrap_or(raw))).ok()?
+    } else {
+        Cookie::parse(raw).ok()?
+    };
     let host = url.host_str()?;
     let secure = c.secure().unwrap_or(false);
     let path = c
         .path()
         .filter(|p| p.starts_with('/'))
         .unwrap_or_else(|| default_path(url));
-    let name = c.name();
-    if name.is_empty()
+    let name = if unnamed { "" } else { c.name() };
+    if unnamed && !bare(c.value())
+        || c.value().chars().any(char::is_control)
         || name.chars().any(|c| c.is_control() || c.is_whitespace())
         || (secure
             && url.scheme() != "https"
@@ -134,7 +161,7 @@ pub(super) fn normalize(value: &Value) -> Result<Value> {
     let name = text(&c, "name")?;
     let v = text(&c, "value")?;
     ensure!(
-        !name.is_empty()
+        (!name.is_empty() || bare(v))
             && name.len() + v.len() <= 4096
             && !name.contains([';', '='])
             && !v.contains(';')

@@ -7197,7 +7197,7 @@ def check(folder, binary, server, engine=None):
             await api.dispose()
             return result
         ""","--args="+json.dumps({"origin":origin}),entry="run")["result"]
-        assert standalone==[2,"secret=one; other=two","api",201,{"sent":True},"n=2&name=a+b",origin+"/query?old=1&n=7&search=one+two",
+        assert standalone==[2,"secret=one; other=two","api",201,{"sent":True},"name=a+b&n=2",origin+"/query?old=1&search=one+two&n=7",
                             True,2,1,2,256,255,"decoded",True,True,True,302,origin+"/headers",None,None,None],standalone
         print("Independent API cookies, requests, cross-origin redirect, payloads and disposal passed.")
         open_args = ["open", "/first", "--config=browser.json"]

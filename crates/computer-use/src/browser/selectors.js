@@ -73,6 +73,12 @@ function (steps, operation, options, ...refs) {
   // Slotted nodes replace fallback content. The same node can also be
   // owned or referenced explicitly, so each traversal tracks identity.
   function children(node){
+    // Text nodes have no computed style of their own. A closed details
+    // renders only its first summary, even when raw text surrounds it.
+    if(node.localName==="details" && !node.open){
+      const summary=Array.from(node.children).find(child=>child.localName==="summary")
+      return summary?[summary]:[]
+    }
     const assigned=node.localName==="slot" && node.assignedNodes({flatten:true})
     const items=assigned?.length?assigned:(node.shadowRoot||node).childNodes
     const owned=idRefs(node,"aria-owns")
@@ -129,7 +135,8 @@ function (steps, operation, options, ...refs) {
       if(tag==="input" && node.type==="file")return "Choose File"
       if(tag==="input" || tag==="textarea" || tag==="select")return title || node.placeholder || ""
       if(tag==="img" || tag==="area")return node.alt || title
-      if(tag==="option" || tag==="optgroup")return node.label || title
+      if((tag==="option" || tag==="optgroup") && node.hasAttribute("label"))return node.getAttribute("label")
+      if(tag==="option")return node.label || title
       const nativeSource=tag==="fieldset"?"legend":tag==="table"?"caption":tag==="figure"?"figcaption":
         node instanceof SVGElement?"title":null
       if(nativeSource){

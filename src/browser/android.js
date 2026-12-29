@@ -11,11 +11,6 @@ function __chAndroid(host,delay,errors,session){
         try{return (await host({...options,action:"android-"+action})).result}
         catch(error){throw new Error(error.error??error.message??String(error))}
     }
-    function buffer(row){
-        const data=__chBytes(row)
-        data.toString=(encoding="utf8")=>encoding==="base64"?__chBase64(data):new TextDecoder(encoding).decode(data)
-        return data
-    }
     function file(data){
         if(typeof data==="string")return {filename:data}
         if(!(data instanceof Uint8Array))throw new TypeError("Expected an Android file or Uint8Array")
@@ -116,9 +111,9 @@ function __chAndroid(host,delay,errors,session){
             async shell(command){
                 const result=await call("shell",{command,_bytes:true})
                 await refresh()
-                return buffer(result)
+                return __chBytes(result)
             },
-            async screenshot(opts={}){return buffer(await call("screenshot",{filename:opts.path,_bytes:true}))},
+            async screenshot(opts={}){return __chBytes(await call("screenshot",{filename:opts.path,_bytes:true}))},
             async push(input,destination,opts={}){await call("push",{...file(input),destination,mode:opts.mode})},
             async installApk(input,opts={}){await call("install",{...file(input),args:opts.args})},
             async open(command){
@@ -151,7 +146,7 @@ function __chAndroid(host,delay,errors,session){
                         while(!ended&&stream.listenerCount("data")){
                             const result=await call("read",{socket})
                             if(result.closed)return await end()
-                            if(!ended&&!result.pending)await emitter.emit("data",buffer(result))
+                            if(!ended&&!result.pending)await emitter.emit("data",__chBytes(result))
                         }
                     }catch(error){
                         if(!ended){

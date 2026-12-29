@@ -106,10 +106,6 @@ function __chCDP(send,timeout,delay,errors){
             data.set(chunk,offset)
             offset+=chunk.length
         }
-        data.toString=(encoding="utf8")=>{
-            if(encoding==="base64")return data.toBase64()
-            return new TextDecoder(encoding).decode(data)
-        }
         return data
     }
     return {

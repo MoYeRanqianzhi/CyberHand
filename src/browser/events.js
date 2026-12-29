@@ -473,8 +473,11 @@ function __chMatchURL(expected,base,asURL=false,socket=false) {
 }
 
 function __chBytes(value) {
-    if(typeof value==="string")return new TextEncoder().encode(value)
-    return Uint8Array.fromBase64(value?.base64??"")
+    // The interpreter supplies Buffer as a Uint8Array subclass. Decode
+    // large frames as typed bytes first, outside the JS array length cap.
+    if(typeof value==="string")return Buffer.from(new TextEncoder().encode(value))
+    const data=value?.base64??""
+    return data.length<=262144?Buffer.from(data,"base64"):Buffer.from(Uint8Array.fromBase64(data))
 }
 
 // Read on demand. A stream owns its own offset, so consuming a second

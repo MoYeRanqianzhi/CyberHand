@@ -818,7 +818,7 @@ CLI 使用 `ch browser screenshot --mask='[".account"]' --animations=disabled --
 
 ## ARIA 快照
 
-`page.ariaSnapshot()` 返回 YAML 文本，`page.ariaSnapshotJSON()` 返回嵌套数组。定位器也有这两个方法。默认保留角色、名称、状态、文本和链接。可用 `depth` 限制层级，`boxes: true` 添加相对顶层视口的 CSS 像素坐标。`mode: "ai"` 还包括子框架、元素引用和可点击光标提示。屏幕上可见但声明 `aria-hidden="true"` 的元素会标上 `[aria-hidden]`，JSON 对应 `ariaHidden: true`。普通行内文字会合并到所属控件。没有可见区域或禁止指针事件的节点不分配操作引用。
+`page.ariaSnapshot()` 返回 YAML 文本，`page.ariaSnapshotJSON()` 返回嵌套数组。定位器也有这两个方法。默认保留角色、名称、状态、文本和链接。可用 `depth` 限制层级，`boxes: true` 添加相对顶层视口的 CSS 像素坐标。`mode: "ai"` 还包括子框架、元素引用和可点击光标提示。AI 模式会在解析结果不变时缩短链接。请按链接所在文档的 `document.baseURI` 解析，子框架的基准地址见 `/baseURI`。快照中的 `data:` 链接只保留类型前缀，省略正文。屏幕上可见但声明 `aria-hidden="true"` 的元素会标上 `[aria-hidden]`，JSON 对应 `ariaHidden: true`。普通行内文字会合并到所属控件。没有可见区域或禁止指针事件的节点不分配操作引用。
 
 ```js
 const list = page.getByRole("list")
@@ -1936,6 +1936,10 @@ try {
     await client.dispose()
 }
 ```
+
+请求的 `params` 会追加到网址已有的查询参数后面。`params` 和 `form` 按传入顺序编码。对象形式的 `data` 按脚本的 `JSON.stringify` 序列化。使用 `Content-Type: application/json` 传入字符串时，合法的 JSON 原样发送，其他文本会编码成 JSON 字符串。媒体类型忽略大小写和参数。发送精确字节可用 `Buffer.from(text, "utf8")` 或 `Uint8Array`。
+
+截图、PDF、下载流的数据块和 `await response.body()` 返回解释器内置的 `Buffer`，兼容 `Uint8Array`。例如 `(await page.screenshot()).toString("base64")` 可以直接取得图片的 Base64 文本。
 
 `extraHTTPHeaders` 和单次请求的 `headers` 保留自定义字段名的大小写。同名字段按大小写不敏感匹配，以单次请求为准。`response.headersArray()` 逐项返回 HTTP 响应头，保留原始大小写、重复项及顺序。`response.headers()` 返回以小写名称为键的合并结果。`response.statusText()` 保留服务器提供的状态说明。HAR 与追踪使用同一份响应头和状态说明。
 

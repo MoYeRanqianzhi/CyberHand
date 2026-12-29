@@ -18,7 +18,9 @@ function __chFormTypes(){
                 if(part instanceof ArrayBuffer)return new Uint8Array(part)
                 return new TextEncoder().encode(String(part))
             })
-            const bytes=__chBrowserBuffer(chunks.reduce((n,b)=>n+b.length,0))
+            // Blob.slice and bytes must copy. A Buffer slice shares
+            // storage, so retain an ordinary Uint8Array view here.
+            const bytes=new Uint8Array(__chBrowserBuffer(chunks.reduce((n,b)=>n+b.length,0)).buffer)
             let offset=0
             for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}
             content.set(this,bytes)
@@ -202,6 +204,23 @@ function __chTracing(command,startHar,stopHar) {
     }
 }
 
+// Encode in iteration order before a JSON object crosses into Rust.
+// Keep duplicate entries and exact spelling of pre-encoded strings.
+function __chFields(fields){
+    if(typeof fields==="string")return fields
+    if(fields instanceof URLSearchParams)return fields.toString()
+    const result=new URLSearchParams()
+    for(const [key,input] of Object.entries(fields)){
+        for(const value of Array.isArray(input)?input:[input]){
+            if(value===undefined)continue
+            if(!["string","number","boolean"].includes(typeof value))
+                throw new TypeError("Expected a string, number or boolean field")
+            result.append(key,String(value))
+        }
+    }
+    return result.toString()
+}
+
 function __chRequestContext(raw,shared,defaults) {
     let disposed=false,activeFetches=0
     async function cancel(){
@@ -244,7 +263,15 @@ function __chRequestContext(raw,shared,defaults) {
             delete opts.url
         }
         if(opts.data instanceof Uint8Array){opts.dataBase64=__chBase64(opts.data);delete opts.data}
-        if(opts.params instanceof URLSearchParams)opts.params=opts.params.toString()
+        else if(opts.data!==undefined && typeof opts.data!=="string"){
+            // Serialize before crossing the JSON bridge so property order,
+            // number formatting and toJSON are the script's own.
+            const body=JSON.stringify(opts.data)
+            if(body===undefined)throw new TypeError("Expected serializable request data")
+            opts.jsonData=body
+            delete opts.data
+        }
+        if(opts.params!==undefined)opts.params=__chFields(opts.params)
         if(opts.form instanceof FormData){
             const form=new URLSearchParams()
             for(const [name,value] of opts.form){
@@ -253,7 +280,7 @@ function __chRequestContext(raw,shared,defaults) {
             }
             opts.form=form
         }
-        if(opts.form instanceof URLSearchParams)opts.form=opts.form.toString()
+        if(opts.form!==undefined)opts.form=__chFields(opts.form)
         if(opts.multipart)opts.multipart=__chMultipart(opts.multipart)
         // Keep the signal and its reason in this interpreter. Each
         // continuation consumes one ticket, never repeats the request

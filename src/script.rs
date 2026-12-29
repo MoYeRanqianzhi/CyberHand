@@ -920,7 +920,7 @@ impl Script {
                             if !(0.0..=(24 << 20) as f64).contains(size) || size.fract() != 0.0 {
                                 return Err(HostValue::from("browser buffer exceeds 24 MiB"));
                             }
-                            Ok(HostValue::Bytes(vec![0; *size as usize]))
+                            Ok(HostValue::Buffer(vec![0; *size as usize]))
                         })
                         .into(),
                     ));

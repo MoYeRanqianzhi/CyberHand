@@ -170,7 +170,7 @@ fn scalar(v: &Value) -> Result<String> {
 
 fn pairs(value: &Value) -> Result<String> {
     if let Some(raw) = value.as_str() {
-        return Ok(raw.trim_start_matches('?').to_owned());
+        return Ok(raw.strip_prefix('?').unwrap_or(raw).to_owned());
     }
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in value.as_object().context("expected form fields")? {
@@ -246,9 +246,13 @@ pub(super) fn payload(options: &Value, headers: &mut HeaderMap) -> Result<Bytes>
     );
     let (bytes, mime) = if let Some(data) = options.get("data") {
         if let Some(v) = data.as_str() {
+            // Parameters do not change the media type. A prefix test
+            // would also quote raw text intended for application/jsonp.
             let json = headers
                 .get(header::CONTENT_TYPE)
-                .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
             let bytes = if json && serde_json::from_str::<Value>(v).is_err() {
                 serde_json::to_vec(v)?
             } else {
@@ -420,6 +424,7 @@ pub(super) fn destination(raw: &str, options: &Value) -> Result<(Url, Method)> {
         if !query.is_empty() {
             let q = url
                 .query()
+                .filter(|value| !value.is_empty())
                 .map(|value| format!("{value}&{query}"))
                 .unwrap_or(query);
             url.set_query(Some(&q));
