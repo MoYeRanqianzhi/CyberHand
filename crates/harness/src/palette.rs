@@ -3,8 +3,8 @@
 //! explicit selection. The original input window retains keyboard focus.
 use crate::{
     Preview,
-    controls::{Command, Controls, Item, LIVE_COMMAND},
-    input::{Line, Task},
+    controls::{Command, Controls, Item, LIVE_COMMAND, ModelChoice},
+    input::{Line, MenuLabels, Task},
     settings::Setting,
     tooltip::{Contents, Popup},
 };
@@ -81,7 +81,6 @@ struct Ink {
     first: usize,
     labels: Contents,
     scale: f32,
-    width: f32,
     pixel: u32,
     body: f32,
 }
@@ -118,11 +117,28 @@ pub fn match_rank(name: &str, needle: &str) -> Option<u8> {
     needle.chars().all(|c| chars.any(|x| x == c)).then_some(3)
 }
 
+// A single query can examine thousands of model IDs and display names.
+// Reuse a scratch string for mixed-case ASCII. Preserve Unicode case
+// mappings, including contextual and multi-code-point conversions.
+fn folded<'a>(s: &'a str, scratch: &'a mut String) -> &'a str {
+    if !s.is_ascii() {
+        *scratch = s.to_lowercase();
+    } else if s.bytes().any(|c| c.is_ascii_uppercase()) {
+        scratch.clear();
+        scratch.push_str(s);
+        scratch.make_ascii_lowercase();
+    } else {
+        return s;
+    }
+    scratch
+}
+
 #[derive(Default)]
 pub struct Panel {
     pub(super) title: String,
     pub(super) caption: Caption,
     width: f32,
+    scale: f32,
     fixed_height: bool,
     rows: Vec<Item>,
     selected: usize,
@@ -134,6 +150,14 @@ pub struct Panel {
     navigated: bool,
     pub source: Option<String>,
     pub popup: Option<Popup>,
+    // An input event can be followed immediately by more keys or by
+    // Enter. The rows are current synchronously, but until the editor
+    // paints, the old pixels must not be clickable as the new rows.
+    pending: bool,
+    // The currently uploaded viewport, separate from the two-screen
+    // scroll cache. Only filtered lists retain this extra mask.
+    uploaded: Vec<u8>,
+    labels: MenuLabels,
     pub expires: Option<Instant>,
     pointed: Option<usize>,
     last_pointer: Option<[i32; 2]>,
@@ -246,33 +270,106 @@ impl Panel {
     }
 
     pub fn help(c: &Controls, task: Task) -> Self {
+        Self::commands(c, task, "")
+    }
+
+    fn commands(c: &Controls, task: Task, needle: &str) -> Self {
+        let row = |(name, hint, command): (&str, &str, Command)| Item {
+            hint: hint.into(),
+            ..Item::new(format!("/{name}"), command)
+        };
+        let catalog = c.commands(task);
+        let rows: Vec<_> = if needle.is_empty() {
+            catalog.map(row).collect()
+        } else {
+            // Command names are lowercase ASCII. Rank each static name
+            // once, before formatting labels or copying translated hints.
+            // Stable ties preserve catalog order. A short prefix outranks
+            // a longer one, and an exact name always stays first.
+            let lower = needle.to_lowercase();
+            let mut matches: Vec<_> = catalog
+                .filter_map(|entry| {
+                    let name = entry.0;
+                    let rank = match_rank(name, &lower)?;
+                    let length = if rank == 1 { name.len() } else { 0 };
+                    Some(((rank, length), entry))
+                })
+                .collect();
+            matches.sort_by_key(|(key, _)| *key);
+            matches.into_iter().map(|(_, entry)| row(entry)).collect()
+        };
         Self::choices(
-            c.tr(
-                "指令      ↑ ↓ 选择     Tab 补全     Enter 确认",
-                "Commands     ↑ ↓ Select     Tab Complete     Enter Accept",
-            ),
-            c.commands(task),
+            if rows.is_empty() {
+                Self::no_matches(c)
+            } else {
+                c.tr(
+                    "指令      ↑ ↓ 选择     Tab 补全     Enter 确认",
+                    "Commands     ↑ ↓ Select     Tab Complete     Enter Accept",
+                )
+            },
+            rows,
+        )
+    }
+
+    fn no_matches(c: &Controls) -> &'static str {
+        c.tr(
+            "没有匹配项，输入 / 查看指令",
+            "No matches. Type / to list commands",
         )
     }
 
     pub fn models(c: &Controls) -> Self {
+        Self::matching_models(c, "")
+    }
+
+    fn matching_models(c: &Controls, arg: &str) -> Self {
         let models = c.models();
-        if models.is_empty() {
+        let lower = arg.to_lowercase();
+        if models.len() == 0 {
+            let hint = c.tr("配置渠道与模型", "Manage providers and models");
+            if match_rank("/providers", &lower).is_none() && !hint.to_lowercase().contains(&lower) {
+                return Self::choices(Self::no_matches(c), vec![]);
+            }
             return Self::choices(
                 c.tr("还没有可用的主模型", "No main model configured"),
                 vec![Item {
-                    hint: c.tr("配置渠道与模型", "Manage providers and models").into(),
+                    hint: hint.into(),
                     ..Item::new("/providers", Command::Providers)
                 }],
             );
         }
-        Self::choices(
-            c.tr(
-                "主模型    Enter 保存    S 仅本次",
-                "Model    Enter Save    S This session",
-            ),
-            models,
-        )
+        let title = c.tr(
+            "主模型    Enter 保存    S 仅本次",
+            "Model    Enter Save    S This session",
+        );
+        if lower.is_empty() {
+            return Self::choices(title, models.map(ModelChoice::into_item).collect());
+        }
+        // The catalog is already ordered by ID. Bucket borrowed choices
+        // by exact, prefix, substring, subsequence or hint-only match.
+        // Keeping insertion order within a bucket preserves stable ties
+        // without sorting large Item values or allocating rejected rows.
+        let mut groups: [Vec<_>; 5] = Default::default();
+        let mut scratch = String::new();
+        for model in models {
+            let label = folded(&model.label, &mut scratch);
+            let rank = match match_rank(label, &lower) {
+                Some(_) if label.starts_with('/') => {
+                    match_rank(label.trim_start_matches('/'), &lower).unwrap_or(4)
+                }
+                Some(rank) => rank,
+                None if folded(model.hint, &mut scratch).contains(&lower) => 4,
+                None => continue,
+            };
+            groups[rank as usize].push(model);
+        }
+        let count = groups.iter().map(Vec::len).sum();
+        if count == 0 {
+            return Self::choices(Self::no_matches(c), vec![]);
+        }
+        let mut rows = Vec::with_capacity(count);
+        rows.extend(groups.into_iter().flatten().map(ModelChoice::into_item));
+        Self::choices(title, rows)
     }
 
     pub fn efforts(c: &Controls) -> Self {
@@ -358,20 +455,32 @@ impl Panel {
             panel.source = Some(query.into());
             return panel;
         }
-        // Do not enumerate journals on every key stroke. The bare command
-        // opens the picker. A typed UUID must be complete, never a prefix.
-        if task == Task::Stopping && matches!(name, "new" | "resume" | "pin" | "continue") {
-            let mut panel = Self::choices(
+        // The session writer still owns the pin. An exact command must
+        // explain that wait instead of falling through to fuzzy matching
+        // (e.g. /resume-recording) or claiming that /new does not exist.
+        // Keep the source, but no selectable action. Rebuild the query
+        // when the writer finishes, without replaying Enter.
+        if (!c.can_switch_session(task) && matches!(name, "new" | "resume" | "pin"))
+            || (task == Task::Stopping && matches!(name, "continue" | "retry"))
+        {
+            let message = if task == Task::Running {
+                c.tr(
+                    "任务运行中，请等待结束或用 /stop 停止任务",
+                    "Task running. Wait for it to finish or use /stop",
+                )
+            } else {
                 c.tr(
                     "正在收尾，选项出现后按 Enter 确认",
                     "Stopping… Press Enter when the option appears",
-                ),
-                vec![],
-            );
+                )
+            };
+            let mut panel = Self::choices(message, vec![]);
             panel.source = Some(query.into());
             return panel;
         }
-        if !task.active() && matches!(name, "resume" | "pin") && !arg.is_empty() {
+        // Do not enumerate journals on every key stroke. The bare command
+        // opens the picker. A typed UUID must be complete, never a prefix.
+        if matches!(name, "resume" | "pin") && !arg.is_empty() {
             let rows = if cyberhand_computer_use::session::valid(arg) {
                 vec![Item::new(format!("/{query}"), Command::Pin(arg.into()))]
             } else {
@@ -382,43 +491,31 @@ impl Panel {
             return panel;
         }
         let mut panel = match name {
-            "model" => Self::models(c),
+            "model" => Self::matching_models(c, arg),
             "effort" => Self::efforts(c),
-            _ => Self::help(c, task),
+            _ => {
+                let mut panel = Self::commands(c, task, query.trim_end());
+                panel.source = Some(query.into());
+                return panel;
+            }
         };
-        let argument = matches!(name, "model" | "effort");
-        let needle = if argument { arg } else { query.trim_end() };
-        if !needle.is_empty() && !panel.rows.is_empty() {
-            let lower = needle.to_lowercase();
-            panel.rows.retain(|item| {
-                if argument {
+        if !arg.is_empty() && !panel.rows.is_empty() {
+            if name == "effort" {
+                let lower = arg.to_lowercase();
+                panel.rows.retain(|item| {
                     match_rank(&item.label.to_lowercase(), &lower).is_some()
-                        || (name == "model" && item.hint.to_lowercase().contains(&lower))
-                        || (name == "effort"
-                            && item.checked.is_some()
+                        || (item.checked.is_some()
                             && matches!(
                                 item.command,
                                 Some(Command::Apply(Setting::Effort(_, None), _))
                             )
                             && "default".starts_with(&lower))
-                } else {
-                    match_rank(&item.label[1..], &lower).is_some()
-                }
-            });
-            panel.rows.sort_by_key(|item| {
-                let rank = match_rank(&item.label.trim_start_matches('/').to_lowercase(), &lower)
-                    .unwrap_or(4);
-                // A longer command sharing a prefix should not displace
-                // the shorter completion. Keep catalog order for arguments.
-                (
-                    rank,
-                    if !argument && rank == 1 {
-                        item.label.len()
-                    } else {
-                        0
-                    },
-                )
-            });
+                });
+                panel.rows.sort_by_cached_key(|item| {
+                    match_rank(&item.label.trim_start_matches('/').to_lowercase(), &lower)
+                        .unwrap_or(4)
+                });
+            }
             panel.selected = panel
                 .rows
                 .iter()
@@ -426,23 +523,18 @@ impl Panel {
                     matches!(
                         i.command,
                         Some(Command::Apply(Setting::Effort(_, Some(_)), _))
-                    ) && i.label == needle
+                    ) && i.label == arg
                 })
                 .or_else(|| {
                     panel
                         .rows
                         .iter()
-                        .position(|i| i.label.trim_start_matches('/') == needle)
+                        .position(|i| i.label.trim_start_matches('/') == arg)
                 })
                 .unwrap_or(0);
             panel.center_selection();
             if panel.rows.is_empty() {
-                panel.title = c
-                    .tr(
-                        "没有匹配项，输入 / 查看指令",
-                        "No matches. Type / to list commands",
-                    )
-                    .into();
+                panel.title = Self::no_matches(c).into();
             }
         }
         panel.source = Some(query.into());
@@ -451,6 +543,31 @@ impl Panel {
 
     pub fn active(&self) -> bool {
         !self.title.is_empty()
+    }
+
+    // A footer also owns an uncommitted composition or a file search.
+    // Those edits share the presentation cache, but have no slash
+    // source and must never acquire command completion or consent.
+    fn editable(&self) -> bool {
+        self.source.is_some() || matches!(self.caption, Caption::Input)
+    }
+
+    /// Keep only the presentation across edits. Selection, authorization,
+    /// a press, a scrollbar grab and motion all belong to the previous
+    /// query. Several edits before one paint still own just one surface.
+    pub fn filter(&mut self, mut next: Self) {
+        debug_assert!(next.editable());
+        next.labels = std::mem::take(&mut self.labels);
+        next.popup = self.popup.take();
+        next.pending = next.popup.is_some();
+        if next.pending {
+            next.uploaded = std::mem::take(&mut self.uploaded);
+        }
+        *self = next;
+    }
+
+    pub fn mapped(&self) -> Option<&Popup> {
+        self.popup.as_ref().filter(|p| !self.pending && p.submitted)
     }
 
     /// While typing `/model s…`, S is part of the filter. It only becomes
@@ -550,22 +667,22 @@ impl Panel {
     // Preserve the checked row or keyboard selection across remapping,
     // but still accept a click without first requiring a physical move.
     pub fn present(&mut self, popup: Popup) {
+        self.popup = Some(popup);
+        self.bind_pointer();
+    }
+
+    fn bind_pointer(&mut self) {
+        let popup = self.popup.as_ref().unwrap();
+        self.pending = false;
         if (!self.rows.is_empty() || self.is_timeline()) && !crate::wayland() {
             popup.window.set_cursor(CursorIcon::Pointer);
-            if let Ok(origin) = popup.window.inner_position()
-                && let Ok(([x, y], _)) = cyberhand_computer_use::desktop::pointer()
-            {
-                let at = [x - origin.x, y - origin.y];
-                let size = popup.window.inner_size();
-                if (0..size.width as i32).contains(&at[0])
-                    && (0..size.height as i32).contains(&at[1])
-                {
-                    self.last_pointer = Some(at);
-                    self.pointed = self.hit(at, popup.frame.scale);
-                }
+            if let Some(at) = popup.canvas.panel_pointer(&popup.window) {
+                self.last_pointer = Some(at);
+                self.pointed = self.hit(at, popup.frame.scale);
             }
+        } else if !crate::wayland() {
+            popup.window.set_cursor(CursorIcon::Default);
         }
-        self.popup = Some(popup);
     }
 
     fn point(&mut self, at: [i32; 2], scale: f32) {
@@ -591,8 +708,8 @@ impl Panel {
     }
 
     fn retarget(&mut self) {
-        if let Some(ink) = &self.ink {
-            self.pointed = self.last_pointer.and_then(|at| self.hit(at, ink.scale));
+        if self.scale > 0. {
+            self.pointed = self.last_pointer.and_then(|at| self.hit(at, self.scale));
         }
     }
 
@@ -680,7 +797,9 @@ impl Panel {
 
     pub fn tick(&self, now: Instant) -> Option<Instant> {
         let next = self.motion.as_ref()?.next;
-        let popup = self.popup.as_ref()?;
+        // A filtered or skipped frame is waiting on its editor paint.
+        // Reposting a redraw to an ignored popup would spin the loop.
+        let popup = self.mapped()?;
         if now >= next {
             popup.window.request_redraw();
             return None;
@@ -700,10 +819,10 @@ impl Panel {
     }
 
     fn gutter(&self, [x, y]: [i32; 2], scale: f32) -> bool {
-        self.ink.as_ref().is_some_and(|ink| {
-            x as f32 / scale >= ink.width - 18.
-                && (0. ..self.body()).contains(&(y as f32 / scale - self.caption.top()))
-        })
+        self.rows.len() > self.visible()
+            && self.width > 0.
+            && x as f32 / scale >= self.width - 18.
+            && (0. ..self.body()).contains(&(y as f32 / scale - self.caption.top()))
     }
 
     fn click(&mut self, pressed: bool, scale: f32) -> bool {
@@ -763,7 +882,7 @@ impl Panel {
         event: &mut WindowEvent,
         editor: winit::dpi::PhysicalSize<u32>,
     ) -> bool {
-        let Some(popup) = &self.popup else {
+        let Some(popup) = self.mapped() else {
             return false;
         };
         match event {
@@ -907,7 +1026,22 @@ impl Panel {
         -(self.caption.top() + (self.selected as f32 + 0.5) * ROW - self.offset).max(0.5)
     }
 
-    fn raster(&self, line: &mut Line, scale: f32, width: f32) -> Ink {
+    fn labels(&mut self, line: &mut Line, rows: std::ops::Range<usize>) -> Contents {
+        let min_rows = if self.fixed_height { self.visible() } else { 0 };
+        let height = Caption::height(rows.len().max(min_rows));
+        let mut contents = line.command_list(
+            self.scale,
+            [self.width, height],
+            &self.title,
+            &self.rows[rows],
+            self.caption,
+            self.editable().then_some(&mut self.labels),
+        );
+        contents.info[1] = self.highlight();
+        contents
+    }
+
+    fn raster(&mut self, line: &mut Line) -> Ink {
         let first = ((self.offset / ROW).floor() as usize)
             .saturating_sub(self.visible() / 2)
             .min(self.rows.len().saturating_sub(2 * self.visible()));
@@ -915,32 +1049,29 @@ impl Panel {
         Ink {
             first,
             body: self.body(),
-            labels: line.command_list(
-                scale,
-                width,
-                &self.title,
-                &self.rows[first..end],
-                self.caption,
-                if self.fixed_height { self.visible() } else { 0 },
-            ),
-            scale,
-            width,
-            pixel: (self.offset * scale).round() as u32,
+            labels: self.labels(line, first..end),
+            scale: self.scale,
+            pixel: (self.offset * self.scale).round() as u32,
         }
     }
 
     pub fn contents(&mut self, line: &mut Line, scale: f32, width: f32) -> Contents {
         self.width = width;
+        self.scale = scale;
+        self.ink = None;
         self.header_pressed = false;
         self.pointed = None;
         self.last_pointer = None;
         self.pressed = None;
         self.grab = None;
-        let mut ink = self.raster(line, scale, width);
-        ink.labels.info[1] = self.highlight();
-        if self.rows.len() <= self.visible() {
-            return ink.labels;
+        // Most typed filters never scroll. Draw just the visible rows
+        // directly into the first upload and allocate the larger scroll
+        // mask only on demand. Gutter hit testing uses the layout above
+        // and stays available before the first wheel event.
+        if self.offset == 0. {
+            return self.labels(line, 0..self.visible().min(self.rows.len()));
         }
+        let ink = self.raster(line);
         // Preserve both edges of the mask so neither headings nor editable
         // footers scroll with the cached viewport of candidate labels.
         let (top, _, body) = ink.body();
@@ -963,45 +1094,140 @@ impl Panel {
         }
     }
 
+    // The thumb or the timeline switch can move without a single
+    // label changing. Use the same layout for a draw and for deciding
+    // whether the last submitted pixels still describe a new query.
+    fn gesture(&self) -> [f32; 4] {
+        let [thumb, half] = self.thumb();
+        let mode = match self.caption {
+            Caption::Timeline { all: true } => 2.,
+            Caption::Timeline { all: false } => 1.,
+            _ => 0.,
+        };
+        [self.caption.top() + self.body(), thumb, half, mode]
+    }
+
+    // Distinct model prefixes often produce exactly the same list.
+    // The editor still needs to show the new input. A stationary menu
+    // can keep its presentation only if the entire visible raster and
+    // all its decorations match. Scrolling clears the upload record,
+    // and a shrink can leave a valid but invisible suffix in it.
+    fn same_view(
+        &self,
+        frame: &crate::render::Frame,
+        size: winit::dpi::PhysicalSize<u32>,
+        contents: &Contents,
+    ) -> bool {
+        self.editable()
+            && self.motion.is_none()
+            && size.width == contents.width
+            && size.height == contents.height
+            && frame.scale == self.scale
+            && frame.info == contents.info
+            && frame.gesture == self.gesture()
+            && self.uploaded.get(..contents.mask.len()) == Some(contents.mask.as_slice())
+    }
+
     pub fn redraw(&mut self, line: &mut Line) -> Result<()> {
         self.advance(Instant::now());
-        if let Some(ink) = &self.ink {
-            let pixel = (self.offset * ink.scale).round() as u32;
-            if pixel != ink.pixel {
+        let pixel = (self.offset * self.scale).round() as u32;
+        let scrolled = pixel != self.ink.as_ref().map_or(0, |ink| ink.pixel);
+        if scrolled {
+            if self.ink.as_ref().is_none_or(|ink| {
                 let start = ink.first as f32 * ROW;
-                if self.offset < start || self.offset > start + self.body() {
-                    self.ink = Some(self.raster(line, ink.scale, ink.width));
-                }
-                let ink = self.ink.as_mut().unwrap();
-                ink.pixel = pixel;
-                let (top, height, body) = ink.body();
-                self.popup.as_ref().unwrap().canvas.renderer.update_ink(
-                    [0, top],
-                    ink.labels.width,
-                    height,
-                    body,
-                );
+                self.offset < start || self.offset > start + self.body()
+            }) {
+                self.ink = Some(self.raster(line));
             }
+            let ink = self.ink.as_mut().unwrap();
+            ink.pixel = pixel;
+            let (top, height, body) = ink.body();
+            // The body will differ from the last filtered viewport.
+            // Invalidate its comparison instead of copying a second
+            // CPU image on every frame of the glide.
+            self.uploaded.clear();
+            self.popup.as_ref().unwrap().canvas.renderer.update_ink(
+                [0, top],
+                ink.labels.width,
+                height,
+                body,
+            );
         }
         let center = self.highlight();
-        let [thumb, half] = self.thumb();
-        let bottom = self.caption.top() + self.body();
+        let next_gesture = self.gesture();
         let popup = self.popup.as_mut().unwrap();
+        let old_center = popup.frame.info[1];
+        let gesture = popup.frame.gesture;
+        let exhibit = popup.frame.exhibit;
         popup.frame.info[1] = center;
-        popup.frame.gesture = [bottom, thumb, half, 0.];
-        if let Caption::Timeline { all } = self.caption {
-            popup.frame.gesture[3] = if all { 2. } else { 1. };
+        popup.frame.gesture = next_gesture;
+        if matches!(self.caption, Caption::Timeline { .. }) {
             popup.frame.exhibit[2] = self.offset;
             popup.frame.exhibit[3] = self.rows.len() as f32;
+        }
+        // With a fixed viewport the only moving pixels are the highlight
+        // and its timeline dot. A new query, skipped presentation, scroll
+        // or changed thumb invalidates that assumption even if the next
+        // selection happens to be at exactly the same position.
+        use crate::render::MenuDamage;
+        popup.frame.menu_damage = if popup.submitted
+            && !scrolled
+            && gesture == popup.frame.gesture
+            && exhibit == popup.frame.exhibit
+        {
+            MenuDamage::highlight(
+                old_center,
+                center,
+                self.scale,
+                popup.canvas.panel_size().height,
+            )
+        } else {
+            MenuDamage::Full
+        };
+        if crate::wayland() {
+            popup.submitted = popup.frame.menu_damage == MenuDamage::Unchanged;
+            return Ok(());
         }
         popup.redraw()
     }
 }
 
 impl Preview {
+    /// A pin confirmation often follows Enter in the same event batch.
+    /// Recreating a swap chain for it costs more than laying out the
+    /// whole list. Hide the old target immediately and keep at most one
+    /// live surface through a short editing pause. Never hide an inline
+    /// Wayland parent or reuse a captured desktop behind another window.
+    pub(super) fn dismiss_panel(&mut self) {
+        if !self.panel.active() && self.panel.popup.is_none() {
+            return;
+        }
+        let panel = std::mem::take(&mut self.panel);
+        if (panel.editable() || panel.expires.is_some())
+            && !self.occluded
+            && let Some(popup) = panel.popup
+            && popup.frame.blend == crate::render::DesktopBlend::Live
+        {
+            popup.window.set_visible(false);
+            let deadline = Instant::now() + Duration::from_millis(750);
+            self.spare_panel = Some((deadline, Box::new(popup)));
+        }
+    }
+
     pub fn show_panel(&mut self, events: &ActiveEventLoop) -> Result<()> {
         let p = &mut self.panel;
-        if !p.active() || p.popup.is_some() {
+        if !p.active() {
+            return Ok(());
+        }
+        if !p.pending
+            && let Some(popup) = &p.popup
+        {
+            // Retry on the editor's existing animation cadence. There
+            // is no expose guarantee for an unchanged window rectangle,
+            // and no need for another raster or a busy redraw loop.
+            if !popup.submitted && !crate::wayland() {
+                p.redraw(&mut self.line)?;
+            }
             return Ok(());
         }
         // A voice strip has only a waveform between its controls. Use
@@ -1024,7 +1250,7 @@ impl Preview {
         {
             // Keep the popup on the same side throughout a query, even
             // if the editor has been dragged close to the top of a screen.
-            let [_, top, _, bottom] = crate::placement::usable(&monitor);
+            let [_, top, _, bottom] = self.canvas.panel_bounds(&monitor);
             let y = self.window.inner_position()?.y;
             let above = (y - top) as f32 / self.frame.scale + crate::tooltip::ABOVE;
             p.fixed_height = above < Caption::height(1);
@@ -1035,15 +1261,75 @@ impl Preview {
             });
         }
         let contents = p.contents(&mut self.line, self.frame.scale, width);
+        // This shortcut belongs only to an edit of a mapped window.
+        // Expose events, failed presentations and hidden spare targets
+        // still repaint. Rebind hit testing to the new rows even when
+        // the pixels agree. An old press must never survive a filter.
+        if let Some(popup) = &p.popup
+            && popup.submitted
+            && p.same_view(&popup.frame, popup.canvas.panel_size(), &contents)
+        {
+            p.bind_pointer();
+            return Ok(());
+        }
+        // No extra wakeup for cache expiry. The visible editor is already
+        // animating and drops this entry on blur, occlusion or dismissal.
+        let spare = self.spare_panel.take();
+        let mut reveal = false;
+        if p.popup.is_none()
+            && (p.editable() || p.expires.is_some())
+            && let Some((until, popup)) = spare
+            && Instant::now() < until
+        {
+            p.popup = Some(*popup);
+            p.uploaded.clear();
+            // While parked the window has no valid input target. A new
+            // presentation must replace every pixel before it is shown.
+            reveal = true;
+        }
+        if let Some(mut popup) = p.popup.take()
+            && popup.update_panel(&self.window, &self.frame, &contents, &p.uploaded)?
+        {
+            // A shrink only writes the visible prefix. Preserve the
+            // untouched tail so backspacing can compare against the
+            // same texels when they come back into view.
+            if !p.editable() {
+                p.uploaded.clear();
+            } else if contents.mask.len() < p.uploaded.len() {
+                p.uploaded[..contents.mask.len()].copy_from_slice(&contents.mask);
+            } else {
+                p.uploaded = contents.mask;
+            }
+            p.present(popup);
+            // The reused window may never receive an expose. Commit the
+            // new pixels, highlight and thumb together in this paint.
+            if !crate::wayland() {
+                p.redraw(&mut self.line)?;
+            }
+            if reveal {
+                if let Some(popup) = p.mapped() {
+                    crate::focus::present(&popup.window)?;
+                    popup.window.request_redraw();
+                } else {
+                    // A driver may refuse a hidden target. Never unhide
+                    // the old command text. Start fresh on the next paint.
+                    p.popup = None;
+                }
+            }
+            return Ok(());
+        }
         let popup = Popup::open(
             events,
             &self.window,
             &self.canvas,
             &self.frame,
-            contents,
+            &contents,
             None,
             None,
         )?;
+        if p.editable() {
+            p.uploaded = contents.mask;
+        }
         p.present(popup);
         Ok(())
     }
@@ -1053,6 +1339,106 @@ impl Preview {
 mod tests {
     use super::*;
     use crate::input::Input;
+
+    /// Separate local matching, CPU rasterization and cursor-only edits
+    /// from the native window measurements in tests. Keep the same open
+    /// picker across backspaces, with no wall-clock assertions in CI.
+    #[test]
+    #[ignore = "release measurement, run with --ignored --nocapture"]
+    fn measure_command_edits() {
+        use std::hint::black_box;
+        let scale = 1.5;
+        let mut line = Line::new(936, scale);
+        let mut frame = crate::render::Frame {
+            scale,
+            ..Default::default()
+        };
+        let controls = Controls::default();
+        let mut panel = Panel::default();
+        let samples = if cfg!(debug_assertions) { 2 } else { 200 };
+        let report = |label: &str, mut times: Vec<Duration>| {
+            times.sort_unstable();
+            let us = |p: usize| times[(times.len() * p).div_ceil(100) - 1].as_secs_f64() * 1e6;
+            println!(
+                "{label} n={} p50={:.2} us p95={:.2} us",
+                times.len(),
+                us(50),
+                us(95)
+            );
+        };
+        let mut queries = vec![];
+        let mut masks = vec![];
+        for i in 0..=samples {
+            for query in ["", "n", "ne", "new", "ne", "n"] {
+                let start = Instant::now();
+                panel.filter(Panel::query(&controls, Task::Idle, black_box(query)));
+                let matched = start.elapsed();
+                let start = Instant::now();
+                black_box(panel.contents(&mut line, scale, 470.));
+                if i != 0 {
+                    masks.push(start.elapsed());
+                    queries.push(matched);
+                }
+            }
+        }
+        report("match", queries);
+        report("picker mask", masks);
+
+        // The caret stays inside a single viewport. Moving it or editing
+        // a separate command above this draft must not repaint the text.
+        let mut draft = Input::default();
+        draft.replace(&"abcdefgh".repeat(2048));
+        line.layout(&draft, &mut frame);
+        let mut cursor = vec![];
+        for i in 0..samples {
+            draft.place(draft.value().len() - i % 8, false);
+            let start = Instant::now();
+            line.layout(&draft, &mut frame);
+            black_box((&line.mask, &frame));
+            cursor.push(start.elapsed());
+        }
+        report("16 KiB draft caret", cursor);
+
+        // Model arguments search identifiers and display names. Include
+        // broad, narrow and empty results over the same public catalog.
+        // Exclude parsing the fixed local configuration and dropping
+        // the last panel from timing, just as for slash matching above.
+        let home = tempfile::tempdir().unwrap();
+        let models: Vec<_> = (0..2048)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("deployment-{i:04}"),
+                    "name": format!("Lab assistant {i:04}"),
+                })
+            })
+            .collect();
+        let catalog = serde_json::json!({"providers": {"local": {
+            "base_url": "http://127.0.0.1:9/v1", "models": models
+        }}});
+        std::fs::write(home.path().join("models.json"), catalog.to_string()).unwrap();
+        let mut profiles = Controls::default();
+        profiles.load(home.path()).unwrap();
+        assert_eq!(profiles.profile_ids().len(), 2048);
+        let mut catalog_queries = vec![];
+        for i in 0..=samples {
+            for query in [
+                "model 1",
+                "model 19",
+                "model 199",
+                "model 1999",
+                "model 19999",
+                "model lab",
+            ] {
+                let start = Instant::now();
+                panel.filter(Panel::query(&profiles, Task::Idle, black_box(query)));
+                black_box(&panel);
+                if i != 0 {
+                    catalog_queries.push(start.elapsed());
+                }
+            }
+        }
+        report("2048 models", catalog_queries);
+    }
 
     #[test]
     fn duplex_requires_exact_consent_and_a_shared_speech_profile() -> Result<()> {
@@ -1130,6 +1516,118 @@ mod tests {
         assert_eq!(Panel::query(&c, Task::Running, "live go").accept(), None);
         c.select(&Setting::Model("local/still".into()), None)?;
         assert_eq!(Panel::query(&c, Task::Idle, "live go").accept(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn ranked_commands_preserve_catalog_order_and_action_identity() {
+        let c = Controls::default();
+        for task in [Task::Idle, Task::Running, Task::Stopping, Task::Stopped] {
+            let all = Panel::help(&c, task);
+            // Compare the displayed choices, including the translated
+            // hints and actions, with a filter over the complete menu.
+            // Exercise every prefix, as well as mixed case, infixes,
+            // subsequences, equal ranks and an empty result.
+            let prefixes = all.rows.iter().flat_map(|row| {
+                let token = &row.label[1..];
+                assert!(token.is_ascii());
+                (1..=token.len()).map(move |end| &token[..end])
+            });
+            for text in prefixes.chain(["NE", "age", "tme", "unknown"]) {
+                let lower = text.to_lowercase();
+                let mut expected: Vec<_> = all
+                    .rows
+                    .iter()
+                    .filter(|item| match_rank(&item.label[1..], &lower).is_some())
+                    .collect();
+                expected.sort_by_key(|item| {
+                    let rank = match_rank(&item.label[1..], &lower).unwrap();
+                    (rank, if rank == 1 { item.label.len() } else { 0 })
+                });
+                let filtered = Panel::commands(&c, task, text);
+                assert_eq!(filtered.rows.len(), expected.len(), "/{text}");
+                for (actual, old) in filtered.rows.iter().zip(expected) {
+                    assert_eq!(actual.label, old.label);
+                    assert_eq!(actual.hint, old.hint);
+                    assert_eq!(actual.command, old.command);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn model_search_keeps_display_order_and_only_accepts_the_real_id() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let long = format!("{}-v2", "a".repeat(205));
+        let catalog = serde_json::json!({"providers": {"local": {
+            "base_url": "http://127.0.0.1:9/v1",
+            "models": [
+                {"id":"Aa", "name":"Quick 模型"},
+                {"id":"Ba", "name":"Another QUICK"},
+                {"id":"test-Aa", "name":"İstanbul"},
+                {"id":"test-B", "name":"test-Aa"},
+                {"id":"quick", "name":"Fast"},
+                {"id":long, "name":"Wide"}
+            ]
+        }}});
+        std::fs::write(home.path().join("models.json"), catalog.to_string())?;
+        let mut c = Controls::default();
+        c.load(home.path())?;
+        c.select(&Setting::Model("local/Ba".into()), None)?;
+        let all = Panel::models(&c);
+        // Compare against filtering the materialized menu, including
+        // stable ties and a name that is also a different model ID.
+        for arg in [
+            "Q", "quick", "Aa", "test-Aa", "模型", "İST", "llB", "local/Ba", "missing",
+        ] {
+            let lower = arg.to_lowercase();
+            let mut expected: Vec<_> = all
+                .rows
+                .iter()
+                .filter(|item| {
+                    match_rank(&item.label.to_lowercase(), &lower).is_some()
+                        || item.hint.to_lowercase().contains(&lower)
+                })
+                .collect();
+            expected
+                .sort_by_key(|item| match_rank(&item.label.to_lowercase(), &lower).unwrap_or(4));
+            let filtered = Panel::query(&c, Task::Idle, &format!("model {arg}"));
+            assert_eq!(filtered.rows.len(), expected.len(), "{arg}");
+            for (actual, old) in filtered.rows.iter().zip(expected) {
+                assert_eq!(actual.label, old.label);
+                assert_eq!(actual.hint, old.hint);
+                assert_eq!(actual.checked, old.checked);
+                assert_eq!(actual.command, old.command);
+            }
+        }
+        let selected = Panel::query(&c, Task::Idle, "model local/Ba");
+        assert_eq!(
+            selected.accept(),
+            Some(Command::Apply(Setting::Model("local/Ba".into()), true))
+        );
+        let mut short = Panel::query(&c, Task::Idle, "model wide");
+        assert!(short.accept().is_none());
+        assert_eq!(short.rows[0].label.len(), 200);
+        short.select(0, true);
+        assert_eq!(
+            short.accept(),
+            Some(Command::Apply(
+                Setting::Model(format!("local/{long}")),
+                true
+            ))
+        );
+        let empty = Controls::default();
+        assert!(
+            Panel::query(&empty, Task::Idle, "model nope")
+                .rows
+                .is_empty()
+        );
+        assert_eq!(
+            Panel::query(&empty, Task::Idle, "model pro")
+                .completion()
+                .as_deref(),
+            Some("/providers")
+        );
         Ok(())
     }
 
@@ -1218,6 +1716,87 @@ mod tests {
             Panel::query(&c, Task::Stopping, &format!("pin {id}")).accept(),
             None
         );
+    }
+
+    #[test]
+    fn busy_session_commands_explain_the_wait_without_queuing_a_switch() {
+        let mut c = Controls::default();
+        for chinese in [true, false] {
+            c.chinese = chinese;
+            for name in ["new", "resume", "pin"] {
+                let running = Panel::query(&c, Task::Running, name);
+                assert!(running.title.contains("/stop"));
+                let stopping = Panel::query(&c, Task::Stopping, name);
+                assert!(stopping.title.contains("Enter"));
+                for mut panel in [running, stopping] {
+                    assert_eq!(panel.source.as_deref(), Some(name));
+                    assert_eq!(panel.expires, None);
+                    panel.step(true);
+                    assert_eq!(panel.completion(), None);
+                    assert_eq!(panel.accept(), None);
+                }
+                for task in [Task::Idle, Task::Stopped] {
+                    let ready = Panel::query(&c, task, name);
+                    assert_eq!(
+                        ready.accept(),
+                        Some(if name == "new" {
+                            Command::New
+                        } else {
+                            Command::Sessions
+                        })
+                    );
+                }
+            }
+        }
+        assert!(
+            !Panel::query(&c, Task::Running, "newest")
+                .title
+                .contains("/stop")
+        );
+        c.finishing_session = true;
+        let after_release = |query| Panel::query(&c, Task::Stopped, query);
+        assert_eq!(after_release("new").accept(), None);
+        assert_eq!(
+            after_release("pin 606fe343-d040-4b2c-92d6-7d7601ae5cb1").accept(),
+            None
+        );
+        assert!(!after_release("").rows.iter().any(|i| i.label == "/new"));
+        assert_eq!(after_release("continue").accept(), Some(Command::Continue));
+        // The tray has an independent conversation submenu. Its actions
+        // must follow the same lease even while the editor is hidden.
+        for finishing in [true, false] {
+            c.finishing_session = finishing;
+            let menu = c.menu(Task::Stopped, false);
+            let actions = menu.items.iter().flat_map(|i| &i.children);
+            assert_eq!(
+                actions
+                    .filter(|i| matches!(i.command, Some(Command::New | Command::Sessions)))
+                    .count(),
+                if finishing { 0 } else { 2 }
+            );
+        }
+    }
+
+    #[test]
+    fn filtering_before_a_paint_replaces_the_action_and_cancels_old_gestures() {
+        let c = Controls::default();
+        let mut panel = Panel::query(&c, Task::Idle, "");
+        panel.step(true);
+        panel.point([55, (TOP + ROW * 1.5) as i32], 1.);
+        assert!(!panel.click(true, 1.));
+        assert!(panel.pressed.is_some());
+        for token in ["n", "ne", "new"] {
+            panel.filter(Panel::query(&c, Task::Idle, token));
+            assert!(panel.pressed.is_none() && panel.last_pointer.is_none());
+            assert!(!panel.navigated);
+            assert_eq!(panel.source.as_deref(), Some(token));
+            assert_eq!(panel.accept(), (token == "new").then_some(Command::New));
+        }
+        panel.point([55, (TOP + ROW * 0.5) as i32], 1.);
+        assert!(!panel.click(false, 1.));
+        panel.filter(Panel::query(&c, Task::Idle, "ne"));
+        assert_eq!(panel.accept(), None);
+        assert_eq!(panel.completion().as_deref(), Some("/new"));
     }
 
     #[test]
@@ -1545,6 +2124,76 @@ mod tests {
             assert_eq!(input.recording(), State::Paused);
             if voice == Voice::Native {
                 assert_eq!(input.voice_seconds(), Some(7));
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_pixels_never_reuse_the_previous_command_or_a_different_highlight() {
+        let controls = Controls::default();
+        let mut line = Line::new(936, 1.5);
+        let mut lower = Panel::query(&controls, Task::Idle, "new");
+        assert_eq!(lower.accept(), Some(Command::New));
+        let first = lower.contents(&mut line, 1.5, 470.);
+        let size = winit::dpi::PhysicalSize::new(first.width, first.height);
+        let mut frame = crate::render::Frame {
+            scale: 1.5,
+            info: first.info,
+            gesture: lower.gesture(),
+            ..Default::default()
+        };
+        // The list is case insensitive. Enter on a spelling that only
+        // matches after folding must still complete the literal first.
+        let mut next = Panel::query(&controls, Task::Idle, "NEW");
+        let second = next.contents(&mut line, 1.5, 470.);
+        assert!(!next.same_view(&frame, size, &second));
+        next.uploaded = first.mask;
+        next.uploaded.extend([1, 2, 3]);
+        assert!(next.same_view(&frame, size, &second));
+        assert_eq!(next.accept(), None);
+        assert_eq!(next.completion().as_deref(), Some("/new"));
+
+        let shorter = winit::dpi::PhysicalSize::new(size.width, size.height - 1);
+        assert!(!next.same_view(&frame, shorter, &second));
+        frame.gesture[1] += 1.;
+        assert!(!next.same_view(&frame, size, &second));
+        frame.gesture = lower.gesture();
+        frame.info[1] -= ROW;
+        assert!(!next.same_view(&frame, size, &second));
+        frame.info = first.info;
+        next.uploaded[0] ^= 1;
+        assert!(!next.same_view(&frame, size, &second));
+    }
+
+    #[test]
+    fn cached_command_labels_match_fresh_layout_after_filter_scale_and_width_changes() {
+        let mut line = Line::new(936, 1.5);
+        let mut controls = Controls::default();
+        let mut panel = Panel::default();
+        for (scale, width, chinese) in [(1.5, 470., false), (1.25, 360., true), (1., 470., true)] {
+            controls.chinese = chinese;
+            for query in ["", "n", "ne", "new", "neww", "n", ""] {
+                let make = || {
+                    let mut next = Panel::query(&controls, Task::Idle, query);
+                    if let Some(first) = next.rows.first_mut() {
+                        first.checked = Some(query.is_empty());
+                    }
+                    next
+                };
+                panel.filter(make());
+                let cached = panel.contents(&mut line, scale, width);
+                assert!(panel.ink.is_none(), "initial display built a scroll atlas");
+                let mut reference = make();
+                reference.source = None;
+                let fresh = reference.contents(&mut line, scale, width);
+                assert!(cached.mask == fresh.mask, "{scale} /{query}");
+                if panel.rows.len() > VISIBLE {
+                    assert!(panel.gutter([((width - 5.) * scale) as i32, 100], scale));
+                    let atlas = panel.raster(&mut line);
+                    let (y, _, body) = atlas.body();
+                    let start = (y * cached.width) as usize;
+                    assert!(cached.mask[start..start + body.len()] == *body);
+                }
             }
         }
     }

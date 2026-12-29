@@ -589,6 +589,9 @@ impl App {
     }
 
     fn set_task(&mut self, task: Task) {
+        // Both the input-release signal and the final report can say
+        // Stopped. Only the latter retires the session writer.
+        self.controls.finishing_session = task == Task::Stopped && self.engine.run.is_some();
         if let Some(v) = self.preview.as_mut() {
             v.input.task = task;
             v.recorder

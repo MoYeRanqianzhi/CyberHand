@@ -3,8 +3,8 @@
 use crate::{
     App, Preview,
     controls::{Command, Controls, Item, LIVE_COMMAND, clean},
-    input::Input,
-    palette::Panel,
+    input::{Input, Task},
+    palette::{Caption, Panel},
 };
 use anyhow::{Context, Result};
 use cyberhand_computer_use::session::Session;
@@ -57,6 +57,59 @@ impl Picker {
             .is_some_and(|line| line.value().starts_with('@'))
     }
 
+    // The line and its caret stay at the facing edge of the editor.
+    // Waiting for a directory must immediately retire every old Path
+    // action. Its empty list and the completed search can still share
+    // the same surface, even when both arrive before the next paint.
+    fn choices(panel: &mut Panel, title: &str, rows: Vec<Item>) {
+        let mut next = Panel::choices(title, rows);
+        next.caption = Caption::Input;
+        panel.filter(next);
+    }
+
+    // Refresh the separate command line without consulting the parked
+    // draft. Return false when an edit has removed its opening marker.
+    fn refresh(&mut self, panel: &mut Panel, controls: &Controls, task: Task) -> bool {
+        let Some(line) = &self.line else {
+            return false;
+        };
+        // A result for an earlier file query must not replace an IME
+        // composition or restart its scan after a switch to slash commands.
+        self.requested = None;
+        let value = line.value();
+        if !line.pending.is_empty() {
+            // value() still holds the last committed text. Keeping its
+            // rows during preedit lets a click run an old command, even
+            // though keyboard confirmation is already suspended.
+            Self::choices(panel, &self.caption(), vec![]);
+        } else if let Some(query) = value.strip_prefix('@') {
+            self.requested = Some(query.to_owned());
+            Self::choices(panel, &self.caption(), vec![]);
+            self.search();
+        } else if let Some(query) = value.strip_prefix('/') {
+            let mut next = Panel::query(controls, task, query);
+            next.caption = Caption::Input;
+            // Keep the screen-sharing notice visible at confirmation,
+            // even when the command is typed above a parked draft.
+            if query
+                .strip_prefix(LIVE_COMMAND)
+                .is_some_and(|arg| arg.starts_with(char::is_whitespace) && !arg.trim().is_empty())
+            {
+                next.title = format!("{}  {}", next.title, self.caption());
+            } else if next.selected_item().is_none() {
+                // With no rows the footer is the only visible line.
+                // Keep both the edit and the reason it cannot run.
+                next.title = format!("{}    {}", self.caption(), next.title);
+            } else {
+                next.title = self.caption();
+            }
+            panel.filter(next);
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn search(&mut self) {
         if self.worker.is_none()
             && let Some(query) = &self.requested
@@ -102,7 +155,7 @@ impl Picker {
                     vec![]
                 }
             };
-            *panel = Panel::choices(&title, rows);
+            Self::choices(panel, &title, rows);
         } else {
             self.search();
         }
@@ -203,7 +256,7 @@ impl Preview {
 
     pub fn end_picker(&mut self) {
         self.picker.set("");
-        self.panel = Panel::default();
+        self.dismiss_panel();
         self.window.set_ime_allowed(!self.input.native());
     }
 
@@ -213,38 +266,43 @@ impl Preview {
         } else {
             self.input.set_command(text);
         }
+        self.update_edit();
+    }
+
+    // A restored draft or an asynchronous edit can arrive between
+    // window events. Resolve its actions before Enter, Tab or a click
+    // can consume the old selection, even if no paint has run yet.
+    pub fn sync_picker(&mut self, controls: &Controls, task_changed: bool) {
+        if !self.refresh {
+            return;
+        }
+        if !self.input.empty() || self.input.native() || task_changed {
+            self.showcase = None;
+        }
+        self.refresh_picker(controls);
     }
 
     pub fn refresh_picker(&mut self, controls: &Controls) {
-        if let Some(line) = &self.picker.line {
-            let value = line.value();
-            if let Some(query) = value.strip_prefix('@') {
-                self.picker.requested = Some(query.to_owned());
-                self.panel = Panel::choices(&self.picker.caption(), vec![]);
-                self.picker.search();
-            } else if let Some(query) = value.strip_prefix('/') {
-                let mut panel = Panel::query(controls, self.input.task, query);
-                panel.caption = crate::palette::Caption::Input;
-                // Keep the screen-sharing notice visible at confirmation,
-                // even when the command is typed above a parked draft.
-                if query.strip_prefix(LIVE_COMMAND).is_some_and(|arg| {
-                    arg.starts_with(char::is_whitespace) && !arg.trim().is_empty()
-                }) {
-                    panel.title = format!("{}  {}", panel.title, self.picker.caption());
-                } else {
-                    panel.title = self.picker.caption();
-                }
-                self.panel = panel;
-            } else {
+        // Explicit refreshes (paste, worker completion and file picker
+        // activation) satisfy the pending edit too. Do not reissue an
+        // identical directory search on the next native event.
+        self.refresh = false;
+        if self.picker.line.is_some() {
+            if !self
+                .picker
+                .refresh(&mut self.panel, controls, self.input.task)
+            {
                 self.end_picker();
             }
             return;
         }
-        let query = self.input.command();
-        if query != self.panel.source.as_deref() || query.is_none() {
-            self.panel = query
-                .map(|s| Panel::query(controls, self.input.task, s))
-                .unwrap_or_default();
+        if let Some(query) = self.input.command() {
+            if Some(query) != self.panel.source.as_deref() {
+                self.panel
+                    .filter(Panel::query(controls, self.input.task, query));
+            }
+        } else {
+            self.dismiss_panel();
         }
     }
 
@@ -397,6 +455,84 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composing_over_a_draft_never_offers_the_previous_command() {
+        use winit::event::Ime;
+        let mut picker = Picker::default();
+        let controls = Controls::default();
+        let mut panel = Panel::default();
+        picker.set("/new");
+        assert!(picker.refresh(&mut panel, &controls, Task::Idle));
+        assert_eq!(panel.accept(), Some(Command::New));
+        let line = picker.line.as_mut().unwrap();
+        assert!(line.ime(Ime::Preedit("中".into(), Some((3, 3)))));
+        assert!(picker.refresh(&mut panel, &controls, Task::Idle));
+        assert!(panel.title.contains("/new中│"));
+        assert!(panel.source.is_none());
+        assert!(panel.selected_item().is_none());
+        assert!(panel.accept().is_none() && panel.completion().is_none());
+        // Cancelling composition restores the committed query. If its
+        // task changed in the meantime the action must remain unavailable.
+        assert!(picker.line.as_mut().unwrap().ime(Ime::Disabled));
+        assert!(picker.refresh(&mut panel, &controls, Task::Running));
+        assert!(panel.title.contains("/new│"));
+        assert!(panel.accept().is_none());
+        assert!(picker.refresh(&mut panel, &controls, Task::Idle));
+        assert_eq!(panel.accept(), Some(Command::New));
+    }
+
+    #[test]
+    fn a_pending_file_filter_keeps_the_footer_but_retires_the_old_path() {
+        let mut panel = Panel::default();
+        let old = Command::Path("first".into(), false);
+        Picker::choices(&mut panel, "@f│", vec![Item::new("first", old.clone())]);
+        assert_eq!(panel.accept(), Some(old));
+        assert!(panel.completion().is_none());
+
+        // Pause the scan so this check never depends on filesystem
+        // timing. The line has advanced even if the last frame has not.
+        let mut picker = Picker::default();
+        picker.set("@fi");
+        let (tx, rx) = std::sync::mpsc::channel();
+        picker.worker = Some(thread::spawn(move || ("fi".into(), Ok(rx.recv().unwrap()))));
+        assert!(picker.refresh(&mut panel, &Controls::default(), Task::Idle));
+        assert!(matches!(panel.caption, Caption::Input));
+        assert!(panel.accept().is_none() && panel.completion().is_none());
+
+        let new = Command::Path("file.txt".into(), false);
+        tx.send(vec![Item::new("file.txt", new.clone())]).unwrap();
+        while !picker.worker.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        picker.poll(&mut panel, false);
+        assert!(matches!(panel.caption, Caption::Input));
+        assert_eq!(panel.accept(), Some(new));
+        assert!(panel.completion().is_none());
+    }
+
+    #[test]
+    fn directory_result_cannot_overwrite_an_uncommitted_file_query() {
+        use winit::event::Ime;
+        let mut picker = Picker::default();
+        picker.set("@a");
+        picker.requested = Some("a".into());
+        picker.worker = Some(thread::spawn(|| {
+            ("a".into(), Ok(vec![Item::new("old", Command::New)]))
+        }));
+        let line = picker.line.as_mut().unwrap();
+        assert!(line.ime(Ime::Preedit("b".into(), None)));
+        let mut panel = Panel::default();
+        assert!(picker.refresh(&mut panel, &Controls::default(), Task::Idle));
+        assert!(picker.requested.is_none());
+        while !picker.worker.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        picker.poll(&mut panel, false);
+        assert!(picker.worker.is_none());
+        assert!(panel.title.contains("@ab│"));
+        assert!(panel.accept().is_none());
+    }
 
     #[test]
     fn path_picker_limits_search_to_the_requested_folder_and_accepts_spaces() -> Result<()> {

@@ -18,6 +18,7 @@ use x11rb::{
 
 pub(super) struct Display {
     conn: Arc<RustConnection>,
+    root: u32,
     pub alpha: bool,
     managed: bool,
 }
@@ -37,19 +38,34 @@ impl Display {
     pub fn open() -> Result<Self> {
         let (conn, screen) = x11rb::connect(None)?;
         let name = format!("_NET_WM_CM_S{screen}");
-        let root = conn.get_window_attributes(conn.setup().roots[screen].root)?;
+        let root = conn.setup().roots[screen].root;
+        let attributes = conn.get_window_attributes(root)?;
         let selection = conn.intern_atom(true, name.as_bytes())?.reply()?.atom;
         let alpha = selection != x11rb::NONE
             && conn.get_selection_owner(selection)?.reply()?.owner != x11rb::NONE;
-        let managed = root
+        let managed = attributes
             .reply()?
             .all_event_masks
             .contains(EventMask::SUBSTRUCTURE_REDIRECT);
         Ok(Self {
             conn: Arc::new(conn),
+            root,
             alpha,
             managed,
         })
+    }
+
+    pub fn work_area(&self) -> Option<[i32; 4]> {
+        crate::placement::x11_work_area(&self.conn, self.root)
+    }
+
+    // Query the actual client in the same request stream as its resize.
+    // X gives us local pixel coordinates directly, with no desktop
+    // enumeration or round trip to translate the client's new origin.
+    pub fn pointer(&self, window: &Window) -> Option<[i32; 2]> {
+        let id = crate::placement::x11_id(window).ok()?;
+        let p = self.conn.query_pointer(id).ok()?.reply().ok()?;
+        p.same_screen.then(|| [p.win_x.into(), p.win_y.into()])
     }
 
     pub fn place_editor(
@@ -84,12 +100,16 @@ impl Display {
         Ok(())
     }
 
-    pub fn shape(&self, window: &Window, popup: bool, bands: &[Band]) -> Result<()> {
+    pub fn clips(&self, popup: bool) -> bool {
         // Reparenting window managers can keep a rectangular frame above
         // the desktop even when its client has an empty input margin. They
         // mirror the client's bounding shape. Override-redirect popups and
         // unmanaged composited windows can keep their full painted shadows.
-        let kind = if !self.alpha || (self.managed && !popup) {
+        !self.alpha || (self.managed && !popup)
+    }
+
+    pub fn shape(&self, window: &Window, popup: bool, bands: &[Band]) -> Result<()> {
+        let kind = if self.clips(popup) {
             SK::BOUNDING
         } else {
             SK::INPUT
@@ -172,8 +192,20 @@ impl ArgbWindow {
         Ok((size.width.try_into()?, band, layer))
     }
 
-    pub fn draw(&mut self, renderer: &Renderer, frame: &Frame) -> Result<()> {
-        let pixels = self.layer.draw(renderer, frame)?;
+    pub fn draw(
+        &mut self,
+        renderer: &Renderer,
+        frame: &Frame,
+        rows: Option<[u32; 2]>,
+    ) -> Result<()> {
+        // An expose can require every visible pixel again. Send the
+        // complete shape, including cards, at its actual client offset.
+        let top = rows.map_or(0, |bounds| bounds[0] as usize);
+        let pixels = if frame.popup() {
+            self.layer.draw_menu(renderer, frame)?
+        } else {
+            self.layer.draw_rows(renderer, frame, rows)?
+        };
         let row = usize::from(self.width) * 4;
         for (i, bytes) in pixels.chunks(self.band * row).enumerate() {
             self.conn.put_image(
@@ -183,7 +215,7 @@ impl ArgbWindow {
                 self.width,
                 (bytes.len() / row) as u16,
                 0,
-                (i * self.band) as i16,
+                (top + i * self.band) as i16,
                 0,
                 32,
                 bytes,

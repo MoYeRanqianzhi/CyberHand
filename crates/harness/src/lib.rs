@@ -89,6 +89,10 @@ struct Preview {
     recorder: audio::Recorder,
     compact: bool,
     line: Line,
+    // Hit testing and IME positioning need the newest layout immediately.
+    // The GPU only needs the last edit in a batch of native events.
+    uploaded: Vec<u8>,
+    ink_dirty: bool,
     frame: Frame,
     opened: Instant,
     changed: Instant,
@@ -105,6 +109,9 @@ struct Preview {
     tooltip: tooltip::Tooltip,
     occluded: bool,
     panel: Panel,
+    // Only a recently dismissed, non-activating live command window.
+    // Its selection, input, cached labels and query never leave Panel.
+    spare_panel: Option<(Instant, Box<tooltip::Popup>)>,
     picker: picker::Picker,
     recall: picker::Recall,
     showcase: Option<show::Showcase>,
@@ -242,6 +249,8 @@ impl Preview {
             input,
             recorder,
             compact,
+            uploaded: line.mask.clone(),
+            ink_dirty: false,
             line,
             frame,
             opened: now,
@@ -259,6 +268,7 @@ impl Preview {
             tooltip: tooltip::Tooltip::default(),
             occluded: false,
             panel: Panel::default(),
+            spare_panel: None,
             picker: Default::default(),
             recall: Default::default(),
             showcase: None,
@@ -329,8 +339,36 @@ impl Preview {
         }
     }
 
-    fn update(&mut self) {
+    // Both input lines invalidate queued paste results, pointer previews
+    // and the current command selection. Schedule the paint now. Winit
+    // delivers it after this event, once the actions have been refreshed.
+    fn invalidate_edit(&mut self) {
         self.refresh = true;
+        self.tooltip.aim(None);
+        self.frame.hovered = None;
+        self.changed = Instant::now();
+        self.window.request_redraw();
+    }
+
+    // A Ctrl+/ edit changes only the separate footer. Keep the parked
+    // draft, attachments, recorder and platform caret untouched. A mode
+    // change or an empty editor can transfer ownership of the command
+    // back to the main line, which still needs a full update.
+    fn update_edit(&mut self) {
+        if self.picker.line.is_some()
+            && (!self.input.inline_commands() || !self.input.empty())
+            && self.input.native() == self.compact
+            && !self.files_changed
+            && self.frame.hovered.is_none()
+        {
+            self.invalidate_edit();
+        } else {
+            self.update();
+        }
+    }
+
+    fn update(&mut self) {
+        self.invalidate_edit();
         if self
             .picker
             .line
@@ -347,22 +385,18 @@ impl Preview {
             self.microphone_notice();
         }
         self.files_changed = false;
-        self.tooltip.aim(None);
-        self.frame.hovered = None;
-        self.changed = Instant::now();
         // The next paint resizes the surface and shapes its new line
         // together. Never upload the wide draft to the compact surface.
         if self.input.native() == self.compact {
-            self.line.layout(&self.input, &mut self.frame);
+            self.ink_dirty |= self.line.layout(&self.input, &mut self.frame);
             self.thumbnails.sync(&mut self.frame.cards);
-            self.canvas.renderer.update_text(&self.line);
             self.ime_location();
         }
-        self.window.request_redraw();
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>, scale: f32) -> Result<()> {
         self.panel.popup = None;
+        self.spare_panel = None;
         self.showcase = None;
         self.tooltip.aim(None);
         self.frame.scale = scale;
@@ -370,6 +404,8 @@ impl Preview {
         self.line.layout(&self.input, &mut self.frame);
         self.thumbnails.sync(&mut self.frame.cards);
         self.canvas.resize(size, &self.line, &self.frame)?;
+        self.uploaded.clone_from(&self.line.mask);
+        self.ink_dirty = false;
         self.pressed = None;
         self.hover = false;
         self.ime_location();
@@ -394,7 +430,7 @@ impl Preview {
                 self.window.inner_size().width,
                 bounds,
             );
-            self.canvas.place_editor(&self.window, &layout)?;
+            self.canvas.place_window(&self.window, &layout)?;
         }
         self.lens.moved(layout.position);
         self.resize(layout.size, layout.scale)
@@ -441,14 +477,27 @@ impl Preview {
             // The timer is the only changing glyph. Keep thumbnail slots,
             // focus and hover delays stable across a second boundary.
             self.line.voice_label(&self.input, &mut self.frame);
-            self.canvas.renderer.update_text(&self.line);
+            self.ink_dirty = true;
+        }
+        if std::mem::take(&mut self.ink_dirty) {
+            self.canvas
+                .renderer
+                .update_changed(&self.uploaded, &self.line.mask);
+            self.uploaded.clone_from(&self.line.mask);
         }
         let now = Instant::now();
         // Build a filtered panel before sizing the surface. Presenting
         // just the editor for one frame would collapse and expand the
         // inline Wayland window on every keystroke.
+        if self
+            .spare_panel
+            .as_ref()
+            .is_some_and(|(until, _)| now >= *until)
+        {
+            self.spare_panel = None;
+        }
         if self.panel.expires.is_some_and(|until| now >= until) {
-            self.panel = Panel::default();
+            self.dismiss_panel();
             self.refresh = true;
         }
         if self.panel.active() {
@@ -522,12 +571,18 @@ impl Preview {
             self.panel.redraw(&mut self.line)?;
         }
         #[cfg(target_os = "linux")]
-        self.canvas.draw_editor(
+        let submitted = self.canvas.draw_editor(
             &self.window,
             size,
             &self.frame,
             self.panel.popup.as_ref().or(self.tooltip.visible.as_ref()),
         )?;
+        #[cfg(target_os = "linux")]
+        if wayland()
+            && let Some(popup) = self.panel.popup.as_mut().or(self.tooltip.visible.as_mut())
+        {
+            popup.submitted = submitted;
+        }
         // Keep the material moving when focus belongs to another app.
         // Slow reflections need fewer frames without the text caret.
         // Editing and pointer feedback still request an immediate redraw.
@@ -566,7 +621,6 @@ impl Preview {
                 // it. A menu choice alone only fills in the command name.
                 if text.is_empty() {
                     self.set_query(&format!("/{} ", controls::LIVE_COMMAND));
-                    self.update();
                     return;
                 }
             } else if self.picker.line.is_some() {
@@ -574,12 +628,11 @@ impl Preview {
             } else if self.panel.source.is_some() {
                 self.input.set_command("");
             }
-            self.panel = Panel::default();
+            self.dismiss_panel();
             self.update();
             self.request = Some(cmd);
         } else if let Some(text) = self.panel.completion() {
             self.set_query(&text);
-            self.update();
         }
     }
 
@@ -667,14 +720,17 @@ impl Preview {
         {
             return self.show_event(event);
         }
-        if !self
-            .panel
-            .popup
-            .as_ref()
-            .is_some_and(|p| p.window.id() == id)
-        {
+        if !self.panel.mapped().is_some_and(|p| p.window.id() == id) {
             if matches!(event, WindowEvent::RedrawRequested) {
-                self.tooltip.redraw(id);
+                if let Some(popup) = self.panel.popup.as_mut().filter(|p| p.window.id() == id) {
+                    // An expose can fall between the edit and the editor
+                    // paint. Invalidate the old presentation even if the
+                    // next filter ends up with exactly the same labels.
+                    // Never draw the new actions with the previous mask.
+                    popup.submitted = false;
+                } else {
+                    self.tooltip.redraw(id);
+                }
             }
             return Ok(());
         }
@@ -752,6 +808,7 @@ impl Preview {
                 self.occluded = value;
                 #[cfg(windows)]
                 if value {
+                    self.spare_panel = None;
                     self.lens.suspend();
                 }
             }
@@ -771,6 +828,7 @@ impl Preview {
                 self.showcase = None;
                 self.tooltip.aim(None);
                 self.panel.popup = None;
+                self.spare_panel = None;
             }
             // Enter and leave affect only visual feedback. A drop can
             // deliver a batch of paths, so shape the final line once
@@ -865,6 +923,7 @@ impl Preview {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(false) => {
                 self.tooltip.aim(None);
+                self.spare_panel = None;
                 self.dragging = false;
                 self.pressed = None;
                 self.modifiers = ModifiersState::empty();
@@ -874,7 +933,7 @@ impl Preview {
             // for the old editor. The voice strip has its own byte offsets.
             WindowEvent::Ime(event) if self.picker.line.is_some() => {
                 if self.picker.line.as_mut().unwrap().ime(event) {
-                    self.update();
+                    self.update_edit();
                 }
             }
             WindowEvent::Ime(event) if !self.input.native() => {
@@ -920,7 +979,7 @@ impl Preview {
                             if self.panel.source.is_some() {
                                 self.input.set_command("");
                             }
-                            self.panel = Panel::default();
+                            self.dismiss_panel();
                             self.update();
                         } else if self.input.cancel_voice() {
                             self.update();
@@ -940,7 +999,6 @@ impl Preview {
                             self.choose();
                         } else if let Some(text) = self.panel.completion() {
                             self.set_query(&text);
-                            self.update();
                         }
                         return Ok(());
                     }
@@ -972,14 +1030,14 @@ impl Preview {
                                 matches!(key.logical_key.as_ref(), Key::Character("x" | "X")),
                             )
                         {
-                            self.update();
+                            self.update_edit();
                         }
                         return Ok(());
                     }
                     _ if self.picker.line.is_some() => {
                         let line = self.picker.line.as_mut().unwrap();
                         if line.edit_key(&key, self.modifiers) {
-                            self.update();
+                            self.update_edit();
                         }
                         return Ok(());
                     }
@@ -1091,7 +1149,7 @@ impl Preview {
                 if let Some(id) = card
                     && !self.frame.cards.iter().any(|c| c.id == id)
                 {
-                    self.line.layout(&self.input, &mut self.frame);
+                    self.ink_dirty |= self.line.layout(&self.input, &mut self.frame);
                     self.thumbnails.sync(&mut self.frame.cards);
                 }
                 self.tooltip.aim(card.filter(|_| {
@@ -2788,19 +2846,14 @@ impl App {
         }
         let task = v.input.task;
         let picking = v.panel.settings;
+        v.sync_picker(&self.controls, false);
         if v.window.id() == id {
             v.handle(event, events, &self.clipboard)?;
         } else {
             v.popup_event(id, event)?;
         }
         let command = v.request.take();
-        if std::mem::take(&mut v.refresh) {
-            let query = v.input.command();
-            if query.is_some() || !v.input.empty() || v.input.native() || task != v.input.task {
-                v.showcase = None;
-            }
-            v.refresh_picker(&self.controls);
-        }
+        v.sync_picker(&self.controls, task != v.input.task);
         if task != v.input.task {
             self.sync_tray();
         }
@@ -2951,11 +3004,10 @@ impl ApplicationHandler<Event> for App {
                             Ok(clipboard::Clip::Files(paths)) => v.input.attach_files(paths),
                             Err(_) => false,
                         };
-                        v.update();
-                        if v.picker.line.is_some() {
-                            v.refresh_picker(&self.controls);
-                        }
-                        if !pasted {
+                        v.update_edit();
+                        if pasted {
+                            v.sync_picker(&self.controls, false);
+                        } else {
                             v.notice("无法粘贴此内容", "Cannot paste this content");
                         }
                     }

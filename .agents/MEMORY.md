@@ -4,6 +4,7 @@
 - [Windows capture checks](memory/windows-capture.md) -- A queued presentation can predate a screenshot request. Account for the capture process and shared GDI mappings.
 - [macOS window controls](memory/macos-window-controls.md) -- Use familiar traffic lights with the Harness glass material when adapting window actions.
 - [Windows glass sampling](memory/windows-glass-sampling.md) -- Immediate hide can skip the live sample and conceal memory growth across repeated wakes.
+- [First Harness menu on X11](memory/harness-first-menu.md) -- Unmapped windows hid a half-second cold llvmpipe submission after the first slash.
 - [JPEG compiler selection](memory/jpeg-compiler.md) -- Clang had the lowest mixed-frame median on both tested targets. Check CMake's actual compiler before comparing builds.
 - [Cargo in nested worktrees](memory/cargo-worktrees.md) -- Compare the resolved release flags before attributing a rebuild or link difference to a code change.
 - [Pre-release formats](memory/pre-release-formats.md) -- Earlier development builds do not require compatibility readers before the first release.

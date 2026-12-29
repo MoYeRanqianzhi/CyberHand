@@ -17,6 +17,7 @@ struct Frame {
     exhibit: vec4f, gesture: vec4f,
     light: vec3f, stale: f32,
     viewport: vec2f, matte: f32, pageTop: f32,
+    backdropUV: vec4f, // scale and offset in the original desktop sample
     pages: vec4f, // visible cells, local selection, overflow bits, pitch
     toolbar: vec4f, // inset, history navigation end, optional player center, action half-width
     lights: vec4f, // first center in card points, pitch and visible count
@@ -115,12 +116,9 @@ fn behind(uv: vec2f) -> vec3f {
     // A moved or expired patch must not even influence the choice of
     // foreground ink. The fallback text has an opposing outline.
     if u.stale > .5 { return vec3f(.5); }
-    // A compact input uses the middle of the original desktop sample.
-    // Popup windows have their own sample and use info for their rows.
-    if u.info.x == 0. && u.info.y > 0. {
-        return textureSampleLevel(field, linear, vec2f(.5 + (uv.x - .5) * u.info.y, uv.y), 0.).rgb;
-    }
-    return textureSampleLevel(field, linear, uv, 0.).rgb;
+    // Transform after refraction so displacement stays in physical
+    // pixels when a picker shrinks toward either edge of its editor.
+    return textureSampleLevel(field, linear, uv * u.backdropUV.xy + u.backdropUV.zw, 0.).rgb;
 }
 
 // Every coat reduces the transmitted desktop light by its own coverage.

@@ -1,7 +1,7 @@
 //! The material, logo, caret and controls share a pass. The text mask is
 //! updated only when the line changes, independently of the animated glass.
 use crate::{
-    glass::Backdrop,
+    glass::{Backdrop, PanelSample},
     input::{Action, Line, MAX_FILES, VoiceUi},
     placement::{
         BUTTON_RADIUS, CARD_SIDE, CONTROL_INSET, CORNER, Card, Chip, GLASS_HEIGHT, HistoryBar,
@@ -16,12 +16,14 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use wgpu::*;
-use winit::{dpi::PhysicalSize, window::Window};
+use winit::{dpi::PhysicalSize, monitor::MonitorHandle, window::Window};
 
 #[cfg(windows)]
 mod composition;
 #[cfg(windows)]
 mod contrast;
+mod damage;
+pub(crate) use damage::MenuDamage;
 #[cfg(any(test, target_os = "linux"))]
 mod offscreen;
 mod region;
@@ -81,6 +83,8 @@ pub struct Graphics {
     device: Device,
     queue: Queue,
     pipeline: RenderPipeline,
+    #[cfg(target_os = "linux")]
+    software_gl: bool,
     lost: Arc<AtomicBool>,
 }
 
@@ -96,7 +100,7 @@ enum Presentation {
     // Wayland presents the menu inside the editor. Other desktops use
     // separate windows and never need a texture-only presentation.
     #[cfg(target_os = "linux")]
-    Inline,
+    Inline(Option<Texture>),
     Native {
         surface: Surface<'static>,
         #[cfg(target_os = "macos")]
@@ -112,10 +116,10 @@ enum Presentation {
 }
 
 impl Canvas {
-    /// Both editor modes share one center. Resizing first would briefly
-    /// leave the wider editor's submit button under a text click. Submit
-    /// one native geometry request without changing focus or stacking.
-    pub fn place_editor(
+    /// Keep the editor center or the picker's facing edge fixed. Separate
+    /// resize and move requests can briefly put the wrong button under a
+    /// click. Preserve focus and stacking throughout the geometry change.
+    pub fn place_window(
         &self,
         window: &Window,
         layout: &crate::placement::Placement,
@@ -178,7 +182,7 @@ impl Canvas {
             .transpose()?;
         #[cfg(windows)]
         let composition =
-            composition::Composition::attach(window.clone(), frame.scale, line.height)
+            composition::Composition::attach(window.clone(), frame.scale, line.height, None)
                 .map_err(|e| eprintln!("Live desktop blur unavailable: {e}"))
                 .ok();
         #[cfg(windows)]
@@ -287,6 +291,15 @@ impl Canvas {
         .into_iter()
         .find(|a| caps.alpha_modes.contains(a))
         .context("a composited desktop with transparent windows is required")?;
+        // A Wayland menu sits on the same surface as the animated bar.
+        // A direct copy can restore its static pixels to each new image.
+        // Keep the two-pass shader path on render-only window systems.
+        #[cfg(target_os = "linux")]
+        if crate::wayland() && caps.usages.contains(TextureUsages::COPY_DST) {
+            // Reading the cleared area under the editor also lets a
+            // retained menu reset just the rows of a moving selection.
+            config.usage |= caps.usages & (TextureUsages::COPY_DST | TextureUsages::COPY_SRC);
+        }
         let gpu = Graphics::get(instance, adapter, config.format, cached).await?;
         let renderer = Renderer::new(gpu, line, bg, frame)?;
         surface.configure(&renderer.gpu.device, &config);
@@ -318,8 +331,16 @@ impl Canvas {
             .then(|| region::InputRegion::new(window.clone(), size))
             .transpose()?;
         #[cfg(windows)]
-        let composition =
-            composition::Composition::attach(window.clone(), frame.scale, size.height).ok();
+        let composition = {
+            let Presentation::Native { composition, .. } = &self.presentation;
+            composition::Composition::attach(
+                window.clone(),
+                frame.scale,
+                size.height,
+                composition.as_ref(),
+            )
+            .ok()
+        };
         #[cfg(windows)]
         if composition.is_some() {
             frame.blend = DesktopBlend::Live;
@@ -334,13 +355,15 @@ impl Canvas {
         } else if frame.live() || frame.matte {
             None
         } else {
-            Some(Backdrop::behind(&window, frame.scale))
+            let (bg, sample) = Backdrop::panel(&window, frame.scale);
+            frame.panel_sample = sample;
+            Some(bg)
         };
         let renderer = self.renderer.detail(size, mask, photo, bg.as_ref());
         let instance = &renderer.gpu.instance;
         let presentation = match &self.presentation {
             #[cfg(target_os = "linux")]
-            Presentation::Inline => unreachable!("only a window can own a panel"),
+            Presentation::Inline(_) => unreachable!("only a window can own a panel"),
             Presentation::Native { config, .. } => {
                 #[cfg(windows)]
                 let surface = if let Some(layers) = &composition {
@@ -400,7 +423,7 @@ impl Canvas {
         self.renderer.resize_text(line);
         match &mut self.presentation {
             #[cfg(target_os = "linux")]
-            Presentation::Inline => unreachable!("inline panels are rebuilt on resize"),
+            Presentation::Inline(_) => unreachable!("inline panels are rebuilt on resize"),
             Presentation::Native {
                 surface,
                 config,
@@ -423,6 +446,13 @@ impl Canvas {
     }
 
     pub fn draw(&mut self, state: &Frame) -> Result<()> {
+        self.draw_frame(state).map(drop)
+    }
+
+    // A transiently unavailable swap chain is recoverable. A retained
+    // picker still shows its previous pixels in that case, so it must
+    // distinguish a skipped frame from a successful presentation.
+    pub fn draw_frame(&mut self, state: &Frame) -> Result<bool> {
         // A region picker is a separate full-output window. The glass
         // silhouette would pass clicks to applications behind the photo.
         if state.info != Frame::SNIP
@@ -443,15 +473,108 @@ impl Canvas {
         mask: &[u8],
         photo: Option<&image::RgbaImage>,
     ) -> Self {
+        let layer = match &self.presentation {
+            Presentation::Native { config, .. }
+                if config.usage.contains(TextureUsages::COPY_DST) && size.width <= config.width =>
+            {
+                Some(self.renderer.layer(size))
+            }
+            _ => None,
+        };
         Self {
-            presentation: Presentation::Inline,
+            presentation: Presentation::Inline(layer),
             input: None,
             renderer: self.renderer.detail(size, mask, photo, None),
         }
     }
 
     pub fn panel_size(&self) -> PhysicalSize<u32> {
-        PhysicalSize::new(self.renderer.text.width(), self.renderer.text.height())
+        self.renderer.ink_size
+    }
+
+    // Prefer a window's existing X11 connection for the two synchronous
+    // queries on the filter path. Cache neither the work area nor the
+    // pointer position. Both can change between keystrokes.
+    pub fn panel_bounds(&self, monitor: &MonitorHandle) -> [i32; 4] {
+        #[cfg(target_os = "linux")]
+        if let Some(input) = &self.input {
+            return crate::placement::monitor_work_area(monitor, input.display.work_area());
+        }
+        crate::placement::usable(monitor)
+    }
+
+    pub fn panel_pointer(&self, window: &Window) -> Option<[i32; 2]> {
+        #[cfg(target_os = "linux")]
+        let at = self.input.as_ref()?.display.pointer(window)?;
+        #[cfg(any(windows, target_os = "macos"))]
+        let at = {
+            let origin = window.inner_position().ok()?;
+            let ([x, y], _) = cyberhand_computer_use::desktop::pointer().ok()?;
+            [x - origin.x, y - origin.y]
+        };
+        // The window manager's size notification may still be queued.
+        // Hit-test only pixels from the frame we are about to present.
+        let size = self.panel_size();
+        ((0..size.width as i32).contains(&at[0]) && (0..size.height as i32).contains(&at[1]))
+            .then_some(at)
+    }
+
+    // The visible rows and the GPU allocation have different lifetimes.
+    // A composition visual or a software X11 target can clip the largest
+    // menu seen so far. An ordinary swap chain has to match the client
+    // area, but can still keep its glyph texture and background bindings.
+    pub fn resize_panel(&mut self, size: PhysicalSize<u32>, scale: f32) -> Result<()> {
+        // Metal follows the physical drawable. Only the Windows
+        // composition layer also needs a logical scale for its clip.
+        #[cfg(target_os = "macos")]
+        let _ = scale;
+        let r = &mut self.renderer;
+        if size.height > r.text.height() {
+            let allocation = r.panel_ink_extent(size);
+            (r.text, r.bindings) = Renderer::inputs(
+                &r.gpu.device,
+                &r.gpu.pipeline,
+                &r.uniforms,
+                &r.backdrop,
+                &r.photos,
+                allocation,
+            );
+        }
+        r.ink_size = size;
+        match &mut self.presentation {
+            #[cfg(windows)]
+            Presentation::Native {
+                surface,
+                config,
+                composition: Some(layers),
+            } => {
+                if config.height < 2 * size.height {
+                    config.height = 2 * size.height;
+                    surface.configure(&r.gpu.device, config);
+                }
+                layers.resize_panel(size, scale)?;
+            }
+            Presentation::Native {
+                surface, config, ..
+            } => {
+                config.height = size.height;
+                surface.configure(&r.gpu.device, config);
+            }
+            #[cfg(target_os = "linux")]
+            Presentation::Inline(Some(layer)) if size.height > layer.height() => {
+                *layer = r.layer(size);
+            }
+            #[cfg(target_os = "linux")]
+            Presentation::Inline(_) | Presentation::X11(_) => {
+                // An inline menu resizes its parent at presentation.
+                // A sampled menu only reuses a subset of its first frame.
+                let _ = scale;
+            }
+        }
+        if let Some(input) = &mut self.input {
+            input.resize(size);
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -461,9 +584,9 @@ impl Canvas {
         size: PhysicalSize<u32>,
         state: &Frame,
         panel: Option<&crate::tooltip::Popup>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !crate::wayland() {
-            return self.draw(state);
+            return self.draw_frame(state);
         }
         let Presentation::Native {
             surface, config, ..
@@ -481,7 +604,7 @@ impl Canvas {
         self.present(state, panel)
     }
 
-    fn present(&mut self, state: &Frame, panel: Option<&crate::tooltip::Popup>) -> Result<()> {
+    fn present(&mut self, state: &Frame, panel: Option<&crate::tooltip::Popup>) -> Result<bool> {
         // A menu may update without an editor animation. ScreenCaptureKit
         // invalidates that window's content view when a new frame arrives.
         // Never block the first paint waiting for the desktop compositor.
@@ -523,9 +646,18 @@ impl Canvas {
                 self.renderer.update_background(&background);
             }
         }
+        // A full-screen snip uses no glass shape. For an editor, the
+        // native window region already excludes the transparent margins.
+        let rows = if state.info[0] == 0. {
+            self.input
+                .as_ref()
+                .and_then(region::InputRegion::visible_rows)
+        } else {
+            None
+        };
         let (surface, config) = match &mut self.presentation {
             #[cfg(target_os = "linux")]
-            Presentation::Inline => return Ok(()),
+            Presentation::Inline(_) => return Ok(false),
             Presentation::Native {
                 surface,
                 config,
@@ -542,40 +674,41 @@ impl Canvas {
                 (surface, config)
             }
             #[cfg(target_os = "linux")]
-            Presentation::X11(window) => return window.draw(&self.renderer, state),
+            Presentation::X11(window) => {
+                window.draw(&self.renderer, state, rows)?;
+                return Ok(true);
+            }
         };
         let frame = match surface.get_current_texture() {
             CurrentSurfaceTexture::Success(f) | CurrentSurfaceTexture::Suboptimal(f) => f,
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(()),
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(false),
             CurrentSurfaceTexture::Outdated => {
                 surface.configure(&self.renderer.gpu.device, config);
-                return Ok(());
+                return Ok(false);
             }
             _ => bail!("lost the desktop graphics surface"),
         };
-        let queue = &self.renderer.gpu.queue;
         if let Some(panel) = panel {
-            let size = panel.canvas.panel_size();
-            let w = size.width.min(config.width);
-            let h = config.height - size.height;
-            // The textures share one uniform buffer. Submit the first
-            // draw before writing the next layer's constants.
-            let editor = self
-                .renderer
-                .encode_area(&frame.texture, state, [0, 0, config.width, h]);
-            queue.submit([editor.finish()]);
-            let menu = panel.canvas.renderer.encode_area(
+            #[cfg(target_os = "linux")]
+            let layer = match &panel.canvas.presentation {
+                Presentation::Inline(layer) => layer.as_ref().map(|t| (t, panel.submitted)),
+                _ => None,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let layer = None;
+            self.renderer.compose(
                 &frame.texture,
+                state,
+                &panel.canvas.renderer,
                 &panel.frame,
-                [(config.width - w) / 2, h, w, size.height],
+                layer,
             );
-            queue.submit([menu.finish()]);
         } else {
-            let encoder = self.renderer.encode(&frame.texture, state);
-            queue.submit([encoder.finish()]);
+            let encoder = self.renderer.encode(&frame.texture, state, rows);
+            self.renderer.gpu.queue.submit([encoder.finish()]);
         }
         frame.present();
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -636,6 +769,10 @@ pub struct Frame {
     // Offscreen rendering can supply a texture on every desktop.
     pub matte: bool,
     pub backdrop_fraction: f32,
+    pub panel_sample: Option<PanelSample>,
+    // Computed from two submitted picker states. This CPU-only hint
+    // never changes the shader's logical viewport or hit geometry.
+    pub menu_damage: MenuDamage,
     pub info: [f32; 2],
     // Only live results carry page state. The history browser has its
     // own navigation and never participates in the unread count.
@@ -690,6 +827,27 @@ impl Frame {
     fn live(&self) -> bool {
         self.blend == DesktopBlend::Live
     }
+
+    // Map local normalized coordinates to the pre-map desktop texture.
+    // Editor mode changes crop horizontally about the center. Filtering
+    // a popup crops vertically relative to its actual desktop position.
+    fn backdrop_uv(&self, height: u32) -> [f32; 4] {
+        // ScreenCaptureKit tracks the window's current size, so the
+        // editor's pre-map crop would narrow a voice bar a second time.
+        #[cfg(any(target_os = "macos", test))]
+        if self.blend == DesktopBlend::Sampled {
+            return [1., 1., 0., 0.];
+        }
+        if let Some(sample) = self.panel_sample {
+            let [scale, y] = sample.vertical(height);
+            [1., scale, 0., y]
+        } else if !self.popup() && self.backdrop_fraction > 0. {
+            let scale = self.backdrop_fraction;
+            [scale, 1., 0.5 * (1. - scale), 0.]
+        } else {
+            [1., 1., 0., 0.]
+        }
+    }
 }
 
 pub struct Renderer {
@@ -697,6 +855,9 @@ pub struct Renderer {
     bindings: BindGroup,
     uniforms: Buffer,
     text: Texture,
+    // A filtered popup can occupy a prefix of its R8 texture. The
+    // visible bounds drive the viewport, mask origin and hit testing.
+    ink_size: PhysicalSize<u32>,
     backdrop: Texture,
     photos: Texture,
 }
@@ -706,7 +867,7 @@ pub struct Renderer {
 // by byte offset, so omitting an empty row would shift every later field.
 // The original caption leaves both light rows zero. Keep the appearance
 // row aligned on all backends, including precompiled DXBC on Windows.
-const PARAMS: usize = 68;
+const PARAMS: usize = 72;
 const FRAME_FLOATS: usize = PARAMS + crate::audio::BARS;
 const FRAME_BYTES: u64 = size_of::<[f32; FRAME_FLOATS + 8 * (MAX_FILES + MAX_CARDS)]>() as u64;
 
@@ -806,8 +967,12 @@ impl Graphics {
                 ..Default::default()
             })
             .await?;
-        let stages = glass_stages(&device);
-        let pipeline = Self::pipeline(&device, format, stages);
+        let pipeline = Self::pipeline(&device, format, glass_stages(&device));
+        #[cfg(target_os = "linux")]
+        let software_gl = {
+            let info = adapter.get_info();
+            info.backend == Backend::Gl && info.device_type == DeviceType::Cpu
+        };
         // Sleep and display reconfiguration can invalidate an idle device.
         // Do not bind its pipeline to the next window after a loss.
         let lost = Arc::new(AtomicBool::new(false));
@@ -820,6 +985,8 @@ impl Graphics {
             device,
             queue,
             pipeline,
+            #[cfg(target_os = "linux")]
+            software_gl,
             lost,
         })
     }
@@ -855,6 +1022,19 @@ impl Graphics {
             cache: None,
         })
     }
+}
+
+// Keep an exact axis whenever it already matches. A menu initially
+// opened on a filtered row can later grow, so apply the same rule to
+// replacements. Never request an extent beyond the adapter's limit.
+#[cfg(any(test, target_os = "linux"))]
+fn panel_axis(previous: u32, needed: u32, limit: u32) -> u32 {
+    let padded = match (previous.is_power_of_two(), needed.is_power_of_two()) {
+        (true, false) => needed.checked_next_power_of_two().unwrap_or(needed),
+        (false, true) => needed.saturating_add(1).max(3),
+        _ => needed,
+    };
+    if padded <= limit { padded } else { needed }
 }
 
 impl Renderer {
@@ -900,11 +1080,30 @@ impl Renderer {
             bindings,
             uniforms,
             text,
+            ink_size: PhysicalSize::new(line.width, line.height),
             backdrop,
             photos,
         };
         renderer.update_text(line);
         Ok(renderer)
+    }
+
+    // Mesa llvmpipe specializes a draw for power-of-two texture axes.
+    // Switching from a 32-row editor mask to a 432-row menu incurred a
+    // second half-second first submission even with one shared pipeline.
+    // Match the existing allocation class on software GL only. Popup
+    // shaders load ink by integer pixel coordinates, so unused storage
+    // never changes filtering, layout, sampling or the amount uploaded.
+    fn panel_ink_extent(&self, size: PhysicalSize<u32>) -> [u32; 2] {
+        #[cfg(target_os = "linux")]
+        if self.gpu.software_gl {
+            let limit = self.gpu.device.limits().max_texture_dimension_2d;
+            return [
+                panel_axis(self.text.width(), size.width, limit),
+                panel_axis(self.text.height(), size.height, limit),
+            ];
+        }
+        [size.width, size.height]
     }
 
     pub(crate) fn detail(
@@ -947,7 +1146,7 @@ impl Renderer {
             &self.uniforms,
             &backdrop,
             &photos,
-            [size.width, size.height],
+            self.panel_ink_extent(size),
         );
         self.gpu.queue.write_texture(
             text.as_image_copy(),
@@ -956,7 +1155,11 @@ impl Renderer {
                 bytes_per_row: Some(size.width),
                 ..Default::default()
             },
-            text.size(),
+            Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
         );
         Self {
             gpu: self.gpu.clone(),
@@ -964,6 +1167,7 @@ impl Renderer {
             photos,
             backdrop,
             text,
+            ink_size: size,
             bindings,
         }
     }
@@ -1035,6 +1239,7 @@ impl Renderer {
     }
 
     fn resize_text(&mut self, line: &Line) {
+        self.ink_size = PhysicalSize::new(line.width, line.height);
         (self.text, self.bindings) = Self::inputs(
             &self.gpu.device,
             &self.gpu.pipeline,
@@ -1109,13 +1314,36 @@ impl Renderer {
     }
 
     pub fn update_ink(&self, [x, y]: [u32; 2], width: u32, height: u32, mask: &[u8]) {
+        self.write_ink([x, y], width, height, mask, width);
+    }
+
+    /// Compare against the bytes last sent to this texture. A glyph
+    /// edit can remove coverage or reshape neighbors on either side, so
+    /// derive damage from the final raster, never from character counts.
+    pub fn update_changed(&self, previous: &[u8], next: &[u8]) {
+        let Some(change) = damage::Damage::between(self.ink_size, previous, next) else {
+            return;
+        };
+        let stride = self.ink_size.width;
+        // Keep the full source row pitch. The queue consumes just the
+        // changed rectangle without an intermediate tightly packed copy.
+        self.write_ink(
+            change.at,
+            change.width,
+            change.height,
+            &next[change.offset(stride)..],
+            stride,
+        );
+    }
+
+    fn write_ink(&self, [x, y]: [u32; 2], width: u32, height: u32, mask: &[u8], stride: u32) {
         let mut destination = self.text.as_image_copy();
         destination.origin = Origin3d { x, y, z: 0 };
         self.gpu.queue.write_texture(
             destination,
             mask,
             TexelCopyBufferLayout {
-                bytes_per_row: Some(width),
+                bytes_per_row: Some(stride),
                 ..Default::default()
             },
             Extent3d {
@@ -1197,8 +1425,103 @@ impl Renderer {
         count as u32
     }
 
-    fn encode(&self, target: &Texture, f: &Frame) -> CommandEncoder {
-        self.encode_area(target, f, [0, 0, target.width(), target.height()])
+    #[cfg(any(target_os = "linux", test))]
+    fn layer(&self, size: PhysicalSize<u32>) -> Texture {
+        self.gpu.device.create_texture(&TextureDescriptor {
+            label: Some("Inline popup"),
+            size: Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+            format: self.gpu.format,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::COPY_SRC
+                | TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    // The editor and picker share a uniform buffer. Submit the editor
+    // before overwriting its constants for a changed menu. A stable popup
+    // costs just one copy in the editor command buffer. Never rely on a
+    // swap chain's previous frame.
+    fn compose(
+        &self,
+        target: &Texture,
+        state: &Frame,
+        menu: &Renderer,
+        popup: &Frame,
+        layer: Option<(&Texture, bool)>,
+    ) {
+        let queue = &self.gpu.queue;
+        let size = menu.ink_size;
+        let w = size.width.min(target.width());
+        let h = target.height() - size.height;
+        let x = (target.width() - w) / 2;
+        let clear = LoadOp::Clear(Color::TRANSPARENT);
+        let mut commands = self.encode_area(target, state, [0, 0, target.width(), h], None, clear);
+        let Some((surface, valid)) = layer.filter(|_| w == size.width) else {
+            queue.submit([commands.finish()]);
+            let paint = menu.encode_area(target, popup, [x, h, w, size.height], None, LoadOp::Load);
+            queue.submit([paint.finish()]);
+            return;
+        };
+        let area = Extent3d {
+            width: w,
+            height: size.height,
+            depth_or_array_layers: 1,
+        };
+        let mut window = target.as_image_copy();
+        window.origin = Origin3d { x, y: h, z: 0 };
+        if !valid {
+            // Glass uses premultiplied source-over. Drawing straight
+            // over the previous highlight would deepen the tint. The
+            // editor pass cleared the *whole* window before drawing its
+            // top viewport. Borrow transparent rows from the untouched
+            // bottom to clear the band without a second scratch texture.
+            let (rows, load) = if let MenuDamage::Rows([top, bottom]) = popup.menu_damage
+                && target.usage().contains(TextureUsages::COPY_SRC)
+            {
+                let mut blank = window;
+                blank.origin.y += top;
+                let mut band = surface.as_image_copy();
+                band.origin.y = top;
+                commands.copy_texture_to_texture(
+                    blank,
+                    band,
+                    Extent3d {
+                        height: bottom - top,
+                        ..area
+                    },
+                );
+                (Some([top, bottom]), LoadOp::Load)
+            } else {
+                (None, clear)
+            };
+            queue.submit([commands.finish()]);
+            commands = menu.encode_area(surface, popup, [0, 0, w, size.height], rows, load);
+        }
+        commands.copy_texture_to_texture(surface.as_image_copy(), window, area);
+        queue.submit([commands.finish()]);
+    }
+
+    fn encode(&self, target: &Texture, f: &Frame, rows: Option<[u32; 2]>) -> CommandEncoder {
+        let total = if f.popup() {
+            self.ink_size.height * if f.live() { 2 } else { 1 }
+        } else {
+            target.height()
+        };
+        self.encode_area(
+            target,
+            f,
+            [0, 0, target.width(), total],
+            rows,
+            LoadOp::Clear(Color::TRANSPARENT),
+        )
     }
 
     fn encode_area(
@@ -1206,10 +1529,12 @@ impl Renderer {
         target: &Texture,
         f: &Frame,
         [x, y, width, total]: [u32; 4],
+        rows: Option<[u32; 2]>,
+        load: LoadOp<Color>,
     ) -> CommandEncoder {
-        let height = total - if f.live() { self.text.height() } else { 0 };
+        let height = total - if f.live() { self.ink_size.height } else { 0 };
         let popup = f.popup();
-        let [text_x, text_y] = text_origin(height, f.scale, self.text.height());
+        let [text_x, text_y] = text_origin(height, f.scale, self.ink_size.height);
         // The first four rows contain pixel coordinates and state. Send the
         // logical dimensions separately so hit testing and the clip share
         // exactly the same layout as the shader.
@@ -1257,11 +1582,7 @@ impl Renderer {
             f.ripple,
             CARD_SIDE,
             f.info[0],
-            if popup {
-                f.info[1]
-            } else {
-                f.backdrop_fraction
-            },
+            f.info[1],
             f.text_width,
             SPEECH_OFFSET,
             f.wave[0],
@@ -1283,12 +1604,16 @@ impl Renderer {
             u8::from(f.matte) as f32,
             f.card_top(),
         ]);
-        data[48..52].copy_from_slice(&f.pages.uniforms());
-        data[52..56].copy_from_slice(&toolbar_uniforms(f.history));
+        // Match the vec4 rows in glass.wgsl, including the crop even
+        // when this window samples its entire background. Moving it into
+        // the pages row would shift every light, audio bar and attachment.
+        data[48..52].copy_from_slice(&f.backdrop_uv(height));
+        data[52..56].copy_from_slice(&f.pages.uniforms());
+        data[56..60].copy_from_slice(&toolbar_uniforms(f.history));
         if let Some(lights) = f.lights {
-            data[56..64].copy_from_slice(&lights.uniforms());
+            data[60..68].copy_from_slice(&lights.uniforms());
         }
-        data[64..PARAMS].copy_from_slice(&[
+        data[68..PARAMS].copy_from_slice(&[
             f32::from(f.appearance.uniform_text),
             f32::from(f.appearance.frosted_glass),
             f32::from(f.appearance.dark),
@@ -1308,11 +1633,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
-                        load: if y == 0 {
-                            LoadOp::Clear(Color::TRANSPARENT)
-                        } else {
-                            LoadOp::Load
-                        },
+                        load,
                         store: StoreOp::Store,
                     },
                 })],
@@ -1324,13 +1645,27 @@ impl Renderer {
                 pass.set_viewport(x as f32, y as f32, width as f32, total as f32, 0., 1.);
                 pass.set_scissor_rect(x, y, width, total);
             }
+            // Keep the viewport and fragment coordinates unchanged.
+            // Scissoring only the installed rows avoids shading both
+            // transparent margins. The live contrast strip is addressed
+            // separately and must always cover the entire text plane.
+            if let Some([top, bottom]) = rows {
+                debug_assert!(top < bottom && bottom <= height);
+                if f.live() {
+                    pass.set_scissor_rect(x, y + height, width, total - height);
+                    pass.draw(0..3, 0..1);
+                }
+                pass.set_scissor_rect(x, y + top, width, bottom - top);
+            }
             pass.draw(0..3, 0..1);
             if items > 0 {
                 // The live swap chain has an extra glyph strip below
                 // the desktop. Project card quads into just the visible
                 // window or their upper edges clip at fractional DPI.
                 pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0., 1.);
-                pass.set_scissor_rect(x, y, width, height);
+                if rows.is_none() {
+                    pass.set_scissor_rect(x, y, width, height);
+                }
                 pass.draw(0..6, 1..items + 1);
             }
         }
