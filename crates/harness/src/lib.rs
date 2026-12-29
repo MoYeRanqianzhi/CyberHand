@@ -479,7 +479,7 @@ impl Preview {
         if self.window.is_visible() == Some(true)
             && let Some(bg) = self.lens.refresh(&self.window, size, self.frame.scale)
         {
-            self.canvas.renderer.update_background(&self.line, &bg);
+            self.canvas.renderer.update_background(&bg);
         }
         let range = self.lens.fraction(size);
         self.frame.stale = range.is_none();
@@ -1767,8 +1767,7 @@ impl App {
         {
             // Never let a tray action silently discard a partially typed
             // credential. Resolve this window before quitting the resident.
-            editor.confirm_close();
-            return Ok(());
+            return editor.confirm_close();
         }
         // The modal recorder owns the microphone. In particular, a second
         // wake gesture cannot turn its sample or the parked draft into a

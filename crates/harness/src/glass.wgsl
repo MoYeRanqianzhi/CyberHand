@@ -28,6 +28,11 @@ struct Frame {
 @group(0) @binding(3) var linear: sampler;
 @group(0) @binding(4) var photos: texture_2d<f32>;
 
+// Match Frame::SNIP and Frame::SHEET. Positive info.x values remain
+// ordinary popup insets and zero belongs to the input capsule.
+const SNIP: f32 = -1.;
+const SHEET: f32 = -2.;
+
 // The first instance covers the window. A second draw adds tightly
 // bounded quads for inline chips and the stack across the lower lip.
 struct Vertex {
@@ -165,7 +170,7 @@ fn polishedRim(base: vec4f, p: vec2f, n: vec2f, d: f32, light: vec3f) -> vec4f {
     let shine = diagonal * diagonal * diagonal;
     // Only the editor has an animation clock. Popups redraw on demand
     // and should not jump between phases when a cursor enters or leaves.
-    let travel = p.x * .013 + p.y * .019 - select(u.time, 0., u.info.x > 0.) * .68;
+    let travel = p.x * .013 + p.y * .019 - select(u.time, 0., u.info.x != 0.) * .68;
     let beam = bell(3.3 * sin(travel));
     let flash = min(1., shine + .34 * beam + .62 * proximity);
     let split = .5 + .5 * sin(travel + 1.1);
@@ -983,10 +988,25 @@ fn details(frag: vec2f) -> vec4f {
     if u.desktopBlend < .5 {
         split = behind(uv - (n * bell(d / 5.) * 11. + p * .012) / extent);
     }
-    var layer = polishedRim(vec4f(split, 1.) * select(.88, 0., u.desktopBlend > .5), p, n, d, vec3f(0.));
+    // With no sample the neutral fallback needs only enough light for
+    // dark text. Let a compositor transmit the real desktop through it.
+    let transmission = select(.88, .68, u.matte > .5 && u.info.x == SHEET);
+    var layer = polishedRim(vec4f(split, 1.) * select(transmission, 0., u.desktopBlend > .5), p, n, d, vec3f(0.));
     layer = mix(outer, layer, inside(d));
     layer = resolveGlass(layer, uv, inside(d));
-    if voiceCard {
+    // A settings sheet uses the popup optics and live contrast mask,
+    // with one premultiplied layer for the variable-size control layout.
+    // Read it at the client pixel, not the displaced desktop position:
+    // refraction must never move a control away from its hit rectangle.
+    if u.info.x == SHEET {
+        let controls = textureLoad(photos, vec2i(pixel), 0);
+        layer = controls + layer * (1. - controls.a);
+        let mark = q - vec2f(46., 47.);
+        if all(abs(mark) < vec2f(23.)) {
+            let logo = emblem(mark / 1.15, 0.);
+            layer = logo + layer * (1. - logo.a);
+        }
+    } else if voiceCard {
         layer = userVoice(q, layer);
     } else if result {
         if submit { return submitButton(buttonPoint, frag, layer); }
@@ -1081,8 +1101,8 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     // Fragment coordinates start at the surface origin even when the
     // viewport covers just a panel below the editor.
     let frag = vec4f(vertexIn.position.xy - u.viewport, vertexIn.position.zw);
-    if u.info.x < 0. {return snip(frag.xy);}
-    if u.info.x > 0. {return details(frag.xy);}
+    if u.info.x == SNIP {return snip(frag.xy);}
+    if u.info.x != 0. {return details(frag.xy);}
     if vertexIn.instance != 0u {
         return attachment(frag.xy, u.items[vertexIn.instance - 1u]);
     }

@@ -49,6 +49,8 @@ For saved preferences, click or press Enter to save. Press S to apply until relo
 
 Run `chh providers` or enter `/providers` in the editor. You can also open **Providers and models** from `/settings`. With Harness stopped, the command opens only the settings window. Closing it exits without starting the resident app.
 
+Drag empty space in the glass header to move the window, double-click it to maximize or restore, and drag an edge to resize. In a resident session, `chh hide-all` keeps unsaved edits. Run `chh providers` again to return to the form.
+
 1. Choose **Add provider** and enter an ID, protocol and base URL. Use a key variable or store a local key in `auth.json`. Leaving a saved key blank keeps it. Clear it before changing the provider URL.
 2. Add a model with its service ID, input and output modalities, tool support and effort levels. **Advanced settings** includes per-model endpoints, live screen routes and prices. Saving updates the shared `models.json` or `models.jsonc` locally.
 3. Choose **Use model** for a tool-capable language model with text input and output. This saves the Harness selection in `app.json`. CLI defaults stay unchanged.

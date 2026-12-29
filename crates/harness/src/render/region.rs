@@ -41,10 +41,25 @@ impl InputRegion {
             let RawWindowHandle::Win32(handle) = self.window.window_handle()?.as_raw() else {
                 anyhow::bail!("expected a Win32 window");
             };
-            install(handle.hwnd.get() as _, bands)
+            // SetWindowRgn uses the *outer* window origin. A maximized
+            // resizable HWND retains an invisible frame even without a
+            // title bar. Winit and the compositor draw in client pixels.
+            // Measure the inset at this DPI instead of clipping the right
+            // and bottom edges or intercepting clicks above the glass.
+            let offset = if frame.sheet() {
+                let client = self.window.inner_position()?;
+                let window = self.window.outer_position()?;
+                [client.x - window.x, client.y - window.y]
+            } else {
+                [0, 0]
+            };
+            install(handle.hwnd.get() as _, bands, offset)
         }
         #[cfg(target_os = "linux")]
-        self.display.shape(&self.window, frame.popup(), bands)
+        // The settings sheet has popup optics but, unlike a transient
+        // menu, can have a window manager's reparenting frame.
+        self.display
+            .shape(&self.window, frame.popup() && !frame.sheet(), bands)
     }
 }
 
@@ -142,7 +157,11 @@ impl Outline {
 }
 
 #[cfg(windows)]
-fn install(hwnd: windows_sys::Win32::Foundation::HWND, bands: &[Band]) -> Result<()> {
+fn install(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    bands: &[Band],
+    [dx, dy]: [i32; 2],
+) -> Result<()> {
     use windows_sys::Win32::Graphics::Gdi::{
         DeleteObject, ExtCreateRegion, RDH_RECTANGLES, RGNDATAHEADER, SetWindowRgn,
     };
@@ -154,13 +173,14 @@ fn install(hwnd: windows_sys::Win32::Foundation::HWND, bands: &[Band]) -> Result
             && align_of::<RGNDATAHEADER>() == align_of::<Band>()
     );
     let mut data = vec![[0; 4]; HEADER + bands.len()];
-    data[HEADER..].copy_from_slice(bands);
     let mut bounds = windows_sys::Win32::Foundation::RECT {
         left: i32::MAX,
         top: i32::MAX,
         ..Default::default()
     };
-    for &[left, top, right, bottom] in bands {
+    for (out, &[x0, y0, x1, y1]) in data[HEADER..].iter_mut().zip(bands) {
+        let [left, top, right, bottom] = [x0 + dx, y0 + dy, x1 + dx, y1 + dy];
+        *out = [left, top, right, bottom];
         bounds.left = bounds.left.min(left);
         bounds.top = bounds.top.min(top);
         bounds.right = bounds.right.max(right);
@@ -394,13 +414,23 @@ mod tests {
             assert!(!copy.is_null());
             for attached in [true, false] {
                 let bands = outline.update(size, &frame).unwrap();
-                install(hwnd, bands).unwrap();
+                install(hwnd, bands, [0, 0]).unwrap();
                 assert_ne!(GetWindowRgn(hwnd, copy), 0);
                 assert_eq!(PtInRegion(copy, 171, 156) != 0, attached);
                 assert_eq!(PtInRegion(copy, 54, 48), 0);
                 assert_ne!(PtInRegion(copy, 468, 90), 0);
                 frame.cards.clear();
             }
+            // The hidden frame on a maximized settings window belongs
+            // outside both the input region and the visible surface.
+            frame.info = Frame::SHEET;
+            let sheet = outline.update(size, &frame).unwrap();
+            install(hwnd, sheet, [11, 11]).unwrap();
+            assert_ne!(GetWindowRgn(hwnd, copy), 0);
+            assert_eq!(PtInRegion(copy, 468, 15), 0);
+            assert_ne!(PtInRegion(copy, 468, 26), 0);
+            assert_ne!(PtInRegion(copy, 926, 96), 0);
+            assert_eq!(PtInRegion(copy, 937, 96), 0);
             DeleteObject(copy);
             DestroyWindow(hwnd);
         }

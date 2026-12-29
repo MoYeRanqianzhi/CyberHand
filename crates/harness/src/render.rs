@@ -218,7 +218,7 @@ impl Canvas {
             if info.device_type == DeviceType::Cpu || info.backend == Backend::Gl || !display.alpha
             {
                 let gpu = Graphics::get(instance, gpu, TextureFormat::Bgra8Unorm, cached).await?;
-                let renderer = Renderer::new(gpu, line, bg);
+                let renderer = Renderer::new(gpu, line, bg, frame)?;
                 let screen = display.attach(&window, &renderer, frame)?;
                 return Ok(Self {
                     presentation: Presentation::X11(Box::new(screen)),
@@ -253,7 +253,7 @@ impl Canvas {
         .find(|a| caps.alpha_modes.contains(a))
         .context("a composited desktop with transparent windows is required")?;
         let gpu = Graphics::get(instance, adapter, config.format, cached).await?;
-        let renderer = Renderer::new(gpu, line, bg);
+        let renderer = Renderer::new(gpu, line, bg, frame)?;
         surface.configure(&renderer.gpu.device, &config);
         Ok(Self {
             input,
@@ -344,6 +344,9 @@ impl Canvas {
         if let Some(input) = &mut self.input {
             input.resize(size);
         }
+        if frame.sheet() {
+            self.renderer.photos = Renderer::sheet_layer(&self.renderer.gpu.device, line);
+        }
         self.renderer.resize_text(line);
         match &mut self.presentation {
             #[cfg(target_os = "linux")]
@@ -371,7 +374,7 @@ impl Canvas {
     pub fn draw(&mut self, state: &Frame) -> Result<()> {
         // A region picker is a separate full-output window. The glass
         // silhouette would pass clicks to applications behind the photo.
-        if state.info[0] >= 0.
+        if state.info != Frame::SNIP
             && let Some(input) = &mut self.input
         {
             input.update(state)?;
@@ -559,10 +562,18 @@ impl Frame {
         }
     }
 
-    // The first coordinate is the content inset in popups. A zero
-    // selects the editor path in both the shader and the native region.
+    // Positive values are popup content insets. The sheet shares the
+    // popup outline, but its full-size control layer occupies the photo
+    // binding. Keep its discriminator distinct from the snip surface (-1).
+    pub(crate) const SNIP: [f32; 2] = [-1., 0.];
+    const SHEET: [f32; 2] = [-2., 0.];
+
+    fn sheet(&self) -> bool {
+        self.info == Self::SHEET
+    }
+
     fn popup(&self) -> bool {
-        self.info[0] > 0.
+        self.info[0] > 0. || self.sheet()
     }
 
     fn live(&self) -> bool {
@@ -740,7 +751,10 @@ impl Renderer {
                 <= limits.max_buffer_size
     }
 
-    fn new(gpu: Graphics, line: &Line, bg: &Backdrop) -> Self {
+    fn new(gpu: Graphics, line: &Line, bg: &Backdrop, frame: &Frame) -> Result<Self> {
+        if frame.sheet() {
+            frame.check_sheet_size(&gpu.device, line)?;
+        }
         let uniforms = gpu.device.create_buffer(&BufferDescriptor {
             label: Some("Glass frame"),
             size: FRAME_BYTES,
@@ -748,13 +762,17 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let backdrop = Self::background(&gpu.device, &gpu.queue, bg);
-        let photos = Self::texture(
-            &gpu.device,
-            "Visible thumbnails",
-            SIDE * MAX_CARDS as u32,
-            SIDE,
-            TextureFormat::Rgba8Unorm,
-        );
+        let photos = if frame.sheet() {
+            Self::sheet_layer(&gpu.device, line)
+        } else {
+            Self::texture(
+                &gpu.device,
+                "Visible thumbnails",
+                SIDE * MAX_CARDS as u32,
+                SIDE,
+                TextureFormat::Rgba8Unorm,
+            )
+        };
         let (text, bindings) = Self::inputs(
             &gpu.device,
             &gpu.pipeline,
@@ -772,7 +790,7 @@ impl Renderer {
             photos,
         };
         renderer.update_text(line);
-        renderer
+        Ok(renderer)
     }
 
     pub(crate) fn detail(
@@ -860,16 +878,22 @@ impl Renderer {
         );
     }
 
-    // A content change only needs a texture write. A DPI or voice-mode
-    // change can resize the field, so reconnect the inputs to the new
-    // view without touching the surface or the thumbnail atlas.
-    #[cfg(any(windows, test))]
-    pub fn update_background(&mut self, line: &Line, bg: &Backdrop) {
+    // Binding a new sample, or releasing one on hide, must not recreate
+    // and upload the entire settings ink mask. Its lifetime follows the
+    // client size, independent of the reduced backdrop resolution.
+    pub fn update_background(&mut self, bg: &Backdrop) {
         if (self.backdrop.width(), self.backdrop.height()) == (bg.width, bg.height) {
             Self::upload_background(&self.gpu.queue, &self.backdrop, bg);
         } else {
             self.backdrop = Self::background(&self.gpu.device, &self.gpu.queue, bg);
-            self.resize_text(line);
+            self.bindings = Self::bind(
+                &self.gpu.device,
+                &self.gpu.pipeline,
+                &self.uniforms,
+                &self.backdrop,
+                &self.photos,
+                &self.text,
+            );
         }
     }
 
@@ -917,12 +941,24 @@ impl Renderer {
         [width, height]: [u32; 2],
     ) -> (Texture, BindGroup) {
         let text = Self::texture(device, "Ink", width, height, TextureFormat::R8Unorm);
+        let bindings = Self::bind(device, pipeline, uniforms, backdrop, photos, &text);
+        (text, bindings)
+    }
+
+    fn bind(
+        device: &Device,
+        pipeline: &RenderPipeline,
+        uniforms: &Buffer,
+        backdrop: &Texture,
+        photos: &Texture,
+        text: &Texture,
+    ) -> BindGroup {
         let sampler = device.create_sampler(&SamplerDescriptor {
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
             ..Default::default()
         });
-        let bindings = device.create_bind_group(&BindGroupDescriptor {
+        device.create_bind_group(&BindGroupDescriptor {
             label: Some("Glass inputs"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
@@ -951,8 +987,7 @@ impl Renderer {
                     ),
                 },
             ],
-        });
-        (text, bindings)
+        })
     }
 
     pub fn update_text(&self, line: &Line) {

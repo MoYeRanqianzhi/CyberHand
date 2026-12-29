@@ -1,127 +1,149 @@
-//! Opaque, resizable settings window. It never samples the desktop or
-//! needs a timer for the glass animation. Share the input's device when
-//! available and allocate a single upload texture for the current size.
-use super::{Graphics, adapter, instance};
-use anyhow::{Context, Result, bail, ensure};
-use std::sync::{Arc, atomic::Ordering};
-use wgpu::*;
-use winit::{dpi::PhysicalSize, window::Window};
+//! Resizable glass for the catalog. A form can have hundreds of hit
+//! targets but only needs two textures the size of the visible viewport.
+//! The popup compositor supplies the blur and adaptive ink while idle.
+use super::{Backdrop, Canvas, Frame, Graphics, Line, Renderer};
+use anyhow::{Result, ensure};
+use std::sync::Arc;
+use wgpu::{Device, TexelCopyBufferLayout, Texture, TextureFormat};
+use winit::{
+    dpi::{PhysicalPosition, PhysicalSize},
+    window::Window,
+};
 
 pub(crate) struct Sheet {
-    surface: Surface<'static>,
-    config: SurfaceConfiguration,
-    device: Device,
-    queue: Queue,
-    blit: util::TextureBlitter,
-    texture: Option<Texture>,
+    canvas: Canvas,
+    frame: Frame,
+    size: PhysicalSize<u32>,
+    // Sample validity follows physical desktop pixels. The form can
+    // reduce its logical scale on a small work area without moving.
+    sample: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
 }
 
 impl Sheet {
-    pub async fn new(window: Arc<Window>, cached: Option<&Graphics>) -> Result<Self> {
-        let cached = cached.filter(|g| !g.lost.load(Ordering::Acquire));
-        let instance = cached.map_or_else(instance, |g| g.instance.clone());
-        let surface = instance.create_surface(window)?;
-        let (adapter, device, queue) =
-            if let Some(g) = cached.filter(|g| g.adapter.is_surface_supported(&surface)) {
-                (g.adapter.clone(), g.device.clone(), g.queue.clone())
-            } else {
-                let adapter = adapter(&instance, Some(&surface)).await?;
-                let (device, queue) = adapter
-                    .request_device(&DeviceDescriptor {
-                        memory_hints: MemoryHints::MemoryUsage,
-                        required_limits: Limits {
-                            max_texture_dimension_2d: adapter
-                                .limits()
-                                .max_texture_dimension_2d
-                                .min(8192),
-                            ..Limits::downlevel_webgl2_defaults()
-                        },
-                        ..Default::default()
-                    })
-                    .await?;
-                (adapter, device, queue)
-            };
-        let config = surface
-            .get_default_config(&adapter, 1, 1)
-            .context("no presentation surface for model settings")?;
-        let blit = util::TextureBlitter::new(&device, config.format);
+    pub async fn new(
+        window: Arc<Window>,
+        cached: Option<&Graphics>,
+        line: &Line,
+        scale: f32,
+    ) -> Result<Self> {
+        let size = window.inner_size();
+        let mut frame = Frame {
+            info: Frame::SHEET,
+            scale,
+            ..Frame::default()
+        };
+        // Try the host brush first. With live composition no desktop
+        // pixels need to enter the process, even in settings-only mode.
+        let canvas = Canvas::new(window, line, &Backdrop::empty(), &mut frame, cached).await?;
         Ok(Self {
-            surface,
-            config,
-            device,
-            queue,
-            blit,
-            texture: None,
+            canvas,
+            frame,
+            size,
+            sample: None,
         })
+    }
+
+    /// Only sample an unmapped window. Moving or resizing it later must
+    /// never paint an old desktop over the new position, or feed labels
+    /// and credential placeholders back through the optical pass.
+    pub fn prepare(&mut self, window: &Window) {
+        if self.frame.live() || crate::wayland() {
+            return;
+        }
+        let bg = Backdrop::behind(window, self.frame.scale);
+        self.sample = window
+            .inner_position()
+            .ok()
+            .filter(|_| bg.width > 1)
+            .map(|origin| (origin, window.inner_size()));
+        self.frame.matte = self.sample.is_none();
+        self.canvas.renderer.update_background(&bg);
+    }
+
+    pub fn discard_sample(&mut self) {
+        if self.sample.take().is_some() {
+            // Dropping the binding matters for a parked form. It can keep
+            // an unsaved draft for hours but needs no old desktop pixels.
+            self.frame.matte = true;
+            self.canvas.renderer.update_background(&Backdrop::empty());
+        }
+    }
+
+    pub fn moved(&mut self, window: &Window) {
+        if let Some((origin, _)) = self.sample
+            && window.inner_position().ok() != Some(origin)
+        {
+            self.discard_sample();
+            window.request_redraw();
+        }
     }
 
     pub fn present(
         &mut self,
         window: &Window,
-        size: PhysicalSize<u32>,
+        line: &Line,
         pixels: &[u8],
+        scale: f32,
     ) -> Result<()> {
-        let (w, h) = (size.width, size.height);
+        let size = PhysicalSize::new(line.width, line.height);
+        if size != self.size || self.frame.scale != scale {
+            self.frame
+                .check_sheet_size(&self.canvas.renderer.gpu.device, line)?;
+            // On a high-DPI display the first layout can select a
+            // smaller scale than the monitor. The desktop sample is
+            // still exact unless its physical footprint changed.
+            if self.sample.is_some_and(|(_, sampled)| sampled != size) {
+                self.discard_sample();
+            }
+            self.frame.scale = scale;
+            self.size = size;
+            self.canvas.resize(size, line, &self.frame)?;
+        } else {
+            self.canvas.renderer.update_text(line);
+        }
+        self.canvas.renderer.update_sheet(pixels);
+        window.pre_present_notify();
+        self.canvas.draw(&self.frame)
+    }
+}
+
+impl Frame {
+    pub(super) fn check_sheet_size(&self, device: &Device, line: &Line) -> Result<()> {
+        // The live compositor reads a second, equally tall ink strip.
+        // Validate before creating any texture, both on first open and
+        // after a monitor change. GLES may allow less than the 8192 cap.
+        let limit = device.limits().max_texture_dimension_2d;
         ensure!(
-            w.max(h) <= self.device.limits().max_texture_dimension_2d,
+            line.width <= limit && line.height <= if self.live() { limit / 2 } else { limit },
             "settings window exceeds GPU limits"
         );
-        if self.texture.is_none() || self.config.width != w || self.config.height != h {
-            self.config.width = w;
-            self.config.height = h;
-            self.surface.configure(&self.device, &self.config);
-            // Match the surface transfer function. The rasterizer already
-            // produced display colors, so the copy must not brighten them.
-            let format = if self.config.format.is_srgb() {
-                TextureFormat::Rgba8UnormSrgb
-            } else {
-                TextureFormat::Rgba8Unorm
-            };
-            self.texture = Some(self.device.create_texture(&TextureDescriptor {
-                label: Some("Provider settings"),
-                size: Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            }));
-        }
-        let frame = match self.surface.get_current_texture() {
-            CurrentSurfaceTexture::Success(t) | CurrentSurfaceTexture::Suboptimal(t) => t,
-            CurrentSurfaceTexture::Occluded => return Ok(()),
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
-                window.request_redraw();
-                return Ok(());
-            }
-            _ => bail!("lost settings window surface"),
-        };
-        let src = self.texture.as_ref().unwrap();
-        self.queue.write_texture(
-            src.as_image_copy(),
+        Ok(())
+    }
+}
+
+impl Renderer {
+    // A form never displays attachment thumbnails. Reuse their binding
+    // for the premultiplied controls so the glass pass and native shaders
+    // remain identical for standalone and resident windows.
+    pub(super) fn sheet_layer(device: &Device, line: &Line) -> Texture {
+        Self::texture(
+            device,
+            "Settings controls",
+            line.width,
+            line.height,
+            TextureFormat::Rgba8Unorm,
+        )
+    }
+
+    pub(super) fn update_sheet(&self, pixels: &[u8]) {
+        self.gpu.queue.write_texture(
+            self.photos.as_image_copy(),
             pixels,
             TexelCopyBufferLayout {
-                bytes_per_row: Some(w * 4),
+                bytes_per_row: Some(self.photos.width() * 4),
                 ..Default::default()
             },
-            src.size(),
+            self.photos.size(),
         );
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.blit.copy(
-            &self.device,
-            &mut encoder,
-            &src.create_view(&Default::default()),
-            &frame.texture.create_view(&Default::default()),
-        );
-        self.queue.submit([encoder.finish()]);
-        window.pre_present_notify();
-        frame.present();
-        Ok(())
     }
 }

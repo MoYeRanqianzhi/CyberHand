@@ -30,6 +30,8 @@ pub enum Action {
     Save,
     Remove,
     Reload,
+    Minimize,
+    Maximize,
     Close,
     Confirm,
     Cancel,
