@@ -11,6 +11,16 @@ use tokio::time::{Instant, sleep};
 
 const QUERY: &str = include_str!("selectors.js");
 
+// Decode the event dictionary in the same renderer task as the
+// selector. Locator references precede the event's own handle table.
+// Only static program text enters this function declaration.
+static DISPATCH: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "function(steps,op,event,...refs){{const init=({})(event.arg,refs.slice(event.start));return ({QUERY})(steps,op,{{type:event.type,init}},...refs)}}",
+        include_str!("argument.js")
+    )
+});
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SelectorSource {
@@ -339,7 +349,9 @@ impl<'b> Page<'b> {
         // JS properties and handles belong to the page world. Ordinary
         // assertions use the same isolated query as locator operations.
         let channel = operation == "channel-expect";
-        let mut main = channel && options["expression"] == "to.have.property";
+        let dispatch = operation == "dispatch" && options.get("arg").is_some();
+        let mut main = (channel && options["expression"] == "to.have.property")
+            || (dispatch && options["handles"].as_array().is_some_and(|h| !h.is_empty()));
         let mut references = vec![];
         let group = Group {
             page: self,
@@ -455,7 +467,11 @@ impl<'b> Page<'b> {
             }
         }
         args[0] = json!({"value":steps});
-        if channel {
+        if dispatch {
+            args[2] =
+                json!({"value":{"arg":options["arg"],"type":options["type"],"start":args.len()-3}});
+        }
+        if channel || dispatch {
             for handle in options["handles"].as_array().into_iter().flatten() {
                 ensure!(main, "expected handles require a page-world property");
                 args.push(
@@ -467,6 +483,8 @@ impl<'b> Page<'b> {
         }
         let declaration = if channel {
             super::server::expect::QUERY
+        } else if dispatch {
+            DISPATCH.as_str()
         } else {
             QUERY
         };

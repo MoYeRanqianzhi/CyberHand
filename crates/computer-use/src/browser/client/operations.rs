@@ -291,6 +291,19 @@ impl PlaywrightBrowser {
         Ok(json!({"untrusted":true,"output":output}))
     }
 
+    // Evaluation and event dictionaries use the same graph encoding.
+    // Only this interpreter's objects in the destination page can be
+    // turned back into peer references.
+    fn graph_argument(&self, page: &str, p: &Value) -> Result<Value> {
+        let owner = run_id(p)?;
+        let mut handles = vec![];
+        for id in p["handles"].as_array().into_iter().flatten() {
+            let id = id.as_str().context("expected handle identifier")?;
+            handles.push(json!({"guid":self.rpc.state(|s|s.handle(id,owner,page))?}))
+        }
+        Ok(json!({"value":serialized::encode(&p["arg"])?,"handles":handles}))
+    }
+
     pub(super) async fn operation(
         &self,
         page: &str,
@@ -547,7 +560,11 @@ impl PlaywrightBrowser {
             }
             "dispatch" => {
                 args["type"] = p["type"].clone();
-                args["eventInit"] = json!({"value":argument(&p["init"]),"handles":[]});
+                args["eventInit"] = if p.get("arg").is_some() {
+                    self.graph_argument(page, p)?
+                } else {
+                    json!({"value":argument(&p["init"]),"handles":[]})
+                };
                 "dispatchEvent"
             }
             "select-text" => {
@@ -670,16 +687,10 @@ impl PlaywrightBrowser {
                         json!({"value":argument(&p["arg"]),"handles":[]}),
                     )
                 } else {
-                    let owner = run_id(p)?;
-                    let mut handles = vec![];
-                    for id in p["handles"].as_array().into_iter().flatten() {
-                        let id = id.as_str().context("expected handle identifier")?;
-                        handles.push(json!({"guid":self.rpc.state(|s|s.handle(id,owner,page))?}))
-                    }
                     (
                         text(p, "code")?,
                         p["expression"] != true,
-                        json!({"value":serialized::encode(&p["arg"])?,"handles":handles}),
+                        self.graph_argument(page, p)?,
                     )
                 };
                 args["expression"] = json!(expression);

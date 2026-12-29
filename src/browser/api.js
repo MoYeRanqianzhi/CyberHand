@@ -1004,7 +1004,11 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                             throw new Error("Drag locators must share a page and frame root. Use frameLocator for child frames")
                         return op("drag",{...opts,to:to._steps,toFrames})
                     },
-                    dispatchEvent:(type,eventInit,opts)=>op("dispatch",{...opts,type,init:eventInit}),
+                    async dispatchEvent(type,eventInit={},opts){
+                        // Event dictionaries can refer to live objects
+                        // such as a shared DataTransfer or relatedTarget.
+                        await op("dispatch",{...opts,type,...attachHandles.pack(eventInit)})
+                    },
                     async highlight(opts={}) {
                         const identifier=await op("highlight",{...opts,disposable:true})
                         let done

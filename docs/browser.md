@@ -1206,6 +1206,22 @@ await page.unroute(order)
 
 也可以先调用 `page.waitForEvent("dialog")`，在收到确认框后决定。拒绝时文档和已有句柄仍可用。接受后可通过 `page.waitForEvent("close")` 确认页面已关闭。`browser.newPage()` 创建的单页上下文在关闭时会直接释放整个上下文。
 
+### 派发页面事件
+
+测试网页的事件处理器时，可用 `locator.dispatchEvent(type, init)`。事件由网页环境构造，`isTrusted` 为 `false`。例如 `await panel.dispatchEvent("wheel", {deltaY: 72})` 会让监听器收到滚轮参数。测试实际滚动可用 `page.mouse.wheel(0, 72)`。触摸事件需要浏览器提供 `TouchEvent`，Firefox 可在创建上下文时设置 `hasTouch: true`。
+
+传递同一个页面对象时，用句柄保留它的身份。下面的 `drop` 处理器能读到 `dragstart` 写入的数据。
+
+```js
+const dataTransfer = await page.evaluateHandle(() => new DataTransfer())
+try {
+    await page.locator("#card").dispatchEvent("dragstart", {dataTransfer})
+    await page.locator("#done").dispatchEvent("drop", {dataTransfer})
+} finally {
+    await dataTransfer.dispose()
+}
+```
+
 ### 表单和富文本
 
 用 `page.getByLabel("数量").fill("25")` 填写表单。标签内的文字也可以定位到关联的输入框。数字框拒绝非数字文本。用 `check()` 或 `uncheck()` 设置复选框时，脚本会先核对控件类型，再决定是否点击。

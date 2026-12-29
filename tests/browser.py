@@ -565,10 +565,22 @@ def check_file_events(cli, root, tab, *, official=False):
         })
         await p.locator("button").drop({files:"real.txt"})
         const data=await p.evaluate(async()=>[file.name,await file.text()])
+        // Event dictionaries borrow renderer objects. A second event
+        // must receive the exact DataTransfer mutated by the first.
+        await p.evaluate(()=>{
+            document.ondragstart=e=>e.dataTransfer.setData("text/plain","shared")
+            document.ondrop=e=>window.payload=e.dataTransfer.getData("text/plain")
+            document.onwheel=e=>window.delta=e.deltaY
+        })
+        const dataTransfer=await p.evaluateHandle(()=>new DataTransfer())
+        await (await p.$("button")).dispatchEvent("dragstart",{dataTransfer})
+        await p.locator("button").dispatchEvent("drop",{dataTransfer})
+        await p.dispatchEvent("button","wheel",{deltaY:72})
+        data.push(await p.evaluate(()=>[window.payload,window.delta]))
         await ctx.close()
         return data
     }""","--browser-root="+site.name)["result"]
-    assert disk==["real.txt","from disk"],disk
+    assert disk==["real.txt","from disk",["shared",72]],disk
     child=cli("run-code",r"""async page=>{
         const ctx=await browser.newContext()
         const p=await ctx.newPage()

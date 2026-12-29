@@ -561,11 +561,8 @@ pub(super) fn prepare(
         }
         ("Frame" | "ElementHandle", "dispatchEvent") => {
             argument(peer, object, &p["eventInit"], &mut out)?;
-            let event = json!(text(p, "type")?);
-            out["code"] = json!(format!(
-                "(el,init)=>{{const t={event};const C=/^(click|dblclick|mouse|contextmenu)/.test(t)?MouseEvent:/^key/.test(t)?KeyboardEvent:/^pointer/.test(t)?PointerEvent:Event;el.dispatchEvent(new C(t,{{bubbles:true,cancelable:true,composed:true,...init}}))}}"
-            ));
-            "handle-eval"
+            out["type"] = json!(text(p, "type")?);
+            "dispatch"
         }
         ("Frame", "addScriptTag" | "addStyleTag") => {
             let mut spec = json!({"script":method=="addScriptTag"});

@@ -1039,9 +1039,62 @@ function (steps, operation, options, ...refs) {
       return true
     }
     case "dispatch": {
+      // Select constructors by the event's DOM interface. A supplied
+      // name is never used to look up an arbitrary global constructor.
+      const type=options.type
       const init={bubbles:true,cancelable:true,composed:true,...options.init}
-      const C=/^mouse|click/.test(options.type)?MouseEvent:/^key/.test(options.type)?KeyboardEvent:CustomEvent
-      return el.dispatchEvent(new C(options.type,init))
+      let C=Object.hasOwn(init,"detail")?CustomEvent:Event
+      if(/^(?:mouse(?:down|enter|leave|move|out|over|up|wheel)|click|auxclick|dblclick|contextmenu)$/.test(type))C=MouseEvent
+      else if(/^(?:key(?:down|press|up)|textInput)$/.test(type))C=KeyboardEvent
+      else if(/^(?:pointer(?:down|enter|leave|move|out|over|up|rawupdate|cancel)|(?:got|lost)pointercapture)$/.test(type))C=PointerEvent
+      else if(/^(?:drag(?:start|enter|leave|over|end|exit)?|drop)$/.test(type))C=DragEvent
+      else if(/^(?:focus|blur|focusin|focusout)$/.test(type))C=FocusEvent
+      else if(type==="wheel")C=WheelEvent
+      else if(type==="beforeinput"||type==="input")C=InputEvent
+      else if(/^composition(?:start|update|end)$/.test(type))C=CompositionEvent
+      else if(/^touch(?:start|move|end|cancel)$/.test(type)){
+        if(!window.TouchEvent)throw Error("Touch events require a touch-enabled browser context")
+        C=TouchEvent
+        // Prefer the standard constructor. Firefox also has the legacy
+        // document factory, but interprets its coordinates differently.
+        // WebKit can expose Touch without a constructible interface.
+        let legacy=false
+        for(const key of ["touches","changedTouches","targetTouches"]){
+          if(!Array.isArray(init[key]))continue
+          const points=init[key].map(point=>{
+            if(typeof Touch!=="undefined" && point instanceof Touch)return point
+            const target=point.target??el
+            if(!legacy){
+              try{return new Touch({...point,target})}
+              catch(error){
+                if(!document.createTouch)throw error
+                legacy=true
+              }
+            }
+            const x=point.pageX??((point.clientX??0)+scrollX)
+            const y=point.pageY??((point.clientY??0)+scrollY)
+            return document.createTouch(window,target,point.identifier,x,y,point.screenX,point.screenY,
+              point.radiusX,point.radiusY,point.rotationAngle,point.force)
+          })
+          init[key]=legacy?document.createTouchList(...points):points
+        }
+      }else if(type==="devicemotion"||type==="deviceorientation"||type==="deviceorientationabsolute"){
+        const motion=type==="devicemotion"
+        const name=motion?"DeviceMotionEvent":"DeviceOrientationEvent"
+        let event
+        try{event=motion?new DeviceMotionEvent(type,init):new DeviceOrientationEvent(type,init)}
+        catch{
+          // Older WebKit versions expose initialization on the event
+          // itself even when the global interface is not constructible.
+          event=document.createEvent(name)
+          if(motion)event.initDeviceMotionEvent(type,init.bubbles,init.cancelable,
+            init.acceleration,init.accelerationIncludingGravity,init.rotationRate,init.interval)
+          else event.initDeviceOrientationEvent(type,init.bubbles,init.cancelable,
+            init.alpha,init.beta,init.gamma,init.absolute)
+        }
+        return el.dispatchEvent(event)
+      }
+      return el.dispatchEvent(new C(type,init))
     }
     case "generate-locator": return normalized(el)
     case "describe-locator": return {steps:normalized(el),sensitive:sensitive(el)}
