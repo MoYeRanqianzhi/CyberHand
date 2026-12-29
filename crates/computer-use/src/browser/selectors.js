@@ -820,7 +820,7 @@ function (steps, operation, options, ...refs) {
     for(const el of items) {
       layers.get(el)?.()
       if(operation==="hide-highlight")continue
-      const box=document.createElement("div")
+      const box=document.createElement("x-pw-highlight")
       box.setAttribute("data-cyberhand-highlight","")
       box.setAttribute("aria-hidden","true")
       box.style.cssText="outline:3px solid #ec5a24;background:#ffad3722"
@@ -830,6 +830,14 @@ function (steps, operation, options, ...refs) {
         box.style.setProperty(css,String(value))
       }
       Object.assign(box.style,{position:"fixed",pointerEvents:"none",zIndex:2147483647})
+      if(options.debugLabel){
+        // The caption is a text node even when it contains a selector
+        // derived from a page-supplied accessible name.
+        const caption=document.createElement("span")
+        caption.style.cssText="position:absolute;top:100%;left:0;white-space:pre;background:#172033;color:white;font:12px monospace;padding:4px;border-radius:3px;max-width:80vw;overflow:hidden"
+        caption.textContent=options.debugLabel
+        box.append(caption)
+      }
       const update=()=>{
         if(!el.isConnected){remove();return}
         const r=rect(el)

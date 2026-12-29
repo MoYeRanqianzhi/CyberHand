@@ -303,6 +303,7 @@ impl Channel {
         let wire = self.browser.wire.clone();
         self.revoke(&visible.borrow_and_update());
         let mut updates = self.member.as_ref().and_then(|m| m.updates());
+        let mut resumes = self.member.as_ref().map(|m| m.resumes());
         if let Some(sub) = &mut updates {
             sub.apply(self)?;
         }
@@ -314,13 +315,20 @@ impl Channel {
             self.routes().await?;
             self.frame_events()?;
             self.inspector_debug();
+            if let Some(member) = &mut self.member {
+                member.report_pause(self.debug.paused());
+            }
             self.flush(stream).await?;
             if self.closing {
                 return Ok(());
             }
             let cursor = self.cursor;
-            let resumed = self.debug.resumed.is_some();
+            let resumed = !self.debug.resumed.is_empty();
             tokio::select! {
+                _=async { resumes.as_mut().unwrap().changed().await }, if resumes.is_some()=>{
+                    let all=*resumes.as_mut().unwrap().borrow_and_update();
+                    self.resume_all(all);
+                },
                 _=async { updates.as_mut().unwrap().changed().await }, if updates.is_some() => {
                     updates.as_mut().unwrap().apply(self)?;
                 },
@@ -343,7 +351,7 @@ impl Channel {
                     self.finish_command(done,&mut active).await?;
                 },
                 incoming=async{
-                    if resumed {Ok(self.debug.resumed.take())}
+                    if resumed {Ok(self.debug.resumed.pop_front())}
                     else if self.objects.is_empty(){timeout(Duration::from_secs(5),stream.receive()).await?}else{stream.receive().await}
                 }=>{
                     let Some(mut request)=incoming? else{return Ok(())};

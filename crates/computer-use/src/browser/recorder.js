@@ -1,6 +1,6 @@
 // This runs in an isolated world. Do not expose recorder state to the
 // document or consume synthetic events dispatched by application scripts.
-(key,{sensitive,...query},attribute,inspect=false)=>{
+(key,{sensitive,...query},attribute,inspect=false,autoExpect=false)=>{
     // The plain recorder only needs input classification. A channel
     // feed additionally requests semantic node metadata for each event.
     const semantics=attribute===undefined?null:query
@@ -86,6 +86,18 @@
         const modifiers=event?(event.altKey?1:0)|(event.ctrlKey?2:0)|(event.metaKey?4:0)|(event.shiftKey?8:0):0
         report(JSON.stringify({target,action,value,node,modifiers}))
     }
+    // A new visible control between two trusted actions can become a
+    // replay assertion. Only take the bounded snapshots when requested.
+    let before
+    function visibleControls(){
+        const found=new Set()
+        const nodes=document.querySelectorAll("button,a[href],[role=button],[role=link],input:not([type=password]),select,textarea")
+        for(let i=0;i<Math.min(nodes.length,512);i++){
+            const el=nodes[i]
+            if(semantics.visible(el) && !sensitive(el))found.add(el)
+        }
+        return found
+    }
     function handle(e){
         if(!e.isTrusted)return
         const source=e.composedPath().find(n=>n instanceof Element)
@@ -111,6 +123,16 @@
                 if(e.type==="click" && e.button===0)emit(el,"pick")
             }
             return
+        }
+        if(autoExpect && (e.type==="click" || e.type==="keydown" || e.type==="input")){
+            const current=visibleControls()
+            if(before)for(const candidate of current){
+                if(!before.has(candidate) && candidate!==el && semantics.label(candidate)){
+                    emit(candidate,"expect")
+                    break
+                }
+            }
+            before=current
         }
         if(e.type==="keydown"){
             // Native select controls report the final option through

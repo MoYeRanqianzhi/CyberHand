@@ -2,7 +2,11 @@
 //! browser can have a local per-tab recording and distinct context
 //! listeners at once. Each listener has its own renderer registration,
 //! merge history and page aliases, including when tabs are shared.
+mod controller;
+pub(super) use controller::Capture;
 mod local;
+mod locator;
+pub(super) use locator::{describe, parse_locator};
 mod panel;
 use super::channel::{Channel, Object, reference};
 use crate::browser::{
@@ -276,7 +280,28 @@ impl Listener {
         let (by, name) = &input.target;
         let target = lang.locator(&page, &frames, by, name);
         if self.feed.inspect {
-            return (input.action == "pick").then(|| json!({"event":"picked","code":target}));
+            return (input.action == "pick").then(|| {
+                let mut node = input.node;
+                if let Some(item) = node.as_object_mut() {
+                    item.remove("ref");
+                    item.remove("active");
+                }
+                json!({"event":"picked","code":target,"selector":wire,
+                    "locator":target.strip_prefix(&format!("{page}.")).unwrap_or(&target),
+                    "ariaSnapshot":aria::render(&node)})
+            });
+        }
+        if input.action == "expect" && self.feed.auto_expect {
+            let last = self.last.as_mut().filter(|last| last.tab == tab)?;
+            if !last
+                .after
+                .iter()
+                .any(|line| line.starts_with("await expect("))
+            {
+                last.after
+                    .push(format!("await expect({target}).toBeVisible();"));
+            }
+            return Some(json!({"event":"actionUpdated","code":last.code()}));
         }
         let value = &input.value;
         let mut data = json!({"selector":wire,"modifiers":input.modifiers});
@@ -548,6 +573,7 @@ impl Store {
             batch: Default::default(),
             attribute: attribute.into(),
             inspect: mode == "inspecting",
+            auto_expect: mode == "recording-expect",
         });
         if mode == "idle" {
             return Ok((feed, String::new(), None));
@@ -585,13 +611,12 @@ impl Store {
                     .all(|c| c.is_alphanumeric() || "-_:.".contains(c)),
             "invalid test id attribute"
         );
-        let mode = if show {
-            p["mode"].as_str().unwrap_or("idle")
-        } else {
-            "recording"
-        };
+        let mode = p["mode"]
+            .as_str()
+            .unwrap_or(if show { "idle" } else { "recording" });
         ensure!(
-            matches!(mode, "idle" | "recording" | "inspecting"),
+            matches!(mode, "idle" | "recording" | "inspecting")
+                || (!show && mode == "recording-expect"),
             "invalid inspector mode"
         );
         let panel = if show {
@@ -699,10 +724,15 @@ impl Channel {
                 .filter(|_| show)
                 .or_else(|| object.data["testIdAttributeName"].as_str())
                 .unwrap_or("data-testid");
-            Box::pin(
-                self.recorder
-                    .start(&self.browser, self.run, name, attribute, show, p),
-            )
+            let recording = json!({"language":p["language"]});
+            Box::pin(self.recorder.start(
+                &self.browser,
+                self.run,
+                name,
+                attribute,
+                show,
+                if show { p } else { &recording },
+            ))
             .await?;
             if show && p["pauseOnNextStatement"] == true {
                 self.inspector_arm(name);

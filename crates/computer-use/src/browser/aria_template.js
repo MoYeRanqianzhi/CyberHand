@@ -142,5 +142,24 @@ function __chAriaTemplate(source,mode="contain"){
         }
         return false
     }
-    return {test,boxes,mode:ai?"ai":"default"}
+    // Highlight the actual matching nodes, without highlighting every
+    // ancestor whose descendants would satisfy a containment assertion.
+    function select(rows){
+        const matches=[],pending=[rows]
+        while(pending.length){
+            const current=pending.pop()
+            for(const row of current)if(row.children)pending.push(row.children)
+            if(root.children.length===1 && root.mode==="contain"){
+                for(const row of current)if(node(row,root.children[0],"contain"))matches.push(row)
+            }else if(list(current,root.children,root.mode)){
+                let index=0
+                for(const row of current){
+                    if(index===root.children.length)break
+                    if(node(row,root.children[index],"contain")){matches.push(row);index++}
+                }
+            }
+        }
+        return matches
+    }
+    return {test,select,boxes,mode:ai?"ai":"default"}
 }

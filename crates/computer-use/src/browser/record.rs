@@ -46,6 +46,7 @@ pub(super) struct Feed {
     pub batch: Mutex<Batch>,
     pub attribute: String,
     pub inspect: bool,
+    pub auto_expect: bool,
 }
 
 impl Feed {
@@ -111,7 +112,7 @@ impl Recording {
         let options = self
             .feed
             .as_ref()
-            .map(|f| format!(",{},{}", json!(f.attribute), f.inspect))
+            .map(|f| format!(",{},{},{}", json!(f.attribute), f.inspect, f.auto_expect))
             .unwrap_or_default();
         format!(
             "({})({},({})([], 'semantics', {{}}){options})",

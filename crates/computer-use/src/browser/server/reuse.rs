@@ -181,10 +181,13 @@ impl Channel {
             }
             self.reusable = None;
         }
-        let restore_tab = self
+        let mut restore_tab = self
             .reusable
             .as_ref()
             .is_some_and(|slot| slot.parked == Some(true));
+        if let Some(member) = &self.member {
+            restore_tab |= Box::pin(member.take_preview(&self.browser)).await?;
+        }
         let existing = self.reusable_name().map(String::from);
         let result = Box::pin(self.new_context(parent, params, existing, restore_tab)).await?;
         let guid = text(&result["context"], "guid")?;

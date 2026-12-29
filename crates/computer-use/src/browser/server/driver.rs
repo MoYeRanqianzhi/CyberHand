@@ -327,11 +327,7 @@ fn utilities(method: &str, p: &Value) -> Result<Value> {
             Ok(json!({"regex":crate::browser::pattern(&pattern)?.as_str()}))
         }
         "asLocatorDescription" => {
-            let locator = serde_json::to_string(text(p, "selector")?)?;
-            let description = match text(p, "sdkLanguage")? {
-                "csharp" => format!("Locator({locator})"),
-                _ => format!("locator({locator})"),
-            };
+            let description = super::recorder::describe(text(p, "selector")?, &p["sdkLanguage"]);
             Ok(json!({"description":description}))
         }
         _ => bail!("unsupported local SDK method {method}"),

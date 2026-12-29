@@ -7,9 +7,33 @@ use anyhow::Result;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
+
+// All rooms on an extension endpoint share a single debugger. Waking the
+// controller is independent of a worker reading from its own connection.
+pub(super) struct Hub {
+    pub controller: AtomicBool,
+    pub stop: Notify,
+    pub changed: Arc<Notify>,
+    pub resume: watch::Sender<bool>,
+    pub paused: AtomicUsize,
+}
+impl Default for Hub {
+    fn default() -> Self {
+        Self {
+            controller: Default::default(),
+            stop: Notify::new(),
+            changed: Default::default(),
+            resume: watch::channel(false).0,
+            paused: AtomicUsize::new(0),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Context {
@@ -21,17 +45,37 @@ struct Context {
 }
 
 #[derive(Clone)]
-pub(super) struct Room(watch::Sender<BTreeMap<String, Context>>);
+pub(super) struct Room {
+    contexts: watch::Sender<BTreeMap<String, Context>>,
+    hub: Arc<Hub>,
+    // A preview has no worker credentials, downloads or storage. Only
+    // its initial blank-page intent crosses into a worker's checkout.
+    pub preview: Arc<Mutex<Option<String>>>,
+}
 
 impl Room {
-    pub fn new() -> Self {
-        Self(watch::Sender::new(BTreeMap::new()))
+    pub fn new(hub: Arc<Hub>) -> Self {
+        Self {
+            contexts: watch::channel(BTreeMap::new()).0,
+            hub,
+            preview: Default::default(),
+        }
+    }
+
+    pub fn sync(&self, browser: &mut Browser) {
+        browser.contexts = self
+            .contexts
+            .borrow()
+            .iter()
+            .map(|(name, c)| (name.clone(), c.id.clone()))
+            .collect();
     }
 
     pub fn member(&self, inspect: bool) -> Member {
         Member {
             room: self.clone(),
             inspect,
+            paused: false,
         }
     }
 }
@@ -39,6 +83,7 @@ impl Room {
 pub(super) struct Member {
     room: Room,
     inspect: bool,
+    paused: bool,
 }
 
 pub(super) struct Updates(watch::Receiver<BTreeMap<String, Context>>);
@@ -90,19 +135,73 @@ impl Updates {
     }
 }
 
+impl Drop for Member {
+    fn drop(&mut self) {
+        self.report_pause(false);
+    }
+}
+
 impl Member {
+    pub fn controller(&self) -> bool {
+        self.room.hub.controller.load(Ordering::Acquire)
+    }
+    pub fn resumes(&self) -> watch::Receiver<bool> {
+        self.room.hub.resume.subscribe()
+    }
+    pub fn report_pause(&mut self, paused: bool) {
+        if self.paused != paused {
+            self.paused = paused;
+            if paused {
+                self.room.hub.paused.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.room.hub.paused.fetch_sub(1, Ordering::Relaxed);
+            }
+            self.room.hub.changed.notify_one();
+        }
+    }
+
+    // Never import a preview's native context into the worker. Reset by
+    // closing the preview, then create a page in the new partition.
+    pub async fn take_preview(&self, browser: &Browser) -> Result<bool> {
+        if self.inspect {
+            return Ok(false);
+        }
+        let Some(name) = self.room.preview.lock().unwrap().take() else {
+            return Ok(false);
+        };
+        let mut view = browser.guest_view(false);
+        self.room.sync(&mut view);
+        if !view.contexts.contains_key(&name) {
+            return Ok(false);
+        }
+        let had_page = view
+            .tabs()
+            .iter()
+            .any(|t| t.context == view.contexts[&name]);
+        self.retire(&name);
+        Box::pin(view.close_context(&name)).await?;
+        Ok(had_page)
+    }
+
     pub fn updates(&self) -> Option<Updates> {
-        self.inspect.then(|| Updates(self.room.0.subscribe()))
+        self.inspect
+            .then(|| Updates(self.room.contexts.subscribe()))
     }
 
     pub fn can_close(&self, name: &str) -> bool {
-        self.inspect && self.room.0.borrow().get(name).is_some_and(|c| c.shared)
+        self.inspect
+            && self
+                .room
+                .contexts
+                .borrow()
+                .get(name)
+                .is_some_and(|c| c.shared)
     }
 
     pub fn publish(&self, browser: &Browser, name: &str, retain: bool) -> Result<()> {
         let id = &browser.contexts[name];
         let mut result = Ok(());
-        self.room.0.send_if_modified(|contexts| {
+        self.room.contexts.send_if_modified(|contexts| {
             if contexts.contains_key(name) {
                 return false;
             }
@@ -120,18 +219,20 @@ impl Member {
             );
             true
         });
+        self.room.hub.changed.notify_one();
         result
     }
 
     pub fn retire(&self, name: &str) {
         self.room
-            .0
+            .contexts
             .send_if_modified(|contexts| contexts.remove(name).is_some());
+        self.room.hub.changed.notify_one();
     }
 
     pub fn disconnect(&self, browser: &Browser, private: &mut HashSet<String>) {
         let open: HashSet<_> = browser.tabs().into_iter().map(|t| t.context).collect();
-        self.room.0.send_if_modified(|contexts| {
+        self.room.contexts.send_if_modified(|contexts| {
             let count = contexts.len();
             private.retain(|name| {
                 if contexts
@@ -145,5 +246,6 @@ impl Member {
             });
             contexts.len() != count
         });
+        self.room.hub.changed.notify_one();
     }
 }

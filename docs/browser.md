@@ -658,6 +658,8 @@ ch launch-server --browser=chromium --config=browser.json
 
 需要在多个测试工作进程间复用同一个浏览器时，用 `ch run-server --mode=extension`。普通连接排队使用同一通道的浏览器，每次从空的上下文列表开始，断开时关闭自己的上下文。调试客户端用 `chromium.connect(endpoint + "?connect=first")` 可以同时接入同一引擎的第一个浏览器，查看并操作正在测试的页面。调试连接自行创建的上下文有打开的页面时会保留到显式关闭或服务器退出。空上下文、带录像或客户端证书的上下文在创建者断开后回收。复用时在宿主设置启动代理。
 
+编辑器可以连接同一端点的 `?debug-controller`，使用 `DebugController` 通道查看页面数量、选取元素、录制测试、高亮定位器或 ARIA 模板、恢复暂停。每个服务只允许一个调试控制者。录制支持自定义测试 ID 属性和 `generateAutoExpect`，在两次输入之间发现新增的可见控件时生成断言。没有页面时会创建临时预览页，普通工作者复用时取得新的空白页。断开调试连接会释放它触发的暂停。`kill` 会关闭整个服务和其托管的浏览器，只有可信客户端才能获得此地址。
+
 此模式会把检查所有页面的权限交给持有端点的人。需要隔离的 Harness 请分别启动服务，或使用默认模式。Rust 用 `PlaywrightServerMode::Extension` 选择复用模式。
 
 Rust 宿主可用 `PlaywrightServer::listen(PlaywrightServerOptions::default())` 按需启动进程，或用 `BrowserServer::launch` 预先启动一个进程。用 `ws_endpoint()` 取得地址并在结束时等待 `close()`。

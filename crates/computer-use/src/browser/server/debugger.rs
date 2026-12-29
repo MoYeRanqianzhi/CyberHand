@@ -5,7 +5,7 @@ use super::channel::{Channel, Object};
 use crate::browser::actions::text;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Default)]
@@ -14,6 +14,7 @@ struct Control {
     details: bool,
     listening: bool,
     inspector: bool,
+    external: bool,
     next: bool,
     location: Option<Value>,
     paused: Option<Value>,
@@ -42,7 +43,7 @@ pub(super) struct Store {
     pub points: mpsc::Receiver<Checkpoint>,
     // The receive loop consumes a resumed request before reading
     // another message. Its ID and location are already registered.
-    pub resumed: Option<Value>,
+    pub resumed: VecDeque<Value>,
 }
 
 impl Default for Store {
@@ -53,7 +54,7 @@ impl Default for Store {
             calls: HashMap::new(),
             sender,
             points,
-            resumed: None,
+            resumed: VecDeque::new(),
         }
     }
 }
@@ -293,6 +294,9 @@ impl Store {
             .is_some_and(|c| matches!(c.waiting, Some(Wait::Request(_))))
     }
 
+    pub(super) fn paused(&self) -> bool {
+        self.contexts.values().any(|c| c.paused.is_some())
+    }
     pub(super) fn parked(&self) -> usize {
         self.calls
             .values()
@@ -381,11 +385,12 @@ impl Channel {
                     .transpose()?;
                 let id = control.paused.take().context("Debugger is not paused")?;
                 control.inspector = false;
+                control.external = false;
                 control.next = method == "next";
                 control.location = target;
                 let call = self.debug.calls.get_mut(&id).unwrap();
                 match call.waiting.take().unwrap() {
-                    Wait::Request(request) => self.debug.resumed = Some(request),
+                    Wait::Request(request) => self.debug.resumed.push_back(request),
                     Wait::Input(resume) => {
                         let _ = resume.send(true);
                     }
@@ -397,6 +402,20 @@ impl Channel {
         Ok(Value::Null)
     }
 
+    // One controller request releases every stopped context. Preserve
+    // each waiting command until the receive loop has dispatched it.
+    pub(super) fn resume_all(&mut self, all: bool) {
+        let names = self
+            .debug
+            .contexts
+            .iter()
+            .filter(|(_, c)| c.paused.is_some() && (all || c.external))
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        for name in names {
+            let _ = self.debug_control(&name, "resume", &Value::Null);
+        }
+    }
     pub(super) fn debug_start(&mut self, request: &mut Value) -> Result<bool> {
         let meta = &request["metadata"];
         if meta["internal"] == true {
@@ -463,15 +482,15 @@ impl Channel {
                 ),
         };
         let pause = method == "pause" && object.kind == "BrowserContext";
-        if pause
-            && !control.listening
-            && self.recorder.has_panel(&object.scope.context)
-            && control.paused.is_none()
-        {
-            control.inspector = true;
+        if pause && !control.listening && control.paused.is_none() {
+            if self.recorder.has_panel(&object.scope.context) {
+                control.inspector = true;
+            } else if self.member.as_ref().is_some_and(|m| m.controller()) {
+                control.external = true;
+            }
         }
         let stop = control.paused.is_none()
-            && (((control.listening || control.inspector) && pause)
+            && (((control.listening || control.inspector || control.external) && pause)
                 || (control.next && step(object.kind, method) && !(control.details && call.auto))
                 || control
                     .location
@@ -529,6 +548,7 @@ impl Channel {
         if control.paused.as_ref() == Some(id) {
             // An abort consumes the pause without passing through resume.
             control.inspector = false;
+            control.external = false;
             control.paused = None;
             self.emit(&guid, "pausedStateChanged", json!({}));
         }

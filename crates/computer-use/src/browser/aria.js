@@ -106,6 +106,9 @@ function collectAria(root,opts,semantics) {
           parts.some(part=>typeof part!=="string" && part.role!=="generic"))delete item.name
       item.children=parts
     }
+    // A local observer may need the originating element for a match.
+    // Keep DOM handles out of the serializable ARIA tree.
+    opts.onNode?.(item,node)
     append(out,item)
   }
   const output=[]

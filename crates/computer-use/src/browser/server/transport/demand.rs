@@ -2,7 +2,11 @@
 //! Only the local host supplies process settings. A WebSocket handshake
 //! selects a browser and may narrow the host's startup budget.
 use super::{Channel, Incoming, MAX_CLIENTS, Request, Socket, handshake};
-use crate::browser::server::{channel::Access, room::Room};
+mod controller;
+use crate::browser::server::{
+    channel::Access,
+    room::{Hub, Room},
+};
 use crate::browser::{Browser, Engine, Launch, RemoteLaunchOptions, ServerOptions};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -127,6 +131,7 @@ async fn serve(
         tokio::select! {
             biased;
             _ = shutdown.changed() => break Ok(()),
+            _ = async { extension.as_ref().unwrap().hub.stop.notified().await }, if extension.is_some()=>break Ok(()),
             _ = peers.join_next(), if !peers.is_empty() => {},
             incoming = socket.accept(), if peers.len() < options.max_clients => {
                 let incoming = match incoming { Ok(i) => i, Err(e) => break Err(e) };
@@ -148,6 +153,7 @@ async fn serve(
 // passes to a worker, and each endpoint has its own registry.
 #[derive(Default)]
 struct Extension {
+    hub: Arc<Hub>,
     worker: tokio::sync::Mutex<()>,
     entries: tokio::sync::Mutex<Vec<Entry>>,
 }
@@ -175,8 +181,9 @@ impl Extension {
             let browser = Box::pin(Browser::launch_for_server(start.launch)).await?;
             entries.push(Entry {
                 browser,
-                room: Room::new(),
+                room: Room::new(self.hub.clone()),
             });
+            self.hub.changed.notify_one();
             entries.last().unwrap()
         };
         if !start.inspect {
@@ -208,9 +215,20 @@ struct Start {
 }
 
 impl Start {
-    fn parse(request: &Request, path: &str, options: &PlaywrightServerOptions) -> Result<Self> {
+    fn parse(
+        request: &Request,
+        path: &str,
+        options: &PlaywrightServerOptions,
+    ) -> Result<Option<Self>> {
         ensure!(request.uri().path() == path, "unknown browser endpoint");
         let query = request.uri().query().unwrap_or_default();
+        if query == "debug-controller" {
+            ensure!(
+                options.mode == PlaywrightServerMode::Extension,
+                "debug controller requires extension mode"
+            );
+            return Ok(None);
+        }
         let field = |key: &str, header: &str| -> Result<Option<String>> {
             let mut fields =
                 url::form_urlencoded::parse(query.as_bytes()).filter(|(name, _)| name == key);
@@ -239,7 +257,10 @@ impl Start {
                 );
                 inspect = true;
             }
-            ensure!(key != "debug-controller", "debug controller unavailable");
+            ensure!(
+                key != "debug-controller",
+                "unexpected debug controller parameters"
+            );
         }
         let name = field("browser", "x-playwright-browser")?;
         let mut launch = options
@@ -300,12 +321,12 @@ impl Start {
             .slow_mo
             .map(|v| Duration::from_secs_f64(v / 1000.0))
             .unwrap_or(options.slow_mo);
-        Ok(Self {
+        Ok(Some(Self {
             inspect,
             network,
             launch,
             slow_mo,
-        })
+        }))
     }
 }
 
@@ -318,9 +339,16 @@ async fn connect(
     let Incoming::Web(stream, authority, path) = incoming else {
         unreachable!("run-server accepts only WebSocket connections")
     };
-    let (socket, mut start) = tokio::select! {
+    let (socket, start) = tokio::select! {
         _ = shutdown.changed() => return Ok(()),
         result = handshake(stream, &authority, &options.allowed_hosts, |req| Start::parse(req, &path, &options)) => result?,
+    };
+    let Some(mut start) = start else {
+        let pool = extension.context("extension endpoint closed")?;
+        return tokio::select! {
+            _=shutdown.changed()=> Ok(()),
+            result=Box::pin(controller::serve(socket, &pool, &options))=>result,
+        };
     };
     let (_published, visible) = watch::channel(HashSet::new());
     if let Some(pool) = extension {
