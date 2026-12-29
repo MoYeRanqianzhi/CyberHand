@@ -117,14 +117,105 @@ function __chExpect(delay,host) {
             await delay(Math.min(ms,left))
         }
     }
+    // Only an explicit matcher request formats values. Traverse data
+    // properties without calling toJSON or accessors, bound the work on
+    // wide/deep values and keep repeated references distinct from cycles.
+    function stringify(value,maxDepth=10,maxWidth=10) {
+        const depth=Math.min(32,Math.max(0,maxDepth)),width=Math.min(1000,Math.max(0,maxWidth))
+        const path=[]
+        let budget=10000
+        const take=text=>{
+            const out=text.length<=budget?text:text.slice(0,budget)+"…"
+            budget=Math.max(0,budget-out.length)
+            return out
+        }
+        function visit(v,level) {
+            if(typeof v==="string")return take(JSON.stringify(v.slice(0,budget+1)))
+            if(typeof v==="function")return take("[Function "+(v.name||"anonymous")+"]")
+            if(typeof v==="bigint")return take(String(v)+"n")
+            if(Object.is(v,-0))return take("-0")
+            if(!v || typeof v!=="object" || v instanceof RegExp || v instanceof Error)return take(String(v))
+            if(v instanceof Date)return take(Number.isNaN(v.getTime())?"Date { NaN }":v.toISOString())
+            if(path.includes(v))return take("[Circular]")
+            const array=Array.isArray(v), map=v instanceof Map, set=v instanceof Set
+            if(level>=depth)return take(array?"[Array]":map?"[Map]":set?"[Set]":"[Object]")
+            path.push(v)
+            const parts=[]
+            const full=()=>parts.length>=width || !budget
+            const add=item=>{parts.push(item);budget=Math.max(0,budget-2)}
+            if(array){
+                for(let i=0;i<v.length;i++){
+                    if(full()){parts.push("…");break}
+                    const property=Object.getOwnPropertyDescriptor(v,String(i))
+                    add(!property?"":property.get?"[Getter]":visit(property.value,level+1))
+                }
+            }else if(map || set){
+                for(const item of v){
+                    if(full()){parts.push("…");break}
+                    add(map?visit(item[0],level+1)+" => "+visit(item[1],level+1):visit(item,level+1))
+                }
+            }else{
+                for(const key of Object.keys(v)){
+                    if(full()){parts.push("…");break}
+                    const property=Object.getOwnPropertyDescriptor(v,key)
+                    add(take(JSON.stringify(key)+": ")+(property.get?"[Getter]":visit(property.value,level+1)))
+                }
+            }
+            path.pop()
+            const body=parts.join(", ")
+            return array?"["+body+"]":(map?"Map ":set?"Set ":"")+"{"+body+"}"
+        }
+        return visit(value,0)
+    }
+    function matcherHint(name,received="received",expected="expected",options={}){
+        const color=(fn,text)=>fn?fn(String(text)):String(text)
+        let hint="expect"
+        if(!options.isDirectExpectCall && received!=="")hint+="("+color(options.receivedColor,received)+")"
+        if(options.promise)hint+="."+options.promise
+        if(options.isNot)hint+=".not"
+        const args=expected===""?[]:[color(options.expectedColor,expected)]
+        if(options.secondArgument)args.push(color(options.secondArgumentColor,options.secondArgument))
+        return hint+(name.startsWith(".")?"":".")+name+"("+args.join(", ")+")"+(options.comment?" // "+options.comment:"")
+    }
+    function printWithType(name,value,print){
+        const kind=value===null?"null":Array.isArray(value)?"array":value instanceof Date?"date":
+            value instanceof RegExp?"regexp":value instanceof Map?"map":value instanceof Set?"set":typeof value
+        return (value==null?"":name+" has type:  "+kind+"\n")+name+" has value: "+print(value)
+    }
+    // Trim the shared edges of long multiline values in compact mode.
+    // This keeps diagnostics linear even for large text snapshots.
+    function printDiffOrStringify(expected,received,left="Expected",right="Received",expand=false){
+        if(typeof expected==="string" && typeof received==="string" &&
+            (expected.includes("\n") || received.includes("\n")) && expected!==received){
+            const a=expected.slice(0,10000).split("\n"),b=received.slice(0,10000).split("\n")
+            let start=0,end=0
+            while(start<a.length && start<b.length && a[start]===b[start])start++
+            while(end<a.length-start && end<b.length-start && a[a.length-1-end]===b[b.length-1-end])end++
+            const lines=["- "+left,"+ "+right,""]
+            if(!expand && start>3)lines.push("…")
+            for(let i=expand?0:Math.max(0,start-3);i<start;i++)lines.push("  "+a[i])
+            for(let i=start;i<a.length-end;i++)lines.push("- "+a[i])
+            for(let i=start;i<b.length-end;i++)lines.push("+ "+b[i])
+            for(let i=end;i>(expand?0:Math.max(0,end-3));i--)lines.push("  "+a[a.length-i])
+            if((!expand && end>3)||expected.length>10000||received.length>10000)lines.push("…")
+            return lines.join("\n")
+        }
+        const width=Math.max(left.length,right.length)
+        return left+": "+" ".repeat(width-left.length)+stringify(expected)+"\n"+
+            right+": "+" ".repeat(width-right.length)+stringify(received)
+    }
+    function matcherUtils(){
+        return {matcherHint,stringify,printExpected:value=>stringify(value),printReceived:value=>stringify(value),
+            printWithType,printDiffOrStringify,diff:(a,b)=>same(a,b)?null:printDiffOrStringify(a,b)}
+    }
     function create(defaults,custom){
         function checks(actual,options,negated,promise="") {
-            const verify=(pass,name,detail)=>{
+            const verify=(pass,name,detail,metadata)=>{
                 if(Boolean(pass)!==negated)return
                 const message=options.message?options.message+": ":""
                 const text=detail?detail():"expect"+(negated?".not":"")+"."+name+" failed"
                 const error=new Error(message+text)
-                error.matcherResult={name,pass:Boolean(pass),message:text}
+                error.matcherResult={...metadata,name,pass:Boolean(pass),message:text}
                 throw error
             }
             const throws=expected=>{
@@ -167,10 +258,10 @@ function __chExpect(delay,host) {
                     const check=row=>{
                         if(typeof row?.pass!=="boolean"||typeof row.message!=="function")
                             throw new TypeError("A matcher must return pass and message()")
-                        verify(row.pass,name,()=>row.message())
+                        verify(row.pass,row.name||name,()=>row.message(),row)
                     }
                     const value=matcher.call({isNot:negated,promise,equals:same,timeout:options.timeout,
-                        utils:{matcherHint:n=>"expect." + n,printExpected:String,printReceived:String}},actual,...args)
+                        utils:matcherUtils()},actual,...args)
                     return value?.then?value.then(check):check(value)
                 }
             }

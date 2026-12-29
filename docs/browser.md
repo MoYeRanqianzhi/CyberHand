@@ -1033,7 +1033,7 @@ await expect(Promise.resolve({count: 3})).resolves.toEqual({count: expect.any(Nu
 
 `expect.poll(fn)` 重读结果，默认等待 5 秒。`await expect(fn).toPass({timeout: 5000})` 会重新执行整个回调，默认没有单独的超时。请把提交、付款等有副作用的动作放在回调之外。两种等待都使用宿主时间，停止工作流会中断它自己的轮询。
 
-`expect.soft(value, "检查名称")` 记录失败并继续执行，结束时仍会报告失败。自定义匹配器可用 `expect.extend()` 添加。每个工作流有独立的 `w.expect`，可以共用外层的普通变量。
+`expect.soft(value, "检查名称")` 记录失败并继续执行，结束时仍会报告失败。自定义匹配器可用 `expect.extend()` 添加。匹配器中可以读取 `this.isNot`、`this.promise` 和 `this.timeout`。`this.utils` 提供 `matcherHint`、`stringify`、`printExpected`、`printReceived`、`printWithType`、`diff` 和 `printDiffOrStringify`。格式化会截断过宽或过深的值，诊断使用纯文本。每个工作流有独立的 `w.expect`，可以共用外层的普通变量。
 
 运行用例时，软断言失败会立即出现在 `test.info().errors` 中。`info.error` 保留首个错误。支持 `cause`、抛出的普通值 `value` 和断言目标的 `errorContext`。目标仍可读取时，失败的定位器断言会尽量保留当时的无障碍快照。报告可能含页面文字，分享前请检查。
 
