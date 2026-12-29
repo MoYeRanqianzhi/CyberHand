@@ -425,7 +425,7 @@ fn packages(p: &Value) -> Result<Vec<Package>> {
     Ok(result)
 }
 
-pub(super) async fn browsers(home: &Path, p: &Value) -> Result<Value> {
+pub(crate) async fn browsers(home: &Path, p: &Value) -> Result<Value> {
     let list = p["list"] == true;
     let dry = p["dryRun"] == true;
     let local = p

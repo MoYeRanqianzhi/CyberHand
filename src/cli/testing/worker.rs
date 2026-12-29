@@ -52,6 +52,11 @@ impl Run<'_> {
                 .mcp
                 .as_ref()
                 .is_some_and(|server| server.cancel.is_cancelled())
+            || self
+                .options
+                .server
+                .as_ref()
+                .is_some_and(|server| server.cancel.is_cancelled())
             || self.options.max_failures != 0 && self.failures.get() >= self.options.max_failures
     }
     fn failure(&self) {
@@ -126,6 +131,8 @@ impl Worker<'_> {
             .and_then(|server| server.mode(&case.key))
         {
             info["_checkpoint"] = json!(mode);
+        } else if let Some(mode) = options.server.as_ref().and_then(|s| s.checkpoint) {
+            info["_editorPause"] = json!(mode);
         }
         self.current = Some(Active {
             start: Instant::now(),
@@ -501,20 +508,24 @@ impl Worker<'_> {
                             let case = &self.cases[self.rows.len()];
                             let start = Instant::now();
                             pausing.set(true);
-                            let server = run
-                                .options
-                                .mcp
-                                .as_ref()
-                                .context("test inspection is disabled")?;
-                            let result = Box::pin(server.pause(
-                                run.options,
-                                pool,
-                                owner,
-                                self.group,
-                                case,
-                                call.args,
-                            ))
-                            .await;
+                            let result = if let Some(server) = &run.options.server {
+                                server.pause(&call.args["errors"]).await
+                            } else {
+                                let server = run
+                                    .options
+                                    .mcp
+                                    .as_ref()
+                                    .context("test inspection is disabled")?;
+                                Box::pin(server.pause(
+                                    run.options,
+                                    pool,
+                                    owner,
+                                    self.group,
+                                    case,
+                                    call.args,
+                                ))
+                                .await
+                            };
                             // This pause is between the test body and its
                             // cleanup. Charge neither phase for inspection.
                             current.start += start.elapsed();

@@ -855,7 +855,8 @@ pub(super) async fn plan(
     } else {
         None
     };
-    if let Some(ids) = selected.as_ref().or(ui.as_deref()) {
+    let editor = options.server.as_ref().and_then(|s| s.selected.as_ref());
+    if let Some(ids) = selected.as_ref().or(ui.as_deref()).or(editor) {
         let mut found = BTreeSet::new();
         let mut roots = BTreeSet::new();
         for group in &plan {

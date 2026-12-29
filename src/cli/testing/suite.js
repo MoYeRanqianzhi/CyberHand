@@ -310,6 +310,10 @@ function __chSuite(api,browserDefaults) {
             info._elapsed()
             // Keep the test, all its fixtures and their lexical state
             // alive until the host finishes inspecting this exact page.
+            // IDE checkpoints also work for tests without a browser fixture.
+            if(info._editorPause==="end" || (info._editorPause==="error" && info.errors.length)){
+                signal({event:"checkpoint",errors:reportErrors(info.errors)})
+            }
             if(info._checkpoint && (info._checkpoint==="seed"?info.status==="passed":info.status==="failed")){
                 try{
                     const page=await scope.page()

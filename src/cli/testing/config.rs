@@ -36,6 +36,7 @@ pub(super) struct Options {
     pub debug: Option<(crate::browser::ipc::test::Mode, crate::browser::Controller)>,
     pub ui: Option<std::rc::Rc<super::ui::Session>>,
     pub mcp: Option<super::mcp::Run>,
+    pub server: Option<super::server::Run>,
     pub root: PathBuf,
     tsconfig: Option<PathBuf>,
     external: External,
@@ -730,6 +731,7 @@ impl Options {
             home,
             ui: None,
             mcp: None,
+            server: None,
             debug: args
                 .debug
                 .map(|mode| {

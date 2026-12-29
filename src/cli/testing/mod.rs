@@ -14,6 +14,7 @@ pub(super) mod merge;
 mod perfetto;
 mod report;
 mod reporter;
+pub(in crate::cli) mod server;
 mod source;
 pub(crate) use source::page_modules;
 mod tsconfig;
@@ -260,7 +261,7 @@ impl Args {
                 return Ok(());
             }
         }
-        if options.ui.is_some() || options.mcp.is_some() {
+        if options.ui.is_some() || options.mcp.is_some() || options.server.is_some() {
             let included = plan
                 .iter()
                 .map(|g| g.project)
@@ -279,6 +280,9 @@ impl Args {
             && self.test_list_invert.is_none()
         {
             bail!("no tests found")
+        }
+        if let Some(server) = &options.server {
+            server.begin(&options, &plan).await?;
         }
         reporters.begin(&options, &plan).await?;
         if self.list {

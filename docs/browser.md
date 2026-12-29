@@ -1715,6 +1715,16 @@ ch init-skills --loop agents
 
 `init-skills` 单独安装内置 CLI 指南，覆盖浏览器操作、脚本和测试。默认安装到 `.claude/skills`，`--loop agents` 安装到 `.agents/skills`，不会修改已定制的同名技能。
 
+## 编辑器测试服务
+
+在可信项目中执行 `ch test-server -c playwright.config.ts --port 0`。读取标准输出的 `Listening on ws://...` 整行地址，保持标准输入打开。每个实例只接受一个活动编辑器连接，使用独立的回环端口和随机路径。地址持有者可以运行项目代码，请勿分享。浏览器网页发起的连接会被拒绝。
+
+使用 Playwright 测试服务的 WebSocket 消息格式。先发送 `initialize`，再用 `listFiles` 列出文件或 `listTests` 收集用例。执行 `runGlobalSetup` 后可多次 `runTests`，最后调用 `runGlobalTeardown`。运行时会收到 `report` 事件。设置 `interceptStdio` 后还可接收 `stdio`。支持项目、位置、标题、标签和测试 ID 筛选。用 `pauseAtEnd` 或 `pauseOnError` 保持现场，收到 `testPaused` 后通过 `stopTests` 结束本轮。断开会释放本连接的全局钩子和服务，`closeOnDisconnect` 可同时退出进程。
+
+用 `findRelatedTestFiles` 查询依赖改动影响的测试，`watch` 订阅指定用例文件及导入，或在初始化时设置 `watchTestDirs`。服务内的 `clearCache` 重建依赖索引。独立命令 `ch clear-cache` 检查项目位置并返回持久缓存条目数。测试编译在内存中进行，退出即释放，不清理报告、快照或上次失败记录。
+
+`--preset`、`--test-env`、`--allow-web-server` 和 `--allow-git-info` 由启动者指定。安装浏览器、更新快照和打开编辑器分别需要 `--allow-install`、`--allow-updates` 和 `--editor 可执行文件绝对路径`。编辑器须接受 `--goto 文件:行:列`。只接受内置报告器，不执行客户端指定的序列化模块。
+
 ## 测试代理 MCP
 
 在可信项目里运行 `ch run-test-mcp-server -c playwright.config.ts --headless`。默认使用标准输入输出。用 `--preset NAME` 选择浏览器，`--test-env NAME` 显式传入环境变量。配置里的 `webServer` 启动命令需要服务器启动者授权 `--allow-web-server`。代理不能打开自定义报告器或更新已有快照基线。

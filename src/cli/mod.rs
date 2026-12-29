@@ -42,6 +42,13 @@ enum Cli {
     Run(run::Args),
     /// Run JavaScript or TypeScript tests with isolated browser fixtures.
     Test(Box<testing::Args>),
+    /// Serve project discovery and test execution to an editor over loopback.
+    TestServer(testing::server::Flags),
+    /// Clear transient test caches without touching reports or baselines.
+    ClearCache {
+        #[arg(short, long)]
+        config: Option<std::path::PathBuf>,
+    },
     /// Prepare repository roles and a seed test for an agent client.
     InitAgents(testing::init::Agents),
     /// Install the bundled CLI and test guide in this project.
@@ -361,6 +368,11 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
         }
         Cli::Run(args) => args.execute(home, out).await,
         Cli::Test(args) => args.execute(home, out).await,
+        Cli::TestServer(flags) => Box::pin(flags.execute(home)).await,
+        Cli::ClearCache { config } => {
+            *out = testing::server::clear_cache(config)?;
+            Ok(())
+        }
         Cli::InitAgents(args) => {
             *out = Box::pin(args.execute(home)).await?;
             Ok(())
@@ -593,7 +605,14 @@ pub fn run_cli() {
     // Foreground protocol servers own the interrupt while draining sessions.
     let protocol = matches!(
         entry.as_deref(),
-        Some("mcp" | "run-test-mcp-server" | "run-server" | "launch-server" | "run-driver")
+        Some(
+            "mcp"
+                | "run-test-mcp-server"
+                | "test-server"
+                | "run-server"
+                | "launch-server"
+                | "run-driver"
+        )
     );
     let parsed = if entry.as_deref() == Some("mcp") {
         Cli::try_parse_from(crate::browser::mcp::environment::arguments())

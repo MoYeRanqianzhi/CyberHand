@@ -835,7 +835,7 @@ pub(super) async fn finish(
         .collect::<Vec<_>>();
     // Exploratory seeds and independent conversations must not alter
     // the project owner's next --last-failed selection.
-    if options.mcp.is_none() {
+    if options.mcp.is_none() && options.server.is_none() {
         save_index(options, &failed, out["result"].as_str().unwrap())?;
     }
     if !revisions.is_null() {

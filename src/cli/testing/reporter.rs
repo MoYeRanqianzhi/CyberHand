@@ -214,7 +214,7 @@ impl Reporters {
         plan: Vec<Group>,
         start: Instant,
     ) -> Result<report::Results> {
-        if self.0.is_empty() && options.ui.is_none() {
+        if self.0.is_empty() && options.ui.is_none() && options.server.is_none() {
             return global::run(options, plan, start, None).await;
         }
         // A bounded queue decouples callbacks from individual worker
@@ -225,6 +225,9 @@ impl Reporters {
             while let Some(event) = rx.recv().await {
                 if let Some(ui) = &options.ui {
                     ui.event(&event)
+                }
+                if let Some(server) = &options.server {
+                    server.event(&options.root, &event).await?;
                 }
                 for session in &mut self.0 {
                     session.send(event.clone()).await?;
