@@ -262,6 +262,24 @@ async fn native_inspector_scopes_recording_and_cancelled_pauses() -> Result<()> 
     assert_eq!(host.page(Some(&tab))?.evaluate("n").await?, 0);
     host.execute(action).await?;
     wait("document.querySelector('#code').textContent.includes('getByTestId')").await?;
+    // A fresh tab is created in the same context. A real popup must
+    // instead bind the result of the opener's click, exactly once.
+    let second = host.new_page(None).await?;
+    let child = host.page(Some(&second))?;
+    child.evaluate("document.body.innerHTML='<button>Open</button>';document.querySelector('button').onclick=()=>window.open('about:blank');void 0").await?;
+    child.click(&Locator::css("button")).await?;
+    wait("document.querySelector('#code').textContent.includes('await page2Promise')").await?;
+    let source = ui
+        .evaluate("document.querySelector('#code').textContent")
+        .await?;
+    let source = source.as_str().unwrap();
+    assert!(
+        source.contains("const page1 = await page.context().newPage()")
+            && source.contains("page1.waitForEvent('popup')")
+    );
+    assert_eq!(source.matches(".newPage()").count(), 1);
+    host.close_page(&second).await?;
+    wait("document.querySelector('#code').textContent.includes('page1.close()')").await?;
     let close = async {
         wait("!document.querySelector('#resume').disabled").await?;
         ui.click(&Locator::css("#close")).await?;

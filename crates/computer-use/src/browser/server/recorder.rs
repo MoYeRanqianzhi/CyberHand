@@ -40,11 +40,18 @@ struct Listener {
     key: String,
     feed: Arc<Feed>,
     overflow: bool,
-    pages: HashMap<String, String>,
+    pages: HashMap<String, PageAlias>,
     next_page: usize,
     last: Option<Action>,
     next_signal: usize,
     language: Language,
+}
+
+// A locator picker can reserve a name without adding any source. Only
+// a page declaration or popup event makes that name usable for replay.
+struct PageAlias {
+    name: String,
+    declared: bool,
 }
 
 struct Action {
@@ -348,22 +355,116 @@ impl Listener {
             .or_insert_with(|| {
                 let n = self.next_page;
                 self.next_page += 1;
-                if n == 0 {
-                    "page".into()
-                } else {
-                    format!("page{n}")
+                PageAlias {
+                    name: if n == 0 {
+                        "page".into()
+                    } else {
+                        format!("page{n}")
+                    },
+                    declared: false,
                 }
             })
+            .name
             .clone()
     }
 
+    // Standalone programs create the first page. Every independent
+    // tab after it must share the original context. A popup already
+    // declared by its opener must never get a second newPage or goto.
+    fn prepare_page(&mut self, tab: &str, url: Option<&str>) {
+        if self.pages.get(tab).is_some_and(|page| page.declared) {
+            return;
+        }
+        let name = self.page(tab);
+        self.pages.get_mut(tab).unwrap().declared = true;
+        let mut lines = Vec::new();
+        if name != "page" {
+            lines.push(match self.language {
+                Language::JavaScript => format!("const {name} = await page.context().newPage();"),
+                Language::Python(wait) => format!(
+                    "{name} = {}page.context.new_page()",
+                    if wait { "await " } else { "" }
+                ),
+                Language::Java => format!("Page {name} = page.context().newPage();"),
+                Language::CSharp => format!("var {name} = await page.Context.NewPageAsync();"),
+            });
+        }
+        if let Some(url) = url {
+            lines.push(
+                self.language
+                    .statement(&name, "goto", &self.language.quote(url)),
+            );
+        }
+        if !lines.is_empty() {
+            self.last = None;
+            self.panel.as_ref().unwrap().view.send_modify(|view| {
+                for code in lines {
+                    view.record(&json!({"event":"actionAdded","code":code}));
+                }
+            });
+        }
+    }
+
+    fn panel_navigation(&mut self, tab: &str, url: &str) {
+        if self.panel.is_some()
+            && self.registration.is_some()
+            && self.feed.picker.is_none()
+            && let Some(address) = crate::browser::record::public_address(url)
+        {
+            self.prepare_page(tab, Some(&address));
+        }
+    }
+
+    fn page_closed(&mut self, tab: &str) {
+        let Some(page) = self.pages.remove(tab) else {
+            return;
+        };
+        if self.last.as_ref().is_some_and(|row| row.tab == tab) {
+            self.last = None
+        }
+        // Closing the final window ends a recording. Only explicit
+        // closes with other live pages are useful in the replay.
+        if let Some(panel) = &self.panel
+            && self.registration.is_some()
+            && self.feed.picker.is_none()
+            && page.declared
+            && self.pages.values().any(|p| p.declared)
+        {
+            self.last = None;
+            let code = self.language.statement(&page.name, "close", "");
+            panel
+                .view
+                .send_modify(|view| view.record(&json!({"event":"actionAdded","code":code})));
+        }
+    }
+
+    fn clear_panel(&mut self) {
+        self.last = None;
+        self.next_page = 0;
+        self.next_signal = 0;
+        self.pages.clear();
+        self.panel
+            .as_ref()
+            .unwrap()
+            .view
+            .send_modify(panel::View::clear);
+    }
+
     fn action(&mut self, observation: Observation) -> Option<Value> {
-        let Observation { tab, frames, input } = observation;
+        let Observation {
+            tab,
+            url,
+            frames,
+            input,
+        } = observation;
         if self.feed.picker.is_some() && input.action == "unavailable" {
             return Some(json!({"event":"unavailable"}));
         }
-        let page = self.page(&tab);
         let wire = selector(&input, &frames, &self.feed.attribute)?;
+        if self.panel.is_some() && self.feed.picker != Some("pick") {
+            self.prepare_page(&tab, url.as_deref());
+        }
+        let page = self.page(&tab);
         let lang = self.language;
         let (by, name) = &input.target;
         let target = lang.locator(&page, &frames, by, name);
@@ -557,6 +658,11 @@ impl Listener {
                 }
             }
             code = last.code();
+            if let Some(new_page) = popup
+                && !self.overflow
+            {
+                self.pages.get_mut(new_page).unwrap().declared = true;
+            }
         }
         json!({"event":"signalAdded","data":data,"code":code})
     }
@@ -874,14 +980,7 @@ impl Channel {
         }
         let result = match action {
             "clear" => {
-                let listener = self.recorder.active.get_mut(&name).unwrap();
-                listener.last = None;
-                listener
-                    .panel
-                    .as_ref()
-                    .unwrap()
-                    .view
-                    .send_modify(panel::View::clear);
+                self.recorder.active.get_mut(&name).unwrap().clear_panel();
                 Ok(())
             }
             mode if panel_mode(mode) => {
@@ -914,12 +1013,15 @@ impl Channel {
         }
     }
 
+    pub(super) fn recorder_navigation(&mut self, name: &str, tab: &str, url: &str) {
+        if let Some(listener) = self.recorder.active.get_mut(name) {
+            listener.panel_navigation(tab, url);
+        }
+    }
+
     pub(super) fn recorder_page_closed(&mut self, name: &str, tab: &str) {
         if let Some(listener) = self.recorder.active.get_mut(name) {
-            listener.pages.remove(tab);
-            if listener.last.as_ref().is_some_and(|row| row.tab == tab) {
-                listener.last = None;
-            }
+            listener.page_closed(tab);
         }
     }
 

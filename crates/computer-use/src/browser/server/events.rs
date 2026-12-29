@@ -185,6 +185,9 @@ impl Channel {
             })
             .or_else(|_| self.frame(scope))?
         };
+        if parent.is_none() {
+            self.recorder_navigation(&scope.context, &scope.tab, url);
+        }
         let mut nav = json!({"url":url,"name":name});
         if data.get("loaderId").is_some() || parent.is_some() {
             nav["newDocument"] = self.document_request(scope, data);

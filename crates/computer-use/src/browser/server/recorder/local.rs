@@ -243,42 +243,23 @@ impl Browser {
 }
 
 impl super::Listener {
-    // Consume signals in the same context as the recorder. A manual
-    // top-level navigation before the first action is useful for replay.
-    // Credentials, query strings, fragments and local paths stay private.
+    // Close notifications retire aliases even while picking or stopped.
     fn panel_events(&mut self, events: Vec<crate::browser::BrowserEvent>) {
-        if self.registration.is_none() || self.feed.picker.is_some() {
-            return;
-        }
         self.drain(|_, _| {});
         for item in events {
             let event = match item.event.as_str() {
                 "close" => {
-                    self.pages.remove(&item.tab);
+                    self.page_closed(&item.tab);
                     continue;
                 }
+                _ if self.registration.is_none() || self.feed.picker.is_some() => continue,
                 "popup" => self.signal(&item.tab, "popup", item.data["id"].as_str()),
                 "dialog" | "download" => self.signal(&item.tab, &item.event, None),
-                "framenavigated" if self.last.is_none() && item.data.get("parentId").is_none() => {
-                    let Some(url) = item.data["url"]
-                        .as_str()
-                        .and_then(|s| url::Url::parse(s).ok())
-                    else {
-                        continue;
-                    };
-                    if !matches!(url.scheme(), "http" | "https")
-                        || !url.username().is_empty()
-                        || url.password().is_some()
-                        || url.query().is_some()
-                        || url.fragment().is_some()
-                    {
-                        continue;
+                "framenavigated" if item.data.get("parentId").is_none() => {
+                    if let Some(url) = item.data["url"].as_str() {
+                        self.panel_navigation(&item.tab, url)
                     }
-                    let alias = self.page(&item.tab);
-                    let code =
-                        self.language
-                            .statement(&alias, "goto", &self.language.quote(url.as_str()));
-                    json!({"event":"actionAdded","code":code})
+                    continue;
                 }
                 _ => continue,
             };
@@ -351,10 +332,7 @@ impl Store {
                                 let _=call.resume.send(());
                             }
                         }
-                        "clear"=>{
-                            listener.last=None;
-                            panel.view.send_modify(panel::View::clear);
-                        }
+                        "clear"=>listener.clear_panel(),
                         mode if super::panel_mode(mode)=>{
                             if let Err(e)=Box::pin(self.change_mode(browser,run,"",action)).await{
                                 let listener=&self.active[""];

@@ -34,8 +34,25 @@ pub(super) struct Input {
 // A late subscriber cannot receive data queued for a previous binding.
 pub(super) struct Observation {
     pub tab: String,
+    // The first action can arrive before the inspector sees navigation
+    // or on a tab already open when recording started. Capture the page
+    // address at the action itself, never from a later active tab.
+    pub url: Option<String>,
     pub frames: Vec<usize>,
     pub input: Input,
+}
+
+// Source files can be shared. Never retain local paths, credentials,
+// query parameters or fragments in the panel's input queue.
+pub(super) fn public_address(url: &str) -> Option<String> {
+    if url.len() > 8192
+        || !(url.starts_with("http://") || url.starts_with("https://"))
+        || url.contains(['?', '#'])
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    (parsed.username().is_empty() && parsed.password().is_none()).then(|| parsed.into())
 }
 
 #[derive(Default)]
@@ -527,12 +544,18 @@ impl State {
                         return None;
                     }
                     Some(Observation {
+                        url: public_address(&page.info.url),
                         tab,
                         frames: frame_path(&frames, &frame)?,
                         input: serde_json::from_str(payload).ok()?,
                     })
                 })();
-                feed.push(row, payload.len());
+                let size = payload.len()
+                    + row
+                        .as_ref()
+                        .and_then(|r| r.url.as_ref())
+                        .map_or(0, String::len);
+                feed.push(row, size);
             } else if p["overflow"] == true {
                 recorder.truncated = true
             } else if let Some(payload) = p["payload"].as_str() {

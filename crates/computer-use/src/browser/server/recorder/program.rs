@@ -293,7 +293,7 @@ impl Program {
         let assertions = actions.iter().any(|a| a.starts_with("await expect("));
         match target {
             "cyberhand" => format!(
-                "const inputs = args ?? {{}};\nselectors.setTestIdAttribute({attr});\nconst instance = await {engine}.launch({{ ...{launch}, ...(inputs.preset ? {{ preset: inputs.preset }} : {{}}) }});\ntry {{\n  const page = await instance.newPage({context});\n{}  return await page.title();\n}} finally {{\n  await instance.close();\n}}\n",
+                "const inputs = args ?? {{}};\nselectors.setTestIdAttribute({attr});\nconst instance = await {engine}.launch({{ ...{launch}, ...(inputs.preset ? {{ preset: inputs.preset }} : {{}}) }});\ntry {{\n  const context = await instance.newContext({context});\n  const page = await context.newPage();\n{}  return page.isClosed() ? undefined : await page.title();\n}} finally {{\n  await instance.close();\n}}\n",
                 indent(actions, 2)
             ),
 
@@ -336,7 +336,7 @@ impl Program {
                     )
                 };
                 format!(
-                    "{imports}\n{inputs}\n\n{main}\n        pw.selectors.set_test_id_attribute({attr})\n        browser = {wait}pw.{engine}.launch({start})\n        page = {wait}browser.new_page({conf})\n{}        {wait}browser.close()\n\n{run}\n",
+                    "{imports}\n{inputs}\n\n{main}\n        pw.selectors.set_test_id_attribute({attr})\n        browser = {wait}pw.{engine}.launch({start})\n        context = {wait}browser.new_context({conf})\n        page = {wait}context.new_page()\n{}        {wait}browser.close()\n\n{run}\n",
                     indent(actions, 8)
                 )
             }
@@ -349,7 +349,7 @@ impl Program {
                     "@org.junit.jupiter.api.Test\n  void recordedFlow()"
                 };
                 format!(
-                    "import com.microsoft.playwright.*;\nimport com.microsoft.playwright.options.*;\nimport java.nio.file.Path;\nimport static com.microsoft.playwright.assertions.PlaywrightAssertions.assertThat;\n\nclass RecordedFlow {{\n  static class Inputs {{\n    String secret = System.getenv(\"TEST_SECRET\");\n    Path files = System.getenv(\"TEST_FILE\") == null ? null : Path.of(System.getenv(\"TEST_FILE\"));\n  }}\n  {start} {{\n    Inputs inputs = new Inputs();\n    try (Playwright pw = Playwright.create()) {{\n      pw.selectors().setTestIdAttribute({attr});\n      Browser browser = pw.{engine}().launch(new BrowserType.LaunchOptions(){settings});\n      Page page = browser.newPage(new Browser.NewPageOptions(){options});\n{}      browser.close();\n    }}\n  }}\n}}\n",
+                    "import com.microsoft.playwright.*;\nimport com.microsoft.playwright.options.*;\nimport java.nio.file.Path;\nimport static com.microsoft.playwright.assertions.PlaywrightAssertions.assertThat;\n\nclass RecordedFlow {{\n  static class Inputs {{\n    String secret = System.getenv(\"TEST_SECRET\");\n    Path files = System.getenv(\"TEST_FILE\") == null ? null : Path.of(System.getenv(\"TEST_FILE\"));\n  }}\n  {start} {{\n    Inputs inputs = new Inputs();\n    try (Playwright pw = Playwright.create()) {{\n      pw.selectors().setTestIdAttribute({attr});\n      Browser browser = pw.{engine}().launch(new BrowserType.LaunchOptions(){settings});\n      BrowserContext context = browser.newContext(new Browser.NewContextOptions(){options});\n      Page page = context.newPage();\n{}      browser.close();\n    }}\n  }}\n}}\n",
                     indent(actions, 6)
                 )
             }
@@ -375,7 +375,7 @@ impl Program {
                             _ => "Webkit",
                         };
                         return format!(
-                            "{imports}\nusing static Microsoft.Playwright.Assertions;\n\n{inputs}\nusing var pw = await Playwright.CreateAsync();\npw.Selectors.SetTestIdAttribute({attr});\nawait using var browser = await pw.{browser}.LaunchAsync({settings});\nvar page = await browser.NewPageAsync({options});\n{}",
+                            "{imports}\nusing static Microsoft.Playwright.Assertions;\n\n{inputs}\nusing var pw = await Playwright.CreateAsync();\npw.Selectors.SetTestIdAttribute({attr});\nawait using var browser = await pw.{browser}.LaunchAsync({settings});\nvar context = await browser.NewContextAsync({options});\nvar page = await context.NewPageAsync();\n{}",
                             indent(actions, 0)
                         );
                     }
@@ -386,7 +386,7 @@ impl Program {
                 )
             }
             _ => format!(
-                "const {{ {engine}, selectors }} = require('playwright');\n{matcher}{js_inputs}\n(async () => {{\n  selectors.setTestIdAttribute({attr});\n  const browser = await {engine}.launch({launch});\n  try {{\n    const page = await browser.newPage({context});\n{}  }} finally {{\n    await browser.close();\n  }}\n}})();\n",
+                "const {{ {engine}, selectors }} = require('playwright');\n{matcher}{js_inputs}\n(async () => {{\n  selectors.setTestIdAttribute({attr});\n  const browser = await {engine}.launch({launch});\n  try {{\n    const context = await browser.newContext({context});\n    const page = await context.newPage();\n{}  }} finally {{\n    await browser.close();\n  }}\n}})();\n",
                 indent(actions, 4),
                 matcher = if assertions {
                     "const { expect } = require('@playwright/test');\n"
