@@ -32,6 +32,9 @@ pub(super) struct Load {
     // keeps its own position, even if two entries have identical URLs.
     pub history_position: u64,
     pub opened: tokio::time::Instant,
+    // Once reached, a load milestone survives further traffic until a
+    // different document replaces this one in the same frame.
+    pub idle: bool,
     pub ready: bool,
     pub loaded: bool,
 }
@@ -42,6 +45,7 @@ impl Default for Load {
             generation: 0,
             history_position: 0,
             opened: tokio::time::Instant::now(),
+            idle: false,
             ready: false,
             loaded: false,
         }
@@ -64,6 +68,14 @@ impl Target {
             Some(self.load)
         } else {
             self.child_loads.get(id).copied()
+        }
+    }
+
+    pub fn load_mut(&mut self, id: &str) -> Option<&mut Load> {
+        if id == self.native {
+            Some(&mut self.load)
+        } else {
+            self.child_loads.get_mut(id)
         }
     }
 
@@ -497,6 +509,21 @@ impl State {
                 }
             }
             _ => {
+                if matches!(
+                    method,
+                    "Network.requestWillBeSent"
+                        | "Page.frameAttached"
+                        | "Page.frameDetached"
+                        | "Page.frameNavigated"
+                        | "Page.documentOpened"
+                ) {
+                    let frame = if method == "Page.frameAttached" {
+                        p["parentFrameId"].as_str()
+                    } else {
+                        p["frameId"].as_str().or_else(|| p["frame"]["id"].as_str())
+                    };
+                    self.retain_idle(session, frame);
+                }
                 let capture = self.hars.active() && method.starts_with("Network.");
                 let owner = if capture {
                     self.page_owner(session)

@@ -150,8 +150,16 @@ impl Settings {
     pub(super) fn command(&self, action: &str, p: &mut Value) {
         if p.get("timeout").is_none() {
             let limit = match action {
-                "open" | "goto" | "tab-new" | "reload" | "go-back" | "go-forward"
-                | "wait-for-url" | "set-content" => self.timeout_navigation.or(self.timeout_action),
+                "open"
+                | "goto"
+                | "tab-new"
+                | "reload"
+                | "go-back"
+                | "go-forward"
+                | "wait-for-url"
+                | "set-content"
+                | "wait-for-load-state"
+                | "wait-for-network-idle" => self.timeout_navigation.or(self.timeout_action),
                 "wait-for-timeout" | "resume-operation" | "abandon-operation" => None,
                 _ if action.starts_with("api-") => None,
                 _ => self.timeout_action,

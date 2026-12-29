@@ -93,6 +93,7 @@ Actions      click [--no-wait-after] [--scroll=auto|none]  dblclick  tap  check 
              press KEY [--target=SELECTOR] [--no-wait-after]  keydown KEY  keyup KEY  type TEXT  insert-text TEXT
              mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
 Scripting    eval EXPRESSION  eval FUNCTION TARGET  wait-for TEXT  wait-for-url URL
+             wait-for-load-state STATE  wait-for-network-idle [--idle-time=MS]
              run-code 'async page => await page.title()' or run-code --filename=task.js [--arg-file=inputs.json]
              --browser-root=DIR permits script file operations within this directory
              pause-next  pause-at FILE:LINE  clear-breakpoint  debug-status  resume  step-over
@@ -292,8 +293,9 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
             json!(raw.parse::<f64>()?)
         }
         "index" | "depth" | "limit" | "maxResults" | "timeout" | "width" | "height"
-        | "idleTimeout" | "delay" | "after" | "waitMs" | "quality" | "steps" | "ms"
-        | "clickCount" | "status" | "fps" | "duration" | "times" | "port" | "length" | "offset" => {
+        | "idleTimeout" | "idleTime" | "delay" | "after" | "waitMs" | "quality" | "steps"
+        | "ms" | "clickCount" | "status" | "fps" | "duration" | "times" | "port" | "length"
+        | "offset" => {
             json!(raw.parse::<u64>()?)
         }
         "params" | "stateJson" | "headers" | "modifiers" | "arg" | "fields" | "init"

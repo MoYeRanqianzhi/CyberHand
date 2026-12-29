@@ -60,6 +60,7 @@ impl Live {
                         | "wait-for-timeout"
                         | "wait-for-url"
                         | "wait-for-load-state"
+                        | "wait-for-network-idle"
                         | "check"
                         | "uncheck"
                         | "select"

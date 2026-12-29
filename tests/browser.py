@@ -1344,7 +1344,10 @@ def check_network_idle(cli):
             fetch("/idle-delay").then(()=>window.done=performance.now())
         })
         await request
-        await page.waitForLoadState("networkidle",{timeout:7000})
+        // The first idle milestone survives new traffic. An explicit
+        // fresh wait still follows the outstanding request to completion.
+        await page.waitForLoadState("networkidle",{timeout:350})
+        await page.waitForNetworkIdle({timeout:7000})
         const second=await elapsed()
         // document.open() can reuse the previous loader. Its readyState
         // may already say complete while this image still blocks load.

@@ -400,6 +400,18 @@ const TOOLS: &[Spec] = &[
         "time text textGone",
     ),
     (
+        "wait_for_load_state",
+        "Wait for the current document to reach commit, domcontentloaded, load or networkidle",
+        "",
+        "state frameId",
+    ),
+    (
+        "wait_for_network_idle",
+        "Wait for a fresh quiet interval after current requests finish. idleTime defaults to 500 ms",
+        "",
+        "idleTime frameId",
+    ),
+    (
         "evaluate",
         "Run a function inside the selected document",
         "function",
@@ -635,9 +647,9 @@ fn property(key: &str) -> Value {
             json!({"type":"string","description":"Browser name within this conversation."})
         }
         "tab" => json!({"type":"string","description":"Stable tab ID, independent of selection."}),
-        "timeout" | "steps" | "clickCount" | "delay" | "times" | "maxResults" | "status"
-        | "index" | "limit" | "after" | "waitMs" | "depth" | "width" | "height" | "duration"
-        | "fps" | "offset" | "length" | "quality" => {
+        "timeout" | "idleTime" | "steps" | "clickCount" | "delay" | "times" | "maxResults"
+        | "status" | "index" | "limit" | "after" | "waitMs" | "depth" | "width" | "height"
+        | "duration" | "fps" | "offset" | "length" | "quality" => {
             json!({"type":"integer","minimum":0})
         }
         "time" | "latency" | "download" | "upload" | "x" | "y" | "startX" | "startY" | "endX"
@@ -1761,6 +1773,8 @@ impl Gateway {
                 | "type"
                 | "handle_dialog"
                 | "wait_for"
+                | "wait_for_load_state"
+                | "wait_for_network_idle"
         );
         let mut row = self.command(owner, p).await?;
         if auto && row["dialog"].is_null() && row["tab"].is_string() {

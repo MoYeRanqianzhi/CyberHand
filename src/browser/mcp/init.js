@@ -9,7 +9,8 @@ async function __chInitialize(initialize) {
         "go-back":"goBack","go-forward":"goForward","set-content":"setContent",
         title:"title",content:"content",snapshot:"snapshot","aria-snapshot":"ariaSnapshot",
         "emulate-media":"emulateMedia",resize:"setViewportSize","wait-for-url":"waitForURL",
-        "wait-for-load-state":"waitForLoadState","wait-for-timeout":"waitForTimeout"
+        "wait-for-load-state":"waitForLoadState","wait-for-timeout":"waitForTimeout",
+        "wait-for-network-idle":"waitForNetworkIdle"
     }
     const original={}
     for(const action of Object.keys(methods))original[action]=target[methods[action]]

@@ -9,7 +9,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
     const checkSignal=__chCheckSignal
     // A pending navigation can depend on the next action in Promise.all.
     // Give the interpreter control while the browser waits for events.
-    const navigationActions=["goto","reload","go-back","go-forward","set-content","wait-for-url","wait-for-load-state"]
+    const navigationActions=["goto","reload","go-back","go-forward","set-content","wait-for-url","wait-for-load-state","wait-for-network-idle"]
     const list = value => Array.isArray(value) ? value : [value]
     // Only the paths branch requests access to host files. An empty
     // array clears the input and requires no workspace authorization.
@@ -783,7 +783,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     "tap","press","keydown","keyup","type","fill","select","set-content","dispatch-event","wait-for-timeout",
                     "mousemove","mousedown","mouseup","mousewheel","insert-text","check","uncheck","hover","focus","drag",
                     "add-script","add-style",
-                    "wait-for-load-state","wait-for-url","webmcp-call"].includes(action))p._dialogs=true
+                    "wait-for-load-state","wait-for-network-idle","wait-for-url","webmcp-call"].includes(action))p._dialogs=true
                 if(frame?.parentId)p.frameId=frame.id
                 if (state.tab) p.tab=state.tab
                 const opts=context(state.ctx)._options
@@ -1125,6 +1125,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 waitForURL:(url,opts={})=>typeof url==="function" || url instanceof RegExp || url instanceof URLPattern
                     ?waitNavigation(url,opts,true):act("wait-for-url",{...opts,url:pattern(url)}),
                 waitForLoadState:(state="load",opts)=>act("wait-for-load-state",{...opts,state}),
+                waitForNetworkIdle:opts=>act("wait-for-network-idle",opts),
                 requestGC:()=>act("request-gc"),dragAndDrop:(from,to,opts)=>loc(steps(from),"one").dragTo(to,opts),
                 recording:{start:()=>run("recording-start"),read:()=>run("recording-read"),
                     stop:opts=>run("recording-stop",opts)},
@@ -1325,7 +1326,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 const end=ms?Date.now()+ms:Infinity
                 const selectedFrame=()=>frame?page:page.mainFrame()
                 const matches=__chMatchURL(url,page._baseURL(),true)
-                const phase=opts.waitUntil??"load"
+                const phase=opts.waitUntil==="networkidle0"?"networkidle":opts.waitUntil??"load"
                 if(!["commit","load","domcontentloaded","networkidle"].includes(phase))
                     throw new TypeError("Unknown navigation wait state")
                 const key=await events.navigation({

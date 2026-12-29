@@ -43,6 +43,24 @@ pub(super) fn prepare_command(p: &mut Value) -> Result<()> {
         );
         *raw = json!(ms.ceil() as u64);
     }
+    // Legacy scripts can still name the original zero-request milestone.
+    if p["waitUntil"] == "networkidle0" {
+        p["waitUntil"] = json!("networkidle");
+    }
+    if p["action"] == "wait-for-load-state" && p["state"] == "networkidle0" {
+        p["state"] = json!("networkidle");
+    }
+    if p["action"] == "wait-for-network-idle" {
+        let ms = p
+            .get("idleTime")
+            .map_or(Some(500.), Value::as_f64)
+            .context("expected idleTime in milliseconds")?;
+        ensure!(
+            (0.0..=9_007_199_254_740_991.0).contains(&ms),
+            "expected a non-negative idleTime"
+        );
+        p["idleTime"] = json!(ms.ceil() as u64);
+    }
     if matches!(
         p["action"].as_str(),
         Some("click" | "dblclick" | "hover" | "tap" | "check" | "uncheck" | "drag" | "drop")
@@ -1059,6 +1077,12 @@ impl Page<'_> {
                         bail!("Target page, context or browser has been closed")
                     }
                 }
+            }
+            "wait-for-network-idle" => {
+                self.wait_for_network_idle(Duration::from_millis(
+                    p["idleTime"].as_u64().unwrap_or(500),
+                ))
+                .await?
             }
             "wait-for-load-state" => {
                 self.wait_ready(p["state"].as_str().unwrap_or("load"))

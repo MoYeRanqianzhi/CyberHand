@@ -602,6 +602,17 @@ impl PlaywrightBrowser {
                     let action = text(&p, "action")?;
                     if action == "url" {
                         json!(self.rpc.state(|s| s.frame(&frame))?.url)
+                    } else if action == "wait-for-network-idle" {
+                        let quiet = Duration::from_millis(p["idleTime"].as_u64().unwrap_or(500));
+                        let waiting = self.wait_quiet(&frame, quiet);
+                        if limit.is_zero() {
+                            waiting.await?;
+                        } else {
+                            timeout(limit, waiting)
+                                .await
+                                .context("waiting for network idle timed out")??;
+                        }
+                        Value::Null
                     } else if matches!(action, "wait-for-load-state" | "wait-for-url") {
                         self.wait_load(&frame, &p, limit).await?;
                         Value::Null

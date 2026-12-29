@@ -5,7 +5,29 @@ use super::{DEFAULT, PlaywrightBrowser, commands::fields, state::State};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
+use tokio::time::{Instant, sleep_until};
+
+// Retain live request identities independently of the bounded request
+// history. Clearing the log must not complete a pending network wait.
+#[derive(Default)]
+pub(super) struct Activity {
+    pending: HashSet<u64>,
+    changed: Option<Instant>,
+}
+
+impl Activity {
+    pub(super) fn finish(&mut self, id: u64) {
+        if self.pending.remove(&id) {
+            self.changed = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn navigate(&mut self, document: u64) {
+        self.pending.retain(|&id| id >= document);
+        self.changed = Some(Instant::now());
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Transfer {
@@ -232,6 +254,31 @@ impl State {
             return Ok(());
         };
         let (page, request) = (page.to_owned(), request.to_owned());
+        if let Some(req) = self.objects.get(&request)
+            && let Some(frame) = req.init["frame"]["guid"]
+                .as_str()
+                .and_then(|guid| self.objects.get(guid))
+            && frame.parent == page
+            && frame.kind == "Frame"
+        {
+            let skip = matches!(
+                req.init["resourceType"].as_str(),
+                Some("eventsource" | "websocket")
+            ) || req.init["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/favicon.ico") || url.starts_with("data:"));
+            if method == "request" && !skip {
+                self.activity
+                    .entry(frame.id.clone())
+                    .or_default()
+                    .pending
+                    .insert(req.order);
+            } else if matches!(method, "requestFinished" | "requestFailed")
+                && let Some(activity) = self.activity.get_mut(&frame.id)
+            {
+                activity.finish(req.order);
+            }
+        }
         let index = self.record(&page, &request, response)?;
         let Some(item) = self.transfers.get_mut(&index) else {
             return Ok(());
@@ -248,6 +295,48 @@ impl State {
 }
 
 impl PlaywrightBrowser {
+    // A peer's networkidle load state describes the initial document.
+    // A fresh wait uses the subscribed request events for the selected
+    // frame and descendants, including requests begun before this call.
+    pub(super) async fn wait_quiet(&self, frame: &str, quiet: Duration) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let deadline = self
+                .rpc
+                .wait(|s| {
+                    let f = s.object(frame, "Frame")?;
+                    let mut ids = HashSet::from([f.id.clone()]);
+                    for child in s.frames(&f.parent) {
+                        if child
+                            .parent_id
+                            .as_ref()
+                            .is_some_and(|parent| ids.contains(parent))
+                        {
+                            ids.insert(child.id);
+                        }
+                    }
+                    let mut last = start;
+                    for a in ids.iter().filter_map(|id| s.activity.get(id)) {
+                        if !a.pending.is_empty() {
+                            return Ok(None);
+                        }
+                        if let Some(changed) = a.changed {
+                            last = last.max(changed)
+                        }
+                    }
+                    Ok(Some(last + quiet))
+                })
+                .await?;
+            if deadline <= Instant::now() {
+                return Ok(());
+            }
+            tokio::select! {
+                _=sleep_until(deadline)=>{},
+                closed=self.rpc.wait(|s| {s.object(frame,"Frame")?; Ok(None::<()>)})=>return closed
+            }
+        }
+    }
+
     pub(super) async fn subscribe(&self, guid: &str) -> Result<()> {
         // Dialog subscriptions are installed only while a script can
         // answer them. Ordinary calls retain browser auto-dismissal.

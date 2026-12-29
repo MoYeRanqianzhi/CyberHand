@@ -1793,7 +1793,9 @@ try {
 
 `page.waitForLoadState()`、`frame.waitForLoadState()` 和 Rust 的 `Page::wait_for_load_state` 使用对应框架的加载事件。`setContent` 会重新开始计时，即使地址保持不变。片段跳转和 `history.pushState` 保留当前文档的加载状态。
 
-`page.goto(url, {waitUntil: "networkidle"})` 和 `page.waitForLoadState("networkidle")` 会等待页面及其子框架的请求结束并持续空闲 500 毫秒。持续请求的页面宜直接等待需要操作的元素。
+`page.goto(url, {waitUntil: "networkidle"})` 和 `page.waitForLoadState("networkidle")` 会等待页面及其子框架首次连续空闲 500 毫秒。达到后，同一文档发起的新请求不会清除这一加载状态。EventSource 长连接、WebSocket 和网站图标请求不阻塞等待。持续请求的页面宜直接等待需要操作的元素。
+
+点击或提交后需要再等一段空闲时间时，可用 CyberHand 的 `await page.waitForNetworkIdle({ idleTime: 300, timeout: 5000 })`。它会等待未完成的请求，并从本次调用或最近一次请求结束中较晚的时间开始计时。`idleTime` 默认 500 毫秒。只关注一个框架时可用 `frame.waitForNetworkIdle()`。对应的本地命令为 `ch browser wait-for-network-idle --idle-time=300`，Rust 方法为 `Page::wait_for_network_idle(Duration::from_millis(300))`。通过 Playwright 服务连接时，统计范围为连接后收到的请求事件。MCP 对应工具为 `browser_wait_for_load_state` 和 `browser_wait_for_network_idle`，都可以指定 `frameId`。
 
 `page.request` 和 `page.context().request` 共享所在上下文的 Cookie，包含 HttpOnly。用 `request.newContext()` 可以在没有浏览器时单独请求 API，也可传入 `storageState` 对象初始化独立副本。在工作流里使用 `w.request`。这些调用通过 Rust 发出，网页的 CORS 规则不会限制它们。只在可信脚本中使用，授权浏览器脚本也意味着允许访问本机能连接的 HTTP 和 HTTPS 服务。
 

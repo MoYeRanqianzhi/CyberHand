@@ -59,6 +59,7 @@ pub(super) struct State {
     pub console_args: HashMap<String, (Uuid, String)>,
     pub views: HashMap<String, super::snapshot::View>,
     pub transfers: std::collections::BTreeMap<u64, super::network::Transfer>,
+    pub activity: HashMap<String, super::network::Activity>,
     remote: HashMap<String, String>,
     pub sequence: u64,
     bytes: usize,
@@ -360,6 +361,7 @@ impl State {
                     self.engines.remove(&id);
                 }
                 if o.kind == "Frame" {
+                    self.activity.remove(&o.id);
                     self.tools.forget(&o.id);
                     self.expire_engines(&id);
                 }
@@ -382,6 +384,12 @@ impl State {
                     }
                 }
                 if o.kind == "Request" {
+                    if let Some(frame) =
+                        reference(&o.init, "frame").and_then(|id| self.objects.get(id))
+                        && let Some(activity) = self.activity.get_mut(&frame.id)
+                    {
+                        activity.finish(o.order);
+                    }
                     self.transfers.remove(&o.order);
                 }
                 self.remote.remove(&o.id);
@@ -621,12 +629,15 @@ impl State {
                 let page = source.parent.clone();
                 if p["newDocument"].is_object() {
                     self.expire_engines(guid);
+                    let navigation = self
+                        .target(&p["newDocument"], "request", "Request")
+                        .map_or(self.sequence + 1, |request| request.order);
+                    if let Some(activity) = self.activity.get_mut(&self.objects[guid].id) {
+                        activity.navigate(navigation);
+                    }
                     self.invalidate_views(&page);
                     if self.main(&page).ok() == Some(guid) {
-                        let start = self
-                            .target(&p["newDocument"], "request", "Request")
-                            .map_or(self.sequence + 1, |request| request.order);
-                        self.objects.get_mut(&page).unwrap().navigation = start;
+                        self.objects.get_mut(&page).unwrap().navigation = navigation;
                         self.expire_chooser(&page, None);
                         self.retire_document(&page);
                     } else {
