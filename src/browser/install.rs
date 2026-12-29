@@ -442,6 +442,129 @@ fn extract(file: File, root: &Path) -> Result<()> {
     Ok(())
 }
 
+// A version-shaped directory alone is never evidence of ownership. The
+// installer records each generation inside the staged tree before it is
+// published. The selector and receipt can only name the same direct child.
+const RECEIPT: &str = ".cyberhand-generation";
+
+fn generation(path: &Path) -> Result<String> {
+    let mut file = crate::agent::files::regular(path)?;
+    ensure!(
+        file.metadata()?.len() == 32,
+        "invalid browser generation record"
+    );
+    let mut bytes = [0; 32];
+    file.read_exact(&mut bytes)?;
+    ensure!(
+        bytes.iter().all(u8::is_ascii_hexdigit),
+        "invalid browser generation"
+    );
+    Ok(String::from_utf8(bytes.to_vec())?)
+}
+
+pub(super) fn uninstall(home: &Path, all: bool, dry: bool) -> Result<Value> {
+    let mut guards = Vec::new();
+    let mut removals = Vec::new();
+    let mut rows = Vec::new();
+    let mut unmanaged = Vec::new();
+    // Validate and reserve the complete selection before touching the
+    // first directory. The package lock lives outside retired trees, so
+    // Windows can move each one while launches are still excluded.
+    for package in packages(&Value::Null)? {
+        let relative = Path::new("browser/targets").join(package.name());
+        let dir = home.join(&relative);
+        if !dir.try_exists()? {
+            continue;
+        }
+        ensure!(
+            dir.symlink_metadata()?.is_dir()
+                && dir.canonicalize()? == home.canonicalize()?.join(&relative),
+            "unexpected browser package directory"
+        );
+        let lock = dir.join(Package::INSTALLATION_LOCK);
+        if !lock.try_exists()? {
+            unmanaged.push(dir);
+            continue;
+        }
+        let guard = crate::agent::files::regular(&lock)?;
+        guard
+            .try_lock()
+            .with_context(|| format!("{} is being installed or in use", package.name()))?;
+        guards.push(guard);
+        let selector = dir.join("current");
+        let selected = selector
+            .try_exists()?
+            .then(|| generation(&selector))
+            .transpose()?;
+        let mut versions = std::collections::BTreeSet::new();
+        if let Some(id) = &selected {
+            versions.insert(id.clone());
+        }
+        if all {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if let Some(id) = name
+                    .to_str()
+                    .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                    && entry.file_type()?.is_dir()
+                {
+                    versions.insert(id.to_owned());
+                }
+            }
+        }
+        for id in versions {
+            let path = dir.join(&id);
+            ensure!(
+                path.symlink_metadata()?.is_dir()
+                    && path.canonicalize()? == dir.canonicalize()?.join(&id),
+                "unexpected browser generation directory"
+            );
+            let receipt = path.join(RECEIPT);
+            if !receipt.try_exists()? {
+                unmanaged.push(path);
+                continue;
+            }
+            ensure!(
+                generation(&receipt)? == id,
+                "browser generation receipt does not match"
+            );
+            let active = selected.as_ref() == Some(&id);
+            rows.push(json!({"browser":package,"path":path,"current":active}));
+            removals.push((path, active.then(|| selector.clone())));
+        }
+    }
+    if !dry {
+        for (path, selector) in removals {
+            // Only the checked generation is moved. Neither the package
+            // directory nor an unrelated file in it is ever removed.
+            let retired = tempfile::Builder::new()
+                .prefix(".retired-")
+                .tempdir_in(path.parent().context("missing package directory")?)?;
+            let moved = retired.path().join("browser");
+            fs::rename(&path, &moved).context("could not retire browser")?;
+            if let Some(selector) = selector
+                && let Err(error) = fs::rename(selector, retired.path().join("current"))
+            {
+                // A selector held open by another program must not leave
+                // a stale active path pointing at a discarded browser.
+                if let Err(rollback) = fs::rename(&moved, &path) {
+                    let saved = retired.keep();
+                    bail!(
+                        "could not retire browser selector ({error}) or restore browser ({rollback}). Preserved {}",
+                        saved.display()
+                    );
+                }
+                return Err(error).context("could not retire browser selector");
+            }
+            retired
+                .close()
+                .context("could not finish removing the browser")?;
+        }
+    }
+    Ok(json!({"status":"ok","result":{"dryRun":dry,"packages":rows,"unmanaged":unmanaged}}))
+}
+
 // New generations have fresh paths. A --force install can update the
 // selector atomically without replacing files of a running browser.
 fn activate(home: &Path, package: Package, input: File) -> Result<PathBuf> {
@@ -455,6 +578,18 @@ fn activate(home: &Path, package: Package, input: File) -> Result<PathBuf> {
                 .join(package.name()),
         "unexpected browser package directory"
     );
+    // Publishing and running may overlap. Only retirement requires
+    // exclusive access, including across independent CLI processes.
+    let lease = dir.join(Package::INSTALLATION_LOCK);
+    match File::create_new(&lease) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    let guard = crate::agent::files::regular(&lease)?;
+    guard
+        .try_lock_shared()
+        .context("browser package is being uninstalled")?;
     let stage = tempfile::tempdir_in(&dir)?;
     extract(input, stage.path())?;
     let relative = package.relative_executable(false).unwrap();
@@ -471,6 +606,7 @@ fn activate(home: &Path, package: Package, input: File) -> Result<PathBuf> {
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
     }
     let version = uuid::Uuid::new_v4().simple().to_string();
+    File::create_new(stage.path().join(RECEIPT))?.write_all(version.as_bytes())?;
     let dest = dir.join(&version);
     let mut selector = tempfile::NamedTempFile::new_in(&dir)?;
     selector.write_all(version.as_bytes())?;

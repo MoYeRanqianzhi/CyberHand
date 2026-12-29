@@ -26,6 +26,15 @@ pub(crate) enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Remove the selected CyberHand-managed browser installations.
+    Uninstall {
+        /// Include retained generations from earlier installations.
+        #[arg(long)]
+        all: bool,
+        /// Check ownership and reservations, listing paths without changes.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Open an isolated interactive browser until its last page is closed.
     Open(Box<Interactive>),
     /// Open an interactive Chromium window.
@@ -516,6 +525,7 @@ impl Command {
     }
     pub(crate) async fn execute(self, home: &Path) -> Result<Value> {
         match self {
+            Self::Uninstall { all, dry_run } => super::install::uninstall(home, all, dry_run),
             Self::Install(options) => Box::pin(options.execute(home)).await,
             Self::InstallDeps { browsers, dry_run } => {
                 super::install::dependencies(browsers, dry_run)

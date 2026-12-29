@@ -56,6 +56,10 @@ pub enum BrowserPackage {
 }
 
 impl BrowserPackage {
+    /// Hold this file in the package directory exclusively before removing
+    /// managed builds. Launches share the lock until their processes exit.
+    pub const INSTALLATION_LOCK: &'static str = ".cyberhand-targets.lock";
+
     /// Stable name for package directories and the installation receipt.
     pub fn name(self) -> &'static str {
         match self {
@@ -469,7 +473,41 @@ pub(super) enum Endpoint {
 pub(super) struct Process {
     pub leader: Leader,
     _lock: File,
+    _package: Option<File>,
     pub(super) temporary: Option<TempDir>,
+}
+
+// Explicit executable paths can refer to older installed revisions too.
+// Hold the same package reservation for all of them. A cache or system
+// installation has no such file and never needs a writable directory.
+fn package_lease(executable: &Path) -> Result<Option<File>> {
+    for generation in executable.ancestors().skip(1).take(3) {
+        let Some(id) = generation.file_name().and_then(|v| v.to_str()) else {
+            continue;
+        };
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(package) = generation.parent().filter(|dir| {
+            dir.parent()
+                .is_some_and(|root| root.ends_with("browser/targets"))
+        }) else {
+            continue;
+        };
+        let lock = match File::open(package.join(BrowserPackage::INSTALLATION_LOCK)) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        lock.try_lock_shared()
+            .context("browser package is being uninstalled")?;
+        ensure!(
+            executable.is_file(),
+            "browser package was uninstalled during launch"
+        );
+        return Ok(Some(lock));
+    }
+    Ok(None)
 }
 
 // Reserve a profile before the first process starts. App runtimes and
@@ -554,6 +592,7 @@ impl Process {
             Self {
                 leader,
                 _lock: lock,
+                _package: None,
                 temporary,
             },
             stderr,
@@ -754,6 +793,7 @@ impl Launch {
             Some(exe) => exe.clone(),
             None => self.browser.executable_for(self.headed)?,
         };
+        let package = package_lease(&exe)?;
         let (temporary, lock) = reserve(self.profile.as_deref())?;
         let dir = self
             .profile
@@ -833,6 +873,7 @@ impl Launch {
                 Process {
                     leader,
                     _lock: lock,
+                    _package: package,
                     temporary,
                 },
                 Endpoint::Pipe(pipe),
@@ -920,6 +961,7 @@ impl Launch {
                 "--no-startup-window"
             }))?,
             _lock: lock,
+            _package: package,
             temporary,
         };
         let child = match &mut process.leader {
