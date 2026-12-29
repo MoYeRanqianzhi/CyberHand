@@ -59,6 +59,8 @@ pub(super) struct Options {
     pub global_timeout: u64,
     pub update_snapshots: SnapshotUpdate,
     pub source_method: super::inline::Method,
+    pub run_agents: super::perform::Mode,
+    pub agent_model: Option<String>,
     pub fail_flaky: bool,
     pub forbid_only: bool,
     pub quiet: bool,
@@ -481,7 +483,10 @@ impl Options {
                 .unwrap_or_default(),
         };
         config["updateSnapshots"] = json!(update_snapshots);
+        // A project cannot authorize rewriting its own generated code.
+        // Explicit CLI selection still permits the normal update modes.
         let source_method = match args.update_source_method {
+            None if args.run_agents != super::perform::Mode::None => super::inline::Method::Patch,
             Some(method) => method,
             None => config
                 .get("updateSourceMethod")
@@ -881,6 +886,8 @@ impl Options {
             global_timeout,
             update_snapshots,
             source_method,
+            run_agents: args.run_agents,
+            agent_model: args.agent_model.clone(),
             fail_flaky,
             forbid_only,
             quiet,

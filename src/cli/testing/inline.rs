@@ -1,4 +1,4 @@
-//! Inline accessibility baselines belong to a literal argument in a
+//! Inline accessibility baselines and generated callbacks belong to a
 //! collected module. Page text cannot select a file or a source range.
 //! Retain changes until all workers have retired, then emit one revision
 //! per source file, even when a case ran in several projects.
@@ -29,22 +29,70 @@ pub(super) enum Method {
     ThreeWay,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Literal {
+    perform: bool,
     call: Span,
     argument: Span,
     missing: bool,
 }
 
 impl Literal {
+    /// Locate only a static task literal followed by an optional inline
+    /// function. An identifier may be shared by many calls and must not
+    /// be replaced with generated code at any of those call sites.
+    pub(super) fn perform(source: &Source, literals: &[Self], request: &Value) -> Result<Self> {
+        let at = offset(&source.text, &request["_site"])
+            .context("missing page.perform source location")?;
+        let literal = literals
+            .iter()
+            .filter(|item| {
+                item.perform && (item.call.start as usize..item.call.end as usize).contains(&at)
+            })
+            .min_by_key(|item| item.call.size())
+            .context(
+                "generation requires page.perform with a literal task and optional inline callback",
+            )?;
+        Ok(*literal)
+    }
+
+    pub(super) fn missing(self) -> bool {
+        self.missing
+    }
+
     pub(super) fn from_node(node: AstKind<'_>) -> Option<Self> {
         let AstKind::CallExpression(call) = node else {
             return None;
         };
         let member = call.callee.get_member_expr()?;
-        if member.static_property_name()?.as_str()? != "toMatchAriaSnapshot" {
+        let method = member.static_property_name()?.as_str()?;
+        let argument = call.arguments.first()?;
+        if method == "perform" {
+            match argument {
+                Argument::StringLiteral(_) => (),
+                Argument::TemplateLiteral(t) if t.expressions.is_empty() => (),
+                _ => return None,
+            }
+            let after = argument.span().end;
+            let (span, missing) = match call.arguments.as_slice() {
+                [_] => (Span::new(after, after), true),
+                [
+                    _,
+                    callback @ (Argument::ArrowFunctionExpression(_)
+                    | Argument::FunctionExpression(_)),
+                ] => (callback.span(), false),
+                _ => return None,
+            };
+            return Some(Self {
+                call: call.callee.span(),
+                argument: span,
+                missing,
+                perform: true,
+            });
+        }
+        if method != "toMatchAriaSnapshot" {
             return None;
         }
-        let argument = call.arguments.first()?;
         let missing = match argument {
             Argument::StringLiteral(s) => s.value.as_str()?.trim().is_empty(),
             Argument::TemplateLiteral(t) if t.expressions.is_empty() => {
@@ -53,6 +101,7 @@ impl Literal {
             _ => return None,
         };
         Some(Self {
+            perform: false,
             call: call.callee.span(),
             argument: argument.span(),
             missing,
@@ -109,7 +158,9 @@ impl Revisions {
         })?;
         let literal = literals
             .iter()
-            .filter(|item| (item.call.start as usize..item.call.end as usize).contains(&at))
+            .filter(|item| {
+                !item.perform && (item.call.start as usize..item.call.end as usize).contains(&at)
+            })
             .min_by_key(|item| item.call.size())
             .with_context(|| {
                 format!(
@@ -133,7 +184,6 @@ impl Revisions {
             .context("expected accessibility snapshot")?;
         ensure!(text.len() <= SOURCE_BYTES, "inline snapshot too large");
         let start = literal.argument.start as usize;
-        let end = literal.argument.end as usize;
         let line = source.text[..start].rsplit('\n').next().unwrap();
         let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
         let newline = if source.text.contains("\r\n") {
@@ -159,6 +209,57 @@ impl Revisions {
         value.push_str(newline);
         value.push_str(indent);
         value.push('`');
+        self.insert(options, source, literal.argument, value)?;
+        Ok(
+            json!({"result":{"updated":!review,"review":review,"missing":literal.missing,
+            "created":literal.missing,"file":relative}}),
+        )
+    }
+
+    pub(super) fn perform(
+        &mut self,
+        options: &Options,
+        source: &Source,
+        site: Literal,
+        code: &[String],
+    ) -> Result<()> {
+        let before = &source.text[..site.argument.start as usize];
+        let line = before.rsplit('\n').next().unwrap();
+        let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+        let newline = if source.text.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let mut value = String::new();
+        if site.missing {
+            value.push_str(", ");
+        }
+        value.push_str("async page => {");
+        for action in code {
+            value.push_str(newline);
+            value.push_str(indent);
+            value.push_str("  await ");
+            value.push_str(action);
+            value.push(';');
+            ensure!(value.len() <= SOURCE_BYTES, "generated function too large");
+        }
+        value.push_str(newline);
+        value.push_str(indent);
+        value.push('}');
+        self.insert(options, source, site.argument, value)
+    }
+
+    fn insert(
+        &mut self,
+        options: &Options,
+        source: &Source,
+        span: Span,
+        value: String,
+    ) -> Result<()> {
+        let path = Path::new(&source.file);
+        let relative = path.strip_prefix(&options.root)?;
+        let (start, end) = (span.start as usize, span.end as usize);
         let size = self.bytes
             + value.len()
             + if self.files.contains_key(path) {
@@ -166,27 +267,31 @@ impl Revisions {
             } else {
                 source.text.len()
             };
-        ensure!(size <= 16 << 20, "too many inline snapshot changes");
+        ensure!(size <= 16 << 20, "too many test source changes");
         let file = self.files.entry(path.to_owned()).or_insert_with(|| File {
             original: source.text.clone(),
             replacements: BTreeMap::new(),
         });
-        if file.original != source.text
-            || file
+        // A callback replacement may enclose another edit. Never apply
+        // overlapping ranges, even if the two edits came from different
+        // workers or one inserts text without consuming the old bytes.
+        let same = file.replacements.get(&(start, end));
+        let conflict = match same {
+            Some(existing) => existing != &value,
+            None => file
                 .replacements
-                .get(&(start, end))
-                .is_some_and(|existing| existing != &value)
-        {
+                .iter()
+                .any(|(&(a, b), _)| a < end && start < b),
+        };
+        if file.original != source.text || conflict {
             self.conflict = true;
-            bail!("conflicting inline snapshots in {}", relative.display())
+            bail!("conflicting test source edits in {}", relative.display());
         }
-        if file.replacements.insert((start, end), value).is_none() {
+        if same.is_none() {
+            file.replacements.insert((start, end), value);
             self.bytes = size;
         }
-        Ok(
-            json!({"result":{"updated":!review,"review":review,"missing":literal.missing,
-            "created":literal.missing,"file":relative}}),
-        )
+        Ok(())
     }
 
     pub(super) fn publish(self, options: &Options, base: &Path) -> Result<Value> {

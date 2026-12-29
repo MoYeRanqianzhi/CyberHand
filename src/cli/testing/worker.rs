@@ -75,6 +75,7 @@ struct Active {
     review: bool,
     snapshots: Vec<Value>,
     inline_sites: Vec<Value>,
+    generation: super::perform::State,
     stdout: Vec<Value>,
     stderr: Vec<Value>,
     log_bytes: usize,
@@ -142,6 +143,7 @@ impl Worker<'_> {
             review: false,
             snapshots: vec![],
             inline_sites: vec![],
+            generation: Default::default(),
             stdout: vec![],
             stderr: vec![],
             log_bytes: 0,
@@ -260,6 +262,18 @@ impl Worker<'_> {
         }
         let current = self.current.as_mut().context("no running test")?;
         match event {
+            "performBegin" => {
+                return current
+                    .generation
+                    .begin(self.run.options, &self.group.code, p);
+            }
+            "performPlan" => return Box::pin(current.generation.plan(&p)).await,
+            "performEnd" => current.generation.finish(
+                self.run.options,
+                &self.group.code,
+                &mut self.run.revisions.borrow_mut(),
+                &p,
+            )?,
             "dependencies" => {
                 return Ok(json!(super::source::dependencies(
                     p["source"].as_str().context("missing callback")?

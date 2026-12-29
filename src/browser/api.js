@@ -1351,6 +1351,13 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 if(!key)return null
                 return traffic.navigation(await raw("request-metadata",{document:true,loaderId:key}))
             }
+            // Generation is available only inside a running test worker.
+            // A reviewed callback can also run in an ordinary script.
+            page.perform=async(task,callback)=>{
+                if(defaults.perform)return defaults.perform(page,task,callback)
+                if(typeof callback!=="function")throw new Error("page.perform requires a callback outside ch test")
+                return callback(page)
+            }
             page.waitForNavigation=(opts={})=>waitNavigation(opts.url,opts,false)
             page.requests=async()=>(await raw("requests",{all:true,static:true,limit:100,metadata:true})).map(row=>traffic(row).request)
             for (const action of ["click","dblclick","tap","hover","check","uncheck","focus","fill","press","type","getAttribute",

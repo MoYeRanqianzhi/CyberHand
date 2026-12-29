@@ -1923,6 +1923,26 @@ await page.reload()
 
 路由在当前脚本中有效，只接管页面和子框架中注册以后的新连接。Worker 连接支持观察。回调参数和结果受脚本的数据量限制。
 
+## 从任务生成页面操作
+
+CyberHand 在测试中提供 `page.perform(任务, 回放函数?)`。例如先写一个缺少回放函数的步骤，在该步骤之后用普通断言检查结果。
+
+```ts
+test('提交表单', async ({ page }) => {
+  await page.setContent('<button onclick="this.textContent=42">提交</button>')
+  await page.perform('点击提交按钮')
+  await expect(page.getByRole('button')).toHaveText('42')
+})
+```
+
+- 默认 `--run-agents=none` 只调用已有回放函数，缺少回调时报告错误，不需要配置模型。
+- `ch test --run-agents=missing` 只为缺少回调的位置生成操作。`--run-agents=all` 也会重新生成已有的内联函数。生成要求任务是字符串字面量，已有函数必须直接写在调用中。
+- 生成使用 `agent.model`，也可在命令行指定 `--agent-model 提供商/模型`。仅对可信测试启用。模型会收到任务、页面无障碍快照和先前生成的动作，其中可能包含页面文字和表单值。生成的动作会立即在测试浏览器上执行，建议使用隔离测试数据。
+
+Rust 校验每次回复，允许按角色、文本、标签、占位符和测试 ID 定位，执行点击、悬停、填表、按键、下拉选择及等待显示或隐藏。每个测试尝试最多请求模型 16 次，每个任务最多执行 32 个动作。超时和停止沿用测试运行器的设置。只有操作顺利结束才记录回调，模型返回的代码字符串不会执行。
+
+默认在 JSON 回执的 `sourceUpdates.patch` 提供补丁。审阅后用 `git apply <补丁路径>` 应用，再用 `ch test` 离线回放。生成时只有命令行显式传入 `--update-source-method=overwrite` 或 `3way` 才会改写源文件。回放函数接收当前页面，例如 `await page.perform('点击提交按钮', async page => { await page.getByRole('button', { name: '提交', exact: true }).click() })`，也可用于普通 `ch run` 脚本。
+
 ## 初始化测试代理
 
 在项目目录执行。初始化使用当前可执行文件中的模板，不会运行模型或改动全局客户端配置。

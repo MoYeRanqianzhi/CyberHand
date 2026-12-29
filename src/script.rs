@@ -406,6 +406,13 @@ impl Budget {
                     });
                 }
             }
+            if name == "testRunner" && args["event"] == "performBegin" {
+                // Capture the real call site before an observation suspends
+                // the JS frame. A script cannot select a source range.
+                let (line, column) = call.location().unwrap_or_default();
+                let (source, line, column) = Source::locate(&budget.sources, line, column);
+                args["_site"] = json!({"file":source.file,"line":line,"column":column});
+            }
             if name == "browser" {
                 // A callback is scoped to this interpreter, including
                 // across local IPC calls. Never accept its owner from JS.

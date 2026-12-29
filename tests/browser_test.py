@@ -1285,6 +1285,42 @@ test("isolated app and renderer", async()=>{
         return
     write("settings/browser.json", json.dumps({"presets": presets}))
 
+    # A local test peer proposes data. Generated callbacks operate through
+    # the normal page API and still work after the peer goes away.
+    class Generator(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.server.requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+            plan={"done":True,"steps":[{"by":"role","role":"button","name":"Go","action":"click"}]}
+            answer=json.dumps({"choices":[{"finish_reason":"stop","message":{"content":json.dumps(plan)}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+    write("generate/playwright.config.json",json.dumps({"use":{"preset":next(iter(presets))}}))
+    write("generate/generate.spec.ts","""import {test,expect} from '@playwright/test'
+test('perform',async({page})=>{
+    await page.setContent('<button onclick="this.textContent=42">Go</button>')
+    await page.perform("Push Go")
+    await expect(page.getByRole("button")).toHaveText("42")
+})""")
+    with ThreadingHTTPServer(("127.0.0.1",0),Generator) as generator:
+        generator.requests=[]
+        threading.Thread(target=generator.serve_forever,daemon=True).start()
+        write("settings/models.json",json.dumps({"providers":{"local":{
+            "base_url":f"http://127.0.0.1:{generator.server_port}/v1","models":[{"id":"main","input":["text"]}]}}}))
+        args=["--run-agents=missing","--agent-model=local/main"]
+        result=run("generate",*args,"--update-source-method=overwrite")
+        assert result["sourceUpdates"]["files"]==["generate.spec.ts"]
+        assert run("generate",*args)["expected"]==1 and len(generator.requests)==1
+        generator.shutdown()
+    assert run("generate")["expected"]==1
+    print("Generated callbacks and offline page.perform replay passed.")
+
     write("gallery/playwright.config.json", json.dumps({
         "workers":3,"use":{"baseURL":origin+"/gallery"},
         "projects":[{"name":name,"use":{"browserName":name,"preset":name}} for name in presets]}))

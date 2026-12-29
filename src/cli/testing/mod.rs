@@ -12,6 +12,7 @@ mod inline;
 pub(in crate::cli) mod mcp;
 pub(super) mod merge;
 mod perfetto;
+mod perform;
 mod report;
 mod reporter;
 pub(in crate::cli) mod server;
@@ -127,6 +128,12 @@ pub(super) struct Args {
     /// CLI controller permitted to inspect a paused test.
     #[arg(long, requires = "debug")]
     controller: Option<String>,
+    /// Generate page.perform callbacks with an explicitly enabled model.
+    #[arg(long, value_enum, default_value = "none")]
+    run_agents: perform::Mode,
+    /// Configured model profile for page.perform. Defaults to agent.model.
+    #[arg(long, requires = "run_agents")]
+    agent_model: Option<String>,
     /// Browser tracing mode.
     #[arg(long)]
     trace: Option<String>,

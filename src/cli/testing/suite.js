@@ -6,6 +6,33 @@ function __chSuite(api,browserDefaults) {
         try{return tools.testRunner(command)}
         catch(error){throw new Error(error.error??String(error))}
     }
+    // Ask for a source position synchronously, while the test call is
+    // still on the VM stack. Only reviewed functions run as JS. New
+    // actions use ordinary locators, including their waits and events.
+    browserDefaults.perform=async(page,task,callback)=>{
+        if(typeof task!=="string" || !task.trim())throw new TypeError("Expected a page.perform task")
+        if(callback!==undefined && typeof callback!=="function")throw new TypeError("Expected a replay function")
+        const id=signal({event:"performBegin",task,replay:callback!==undefined})
+        return step(task,async()=>{
+            if(id===null)return callback(page)
+            let success=false
+            try{
+                while(true){
+                    const snapshot=await page.ariaSnapshot()
+                    const plan=signal({event:"performPlan",id,snapshot:snapshot.slice(0,16000)})
+                    for(const op of plan.steps){
+                        let target=page[op.locator](...op.args)
+                        if(op.index!==null)target=target.nth(op.index)
+                        await target[op.method](...op.params)
+                    }
+                    if(plan.done)break
+                }
+                success=true
+            }finally{
+                signal({event:"performEnd",id,success})
+            }
+        })
+    }
     const list=value=>value===undefined?[]:Array.isArray(value)?value:[value]
     const annotation=(type,description)=>({type,description})
     function locks(value){
