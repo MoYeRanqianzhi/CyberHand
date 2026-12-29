@@ -71,6 +71,8 @@ pub(super) struct Channel {
     pub(super) traffic: network::Traffic,
     pub(super) socket_rules: HashMap<String, socket::Rule>,
     pub(super) cursor: u64,
+    pub(super) lifecycle_sequence: Option<u64>,
+    pub(super) idle_deadline: Option<tokio::time::Instant>,
     outgoing: Vec<Value>,
     closing: bool,
     device_child: bool,
@@ -168,6 +170,8 @@ impl Channel {
             traffic: network::Traffic::default(),
             socket_rules: HashMap::new(),
             cursor,
+            lifecycle_sequence: None,
+            idle_deadline: None,
             outgoing: Vec::new(),
             closing: false,
             device_child: access.device.is_some(),
@@ -347,6 +351,8 @@ impl Channel {
                 return Ok(());
             }
             let cursor = self.cursor;
+            let observed = self.lifecycle_sequence;
+            let idle = self.idle_deadline;
             let resumed = !self.debug.resumed.is_empty();
             tokio::select! {
                 event=async {
@@ -373,7 +379,8 @@ impl Channel {
                     if result.is_err(){return Ok(())}
                     self.revoke(&visible.borrow_and_update());
                 },
-                _=wire.wait(|s|(s.journal.advanced(cursor) || Self::attachment_changed(&self.deferred, s) || s.calls.waiting(self.run) || s.sessions.ready(self.run) ||
+                _=async {tokio::time::sleep_until(idle.unwrap()).await}, if idle.is_some()=>{},
+                _=wire.wait(|s|(observed!=Some(s.lifecycle_sequence) || s.journal.advanced(cursor) || Self::attachment_changed(&self.deferred, s) || s.calls.waiting(self.run) || s.sessions.ready(self.run) ||
                     s.targets.iter().any(|t|t.routes.waiting(self.run)||t.frame_waiting(self.run))).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
                 _=self.handlers.ready.notified()=>self.locator_events(),
                 _=self.recorder.ready.notified()=>self.record_actions(),
@@ -518,6 +525,9 @@ impl Channel {
             "__create__",
             json!({"type":kind,"guid":guid,"initializer":initializer}),
         );
+        if kind == "Frame" {
+            self.lifecycle_sequence = None;
+        }
         self.objects.insert(
             guid.clone(),
             Object {
@@ -779,7 +789,7 @@ impl Channel {
         let page = self.browser.page(Some(&tab.id))?;
         let frames = page.frames();
         let (loaded, ready, viewport) =
-            page.attached(|t| (t.loaded, t.ready, t.settings.viewport.clone()))?;
+            page.attached(|t| (t.load.loaded, t.load.ready, t.settings.viewport.clone()))?;
         let mut states = vec!["commit"];
         if ready {
             states.push("domcontentloaded")

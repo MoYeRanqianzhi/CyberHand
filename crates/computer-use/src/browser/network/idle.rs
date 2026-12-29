@@ -154,34 +154,34 @@ impl Activity {
     }
 }
 
-impl Page<'_> {
+impl State {
     // None means an active request. A timer only exists while somebody
     // is waiting, and every wake checks the document and all transfers
     // again before declaring the frame quiet.
-    fn idle_deadline(
+    pub(in super::super) fn idle_deadline(
         &self,
-        s: &State,
+        session: &str,
+        frame: Option<&str>,
         loader: Option<&str>,
-        initial: Instant,
     ) -> Result<Option<Instant>> {
-        let top = s
-            .find(&self.top)
+        let top = self
+            .find(session)
             .context("tab closed during network wait")?;
         if top.dialog.is_some() {
             return Ok(Some(Instant::now()));
         }
         let mut frames = HashSet::new();
-        if let Some(id) = &self.frame {
-            let tree = s.frames_for(&self.top);
+        if let Some(id) = frame {
+            let tree = self.frames_for(session);
             let wanted = tree
                 .iter()
-                .find(|f| f.id == *id)
+                .find(|f| f.id == id)
                 .context("frame detached during network wait")?;
             ensure!(
                 loader.is_none() || wanted.loader_id.as_deref() == loader,
                 "navigation was replaced"
             );
-            frames.insert(id.clone());
+            frames.insert(id.to_owned());
             for child in tree {
                 if child
                     .parent_id
@@ -199,8 +199,8 @@ impl Page<'_> {
         }
         let includes = |id: &str| frames.is_empty() || frames.contains(id);
         let mut last = None;
-        for target in s.targets.iter().filter(|t| s.under(t, &self.top)) {
-            let Some(session) = s.traffic.activity.sessions.get(&target.session) else {
+        for target in self.targets.iter().filter(|t| self.under(t, session)) {
+            let Some(session) = self.traffic.activity.sessions.get(&target.session) else {
                 continue;
             };
             ensure!(
@@ -219,16 +219,25 @@ impl Page<'_> {
                     .max(),
             );
         }
-        Ok(Some(last.unwrap_or(initial) + QUIET))
+        // document.write may reuse a loader and produce no network
+        // requests. Its first quiet period starts at document creation.
+        let (_, load) = self
+            .frame_load(session, frame)
+            .context("frame detached during network wait")?;
+        Ok(Some(last.unwrap_or(load.opened).max(load.opened) + QUIET))
     }
+}
 
+impl Page<'_> {
     pub(in super::super) async fn wait_network_idle(&self, loader: Option<&str>) -> Result<()> {
-        let initial = Instant::now();
         loop {
             let deadline = self
                 .browser
                 .wire
-                .wait(|s| self.idle_deadline(s, loader, initial).transpose())
+                .wait(|s| {
+                    s.idle_deadline(&self.top, self.frame.as_deref(), loader)
+                        .transpose()
+                })
                 .await??;
             if deadline <= Instant::now() {
                 return Ok(());

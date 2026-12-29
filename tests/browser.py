@@ -1346,6 +1346,14 @@ def check_network_idle(cli):
         await request
         await page.waitForLoadState("networkidle",{timeout:7000})
         const second=await elapsed()
+        // document.open() can reuse the previous loader. Its readyState
+        // may already say complete while this image still blocks load.
+        await page.setContent('<img src="/api-slow">',{waitUntil:"domcontentloaded"})
+        await page.waitForLoadState("load")
+        if(!await page.evaluate(()=>document.images[0].complete))throw Error("load returned before image")
+        await page.evaluate(()=>{history.pushState(1,"",location.href);history.pushState(2,"",location.href)})
+        await page.goBack({timeout:2500})
+        if(await page.evaluate(()=>history.state)!==1)throw Error("wrong history entry")
         await page.goto("/first")
         return [first,second]
     }""")["result"]

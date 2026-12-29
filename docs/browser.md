@@ -1775,6 +1775,8 @@ try {
 
 `httpCredentials` 可指定单个账号或有序数组。每项包含 `username` 和 `password`，建议明确指定 `origin`，包括协议、主机和非默认端口。认证时使用第一项匹配的账号。可用 `context.setHTTPCredentials(...)` 替换，传 `null` 取消配置。浏览器可能保留已经成功的认证，切换账号时请创建独立上下文。单独请求 API 时，未指定来源的凭据仅限最初请求的来源。跨来源重定向不会携带原有认证头。
 
+`page.waitForLoadState()`、`frame.waitForLoadState()` 和 Rust 的 `Page::wait_for_load_state` 使用对应框架的加载事件。`setContent` 会重新开始计时，即使地址保持不变。片段跳转和 `history.pushState` 保留当前文档的加载状态。
+
 `page.goto(url, {waitUntil: "networkidle"})` 和 `page.waitForLoadState("networkidle")` 会等待页面及其子框架的请求结束并持续空闲 500 毫秒。持续请求的页面宜直接等待需要操作的元素。
 
 `page.request` 和 `page.context().request` 共享所在上下文的 Cookie，包含 HttpOnly。用 `request.newContext()` 可以在没有浏览器时单独请求 API，也可传入 `storageState` 对象初始化独立副本。在工作流里使用 `w.request`。这些调用通过 Rust 发出，网页的 CORS 规则不会限制它们。只在可信脚本中使用，授权浏览器脚本也意味着允许访问本机能连接的 HTTP 和 HTTPS 服务。

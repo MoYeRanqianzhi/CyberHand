@@ -5,6 +5,7 @@ use super::channel::{Channel, Scope, reference};
 use crate::browser::BrowserEvent;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 impl Channel {
     pub(super) async fn events(&mut self) -> Result<()> {
@@ -40,8 +41,88 @@ impl Channel {
                 }
             }
         }
+        self.publish_load_states();
         Ok(())
     }
+
+    // Load milestones and the network quiet interval apply to each
+    // frame separately, including child renderers. Observe only frames
+    // this connection already owns. One timer covers all pending quiet
+    // intervals and is disarmed once those documents have gone idle.
+    fn publish_load_states(&mut self) {
+        let now = Instant::now();
+        let mut updates = vec![];
+        self.browser.wire.state(|s| {
+            if self.lifecycle_sequence == Some(s.lifecycle_sequence)
+                && self.idle_deadline.is_none_or(|d| d > now)
+            {
+                return;
+            }
+            self.lifecycle_sequence = Some(s.lifecycle_sequence);
+            self.idle_deadline = None;
+            for (guid, object) in &self.objects {
+                if object.kind != "Frame" {
+                    continue;
+                }
+                let scope = &object.scope;
+                let Some(t) = s.targets.iter().find(|t| t.info.id == scope.tab) else {
+                    continue;
+                };
+                let frame = scope.frame.as_deref();
+                let Some((_, load)) = s.frame_load(&t.session, frame) else {
+                    continue;
+                };
+                let changed = object.data["generation"]
+                    .as_u64()
+                    .is_some_and(|g| g != load.generation);
+                let idle = !changed
+                    && object.data["states"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == "networkidle"));
+                let mut quiet = false;
+                if !idle
+                    && t.dialog.is_none()
+                    && load.generation != 0
+                    && let Ok(Some(deadline)) = s.idle_deadline(&t.session, frame, None)
+                {
+                    if deadline <= now {
+                        quiet = true;
+                    } else {
+                        self.idle_deadline =
+                            Some(self.idle_deadline.map_or(deadline, |old| old.min(deadline)));
+                    }
+                }
+                updates.push((guid.clone(), load, changed, quiet));
+            }
+        });
+        for (frame, load, changed, quiet) in updates {
+            if changed {
+                self.clear_lifecycle(&frame);
+                self.lifecycle(&frame, "commit");
+            }
+            self.objects.get_mut(&frame).unwrap().data["generation"] = json!(load.generation);
+            if load.ready {
+                self.lifecycle(&frame, "domcontentloaded")
+            }
+            if load.loaded {
+                self.lifecycle(&frame, "load")
+            }
+            if quiet {
+                self.lifecycle(&frame, "networkidle")
+            }
+        }
+    }
+
+    fn clear_lifecycle(&mut self, frame: &str) {
+        let object = self.objects.get_mut(frame).unwrap();
+        let old = object.data["states"].take();
+        object.data["states"] = json!([]);
+        object.data["generation"] = Value::Null;
+        for state in old.as_array().into_iter().flatten() {
+            self.emit(frame, "loadstate", json!({"remove":state}))
+        }
+    }
+
     pub(super) fn publish_frame(
         &mut self,
         page: &str,
@@ -107,11 +188,8 @@ impl Channel {
         let mut nav = json!({"url":url,"name":name});
         if data.get("loaderId").is_some() || parent.is_some() {
             nav["newDocument"] = self.document_request(scope, data);
-            let old = self.objects.get_mut(&frame).unwrap().data["states"].take();
-            for state in old.as_array().into_iter().flatten() {
-                self.emit(&frame, "loadstate", json!({"remove":state}))
-            }
-            self.objects.get_mut(&frame).unwrap().data["states"] = json!([]);
+            self.clear_lifecycle(&frame);
+            self.lifecycle_sequence = None;
         }
         self.objects.get_mut(&frame).unwrap().data["url"] = json!(url);
         self.emit(&frame, "navigated", nav);
@@ -296,13 +374,6 @@ impl Channel {
                 {
                     self.emit(&page, "frameDetached", json!({"frame":reference(&frame)}));
                     self.dispose(&frame);
-                }
-            }
-            "load" | "domcontentloaded" => {
-                let frame = self.frame(&scope)?;
-                self.lifecycle(&frame, "domcontentloaded");
-                if event.event == "load" {
-                    self.lifecycle(&frame, "load")
                 }
             }
             "dialog" => {

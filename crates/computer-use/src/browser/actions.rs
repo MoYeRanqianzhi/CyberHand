@@ -844,11 +844,12 @@ impl Page<'_> {
                 return Ok(json!(self.content(include).await?));
             }
             "set-content" => {
-                self.set_content(text(p, "html")?, until).await?;
+                self.replace_content(text(p, "html")?, until).await?;
             }
             "go-back" | "go-forward" | "reload" => {
-                let previous = self.attached(|t| t.loader.clone())?;
-                let before = self.url().await?;
+                validate_load_state(until)?;
+                let (previous, before) =
+                    self.attached(|t| (t.loader.clone(), t.history_position))?;
                 if action == "reload" {
                     self.call("Page.reload", json!({"ignoreCache":p["ignoreCache"]==true}))
                         .await?;
@@ -876,14 +877,17 @@ impl Page<'_> {
                     )
                     .await?;
                 }
-                loop {
-                    if self.attached(|t| t.loader != previous || t.dialog.is_some())?
-                        || self.url().await.is_ok_and(|url| url != before)
-                    {
-                        break;
-                    }
-                    sleep(Duration::from_millis(25)).await;
-                }
+                // Two history entries can have identical URLs and
+                // different state. Only this tab's navigation event
+                // confirms which entry the browser actually selected.
+                self.browser
+                    .wire
+                    .wait(|s| match s.find(&self.session) {
+                        Some(t) if t.history_position == before && t.dialog.is_none() => None,
+                        Some(_) => Some(Ok(())),
+                        None => Some(Err(anyhow::anyhow!("page closed during navigation"))),
+                    })
+                    .await??;
                 self.wait_ready(until).await?;
                 if p["response"] == true && self.attached(|t| t.loader != previous)? {
                     return self.request_metadata(&json!({"document":true})).await;
@@ -1042,6 +1046,7 @@ impl Page<'_> {
                 // document commits. Match navigation events even while the
                 // old JavaScript world is disappearing, then wait for the
                 // requested load state of the matching document.
+                validate_load_state(until)?;
                 let pattern = super::route::url_pattern(&p["url"])?;
                 let matches = |s: &super::events::State| -> Result<bool> {
                     let top = s.find(&self.top).context("tab closed during URL wait")?;
@@ -1313,7 +1318,30 @@ impl Page<'_> {
     /// Replace the document in this frame. Check the requested load
     /// milestone before changing anything on the page.
     pub async fn set_content(&self, html: &str, until: &str) -> Result<()> {
+        timeout(Duration::from_secs(30), self.replace_content(html, until))
+            .await
+            .context("setting page content timed out")?
+    }
+
+    async fn replace_content(&self, html: &str, until: &str) -> Result<()> {
         validate_load_state(until)?;
+        let frame = self.frame_id().await?;
+        let wire = &self.browser.wire;
+        // Firefox and WebKit can reuse the loader without an explicit
+        // documentOpened event. Arm the new generation before writing
+        // since an inline document can also finish synchronously.
+        wire.state(|s| -> Result<()> {
+            let t = s
+                .targets
+                .iter_mut()
+                .find(|t| t.session == self.session && t.info.id == self.id)
+                .context("page closed before opening document")?;
+            s.sequence += 1;
+            s.lifecycle_sequence = s.sequence;
+            t.begin_document(&frame, s.sequence);
+            Ok(())
+        })?;
+        wire.wake();
         self.evaluate_on(
             None,
             "html => {document.open();document.write(html);document.close()}",
@@ -1323,26 +1351,34 @@ impl Page<'_> {
         self.wait_ready(until).await
     }
 
+    /// Wait for this frame's current document to reach a browser load
+    /// milestone. Same-document history entries retain earlier milestones.
+    pub async fn wait_for_load_state(&self, state: &str) -> Result<()> {
+        timeout(Duration::from_secs(30), self.wait_ready(state))
+            .await
+            .with_context(|| format!("waiting for {state} timed out"))?
+    }
+
     async fn wait_ready(&self, state: &str) -> Result<()> {
         validate_load_state(state)?;
         if state == "networkidle" {
             return self.wait_network_idle(None).await;
         }
-        loop {
-            if self.attached(|t| t.dialog.is_some())? {
-                return Ok(());
-            }
-            if state == "commit" {
-                return Ok(());
-            }
-            if let Ok(ready) = self.evaluate("document.readyState").await
-                && (state == "domcontentloaded" && ready != "loading"
-                    || state == "load" && ready == "complete")
-            {
-                return Ok(());
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
+        // readyState can say complete while an image is still loading
+        // after document.write(). Only the frame's lifecycle event
+        // establishes the requested milestone.
+        self.browser
+            .wire
+            .wait(|s| {
+                let Some(t) = s.find(&self.top) else {
+                    return Some(Err(anyhow::anyhow!("page closed during load wait")));
+                };
+                let Some((_, load)) = s.frame_load(&self.top, self.frame.as_deref()) else {
+                    return Some(Err(anyhow::anyhow!("frame detached during load wait")));
+                };
+                (t.dialog.is_some() || load.reached(state)).then_some(Ok(()))
+            })
+            .await?
     }
 
     /// Capture a JPEG preview or a lossless review image with its ARIA

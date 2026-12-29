@@ -271,6 +271,15 @@ impl State {
             };
             if !page.frames.contains_key(text(frame, "id")?) {
                 self.document(sid, "Page.frameNavigated", json!({"frame":frame}), false)?;
+                // WebKit has already dispatched the original document's
+                // load before the inspector subscribes. Seed the snapshot
+                // only. Normal and provisional commits carry live events.
+                self.document(
+                    sid,
+                    "Page.loadEventFired",
+                    json!({"frameId":frame["id"]}),
+                    false,
+                )?;
             }
             todo.extend(branch["childFrames"].as_array().into_iter().flatten());
         }

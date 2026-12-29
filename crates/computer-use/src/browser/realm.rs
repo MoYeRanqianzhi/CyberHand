@@ -186,6 +186,39 @@ impl State {
         false
     }
 
+    // Follow a frame across renderer swaps. The parent can still
+    // have a slot for a remote child, but its previous document no
+    // longer owns the load milestones in that slot.
+    pub(super) fn frame_load(
+        &self,
+        top: &str,
+        frame: Option<&str>,
+    ) -> Option<(Option<&str>, super::events::Load)> {
+        let root = self.find(top)?;
+        let Some(id) = frame.filter(|id| *id != root.native) else {
+            return Some((root.loader.as_deref(), root.load));
+        };
+        let owner = self.targets.iter().filter(|t| self.under(t, top));
+        if let Some(child) = owner
+            .clone()
+            .find(|t| t.info.kind == "iframe" && t.native == id)
+        {
+            return Some((child.loader.as_deref(), child.load));
+        }
+        owner
+            .filter(|t| matches!(t.info.kind.as_str(), "page" | "iframe"))
+            .find_map(|t| {
+                let frame = t.frames.iter().find(|f| f.id == id)?;
+                Some((
+                    frame.loader_id.as_deref(),
+                    t.load_state(id).unwrap_or(super::events::Load {
+                        opened: t.load.opened,
+                        ..Default::default()
+                    }),
+                ))
+            })
+    }
+
     pub(super) fn frames_for(&self, top: &str) -> Vec<Frame> {
         let Some(root) = self.find(top) else {
             return Vec::new();

@@ -653,7 +653,7 @@ impl Browser {
             .filter(|t| t.title.is_empty() || t.title == t.url)
             .filter_map(|t| self.page(Some(&t.id)).ok())
             .filter(|p| {
-                p.attached(|t| t.dialog.is_none() && t.ready)
+                p.attached(|t| t.dialog.is_none() && t.load.ready)
                     .unwrap_or(false)
             })
             .map(|page| async move {
@@ -876,7 +876,7 @@ impl Browser {
                 // Hidden storage pages never announce themselves to
                 // listeners. Their main world is sufficient for setup.
                 let initialized = s.engine != Engine::Firefox || t.storage_document
-                    || t.announced && (t.info.url != "about:blank" || t.loaded);
+                    || t.announced && (t.info.url != "about:blank" || t.load.loaded);
                 (t.initializing == 0 && initialized
                     && (!s.engine.inspector() || t.worlds.contains_key(&t.native)))
                     .then_some(Ok(()))
@@ -1227,30 +1227,12 @@ impl Page<'_> {
                         )));
                     }
                     let frame = result["frameId"].as_str().unwrap_or(&t.native);
-                    let reached = match until {
-                        "commit" | "networkidle" => s
-                            .frames_for(&self.top)
-                            .iter()
-                            .any(|f| f.id == frame && f.loader_id.as_deref() == Some(loader)),
-                        "domcontentloaded" => t.loader.as_deref() == Some(loader) && t.ready,
-                        _ => t.loader.as_deref() == Some(loader) && t.loaded,
-                    };
-                    let replayed = s.history.iter().rev().any(|(_, e)| {
-                        e["method"] == "Page.lifecycleEvent"
-                            && e["params"]["frameId"] == frame
-                            && e["params"]["loaderId"] == loader
-                            && e["sessionId"]
-                                .as_str()
-                                .and_then(|sid| s.find(sid))
-                                .is_some_and(|child| s.under(child, &self.top))
-                            && e["params"]["name"]
-                                == match until {
-                                    "load" => "load",
-                                    "domcontentloaded" => "DOMContentLoaded",
-                                    _ => "commit",
-                                }
-                    });
-                    (t.dialog.is_some() || replayed || reached).then_some(Ok(()))
+                    let reached =
+                        s.frame_load(&self.top, Some(frame))
+                            .is_some_and(|(active, state)| {
+                                active == Some(loader) && state.reached(until)
+                            });
+                    (t.dialog.is_some() || reached).then_some(Ok(()))
                 })
                 .await??;
             if redirects > 0 {

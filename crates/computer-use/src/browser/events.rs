@@ -22,6 +22,60 @@ pub struct Tab {
 
 pub(super) type Effect = (String, &'static str, Value);
 
+// document.open() can replace a document without changing its loader.
+// A generation separates those lifecycle events from the preceding
+// document and lets a protocol connection retire old load states.
+#[derive(Clone, Copy)]
+pub(super) struct Load {
+    pub generation: u64,
+    pub opened: tokio::time::Instant,
+    pub ready: bool,
+    pub loaded: bool,
+}
+
+impl Default for Load {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            opened: tokio::time::Instant::now(),
+            ready: false,
+            loaded: false,
+        }
+    }
+}
+
+impl Load {
+    pub fn reached(&self, phase: &str) -> bool {
+        match phase {
+            "domcontentloaded" => self.ready,
+            "load" => self.loaded,
+            _ => true,
+        }
+    }
+}
+
+impl Target {
+    pub fn load_state(&self, id: &str) -> Option<Load> {
+        if id == self.native {
+            Some(self.load)
+        } else {
+            self.child_loads.get(id).copied()
+        }
+    }
+
+    pub fn begin_document(&mut self, id: &str, generation: u64) {
+        let state = Load {
+            generation,
+            ..Load::default()
+        };
+        if id == self.native {
+            self.load = state;
+        } else {
+            self.child_loads.insert(id.to_owned(), state);
+        }
+    }
+}
+
 pub(super) struct Target {
     pub info: Tab,
     pub frames: Vec<super::Frame>,
@@ -32,11 +86,12 @@ pub(super) struct Target {
     pub dialog_owner: Option<Uuid>,
     pub chooser: Option<Value>,
     pub loader: Option<String>,
-    pub loaded: bool,
+    pub load: Load,
+    child_loads: HashMap<String, Load>,
+    pub history_position: u64,
     // Browser attachment may precede the popup's first real document.
     // Page and popup listeners share one delivery point per target.
     pub announced: bool,
-    pub ready: bool,
     pub worlds: HashMap<String, i64>,
     // Inspector engines bootstrap their utility world independently
     // from the page world. Either one may be announced first.
@@ -96,6 +151,7 @@ pub(super) struct State {
     pub clock_busy: std::collections::HashSet<(String, Option<String>)>,
     pub calls: super::binding::Calls,
     pub sequence: u64,
+    pub lifecycle_sequence: u64,
     pub traffic: super::network::Traffic,
     pub traces: HashMap<String, super::trace::Trace>,
     pub pickers: HashMap<String, super::picker::Picker>,
@@ -261,8 +317,12 @@ impl State {
                     chooser: None,
                     loader: None,
                     announced: false,
-                    loaded: false,
-                    ready: false,
+                    load: Load {
+                        generation: self.sequence,
+                        ..Load::default()
+                    },
+                    child_loads: HashMap::new(),
+                    history_position: 0,
                     worlds: HashMap::new(),
                     record_worlds: Default::default(),
                     utility_worlds: Default::default(),
@@ -473,6 +533,47 @@ impl State {
                 let removed = t.frame_event(method, p);
                 for id in &removed {
                     t.webmcp.forget(&json!(id));
+                    t.child_loads.remove(id);
+                }
+                // The load state belongs to the frame's own document.
+                // A same-document history entry retains it. Nested and
+                // out-of-process frames report independent load events.
+                match method {
+                    "Page.frameNavigated" | "Page.documentOpened" => {
+                        if let Some(id) = p["frame"]["id"].as_str() {
+                            t.begin_document(id, self.sequence);
+                            self.lifecycle_sequence = self.sequence;
+                        }
+                    }
+                    "Page.frameAttached" => {
+                        if let Some(id) = p["frameId"].as_str().filter(|id| *id != t.native) {
+                            t.child_loads.entry(id.into()).or_insert_with(|| Load {
+                                generation: self.sequence,
+                                ..Load::default()
+                            });
+                        }
+                        self.lifecycle_sequence = self.sequence;
+                    }
+                    "Network.loadingFinished"
+                    | "Network.loadingFailed"
+                    | "Page.javascriptDialogClosed" => {
+                        self.lifecycle_sequence = self.sequence;
+                    }
+                    "Page.frameDetached" => {
+                        if let Some(id) = p["frameId"].as_str() {
+                            t.child_loads.remove(id);
+                        }
+                        self.lifecycle_sequence = self.sequence;
+                    }
+                    "Page.lifecycleEvent"
+                        if matches!(
+                            p["name"].as_str(),
+                            Some("load" | "DOMContentLoaded" | "commit")
+                        ) =>
+                    {
+                        self.lifecycle_sequence = self.sequence;
+                    }
+                    _ => {}
                 }
                 if method == "Page.frameNavigated" {
                     t.webmcp.forget(&p["frame"]["id"]);
@@ -554,6 +655,7 @@ impl State {
                         return effects;
                     }
                     "Page.navigatedWithinDocument" if p["frameId"] == t.native => {
+                        t.history_position = self.sequence;
                         t.info.url = field(p, "url")
                     }
                     "Page.javascriptDialogOpening" => {
@@ -612,8 +714,7 @@ impl State {
                                 ));
                             }
                         }
-                        t.ready = false;
-                        t.loaded = false;
+                        t.history_position = self.sequence;
                         t.chooser = None;
                     }
                     // For a fast first navigation Page.enable can race
@@ -627,39 +728,65 @@ impl State {
                         t.loader = p["loaderId"].as_str().map(str::to_owned);
                         new_page_document = t.info.kind == "page";
                         t.cache = Default::default();
-                        t.ready = false;
-                        t.loaded = false;
+                        t.load = Load {
+                            generation: self.sequence,
+                            ..Load::default()
+                        };
+                        t.history_position = self.sequence;
                         t.chooser = None;
                     }
-                    "Page.lifecycleEvent" if t.loader.as_deref() == p["loaderId"].as_str() => {
-                        // WebKit can report the load and DOM notifications
-                        // out of order for an already parsed document. Load
-                        // implies DOM readiness. Publish each transition
-                        // once, using the flags scoped to this loader.
-                        if self.engine.inspector()
-                            && t.announced
-                            && !t.storage_document
-                            && p["frameId"] == t.native
-                        {
-                            if !t.ready
-                                && matches!(p["name"].as_str(), Some("DOMContentLoaded" | "load"))
-                            {
-                                self.journal.push(&t.info, "domcontentloaded", Value::Null)
-                            }
-                            if !t.loaded && p["name"] == "load" {
-                                self.journal.push(&t.info, "load", Value::Null)
+                    // A newly attached Chromium tab can replay subframe
+                    // milestones before the full frame tree is available.
+                    // Only a commit can introduce such a document.
+                    "Page.lifecycleEvent" if p["name"] == "commit" => {
+                        if let Some(id) = p["frameId"].as_str().filter(|id| *id != t.native) {
+                            let frame = t.frame_info(id);
+                            if frame.loader_id.as_deref() != p["loaderId"].as_str() {
+                                frame.loader_id = p["loaderId"].as_str().map(String::from);
+                                t.begin_document(id, self.sequence);
                             }
                         }
-                        self.hars.lifecycle(t, &p["name"]);
-                        match p["name"].as_str() {
-                            Some("DOMContentLoaded") => t.ready = true,
-                            Some("load") => {
-                                t.ready = true;
-                                t.loaded = true;
+                    }
+                    "Page.lifecycleEvent" => {
+                        let Some(frame) = p["frameId"].as_str() else {
+                            return effects;
+                        };
+                        let Some(phase @ ("DOMContentLoaded" | "load")) = p["name"].as_str() else {
+                            return effects;
+                        };
+                        let load = if frame == t.native {
+                            if t.loader.as_deref() != p["loaderId"].as_str() {
+                                return effects;
                             }
-                            Some("networkIdle") => {}
-                            _ => return effects,
-                        }
+                            // WebKit can report the load and DOM notifications
+                            // out of order for an already parsed document. Load
+                            // implies DOM readiness. Publish each transition
+                            // once, using the flags scoped to this document.
+                            if self.engine.inspector() && t.announced && !t.storage_document {
+                                if !t.load.ready {
+                                    self.journal.push(&t.info, "domcontentloaded", Value::Null)
+                                }
+                                if !t.load.loaded && phase == "load" {
+                                    self.journal.push(&t.info, "load", Value::Null)
+                                }
+                            }
+                            self.hars.lifecycle(t, &p["name"]);
+                            &mut t.load
+                        } else {
+                            // A late event for a detached iframe cannot
+                            // recreate it or satisfy its replacement.
+                            if !t.frames.iter().any(|f| {
+                                f.id == frame && f.loader_id.as_deref() == p["loaderId"].as_str()
+                            }) {
+                                return effects;
+                            }
+                            t.child_loads.entry(frame.into()).or_insert(Load {
+                                generation: self.sequence,
+                                ..Load::default()
+                            })
+                        };
+                        load.ready = true;
+                        load.loaded |= phase == "load";
                     }
                     "Runtime.executionContextCreated" => {
                         let c = &p["context"];

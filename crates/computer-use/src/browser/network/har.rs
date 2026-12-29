@@ -834,7 +834,7 @@ impl Browser {
                         && t.info.kind == "page"
                         && !t.storage_document
                         && t.dialog.is_none()
-                        && t.ready
+                        && t.load.ready
                 })
                 .map(|t| t.info.id.clone())
                 .collect::<Vec<_>>()
