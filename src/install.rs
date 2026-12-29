@@ -86,10 +86,13 @@ fn install_skills(root: &Path, component: Component) -> Result<Vec<PathBuf>> {
         "LICENSE",
         "agents/openai.yaml",
         "references/agent.md",
+        "references/browser.md",
         "references/configuration.md",
         "references/desktop.md",
         "references/exec.md",
         "references/resident.md",
+        "references/run.md",
+        "references/testing.md",
     );
     let selected = match component {
         Component::Cli => &[cli][..],
@@ -148,7 +151,9 @@ mod tests {
             install_skills(&root, Component::Cli)?,
             std::slice::from_ref(&cli)
         );
-        assert!(cli.join("references/desktop.md").is_file());
+        for guide in ["desktop", "browser", "run", "testing"] {
+            assert!(cli.join(format!("references/{guide}.md")).is_file());
+        }
         let guide = cli.join("SKILL.md");
         assert_eq!(install_skills(&root, Component::Both)?, [cli, harness]);
         fs::write(&guide, "local edits")?;
