@@ -212,7 +212,38 @@ fn reporter_environment(reporter: &mut Reporter, root: &Path) -> Result<()> {
     if name != "blob" {
         boolean("ONLY_FAILURES", "onlyFailures")?;
     }
-    if name == "junit" {
+    if name == "html" {
+        boolean("NO_SNIPPETS", "noSnippets")?;
+        boolean("NO_COPY_PROMPT", "noCopyPrompt")?;
+        boolean("DO_NOT_INLINE_ASSETS", "doNotInlineAssets")?;
+        boolean("MERGE_FILES", "mergeFiles")?;
+        for (suffix, key) in [
+            ("TITLE", "title"),
+            ("ATTACHMENTS_BASE_URL", "attachmentsBaseURL"),
+            ("OPEN", "open"),
+            ("HOST", "host"),
+        ] {
+            if let Some(value) = read(suffix) {
+                settings[key] = json!(value);
+            }
+        }
+        if let Some(port) = read("PORT") {
+            settings["port"] = json!(port.parse::<u16>().context("invalid HTML report port")?);
+        }
+        if let Some(port) = settings.get("port") {
+            ensure!(
+                port.as_u64().is_some_and(|n| n <= u16::MAX as u64),
+                "invalid HTML report port"
+            );
+        }
+        if let Some(mode) = settings.get("open") {
+            ensure!(
+                matches!(mode.as_str(), Some("always" | "on-failure" | "never")),
+                "expected HTML open mode always, on-failure or never"
+            );
+        }
+        super::report::html::base_url(settings)?;
+    } else if name == "junit" {
         boolean("INCLUDE_RETRIES", "includeRetries")?;
         boolean("STRIP_ANSI", "stripANSIControlSequences")?;
         boolean("OMIT_TAGS", "omitTags")?;

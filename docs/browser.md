@@ -909,7 +909,11 @@ JSON、HTML、JUnit 的 `onlyFailures: true` 仅保留失败、重试后通过�
 
 JUnit 用 `includeRetries: true` 分开记录各次执行的耗时、输出和相对报告目录的附件路径，`onlyFailures` 会自动开启它。报告用 `flakyFailure`、`flakyError` 表示最终通过前的失败，用 `rerunFailure`、`rerunError` 表示最终失败时的后续尝试。用例注解写入 `properties`。可用 `addFileAttribute` 和 `fileRoot` 加入相对文件名，用 `stripANSIControlSequences` 清理日志颜色，用 `omitTags` 省略失败详情里的附加标签。
 
-运行 `ch show-report` 打开当前工作区和控制者最近生成的 HTML 报告。也可以提供 HTML 文件、目录或根目录包含 `index.html` 的 ZIP。默认使用独立的临时浏览器和回环端口 9323。可用 `--browser firefox`、`--executable PATH`、`--host localhost` 和 `--port 0` 选择浏览器及本地端口。指定 `--no-open` 时仅打印含私有地址的 JSON，关闭服务用 Ctrl+C。HTML 报告可包含脚本，只打开可信来源的报告。
+HTML 报告可以按项目或文件分组、按耗时排序，并逐次查看步骤、错误、输出、截图和附件。搜索支持 `s:failed`、`p:chromium`、`@标签`、`annot:注解`、引号和 `!` 排除。用 `mergeFiles: true` 默认合并文件列表，用 `noSnippets`、`noCopyPrompt` 隐藏源码片段和复制提示按钮。附件按内容保存在报告的 `data/` 下，单件不超过 128 MiB，累计不超过 1 GiB。`attachmentsBaseURL` 只修改链接前缀，使用带结尾斜杠的相对路径或 HTTP(S) 地址。设置 `doNotInlineAssets: true` 会把脚本和样式单独放入 `assets/`，拷贝时保留这些目录。可用对应的 `PLAYWRIGHT_HTML_*` 环境变量覆盖设置，例如 `PLAYWRIGHT_HTML_DO_NOT_INLINE_ASSETS=1`。
+
+默认只生成文件。交互终端中显式配置 `open: "always"` 或 `open: "on-failure"` 可在结束时启动报告窗口，`host` 只接受回环地址，`port: 0` 选择空闲端口。CI、MCP、测试服务器和测试面板不会自动弹窗。
+
+运行 `ch show-report` 打开当前工作区和控制者最近生成的 HTML 报告。也可以提供 HTML 文件、目录或根目录包含 `index.html` 的 ZIP。默认使用独立的临时浏览器和回环端口 9323。可用 `--browser firefox`、`--executable PATH`、`--host localhost` 和 `--port 0` 选择浏览器及本地端口。指定 `--no-open` 时仅打印含私有地址的 JSON，关闭服务用 Ctrl+C。通过此查看器可以直接打开 CyberHand 报告中的 trace 附件，离线打开 HTML 时可下载追踪 ZIP 交给 `ch show-trace`。HTML 报告可包含脚本，只打开可信来源的报告。
 
 在 Git 工作区内，`--only-changed` 选择相对 `HEAD` 有变化的用例文件，以及直接或间接导入变动模块的用例文件。比较包括已暂存、未暂存和未被忽略的新文件。也可以指定本地提交、分支或标签。命令只读取本地仓库，无需另装 Git。没有受影响的用例时返回成功。通过筛选的项目仍会运行需要的准备和清理项目，除非指定 `--no-deps`。
 

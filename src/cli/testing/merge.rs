@@ -606,6 +606,7 @@ impl Args {
         reporters.end(&mut data).await?;
         report::write_reports(&options, &base, &mut data)?;
         reporters.exit(&options.root, &mut data).await?;
+        report::open_report(&options, &mut data).await;
         *out = data;
         Ok(())
     }

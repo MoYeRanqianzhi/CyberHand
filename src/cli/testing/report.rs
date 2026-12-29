@@ -393,6 +393,7 @@ pub(super) fn escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+pub(super) mod html;
 mod junit;
 
 fn strip_ansi(text: &str) -> std::borrow::Cow<'_, str> {
@@ -461,62 +462,44 @@ fn failures(options: &Options, out: &Value) -> Value {
     report
 }
 
-fn html(out: &Value, settings: &Value) -> String {
-    let mut text = String::from(
-        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>CyberHand tests</title><style>body{max-width:70rem;margin:3rem auto;padding:0 1rem;font:1rem system-ui;color:#192a3d}details{border-top:1px solid #cad5df;padding:1em 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere}b{display:inline-block;min-width:7em}.unexpected{color:#aa2211}.expected{color:#146649}</style><h1>CyberHand tests</h1>",
-    );
-    let title = escape(settings["title"].as_str().unwrap_or("CyberHand tests"));
-    text = text.replace("CyberHand tests", &title);
-    text.push_str(&format!(
-        "<p>{} tests · {} expected · {} failed · {} flaky · {} skipped · {} ms</p>",
-        out["total"],
-        out["expected"],
-        out["unexpected"],
-        out["flaky"],
-        out["skipped"],
-        out["duration"]
-    ));
-    if let Some(rows) = out["slowTestFiles"]
-        .as_array()
-        .filter(|rows| !rows.is_empty())
+/// Test clients own their presentation. Only an interactive CLI that
+/// explicitly opted in may launch a local viewer and wait for it to close.
+pub(super) async fn open_report(options: &Options, out: &mut Value) {
+    use std::io::IsTerminal;
+    if options.ui.is_some()
+        || options.mcp.is_some()
+        || options.server.is_some()
+        || !std::io::stdin().is_terminal()
+        || std::env::var_os("CI").is_some()
     {
-        text.push_str("<h2>Slow test files</h2><ul>");
-        for row in rows {
-            text.push_str(&format!(
-                "<li>[{}] {} ({} ms)</li>",
-                escape(row["project"].as_str().unwrap()),
-                escape(row["file"].as_str().unwrap()),
-                row["duration"]
-            ));
+        return;
+    }
+    let mut first = true;
+    for (index, reporter) in options.reporters.iter().enumerate() {
+        if reporter.name != "html" {
+            continue;
         }
-        text.push_str("</ul>");
+        let key = if first {
+            "html".to_owned()
+        } else {
+            format!("html-{}", index + 1)
+        };
+        first = false;
+        let settings = &reporter.settings;
+        if settings["open"] != "always"
+            && !(settings["open"] == "on-failure" && out["result"] == "failed")
+        {
+            continue;
+        }
+        let Some(file) = out["reports"][&key].as_str() else {
+            continue;
+        };
+        let viewer = crate::cli::show_report::Args::generated(PathBuf::from(file), settings);
+        if let Err(error) = Box::pin(viewer.execute(options.home.clone())).await {
+            out["reportWarning"] = json!(error.to_string());
+        }
+        break;
     }
-    for error in out["errors"].as_array().unwrap() {
-        let message = escape(&error.to_string());
-        text.push_str(&format!("<pre class=\"unexpected\">{message}</pre>"));
-    }
-    for test in out["tests"].as_array().unwrap() {
-        let status = test["outcome"].as_str().unwrap();
-        let title = escape(
-            &test["titlePath"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" › "),
-        );
-        let project = escape(test["project"].as_str().unwrap());
-        let attempts = test["results"].as_array().unwrap();
-        let seconds = attempts
-            .iter()
-            .filter_map(|v| v["duration"].as_f64())
-            .sum::<f64>()
-            / 1000.;
-        text.push_str(&format!("<details><summary><b class=\"{status}\">{status}</b> [{project}] {title} ({seconds:.3}s)</summary><pre>{}</pre></details>",escape(&serde_json::to_string_pretty(attempts).unwrap())))
-    }
-    text.push_str("</html>");
-    text
 }
 
 /// Wall time is needed for correlating traces from different shards.
@@ -727,7 +710,7 @@ pub(super) fn write_reports(options: &Options, base: &Path, out: &mut Value) -> 
                 .then(|| failures(options, out));
             let data = filtered.as_ref().unwrap_or(out);
             let bytes = match name {
-                "html" => html(data, settings).into_bytes(),
+                "html" => html::render(options, data, settings, &dest)?,
                 "junit" => junit::render(options, data, settings, &dest)?,
                 "json" => json_report(options, data)?,
                 "perfetto" => super::perfetto::render(data)?,
@@ -877,5 +860,6 @@ pub(super) async fn finish(
             .close()
             .context("releasing temporary test output")?;
     }
+    open_report(options, &mut out).await;
     Ok(out)
 }

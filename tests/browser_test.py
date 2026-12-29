@@ -188,7 +188,7 @@ def check(exe, root, server):
 
     write("reports/playwright.config.ts", """
         export default {projects:[{name:"team"}],reporter:[
-            ["html",{outputFolder:"site",title:"A < B"}],
+            ["html",{outputFolder:"site",title:"A < B",doNotInlineAssets:true}],
             ["json",{outputFile:"data/run.json"}],
             ["junit",{outputFile:"data/run.xml",suiteName:"Custom & suite",includeProjectInTestName:true}]
         ]}
@@ -200,7 +200,9 @@ def check(exe, root, server):
         }))
     """)
     r = run("reports")
-    assert "A &lt; B" in (root/"reports/site/index.html").read_text(encoding="utf-8")
+    page=(root/"reports/site/index.html").read_text(encoding="utf-8")
+    assert "A &lt; B" in page and "assets/" in page and "<style>" not in page
+    assert any(f.read_bytes()==b"saved" for f in (root/"reports/site/data").glob("*.txt"))
     parsed=json.loads((root/"reports/data/run.json").read_bytes())
     assert parsed["stats"]["expected"] == 1 and parsed["stats"]["startTime"].endswith("Z")
     spec=parsed["suites"][0]["suites"][0]["specs"][0]
