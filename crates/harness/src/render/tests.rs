@@ -890,16 +890,24 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
                     assert!(layer[pixel(0, h)..].iter().any(|&a| a > 190));
                 }
             }
+            // A fallback font can put the last attachment chip over a
+            // fixed point inside the draft. Sample the gap just past
+            // the editor's clip, before the meter or action button.
+            // Native voice has no editor, so use the gap between the
+            // waveform and the keyboard switch instead.
             let clear = if input.native() {
                 w - 245
-            } else if action == Action::Transcribe {
-                816
             } else {
-                900
+                let [start, _] = text_origin(h, frame.scale, line.height);
+                (start + frame.text_width + 2. * frame.scale).round() as u32
             };
             // Neither a uniform field nor an unavailable background
             // should paint a tint between the controls.
-            assert_eq!(&layer[pixel(clear, 120)..pixel(clear + 1, 120)], &[0; 4]);
+            assert_eq!(
+                &layer[pixel(clear, 120)..pixel(clear + 1, 120)],
+                &[0; 4],
+                "{i}/{state} at x={clear}"
+            );
             if state == "attached" || state == "long" {
                 // Both ends of the inline icon and the upper half
                 // of the first card must survive the live mask strip.
