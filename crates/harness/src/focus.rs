@@ -181,3 +181,61 @@ impl Previous {
         Ok(())
     }
 }
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn ch_activate(view: *mut std::ffi::c_void);
+    fn ch_previous(start: *mut i64, window: *mut u32) -> i32;
+    fn ch_restore(view: *mut std::ffi::c_void, pid: i32, start: i64);
+}
+
+#[cfg(target_os = "macos")]
+pub fn activate(window: &Window) {
+    if let Ok(view) = crate::macos::view(window) {
+        // SAFETY: activation and first-responder selection happen on the
+        // winit thread while the window owns this NSView.
+        unsafe { ch_activate(view) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Previous {
+    pub pid: i32,
+    start: i64,
+    // Distinguish switches between two windows of the same process while
+    // a selection request is in flight on the accessibility worker.
+    number: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl Previous {
+    pub fn capture() -> Option<Self> {
+        let mut start = 0;
+        let mut number = 0;
+        // SAFETY: only process and window metadata leave the native call.
+        let pid = unsafe { ch_previous(&mut start, &mut number) };
+        (pid > 0).then_some(Self { pid, start, number })
+    }
+    pub fn restore(self, owner: &Window) {
+        if let Ok(view) = crate::macos::view(owner) {
+            // SAFETY: the helper checks current key-window ownership and
+            // the launch timestamp before handing back activation.
+            unsafe { ch_restore(view, self.pid, self.start) }
+        }
+    }
+}
+
+/// Show a supplementary window without changing the keyboard destination.
+/// Active menus and questions request focus explicitly after presentation.
+pub fn present(window:&Window) -> anyhow::Result<()>{
+    #[cfg(target_os="macos")]
+    {
+        unsafe extern "C"{fn ch_order(view:*mut std::ffi::c_void);}
+        // SAFETY: the winit thread owns the view for the entire call.
+        unsafe{ch_order(crate::macos::view(window)?)};
+    }
+    #[cfg(not(target_os="macos"))]
+    window.set_visible(true);
+    Ok(())
+}

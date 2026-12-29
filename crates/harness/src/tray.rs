@@ -4,6 +4,10 @@ use crate::{controls::Command, input::Task};
 
 mod popup;
 pub use popup::TrayMenu;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::Tray;
 
 #[cfg(windows)]
 mod windows;

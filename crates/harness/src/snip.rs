@@ -244,7 +244,7 @@ impl Selection {
                 ..
             } if key.state.is_pressed() && !self.dragging => {
                 let [x, y] = self.corners.point;
-                let step = if self.modifiers.control_key() {
+                let step = if crate::edit_modifier(self.modifiers) {
                     100
                 } else if self.modifiers.shift_key() {
                     10

@@ -617,3 +617,37 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(target_os = "macos")]
+fn read(text_only: bool) -> Result<Clip> {
+    unsafe extern "C" {
+        fn ch_paste(text_only: bool, kind: *mut i32, len: *mut usize) -> *mut u8;
+    }
+    let mut kind = 0;
+    let mut len = 0;
+    // SAFETY: the pasteboard bridge returns a malloc-owned copy capped at
+    // MAX. Release it before parsing text, file lists or image metadata.
+    let raw = unsafe { ch_paste(text_only, &mut kind, &mut len) };
+    ensure!(!raw.is_null(), "no supported clipboard content");
+    let data = unsafe { std::slice::from_raw_parts(raw, len).to_vec() };
+    unsafe { libc::free(raw.cast()) };
+    match kind {
+        0 => Ok(Clip::Text(String::from_utf8(data)?)),
+        1 => Ok(Clip::Files(serde_json::from_slice(&data)?)),
+        2 => png(data),
+        _ => anyhow::bail!("unknown macOS pasteboard format"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn copy(_: &winit::window::Window, text: &str) -> Result<()> {
+    unsafe extern "C" {
+        fn ch_copy(bytes: *const u8, len: usize) -> bool;
+    }
+    // SAFETY: the native string copies all bytes synchronously.
+    ensure!(
+        unsafe { ch_copy(text.as_ptr(), text.len()) },
+        "cannot write the macOS pasteboard"
+    );
+    Ok(())
+}

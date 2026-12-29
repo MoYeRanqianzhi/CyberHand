@@ -29,7 +29,7 @@ impl Lens {
         scale: f32,
     ) -> Backdrop {
         self.moved(position);
-        if crate::wayland() {
+        if crate::wayland() || cfg!(target_os = "macos") {
             self.sample = None;
             return Backdrop::empty();
         }
@@ -130,7 +130,7 @@ impl Backdrop {
     /// the lettering and the highlights back through the blur. Only this
     /// decorative layer is optional, independent of any image on the card.
     pub fn behind(window: &Window, scale: f32) -> Self {
-        if crate::wayland() {
+        if crate::wayland() || cfg!(target_os = "macos") {
             return Self::empty();
         }
         let size = window.inner_size();

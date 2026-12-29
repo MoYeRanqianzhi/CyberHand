@@ -47,7 +47,7 @@ impl Sheet {
     /// never paint an old desktop over the new position, or feed labels
     /// and credential placeholders back through the optical pass.
     pub fn prepare(&mut self, window: &Window) {
-        if self.frame.live() || crate::wayland() {
+        if self.frame.live() || crate::wayland() || cfg!(target_os = "macos") {
             return;
         }
         let bg = Backdrop::behind(window, self.frame.scale);

@@ -29,6 +29,13 @@ pub(super) mod sheet;
 #[cfg(target_os = "linux")]
 mod x11;
 
+#[cfg(target_os = "macos")]
+fn instance() -> Instance {
+    let mut options = InstanceDescriptor::new_without_display_handle();
+    options.backends = Backends::METAL;
+    Instance::new(options)
+}
+
 #[cfg(windows)]
 fn instance() -> Instance {
     let mut options = InstanceDescriptor::new_without_display_handle();
@@ -78,7 +85,7 @@ pub struct Graphics {
 
 pub struct Canvas {
     presentation: Presentation,
-    // Only Windows and X11 have a native window region here. Inline
+    // Native windows share one logical outline and per-platform input regions. Inline
     // panels share the Wayland surface and must never open an X display.
     input: Option<region::InputRegion>,
     pub renderer: Renderer,
@@ -108,6 +115,12 @@ impl Canvas {
         window: &Window,
         layout: &crate::placement::Placement,
     ) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = window.request_inner_size(layout.size);
+            window.set_outer_position(layout.position);
+            Ok(())
+        }
         #[cfg(target_os = "linux")]
         {
             self.input
@@ -173,7 +186,9 @@ impl Canvas {
         } else {
             instance.create_surface(window)?
         };
-        #[cfg(windows)]
+        #[cfg(target_os = "macos")]
+        let surface = crate::macos::surface(&instance, &window, frame.info == Frame::SNIP)?;
+        #[cfg(any(windows, target_os = "macos"))]
         let adapter = match cached {
             Some(gpu) if gpu.adapter.is_surface_supported(&surface) => gpu.adapter.clone(),
             _ => adapter(&instance, Some(&surface)).await?,
@@ -248,6 +263,11 @@ impl Canvas {
         config.alpha_mode = [
             CompositeAlphaMode::PreMultiplied,
             CompositeAlphaMode::Inherit,
+            // wgpu's Metal backend advertises PostMultiplied as its
+            // transparent CAMetalLayer mode. It sets isOpaque = false,
+            // leaving Core Animation to composite our premultiplied plane.
+            #[cfg(target_os = "macos")]
+            CompositeAlphaMode::PostMultiplied,
         ]
         .into_iter()
         .find(|a| caps.alpha_modes.contains(a))
@@ -311,6 +331,8 @@ impl Canvas {
                 };
                 #[cfg(target_os = "linux")]
                 let surface = instance.create_surface(window)?;
+                #[cfg(target_os = "macos")]
+                let surface = crate::macos::surface(instance, &window, false)?;
                 let mut config = config.clone();
                 config.width = size.width;
                 config.height = size.height * if frame.live() { 2 } else { 1 };
@@ -1099,6 +1121,10 @@ impl Renderer {
         // The first four rows contain pixel coordinates and state. Send the
         // logical dimensions separately so hit testing and the clip share
         // exactly the same layout as the shader.
+        #[cfg(target_os = "macos")]
+        let blend = crate::macos::material();
+        #[cfg(not(target_os = "macos"))]
+        let blend = f.blend as i8 as f32;
         let mut data = [0.; FRAME_FLOATS];
         data[..PARAMS - 8].copy_from_slice(&[
             width as f32,
@@ -1114,7 +1140,7 @@ impl Renderer {
             f.composition[0],
             f.composition[1],
             f.action as u32 as f32,
-            f.blend as i8 as f32,
+            blend,
             text_x,
             text_y,
             center_y(height, f.scale),

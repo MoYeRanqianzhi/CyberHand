@@ -784,7 +784,7 @@ impl Window {
 
     pub fn can_paste(&self) -> bool {
         self.visible()
-            && self.modifiers.control_key()
+            && crate::edit_modifier(self.modifiers)
             && !self.has_take()
             && self.editor.input.pending.is_empty()
             && self.page.rows > 0
@@ -1387,7 +1387,7 @@ impl Window {
                     // First press copies the first path. Subsequent presses
                     // within the feedback interval cycle through the files.
                     Key::Character("c" | "C")
-                        if self.modifiers.control_key()
+                        if crate::edit_modifier(self.modifiers)
                             && self.modifiers.shift_key()
                             && !key.repeat
                             && !self.page.files.is_empty() =>
@@ -1405,7 +1405,9 @@ impl Window {
                     }
                     Key::Named(NamedKey::Enter | NamedKey::Escape) => {}
                     _ if self.has_take() => {}
-                    Key::Character("c" | "C" | "x" | "X") if self.modifiers.control_key() => {
+                    Key::Character("c" | "C" | "x" | "X")
+                        if crate::edit_modifier(self.modifiers) =>
+                    {
                         let cut = matches!(key.logical_key.as_ref(), Key::Character("x" | "X"));
                         if !key.repeat
                             && self.other()
@@ -1477,7 +1479,7 @@ impl App {
     fn map_delivery(&mut self, activate: bool) -> Result<()> {
         self.sync_shortcuts();
         let view = self.result_window_mut().unwrap();
-        view.surface.as_ref().unwrap().window.set_visible(true);
+        crate::focus::present(&view.surface.as_ref().unwrap().window)?;
         if activate {
             view.focus()?;
         }

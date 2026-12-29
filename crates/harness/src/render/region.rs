@@ -35,6 +35,19 @@ impl InputRegion {
         let Some(bands) = self.outline.update(self.size, frame) else {
             return Ok(());
         };
+        #[cfg(target_os = "macos")]
+        {
+            let (body, header) = Glass::new(self.size, frame.scale, frame.popup()).with_header(
+                frame.pages,
+                frame.history,
+                frame.scale,
+            );
+            let lenses = std::iter::once(body)
+                .chain(header.into_iter().flatten())
+                .map(|g| g.lens(frame.scale))
+                .collect::<Vec<_>>();
+            crate::macos::shape(&self.window, bands, &lenses, !frame.popup())
+        }
         #[cfg(windows)]
         {
             use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};

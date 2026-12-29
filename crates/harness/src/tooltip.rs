@@ -124,7 +124,7 @@ impl Popup {
             window.focus_window();
             return Ok(());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crate::focus::activate(window);
         #[cfg(target_os = "linux")]
         {
@@ -234,6 +234,11 @@ impl Popup {
                 }])
                 .with_override_redirect(true)
         };
+        #[cfg(target_os = "macos")]
+        let attrs = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs.with_accepts_first_mouse(true).with_has_shadow(false)
+        };
         let window = Arc::new(events.create_window(attrs)?);
         #[cfg(windows)]
         if !active {
@@ -259,7 +264,7 @@ impl Popup {
 
     pub fn present(window: Arc<Window>, mut canvas: Canvas, frame: Frame) -> Result<Self> {
         canvas.draw(&frame)?;
-        window.set_visible(true);
+        crate::focus::present(&window)?;
         window.request_redraw();
         Ok(Self {
             window,

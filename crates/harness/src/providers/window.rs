@@ -377,7 +377,7 @@ impl Editor {
 
     fn key(&mut self, key: KeyEvent, clipboard: &Clipboard) -> Effect {
         let shift = self.modifiers.shift_key();
-        let ctrl = self.modifiers.control_key();
+        let ctrl = crate::edit_modifier(self.modifiers);
         let k = key.logical_key.as_ref();
         if key.repeat && matches!(k, Key::Named(NamedKey::Enter | NamedKey::Escape)) {
             return Effect::None;

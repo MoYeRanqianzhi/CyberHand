@@ -81,7 +81,14 @@ fn popupInk(transmitted: vec3f) -> vec3f {
     return select(vec3f(.99, .99, 1.), vec3f(.04, .065, .14), luminance(transmitted) > .47);
 }
 
+// AppKit material modes 2 and 3 use real compositor glass. The theme is
+// a contrast hint only. ScreenCaptureKit is never used for decoration.
+// Mode 1 carries DirectComposition ink in a separate presentation strip.
+fn appKitMaterial() -> bool { return u.desktopBlend > 1.5; }
+fn separateInk() -> bool { return u.desktopBlend > .5 && !appKitMaterial(); }
+
 fn behind(uv: vec2f) -> vec3f {
+    if appKitMaterial() { return select(vec3f(.86), vec3f(.16), u.desktopBlend > 2.5); }
     // A compositor that owns placement cannot supply a pre-map sample.
     // Use a light tint of known brightness to keep text legible over
     // both dark and light windows without requesting a screen share.
@@ -120,7 +127,7 @@ fn resolveGlass(layer: vec4f, uv: vec2f, coverage: f32) -> vec4f {
 // around the circular ends. All distances here are logical pixels.
 fn refractDesktop(p: vec2f, uv: vec2f, normal: vec2f, d: f32, radius: f32) -> vec4f {
     if u.matte > .5 { return vec4f(behind(uv), 1.) * .72; }
-    if u.stale > .5 { return vec4f(0.); }
+    if u.stale > .5 || appKitMaterial() { return vec4f(0.); }
     let band = min(14., radius * .46);
     let roll = clamp(1. + d / band, 0., 1.);
     let slope = roll * roll;
@@ -789,7 +796,7 @@ fn timelineIcon(p: vec2f) -> f32 {
 // Bend the sample over a shorter distance at these small rounded ends.
 // Live popups get their blur from the compositor and have no local sample.
 fn headerLight(p: vec2f, uv: vec2f, n: vec2f, d: f32) -> vec3f {
-    if u.desktopBlend > .5 { return vec3f(0.); }
+    if separateInk() { return vec3f(0.); }
     return behind(uv - (n * bell(d / 3.5) * 6. + p * .02) * u.scale / u.pixels);
 }
 
@@ -864,7 +871,7 @@ fn toolbar(pixel: vec2f, mask: bool) -> vec4f {
     lens = coat(lens, vec3f(.09,.13,.26), .07 * hover);
     let tone = select(vec3f(.26,.47,.92), vec3f(.96,.32,.44), playing);
     lens = coat(lens, tone, accent);
-    if u.desktopBlend < .5 {
+    if !separateInk() {
         lens = coat(lens, popupInk(transmitted), coverage);
     }
     return resolveGlass(lens * inside(d), uv, inside(d));
@@ -985,7 +992,7 @@ fn details(frag: vec2f) -> vec4f {
     // A native popup has its own compositor blur, independent of the
     // editor texture. Never displace a photograph or its caption.
     var split = vec3f(0.);
-    if u.desktopBlend < .5 {
+    if !separateInk() {
         split = behind(uv - (n * bell(d / 5.) * 11. + p * .012) / extent);
     }
     // With no sample the neutral fallback needs only enough light for
@@ -1060,7 +1067,7 @@ fn details(frag: vec2f) -> vec4f {
             layer = coat(layer, vec3f(.93,.99,1.), .9*bell((dNode+.6)/.78));
         }
     }
-    if u.desktopBlend > .5 { return layer; }
+    if separateInk() { return layer; }
     return coat(layer, popupInk(split), coverage);
 }
 
@@ -1193,7 +1200,7 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
         if label.x > ends.x && label.x < ends.y && abs(lineY) < 11. {
             body = coat(body, vec3f(.20, .52, 1.), .38);
         }
-        if u.desktopBlend < .5 {
+        if !separateInk() {
             let coverage = textureLoad(ink, vec2i(label), 0).r;
             let fringe = inkEdge(label, maskSize).x;
             let contrast = abs(luminance(body.rgb + behind(uv) * (1. - body.a)) - luminance(foreground));

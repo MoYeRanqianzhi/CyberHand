@@ -231,9 +231,9 @@ impl FromStr for Chord {
         for part in parts {
             let bit = match part.as_str() {
                 "ctrl" | "control" => CTRL,
-                "alt" => ALT,
+                "alt" | "option" => ALT,
                 "shift" => SHIFT,
-                "super" | "win" => SUPER,
+                "super" | "win" | "cmd" | "command" => SUPER,
                 _ => bail!("unknown wake modifier"),
             };
             ensure!(modifiers & bit == 0, "duplicate wake modifier");
