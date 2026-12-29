@@ -285,6 +285,9 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 | 14 个快捷键字段 | 见快捷键表 | `wake`、`focus`、`dismiss`、`dismiss_all`、`hide_all`、`force_stop`、`attach`、`toggle_input`、`voice_once`、`pause_recording`、`resume_recording`、`retake_recording`、`quote`、`snip`。每项为 `{"keys": [...], "interval_ms": 400}`，设为 `null` 即关闭。`quote` 与 `snip` 默认不绑定 | [快捷键与外观](harness.md#快捷键与外观) |
 | `glass_cursor` | `true` | 坐标操作使用流光主光标 | [快捷键与外观](harness.md#快捷键与外观) |
 | `glass_annotations` | `true` | 批注使用流光效果 | [快捷键与外观](harness.md#快捷键与外观) |
+| `traffic_lights` | macOS 为 `true`，其他平台为 `false` | 在窗口左上角显示半透明彩色玻璃按钮，只显示当前窗口可用的操作 | [浮窗位置与玻璃效果](harness.md#浮窗位置与玻璃效果) |
+| `uniform_text` | `false` | 开启后文字统一使用系统主题对应的深色或浅色，关闭时根据背景明暗自动调整 | [浮窗位置与玻璃效果](harness.md#浮窗位置与玻璃效果) |
+| `frosted_glass` | `false` | 开启磨砂背板，减弱玻璃下方的画面细节 | [浮窗位置与玻璃效果](harness.md#浮窗位置与玻璃效果) |
 | `smooth_pointer` | `true` | 坐标操作前平滑移动系统鼠标 | [快捷键与外观](harness.md#快捷键与外观) |
 | `keep_open_after_send` | `false` | 发送文字或原声后保留浮窗 | [语音输入与转写](harness.md#语音输入与转写) |
 | `auto_record_next_turn` | `false` | 原声对话中，回复播完后自动开始下一段录音 | [语音输入与转写](harness.md#语音输入与转写) |

@@ -30,6 +30,9 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `shortcut [NAME] [CHORD...]` | Read bindings or set a sequence. Use a field name from [settings](settings.md), for example `shortcut wake alt+x alt+x --interval-ms 400`. Use `off` to disable or `default` to reset |
 | `glass-cursor on`, `glass-cursor off` | Switch the Harness coordinate cursor |
 | `glass-annotations on`, `glass-annotations off` | Switch glass highlights on ink. Add `--temporary` for this run |
+| `traffic-lights on`, `traffic-lights off` | Use tinted glass window controls at the top left or the original controls on the right |
+| `uniform-text on`, `uniform-text off` | Use one text color for the system theme or restore local contrast |
+| `frosted-glass on`, `frosted-glass off` | Soften background detail or restore clear glass |
 | `annotate overview`, `annotate [--session UUID] [--display ID] OPERATION` | Inspect or edit the running app's [screen annotations](#screen-annotations) |
 | `smooth-pointer on`, `smooth-pointer off` | Choose eased or instant pointer travel for new tasks. Use `--temporary` for this session |
 | `keep-open-after-send on`, `keep-open-after-send off` | Keep the editor visible after sending or restore automatic hiding |
@@ -40,7 +43,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `continue`, `retry` | Resume a stopped request |
 | `context`, `usage`, `compact [focus]` | Inspect token usage or request a checkpoint |
 
-Model, effort, mic, shortcut, glass cursor, glass annotation, continuous input and voice wake changes save by default. Add `--temporary` to apply only until reload or exit. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
+Model, effort, mic, shortcut, appearance, continuous input and voice wake changes save by default. Add `--temporary` to apply only until reload or exit. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
 
 Only submit a parked draft or answer a user question when the person has explicitly asked you to do so. Use the ID returned by `question`. If it goes stale, discard the reply. A prompt starting with `/` is sent literally. Use explicit attachment flags for files, relative to your working directory.
 
