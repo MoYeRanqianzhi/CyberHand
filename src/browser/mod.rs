@@ -613,21 +613,27 @@ impl Pool {
             .3
             .as_deref()
             .filter(|_| !mobile && matches!(p["action"].as_str(), Some("open" | "launch-server")));
+        let direct = if access == Access::Direct
+            && p["action"] == "open"
+            && !mobile
+            && (p.get("configuration").is_some() || p.get("preset").is_some())
+        {
+            Some(profile::Defaults::direct_open(home, &mut p, defaults)?)
+        } else {
+            None
+        };
+        let defaults = direct.as_deref().or(defaults);
         let registry = defaults
             .and_then(|settings| settings.registry.as_ref())
             .filter(|registry| p["action"] == "open" && registry.includes(&p));
         let remote = defaults
             .and_then(|settings| settings.remote.as_ref())
-            .filter(|_| p["action"] == "open" && p.get("preset").is_none());
+            .filter(|_| p["action"] == "open" && (direct.is_some() || p.get("preset").is_none()));
         // Opening with an initial URL must navigate only after the
         // correct remote page and its initialization scripts are ready.
         let mut navigation = None;
         if let Some(target) = remote {
-            if let Some(url) = p.as_object_mut().unwrap().remove("url") {
-                navigation = Some(
-                    json!({"action":"goto","url":url,"timeout":p["timeout"],"waitUntil":p["waitUntil"]}),
-                );
-            }
+            navigation = mcp::Gateway::defer_navigation(&mut p);
             target.prepare(&mut p)?;
         }
         let action = p["action"]
@@ -765,13 +771,18 @@ impl Pool {
             if p.get("url").is_some() {
                 profile.commands.command("goto", &mut p);
             }
+            if let Some(goto) = &mut navigation {
+                profile.commands.command("goto", goto);
+            }
             // A page initializer can intercept the very first request.
             // Publish the blank tab first so its own script can address
             // the correct browser without retaining this state lock.
-            let first_navigation = if profile.page_program.is_some() && action == "open" {
+            let first_navigation = if profile.page_program.is_none() {
+                None
+            } else if action == "open" {
                 mcp::Gateway::defer_navigation(&mut p)
             } else {
-                None
+                navigation.take()
             };
             let script_owner = if let Some(stream) = &stream {
                 Some(stream.run())
@@ -970,6 +981,9 @@ impl Pool {
                 }
                 // A registered endpoint is delivered to the trusted
                 // host's registry, never to a model or an activity log.
+                if access == Access::Direct {
+                    slot.publication.replace(Rc::downgrade(binding));
+                }
                 row["binding"] = json!(binding.title);
             }
             if let Session::Native(browser) = &entry.browser

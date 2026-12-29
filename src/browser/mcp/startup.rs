@@ -147,6 +147,95 @@ pub(in crate::browser) fn scripts(paths: Vec<PathBuf>) -> Result<Rc<[String]>> {
     Ok(sources.into())
 }
 
+fn binding(file: &Value) -> Result<Option<Option<String>>> {
+    match file.pointer("/browser/bind") {
+        None | Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => Ok(Some(None)),
+        Some(Value::String(title)) => Ok(Some(Some(title.clone()))),
+        _ => anyhow::bail!("expected browser.bind to be a boolean or title"),
+    }
+}
+
+impl Defaults {
+    // An explicit file or private preset can select a remote destination.
+    // Keep this grant on one launch, outside both the shared service's
+    // defaults and any script's command arguments.
+    pub(in crate::browser) fn direct_open(
+        home: &std::path::Path,
+        p: &mut Value,
+        host: Option<&Self>,
+    ) -> Result<Box<Self>> {
+        let file = if let Some(preset) = p.get("preset") {
+            ensure!(p.get("configuration").is_none(), "choose preset or config");
+            crate::browser::profile::read_preset(home, preset)?
+        } else {
+            p.as_object_mut()
+                .unwrap()
+                .remove("configuration")
+                .unwrap_or_default()
+        };
+        if p.get("session").is_none()
+            && let Some(session) = file.get("sessionName")
+        {
+            p["session"] = session.clone();
+        }
+        let mut defaults = Box::new(Self {
+            grid: host.and_then(|h| h.grid.clone()),
+            ..Self::default()
+        });
+        // A missing destination means local launch. Never interpret a
+        // malformed remote setting as permission to start a local copy.
+        if [
+            "remoteEndpoint",
+            "cdpEndpoint",
+            "remoteHeaders",
+            "cdpHeaders",
+            "cdpTimeout",
+        ]
+        .iter()
+        .any(|key| file["browser"].get(*key).is_some())
+            || file.get("extension").is_some()
+        {
+            if let Some(isolated) = p.get("isolated").or_else(|| file.get("isolated")) {
+                defaults.overrides["isolated"] = isolated.clone();
+            }
+            defaults.remote = super::remote::Destination::default().resolve(
+                &file,
+                &mut defaults.overrides,
+                p.get("session").is_some(),
+            )?;
+        }
+        if let Some(title) = binding(&file)? {
+            ensure!(
+                !defaults.remote.as_ref().is_some_and(|r| matches!(
+                    r.mode,
+                    crate::browser::connection::Transport::Playwright { .. }
+                )),
+                "cannot publish another Playwright server"
+            );
+            let title = title.unwrap_or(session_name(p)?.to_owned());
+            defaults.registry = Some(crate::browser::server::registry::Registry::new(
+                Some(title),
+                p["preset"].as_str().map(str::to_owned),
+                setting(p, "/_workspace")?,
+            )?);
+        }
+        let allowed = setting::<Vec<String>>(&file, "/network/allowedOrigins")?.unwrap_or_default();
+        let blocked = setting::<Vec<String>>(&file, "/network/blockedOrigins")?.unwrap_or_default();
+        if !allowed.is_empty() || !blocked.is_empty() {
+            ensure!(
+                defaults.remote.is_none(),
+                "HTTP origin filtering requires a locally launched browser"
+            );
+            defaults.origin_policy = Some(cyberhand_computer_use::browser::OriginPolicy::new(
+                &allowed, &blocked,
+            )?);
+        }
+        defaults.file = Some(file);
+        Ok(defaults)
+    }
+}
+
 impl Options {
     pub(super) fn load(&mut self, transport: &mut Transport) -> Result<Option<Rc<Defaults>>> {
         if self.browser.is_none() {
@@ -181,12 +270,7 @@ impl Options {
                 launch.shared_browser_context = false;
             }
             if launch.bind.is_none() {
-                launch.bind = match file.pointer("/browser/bind") {
-                    None | Some(Value::Bool(false)) => None,
-                    Some(Value::Bool(true)) => Some(None),
-                    Some(Value::String(title)) => Some(Some(title.clone())),
-                    _ => anyhow::bail!("expected browser.bind to be a boolean or title"),
-                };
+                launch.bind = binding(&file)?;
             }
             if self.tools.caps.is_none() {
                 self.tools.caps = setting(&file, "/capabilities")?;
@@ -301,6 +385,7 @@ impl Options {
             defaults.registry = Some(crate::browser::server::registry::Registry::new(
                 title,
                 self.browser_preset.clone(),
+                None,
             )?);
         }
         if defaults.remote.is_some() {

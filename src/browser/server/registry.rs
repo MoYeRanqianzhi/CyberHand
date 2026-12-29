@@ -69,13 +69,22 @@ impl Drop for Registration {
 }
 
 impl Registry {
-    pub(in crate::browser) fn new(title: Option<String>, preset: Option<String>) -> Result<Self> {
+    pub(in crate::browser) fn new(
+        title: Option<String>,
+        preset: Option<String>,
+        workspace: Option<PathBuf>,
+    ) -> Result<Self> {
         if let Some(title) = &title {
             check_title(title)?;
         }
         Ok(Self {
             root: directory()?,
-            workspace: env::current_dir()?,
+            // The resident broker can outlive the CLI that started
+            // it and serve projects from several working directories.
+            workspace: match workspace {
+                Some(path) => path,
+                None => env::current_dir()?,
+            },
             title,
             preset,
             active: Active::default(),

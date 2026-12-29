@@ -173,6 +173,22 @@ ch browser -s docs close
 
 直接 CLI 还可以使用 `ch browser --config ./browser.json open` 或 `ch browser open --config=browser.ini`。没有指定配置文件时会查找当前目录的 `.playwright/cli.config.json`，用户主目录下的同名文件提供缺省值。自动发现只读取显示、设备、语言、时区、定位、操作和导航时限、空闲时限、控制台级别与快照边界等设置。程序路径、配置目录、代理、初始化代码和登录状态等需要显式配置。选择 `--preset` 后不合并自动发现的文件。
 
+在显式文件或命名预设中，`sessionName` 为 `open` 选择会话名，`-s` 和 `CYBERHAND_BROWSER_SESSION` 优先。后续命令用 `-s` 指向该会话。`open` 可按配置接入现有浏览器，连接失败会返回错误。以下示例连接 Playwright 服务端，要求它提供独立上下文。
+
+```json
+{
+  "sessionName": "review",
+  "browser": {
+    "isolated": true,
+    "remoteEndpoint": {"endpoint": "ws://127.0.0.1:9010/project", "timeout": 10000}
+  }
+}
+```
+
+也可用 `browser.cdpEndpoint`、`browser.cdpHeaders` 和 `browser.cdpTimeout` 接入调试地址，或用顶层 `extension: true` 请求 Playwright 扩展授权。两种方式都会接入已有资料，不能搭配 `isolated: true`。对于本地启动的浏览器，可用 `network.allowedOrigins` 和 `network.blockedOrigins` 数组过滤网页与浏览器关联的 API 请求。外部连接无法应用这一限制，配置冲突时会拒绝打开。
+
+`browser.bind` 设为标题字符串或 `true` 时会向本机 Playwright 客户端注册浏览器，`true` 使用会话名。同一台机器上能读取注册信息的客户端可以操作共享页面。只在允许共享时显式开启，`unbind` 或关闭会话会撤销注册。不能再次发布接入的 Playwright 服务端。
+
 直接 CLI 的 `open`、`attach` 和 `connect` 可重复指定 `--init-script=FILE` 和 `--init-page=FILE`。显式配置和命名预设分别用 `browser.initScript` 和 `browser.initPage` 字符串数组，命令行同名选项替换该数组。命令行路径相对于当前目录，文件内的路径相对于配置文件。只加载可信代码。
 
 ```sh

@@ -393,7 +393,9 @@ impl Pool {
             Session::Native(_) => Client::Local(Box::new(
                 ApiRequestContext::create(options.clone())
                     .await?
-                    .with_origin_policy(self.3.as_ref().and_then(|d| d.origin_policy.clone())),
+                    // Per-session CLI rules may differ from the host
+                    // defaults used by an independent request client.
+                    .with_origin_policy(entry.profile.launch.origin_policy.clone()),
             )),
             Session::Playwright(peer) => {
                 Client::Remote(Box::new(peer.new_request_context(options).await?))

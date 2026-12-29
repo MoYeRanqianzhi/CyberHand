@@ -345,7 +345,13 @@ impl Gateway {
 
     pub(in crate::browser) fn defer_navigation(p: &mut Value) -> Option<Value> {
         let url = p.as_object_mut()?.remove("url")?;
-        Some(json!({"action":"goto","url":url,"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))
+        let mut goto = json!({"action":"goto","url":url});
+        for key in ["waitUntil", "timeout"] {
+            if let Some(value) = p.get(key) {
+                goto[key] = value.clone();
+            }
+        }
+        Some(goto)
     }
 
     pub(in crate::browser) async fn created(

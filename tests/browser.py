@@ -7006,6 +7006,18 @@ def check_servers(cli,root,origin,config):
     assert host("server-status")["result"]==dict(bound=True,dedicated=True,clients=0)
     assert address not in json.dumps(cli("list","--all",owner="beta"))
     host("server-close",owner="beta",fail=True)
+    # The page copies seed into early in its first inline script. A
+    # late initializer or an accidental local launch fails this check.
+    (root/"prepare-peer.ts").write_text(
+        "export default async ({page})=>{await page.addInitScript(()=>{window.seed=17})}")
+    remote={"sessionName":"reader","browser":{"isolated":True,
+            "remoteEndpoint":{"endpoint":address,"timeout":8000},
+            "initPage":["prepare-peer.ts"],"contextOptions":{"baseURL":origin}}}
+    (root/"remote.json").write_text(json.dumps(remote))
+    reader=cli("open","/first","--config=remote.json")
+    assert reader["session"]=="reader" and reader["transport"]=="playwright",reader
+    assert cli("-s","reader","eval","window.early")["result"]==17
+    cli("-s","reader","close")
     host("server-close","--browser-id="+first["browserId"])
     retired(address)
     host("open",origin+"/first","--preset=test")

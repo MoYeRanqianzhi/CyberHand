@@ -72,7 +72,7 @@ pub(crate) fn server_template(
 }
 
 pub(super) struct Binding {
-    // Only an explicitly configured MCP host registers with other
+    // Only an explicitly configured host registers with other
     // local clients. The record expires together with the listener.
     registration: Option<registry::Registration>,
     run: Option<Uuid>,

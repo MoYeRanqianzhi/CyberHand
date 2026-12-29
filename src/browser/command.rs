@@ -1355,6 +1355,12 @@ impl Args {
                     p["configuration"] = config;
                 }
             }
+            if action == "open"
+                && (p.get("preset").is_some()
+                    || p["configuration"]["browser"].get("bind").is_some())
+            {
+                p["_workspace"] = json!(std::env::current_dir()?);
+            }
             // Capture only passive settings from the invoking process.
             // Executables, profile directories and scripts still need a
             // named preset or a configuration explicitly selected here.

@@ -226,6 +226,24 @@ pub(super) fn delete_data(home: &Path, owner: &Controller, mut p: Value) -> Resu
     Ok(json!({"result":result}))
 }
 
+pub(super) fn read_preset(home: &Path, preset: &Value) -> Result<Value> {
+    let key = preset.as_str().context("expected preset name")?;
+    ensure!(
+        !key.trim().is_empty() && key.len() <= 80 && !key.chars().any(char::is_control),
+        "invalid browser preset name"
+    );
+    // The only source of named settings is the host's private
+    // catalog. A model-supplied string never becomes a path.
+    let mut catalog: Value = crate::config::read_jsonc(home, "browser")?;
+    let mut preset_data = catalog["presets"]
+        .get_mut(key)
+        .context("unknown browser preset")?
+        .take();
+    ensure!(preset_data.is_object(), "invalid browser preset");
+    super::command::resolve_files(home, &mut preset_data)?;
+    Ok(preset_data)
+}
+
 impl Profile {
     // User-supplied directories never get a sibling file. Only names
     // allocated by the host can be retired through delete-data.
@@ -293,26 +311,19 @@ impl Profile {
         let host = host.filter(|settings| {
             settings.remote.is_none() || matches!(p["action"].as_str(), Some("attach" | "connect"))
         });
-        let mut preset_data;
-        let defaults = if let Some(preset) = p.get("preset") {
-            ensure!(p.get("configuration").is_none(), "choose preset or config");
-            let key = preset.as_str().context("expected preset name")?;
-            ensure!(
-                !key.trim().is_empty() && key.len() <= 80 && !key.chars().any(char::is_control),
-                "invalid browser preset name"
-            );
-            // The only source of named settings is the host's private
-            // catalog. A model-supplied string never becomes a path.
-            let mut catalog: Value = crate::config::read_jsonc(home, "browser")?;
-            preset_data = catalog["presets"]
-                .get_mut(key)
-                .context("unknown browser preset")?
-                .take();
-            ensure!(preset_data.is_object(), "invalid browser preset");
-            super::command::resolve_files(home, &mut preset_data)?;
-            &preset_data
-        } else if let Some(file) = host.and_then(|h| h.file.as_ref()) {
+        // A direct open resolves the selected preset once for both
+        // transport and profile. An embedded client choosing a different
+        // preset must still bypass its host's default file.
+        let preset_data;
+        let defaults = if let Some(file) = host
+            .and_then(|h| h.file.as_ref())
+            .filter(|_| direct || p.get("preset").is_none())
+        {
             file
+        } else if let Some(preset) = p.get("preset") {
+            ensure!(p.get("configuration").is_none(), "choose preset or config");
+            preset_data = read_preset(home, preset)?;
+            &preset_data
         } else {
             &p["configuration"]
         };
