@@ -418,7 +418,7 @@ impl Channel {
                     let mut params=request.get("params").cloned().unwrap_or_else(||json!({}));
                     ensure!(params.is_object(),"expected channel parameters");
                     if let Some(ms)=request["metadata"]["timeout"].as_f64(){
-                        params["timeout"]=json!(if ms>0.{ms.ceil().clamp(1.,300000.) as u64}else if method=="waitForFunction"{0}else{300000});
+                        params["timeout"]=json!(if ms>0.{ms.ceil().clamp(1.,300000.) as u64}else if matches!(method,"waitForFunction"|"waitForSelector"|"waitForElementState"){0}else{300000});
                     }
                     if matches!(method,"disconnectFromReusedContext"|"newContextForReuse") &&
                         self.objects.get(guid).is_some_and(|o|o.kind=="Browser"){
@@ -1321,6 +1321,9 @@ impl Channel {
             "evaluateExpression" | "evalOnSelector" | "evalOnSelectorAll" | "jsonValue" => {
                 json!({"value":serialized::encode(&result)?})
             }
+            // Void operations omit the result field. The selector
+            // overloads instead have a result with an optional handle.
+            "waitForElementState" | "waitForTimeout" => Value::Null,
             "waitForFunction" if result.is_null() => json!({}),
             "evaluateExpressionHandle" | "getProperty" | "waitForFunction" | "browserWindow" => {
                 json!({"handle":self.handle(scope,&result)?})

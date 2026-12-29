@@ -452,6 +452,7 @@ impl<'b> Page<'b> {
                 } else if step["by"] == "handle" {
                     let h = self.remote(name).await?;
                     step["by"] = json!("ref");
+                    step["held"] = json!(true);
                     self.element_backend(&h)
                         .await?
                         .context("expected an element handle")?

@@ -232,7 +232,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 options._callbacks=true
                 options._debugger=true
             }
-            if(["handle-eval","handle-wait","handle-property","handle-json","pick-locator","add-script","add-style","wait-for-timeout"].includes(action) || signal)options._cooperative=true
+            if(["handle-eval","handle-wait","handle-property","handle-json","pick-locator","add-script","add-style","wait-for-timeout","wait-for","handle-node"].includes(action) || signal)options._cooperative=true
             if(action.startsWith("handle-") || action==="add-script" || action==="add-style" || options._console)usedHandles=true
             if(usedHandles)options._handles=true
             if(handlers.size || options._dialogs || action==="cdp-send" || action==="pick-locator" || signal)options._callbacks=true
@@ -306,7 +306,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             catch (error) {
                 checkSignal(signal)
                 const message=error.error || error.message || String(error)
-                if(action==="handle-wait" && /timed out|timeout .* exceeded|deadline has elapsed/i.test(message))
+                if(["handle-wait","handle-node","wait-for"].includes(action) && /timed out|timeout .* exceeded|deadline has elapsed/i.test(message))
                     throw new errors.TimeoutError(message)
                 throw new Error(message)
             }
@@ -1016,6 +1016,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                         return {dispose:()=>done??=run("hide-highlight",{identifier})}
                     },
                     async hideHighlight(){await op("hide-highlight")},
+                    async waitFor(opts){await op("wait-for",opts)},
                     describe:description=>({...locator,description:()=>description}),
                     description:()=>null,
                     generateLocator:opts=>op("generate-locator",{attribute:testIdAttribute,...opts}),
@@ -1026,7 +1027,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     blur:"blur",clear:"clear",selectText:"select-text",scrollIntoViewIfNeeded:"scroll",
                     count:"count",innerText:"inner-text",innerHTML:"inner-html",textContent:"text-content",inputValue:"input-value",
                     isVisible:"visible",isHidden:"hidden",isEnabled:"enabled",isDisabled:"disabled",isEditable:"editable",
-                    isChecked:"checked",boundingBox:"bounding-box",waitFor:"wait-for",
+                    isChecked:"checked",boundingBox:"bounding-box",
                     ariaSnapshot:"aria-snapshot",ariaSnapshotJSON:"aria-snapshot-json",
                     read:"read"}
                 for (const k of Object.keys(actions)) locator[k]=opts=>op(actions[k],opts)

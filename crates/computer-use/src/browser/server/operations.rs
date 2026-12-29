@@ -618,18 +618,20 @@ pub(super) fn prepare(
     if !action.is_empty() {
         out["action"] = json!(action)
     }
-    let waiting = method == "waitForSelector";
+    // Wait and return the selected node in a single renderer query.
+    // Hidden and detached waits have no element to return.
+    let waiting = matches!(method, "waitForSelector" | "waitForElementState");
     let get_element = method == "waitForSelector"
         && p["omitReturnValue"] != true
         && !matches!(p["state"].as_str(), Some("hidden" | "detached"));
+    if get_element {
+        out["action"] = json!("handle-node");
+        out["state"] = json!(p["state"].as_str().unwrap_or("visible"));
+    }
     let mut browser = peer.browser.view();
     browser.debug_input = debug;
     let monitor = peer.handlers.monitor(&mut browser, &scope.tab, &out);
     let work: BoxFuture<'static, Result<Value>> = Box::pin(async move {
-        if get_element {
-            Box::pin(browser.execute(out.clone())).await?;
-            out["action"] = json!("handle-node")
-        }
         let result = Box::pin(browser.execute(out)).await?;
         Ok(if waiting && !get_element {
             Value::Null

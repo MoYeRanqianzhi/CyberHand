@@ -369,10 +369,13 @@ impl Page<'_> {
         if matches!(action, "handle-node" | "handle-nodes") {
             let locator = target(p)?;
             if action == "handle-node" {
-                if p["optional"] == true && self.count(&locator).await? == 0 {
+                // The selector returns the same node whose visibility
+                // was tested. A separate count or visibility probe could
+                // let a replacement satisfy only half the operation.
+                let node = self.resolve(&locator, "node", p).await?;
+                if node.get("retry").is_some() {
                     return Ok(Value::Null);
                 }
-                let node = self.query(&locator, "node", p.clone()).await?;
                 let object = self
                     .resolve_backend(&node["backendNodeId"], world, &group)
                     .await?;

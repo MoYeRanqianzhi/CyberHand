@@ -7251,6 +7251,7 @@ def check(folder, binary, server, engine=None):
             const sum=await page.evaluate(({a,b})=>a.value+b[0].value,{a:one,b:[one]})
             const first=await page.waitForSelector("input")
             const button=await page.$("button")
+            await first.waitForElementState("stable",{timeout:3000})
             await first.fill("pinned")
             const form=await page.evaluate(({field,button})=>field.value+button.textContent,{field:first,button})
             const all=await page.locator("input,button").evaluateAll((items,s)=>items.map(x=>s+x.tagName),"!")
@@ -7258,6 +7259,9 @@ def check(folder, binary, server, engine=None):
             const absent=await page.$(".absent")
             const detached=await page.locator("input").evaluateHandle(el=>el)
             await detached.evaluate(e=>{e.replaceWith(e.cloneNode())})
+            // The replacement is still visible, but the previous element
+            // must immediately satisfy a hidden wait on its own handle.
+            await first.waitForElementState("hidden",{timeout:1200})
             let stale=false,wrong=false,disposed=false,expired=false
             try{await first.fill("wrong",{timeout:300})}catch{stale=true}
             const original=await first.evaluate(el=>el.value)

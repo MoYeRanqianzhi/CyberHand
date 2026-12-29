@@ -126,20 +126,10 @@ function __chHandles() {
                     return row.frameId?page._resolveFrame(row.frameId):page.mainFrame()
                 }
                 obj.waitForElementState=async(state,opts)=>{
-                    if(state==="stable"){
-                        return obj.evaluate(async el=>{
-                            const pos=()=>JSON.stringify(el.getBoundingClientRect())
-                            let last=pos()
-                            while(el.isConnected){
-                                await new Promise(requestAnimationFrame)
-                                const current=pos()
-                                if(last===current)return
-                                last=current
-                            }
-                            throw new Error("Element detached")
-                        })
-                    }
-                    return obj.waitFor({...opts,state})
+                    alive()
+                    if(!["visible","hidden","enabled","disabled","editable","stable"].includes(state))
+                        throw new TypeError("Unknown element state")
+                    await obj.waitFor({...opts,state})
                 }
             }
             return obj
@@ -171,9 +161,16 @@ function __chHandles() {
             owner.$eval=(selector,fn,arg,opts)=>query(selector,"one").evaluate(fn,arg,opts)
             owner.$$eval=(selector,fn,arg)=>query(selector,"all").evaluateAll(fn,arg)
             owner.waitForSelector=async(selector,opts={})=>{
+                if(opts.visibility!==undefined || (opts.waitFor!==undefined && opts.waitFor!=="visible"))
+                    throw new TypeError("Use options.state for waitForSelector")
                 const item=query(selector,"one")
-                await item.waitFor(opts)
-                return ["hidden","detached"].includes(opts.state)?null:item.elementHandle(opts)
+                const state=opts.state===undefined?"visible":opts.state
+                if(["hidden","detached"].includes(state)){
+                    await item.waitFor(opts)
+                    return null
+                }
+                if(state!=="visible" && state!=="attached")throw new TypeError("state: expected one of (attached|detached|visible|hidden)")
+                return handle(await item._run("handle-node",{...opts,state,optional:false}))
             }
         }
         page.evaluateHandle=(fn,arg,options)=>evaluate(fn,arg,{remote:true},options)

@@ -668,6 +668,13 @@ function (steps, operation, options, ...refs) {
     }
     if (by==="ref") {
       const node=refs[v]
+      if(node && step.held && !node.isConnected){
+        // A detached handle remains a reference to the original node.
+        // It can satisfy a hidden wait but must never redirect input.
+        if(operation==="hidden" || operation==="detached" ||
+           (options.action!=="wait-for" && (operation==="visible" || operation==="attached")))return []
+        throw Error("Element is not attached to the DOM")
+      }
       if (!node || !node.isConnected) throw new Error("Stale element reference")
       for(let p=node; p; p=parent(p))if(root===document ? p.ownerDocument===root : p!==node&&p===root)return [node]
       return []
@@ -1004,7 +1011,19 @@ function (steps, operation, options, ...refs) {
   }
   if(Object.prototype.hasOwnProperty.call(reads,operation))return reads[operation](el)
   switch (operation) {
-    case "node": return el
+    case "node": return options.action==="handle-node" && options.state==="visible" && !visible(el)?null:el
+    case "stable": return new Promise((resolve,reject)=>{
+      // Compare consecutive rendered frames. Rust controls whether to
+      // issue another sample after movement, cancellation or timeout.
+      requestAnimationFrame(()=>{
+        const first=rect(el)
+        requestAnimationFrame(()=>{
+          if(!el.isConnected)return reject(Error("Element is not attached to the DOM"))
+          const second=rect(el)
+          resolve(Object.keys(first).every(key=>first[key]===second[key]))
+        })
+      })
+    })
     case "debug-input": return true
     case "file-input": {
       const input=control(el)

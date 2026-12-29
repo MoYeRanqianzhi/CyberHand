@@ -282,23 +282,29 @@ impl Browser {
         request: Value,
         trace: Option<&super::trace::Action>,
     ) -> Result<Value> {
-        if request["action"] != "handle-wait" {
-            return Box::pin(self.dispatch_once(request, trace)).await;
-        }
-        // A new document needs a fresh execution world. Keep one deadline
-        // across every navigation and every lookup in a locator's frame
-        // chain. Only locator waits discard the successful result.
-        let locator = request.get("target").is_some();
+        // Locate the owner frames, document and node in one attempt.
+        // A missing target is retryable, while an explicit Frame or
+        // ElementHandle must never turn into its replacement.
+        let action = text(&request, "action")?;
+        let label = match action {
+            "handle-wait" if request.get("target").is_some() => "locator.waitForFunction",
+            "handle-wait" => "frame.waitForFunction",
+            "handle-node" if request["optional"] != true => "waitForSelector",
+            "wait-for" => "waitFor",
+            _ => return Box::pin(self.dispatch_once(request, trace)).await,
+        };
         let limit = duration(&request);
         let waiting = async {
             loop {
                 match Box::pin(self.dispatch_once(request.clone(), trace)).await {
-                    Ok(row) if !locator => return Ok(row),
-                    Ok(mut row) if row["result"] == true => {
-                        row["result"] = Value::Null;
-                        return Ok(row);
+                    Ok(mut row) => {
+                        if row["result"] != false && !row["result"].is_null() {
+                            if action == "handle-wait" && request.get("target").is_some() {
+                                row["result"] = Value::Null;
+                            }
+                            return Ok(row);
+                        }
                     }
-                    Ok(_) => {}
                     Err(error)
                         if matches!(
                             error.root_cause().to_string().as_str(),
@@ -310,7 +316,12 @@ impl Browser {
                         ) => {}
                     Err(error) => return Err(error),
                 }
-                sleep(Duration::from_millis(16)).await;
+                if action == "handle-wait" {
+                    sleep(Duration::from_millis(16)).await;
+                } else {
+                    sleep(Duration::from_millis(50)).await;
+                    self.check_locators().await;
+                }
             }
         };
         if limit.is_zero() {
@@ -318,9 +329,8 @@ impl Browser {
         } else {
             timeout(limit, waiting).await.with_context(|| {
                 format!(
-                    "Timeout {}ms exceeded waiting for {}.waitForFunction",
-                    limit.as_millis(),
-                    if locator { "locator" } else { "frame" }
+                    "Timeout {}ms exceeded waiting for {label}",
+                    limit.as_millis()
                 )
             })?
         }
@@ -547,13 +557,14 @@ impl Browser {
                         "hidden" | "detached" => Some(json!(true)),
                         "count" => Some(json!(0)),
                         "texts" | "handle-nodes" => Some(json!([])),
-                        "handle-node" if request["optional"] == true => Some(Value::Null),
+                        "handle-node" => Some(Value::Null),
                         "handle-eval" if collection.is_some() => Some(Value::Null),
                         "wait-for"
                             if matches!(request["state"].as_str(), Some("hidden" | "detached")) =>
                         {
-                            Some(Value::Null)
+                            Some(json!(true))
                         }
+                        "wait-for" => Some(json!(false)),
                         "aria-snapshot-json" if request["_expect"] == true => Some(Value::Null),
                         "assertion-value" if request["list"] == true => Some(json!({"value":[]})),
                         "assertion-value" => Some(json!({"missing":true})),
@@ -592,7 +603,10 @@ impl Browser {
                 // lets the more specific locator timeout reach the caller.
                 let limit = duration(&request) + Duration::from_millis(100);
                 let operation = Box::pin(page.perform(&action, &mut request, trace));
-                if matches!(action.as_str(), "handle-wait" | "wait-for-timeout") {
+                if matches!(
+                    action.as_str(),
+                    "handle-wait" | "wait-for-timeout" | "wait-for" | "handle-node"
+                ) {
                     // The retry loop owns the predicate deadline. A
                     // requested sleep owns its timer directly, even
                     // when longer than the ordinary action deadline.
@@ -1034,18 +1048,19 @@ impl Page<'_> {
                             | "enabled"
                             | "disabled"
                             | "checked"
+                            | "stable"
                             | "editable"
                     ),
                     "unknown wait state"
                 );
+                if action == "wait-for" {
+                    let result = self.resolve(&target(p)?, state, p).await?;
+                    return Ok(json!(result == true));
+                }
                 loop {
-                    let result = match action {
-                        "wait-for-function" => {
-                            self.evaluate_on(None, text(p, "code")?, p["arg"].clone())
-                                .await?
-                        }
-                        _ => self.query(&target(p)?, state, p.clone()).await?,
-                    };
+                    let result = self
+                        .evaluate_on(None, text(p, "code")?, p["arg"].clone())
+                        .await?;
                     if !result.is_null() && result != false && result != "" && result != 0 {
                         return Ok(result);
                     }

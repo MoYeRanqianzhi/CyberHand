@@ -1658,6 +1658,8 @@ return await movie.path()
 
 Chromium、Firefox 和 WebKit 都支持 `worker.evaluate()`、`worker.evaluateHandle()`、`worker.waitForConsoleMessage()` 和 `worker.waitForWebSocket()`。用 `socket.worker()` 或 `message.worker()` 区分同一页面的不同 Worker。Worker 终止或所属文档被替换时，未返回的求值会失败，原有句柄随之失效。Rust 端用 `Page::workers()` 列出实例，再把返回的 ID 传给 `Page::evaluate_worker()`。
 
+`waitForSelector()` 默认返回第一次通过可见性检查的元素句柄。设置 `{state: "attached"}` 还可匹配隐藏元素。等到 `hidden` 或 `detached` 时返回 `null`。`handle.waitForElementState("stable")` 检查连续两帧的位置和大小。元素被替换后，旧句柄满足 `hidden`，等待它变为 `visible` 会报错。
+
 `evaluateHandle()` 可保留页面里的对象，`locator.elementHandle()` 可固定某个元素。句柄可以作为同一执行环境的求值参数，使用完调用 `dispose()`。定位器在每次操作时重新查找元素，适合页面重新渲染后的交互。
 
 给当前文档添加脚本或样式时，可在页面或框架上调用 `addScriptTag()`、`addStyleTag()`。在 `url`、`content`、`path` 中选一项。`url` 由浏览器加载，`path` 由宿主在授权的输入目录中读取。两种方法都返回元素句柄。`dispose()` 释放句柄，样式仍然有效。要撤销样式，可以先移除节点。
