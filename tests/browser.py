@@ -3964,13 +3964,32 @@ def check_page_lifecycle(cli, tab):
         rows.push(["ended",await ended===page,page.isClosed(),ctx.isClosed(),ctx.pages().length])
         await ctx.close()
         rows.push(["done",await closed===ctx,ctx.isClosed(),page.context()===ctx])
+        // The popup receives no direct command between subscription and
+        // dismissal. Both journals must still refer to its original page.
+        const group=await browser.newContext()
+        group.setDefaultTimeout(3000)
+        const opener=await group.newPage()
+        const popup=opener.waitForEvent("popup")
+        await opener.evaluate(()=>{window.child=window.open("about:blank")})
+        const child=await popup
+        child.on("console",m=>rows.push(["message",m.text(),m.page()===child]))
+        child.on("close",p=>rows.push(["child",p===child,p.isClosed()]))
+        group.on("pageclose",p=>rows.push(["removed",p===child]))
+        await opener.evaluate(()=>window.child.console.log("shared"))
+        await opener.evaluate(()=>window.child.close())
+        const deadline=Date.now()+2500
+        while(!child.isClosed() && Date.now()<deadline)await opener.waitForTimeout(25)
+        const dismissed=group.waitForEvent("pageclose")
+        await group.close()
+        rows.push(["dismissed",await dismissed===opener])
         return rows
     }""")["result"]
     loads=[["domcontentloaded",True],["load",True],["pageload",True]]
     assert r[:7]==[["context",True],*loads,["loaded",True],["error","handled"],["console",True]],r
     assert r[7][:3]==["web",True,"fail"] and set(r[7][3])=={"url","line","column"},r
     assert r[8:]==[*loads,["history",False,True,True],["clear",False,True],["errors",False],
-        ["close",True],["pageclose",True],["ended",True,True,False,0],["close",True],["done",True,True,True]],r
+        ["close",True],["pageclose",True],["ended",True,True,False,0],["close",True],["done",True,True,True],
+        ["message","shared",True],["child",True,True],["removed",True],["removed",False],["dismissed",True]],r
     # Closing the selected page intentionally leaves no selection. An
     # unrelated context must never become an implicit input target.
     cli("tab-select",tab)

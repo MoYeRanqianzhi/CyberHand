@@ -188,16 +188,23 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
     // A closed transport cannot deliver more journal entries. The
     // interpreter can still be awaiting an asynchronous predicate, so
     // local teardown must also settle these waits without another read.
-    function cancel(reason){
-        if(!untilClose.size)return
+    // Closing a context destroys its native journal before the final
+    // notifications can be read. Keep close predicates alive for those
+    // local notifications, then reject any that did not match.
+    const closingWaits=new Set()
+    let closingError
+    function cancel(reason,teardown=false){
+        if(!untilClose.size && !teardown)return
         const error=new Error("Target page, context or browser has been closed"+(reason?": "+reason:""))
+        if(teardown)closingError??=error
         for(const reject of untilClose)reject(error)
     }
     async function wait(name,opts,initial,navigation,terminal){
         const predicate=typeof opts==="function"?opts:opts.predicate
         const ms=opts.timeout??timeout()??30000
         if(local(name))return __chListen(owner,name,opts,ms,delay)
-        let dialog=false
+        let dialog=false,closingWait
+        const onClose=wide?name==="pageclose":name==="close"
         return __chEventWait(name,opts,ms,delay,async(active,end)=>{
             // Accepting an unload prompt may already have retired the tab.
             if(!wide && name==="close" && owner.isClosed()){
@@ -207,13 +214,17 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
             if(name==="dialog"){dialog=true;waitingForDialog++}
             // A single cursor orders matches and terminal events.
             const {ready,live,candidate,pending,reject}=__chEventMatches(active,predicate,dialog)
+            if(onClose){
+                closingWait={candidate,reject}
+                closingWaits.add(closingWait)
+            }
             const read=async()=>{
                 let after=await start(name)
                 if(initial && live()){
                     const frame=initial()
                     candidate({frame,url:frame.url()},null)
                 }
-                while(live()){
+                while(live() && !(onClose && closingError)){
                     const waitMs=Math.max(0,Math.min(200,end-Date.now()))
                     const batch=await command("events",{event:name,after,waitMs,contextWide:wide,_console:name==="console",_terminal:true})
                     after=batch.cursor
@@ -244,9 +255,12 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
                     }
                 }
             }
-            read().catch(reject)
+            read().catch(error=>{if(!onClose || !closingError)reject(error)})
             return ready
-        },()=>{if(dialog)waitingForDialog--},name==="close"?undefined:untilClose)
+        },()=>{
+            if(dialog)waitingForDialog--
+            if(closingWait)closingWaits.delete(closingWait)
+        },onClose?undefined:untilClose)
     }
     async function emit(name,value) {
         // A blocking prompt can be delivered by the in-flight operation
@@ -254,6 +268,12 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
         if(name==="dialog"){
             if(value._id<=lastDialog)return
             lastDialog=value._id
+        }
+        if(closingError && closingWaits.size){
+            if(name===(wide?"pageclose":"close")){
+                for(const waiter of closingWaits)waiter.candidate(value,value)
+            }
+            if(wide && name==="close")for(const waiter of closingWaits)waiter.reject(closingError)
         }
         const group=listeners.get(name)
         if(!group)return
@@ -303,7 +323,9 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
                     cursor=batch.cursor
                     for(const row of batch.events){
                         if(!wide && row.event==="close")ended=true
-                        if(listeners.has(row.event))await emit(row.event,await decode(row))
+                        // The page may have been dismissed by a sibling,
+                        // even if only console messages were requested.
+                        if((!wide && row.event==="close") || listeners.has(row.event))await emit(row.event,await decode(row))
                     }
                     if(ended || !batch.more || !listeners.size || cursor===undefined)break
                 }

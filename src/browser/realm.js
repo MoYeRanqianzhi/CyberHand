@@ -75,15 +75,9 @@ function __chServiceWorkers(ctx,wide,attachHandles){
         item={...data,closed:false}
         const command=async(action,params)=>{
             if(item.closed || ctx.isClosed())throw new Error("Service worker closed")
-            const events=ctx._events
-            const recipients=ctx.pages().filter(p=>p.listenerCount("console"))
-            if(events.active())await events.before()
-            for(const page of recipients)await page._events.before()
-            try{return await wide(action,{...params,worker:item.id})}
-            finally{
-                for(const page of recipients)if(!page.isClosed())await page._events.after()
-                if(!ctx.isClosed() && events.active())await events.after()
-            }
+            // Context commands also deliver scoped console messages to
+            // any subscribed pages, including those opened by a worker.
+            return wide(action,{...params,worker:item.id})
         }
         __chWorker(item,ctx,command,attachHandles)
         item.source={

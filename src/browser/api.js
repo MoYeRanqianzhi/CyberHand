@@ -182,6 +182,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
         // already returned. Reuse its handle without resurrecting it.
         const closedPages=new Map()
         function retire(state){
+            if(state.closed)return
             state.page._events.cancel(state.closeReason)
             state.releaseCallbacks()
             state.owner=contexts.get(state.ctx)
@@ -597,19 +598,40 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 }
                 if(first)throw first
             }
-            async function wide(action,params) {
+            // A gesture can log in a popup, dismiss a sibling tab or
+            // trigger an event in a worker. Register all live subscriptions
+            // in this context before the gesture. Keep that snapshot even
+            // when the gesture removes a page from the live collection.
+            async function observe(invoke,source,frame) {
+                const subscriptions=new Set()
+                const include=events=>{if(events?.active())subscriptions.add(events)}
+                include(frame)
+                include(source)
+                for(const s of pages.values())if(s.ctx===key)include(s.page._events)
+                include(ctx._events)
+                for(const events of subscriptions)await events.before()
+                try{return await invoke()}
+                finally{
+                    for(const events of subscriptions){
+                        if(closed)break
+                        await events.after()
+                    }
+                }
+            }
+            async function rawWide(action,params) {
                 if(closed)throw new Error("Browser context was closed")
                 const target=members()[0]
                 return (await send(action,{...params,contextWide:true,context:key??"",tab:target?.tab})).result
             }
+            const wide=(action,params)=>observe(()=>rawWide(action,params))
             // Keep protocol receipts internal. Methods declared as
             // Promise<void> must resolve to undefined on both transports.
             async function configure(action,params){await wide(action,params)}
             function cancelWaits(reason){
-                ctx._events.cancel(reason)
+                ctx._events.cancel(reason,true)
                 for(const s of members()){
-                    s.closeReason=reason
-                    s.page._events.cancel(reason)
+                    s.closeReason??=reason
+                    s.page._events.cancel(s.closeReason,true)
                 }
             }
             async function closeContext(release,reason){
@@ -638,24 +660,24 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     if (key !== undefined) params.context = key
                     if(closed)throw new Error("Browser context was closed")
                     if (url !== undefined && !handlers.size) params.url = url
-                    await ctx._events.before()
-                    const row = await send("tab-new",params)
-                    selected=row.tab
-                    const state=bind(row.tab,key)
-                    state.recordVideo=!!row.recordVideo
-                    state.tree.update(row.realms)
-                    state.url=row.url || url || "about:blank"
-                    if(url!==undefined && params.url===undefined)await state.page.goto(url)
-                    await ctx._events.after()
-                    return state.page
+                    return observe(async()=>{
+                        const row = await send("tab-new",params)
+                        selected=row.tab
+                        const state=bind(row.tab,key)
+                        state.recordVideo=!!row.recordVideo
+                        state.tree.update(row.realms)
+                        state.url=row.url || url || "about:blank"
+                        if(url!==undefined && params.url===undefined)await state.page.goto(url)
+                        return state.page
+                    })
                 },
                 close:options=>closeContext(false,options?.reason),
-                _cancelWaits:cancelWaits,
+                _cancelWaits:cancelWaits,_observe:observe,
                 release:reason=>closeContext(true,reason),
                 async _didClose(){
                     if(closed)return
                     const retiring=members()
-                    ctx._events.cancel()
+                    cancelWaits()
                     closed=true
                     await ctx._services.close()
                     if(reusable===ctx)reusable=undefined
@@ -729,7 +751,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             ctx.tracing=__chTracing(wide,(path,opts)=>startHar(path,opts),async()=>{if(manual)await manual.dispose()})
             routing(ctx,wide)
             ctx.setHTTPCredentials=credentials=>configure("set-http-credentials",{credentials})
-            ctx._events=__chEmitter(ctx,wide,async row=>{
+            ctx._events=__chEmitter(ctx,rawWide,async row=>{
                 if(row.event==="serviceworker" || row.data?.kind==="service_worker" ||
                     (row.data?.workerId && row.tab===row.data.workerId) || ctx._services.get(row.tab))
                     return ctx._services.decode(row)
@@ -842,19 +864,10 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             }
             async function act(action,params){await run(action,params)}
             async function perform(action,params) {
-                const parent=context(state.ctx)._events
-                const tab=state.page._events
-                if(parent.active())await parent.before()
-                if(tab!==events && tab.active())await tab.before()
-                if(events.active())await events.before()
+                if(state.closed)throw new Error("Page was closed")
                 try {
-                    return await raw(action,params)
+                    return await state.page.context()._observe(()=>raw(action,params),state.page._events,events)
                 } finally {
-                    // A failing clock callback can raise several page
-                    // errors before the advance rejects with the first.
-                    if(events.active())await events.after()
-                    if(tab!==events && tab.active())await tab.after()
-                    if(parent.active() && !state.page.context().isClosed())await parent.after()
                     // A renderer gesture can open a window or log from
                     // the main process through the app's own IPC.
                     if(applicationEvents)await applicationEvents()
@@ -1172,9 +1185,14 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 return traffic.navigation(data)
             }
             function portable(tab) {
-                const child=bind(tab.id,nativeContexts.get(tab.context))
-                child.url=tab.url
-                child.opener=tab.opener
+                // The page and popup journals can be consumed in either
+                // order. A delayed announcement must not resurrect a
+                // closed tab or rewind a page that has navigated since.
+                const retired=closedPages.get(tab.id)
+                if(retired)return retired.page
+                const child=bind(tab.id,nativeContexts.get(tab.context)??state.ctx)
+                child.url??=tab.url
+                child.opener??=tab.opener
                 return child.page
             }
             function decode(row){
