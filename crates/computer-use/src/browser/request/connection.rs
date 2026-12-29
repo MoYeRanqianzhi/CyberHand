@@ -152,7 +152,31 @@ pub(super) fn destination_protocols() -> Vec<Vec<u8>> {
 }
 
 impl Connector {
-    pub(super) fn new() -> Self {
+    fn route(&self, phases: Arc<Phases>) -> Route {
+        Route {
+            dial: Dial(phases),
+            proxy: self.proxy.clone(),
+            tls: self.proxy_tls.clone().unwrap_or_else(|| self.tls.clone()),
+        }
+    }
+
+    // Browser HTTPS connections supply their own TLS after CONNECT.
+    // Only an optional upstream proxy handshake belongs on this side.
+    pub(in crate::browser) async fn open_route(
+        &self,
+        uri: Uri,
+    ) -> anyhow::Result<
+        impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static + use<>,
+    > {
+        let socket = self
+            .route(Default::default())
+            .call(uri)
+            .await
+            .map_err(anyhow::Error::from_boxed)?;
+        Ok(TokioIo::new(socket))
+    }
+
+    pub(in crate::browser) fn new() -> Self {
         let mut config = tls_builder().with_webpki_roots().with_no_client_auth();
         config.alpn_protocols = destination_protocols();
         Self {
@@ -163,7 +187,13 @@ impl Connector {
             names: Default::default(),
         }
     }
-    pub(super) fn with_proxy(mut self, proxy: Option<Arc<Proxy>>) -> Self {
+    pub(in crate::browser) fn with_proxy(mut self, proxy: Option<Arc<Proxy>>) -> Self {
+        // The API checks each redirect itself and connects only to the
+        // configured upstream. Never send the browser's local credentials.
+        let proxy = proxy.and_then(|p| match &p.guard {
+            Some(filter) => filter.upstream.clone(),
+            None => Some(p),
+        });
         // CONNECT uses an HTTP/1.1 request line even when the service
         // inside the tunnel negotiates HTTP/2. Keep proxy ALPN and
         // resumptions independent from every destination.
@@ -289,11 +319,7 @@ impl Service<Uri> for Connector {
     }
     fn call(&mut self, uri: Uri) -> Self::Future {
         let phases = Arc::new(Phases::default());
-        let route = Route {
-            dial: Dial(phases.clone()),
-            proxy: self.proxy.clone(),
-            tls: self.proxy_tls.clone().unwrap_or_else(|| self.tls.clone()),
-        };
+        let route = self.route(phases.clone());
         let tls = self
             .identities
             .select(&uri)

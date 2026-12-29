@@ -18,6 +18,7 @@ pub use driver::{
 mod events;
 pub(super) mod expect;
 mod forward;
+pub(super) use forward::Guard;
 mod handlers;
 mod network;
 mod operations;

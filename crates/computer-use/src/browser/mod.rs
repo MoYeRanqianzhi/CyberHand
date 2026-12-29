@@ -389,9 +389,14 @@ impl Browser {
     // One deadline covers process startup, protocol attachment, the
     // initial page and any early retry. Dropping the future releases the
     // exact process and private profile acquired for this attempt.
-    async fn launch_with_deadline(options: Launch, server: bool) -> Result<Self> {
+    async fn launch_with_deadline(mut options: Launch, server: bool) -> Result<Self> {
         let ms = options.timeout.unwrap_or(30_000);
         let startup = async move {
+            if options.browser.inspector()
+                && let Some(policy) = options.origin_policy.clone()
+            {
+                options.proxy = Some(server::Guard::protect(policy, options.proxy.take()).await?);
+            }
             if server
                 && !options.browser.inspector()
                 && options.profile.is_none()
@@ -735,9 +740,20 @@ impl Browser {
             !name.is_empty() && name.len() <= 128 && !self.contexts.contains_key(name),
             "provide a new context name"
         );
-        let proxy = proxy
-            .map(std::sync::Arc::new)
-            .or_else(|| self.wire.state(|s| s.launch_proxy.clone()));
+        // An explicit context proxy changes the upstream only. Inherit
+        // the launch filter even when that upstream differs or bypasses
+        // selected hosts. Unchanged contexts share one listener.
+        let proxy = match proxy {
+            Some(proxy) if self.inspector() => {
+                let policy = self.wire.state(|s| s.origin_policy.clone());
+                Some(std::sync::Arc::new(match policy {
+                    Some(policy) => server::Guard::protect(policy, Some(proxy)).await?,
+                    None => proxy,
+                }))
+            }
+            Some(proxy) => Some(std::sync::Arc::new(proxy)),
+            None => self.wire.state(|s| s.launch_proxy.clone()),
+        };
         let mut options = json!({"disposeOnDetach":true});
         if let Some(proxy) = &proxy {
             proxy.context_options(self.engine(), &mut options);

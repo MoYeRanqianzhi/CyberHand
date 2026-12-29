@@ -2097,7 +2097,7 @@ ch mcp --browser --allowed-origins "https://*.example.org;http://localhost:*" --
 
 来源可写完整 HTTP(S) 来源、主机名或主机加端口。省略协议时同时匹配 HTTP 和 HTTPS，省略端口时仅匹配默认端口。`*.` 匹配子域，`:*` 匹配任意端口。禁止规则优先；没有允许列表时，其余来源默认允许。配置文件可用 `network.allowedOrigins` 和 `network.blockedOrigins` 字符串数组。使用来源规则时不接受外部浏览器连接。
 
-这些规则可减少意外访问，不能代替防火墙。浏览器只检查可拦截的请求。Firefox 和 WebKit 的页面重定向可能绕过检查，WebSocket、浏览器后台流量等也不在保证范围内。Rust HTTP 客户端会逐跳核对重定向。普通页面路由和 `unroute` 不会移除宿主规则。嵌入应用可通过 `Launch::origin_policy` 和 `ApiRequestContext::with_origin_policy` 设置相同的 `OriginPolicy`。
+这些规则可减少意外访问，不能代替防火墙。浏览器会检查可拦截的页面请求。Firefox 和 WebKit 可能在没有拦截事件的情况下跟随重定向，启用规则时还会通过进程内的私有回环代理核对 HTTP 请求和 HTTPS 隧道的目标。浏览器仍负责 HTTPS 握手和证书验证。指定上游代理或为上下文更换代理时也保留来源规则。Rust HTTP 客户端会逐跳核对重定向。WebSocket、复用连接里的其他流量和浏览器后台流量等不在保证范围内。普通页面路由和 `unroute` 不会移除宿主规则。嵌入应用可通过 `Launch::origin_policy` 和 `ApiRequestContext::with_origin_policy` 设置相同的 `OriginPolicy`。
 
 可以在启动时控制模型收到的信息量。
 

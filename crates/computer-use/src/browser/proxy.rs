@@ -19,6 +19,10 @@ pub struct Proxy {
     pub(super) username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) password: Option<String>,
+    // An ephemeral origin filter belongs to the browser/context only.
+    // Its lifetime must not depend on a connected script or API request.
+    #[serde(skip)]
+    pub(super) guard: Option<Arc<super::server::Guard>>,
 }
 
 impl fmt::Debug for Proxy {
@@ -131,6 +135,7 @@ impl Proxy {
         Ok(Self {
             server,
             bypass: rules.join(","),
+            guard: None,
             username,
             password,
         })

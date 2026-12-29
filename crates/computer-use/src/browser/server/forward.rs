@@ -1,9 +1,8 @@
-//! Serve the browser side of Playwright's exposeNetwork channel. Each
-//! connection gets a private authenticated loopback proxy. Chromium,
-//! Juggler and WebKit authenticate it using their native proxy settings.
-//! The Playwright wire carries byte streams for the selected hosts only.
-//! HTTPS stays end to end between the browser and its destination.
-use crate::browser::{Proxy, client::forward::Rules};
+//! An authenticated loopback connection can enforce the host's origin
+//! rules or serve a Playwright exposeNetwork channel. The latter alone
+//! can ask a peer to reach its test services. In both modes HTTPS stays
+//! end to end between the browser and its destination.
+use crate::browser::{OriginPolicy, Proxy, client::forward::Rules, request::connection::Connector};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::future::BoxFuture;
@@ -16,7 +15,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use std::{collections::HashMap, convert::Infallible, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, copy_bidirectional},
     net::{TcpListener, TcpStream},
@@ -46,20 +45,55 @@ enum Event {
 /// Owned by the channel, so disconnect also releases in-flight lookups,
 /// direct HTTP connections, upgrades and pending requests to the client.
 pub(super) struct Forward {
-    task: JoinHandle<()>,
+    _listener: Listener,
     events: mpsc::Receiver<Event>,
     sockets: HashMap<String, mpsc::Sender<Reply>>,
     pub guid: String,
 }
 
-impl Drop for Forward {
+struct Listener(JoinHandle<()>);
+
+impl Drop for Listener {
     fn drop(&mut self) {
-        self.task.abort();
+        self.0.abort();
     }
 }
 
-impl Forward {
-    pub async fn open(rules: Rules) -> Result<(Proxy, Box<Self>)> {
+// Firefox and WebKit can follow a redirect without pausing the next
+// request. Gate the browser's HTTP destinations and HTTPS tunnels before
+// opening any socket. The API client still uses the original upstream.
+pub(in crate::browser) struct Guard {
+    _listener: Listener,
+    pub upstream: Option<Arc<Proxy>>,
+}
+
+impl Guard {
+    pub async fn protect(policy: OriginPolicy, upstream: Option<Proxy>) -> Result<Proxy> {
+        let upstream = upstream.map(Arc::new);
+        let connector = Connector::new().with_proxy(upstream.clone());
+        let (mut proxy, listener) =
+            Listener::open(Destination::Filtered { policy, connector }).await?;
+        proxy.guard = Some(Arc::new(Self {
+            _listener: listener,
+            upstream,
+        }));
+        Ok(proxy)
+    }
+}
+
+enum Destination {
+    Filtered {
+        policy: OriginPolicy,
+        connector: Connector,
+    },
+    Client {
+        rules: Rules,
+        tx: mpsc::Sender<Event>,
+    },
+}
+
+impl Listener {
+    async fn open(destination: Destination) -> Result<(Proxy, Self)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let secret = Uuid::new_v4().simple().to_string();
@@ -70,12 +104,10 @@ impl Forward {
             Some("browser".into()),
             Some(secret),
         )?;
-        let (tx, events) = mpsc::channel(64);
         let (spawn, mut work) = mpsc::channel::<Task>(64);
         let host = Arc::new(Host {
-            rules,
+            destination,
             auth,
-            tx,
             spawn,
             slots: Arc::new(Semaphore::new(LIMIT)),
         });
@@ -93,7 +125,13 @@ impl Forward {
                             let service = service_fn(move |req| {
                                 let host = host.clone();
                                 async move {
-                                    Ok::<_,Infallible>(host.handle(req).await.unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY)))
+                                    match host.handle(req).await {
+                                        Ok(response)=>Ok(response),
+                                        // A policy denial must fail even a no-cors
+                                        // fetch. A 4xx/5xx is still a response.
+                                        Err(e) if matches!(host.destination, Destination::Filtered {..})=>Err(e),
+                                        Err(_)=>Ok(empty(StatusCode::BAD_GATEWAY)),
+                                    }
                                 }
                             });
                             let _ = hyper::server::conn::http1::Builder::new()
@@ -107,10 +145,18 @@ impl Forward {
                 }
             }
         });
+        Ok((proxy, Self(task)))
+    }
+}
+
+impl Forward {
+    pub async fn open(rules: Rules) -> Result<(Proxy, Box<Self>)> {
+        let (tx, events) = mpsc::channel(64);
+        let (proxy, listener) = Listener::open(Destination::Client { rules, tx }).await?;
         Ok((
             proxy,
             Box::new(Self {
-                task,
+                _listener: listener,
                 events,
                 sockets: HashMap::new(),
                 guid: String::new(),
@@ -189,9 +235,8 @@ trait Socket: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Socket for T {}
 
 struct Host {
-    rules: Rules,
+    destination: Destination,
     auth: String,
-    tx: mpsc::Sender<Event>,
     spawn: mpsc::Sender<Task>,
     slots: Arc<Semaphore>,
 }
@@ -203,17 +248,38 @@ impl Host {
             .map_err(|_| anyhow::anyhow!("forwarding service busy"))
     }
 
-    async fn open(&self, host: String, port: u16) -> Result<Box<dyn Socket>> {
-        if !self.rules.permits(&host, port) {
+    async fn open(&self, host: String, port: u16, secure: bool) -> Result<Box<dyn Socket>> {
+        let (rules, events) = match &self.destination {
+            Destination::Filtered { policy, connector } => {
+                // Parse once and dial that same canonical origin. Reusing
+                // a previous connection decision for another host would
+                // lose the redirect boundary on HTTP keep-alive.
+                let scheme = if secure { "https" } else { "http" };
+                let name = if host.contains(':') {
+                    format!("[{host}]")
+                } else {
+                    host
+                };
+                let url = url::Url::parse(&format!("{scheme}://{name}:{port}/"))?;
+                ensure!(
+                    policy.permits(&url),
+                    "destination outside the host's permitted origins"
+                );
+                let socket = connector.open_route(url.as_str().parse()?).await?;
+                return Ok(Box::new(socket));
+            }
+            Destination::Client { rules, tx } => (rules, tx),
+        };
+        if !rules.permits(&host, port) {
             return Ok(Box::new(TcpStream::connect((host.as_str(), port)).await?));
         }
         let uid = Uuid::new_v4().simple().to_string();
         let (tx, mut rx) = mpsc::channel(16);
-        self.tx
+        events
             .send(Event::Request(uid.clone(), host, port, tx))
             .await?;
         let (local, remote) = tokio::io::duplex(128 << 10);
-        let events = self.tx.clone();
+        let events = events.clone();
         let (ready, connected) = tokio::sync::oneshot::channel();
         self.schedule(async move {
             if matches!(
@@ -263,7 +329,7 @@ impl Host {
             None if !connect && matches!(req.uri().scheme_str(), Some("http" | "ws")) => 80,
             _ => bail!("invalid target port"),
         };
-        let mut remote = timeout(CONNECT, self.open(host, port)).await??;
+        let mut remote = timeout(CONNECT, self.open(host, port, connect)).await??;
         if connect {
             let upgrade = hyper::upgrade::on(req);
             self.schedule(async move {
