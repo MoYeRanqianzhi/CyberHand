@@ -1,6 +1,6 @@
 # 浏览器自动化
 
-CyberHand 用 Rust 直接连接浏览器。CLI、Harness、脚本和 MCP 使用同一个浏览器内核。需要本机已安装的浏览器，无需额外的 Node.js 或 Playwright 驱动。可以启动 Chromium、Chrome、Edge，以及提供 Juggler 的 Firefox 和提供检查器管道的 WebKit。内置脚本支持部分 Playwright 写法，尚未覆盖整个 Playwright API。
+CyberHand 用 Rust 直接连接浏览器。CLI、Harness、脚本和 MCP 共用这套实现，无需额外安装 Node.js 或 Playwright 驱动。本机启动时需要 Chromium、Chrome、Edge、提供 Juggler 的 Firefox 或提供检查器管道的 WebKit。连接已有的 Playwright 服务端时，浏览器运行在服务端。
 
 ## 选用入口
 
@@ -14,7 +14,19 @@ CyberHand 用 Rust 直接连接浏览器。CLI、Harness、脚本和 MCP 使用�
 | 执行有夹具、断言和报告的用例 | [`ch test`](#运行测试) | 运行项目中的 JS 或 TS 测试。[测试代理 MCP](#测试代理-mcp) 还可在夹具就绪后暂停并操作页面 |
 | 沿用已有的 Playwright 客户端 | [`ch run-driver`](#供本地-sdk-启动) 或 [`ch run-server`](#供-playwright-客户端连接) | 前者由本地 SDK 启动，后者通过回环 WebSocket 接受连接。已有服务端时，也可让 [CyberHand 连接它](#连接-playwright-服务器) |
 
-迁移已有脚本时，先区分运行环境。`ch run` 使用内置解释器，不能直接导入 Node.js 模块。需要 Node.js API 的程序可以保留原有运行环境，通过 Playwright 通道操作浏览器。使用登录态时，先选[加载初始状态](#复用设置和初始登录态)或[接入已打开的标签](#接入已打开的标签)。复用预设本身不会共享标签。
+### 从 Playwright 迁移
+
+相同的命令或方法名不保证所有参数、事件顺序和返回格式都相同。先根据现有代码和调用方式选择入口。
+
+| 已有用法 | 迁移时要检查的地方 |
+| --- | --- |
+| Playwright JS 或 TS 脚本 | [内置模块](run.md#复用-playwright-脚本)支持浏览器对象、`expect` 和部分 `path`、`url`、`buffer` 方法。本地模块和浏览器文件分别用 `--module-root`、`--browser-root` 授权。依赖 Node.js 文件、进程接口或其他 npm 包时，保留原运行环境，通过 [Playwright 通道](#供-playwright-客户端连接)连接 |
+| Playwright Test | 含 `test()`、夹具或项目配置的文件用 `ch test` 执行。先用 `ch test --list` 检查用例收集和项目选择 |
+| playwright-cli | 将命令放到 `ch browser` 后。默认输出 JSON，使用 `--raw` 可只取结果。自动发现的配置只提供部分默认值，初始化脚本、远程目标和注册共享需要[显式配置](#复用设置和初始登录态) |
+| Playwright MCP | 用 `ch mcp --browser` 启动，以当前连接的 `tools/list` 确定可用工具。浏览器工具受[服务启动参数](#mcp)限制，页面脚本无法自行授予本机文件访问权限 |
+| 本地 HTTPS 测试 | 原生浏览器和 Rust HTTP 请求保留证书验证。使用[指定来源的测试 CA](#双向-tls)，不接受全局 `ignoreHTTPSErrors: true` |
+
+使用临时资料的多个任务可以复用同一预设，各自拥有独立标签和存储。需要已有登录态时，选择[加载初始状态](#复用设置和初始登录态)或[接入已打开的标签](#接入已打开的标签)。
 
 ## 第一次操作
 

@@ -36,7 +36,7 @@ ch run --file inspect.js --args '{"window":"窗口 ID"}'
 {"status":"ok","calls":0,"executed":0,"result":16}
 ```
 
-`args` 在 CLI 中默认是 `null`，可传任意 JSON 值。`Object.keys(tools)` 可查看本次可用的方法。每个方法接收一个参数对象，请等待它的 Promise。CLI 提供 `tools.computer_use`、`tools.annotate` 和 `tools.browser`。解释器不能直接调用 Shell 或加载 Node 模块。网页可以运行脚本并发起网络请求。
+`args` 在 CLI 中默认是 `null`，可传任意 JSON 值。`Object.keys(tools)` 可查看本次可用的方法。每个方法接收一个参数对象，请等待它的 Promise。CLI 提供 `tools.computer_use`、`tools.annotate` 和 `tools.browser`。解释器只能加载支持的内置模块和明确授权的项目模块，不能直接调用 Shell。网页可以运行脚本并发起网络请求。
 
 ### 复用 Playwright 脚本
 
