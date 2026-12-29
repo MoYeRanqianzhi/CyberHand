@@ -300,6 +300,16 @@ impl Pool {
 
     pub(super) async fn android_browser(&self, owner: &Controller, p: &Value) -> Result<Browser> {
         let (_, d) = self.4.borrow().device(owner, p)?;
+        if let Some(launch) = p.get("androidLaunch") {
+            ensure!(
+                p.get("androidView").is_none(),
+                "choose a browser or a WebView"
+            );
+            return d
+                .device
+                .launch_browser(serde_json::from_value(launch.clone())?)
+                .await;
+        }
         let view = d
             .views
             .borrow()

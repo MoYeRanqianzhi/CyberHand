@@ -452,6 +452,8 @@ try {
 
 `_android.devices({preset: "lab"})` 使用指定预设。`android` 可填多个设备配置组成的数组。当前运行持有设备，在同一 CyberHand 配置目录内其他控制者无法同时使用。关闭设备或结束运行时释放连接。重新连接的设备需要新句柄。Rust 应用使用 `browser::android::AndroidDevice::find(AndroidOptions)`，调用 `web_views` 和 `connect_to_web_view` 后得到普通 `Browser`。
 
+在预设的 `android` 内加入 `"browser": {}` 后可用 `await device.launchBrowser({colorScheme: "dark"})` 启动 Android Chrome。返回的上下文支持 `pages()`、`newPage()` 和 `close()`。浏览器须允许读取设备端命令行文件。可在 `browser` 内指定 `pkg`、`args` 和 `proxy`。脚本传入这些参数时必须与预设一致。默认包名为 `com.android.chrome`，遇到正在运行的应用会报错。仅在可丢弃的测试环境中用 `"restart": true` 明确允许强制重启这个包。已有命令行文件不会被覆盖。关闭上下文会断开调试连接，应用资料留在设备上。
+
 设备命令和文件传送默认关闭。只为受信任的运行环境开放所需项目。
 
 - `shell` 和 `open` 数组分别列出 `device.shell(command)` 和 `device.open(command)` 允许的完整字符串。后者返回可写的数据流，授权交互式命令会一并授予其接受输入的能力。

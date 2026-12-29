@@ -38,6 +38,15 @@ function __chAndroid(host,delay,errors,session){
                 const predicate=v=>(!pkg||pkg===v.pkg())&&(!socketName||socketName===v.socketName())
                 return api.webViews().find(predicate)??await api.waitForEvent("webview",{...opts,predicate})
             },
+            async launchBrowser(options={}){
+                const {args,proxy,pkg,recordHar,recordVideo,...settings}=options
+                const browser=await attach({...settings,androidLaunch:{args,proxy,pkg},options:{recordVideo}})
+                const context=browser.context(undefined,options)
+                try{
+                    if(recordHar)await context._startHar(recordHar.path,recordHar,"context")
+                    return context
+                }catch(error){await browser.close();throw error}
+            },
             async shell(command){
                 const result=await call("shell",{command,_bytes:true})
                 await refresh()

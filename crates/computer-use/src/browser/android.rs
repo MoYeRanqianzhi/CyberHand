@@ -2,6 +2,8 @@
 //! speaks ADB's local server protocol itself. No adb process, USB
 //! enumeration, device pairing or driver installation occurs here.
 mod adb;
+mod launch;
+pub use launch::{AndroidBrowser, AndroidLaunch};
 
 use super::{Browser, Wire};
 use anyhow::{Context, Result, ensure};
@@ -34,6 +36,8 @@ pub struct AndroidOptions {
     pub host: Option<IpAddr>,
     #[serde(default)]
     pub port: Option<u16>,
+    #[serde(default)]
+    pub browser: Option<AndroidBrowser>,
     #[serde(default)]
     pub web_views: BTreeSet<String>,
     #[serde(default)]
@@ -79,6 +83,7 @@ pub struct AndroidDevice {
     grant: AndroidOptions,
     target: adb::Target,
     model: String,
+    browser: tokio::sync::Mutex<Option<super::wire::WeakWire>>,
     closed: Arc<watch::Sender<bool>>,
 }
 
@@ -152,6 +157,7 @@ impl AndroidDevice {
                 grant,
                 target,
                 model,
+                browser: Default::default(),
                 closed,
             }))
         })

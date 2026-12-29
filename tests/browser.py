@@ -5227,6 +5227,7 @@ def check_android(cli, root):
     package=b"package"
     seen=[]
     opened=False
+    launched=None
     failed=[]
     class Adb(socketserver.StreamRequestHandler):
         def handle(self):
@@ -5243,7 +5244,7 @@ def check_android(cli, root):
             return self.rfile.read(size).decode()
 
         def dialogue(self):
-            nonlocal opened
+            nonlocal opened, launched
             command=self.request_text()
             if command=="host:track-devices-l":
                 data=b"other device transport_id:1\nfixture device model:Test transport_id:234\n"
@@ -5288,7 +5289,12 @@ def check_android(cli, root):
             elif command=="exec:cmd package install -t -S 7":
                 assert self.rfile.read(7)==package
                 self.wfile.write(b"Success\n")
-            elif command=="localabstract:"+view:
+            elif command.startswith("exec:file=/data/local/tmp/chrome-command-line"):
+                assert "set -C" in command and "force-stop" not in command and "-p com.android.chrome " in command
+                assert "--proxy-server=http://127.0.0.1:9999" in command
+                launched=re.search(r"--remote-debugging-socket-name=(cyberhand_[a-f0-9]+_devtools_remote)",command)[1]
+                self.wfile.write(b"CYBERHAND_STARTED\n")
+            elif command=="localabstract:"+view or (launched and command=="localabstract:"+launched):
                 line=self.rfile.readline()
                 assert line==b"GET /devtools/browser HTTP/1.1\r\n",line
                 with socket.create_connection(("127.0.0.1",int(port))) as chrome:
@@ -5317,7 +5323,7 @@ def check_android(cli, root):
         adb.daemon_threads=True
         threading.Thread(target=adb.serve_forever,daemon=True).start()
         preset={"serial":"fixture","port":adb.server_address[1],"shell":["fixture"],"open":["shell:echo"],
-                "webViews":["example.app"],"screenshot":True,"push":["/data/local/tmp/test"],
+                "browser":{"proxy":{"server":"127.0.0.1:9999"}},"webViews":["example.app"],"screenshot":True,"push":["/data/local/tmp/test"],
                 "installApks":{hashlib.sha256(package).hexdigest():["-t"]}}
         (root/"home"/"browser.jsonc").write_text(json.dumps({"presets":{"android":{"android":preset}}}),encoding="utf8")
         try:
@@ -5326,7 +5332,8 @@ def check_android(cli, root):
                 const denied=[]
                 for(const op of [()=>_android.devices({port:2}),()=>d.shell("other"),()=>d.open("shell:other"),
                     ()=>d.installApk(new Uint8Array([1])),()=>d.push("input.txt","/data/local/tmp/other"),
-                    ()=>d.screenshot({path:"../escape.png"})]){
+                    ()=>d.launchBrowser({args:["--x"]}),()=>d.launchBrowser({pkg:"other.app"}),
+                    ()=>d.launchBrowser({proxy:{server:"127.0.0.1:1"}}),()=>d.screenshot({path:"../escape.png"})]){
                     try{await op()}catch(e){denied.push(e.message)}
                 }
                 const prior=d.webViews().length, pending=d.webView({pkg:"example.app"},{timeout:5000})
@@ -5335,6 +5342,11 @@ def check_android(cli, root):
                 await page.setContent('<button onclick="this.innerText=1">Tap</button>')
                 await page.getByRole("button").click()
                 const value=await page.getByRole("button").innerText()
+                await page.context().close()
+                const ctx=await d.launchBrowser({colorScheme:"dark",baseURL:"https://example.test/"})
+                try{await d.launchBrowser()}catch(e){denied.push(e.message)}
+                const dark=await ctx.pages()[0].evaluate(()=>matchMedia("(prefers-color-scheme:dark)").matches)
+                await ctx.close()
                 const image=await d.screenshot({path:"device.png"})
                 await d.push("input.txt","/data/local/tmp/test")
                 await d.installApk(new TextEncoder().encode("package"),{args:["-t"]})
@@ -5347,15 +5359,15 @@ def check_android(cli, root):
                 const same=(await _android.devices())[0]===d
                 await d.close()
                 await d.close()
-                return [d.serial(),d.model(),prior,v.pkg(),v.pid(),output.toString(),value,image.length,echoed,same,closed,denied]
+                return [d.serial(),d.model(),prior,v.pkg(),v.pid(),output.toString(),value,image.length,echoed,same,closed,dark,denied]
             """,entry="run")["result"]
-            assert data[:11]==["fixture","Mobile test",0,"example.app",425,"fixture\n","1",8,"echo\n",True,1],data
-            assert len(data[-1])==6 and not failed,(data,failed)
+            assert data[:12]==["fixture","Mobile test",0,"example.app",425,"fixture\n","1",8,"echo\n",True,1,True],data
+            assert len(data[-1])==10 and not failed,(data,failed)
             assert (work/"device.png").read_bytes()==b"\x89PNG\r\n\x1a\n"
             assert cli('return (await _android.devices())[0].serial()',entry="run")["result"]=="fixture"
             assert cli('return (await _android.devices())[0].serial()',entry="run")["result"]=="fixture"
             assert "exec:other" not in seen and "shell:other" not in seen
-            print("Android grants, device lease, binary transfers, events and WebView page passed.")
+            print("Android grants, device lease, binary transfers, browser launch and WebView page passed.")
         finally:
             adb.shutdown()
             cli("-s","phone","close")
