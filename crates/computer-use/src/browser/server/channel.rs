@@ -213,6 +213,9 @@ impl Channel {
         // Drop all pending futures before releasing this peer's renderer
         // objects. A connection never performs global wire cleanup.
         peer.forward = None;
+        // A local SDK can lend its current pages. End every borrowed
+        // connection before dismantling the SDK's private contexts.
+        let published = Box::pin(peer.browser.unbind()).await;
         peer.browser.release_input();
         ScriptCommands::default().release(&peer.browser, Some(peer.run));
         let _ = timeout(Duration::from_millis(300), stream.close()).await;
@@ -241,7 +244,7 @@ impl Channel {
             }
         }))
         .await;
-        result
+        result.and(published)
     }
 
     pub(super) fn revoke(&mut self, visible: &HashSet<String>) {
@@ -934,6 +937,34 @@ impl Channel {
             ("BrowserContext", "pause") => Value::Null,
             ("BrowserContext", "startRecording" | "stopRecording" | "showRecorder") => {
                 Box::pin(self.record_command(&object, method, params)).await?
+            }
+            ("Browser", "startServer") => {
+                // Only the trusted local driver owns this browser. A
+                // guest can never use its endpoint to publish another.
+                ensure!(
+                    self.recordings.files.is_some(),
+                    "only a local SDK owner can publish a browser"
+                );
+                let title = text(params, "title")?;
+                let mut options = json!({});
+                operations::copy(params, &mut options, "host port workspaceDir metadata");
+                let excluded = self.reusable_name().map(str::to_owned);
+                let endpoint = Box::pin(self.browser.listen(
+                    title.to_owned(),
+                    serde_json::from_value(options)?,
+                    true,
+                    excluded.as_deref(),
+                ))
+                .await?;
+                json!({"endpoint":endpoint})
+            }
+            ("Browser", "stopServer") => {
+                ensure!(
+                    self.recordings.files.is_some(),
+                    "only a local SDK owner can unpublish a browser"
+                );
+                Box::pin(self.browser.unbind()).await?;
+                json!({})
             }
             ("Browser", "close") => {
                 self.emit(guid, "close", json!({}));

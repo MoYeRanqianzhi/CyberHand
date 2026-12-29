@@ -79,7 +79,7 @@ impl BrowserServer {
     /// Launch a separate process. Each client starts with no contexts.
     pub async fn launch(options: Launch, server: ServerOptions) -> Result<Self> {
         let mut browser = Box::pin(Browser::launch_for_server(options)).await?;
-        let endpoint = browser.listen(String::new(), server, false).await?;
+        let endpoint = browser.listen(String::new(), server, false, None).await?;
         Ok(Self { browser, endpoint })
     }
     pub fn ws_endpoint(&self) -> &str {
@@ -126,6 +126,18 @@ impl Listener {
 
 type Published = watch::Receiver<HashSet<String>>;
 
+// Starting a listener is a synchronous handoff. The local SDK can host
+// another channel, but that channel receives no driver capabilities.
+fn serve_bound(
+    socket: transport::Socket,
+    template: Browser,
+    shutdown: watch::Receiver<()>,
+    visible: Published,
+    activity: Activity,
+) -> JoinHandle<Result<()>> {
+    tokio::spawn(socket.serve(template, shutdown, visible, activity))
+}
+
 // An embedding host may reap idle sessions on its own timer. Connections
 // keep a session alive without sending synthetic commands or heartbeats.
 #[derive(Clone)]
@@ -170,11 +182,8 @@ impl Browser {
     /// New contexts opened by a client remain private to that connection.
     /// The title is for identification, never a path or an access token.
     pub async fn bind(&mut self, title: &str, options: ServerOptions) -> Result<String> {
-        ensure!(
-            !title.trim().is_empty() && title.len() <= 512,
-            "provide a browser server title"
-        );
-        self.listen(title.into(), options, true).await
+        ensure!(!self.guest, "a guest cannot republish a browser");
+        self.listen(title.into(), options, true, None).await
     }
     /// Publish only new isolated contexts, leaving existing pages private.
     pub async fn bind_isolated(&mut self, options: ServerOptions) -> Result<String> {
@@ -182,7 +191,7 @@ impl Browser {
             self.owned(),
             "an isolated server requires a launched browser"
         );
-        self.listen(String::new(), options, false).await
+        self.listen(String::new(), options, false, None).await
     }
     /// Return owner-supplied labels without exposing the endpoint.
     pub fn server_info(&self) -> Option<(&str, &ServerOptions)> {
@@ -207,9 +216,14 @@ impl Browser {
         title: String,
         options: ServerOptions,
         shared: bool,
+        excluded: Option<&str>,
     ) -> Result<String> {
         ensure!(
-            self.server.is_none() && !self.guest && self.connected(),
+            !shared || !title.trim().is_empty() && title.len() <= 512,
+            "provide a browser server title"
+        );
+        ensure!(
+            self.server.is_none() && self.connected(),
             "browser is already bound or disconnected"
         );
         ensure!(
@@ -220,11 +234,25 @@ impl Browser {
             "expected server metadata object up to 64 KiB"
         );
         let (socket, endpoint) = transport::Socket::open(&options, shared).await?;
-        let template = self.guest_view(shared);
+        let mut template = self.guest_view(shared);
+        // A checkout may be reset for a later test without changing its
+        // native partition ID. It cannot outlive its original owner.
+        if let Some(key) = excluded
+            && let Some(native) = template.contexts.remove(key)
+        {
+            template.download_dirs.remove(&native);
+            if !template
+                .tabs()
+                .iter()
+                .any(|tab| tab.id == template.selected)
+            {
+                template.selected.clear()
+            }
+        }
         let (stop, shutdown) = watch::channel(());
         let (published, visible) = watch::channel(template.contexts.values().cloned().collect());
         let activity = Activity(Arc::new(Mutex::new((0, Instant::now()))));
-        let task = tokio::spawn(socket.serve(template, shutdown, visible, activity.clone()));
+        let task = serve_bound(socket, template, shutdown, visible, activity.clone());
         self.server = Some(Listener {
             title,
             options,
