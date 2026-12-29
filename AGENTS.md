@@ -19,6 +19,8 @@ Tag versions as vMAJOR.MINOR.PATCH, appending -alpha.N, -beta.N, or -rc.N for pr
 
 Project documentation lives in the README and ./docs/. Keep it current for the people who use and develop the project.
 
+Write all skills in English, including their metadata, examples, references and generated instructions.
+
 # git_workflow
 
 Commit each completed increment of work to preserve progress between sessions. Prefer Conventional Commits unless the repository has an established style.
