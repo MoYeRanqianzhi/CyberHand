@@ -370,6 +370,36 @@ impl Paths {
     }
 }
 
+// Parents are assigned their position in the start stream. A child
+// can begin after a sibling of its parent, but offline reporters read
+// a depth-first list. Reorder once, preserving order among siblings
+// and moving payloads instead of duplicating attachments and errors.
+pub(super) fn order_steps(rows: &mut Vec<Value>) {
+    let mut children = vec![Vec::new(); rows.len()];
+    let mut roots = vec![];
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(parent) = row["parentStepId"]
+            .as_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n < i)
+        {
+            children[parent].push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+    if roots.len() == rows.len() {
+        return;
+    }
+    let mut source = std::mem::take(rows);
+    rows.reserve(source.len());
+    roots.reverse();
+    while let Some(i) = roots.pop() {
+        rows.push(source[i].take());
+        roots.extend(children[i].iter().rev());
+    }
+}
+
 pub(super) struct Results {
     pub tests: Vec<Value>,
     pub base: PathBuf,

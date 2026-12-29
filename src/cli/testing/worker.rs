@@ -89,12 +89,21 @@ impl TimeSlot {
     }
 }
 
+struct RunningStep {
+    started: Instant,
+    timeout: u64,
+    end: Option<Instant>,
+}
+
 struct Active {
     start: Instant,
     timer: TimeSlot,
     suspended: Vec<TimeSlot>,
     // Parallel steps may finish in any order, including equal titles.
-    steps: BTreeMap<String, Instant>,
+    running: BTreeMap<usize, RunningStep>,
+    steps: Vec<Value>,
+    attachments: Vec<Value>,
+    report_bytes: usize,
     paths: Paths,
     review: bool,
     snapshots: Vec<Value>,
@@ -166,7 +175,10 @@ impl Worker<'_> {
             start: Instant::now(),
             timer: TimeSlot::new(case.timeout, None),
             suspended: Vec::new(),
-            steps: BTreeMap::new(),
+            running: BTreeMap::new(),
+            steps: vec![],
+            attachments: vec![],
+            report_bytes: 0,
             paths,
             review: false,
             snapshots: vec![],
@@ -181,7 +193,12 @@ impl Worker<'_> {
         Ok(info)
     }
     fn finish(&mut self, mut row: Value) -> Result<()> {
-        let active = self.current.take().context("no active test")?;
+        let mut active = self.current.take().context("no active test")?;
+        super::report::order_steps(&mut active.steps);
+        row["steps"] = Value::Array(active.steps);
+        if row.get("attachments").is_none() {
+            row["attachments"] = Value::Array(active.attachments);
+        }
         let elapsed = active.start.elapsed();
         row["duration"] = json!(elapsed.as_millis());
         row["startTime"] = json!(super::report::start_time(elapsed));
@@ -334,28 +351,47 @@ impl Worker<'_> {
                 return Ok(json!(elapsed.as_millis()));
             }
             "step" | "stepEnd" => {
-                let ms = number(&p, "timeout", 0)?;
-                if ms != 0 {
-                    let id = p["stepId"].as_str().context("missing step ID")?;
-                    if event == "step" {
-                        let end = Instant::now() + Duration::from_millis(ms);
-                        ensure!(
-                            current.steps.insert(id.into(), end).is_none(),
-                            "duplicate timed step"
-                        );
-                    } else {
-                        current.steps.remove(id).context("no timed step")?;
-                    }
+                // Reserve a live event before changing the journal. If
+                // a timeout interrupts backpressure, the journal and
+                // the reporter agree on which events were delivered.
+                let permit = match &self.run.stream {
+                    Some(tx) => tx.reserve().await.ok(),
+                    None => None,
+                };
+                let row = &p["row"];
+                let id = row["id"]
+                    .as_str()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .context("invalid step ID")?;
+                current.report_bytes += row.to_string().len();
+                ensure!(
+                    current.report_bytes <= 16 << 20,
+                    "step report exceeds 16 MiB"
+                );
+                if event == "step" {
+                    let timeout = number(&p, "timeout", 0)?;
+                    let started = Instant::now();
+                    ensure!(id == current.steps.len(), "out-of-order step ID");
+                    current.running.insert(
+                        id,
+                        RunningStep {
+                            started,
+                            timeout,
+                            end: deadline(started, timeout),
+                        },
+                    );
+                    current.steps.push(row.clone());
+                } else {
+                    current.running.remove(&id).context("no active step")?;
+                    current.steps[id] = row.clone();
                 }
-                if let Some(tx) = &self.run.stream {
-                    // Step callbacks run before the result is finalized.
-                    // Translate their frames using the same module map.
+                if let Some(permit) = permit {
                     let mut message =
-                        json!({"event":event,"id":self.cases[self.rows.len()].key,"row":p["row"]});
+                        json!({"event":event,"id":self.cases[self.rows.len()].key,"row":row});
                     if let Some(error) = message["row"].get_mut("error") {
                         self.group.code.map_error(error);
                     }
-                    let _ = tx.send(message).await;
+                    permit.send(message);
                 }
             }
             "stdio" => {
@@ -377,7 +413,19 @@ impl Worker<'_> {
                 }
             }
             "attach" | "outputPath" | "snapshotPath" => {
-                return current.paths.handle(&self.run.options.root, &p);
+                let result = current.paths.handle(&self.run.options.root, &p)?;
+                if event == "attach" {
+                    // Attachments are already published on disk. Keep
+                    // their descriptors even if no JS finally runs.
+                    current.attachments.push(result.clone());
+                    if let Some(id) = p["stepId"].as_str().and_then(|s| s.parse::<usize>().ok())
+                        && current.running.contains_key(&id)
+                        && let Some(list) = current.steps[id]["attachments"].as_array_mut()
+                    {
+                        list.push(result.clone());
+                    }
+                }
+                return Ok(result);
             }
             "end" => {
                 ensure!(
@@ -511,7 +559,7 @@ impl Worker<'_> {
                 }
                 deadline(case.timer.start, case.timer.timeout)
                     .into_iter()
-                    .chain(case.steps.values().copied())
+                    .chain(case.running.values().filter_map(|step| step.end))
                     .min()
             });
             // A headed page.pause() can also occur without --debug.
@@ -567,7 +615,9 @@ impl Worker<'_> {
                                 if let (Some(start), Some(case)) = (pause, &mut self.current) {
                                     let delay = start.elapsed();
                                     case.timer.start += delay;
-                                    for end in case.steps.values_mut() {
+                                    for end in
+                                        case.running.values_mut().filter_map(|s| s.end.as_mut())
+                                    {
                                         *end += delay;
                                     }
                                 }
@@ -635,11 +685,13 @@ impl Worker<'_> {
         let pool = &host.pool;
         let owner = &host.owner;
         let ids = self.cases.iter().map(Case::id).collect::<Vec<_>>();
-        let program = self.group.code.script(
-            json!({"ids":ids,"reportSteps":self.run.stream.is_some(),"env":self.run.options.environment}),
-            "",
-        )?;
+        let program = self
+            .group
+            .code
+            .script(json!({"ids":ids,"env":self.run.options.environment}), "")?;
         let result = Box::pin(self.drive(pool, owner, program)).await;
+        // Freeze durations before waiting for browser shutdown.
+        let stopped = Instant::now();
         pool.release_all(owner).await;
         let closed = Box::pin(pool.close(owner)).await;
         if let Err(error) = result.and(closed) {
@@ -649,19 +701,40 @@ impl Worker<'_> {
             let status = if self.run.stopped() {
                 "interrupted"
             } else if message == "test or step timed out" {
-                if let Some(case) = &self.current
-                    && let Some(label) = &case.timer.label
-                    && let Some(end) = deadline(case.timer.start, case.timer.timeout)
-                    && case.steps.values().all(|step| end <= *step)
-                {
-                    message = format!("{label} timed out after {} ms", case.timer.timeout);
+                if let Some(case) = &self.current {
+                    let timer = deadline(case.timer.start, case.timer.timeout);
+                    if let Some((_, id, ms)) = case
+                        .running
+                        .iter()
+                        .filter_map(|(&id, step)| Some((step.end?, id, step.timeout)))
+                        .min()
+                        .filter(|(end, _, _)| timer.is_none_or(|t| *end < t))
+                    {
+                        let row = &case.steps[id];
+                        let title = row["title"].as_str().unwrap_or_default();
+                        message = format!("Step \"{title}\" timed out after {ms} ms");
+                    } else {
+                        let label = case.timer.label.as_deref().unwrap_or("Test");
+                        message = format!("{label} timed out after {} ms", case.timer.timeout);
+                    }
                 }
                 "timedOut"
             } else {
                 "failed"
             };
             let issue = json!({"message":message});
-            if self.current.is_some() {
+            if let Some(case) = &mut self.current {
+                // Close children before their parents. The JS execution
+                // is gone, so only the host can balance these events.
+                for (id, step) in case.running.iter().rev() {
+                    let row = &mut case.steps[*id];
+                    row["duration"] = json!((stopped - step.started).as_millis());
+                    row["status"] = json!(status);
+                    row["error"] = issue.clone();
+                    if let Some(tx) = &self.run.stream {
+                        let _ = tx.send(json!({"event":"stepEnd","id":self.cases[self.rows.len()].key,"row":row})).await;
+                    }
+                }
                 self.finish(json!({"status":status,"expectedStatus":"passed","errors":[issue]}))?;
                 self.publish_last().await;
             } else if let Some(last) = self.rows.last_mut() {

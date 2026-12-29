@@ -98,12 +98,20 @@ impl Attempt {
         let id = text(step, "id")?;
         let steps = self.row["steps"].as_array_mut().unwrap();
         if begin {
-            let mut titles = if let Some(parent) = step["parentStepId"].as_str() {
-                let i = *self.steps.get(parent).context("step with missing parent")?;
-                steps[i]["titlePath"].as_array().unwrap().clone()
-            } else {
-                Vec::new()
-            };
+            // Foreign IDs are opaque and may be reused once a step
+            // ends. Give each invocation a stable local report ID.
+            let parent = step["parentStepId"]
+                .as_str()
+                .map(|key| {
+                    self.steps
+                        .get(key)
+                        .copied()
+                        .context("step with missing parent")
+                })
+                .transpose()?;
+            let mut titles = parent
+                .map(|i| steps[i]["titlePath"].as_array().unwrap().clone())
+                .unwrap_or_default();
             ensure!(
                 titles.len() < 64 && steps.len() < 100_000,
                 "excessive step count or depth"
@@ -124,8 +132,11 @@ impl Attempt {
                 self.steps.insert(id.to_owned(), steps.len()).is_none(),
                 "duplicate step ID"
             );
-            let mut row = json!({"titlePath":titles,"title":title,"category":step["category"],
+            let mut row = json!({"id":steps.len().to_string(),"titlePath":titles,"title":title,"category":step["category"],
                 "startTime":step["startTime"],"location":step["location"],"status":"interrupted"});
+            if let Some(parent) = parent {
+                row["parentStepId"] = json!(parent.to_string());
+            }
             for field in ["params", "subtitle", "group"] {
                 if let Some(value) = step.get(field) {
                     row[field] = value.clone();
@@ -160,6 +171,7 @@ impl Attempt {
             ),
             "unknown test status"
         );
+        super::report::order_steps(self.row["steps"].as_array_mut().unwrap());
         self.row["status"] = json!(status);
         if test["retries"].is_u64() {
             self.row["retries"] = test["retries"].clone();

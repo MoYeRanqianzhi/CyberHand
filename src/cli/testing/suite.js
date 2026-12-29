@@ -192,7 +192,7 @@ function __chSuite(api,browserDefaults) {
         const frame={row,file:location.file,range,phase:!!details,box}
         const handle={
             titlePath:path,annotations:row.annotations,
-            async attach(name,data){row.attachments.push(await info.attach(name,data))},
+            async attach(name,data){row.attachments.push(await info.attach(name,data,id))},
             skip(condition=true,description){
                 if(condition){row.annotations.push(annotation("skip",description));throw skipStep}
             }
@@ -200,8 +200,9 @@ function __chSuite(api,browserDefaults) {
         const start=Date.now()
         row.startTime=start
         info.steps.push(row)
-        const deadline=options.timeout>0
-        if(deadline||args.reportSteps)signal({event:"step",stepId:id,timeout:deadline?options.timeout:0,row:args.reportSteps?row:undefined})
+        // Publish at the boundary, before user code can block. The host
+        // can then finish the report even if the VM must be discarded.
+        signal({event:"step",timeout:options.timeout??0,row})
         running.add(frame)
         try{
             const outer=invoking
@@ -222,7 +223,7 @@ function __chSuite(api,browserDefaults) {
         }finally{
             running.delete(frame)
             row.duration=Date.now()-start
-            if(deadline||args.reportSteps)signal({event:"stepEnd",stepId:id,timeout:deadline?options.timeout:0,row:args.reportSteps?row:undefined})
+            signal({event:"stepEnd",row})
         }
     }
     step.skip=(title,fn,options)=>step(title,s=>s.skip(),options)
@@ -291,9 +292,9 @@ function __chSuite(api,browserDefaults) {
             info.timeout=ms
         }
         for(const key of ["skip","fixme","slow","fail"])info[key]=(...v)=>modify(key,...v)
-        info.attach=async(name,options)=>{
+        info.attach=async(name,options,stepId)=>{
             const {body,path,contentType}=options??{}
-            const attachment=signal({event:"attach",name,path,contentType,
+            const attachment=signal({event:"attach",name,path,contentType,stepId,
                 text:typeof body==="string"?body:undefined,
                 base64:body instanceof Uint8Array?__chBase64(body):undefined})
             info.attachments.push(attachment)
@@ -323,25 +324,7 @@ function __chSuite(api,browserDefaults) {
         info._elapsed=()=>{info.duration=Date.now()-start}
         return info
     }
-    // Offline reports use depth-first order. A later asynchronous
-    // child stays with its own parent even if a sibling began first.
-    function orderedSteps(rows){
-        const children=new Map()
-        for(const row of rows){
-            let group=children.get(row.parentStepId)
-            if(!group)children.set(row.parentStepId,group=[])
-            group.push(row)
-        }
-        const result=[]
-        function append(id){
-            for(const row of children.get(id)??[]){
-                result.push(row)
-                append(row.id)
-            }
-        }
-        append(undefined)
-        return result
-    }
+
     async function run(){
         active=true
         const worker=__chFixtures(api,signal,browserDefaults,phase,locations)
@@ -493,9 +476,9 @@ function __chSuite(api,browserDefaults) {
             signal({event:"slotEnd"})
             try{api.expect._finish(true)}catch(e){info._record(e)}
             info._elapsed()
-            const {status,expectedStatus,errors,steps,attachments,annotations}=info
+            const {status,expectedStatus,errors,attachments,annotations}=info
             current=undefined
-            signal({event:"end",status,expectedStatus,errors:reportErrors(errors),steps:orderedSteps(steps),attachments,annotations,_pageSnapshot:pageSnapshot,_blocked:blocked})
+            signal({event:"end",status,expectedStatus,errors:reportErrors(errors),attachments,annotations,_pageSnapshot:pageSnapshot,_blocked:blocked})
             if(unexpected())break
         }
         return null
