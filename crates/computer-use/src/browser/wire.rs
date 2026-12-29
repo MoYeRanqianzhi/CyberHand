@@ -260,10 +260,10 @@ impl Wire {
         self.request(message(session, method, params), method, None)
     }
 
-    // The wait owns the deadline and observes destruction of the
-    // execution world. A pending predicate or a suspended frame can
-    // legitimately outlive the ordinary transport watchdog.
-    pub(super) async fn wait_evaluation(
+    // A pending predicate, suspended frame or navigation can outlive
+    // the ordinary transport watchdog. The owning operation enforces
+    // its own deadline and observes closure of the page or world.
+    pub(super) async fn wait_call(
         &self,
         session: &str,
         method: &str,

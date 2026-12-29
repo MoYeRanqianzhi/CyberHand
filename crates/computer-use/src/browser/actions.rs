@@ -29,10 +29,20 @@ pub(super) fn number(p: &Value, name: &str) -> Result<f64> {
         .as_f64()
         .with_context(|| format!("expected number {name}"))
 }
-// A pasted locator may cross a frame boundary. Resolve its owners using
-// the normal frame path, before either transport queries the final DOM.
-// A structured target is already resolved into steps by the interpreter.
-pub(super) fn expand_locator(p: &mut Value) -> Result<()> {
+// Apply the same checks before resolving selectors on either transport.
+// A pasted locator may cross a frame boundary. The interpreter already
+// supplies the individual steps for a structured target.
+pub(super) fn prepare_command(p: &mut Value) -> Result<()> {
+    // Do not turn a fractional timeout into an unlimited wait. Keep
+    // the same integral millisecond value on both sides of the wire.
+    if let Some(raw) = p.get_mut("timeout").filter(|value| !value.is_null()) {
+        let ms = raw.as_f64().context("expected a timeout in milliseconds")?;
+        ensure!(
+            (0.0..=9_007_199_254_740_991.0).contains(&ms),
+            "expected a non-negative timeout"
+        );
+        *raw = json!(ms.ceil() as u64);
+    }
     if matches!(p["action"].as_str(), Some("add-script" | "add-style")) {
         ensure!(
             matches!((p.get("url"), p.get("content")), (Some(Value::String(s)), None) | (None, Some(Value::String(s))) if !s.is_empty()),
@@ -204,7 +214,20 @@ fn validate_load_state(state: &str) -> Result<()> {
 }
 
 pub(super) fn duration(p: &Value) -> Duration {
-    Duration::from_millis(p["timeout"].as_u64().unwrap_or(30_000).min(300_000))
+    Duration::from_millis(p["timeout"].as_u64().unwrap_or(30_000))
+}
+
+// A zero action timeout disables its local timer. The task still
+// belongs to its controller and is dropped on cancellation or close.
+pub(super) async fn timed<F: Future>(
+    limit: Duration,
+    task: F,
+) -> std::result::Result<F::Output, tokio::time::error::Elapsed> {
+    if limit.is_zero() {
+        Ok(task.await)
+    } else {
+        timeout(limit, task).await
+    }
 }
 
 /// Whether a browser command uses the page's input sequence. Hosts
@@ -255,7 +278,7 @@ impl Browser {
     /// instance and tab alongside the result. An explicit ID always wins
     /// over selection and a stale explicit ID never falls back to it.
     pub async fn execute(&mut self, mut request: Value) -> Result<Value> {
-        expand_locator(&mut request)?;
+        prepare_command(&mut request)?;
         // The app may not have a renderer yet. Main-process calls never
         // fall back to the selected page or enter a page's tracing data.
         if let Some(action) = request["action"]
@@ -366,7 +389,7 @@ impl Browser {
             name if name.starts_with("credentials-") => {
                 Box::pin(self.credential_command(&tab, name, &request)).await?
             }
-            name if name.starts_with("clock-") => timeout(
+            name if name.starts_with("clock-") => timed(
                 duration(&request),
                 Box::pin(self.clock_command(&tab, &request)),
             )
@@ -376,7 +399,7 @@ impl Browser {
                 Box::pin(self.video_artifact(&tab, &action)).await?
             }
             "download" | "download-save" | "download-cancel" | "download-delete"
-            | "download-read" | "download-path" => timeout(
+            | "download-read" | "download-path" => timed(
                 duration(&request),
                 Box::pin(self.download(&tab, &action, &request)),
             )
@@ -498,135 +521,26 @@ impl Browser {
                 tab = self.selected.clone();
                 json!({"id":id})
             }
-            _ => 'command: {
-                // A service worker belongs to its context. It need not
-                // have a live tab, and changing the selected page must
-                // never redirect an evaluation or a network read.
-                let context_worker =
-                    request["contextWide"] == true && request["worker"].is_string();
-                let mut page = if context_worker {
-                    ensure!(
-                        matches!(
-                            action.as_str(),
-                            "eval" | "request-metadata" | "response-body"
-                        ) || action.starts_with("handle-"),
-                        "expected worker evaluation or request details"
-                    );
-                    let name = text(&request, "context")?;
-                    Box::pin(self.service_worker(Some(name), text(&request, "worker")?)).await?
-                } else {
-                    self.page(Some(&tab))?
-                };
-                if request.get("_script").is_some() {
-                    page.run = Some(super::callbacks::run_id(&request)?);
-                    // Keep executable factories separate from the plain
-                    // selector steps and from options visible to the page.
-                    if let Some(sources) =
-                        request.as_object_mut().unwrap().remove("_selectorEngines")
-                    {
-                        page.engines = Some(std::sync::Arc::new(serde_json::from_value(sources)?));
-                    }
-                }
-                if context_worker {
-                    ensure!(
-                        request.get("frameId").is_none()
-                            && request.get("frame").is_none()
-                            && request.get("target").is_none()
-                            && request["frames"].as_array().is_none_or(Vec::is_empty),
-                        "service workers do not have a DOM"
-                    );
-                } else if let Some(id) = request["worker"].as_str() {
-                    ensure!(
-                        action.starts_with("handle-") || action == "eval",
-                        "expected worker evaluation"
-                    );
-                    page = page.worker(id).await?;
-                } else if let Some(id) = request["frameId"].as_str() {
-                    page = page.frame_by_id(id).await?;
-                }
-                if let Some(frame) = request.get("frame")
-                    && !action.starts_with("webmcp-")
-                {
-                    page = page.frame(&Locator::from_value(frame)?).await?;
-                }
-                // An empty collection still calls evaluateAll once in
-                // the initiating frame, even when an intermediate
-                // iframe no longer exists. Never evaluate a trailing
-                // selector in an ancestor that happened to survive.
-                let collection = (action == "handle-eval"
-                    && request["all"] == true
-                    && request["frames"]
-                        .as_array()
-                        .is_some_and(|frames| !frames.is_empty()))
-                .then(|| page.clone());
-                for frame in request["frames"].as_array().into_iter().flatten() {
-                    let owner = Locator::from_value(frame)?;
-                    // An immediate presence probe must not auto-wait for a
-                    // frame that has already been removed by its handler.
-                    let absent = match action.as_str() {
-                        "visible" | "attached" | "handle-wait" => Some(json!(false)),
-                        "hidden" | "detached" => Some(json!(true)),
-                        "count" => Some(json!(0)),
-                        "texts" | "handle-nodes" => Some(json!([])),
-                        "handle-node" => Some(Value::Null),
-                        "handle-eval" if collection.is_some() => Some(Value::Null),
-                        "wait-for"
-                            if matches!(request["state"].as_str(), Some("hidden" | "detached")) =>
-                        {
-                            Some(json!(true))
-                        }
-                        "wait-for" => Some(json!(false)),
-                        "aria-snapshot-json" if request["_expect"] == true => Some(Value::Null),
-                        "assertion-value" if request["list"] == true => Some(json!({"value":[]})),
-                        "assertion-value" => Some(json!({"missing":true})),
-                        _ => None,
-                    };
-                    page = if let Some(result) = absent {
-                        let node = page.resolve(&owner, "node", &json!({})).await?;
-                        if node.get("retry").is_some() {
-                            if let Some(origin) = collection {
-                                page = origin;
-                                request.as_object_mut().unwrap().remove("target");
-                                break;
-                            }
-                            break 'command result;
-                        }
-                        page.frame_from_node(&node).await?
-                    } else {
-                        page.frame(&owner).await?
-                    };
-                }
-                if page.frame.is_none()
-                    && request.get("worker").is_none()
-                    && (request.get("target").is_some()
-                        || request.get("ref").is_some()
-                        || request.get("selector").is_some())
-                    && let Ok(locator) = target(&request)
-                    && let Some(reference) = locator
-                        .leading_reference()
-                        .and_then(|name| page.aria_reference(name))
-                    && page.frame_id().await? != reference.frame
-                {
-                    page = page.frame_by_id(&reference.frame).await?;
-                }
-                // The same operation deadline covers lookup, hit testing,
-                // protocol calls and waits. Keeping a small cleanup margin
-                // lets the more specific locator timeout reach the caller.
-                let limit = duration(&request) + Duration::from_millis(100);
-                let operation = Box::pin(page.perform(&action, &mut request, trace));
-                if matches!(
+            _ => {
+                // Include lookup of every frame owner in the deadline.
+                // Predicate retries and explicit sleeps have one timer of
+                // their own across all attempts.
+                let limit = if matches!(
                     action.as_str(),
                     "handle-wait" | "wait-for-timeout" | "wait-for" | "handle-node"
                 ) {
-                    // The retry loop owns the predicate deadline. A
-                    // requested sleep owns its timer directly, even
-                    // when longer than the ordinary action deadline.
-                    operation.await?
+                    Duration::ZERO
                 } else {
-                    timeout(limit, operation).await.with_context(|| {
-                        format!("{action} timed out. Inspect the page before repeating it")
-                    })??
-                }
+                    duration(&request)
+                };
+                timed(
+                    limit,
+                    Box::pin(self.page_command(&tab, &action, request, trace)),
+                )
+                .await
+                .with_context(|| {
+                    format!("{action} timed out. Inspect the page before repeating it")
+                })??
             }
         };
         let mut response = json!({"browserId":self.id,"tab":tab});
@@ -661,6 +575,121 @@ impl Browser {
             response["dialog"] = dialog;
         }
         Ok(response)
+    }
+
+    async fn page_command(
+        &self,
+        tab: &str,
+        action: &str,
+        mut request: Value,
+        trace: Option<&super::trace::Action>,
+    ) -> Result<Value> {
+        // A service worker belongs to its context. It need not
+        // have a live tab, and changing the selected page must
+        // never redirect an evaluation or a network read.
+        let context_worker = request["contextWide"] == true && request["worker"].is_string();
+        let mut page = if context_worker {
+            ensure!(
+                matches!(action, "eval" | "request-metadata" | "response-body")
+                    || action.starts_with("handle-"),
+                "expected worker evaluation or request details"
+            );
+            let name = text(&request, "context")?;
+            Box::pin(self.service_worker(Some(name), text(&request, "worker")?)).await?
+        } else {
+            self.page(Some(tab))?
+        };
+        if request.get("_script").is_some() {
+            page.run = Some(super::callbacks::run_id(&request)?);
+            // Keep executable factories separate from the plain
+            // selector steps and from options visible to the page.
+            if let Some(sources) = request.as_object_mut().unwrap().remove("_selectorEngines") {
+                page.engines = Some(std::sync::Arc::new(serde_json::from_value(sources)?));
+            }
+        }
+        if context_worker {
+            ensure!(
+                request.get("frameId").is_none()
+                    && request.get("frame").is_none()
+                    && request.get("target").is_none()
+                    && request["frames"].as_array().is_none_or(Vec::is_empty),
+                "service workers do not have a DOM"
+            );
+        } else if let Some(id) = request["worker"].as_str() {
+            ensure!(
+                action.starts_with("handle-") || action == "eval",
+                "expected worker evaluation"
+            );
+            page = page.worker(id).await?;
+        } else if let Some(id) = request["frameId"].as_str() {
+            page = page.frame_by_id(id).await?;
+        }
+        if let Some(frame) = request.get("frame")
+            && !action.starts_with("webmcp-")
+        {
+            page = page
+                .frame_with_timeout(&Locator::from_value(frame)?, &request["timeout"])
+                .await?;
+        }
+        // An empty collection still calls evaluateAll once in
+        // the initiating frame, even when an intermediate
+        // iframe no longer exists. Never evaluate a trailing
+        // selector in an ancestor that happened to survive.
+        let collection = (action == "handle-eval"
+            && request["all"] == true
+            && request["frames"]
+                .as_array()
+                .is_some_and(|frames| !frames.is_empty()))
+        .then(|| page.clone());
+        for frame in request["frames"].as_array().into_iter().flatten() {
+            let owner = Locator::from_value(frame)?;
+            // An immediate presence probe must not auto-wait for a
+            // frame that has already been removed by its handler.
+            let absent = match action {
+                "visible" | "attached" | "handle-wait" => Some(json!(false)),
+                "hidden" | "detached" => Some(json!(true)),
+                "count" => Some(json!(0)),
+                "texts" | "handle-nodes" => Some(json!([])),
+                "handle-node" => Some(Value::Null),
+                "handle-eval" if collection.is_some() => Some(Value::Null),
+                "wait-for" if matches!(request["state"].as_str(), Some("hidden" | "detached")) => {
+                    Some(json!(true))
+                }
+                "wait-for" => Some(json!(false)),
+                "aria-snapshot-json" if request["_expect"] == true => Some(Value::Null),
+                "assertion-value" if request["list"] == true => Some(json!({"value":[]})),
+                "assertion-value" => Some(json!({"missing":true})),
+                _ => None,
+            };
+            page = if let Some(result) = absent {
+                let node = page.resolve(&owner, "node", &json!({})).await?;
+                if node.get("retry").is_some() {
+                    if let Some(origin) = collection {
+                        page = origin;
+                        request.as_object_mut().unwrap().remove("target");
+                        break;
+                    }
+                    return Ok(result);
+                }
+                page.frame_from_node(&node).await?
+            } else {
+                page.frame_with_timeout(&owner, &request["timeout"]).await?
+            };
+        }
+        if page.frame.is_none()
+            && request.get("worker").is_none()
+            && (request.get("target").is_some()
+                || request.get("ref").is_some()
+                || request.get("selector").is_some())
+            && let Ok(locator) = target(&request)
+            && let Some(reference) = locator
+                .leading_reference()
+                .and_then(|name| page.aria_reference(name))
+            && page.frame_id().await? != reference.frame
+        {
+            page = page.frame_by_id(&reference.frame).await?;
+        }
+        Box::pin(page.perform(action, &mut request, trace)).await
     }
 }
 
@@ -769,7 +798,7 @@ impl Page<'_> {
             "coverage-start" | "coverage-stop" => return Box::pin(self.coverage(p)).await,
             "goto" => {
                 let result = self
-                    .navigate_with_referer(text(p, "url")?, until, p["referer"].as_str())
+                    .navigate_document(text(p, "url")?, until, p["referer"].as_str())
                     .await?;
                 if p["response"] == true {
                     if result["loaderId"].is_null() {

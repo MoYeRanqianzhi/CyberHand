@@ -7,6 +7,9 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
         constructor(message){super(message);this.name="TimeoutError"}
     }}
     const checkSignal=__chCheckSignal
+    // A pending navigation can depend on the next action in Promise.all.
+    // Give the interpreter control while the browser waits for events.
+    const navigationActions=["goto","reload","go-back","go-forward","set-content","wait-for-url","wait-for-load-state"]
     const list = value => Array.isArray(value) ? value : [value]
     // Only the paths branch requests access to host files. An empty
     // array clears the input and requires no workspace authorization.
@@ -232,14 +235,14 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 options._callbacks=true
                 options._debugger=true
             }
-            if(["handle-eval","handle-wait","handle-property","handle-json","pick-locator","add-script","add-style","wait-for-timeout","wait-for","handle-node"].includes(action) || signal)options._cooperative=true
+            if(navigationActions.includes(action) || ["handle-eval","handle-wait","handle-property","handle-json","pick-locator","add-script","add-style","wait-for-timeout","wait-for","handle-node"].includes(action) || signal)options._cooperative=true
             if(action.startsWith("handle-") || action==="add-script" || action==="add-style" || options._console)usedHandles=true
             if(usedHandles)options._handles=true
             if(handlers.size || options._dialogs || action==="cdp-send" || action==="pick-locator" || signal)options._callbacks=true
             if(cdp.active() && !action.startsWith("cdp-"))options._cdp=true
             if (name !== undefined) options.session = name
             if (id && !["open","attach","connect"].includes(action)) options.browserId = id
-            const limit = ["goto","reload","go-back","go-forward","set-content","wait-for-url"].includes(action)
+            const limit = navigationActions.includes(action)
                 ? navigationTimeout ?? timeout : timeout
             if (limit !== undefined && options.timeout === undefined) options.timeout = limit
             const check=overlays?.prepare(action,options)
@@ -306,7 +309,8 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             catch (error) {
                 checkSignal(signal)
                 const message=error.error || error.message || String(error)
-                if(["handle-wait","handle-node","wait-for","set-content","click","press"].includes(action) && /timed out|timeout .* exceeded|deadline has elapsed/i.test(message))
+                if((navigationActions.includes(action) || options.target || ["handle-wait","handle-node","wait-for","screenshot","pdf"].includes(action))
+                    && /timed out|timeout .* exceeded|deadline has elapsed/i.test(message))
                     throw new errors.TimeoutError(message)
                 throw new Error(message)
             }
@@ -758,6 +762,11 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     }
                 }
             }
+            // Page settings take precedence over inherited context
+            // settings, even for the page's ordinary action timeout.
+            function navigationLimit(opts) {
+                return state.navigationTimeout??state.timeout??opts.navigationTimeout??opts.timeout??navigationTimeout??timeout
+            }
             async function raw(action, params={}) {
                 if (state.closed && action!=="events") throw new Error("Page was closed")
                 if(frame?.detached)throw new Error("Frame detached")
@@ -775,8 +784,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 if(frame?.parentId)p.frameId=frame.id
                 if (state.tab) p.tab=state.tab
                 const opts=context(state.ctx)._options
-                const nav=["goto","reload","go-back","go-forward","set-content","wait-for-url"].includes(action)
-                const limit=(nav ? state.navigationTimeout ?? opts.navigationTimeout : undefined) ?? state.timeout ?? opts.timeout
+                const limit=navigationActions.includes(action) ? navigationLimit(opts) : state.timeout ?? opts.timeout
                 if (limit !== undefined && p.timeout===undefined) p.timeout=limit
                 // The signal is local to this interpreter. Only a pending
                 // native operation can be abandoned, never its siblings.
@@ -1307,7 +1315,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             // Its event remains visible even if the predicate is async.
             async function waitNavigation(url,opts,includeCurrent){
                 const defaults=context(state.ctx)._options
-                const ms=opts.timeout??state.navigationTimeout??defaults.navigationTimeout??state.timeout??defaults.timeout??navigationTimeout??timeout??30000
+                const ms=opts.timeout??navigationLimit(defaults)??30000
                 const end=ms?Date.now()+ms:Infinity
                 const selectedFrame=()=>frame?page:page.mainFrame()
                 const matches=__chMatchURL(url,page._baseURL(),true)
@@ -1566,8 +1574,8 @@ function __chLocatorHandlers(state,delay){
     function active(){return !busy && entries.size>0}
     function prepare(action,options){
         if(!active() || options.force || !(options._expect || (options.target && actions.includes(action))))return
-        const budget=Math.min(300000,options.timeout===0?300000:options.timeout??30000)
-        const end=Date.now()+budget
+        const budget=options.timeout??30000
+        const end=budget===0?Infinity:Date.now()+budget
         function remaining(phase){
             const left=end-Date.now()
             if(left<=0)throw new Error("Timeout "+budget+"ms exceeded while "+phase)
@@ -1576,8 +1584,8 @@ function __chLocatorHandlers(state,delay){
         return async ()=>{
             if(!active())return
             let phase="checking locator handlers"
-            const timer=delay()
-            const alarm=timer.wait(remaining(phase))
+            const timer=budget===0?null:delay()
+            const alarm=timer?.wait(remaining(phase))
             // Keep a timed-out callback marked busy until it actually
             // returns. It may be awaiting a promise owned by the script.
             async function invoke(){
@@ -1585,7 +1593,7 @@ function __chLocatorHandlers(state,delay){
                 try{
                     for(const entry of Array.from(entries)){
                         if(!entries.has(entry))continue
-                        const visible=async()=>entry.locator.isVisible({timeout:remaining(phase)})
+                        const visible=async()=>entry.locator.isVisible({timeout:budget===0?0:remaining(phase)})
                         if(!await visible() || !entries.has(entry))continue
                         phase="running locator handler"
                         remaining(phase)
@@ -1598,6 +1606,7 @@ function __chLocatorHandlers(state,delay){
                     }
                 }finally{busy=false}
             }
+            if(!timer)return invoke()
             try{
                 await Promise.race([invoke(),alarm.then(()=>{throw new Error("Timeout "+budget+"ms exceeded while "+phase)})])
                 options.timeout=remaining(phase)

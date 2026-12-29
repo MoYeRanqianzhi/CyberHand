@@ -318,7 +318,17 @@ impl<'b> Page<'b> {
     /// children the protocol target changes, while pointer input must still
     /// use the original page's coordinate space.
     pub async fn frame(&self, locator: &Locator) -> Result<Page<'b>> {
-        let description = self.node(locator).await?;
+        self.frame_with_timeout(locator, &Value::Null).await
+    }
+
+    pub(super) async fn frame_with_timeout(
+        &self,
+        locator: &Locator,
+        timeout: &Value,
+    ) -> Result<Page<'b>> {
+        let description = self
+            .query(locator, "node", json!({"timeout":timeout}))
+            .await?;
         self.frame_from_node(&description).await
     }
 
@@ -551,8 +561,8 @@ impl<'b> Page<'b> {
         operation: &str,
         options: Value,
     ) -> Result<Value> {
-        let deadline = Instant::now()
-            + Duration::from_millis(options["timeout"].as_u64().unwrap_or(5000).min(300_000));
+        let limit = super::actions::duration(&options);
+        let deadline = (!limit.is_zero()).then(|| Instant::now() + limit);
         let mut point = None;
         loop {
             let result = match self.resolve(locator, operation, &options).await {
@@ -582,7 +592,7 @@ impl<'b> Page<'b> {
             } else {
                 return Ok(result);
             };
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
                 bail!("locator timed out: {reason}")
             }
             sleep(Duration::from_millis(if point.is_some() { 20 } else { 50 })).await;

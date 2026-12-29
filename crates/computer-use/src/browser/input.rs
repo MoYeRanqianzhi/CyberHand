@@ -729,14 +729,9 @@ impl Page<'_> {
             })
             .await
         };
-        let limit = super::actions::duration(options);
-        if limit.is_zero() {
-            wait.await
-        } else {
-            tokio::time::timeout(limit, wait)
-                .await
-                .context("timed out waiting for navigation after input")?
-        }
+        super::actions::timed(super::actions::duration(options), wait)
+            .await
+            .context("timed out waiting for navigation after input")?
     }
 
     pub async fn insert_text(&self, text: &str) -> Result<()> {
@@ -1140,7 +1135,8 @@ impl Page<'_> {
         let delay = options["delay"].as_u64().unwrap_or(0);
         ensure!(delay <= 60_000, "pointer delay exceeds 60000 ms");
         let mask = button_mask(button)?;
-        let deadline = tokio::time::Instant::now() + super::actions::duration(options);
+        let limit = super::actions::duration(options);
+        let deadline = (!limit.is_zero()).then(|| tokio::time::Instant::now() + limit);
         loop {
             self.move_to(x, y, 1).await?;
             let Some(l) = target.filter(|_| options["force"] != true) else {
@@ -1160,7 +1156,7 @@ impl Page<'_> {
                 break;
             }
             ensure!(
-                tokio::time::Instant::now() < deadline,
+                deadline.is_none_or(|end| tokio::time::Instant::now() < end),
                 "target moved, is obscured or unable to receive input"
             );
             sleep(Duration::from_millis(16)).await;

@@ -563,7 +563,7 @@ impl ApiRequestContext {
             if timeout == 0 {
                 task.await
             } else {
-                tokio::time::timeout(Duration::from_millis(timeout.min(300_000)), task)
+                tokio::time::timeout(Duration::from_millis(timeout), task)
                     .await
                     .context("API request timed out")
                     .and_then(|r| r)

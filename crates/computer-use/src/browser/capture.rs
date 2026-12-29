@@ -324,8 +324,8 @@ impl<'a> Page<'a> {
     /// tab selection. A locator inside a child frame uses the whole tab's
     /// rendering surface and its own frame's live bounding box.
     pub async fn screenshot(&self, options: ScreenshotOptions) -> Result<Vec<u8>> {
-        let limit = std::time::Duration::from_millis(options.timeout.unwrap_or(30000).min(300000));
-        let data = tokio::time::timeout(limit, Box::pin(self.shot(&options, false)))
+        let limit = std::time::Duration::from_millis(options.timeout.unwrap_or(30000));
+        let data = super::actions::timed(limit, Box::pin(self.shot(&options, false)))
             .await
             .context("screenshot timed out")??;
         Ok(STANDARD.decode(data)?)

@@ -1566,8 +1566,8 @@ def check_targeted_input(cli):
         const result=[]
         for(const kind of ["click","press"]){
             await page.setContent('<form action="/form-result"><input name="kind" value="'+kind+'"><button>Submit</button></form>')
-            if(kind==="click")await page.locator("button").click()
-            else await page.locator("input").press("Enter")
+            if(kind==="click")await page.locator("button").click({timeout:0})
+            else await Promise.all([page.waitForURL("**/form-result?kind=press",{timeout:0}),page.locator("input").press("Enter")])
             result.push(new URL(page.url()).search)
             await page.waitForLoadState()
         }

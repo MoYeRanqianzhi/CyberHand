@@ -576,7 +576,7 @@ impl Page<'_> {
             let mut animation = None;
             loop {
                 let result = wire
-                    .wait_evaluation(&self.session, method, params.clone())
+                    .wait_call(&self.session, method, params.clone())
                     .await?;
                 if result.get("exceptionDetails").is_some() {
                     return value(result);
@@ -614,7 +614,7 @@ impl Page<'_> {
                             id
                         }
                     };
-                    let frame=wire.wait_evaluation(&self.session,"Runtime.callFunctionOn",json!({
+                    let frame=wire.wait_call(&self.session,"Runtime.callFunctionOn",json!({
                         "executionContextId":id,"awaitPromise":true,"returnByValue":true,
                         "functionDeclaration":"function(){return new Promise(requestAnimationFrame)}"
                     })).await?;

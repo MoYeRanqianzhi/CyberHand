@@ -418,7 +418,13 @@ impl Channel {
                     let mut params=request.get("params").cloned().unwrap_or_else(||json!({}));
                     ensure!(params.is_object(),"expected channel parameters");
                     if let Some(ms)=request["metadata"]["timeout"].as_f64(){
-                        params["timeout"]=json!(if ms>0.{ms.ceil().clamp(1.,300000.) as u64}else if matches!(method,"waitForFunction"|"waitForSelector"|"waitForElementState"){0}else{300000});
+                        // The SDK transmits zero for a call without a deadline.
+                        // Cancellation and disconnection still drop its work.
+                        if !(0.0..=9_007_199_254_740_991.0).contains(&ms) {
+                            self.reply(id,Err(anyhow::anyhow!("invalid command timeout")));
+                            continue
+                        }
+                        params["timeout"]=json!(ms.ceil() as u64);
                     }
                     if matches!(method,"disconnectFromReusedContext"|"newContextForReuse") &&
                         self.objects.get(guid).is_some_and(|o|o.kind=="Browser"){

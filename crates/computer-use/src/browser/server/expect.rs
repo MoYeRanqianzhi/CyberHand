@@ -250,11 +250,18 @@ impl Check {
     }
 
     async fn wait(&self, log: &mut Vec<String>, last: &mut Option<Value>) -> Result<bool> {
-        let deadline = Instant::now() + self.limit;
+        let deadline = (!self.limit.is_zero()).then(|| Instant::now() + self.limit);
+        // The assertion may run until cancelled. Bound each independent
+        // sample so a suspended frame still yields to the next attempt.
+        let remaining_time = || {
+            deadline.map_or(Duration::from_secs(30), |end| {
+                end.saturating_duration_since(Instant::now())
+            })
+        };
         let mut delay = Duration::from_millis(25);
         let mut first = true;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = remaining_time();
             if !first && remaining.is_zero() {
                 break;
             }
@@ -304,9 +311,10 @@ impl Check {
                         return Err(Failure::invalid(e));
                     }
                 }
-                Err(_) => break,
+                Err(_) if deadline.is_some() => break,
+                Err(_) => {}
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = remaining_time();
             if left.is_zero() {
                 break;
             }

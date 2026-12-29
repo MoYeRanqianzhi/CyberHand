@@ -1124,6 +1124,22 @@ impl Page<'_> {
         until: &str,
         referer: Option<&str>,
     ) -> Result<Value> {
+        timeout(
+            Duration::from_secs(30),
+            self.navigate_document(url, until, referer),
+        )
+        .await
+        .with_context(|| format!("navigation did not reach {until}"))?
+    }
+
+    // Dispatch owns the action budget, including the renderer reply,
+    // redirects and any quiet interval for networkidle.
+    async fn navigate_document(
+        &self,
+        url: &str,
+        until: &str,
+        referer: Option<&str>,
+    ) -> Result<Value> {
         let parsed = navigation_url(url, self.browser.wire.state(|s| s.allow_file_navigation))?;
         ensure!(
             matches!(
@@ -1156,20 +1172,20 @@ impl Page<'_> {
         }
         // A cross-site navigation may retire the current child session
         // before its reply. The tab owns the frame across renderer swaps.
-        let mut result = self
-            .browser
-            .wire
-            .call(&self.top, "Page.navigate", params)
-            .await?;
+        let wire = &self.browser.wire;
+        let mut result = tokio::select! {
+            biased;
+            _ = wire.detached(self.top.clone()) => bail!("page closed during navigation"),
+            reply = wire.wait_call(&self.top, "Page.navigate", params) => reply?,
+        };
         if let Some(error) = result["errorText"].as_str() {
             bail!("navigation failed: {error}");
         }
         if let Some(mut loader) = result["loaderId"].as_str().map(str::to_owned) {
             let mut redirects = 0;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            tokio::time::timeout_at(
-                deadline,
-                self.browser.wire.wait(|s| {
+            self.browser
+                .wire
+                .wait(|s| {
                     let Some(t) = s.find(&self.top) else {
                         return Some(Err(anyhow::anyhow!("page closed during navigation")));
                     };
@@ -1235,17 +1251,13 @@ impl Page<'_> {
                                 }
                     });
                     (t.dialog.is_some() || replayed || reached).then_some(Ok(()))
-                }),
-            )
-            .await
-            .with_context(|| format!("navigation did not reach {until}"))???;
+                })
+                .await??;
             if redirects > 0 {
                 result["loaderId"] = json!(loader);
             }
             if until == "networkidle" {
-                tokio::time::timeout_at(deadline, self.wait_network_idle(Some(&loader)))
-                    .await
-                    .context("navigation did not reach networkidle")??;
+                self.wait_network_idle(Some(&loader)).await?;
             }
         }
         Ok(result)
