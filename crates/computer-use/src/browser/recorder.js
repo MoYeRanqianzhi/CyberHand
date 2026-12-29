@@ -1,6 +1,6 @@
 // This runs in an isolated world. Do not expose recorder state to the
 // document or consume synthetic events dispatched by application scripts.
-(key,{sensitive,...query},attribute,inspect=false,autoExpect=false)=>{
+(key,{sensitive,query:matchSelector,...query},attribute,inspect=false,autoExpect=false)=>{
     // The plain recorder only needs input classification. A channel
     // feed additionally requests semantic node metadata for each event.
     const semantics=attribute===undefined?null:query
@@ -38,28 +38,26 @@
         return parts.join("")
     }
     function locate(el){
+        // Verify the locator with the same shadow traversal, accessible
+        // names and whitespace rules as replay. A single light-DOM match
+        // can still belong to a different element than the one clicked.
+        const only=(by,value,options)=>{
+            const matches=matchSelector(document,{by,value,options})
+            return matches.length===1 && matches[0]===el
+        }
         const test=el.getAttribute(attribute)
-        if(test && document.querySelectorAll('['+CSS.escape(attribute)+'="'+CSS.escape(test)+'"]').length===1)
-            return ["test",test]
-        if(semantics && !el.isContentEditable && el.type!=="password"){
-            const role=semantics.role(el)
-            // Prefer a named role when it identifies exactly one target.
-            // Ambiguous names fall back to a scoped CSS locator.
-            if(["button","link","textbox","searchbox","checkbox","radio","combobox","spinbutton"].includes(role)){
-                const name=semantics.label(el)
-                if(name.length<=160 && Array.from(document.querySelectorAll(el.localName+', [role]'))
-                    .filter(node=>semantics.role(node)===role && (!name||semantics.label(node)===name)).length===1)
-                    return [role,name]
+        if(test && only("testId",test,{attribute}))return ["test",test]
+        if(!el.isContentEditable && el.type!=="password"){
+            const role=query.role(el)
+            if(role==="button" || role==="link" ||
+                semantics && ["textbox","searchbox","checkbox","radio","combobox","spinbutton"].includes(role)){
+                const name=query.label(el)
+                if(name.length<=160 && (name || semantics) &&
+                    only("role",role,name?{name,exact:true}:{}))return [role,name]
             }
         }
         const name=el.getAttribute("aria-label")
-        if(name && document.querySelectorAll('[aria-label="'+CSS.escape(name)+'"]').length===1)
-            return ["label",name]
-        const text=el.textContent?.trim().replace(/\s+/g," ")
-        if((el.localName==="button" || el.localName==="a" && el.hasAttribute("href")) &&
-            text && text.length<=100 && !el.hasAttribute("aria-labelledby") &&
-            Array.from(document.querySelectorAll(el.localName)).filter(e=>e.textContent.trim().replace(/\s+/g," ")===text).length===1)
-            return [el.localName==="a"?"link":"button",text]
+        if(name && only("label",name,{exact:true}))return ["label",name]
         return ["css",css(el)]
     }
     // Identity is local to this registration and document. Never read

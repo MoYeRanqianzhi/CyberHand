@@ -148,7 +148,22 @@ impl Language {
         let (method, params) = match by {
             "css" => ("locator", val),
             "test" => ("getByTestId", val),
-            "label" => ("getByLabel", val),
+            "label" => {
+                let args = match self {
+                    Self::JavaScript => format!("{val}, {{ exact: true }}"),
+                    Self::Python(_) => format!("{val}, exact=True"),
+                    Self::Java => format!(
+                        "{val}, new {}.GetByLabelOptions().setExact(true)",
+                        if frames.is_empty() {
+                            "Page"
+                        } else {
+                            "FrameLocator"
+                        }
+                    ),
+                    Self::CSharp => format!("{val}, new() {{ Exact = true }}"),
+                };
+                ("getByLabel", args)
+            }
             _ => {
                 let mut role = match self {
                     Self::Java => format!("AriaRole.{}", by.to_ascii_uppercase()),
@@ -157,17 +172,17 @@ impl Language {
                 };
                 if !name.is_empty() {
                     role.push_str(&match self {
-                        Self::JavaScript => format!(", {{ name: {val} }}"),
-                        Self::Python(_) => format!(", name={val}"),
+                        Self::JavaScript => format!(", {{ name: {val}, exact: true }}"),
+                        Self::Python(_) => format!(", name={val}, exact=True"),
                         Self::Java => format!(
-                            ", new {}.GetByRoleOptions().setName({val})",
+                            ", new {}.GetByRoleOptions().setName({val}).setExact(true)",
                             if frames.is_empty() {
                                 "Page"
                             } else {
                                 "FrameLocator"
                             }
                         ),
-                        Self::CSharp => format!(", new() {{ Name = {val} }}"),
+                        Self::CSharp => format!(", new() {{ Name = {val}, Exact = true }}"),
                     })
                 }
                 ("getByRole", role)
@@ -248,14 +263,14 @@ fn selector(input: &Input, path: &[usize], attribute: &str) -> Option<String> {
     let q = json!(name);
     sel.push_str(&match by.as_str() {
         "css" => name.clone(),
-        "label" => format!("internal:label={q}i"),
+        "label" => format!("internal:label={q}s"),
         "test" => format!("internal:testid=[{attribute}={q}s]"),
         "button" | "link" | "textbox" | "searchbox" | "checkbox" | "radio" | "combobox"
         | "spinbutton" => {
             if name.is_empty() {
                 format!("internal:role={by}")
             } else {
-                format!("internal:role={by}[name={q}i]")
+                format!("internal:role={by}[name={q}s]")
             }
         }
         _ => return None,

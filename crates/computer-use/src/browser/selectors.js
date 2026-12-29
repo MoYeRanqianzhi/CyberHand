@@ -791,7 +791,7 @@ function (steps, operation, options, ...refs) {
       Array.from(field.labels||[],el=>el.textContent).join(" ")].join(" ")
     return field.type==="password" || /pass(word|code)?|token|cc-|one-time|secret|otp|cvc|cvv|密码|验证码/i.test(hint)
   }
-  if (operation==="semantics") return {label,role,computedRole,level,visible,exposed,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}
+  if (operation==="semantics") return {query,label,role,computedRole,level,visible,exposed,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}
   // The console and picker may keep this callback for the life
   // of a document. Release text and visibility caches after each use.
   if (operation==="normalizer") return node=>{
