@@ -251,7 +251,7 @@ pub fn pointer() -> Result<(Point, Option<Display>)> {
     Ok((o.physical(q), Some(o.display.clone())))
 }
 
-fn capture_error(status: i32) -> anyhow::Error {
+pub(super) fn capture_error(status: i32) -> anyhow::Error {
     match status {
         -2 | -3801 => anyhow::anyhow!(
             "allow Screen & System Audio Recording for CyberHand or its terminal in System Settings > Privacy & Security, then reopen it"

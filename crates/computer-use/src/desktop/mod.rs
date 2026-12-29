@@ -1,8 +1,12 @@
 //! Common physical input boundary. Mouse and key events are only issued here,
 //! never by an accessibility target or an untrusted transport command.
+#[cfg(target_os = "macos")]
+mod backdrop;
 mod capture;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(target_os = "macos")]
+pub use backdrop::{BackdropFrame, BackdropUpdate, WindowBackdrop};
 mod stop;
 #[cfg(windows)]
 #[doc(hidden)]

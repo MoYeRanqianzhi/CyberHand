@@ -9,6 +9,7 @@ fn main() {
     bridge
         .flag("-fobjc-arc")
         .flag("-fblocks")
+        .file("src/macos/backdrop.m")
         .file("src/macos/desktop.m")
         .file("src/macos/access.m")
         .file("src/macos/overlay.m")
