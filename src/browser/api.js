@@ -572,6 +572,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             const members = () => closed?[]:Array.from(pages.values()).filter(s => s.ctx===key && !s.closed)
             let closed=false
             const recordings=new Map()
+            let capture
             let manual
             // The file argument is validated before capture and again
             // on publication. A late disposable only owns its original
@@ -619,6 +620,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 include(source)
                 for(const s of pages.values())if(s.ctx===key)include(s.page._events)
                 include(ctx._events)
+                include(capture)
                 for(const events of subscriptions)await events.before()
                 try{return await invoke()}
                 finally{
@@ -738,6 +740,55 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             ctx._debug=__chDebugger(send,delay,()=>options.timeout??timeout)
             const remote=()=>ctx._channelDebug??=__chChannelDebugger(wide,delay,()=>options.timeout??timeout)
             Object.defineProperty(ctx,"debugger",{enumerable:true,get:()=>channel?remote().api():ctx._debug.api()})
+            // The recording can begin before the first page exists. A sink
+            // uses the same idle scheduler as page events. A plain export
+            // costs no polling and drains its queue on read or stop.
+            function recordingSink(sink){
+                let dispatching=false, failure
+                const events={
+                    listening:()=>!closed && capture===events && !failure,
+                    active:()=>!dispatching,
+                    failed:error=>{failure=error},
+                    async before(){if(failure)throw failure},
+                    async after(){
+                        if(!events.listening() || dispatching)return
+                        dispatching=true
+                        try{
+                            const result=await rawWide("recording-read",{recorderEvents:true,eventsOnly:true})
+                            events.deliver(result)
+                        }finally{dispatching=false}
+                    },
+                    deliver(result){
+                        const rows=result.events
+                        delete result.events
+                        if(failure)throw failure
+                        if(result.truncated)throw new Error("Context recording exceeded its event or program limit")
+                        for(const row of rows??[]){
+                            const state=closedPages.get(row.tab)??bind(row.tab,key)
+                            sink[row.event]?.(state.page,row.data,row.code)
+                        }
+                    }
+                }
+                return events
+            }
+            async function recorded(action,opts){
+                const current=capture
+                if(action==="recording-stop")capture=undefined
+                const result=await rawWide(action,{...opts,recorderEvents:!!current})
+                if(current)current.deliver(result)
+                return result
+            }
+            ctx.recording={
+                async start(options={},sink){
+                    const row=await rawWide("recording-start",{options:{testIdAttributeName:testIdAttribute,...options}})
+                    if(sink)listeners.watch(capture=recordingSink(sink))
+                    return row
+                },
+                read:()=>recorded("recording-read"),
+                stop:opts=>recorded("recording-stop",opts)
+            }
+            ctx._startRecording=async(options,sink)=>{await ctx.recording.start({language:"javascript",...options},sink)}
+            ctx._stopRecording=async()=>{await ctx.recording.stop()}
             ctx.showRecorder=ctx._showRecorder=async (options={})=>{
                 if(channel)return remote().show(options)
                 await wide("show-recorder",{options})

@@ -22,10 +22,10 @@ mod handlers;
 mod network;
 mod operations;
 mod recorder;
-pub(super) use recorder::{Inspector, parse_locator, replay_options};
+pub(super) use recorder::{ContextRecording, Inspector, parse_locator, replay_options};
 pub use recorder::{
-    RecorderContextOptions, RecorderLaunchOptions, RecorderLocation, RecorderMode, RecorderOptions,
-    RecorderOutput,
+    RecordedProgram, RecorderContextOptions, RecorderLaunchOptions, RecorderLocation, RecorderMode,
+    RecorderOptions, RecorderOutput,
 };
 mod recording;
 mod relay;

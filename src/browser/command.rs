@@ -80,7 +80,8 @@ Actions      click [--no-wait-after] [--scroll=auto|none]  dblclick  tap  check 
              downloads  download ID  download-save ID FILE  download-cancel ID  download-delete ID
              download-path ID  download-read ID --offset=N [--length=N]
              event-cursor  events --after=N  wait-for-event EVENT [--after=N]
-             recording-start  recording-read  recording-stop [FILE]
+             recording-start [--options=JSON]  recording-read  recording-stop [FILE]
+             Add --context-wide [--isolated-context=NAME] to each for a multi-page program.
              show-recorder [--options=JSON]  close-recorder  [--isolated-context=NAME]
              tracing-start [--name=PREFIX] [--title=NAME] [--live] [--aria-snapshots] [--coverage]
              tracing-start-chunk [TITLE] [--name=PREFIX]  tracing-stop-chunk [FILE | --discard]
@@ -993,7 +994,13 @@ fn publish_result(
         return Ok(());
     }
     let mime = if action == "recording-stop" {
-        "text/javascript".to_owned()
+        match out["result"]["language"].as_str() {
+            Some("python" | "python-async" | "python-pytest") => "text/x-python",
+            Some("java" | "java-junit") => "text/x-java-source",
+            Some("csharp" | "csharp-mstest" | "csharp-nunit" | "csharp-xunit") => "text/x-csharp",
+            _ => "text/javascript",
+        }
+        .to_owned()
     } else if action == "aria-snapshot" {
         "application/yaml".to_owned()
     } else if !artifact && out["result"].is_string() {
@@ -1017,12 +1024,19 @@ fn publish_result(
         "application/json" => ".json",
         "application/yaml" => ".yml",
         "text/javascript" => ".js",
+        "text/x-python" => ".py",
+        "text/x-java-source" => ".java",
+        "text/x-csharp" => ".cs",
         "text/plain" => ".txt",
         _ => ".bin",
     };
     let bytes = if let Some(data) = data {
         STANDARD.decode(data)?
     } else if action == "recording-stop" {
+        ensure!(
+            out["result"]["truncated"] != true,
+            "recording exceeded its limit, refusing to save an incomplete program"
+        );
         out["result"]["code"]
             .as_str()
             .context("missing recorded code")?
@@ -1072,6 +1086,12 @@ fn publish_result(
         }
     }
     if action == "recording-stop" {
+        if out["result"].get("events").is_some() {
+            receipt["events"] = out["result"]["events"].take();
+        }
+        if out["result"].get("language").is_some() {
+            receipt["language"] = out["result"]["language"].take();
+        }
         for key in ["inputs", "actions", "truncated"] {
             receipt[key] = out["result"][key].take();
         }

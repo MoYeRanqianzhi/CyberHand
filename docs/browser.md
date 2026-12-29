@@ -1480,15 +1480,31 @@ Harness 的浏览器在浮窗里管理。用 `/tasks` 选择「审阅」，或�
 
 在需要演示的标签上执行 `recording-start`，操作页面后用 `recording-read` 检查步骤。用 `recording-stop` 获取页面函数，或指定一个新文件保存。录制会忽略网页合成的点击，浏览器接收的自动化输入也会被录入。脚本中的 `page.recording.start()`、`read()`、`stop()` 也使用这一机制，脚本启动的录制只允许本次运行读取或停止，退出时自动释放。命令行启动的录制可以跨命令使用，脚本中的操作会被录入，但脚本不能结束这次录制。
 
+要把同一上下文中的多个标签和弹窗录成一个程序，可在打开第一页之前调用 `context.recording.start()`。不需要打开面板。默认生成可交给 `ch run` 的程序，也可用 `language` 选择下文的其他语言和测试框架。保存前请审阅网址、表单内容和动作，回放时另行提供 `inputs` 列出的敏感值。
+
+```js
+await context.recording.start({ language: "cyberhand" })
+const page = await context.newPage()
+await page.goto("https://example.org")
+const preview = await context.recording.read()
+const program = await context.recording.stop()
+if (program.truncated) throw new Error("录制超出容量")
+return program.code
+```
+
+可给 `start(options, sink)` 传入可选监听对象。其 `actionAdded`、`actionUpdated`、`signalAdded` 方法分别接收页面、动作或信号数据和生成的代码。读取后继续累积，超过容量会标记 `truncated`，不返回残缺的程序。单页录制和上下文录制可以并存。脚本也支持 Playwright 的 `_startRecording(options, sink)` 与 `_stopRecording()`。
+
+命令行在三个录制命令上都加 `--context-wide`，可同时用 `--isolated-context=名称` 指定上下文。MCP 的 `browser_start_recording`、`browser_read_recording`、`browser_stop_recording` 使用 `contextWide: true` 和可选的 `context`。Rust 的 `Browser` 和 `PlaywrightBrowser` 都提供 `start_recording`、`read_recording`、`stop_recording`，后两个方法返回 `RecordedProgram`。
+
 画布点击会保存相对于画布的 CSS 像素位置，其他控件在回放时重新定位。点击会保留鼠标键、修饰键和连击次数。录制普通文本编辑时按输入结果合并，非编辑区域的快捷键和单键操作记录为 `press`。
 
-连接远程 Playwright 服务端后，同一上下文中的多个标签可以分别开始和结束录制。最后一个标签停止时才会解除上下文订阅。回放函数由 Rust 根据结构化动作和定位器生成，忽略服务端附带的代码。对端没有明确标记为非敏感的填充值都需要在回放时传入，包括官方服务端录制的普通文本。遇到无法转换的操作时，只保留此前的步骤，并返回 `truncated: true`。
+连接远程 Playwright 服务端后，同一上下文中的多个标签可以分别开始和结束录制。最后一项录制停止时才会解除上下文订阅。回放函数由 Rust 根据结构化动作和定位器生成，忽略服务端附带的代码。对端没有明确标记为非敏感的填充值都需要在回放时传入，包括官方服务端录制的普通文本。遇到无法转换的操作时，只保留此前的步骤，并返回 `truncated: true`。
 
 在带界面的原生浏览器中，用 `ch browser show-recorder --options='{"mode":"recording"}'` 打开录制面板。默认针对当前标签所在的上下文，可用 `--isolated-context=名称` 指定其他上下文。点击面板里的关闭按钮或执行 `ch browser close-recorder` 结束。脚本用 `await context.showRecorder({mode:"recording"})` 和 `await context.closeRecorder()`。嵌入 Rust 程序时使用 `Browser::show_recorder`、`RecorderOptions` 和 `Browser::close_recorder`。启用浏览器控制的 MCP 提供 `browser_show_recorder` 与 `browser_close_recorder`。扩展连接无法创建面板所需的独立窗口。
 
 通过 Playwright 通道连接带界面的服务端时，脚本可以用 `await context.showRecorder({mode:"recording"})` 请求打开服务端的录制器。连接有界面的 CyberHand 服务端时，Playwright 客户端也可以用 `await context._showRecorder({mode: 'recording'})` 打开交互式录制器。面板在浏览器所在的机器上打开，使用独立的临时上下文，不会出现在客户端的页面列表中。选 **Pick locator** 后点击目标可复制定位器，这次点击会被拦截。选 **Record** 继续记录，选 **Stop** 解除页面监听。可用 **Pause next**、**Step** 和 **Resume** 调试同一连接的操作。
 
-传入 `mode: 'inspecting'` 可从拾取模式开始。`testIdAttributeName` 指定测试属性，`language` 选择生成代码的语言，`pauseOnNextStatement` 在下一步暂停。面板只保留最近 1024 条、合计 512 KiB 以内的操作。用 **Copy** 复制代码，远程调用不能通过 `outputFile` 或 `saveStorage` 写入宿主文件。面板与同一连接、同一上下文的程序化录制互斥，关闭面板或断开连接会清理监听。
+传入 `mode: 'inspecting'` 可从拾取模式开始。`testIdAttributeName` 指定测试属性，`language` 选择生成代码的语言，`pauseOnNextStatement` 在下一步暂停。面板只保留最近 1024 条、合计 512 KiB 以内的操作。用 **Copy** 复制代码，远程调用不能通过 `outputFile` 或 `saveStorage` 写入宿主文件。通过 Playwright 通道打开面板时，面板与同一连接、同一上下文的程序化录制互斥，关闭面板或断开连接会清理监听。
 
 录制器会为每个标签分别处理导航。通过 `goto` 发起的跳转单独录制。点击、按键或表单操作后 5 秒内网页自己触发的跳转由该动作带出，此时在地址栏手动输入的新地址也可能被省略。面板只把不含账号、查询参数和片段的 HTTP 或 HTTPS 地址写进程序。回放前请检查导航步骤。
 
@@ -1500,7 +1516,7 @@ Harness 的浏览器在浮窗里管理。用 `/tasks` 选择「审阅」，或�
 
 连接 CyberHand 服务端的 Playwright 客户端可通过 `BrowserContext` 的 `startRecording` 和 `stopRecording` 通道订阅整个上下文。`recorderEvent` 区分新增动作、更新动作和弹窗、下载、对话框信号。每次订阅单独合并连续输入和双击，包含随后新开的页面，停止或断开一个订阅不影响其他订阅。敏感输入和本地文件用 `inputs` 占位，录制事件不会附带这些值。
 
-Chromium、Firefox 和 WebKit 都在各个框架的隔离环境中记录操作。只有当前标签的输入会进入脚本。录制开始前已编辑的文字即使在录制期间失去焦点，也不会被当成新编辑。跨源框架按同级框架的顺序定位，回放前请检查页面结构是否变化。
+Chromium、Firefox 和 WebKit 都在各个框架的隔离环境中记录操作。单页模式只记录所选标签的输入。录制开始前已编辑的文字即使在录制期间失去焦点，也不会被当成新编辑。跨源框架按同级框架的顺序定位，回放前请检查页面结构是否变化。
 
 ```sh
 ch browser recording-start

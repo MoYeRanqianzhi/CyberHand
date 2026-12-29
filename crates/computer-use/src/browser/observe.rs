@@ -37,6 +37,9 @@ pub(super) struct Journal {
     rows: VecDeque<Record>,
     next: u64,
     page_change: u64,
+    // Registrations own the queues. A stopped run or disposed context
+    // drops the last strong reference without a reader task or timer.
+    recordings: Vec<(String, std::sync::Weak<super::record::Feed>)>,
     floor: u64,
     bytes: usize,
 }
@@ -84,7 +87,32 @@ impl Journal {
         self.next > cursor
     }
 
+    pub fn record_context(&mut self, context: &str, feed: &std::sync::Arc<super::record::Feed>) {
+        self.recordings.retain(|(_, q)| q.strong_count() != 0);
+        self.recordings
+            .push((context.into(), std::sync::Arc::downgrade(feed)));
+    }
+
     pub fn push(&mut self, tab: &Tab, event: &str, mut data: Value) {
+        // Project only public replay fields while the originating page
+        // still exists. Never queue response bodies or dialog contents.
+        if !self.recordings.is_empty()
+            && tab.kind == "page"
+            && matches!(
+                event,
+                "framenavigated" | "close" | "popup" | "download" | "dialog"
+            )
+        {
+            self.recordings.retain(|(context, queue)| {
+                let Some(feed) = queue.upgrade() else {
+                    return false;
+                };
+                if *context == tab.context {
+                    feed.page_event(&tab.id, event, &data);
+                }
+                true
+            });
+        }
         // A context can observe a worker's last console or network
         // event after it has left the live list. Retain its origin so
         // event readers do not infer a page from the current selection.

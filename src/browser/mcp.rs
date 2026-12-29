@@ -236,21 +236,21 @@ const TOOLS: &[Spec] = &[
     ),
     (
         "start_recording",
-        "Record trusted user actions in this tab until stopped",
+        "Record this tab, or set contextWide for a multi-page program without a window",
         "",
-        "",
+        "context contextWide options",
     ),
     (
         "stop_recording",
-        "Return the recorded page function and required input names",
+        "Return the page function or context program and required input names",
         "",
-        "filename",
+        "filename context contextWide",
     ),
     (
         "read_recording",
         "Review actions without stopping the recording",
         "",
-        "",
+        "context contextWide",
     ),
     (
         "event_cursor",
@@ -742,6 +742,10 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
                     ("coverage_start" | "coverage_stop", "kind") => {
                         json!({"type":"string","enum":["js","css"]})
                     }
+                    ("start_recording","options") => json!({"type":"object","additionalProperties":false,
+                        "properties":{"language":{"type":"string"},"testIdAttributeName":{"type":"string"},
+                        "device":{"type":"string"},"launchOptions":{"type":"object"},
+                        "contextOptions":{"type":"object"}}}),
                     ("show_recorder","options") => json!({"type":"object","additionalProperties":false,
                         "properties":{"mode":{"type":"string","enum":["recording","inspecting","idle",
                             "assertingVisibility","assertingText","assertingValue","assertingSnapshot"]},

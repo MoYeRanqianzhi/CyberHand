@@ -381,14 +381,14 @@ impl PlaywrightBrowser {
             "goto" => {
                 self.rpc.state(|s| {
                     if s.main(page).ok() == Some(frame) {
-                        s.recorder.direct(page);
+                        s.recording_direct(page);
                     }
                 });
                 args = fields(p, "url waitUntil referer");
                 "goto"
             }
             "go-back" | "go-forward" | "reload" => {
-                self.rpc.state(|s| s.recorder.direct(page));
+                self.rpc.state(|s| s.recording_direct(page));
                 page_op = true;
                 match action {
                     "go-back" => "goBack",

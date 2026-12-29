@@ -36,6 +36,21 @@ pub(super) struct View {
 }
 
 impl View {
+    fn new(mode: &str, program: Program) -> Self {
+        Self {
+            mode: mode.into(),
+            locator: String::new(),
+            lines: VecDeque::new(),
+            error: String::new(),
+            hint: String::new(),
+            paused: None,
+            armed: false,
+            call: String::new(),
+            bytes: 0,
+            program,
+        }
+    }
+
     pub fn source(&self) -> String {
         self.program.render(&self.lines)
     }
@@ -135,6 +150,16 @@ impl Drop for Window {
 }
 
 impl Panel {
+    // A programmatic recording owns only the bounded document model.
+    // No window, control channel, browser page or update task is needed.
+    pub fn document(id: Uuid, program: Program) -> Self {
+        Self {
+            id,
+            view: watch::channel(View::new("recording", program)).0,
+            tracking: false,
+        }
+    }
+
     pub async fn open(
         host: &Browser,
         tx: mpsc::Sender<Command>,
@@ -151,18 +176,7 @@ impl Panel {
         let browser = window.0.as_mut().unwrap();
         Box::pin(browser.new_page(Some(WINDOW))).await?;
         let page = browser.page(None)?;
-        let initial = View {
-            mode: mode.into(),
-            locator: String::new(),
-            lines: VecDeque::new(),
-            error: String::new(),
-            hint: String::new(),
-            paused: None,
-            armed: false,
-            call: String::new(),
-            bytes: 0,
-            program,
-        };
+        let initial = View::new(mode, program);
         let world = page.world(false).await?;
         let reply=page.call("Runtime.callFunctionOn",json!({
             "executionContextId":world,

@@ -9,7 +9,7 @@ use super::{
     events::{Effect, State, Target},
     record::Recording,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -462,7 +462,8 @@ impl Browser {
         let recording = p["action"]
             .as_str()
             .is_some_and(|v| v.starts_with("recording-"));
-        ensure!(!recording || !wide, "record one tab at a time");
+        // A context export and an inspector both listen across pages.
+        // Only the export belongs to this command family.
         // A CLI recording can span separate commands. In-script
         // recordings belong to that interpreter, even in a shared tab.
         let recorder_run = if recording && p.get("_script").is_some() {
@@ -470,47 +471,62 @@ impl Browser {
         } else {
             None
         };
+        let owned = |r: &Registration| {
+            r.context == context
+                && r.tab == target
+                && r.recording
+                    .as_ref()
+                    .is_some_and(|rec| rec.program.is_some() == wide && rec.run == recorder_run)
+        };
+        let missing = if wide {
+            "this context is not recording"
+        } else {
+            "this tab is not recording"
+        };
         if p["action"] == "recording-read"
             || p["action"] == "recording-stop"
             || p["action"] == "remove-init-script"
         {
             if recording && self.engine() == super::Engine::WebKit {
-                let page = self.page(Some(tab))?;
                 let key = self
                     .wire
                     .state(|s| {
                         s.scripts
                             .iter()
-                            .filter(|r| r.tab == target)
-                            .filter_map(|r| r.recording.as_ref())
-                            .find(|rec| rec.run == recorder_run)
-                            .map(|rec| rec.key.clone())
+                            .find(|r| owned(r))
+                            .map(|r| r.recording.as_ref().unwrap().key.clone())
                     })
-                    .ok_or_else(|| anyhow::anyhow!("this tab is not recording"))?;
-                self.wire
-                    .call(
-                        &page.session,
-                        "Inspector.flushRecording",
-                        json!({"key":key}),
-                    )
-                    .await?;
+                    .context(missing)?;
+                for t in self.tabs().into_iter().filter(|t| {
+                    t.context == context && target.as_ref().is_none_or(|id| *id == t.id)
+                }) {
+                    if let Ok(page) = self.page(Some(&t.id)) {
+                        let result = self
+                            .wire
+                            .call(
+                                &page.session,
+                                "Inspector.flushRecording",
+                                json!({"key":key}),
+                            )
+                            .await;
+                        if self.page(Some(&t.id)).is_ok() {
+                            result?;
+                        }
+                    }
+                }
             }
-            let (id, output) = if recording {
-                self.wire
-                    .state(|s| {
-                        s.scripts.iter().filter(|r| r.tab == target).find_map(|r| {
-                            let rec = r.recording.as_ref()?;
-                            (rec.run == recorder_run).then(|| (r.id, rec.output()))
-                        })
-                    })
-                    .ok_or_else(|| anyhow::anyhow!("this tab is not recording"))?
-            } else {
-                (Uuid::parse_str(text(p, "identifier")?)?, Value::Null)
-            };
-            if p["action"] == "recording-read" {
-                return Ok(output);
-            }
-            let effects = self.wire.state(|s| -> Result<_> {
+            // Take the final snapshot and detach atomically. No late input
+            // can enter the batch between the last read and disposal.
+            let (output, effects) = self.wire.state(|s| -> Result<_> {
+                let (id, output) = if recording {
+                    let script = s.scripts.iter_mut().find(|r| owned(r)).context(missing)?;
+                    (script.id, script.recording.as_mut().unwrap().snapshot(p))
+                } else {
+                    (Uuid::parse_str(text(p, "identifier")?)?, Value::Null)
+                };
+                if p["action"] == "recording-read" {
+                    return Ok((output, Vec::new()));
+                }
                 ensure!(
                     s.scripts.iter().any(|r| r.id == id
                         && r.context == context
@@ -525,7 +541,7 @@ impl Browser {
                             .is_none_or(|b| super::callbacks::run_id(p).ok() == Some(b.run))),
                     "unknown initialization script in this scope"
                 );
-                Ok(s.remove_script(id))
+                Ok((output, s.remove_script(id)))
             })?;
             self.dispose_scripts(effects).await?;
             return Ok(output);
@@ -549,7 +565,9 @@ impl Browser {
         let binding = (p["action"] == "expose-binding" || p["action"] == "route-websocket")
             .then(|| Binding::new(p, id))
             .transpose()?;
-        let recording = if recording {
+        let recording = if recording && wide {
+            Some(Recording::context(self.engine(), id, recorder_run, p)?)
+        } else if recording {
             Some(Recording::new(
                 &self.page(Some(tab))?.attached(|t| t.info.url.clone())?,
                 recorder_run,
@@ -661,6 +679,15 @@ impl Browser {
                         .any(|r| r.tab == script.tab && r.recording.is_some()),
                     "this tab already has an active recording"
                 )
+            }
+            if let Some(rec) = script.recording.as_ref().filter(|r| r.program.is_some()) {
+                ensure!(
+                    !s.scripts.iter().any(|r| r.context == script.context
+                        && r.recording.as_ref().is_some_and(|r| r.program.is_some())),
+                    "this context already has an active recording"
+                );
+                s.journal
+                    .record_context(&script.context, rec.feed.as_ref().unwrap());
             }
             if let Some(binding) = &script.binding {
                 ensure!(

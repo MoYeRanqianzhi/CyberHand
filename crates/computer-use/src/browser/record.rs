@@ -19,6 +19,10 @@ pub(super) const WORLD: &str = "CyberHand.Recorder";
 #[derive(Deserialize)]
 pub(super) struct Input {
     pub target: (String, String),
+    // Only the typed channel decoder below may build a program expression.
+    // Never deserialize it from the document's input binding.
+    #[serde(skip)]
+    pub portable: Option<String>,
     pub action: String,
     #[serde(default)]
     pub value: Value,
@@ -27,7 +31,7 @@ pub(super) struct Input {
     #[serde(default)]
     pub modifiers: u8,
     #[serde(default)]
-    pub position: Option<[i32; 2]>,
+    pub position: Option<[f64; 2]>,
     #[serde(default)]
     pub count: u8,
 }
@@ -64,6 +68,11 @@ pub(super) fn public_address(url: &str) -> Option<String> {
 pub(super) enum Entry {
     Action(Observation),
     Direct(String),
+    // Program output follows protocol order even if the host reads
+    // only at the end of a long interaction across several pages.
+    Navigation(String, String),
+    Closed(String),
+    Signal(String, &'static str, Option<String>),
 }
 
 #[derive(Default)]
@@ -87,7 +96,7 @@ impl Feed {
     pub fn drain(&self) -> Batch {
         std::mem::take(&mut *self.batch.lock().unwrap())
     }
-    fn push(&self, row: Option<Entry>, size: usize) {
+    pub fn push(&self, row: Option<Entry>, size: usize) {
         let mut batch = self.batch.lock().unwrap();
         if let Some(row) = row
             && !batch.overflow
@@ -199,6 +208,10 @@ pub(super) struct Recording {
     pub key: String,
     pub run: Option<Uuid>,
     pub feed: Option<Arc<Feed>>,
+    // Only an explicitly requested context export owns a program.
+    // Inspectors and independent protocol subscriptions use their own
+    // feeds and must never be readable through recording-read.
+    pub program: Option<Box<super::server::ContextRecording>>,
     pub navigation: Navigation,
     steps: Vec<Step>,
     bytes: usize,
@@ -211,6 +224,7 @@ impl Recording {
             key: format!("__ch_record_{}", Uuid::new_v4().simple()),
             run,
             feed: None,
+            program: None,
             navigation: Navigation::default(),
             steps: vec![],
             bytes: 0,
@@ -331,7 +345,7 @@ impl Recording {
         let Some(mut target) = frame_locator(frames, frame) else {
             return;
         };
-        let (by, name) = input.target;
+        let (by, name) = &input.target;
         let arg = json!(name);
         target.push_str(&match by.as_str() {
             "label" => format!(".getByLabel({arg}, {{exact:true}})"),
@@ -340,40 +354,9 @@ impl Recording {
             "css" => format!(".locator({arg})"),
             _ => return,
         });
-        let (action, argument) = match input.action.as_str() {
-            "click" => {
-                let point = input.position.map(|[x, y]| json!({"x":x,"y":y}));
-                if let Some(step) = Step::click(
-                    target,
-                    input.value.as_str().unwrap_or(""),
-                    input.modifiers,
-                    input.count.into(),
-                    point,
-                ) {
-                    self.append(step)
-                }
-                return;
-            }
-            "check" => ("check", String::new()),
-            "uncheck" => ("uncheck", String::new()),
-            "fill" => ("fill", input.value.to_string()),
-            "secret" => ("secret", String::new()),
-            "files" => ("files", String::new()),
-            "select" => ("selectOption", input.value.to_string()),
-            "press" => {
-                let Some(key) = input.value.as_str() else {
-                    return;
-                };
-                ("press", json!(chord(input.modifiers, key)).to_string())
-            }
-            _ => return,
-        };
-        self.append(Step {
-            clicks: 0,
-            target,
-            action,
-            argument,
-        });
+        if let Some(step) = input.step(target) {
+            self.append(step)
+        }
     }
 
     /// Convert a structured Playwright action into this recorder's
@@ -390,6 +373,13 @@ impl Recording {
             // action. Continuing across a missing step can target the
             // wrong document or submit a partially filled form.
             self.truncated = true;
+        }
+    }
+
+    pub fn snapshot(&mut self, p: &Value) -> Value {
+        match self.program.as_mut() {
+            Some(program) => program.output(p),
+            None => self.output(),
         }
     }
 
@@ -445,67 +435,107 @@ fn replayable(parts: &Value) -> bool {
         })
 }
 
+impl Input {
+    pub(super) fn remote(data: &Value) -> Option<Self> {
+        let selector = data["selector"].as_str()?;
+        let locator = super::server::read_portable(selector).ok()?;
+        let mut target = String::new();
+        for frame in locator["frames"].as_array()? {
+            target.push_str(&format!(".frameLocator({frame})"));
+        }
+        // Combinators and has/hasNot carry their own selectors. A custom
+        // selector anywhere in the tree would depend on a foreign factory.
+        if !locator["frames"]
+            .as_array()?
+            .iter()
+            .chain([&locator["target"]])
+            .all(replayable)
+        {
+            return None;
+        }
+        target.push_str(&format!(".locator({})", locator["target"]));
+        let flags = data["modifiers"].as_u64().unwrap_or(0);
+        if flags > 15 {
+            return None;
+        }
+        let mut count = 1;
+        let mut position = None;
+        // Some recorders send cleartext for every control. Values
+        // with no sensitivity flag must always be substituted.
+        let (action, value) = match data["name"].as_str()? {
+            "click" => {
+                count = u8::try_from(data["clickCount"].as_u64().unwrap_or(1)).ok()?;
+                if !(1..=64).contains(&count) {
+                    return None;
+                }
+                if let Some(p) = data.get("position") {
+                    position = Some([p["x"].as_f64()?, p["y"].as_f64()?]);
+                }
+                let button = data["button"].as_str().unwrap_or("left");
+                if !matches!(button, "left" | "middle" | "right") {
+                    return None;
+                }
+                ("click", json!(button))
+            }
+            "fill" if data["sensitive"] == false => ("fill", json!(data["text"].as_str()?)),
+            "fill" => ("secret", Value::Null),
+            "setInputFiles" => ("files", Value::Null),
+            "press" => ("press", json!(data["key"].as_str()?)),
+            "select" if data["options"].as_array()?.iter().all(Value::is_string) => {
+                ("select", data["options"].clone())
+            }
+            op @ ("check" | "uncheck") => (op, Value::Null),
+            _ => return None,
+        };
+        Some(Self {
+            action: action.into(),
+            value,
+            node: Value::Null,
+            modifiers: flags as u8,
+            position,
+            count,
+            target: ("css".into(), selector.into()),
+            portable: Some(target),
+        })
+    }
+
+    fn step(self, target: String) -> Option<Step> {
+        let (action, argument) = match self.action.as_str() {
+            "click" => {
+                let point = self.position.map(|[x, y]| json!({"x":x,"y":y}));
+                return Step::click(
+                    target,
+                    self.value.as_str().unwrap_or(""),
+                    self.modifiers,
+                    self.count.into(),
+                    point,
+                );
+            }
+            "check" => ("check", String::new()),
+            "uncheck" => ("uncheck", String::new()),
+            "fill" => ("fill", self.value.to_string()),
+            "secret" => ("secret", String::new()),
+            "files" => ("files", String::new()),
+            "select" => ("selectOption", self.value.to_string()),
+            "press" => {
+                let key = self.value.as_str()?;
+                ("press", json!(chord(self.modifiers, key)).to_string())
+            }
+            _ => return None,
+        };
+        Some(Step {
+            clicks: 0,
+            target,
+            action,
+            argument,
+        })
+    }
+}
+
 fn remote_step(data: &Value) -> Option<Step> {
-    let selector = data["selector"].as_str()?;
-    let locator = super::server::read_portable(selector).ok()?;
-    let mut target = String::from("page");
-    for frame in locator["frames"].as_array()? {
-        target.push_str(&format!(".frameLocator({frame})"));
-    }
-    // Combinators and has/hasNot carry their own selectors. A custom
-    // selector anywhere in the tree would depend on a foreign factory.
-    if !locator["frames"]
-        .as_array()?
-        .iter()
-        .chain([&locator["target"]])
-        .all(replayable)
-    {
-        return None;
-    }
-    target.push_str(&format!(".locator({})", locator["target"]));
-    let flags = data["modifiers"].as_u64().unwrap_or_default();
-    if flags > 15 {
-        return None;
-    }
-    let flags = flags as u8;
-    let (action, argument) = match data["name"].as_str()? {
-        "click" => {
-            let position = if let Some(p) = data.get("position") {
-                Some(json!({"x":p["x"].as_f64()?,"y":p["y"].as_f64()?}))
-            } else {
-                None
-            };
-            return Step::click(
-                target,
-                data["button"].as_str().unwrap_or("left"),
-                flags,
-                data["clickCount"].as_u64().unwrap_or(1),
-                position,
-            );
-        }
-        "check" => ("check", String::new()),
-        "uncheck" => ("uncheck", String::new()),
-        // Some recorders send cleartext for every control and do not
-        // identify password or token inputs. Unclassified values always
-        // require substitution before replay, including intermediate edits.
-        "fill" if data["sensitive"] == false => ("fill", json!(data["text"].as_str()?).to_string()),
-        "fill" => ("secret", String::new()),
-        "setInputFiles" => ("files", String::new()),
-        "select" if data["options"].as_array()?.iter().all(Value::is_string) => {
-            ("selectOption", data["options"].to_string())
-        }
-        "press" => (
-            "press",
-            json!(chord(flags, data["key"].as_str()?)).to_string(),
-        ),
-        _ => return None,
-    };
-    Some(Step {
-        clicks: 0,
-        target,
-        action,
-        argument,
-    })
+    let mut input = Input::remote(data)?;
+    let target = format!("page{}", input.portable.take()?);
+    input.step(target)
 }
 
 // The sibling index comes from the tab's frame tree, never from a page-

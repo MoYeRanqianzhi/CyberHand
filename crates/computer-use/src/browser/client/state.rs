@@ -464,7 +464,12 @@ impl State {
                     subscription.push(method, p);
                 }
             }
-            ("BrowserContext", "recorderEvent") => self.recorder.event(guid, &p),
+            ("BrowserContext", "recorderEvent") => {
+                let tab = reference(&p, "page")
+                    .filter(|page| self.objects.get(*page).is_some_and(|o| o.parent == guid))
+                    .and_then(|page| self.tab(page).ok());
+                self.recorder.event(guid, &p, tab)
+            }
             ("BrowserContext", "dialog" | "dialogClosed") => self.prompt(guid, method, &p)?,
             ("BrowserContext" | "Page", "bindingCall") => self.binding(guid, &p)?,
             ("BrowserContext" | "Page", "route") => self.intercept(guid, &p)?,

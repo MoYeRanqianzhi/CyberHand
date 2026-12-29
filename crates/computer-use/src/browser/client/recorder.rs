@@ -1,6 +1,6 @@
-//! A Playwright recording subscription is context-wide. Keep the
-//! exported histories tab-local and stop the subscription only after
-//! its last consumer has ended. Never retain the remote code string.
+//! A single peer recording serves both the entire context and independent
+//! page consumers. Each has an owner and separate history, indexed by the
+//! channel GUID of its target. Never retain remote source text.
 use super::{PlaywrightBrowser, state::State, transport::Rpc};
 use crate::browser::{callbacks::run_id, record::Recording};
 use anyhow::{Context, Result, ensure};
@@ -15,15 +15,15 @@ pub(super) struct Capture {
 
 #[derive(Default)]
 pub(super) struct Store {
-    pages: HashMap<String, Capture>,
+    targets: HashMap<String, Capture>,
 }
 
 impl Store {
     fn in_context(&self, context: &str) -> bool {
-        self.pages.values().any(|c| c.context == context)
+        self.targets.values().any(|c| c.context == context)
     }
 
-    pub(super) fn event(&mut self, context: &str, p: &Value) {
+    pub(super) fn event(&mut self, context: &str, p: &Value, tab: Option<crate::browser::Tab>) {
         if !matches!(p["event"].as_str(), Some("actionAdded" | "actionUpdated")) {
             return;
         }
@@ -39,25 +39,27 @@ impl Store {
         let Some(page) = p["page"]["guid"].as_str() else {
             return;
         };
-        if let Some(capture) = self.pages.get_mut(page).filter(|c| c.context == context) {
+        if let Some(tab) = tab
+            && let Some(feed) = self
+                .targets
+                .get(context)
+                .and_then(|c| c.history.feed.as_ref())
+        {
+            feed.remote_action(&tab, &p["data"]);
+        }
+        if let Some(capture) = self.targets.get_mut(page).filter(|c| c.context == context) {
             capture.history.remote(&p["data"]);
         }
     }
 
-    pub(super) fn direct(&mut self, page: &str) {
-        if let Some(capture) = self.pages.get_mut(page) {
-            capture.history.navigation.direct();
-        }
-    }
-
     pub(super) fn navigate(&mut self, page: &str, url: &str) {
-        if let Some(capture) = self.pages.get_mut(page) {
+        if let Some(capture) = self.targets.get_mut(page) {
             capture.history.navigate(url)
         }
     }
 
     pub(super) fn close_context(&mut self, context: &str) {
-        self.pages.retain(|_, c| c.context != context);
+        self.targets.retain(|_, c| c.context != context);
     }
 
     pub(super) fn release(
@@ -66,7 +68,7 @@ impl Store {
         commands: &mut Vec<(String, &'static str, Value)>,
     ) {
         let mut removed = std::collections::HashSet::new();
-        self.pages.retain(|_, c| {
+        self.targets.retain(|_, c| {
             let finished = c
                 .history
                 .run
@@ -85,8 +87,26 @@ impl Store {
 }
 
 impl State {
+    pub(super) fn recording_direct(&mut self, page: &str) {
+        if let Some(capture) = self.recorder.targets.get_mut(page) {
+            capture.history.navigation.direct();
+        }
+        if let Some(info) = self.objects.get(page)
+            && let Some(feed) = self
+                .recorder
+                .targets
+                .get(&info.parent)
+                .and_then(|c| c.history.feed.as_ref())
+        {
+            feed.push(
+                Some(crate::browser::record::Entry::Direct(info.id.clone())),
+                info.id.len(),
+            );
+        }
+    }
+
     pub(super) fn close_recorder(&mut self, page: &str) {
-        if let Some(active) = self.recorder.pages.remove(page)
+        if let Some(active) = self.recorder.targets.remove(page)
             && !self.recorder.in_context(&active.context)
             && self.object(&active.context, "BrowserContext").is_ok()
         {
@@ -107,10 +127,10 @@ struct Stopping<'a> {
 impl Drop for Stopping<'_> {
     fn drop(&mut self) {
         self.rpc.state(|s| {
-            if let Some(active) = s.recorder.pages.get(self.page)
+            if let Some(active) = s.recorder.targets.get(self.page)
                 && active.history.key == self.key
             {
-                s.recorder.pages.remove(self.page);
+                s.recorder.targets.remove(self.page);
             }
         })
     }
@@ -125,7 +145,14 @@ impl PlaywrightBrowser {
         limit: Duration,
     ) -> Result<Value> {
         let owner = p.get("_script").map(|_| run_id(p)).transpose()?;
+        let wide = p["contextWide"] == true;
+        let scope = wide.then(|| self.scope(tab, p)).transpose()?;
         let (page, context, id, url, first) = self.rpc.state(|s| -> Result<_> {
+            if let Some(id) = scope {
+                let ctx = s.guid(id, "BrowserContext")?.to_owned();
+                let first = !s.recorder.in_context(&ctx);
+                return Ok((ctx.clone(), ctx, id.to_owned(), String::new(), first));
+            }
             let (page, frame) = s.destination(tab, p)?;
             ensure!(s.main(&page)? == frame, "record a top-level page");
             let context = s.objects[&page].parent.clone();
@@ -134,7 +161,12 @@ impl PlaywrightBrowser {
             Ok((page, context, info.context, info.url, first))
         })?;
         if action == "recording-start" {
-            let history = Recording::new(&url, owner);
+            let identifier = Uuid::new_v4();
+            let history = if wide {
+                Recording::context(self.engine(), identifier, owner, p)?
+            } else {
+                Recording::new(&url, owner)
+            };
             if first {
                 self.rpc
                     .call(
@@ -149,21 +181,25 @@ impl PlaywrightBrowser {
             // recording to another page, even if its GUID was recycled.
             let result = self.rpc.state(|s| -> Result<_> {
                 ensure!(
-                    s.guid(&id, "BrowserContext")? == context && s.guid(tab, "Page")? == page,
+                    s.guid(&id, "BrowserContext")? == context
+                        && (wide || s.guid(tab, "Page")? == page),
                     "recording target closed"
                 );
                 ensure!(
-                    !s.recorder.pages.contains_key(&page),
-                    "this tab already has an active recording"
+                    !s.recorder.targets.contains_key(&page),
+                    "this recording target is already active"
                 );
-                s.recorder.pages.insert(
+                if let Some(feed) = &history.feed {
+                    s.journal.record_context(&id, feed);
+                }
+                s.recorder.targets.insert(
                     page,
                     Capture {
                         context: context.clone(),
                         history,
                     },
                 );
-                Ok(json!({"identifier":Uuid::new_v4().to_string()}))
+                Ok(json!({"identifier":identifier.to_string()}))
             });
             if result.is_err()
                 && first
@@ -181,16 +217,16 @@ impl PlaywrightBrowser {
         let status = |s: &mut State| -> Result<_> {
             let capture = s
                 .recorder
-                .pages
+                .targets
                 .get(&page)
-                .context("this tab is not recording")?;
+                .context("this target is not recording")?;
             ensure!(
                 capture.history.run == owner,
                 "input recording belongs to another operation"
             );
             let last = !s
                 .recorder
-                .pages
+                .targets
                 .iter()
                 .any(|(other, c)| other != &page && c.context == context);
             Ok((last, capture.history.key.clone()))
@@ -201,10 +237,20 @@ impl PlaywrightBrowser {
             // double clicks. Only the last consumer can use stopRecording
             // to flush it. Order the timer on the peer's event loop so a
             // buffered click arrives before this tab's history is retired.
-            let main = self.rpc.state(|s| s.main(&page).map(str::to_owned))?;
-            self.rpc
-                .call(&main, "waitForTimeout", json!({"waitTimeout":500}), limit)
-                .await?;
+            let main = self.rpc.state(|s| {
+                if wide {
+                    s.children(&context, "Page")
+                        .into_iter()
+                        .find_map(|page| s.main(page).ok().map(str::to_owned))
+                } else {
+                    s.main(&page).ok().map(str::to_owned)
+                }
+            });
+            if let Some(main) = main {
+                self.rpc
+                    .call(&main, "waitForTimeout", json!({"waitTimeout":500}), limit)
+                    .await?;
+            }
             let (now_last, current) = self.rpc.state(status)?;
             ensure!(current == key, "recording target changed");
             last = now_last;
@@ -232,10 +278,10 @@ impl PlaywrightBrowser {
         self.rpc.state(|s| {
             let capture = s
                 .recorder
-                .pages
-                .get(&page)
-                .context("recording page closed")?;
-            Ok(capture.history.output())
+                .targets
+                .get_mut(&page)
+                .context("recording target closed")?;
+            Ok(capture.history.snapshot(p))
         })
     }
 }

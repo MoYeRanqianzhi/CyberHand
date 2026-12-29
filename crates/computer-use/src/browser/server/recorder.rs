@@ -2,6 +2,9 @@
 //! browser can have a local per-tab recording and distinct context
 //! listeners at once. Each listener has its own renderer registration,
 //! merge history and page aliases, including when tabs are shared.
+mod capture;
+pub(in crate::browser) use capture::ContextRecording;
+pub use capture::RecordedProgram;
 mod controller;
 pub(super) use controller::Capture;
 mod local;
@@ -45,6 +48,7 @@ struct Listener {
     last: Option<Action>,
     next_signal: usize,
     language: Language,
+    portable: bool,
 }
 
 // A locator picker can reserve a name without adding any source. Only
@@ -324,6 +328,18 @@ impl Language {
     }
 }
 
+fn validate_attribute(attribute: &str) -> Result<()> {
+    ensure!(
+        !attribute.is_empty()
+            && attribute.len() <= 256
+            && attribute
+                .chars()
+                .all(|c| c.is_alphanumeric() || "-_:.".contains(c)),
+        "invalid test id attribute"
+    );
+    Ok(())
+}
+
 fn selector(input: &Input, path: &[usize], attribute: &str) -> Option<String> {
     let mut sel = String::new();
     for index in path {
@@ -495,7 +511,10 @@ impl Listener {
         let page = self.page(&tab);
         let lang = self.language;
         let (by, name) = &input.target;
-        let target = lang.locator(&page, &frames, by, name);
+        let target = match &input.portable {
+            Some(chain) if self.portable => format!("{page}{chain}"),
+            _ => lang.locator(&page, &frames, by, name),
+        };
         if let Some(pick) = self.feed.picker {
             if input.action != pick {
                 return None;
@@ -844,14 +863,7 @@ impl Store {
         show: bool,
         p: &Value,
     ) -> Result<()> {
-        ensure!(
-            !attribute.is_empty()
-                && attribute.len() <= 256
-                && attribute
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || "-_:.".contains(c)),
-            "invalid test id attribute"
-        );
+        validate_attribute(attribute)?;
         let mode = p["mode"]
             .as_str()
             .unwrap_or(if show { "idle" } else { "recording" });
@@ -895,6 +907,7 @@ impl Store {
                 next_page: 0,
                 pages: HashMap::new(),
                 language: Language::new(&p["language"]),
+                portable: p["language"] == "cyberhand",
             },
         );
 
@@ -904,6 +917,17 @@ impl Store {
 
 impl Listener {
     fn drain(&mut self, mut send: impl FnMut(String, Value)) {
+        let emit = self.panel.is_none();
+        self.collect(|tab, row| {
+            if emit {
+                send(tab, row);
+            }
+        });
+    }
+
+    // Both a window and an in-process export use the same reducer.
+    // Only a subscribed sink gets the individual incremental changes.
+    fn collect(&mut self, mut send: impl FnMut(String, Value)) {
         let batch = self.feed.drain();
         if batch.overflow
             && let Some(panel) = &self.panel
@@ -914,8 +938,26 @@ impl Listener {
         }
         self.overflow |= batch.overflow;
         for entry in batch.items {
-            let observation = match entry {
-                Entry::Action(observation) => observation,
+            let (tab, event) = match entry {
+                Entry::Action(observation) => {
+                    let tab = observation.tab.clone();
+                    let Some(event) = self.action(observation) else {
+                        continue;
+                    };
+                    (tab, event)
+                }
+                Entry::Navigation(tab, url) => {
+                    self.panel_navigation(&tab, &url);
+                    continue;
+                }
+                Entry::Closed(tab) => {
+                    self.page_closed(&tab);
+                    continue;
+                }
+                Entry::Signal(tab, kind, popup) => {
+                    let event = self.signal(&tab, kind, popup.as_deref());
+                    (tab, event)
+                }
                 Entry::Direct(tab) => {
                     if let Some(page) = self.pages.get_mut(&tab) {
                         page.navigation.direct();
@@ -924,14 +966,10 @@ impl Listener {
                     continue;
                 }
             };
-            let tab = observation.tab.clone();
-            if let Some(event) = self.action(observation) {
-                if let Some(panel) = &self.panel {
-                    panel.view.send_modify(|v| v.record(&event));
-                } else {
-                    send(tab, event);
-                }
+            if let Some(panel) = &self.panel {
+                panel.view.send_modify(|v| v.record(&event));
             }
+            send(tab, event);
         }
     }
 }
