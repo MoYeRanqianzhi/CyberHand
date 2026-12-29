@@ -326,7 +326,7 @@ mod native {
         },
         path::{Path, PathBuf},
     };
-    use tokio::io::unix::AsyncFd;
+    use tokio::io::{Interest, unix::AsyncFd};
 
     pub struct Signal {
         fd: AsyncFd<File>,
@@ -338,7 +338,13 @@ mod native {
             if fd < 0 {
                 return Err(io::Error::last_os_error().into());
             }
-            let fd = AsyncFd::new(unsafe { File::from_raw_fd(fd) })?;
+            // SAFETY: inotify_init1 returned a new nonblocking descriptor.
+            // Its sole owner is moved into the registration and never
+            // replaced. Directory updates only require read readiness.
+            let fd = unsafe {
+                AsyncFd::register_with_interest(File::from_raw_fd(fd), Interest::READABLE)
+            }
+            .map_err(io::Error::from)?;
             let this = Self {
                 fd,
                 root: root.to_owned(),
