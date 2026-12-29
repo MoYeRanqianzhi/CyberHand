@@ -2,6 +2,20 @@
 
 CyberHand 用 Rust 直接连接浏览器。CLI、Harness、脚本和 MCP 使用同一个浏览器内核。需要本机已安装的浏览器，无需额外的 Node.js 或 Playwright 驱动。可以启动 Chromium、Chrome、Edge，以及提供 Juggler 的 Firefox 和提供检查器管道的 WebKit。内置脚本支持部分 Playwright 写法，尚未覆盖整个 Playwright API。
 
+## 选用入口
+
+| 任务 | 从哪里开始 | 运行范围 |
+| --- | --- | --- |
+| 分步观察、点击，或让模型逐步操作 | [`ch browser -s work open`](#第一次操作) | 同一控制者可跨命令复用命名会话。用 [`--browser-id`](#多个控制者和浏览器) 锁定具体实例 |
+| 在当前标签上连续执行几步 | [`ch browser -s work run-code`](#脚本事件和文件) | 传入 `async page => …`，直接取得当前页面 |
+| 编写可复用的自动化脚本 | [`ch run --file flow.js`](run.md#浏览器脚本) | 脚本可用顶层 `await` 和 `return`，可组合浏览器和桌面操作。加 `--browser-session work` 复用上述会话 |
+| 让主模型按中间结果调度子代理 | [Harness 的 `run` 工具](run.md#动态工作流) | `workflow(async w => …)` 返回可等待、可停止的句柄。用 `w.browser` 隔离工作流创建的浏览器 |
+| 给 MCP 客户端开放浏览器工具 | [`ch mcp --browser`](#mcp) | 默认按对话隔离。单独启动 `ch mcp` 只提供桌面观察工具 |
+| 执行有夹具、断言和报告的用例 | [`ch test`](#运行测试) | 运行项目中的 JS 或 TS 测试。[测试代理 MCP](#测试代理-mcp) 还可在夹具就绪后暂停并操作页面 |
+| 沿用已有的 Playwright 客户端 | [`ch run-driver`](#供本地-sdk-启动) 或 [`ch run-server`](#供-playwright-客户端连接) | 前者由本地 SDK 启动，后者通过回环 WebSocket 接受连接。已有服务端时，也可让 [CyberHand 连接它](#连接-playwright-服务器) |
+
+迁移已有脚本时，先区分运行环境。`ch run` 使用内置解释器，不能直接导入 Node.js 模块。需要 Node.js API 的程序可以保留原有运行环境，通过 Playwright 通道操作浏览器。使用登录态时，先选[加载初始状态](#复用设置和初始登录态)或[接入已打开的标签](#接入已打开的标签)。复用预设本身不会共享标签。
+
 ## 第一次操作
 
 默认无头启动，想看见窗口时加 `--headed`。以下示例使用同一个终端和工作目录。
@@ -1148,6 +1162,8 @@ return size
 如果需要逐字触发按键事件，用 `locator.pressSequentially(text)`。键盘布局以外的字符会作为文本插入。只需要插入文字时，用 `page.keyboard.insertText(text)`，不会逐个模拟按键。
 
 ### 关闭前确认
+
+`browser.newPage()` 为单个页面创建专用上下文，关闭这个页面会直接关闭上下文。需要处理未保存内容的确认框时，先调用 `browser.newContext()`，再用 `context.newPage()` 打开页面。
 
 对 `context.newPage()` 打开的标签，`page.close()` 直接关闭，`page.close({runBeforeUnload:true})` 请求浏览器执行离开检查。页面需要先有真实交互才能触发确认框。没有对话框监听器时，脚本自动同意离开。若要保留未保存的内容，可以像下面这样拒绝离开。
 
