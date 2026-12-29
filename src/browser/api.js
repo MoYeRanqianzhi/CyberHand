@@ -120,6 +120,41 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             async reset(){await run("clock-reset",{})}
         }
     }
+    // Logger methods are local callbacks. Never serialize them, their
+    // closure state, operation arguments or response bodies to a transport.
+    function sink(logger){
+        if(logger!=null && (typeof logger.isEnabled!=="function" || typeof logger.log!=="function"))
+            throw new TypeError("Expected a logger with isEnabled and log methods")
+        return logger
+    }
+    async function logged(logger,name,invoke){
+        function write(message){
+            if(logger.isEnabled("api","info"))logger.log("api","info",message,[],{color:"cyan"})
+        }
+        write("=> "+name+" started")
+        let result
+        try{result=await invoke()}
+        catch(error){write("<= "+name+" failed");throw error}
+        write("<= "+name+" succeeded")
+        return result
+    }
+    function operationName(action,p){
+        if(action==="open")return p.electron?"electron.launch":p.profileKey!==undefined?"browserType.launchPersistentContext":"browserType.launch"
+        if(action==="attach")return "browserType.connectOverCDP"
+        if(action==="connect")return "browserType.connect"
+        if(action==="context-new")return "browser.newContext"
+        if(action==="context-close")return "browserContext.close"
+        if(action==="tab-new")return "browserContext.newPage"
+        if(action==="tab-close")return "page.close"
+        if(action==="close" || action==="detach")return "browser.close"
+        const scope=p.contextWide?"browserContext":p.target && !p._selectorQuery?"locator":p.frameId || p.frames?.length?"frame":p.frames?"page":"browser"
+        const names={"handle-eval":p.remote?"evaluateHandle":"evaluate","handle-wait":"waitForFunction",
+            "wait-for-url":"waitForURL","inner-html":"innerHTML","aria-snapshot-json":"ariaSnapshotJSON",
+            "attribute":"getAttribute",select:"selectOption",upload:"setInputFiles",drag:"dragTo",
+            visible:"isVisible",hidden:"isHidden",checked:"isChecked",enabled:"isEnabled",disabled:"isDisabled",
+            editable:"isEditable",scroll:"scrollIntoViewIfNeeded",dispatch:"dispatchEvent"}
+        return scope+"."+(names[action]??action.replace(/-([a-z])/g,(_,c)=>c.toUpperCase()))
+    }
     const sessions = new Map()
     // A previous invocation may still own an unnamed context or browser,
     // even after a script error. Leave its state available by explicit name.
@@ -129,7 +164,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
     function session(name) {
         if (sessions.has(name)) return sessions.get(name)
         let id, timeout, navigationTimeout, selected, initial,baseURL, userAgent, product, family, connected=false
-        let channel=false,applicationEvents,transport
+        let channel=false,applicationEvents,transport,logger
         const submit=options=>transport?transport.submit(options):host(options)
         async function disconnected(){
             connected=false
@@ -178,7 +213,15 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             }
             if(dialog._answer)await dialog._answer
         }
-        async function send(action, params = {}, overlays, signal, debuggerEvents) {
+        function send(action,params={},overlays,signal,debuggerEvents){
+            const key=action==="context-close"?params.name:params.context || pages.get(params.tab)?.ctx
+            const local=action==="context-close" || action==="tab-new" || params.contextWide || params.frames
+                ?contexts.get(key)?._options.logger??logger:logger
+            if(!local || ["event-cursor","events","cdp-events","electron-events","request-metadata"].includes(action))
+                return dispatch(action,params,overlays,signal,debuggerEvents)
+            return logged(local,operationName(action,params),()=>dispatch(action,params,overlays,signal,debuggerEvents))
+        }
+        async function dispatch(action, params, overlays, signal, debuggerEvents) {
             // This bridge resumes suspended gestures. A raw tools.browser
             // invocation has no continuation loop and needs one final reply.
             const options = {...params, action, _realms:true, _yieldInput:true}
@@ -1201,7 +1244,8 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             // Capture the effective settings now. A later case may change
             // the defaults while an existing handle is still in scope.
             opts={...defaults.context,...opts}
-            const {recordHar,name,...settings}=opts
+            const {recordHar,name,logger:local,...settings}=opts
+            sink(local)
             const key=name || autoName("context")
             const row=await send("context-new",{name:key,options:__chClientOptions(settings),reuse})
             nativeContexts.set(row.result,key)
@@ -1230,9 +1274,16 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             async unbind(){await send("unbind")},
             newBrowserCDPSession:()=>cdp.open(),
             startTracing:cdp.startTracing,stopTracing:cdp.stopTracing,
-            async open(opts={}) {await send("open",typeof opts==="string"?{url:opts}:__chClientOptions(opts));return api},
+            async open(opts={}) {
+                const {logger:local,...settings}=typeof opts==="string"?{url:opts}:opts
+                logger=sink(local)
+                await send("open",__chClientOptions(settings))
+                return api
+            },
             async _openApp(opts,drain){
-                const result=await send("open",__chClientOptions(opts))
+                const {logger:local,...settings}=opts
+                logger=sink(local)
+                const result=await send("open",__chClientOptions(settings))
                 applicationEvents=drain
                 return result.result
             },
@@ -1251,12 +1302,16 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 }
             },
             async attach(opts={}) {
-                await send("attach",opts)
+                const {logger:local,...settings}=opts
+                logger=sink(local)
+                await send("attach",settings)
                 context()
                 return api
             },
             async connect(opts={}) {
-                await send("connect",typeof opts==="string"?{wsEndpoint:opts}:opts)
+                const {logger:local,...settings}=typeof opts==="string"?{wsEndpoint:opts}:opts
+                logger=sink(local)
+                await send("connect",settings)
                 return api
             },
             async info(){return (await send("info")).result},
@@ -1310,7 +1365,9 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
         async function launchServer(options={}){
             options={...defaults.launch,...options}
             const name=options.session || autoName("server")
-            const row=await host({...options,browser:launchChannel(options),session:name,action:"launch-server"})
+            const {logger,...settings}=options
+            const start=()=>host({...settings,browser:launchChannel(settings),session:name,action:"launch-server"})
+            const row=sink(logger)?await logged(logger,"browserType.launchServer",start):await start()
             const target={session:name,browserId:row.browserId}
             // A script can stop only its own server. Never expose a
             // native process, OS handles, Node or an arbitrary PID API.

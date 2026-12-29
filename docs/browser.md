@@ -1198,6 +1198,26 @@ await page.locator("field=email").fill("buyer@example.org")
 
 也可以传入工厂源码、`{content: source}` 或 `{path: "selector.js"}`。文件必须在已授权目录内。只注册可信代码，选择器参数会作为独立的文本传递。
 
+### 脚本调用日志
+
+在 `chromium.launch`、`connect`、`connectOverCDP`、`launchPersistentContext` 或 `browser.newContext` 传入 `logger`。上下文可覆盖浏览器的日志接收器。接收器只留在当前解释器内，不发给浏览器。消息包含操作名和开始、成功或失败状态，不记录参数、页面内容或异常正文。需要逐帧检查时使用追踪。
+
+```js
+const calls = []
+const logger = {
+  isEnabled(name, level) { return name === "api" && level === "info" },
+  log(name, level, message) { calls.push(message) }
+}
+const app = await chromium.launch({ logger })
+try {
+  const tab = await app.newPage()
+  await tab.title()
+} finally {
+  await app.close()
+}
+return calls
+```
+
 ### 浏览器控制台
 
 在脚本里执行 `await page.context().exposeConsoleApi()`，即可在当前上下文的页面和框架中使用 `window.playwright`。对已加载的文档和后续导航都有效。连接 CyberHand 服务端的 Playwright 客户端也可以调用 `_exposeConsoleApi()`。页面已经定义了 `playwright` 时会保留它。
