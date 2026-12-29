@@ -12,6 +12,8 @@ function __chWorker(item,parent,command,attachHandles){
     __chChildEvents(api,parent,{close:"workerclosed"},(name,event)=>{
         if(name==="close")return event.id()===api.id()
         return event.worker?.()===api
+    },undefined,row=>{
+        if(row.event==="workerclosed" && row.data.id===item.id)throw new Error("Worker was closed")
     })
     // Context teardown can revoke a journal cursor before the close
     // row is read. The parent's confirmed closure is also terminal.
@@ -44,7 +46,12 @@ function __chWorkerSocket(data,parent,closed,worker){
         if(name==="socketerror")return frame.error
         return {payload:frame.opcode===2?__chBytes({base64:frame.data}):frame.data}
     }
-    __chChildEvents(api,parent,{close:"socketclosed"},(_,event)=>event.id===data.id,convert)
+    __chChildEvents(api,parent,{close:"socketclosed"},(_,event)=>event.id===data.id,convert,row=>{
+        if(row.event==="workerclosed" && row.data.id===worker()?.id())throw new Error("Worker was closed")
+        if(row.data?.id!==data.id)return
+        if(row.event==="socketclosed")throw new Error("Socket closed")
+        if(row.event==="socketerror")throw new Error("Socket error")
+    })
     api.waitForFrameSent=opts=>api.waitForEvent("framesent",opts)
     api.waitForFrameReceived=opts=>api.waitForEvent("framereceived",opts)
     return api

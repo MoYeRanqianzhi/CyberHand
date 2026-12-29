@@ -347,6 +347,7 @@ impl PlaywrightBrowser {
             } else {
                 p["event"].as_str()
             },
+            terminal: !one && p["_terminal"] == true,
             limit: if one {
                 1
             } else {

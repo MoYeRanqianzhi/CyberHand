@@ -1,13 +1,17 @@
 // A timer and the signal belong to one wait, including time spent in an
 // asynchronous predicate. Once it settles, an outstanding journal read may
 // return, but cannot start another read or consume another matching event.
-async function __chEventWait(name,opts,ms,delay,run,cleanup){
+async function __chEventWait(name,opts,ms,delay,run,cleanup,untilClose){
     const signal=opts.signal
     __chCheckSignal(signal)
     const end=ms?Date.now()+ms:Infinity
-    let active=true,abort,alarm,waiting
+    let active=true,abort,alarm,waiting,closed
     try{
         const pending=[]
+        if(untilClose)pending.push(new Promise((_,reject)=>{
+            closed=reject
+            untilClose.add(closed)
+        }))
         if(signal){
             pending.push(new Promise((_,reject)=>{
                 abort=()=>{
@@ -25,6 +29,7 @@ async function __chEventWait(name,opts,ms,delay,run,cleanup){
         return await (pending.length?Promise.race([result,...pending]):result)
     }finally{
         active=false
+        if(closed)untilClose.delete(closed)
         if(abort)signal.removeEventListener("abort",abort)
         cleanup?.()
         if(alarm){alarm.cancel();await waiting}
@@ -90,7 +95,7 @@ function __chListenerTasks(){
 // Each subscription owns a cursor. Explicit waits register before returning
 // their promise. The bounded wait yields to other queued host operations,
 // including the click or navigation that will produce the next event.
-function __chEmitter(owner, command, decode, wide, timeout, delay) {
+function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=new Set()) {
     const listeners=new Map()
     const tasks=__chListenerTasks()
     let lastDialog=0,waitingForDialog=0,failure
@@ -150,7 +155,15 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
     owner.listeners=name=>(listeners.get(name)||[]).map(item=>item.fn)
     owner.eventNames=()=>Array.from(listeners.keys())
     owner.waitForEvent=(name,opts={})=>wait(name,opts)
-    async function wait(name,opts,initial,navigation){
+    // A closed transport cannot deliver more journal entries. The
+    // interpreter can still be awaiting an asynchronous predicate, so
+    // local teardown must also settle these waits without another read.
+    function cancel(reason){
+        if(!untilClose.size)return
+        const error=new Error("Target page, context or browser has been closed"+(reason?": "+reason:""))
+        for(const reject of untilClose)reject(error)
+    }
+    async function wait(name,opts,initial,navigation,terminal){
         const predicate=typeof opts==="function"?opts:opts.predicate
         const ms=opts.timeout??timeout()??30000
         if(local(name))return __chListen(owner,name,opts,ms,delay)
@@ -166,10 +179,19 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
             if(initial && active() && await predicate(initial()))return null
             while(active()){
                 const waitMs=Math.max(0,Math.min(200,end-Date.now()))
-                const batch=await command("events",{event:name,after,waitMs,contextWide:wide,_console:name==="console"})
+                const batch=await command("events",{event:name,after,waitMs,contextWide:wide,_console:name==="console",_terminal:true})
                 after=batch.cursor
                 for(const row of batch.events){
                     if(!active())return
+                    if(row.event!==name){
+                        if(!wide && row.event==="crash")throw new Error("Page crashed")
+                        if(!wide && row.event==="close")throw new Error("Target page, context or browser has been closed")
+                        if(navigation && row.event==="framedetached" &&
+                            owner._frameId() && (row.data.id??row.data.frameId)===owner._frameId())
+                            throw new Error("Navigating frame was detached")
+                        terminal?.(row)
+                        continue
+                    }
                     const value=await decode(row)
                     if(active() && (!predicate || await predicate(value))){
                         if(navigation)return row.data.sameDocument?null:row.data.loaderId
@@ -178,7 +200,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
                     }
                 }
             }
-        },()=>{if(dialog)waitingForDialog--})
+        },()=>{if(dialog)waitingForDialog--},name==="close"?undefined:untilClose)
     }
     async function emit(name,value) {
         // A blocking prompt can be delivered by the in-flight operation
@@ -212,7 +234,8 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
         }
     }
     return {
-        active,
+        active,cancel,
+        child:(name,opts,terminal)=>wait(name,opts,null,false,terminal),
         navigation:(opts,initial)=>wait("framenavigated",opts,initial,true),
         wantsDialog:()=>waitingForDialog>0 || listeners.has("dialog"),
         emit,
@@ -545,7 +568,7 @@ async function __chRoute(fn,request,answer,predicate,entry) {
 
 // Subordinate objects use their page's cursor, so a worker or socket
 // listener sees the same ordering as a listener on the enclosing page.
-function __chChildEvents(owner,parent,aliases,belongs,convert=(_,v)=>v){
+function __chChildEvents(owner,parent,aliases,belongs,convert=(_,v)=>v,terminal){
     const listeners=[]
     const tasks=__chListenerTasks()
     function remove(entry){
@@ -586,8 +609,8 @@ function __chChildEvents(owner,parent,aliases,belongs,convert=(_,v)=>v){
     owner.waitForEvent=async(name,options={})=>{
         const predicate=typeof options==="function"?options:options.predicate
         const event=Object.hasOwn(aliases,name)?aliases[name]:name
-        const data=await parent.waitForEvent(event,{timeout:options.timeout,signal:options.signal,
-            predicate:async event=>belongs(name,event)&&(!predicate||await predicate(convert(name,event)))})
+        const data=await parent._events.child(event,{timeout:options.timeout,signal:options.signal,
+            predicate:async event=>belongs(name,event)&&(!predicate||await predicate(convert(name,event)))},terminal)
         return convert(name,data)
     }
 }

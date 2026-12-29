@@ -179,6 +179,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
         // already returned. Reuse its handle without resurrecting it.
         const closedPages=new Map()
         function retire(state){
+            state.page._events.cancel(state.closeReason)
             state.releaseCallbacks()
             state.owner=contexts.get(state.ctx)
             state.closed=true
@@ -362,7 +363,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 if(tab){initial.tab=tab;initial.ctx=ctx;pages.set(tab,initial)}
                 return initial
             }
-            const state = {tab,ctx,closed:false}
+            const state = {tab,ctx,closed:false,untilClose:new Set()}
             // Rust revokes evaluation bindings on a new document even
             // while the interpreter is idle. Drop our closures with the
             // corresponding frame update and keep init callbacks intact.
@@ -597,12 +598,20 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 const target=members()[0]
                 return (await send(action,{...params,contextWide:true,context:key??"",tab:target?.tab})).result
             }
+            function cancelWaits(reason){
+                ctx._events.cancel(reason)
+                for(const s of members()){
+                    s.closeReason=reason
+                    s.page._events.cancel(reason)
+                }
+            }
             async function closeContext(release,reason){
                 if(closed)return
                 if(release && reusable!==ctx)throw new Error("Not the active reusable context")
-                if(key===undefined)return api.close()
+                if(key===undefined)return api.close({reason})
                 let error
                 try{await finishArtifacts()}catch(e){error=e}
+                cancelWaits(reason)
                 await send("context-close",{name:key,release,reason})
                 await ctx._didClose()
                 if(handlers.size)await retireSockets()
@@ -633,11 +642,13 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     await ctx._events.after()
                     return state.page
                 },
-                close:()=>closeContext(false),
+                close:options=>closeContext(false,options?.reason),
+                _cancelWaits:cancelWaits,
                 release:reason=>closeContext(true,reason),
                 async _didClose(){
                     if(closed)return
                     const retiring=members()
+                    ctx._events.cancel()
                     closed=true
                     await ctx._services.close()
                     if(reusable===ctx)reusable=undefined
@@ -1031,7 +1042,9 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 async close(options={}){
                     if(state.closed)return
                     const owner=page.context()
-                    if(owner._ownedPage===page)return owner.close()
+                    if(owner._ownedPage===page)return owner.close(options)
+                    state.closeReason=options.reason
+                    if(!options.runBeforeUnload)events.cancel(options.reason)
                     await run(options.runBeforeUnload?"run-before-unload":"tab-close")
                 },isClosed:()=>state.closed,
                 pause:()=>run("pause"),
@@ -1192,7 +1205,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     default:return data
                 }
             }
-            const events=__chEmitter(page,raw,decode,false,()=>state.timeout??context(state.ctx)._options.timeout??timeout,delay)
+            const events=__chEmitter(page,raw,decode,false,()=>state.timeout??context(state.ctx)._options.timeout??timeout,delay,state.untilClose)
             // Keep the originating tab even after the page is removed from
             // the context. A pending save must leave the host available to
             // close that same page or to observe its popup being dismissed.
@@ -1381,11 +1394,12 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             },
             async info(){return (await send("info")).result},
             async list(){return (await send("list")).sessions},
-            async close(){
+            async close(options={}){
                 let error
                 for(const ctx of contexts.values()){
                     try{await ctx._finishArtifacts()}catch(e){error??=e}
                 }
+                for(const ctx of contexts.values())ctx._cancelWaits(options.reason)
                 await send("close")
                 if(error)throw error
             },async detach(){await send("detach")},

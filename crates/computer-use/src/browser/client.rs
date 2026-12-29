@@ -714,6 +714,7 @@ impl PlaywrightPage<'_> {
         let query = Query {
             after,
             event: Some(event),
+            terminal: false,
             limit: 1,
             context: None,
         };

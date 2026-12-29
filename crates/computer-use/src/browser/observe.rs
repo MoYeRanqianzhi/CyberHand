@@ -349,7 +349,7 @@ impl Journal {
                             }))
                 },
                 |id| *id == row.context,
-            ) && query.event.is_none_or(|filter| filter == name)
+            ) && query.accepts(name)
             {
                 if events.len() >= query.limit || bytes + row.bytes > 1 << 20 {
                     more = true;
@@ -379,8 +379,27 @@ impl Journal {
 pub(super) struct Query<'a> {
     pub after: u64,
     pub event: Option<&'a str>,
+    // One script wait observes its match and termination on a single
+    // cursor. An extra concurrent read could deliver a later close first.
+    pub terminal: bool,
     pub limit: usize,
     pub context: Option<String>,
+}
+
+impl Query<'_> {
+    fn accepts(&self, name: &str) -> bool {
+        self.event.is_none_or(|filter| filter == name)
+            || self.terminal
+                && matches!(
+                    name,
+                    "close"
+                        | "crash"
+                        | "framedetached"
+                        | "workerclosed"
+                        | "socketclosed"
+                        | "socketerror"
+                )
+    }
 }
 
 impl Browser {
@@ -441,6 +460,7 @@ impl Browser {
         let query = Query {
             after,
             event,
+            terminal: !one && p["_terminal"] == true,
             context,
             limit: if one {
                 1
@@ -490,6 +510,7 @@ impl Page<'_> {
                 Query {
                     after,
                     event: Some(event),
+                    terminal: false,
                     limit: 1,
                     context: None,
                 },

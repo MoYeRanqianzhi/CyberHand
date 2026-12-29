@@ -1182,6 +1182,8 @@ await page.unroute(order)
 
 事件等待可传入 `{signal: controller.signal}`。调用 `controller.abort(reason)` 会结束这一次等待并移除对应的临时监听器，异常名为 `AbortError`，`cause` 保留原始原因。设 `timeout: 0` 可以关闭超时，仍可主动取消。页面、上下文、调试会话、Worker、WebSocket 和 WebMCP 都支持这一用法。用 `prependListener` 将监听器放在同名事件的队首，`prependOnceListener` 只响应本对象的第一次匹配事件。
 
+关闭页面、上下文或浏览器时可以传入 `{reason: "任务结束"}`，正在进行的事件等待会收到带原因的关闭错误。等候关闭事件本身时仍会收到对应对象。Worker 退出、WebSocket 断开或报错也会结束该对象上已无法满足的等待，其他对象的等待不受影响。
+
 要等已经启动的异步回调完成，可用 `await page.removeAllListeners("console", {behavior: "wait"})`。回调抛出的错误会交给这次等待。把事件名换成 `undefined` 可以移除所有事件的监听器。用 `await page.unrouteAll({behavior: "wait"})` 撤销页面路由并等待正在处理的请求。上下文也提供这两个方法。设为 `"ignoreErrors"` 会让进行中的回调继续运行，并忽略它们随后抛出的错误。默认只撤销注册。
 
 也可以先调用 `page.waitForEvent("dialog")`，在收到确认框后决定。拒绝时文档和已有句柄仍可用。接受后可通过 `page.waitForEvent("close")` 确认页面已关闭。`browser.newPage()` 创建的单页上下文在关闭时会直接释放整个上下文。
