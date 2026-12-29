@@ -33,6 +33,7 @@ mod review;
 mod server;
 pub(crate) use server::server_template;
 mod session;
+pub(crate) mod tools;
 mod transport;
 
 // The tool schemas and CLI accept the same installed application

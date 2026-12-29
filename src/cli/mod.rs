@@ -35,6 +35,8 @@ use std::{
 enum Cli {
     #[command(flatten)]
     Install(crate::install::Command),
+    #[command(flatten)]
+    PageTools(crate::browser::tools::Command),
     /// List configured models, input/output capabilities and effort levels offline.
     Models,
     /// Run an embedded JavaScript automation script without a model.
@@ -402,6 +404,11 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
         }
         Cli::RunServer(args) => Box::pin(args.execute(home)).await,
         Cli::LaunchServer(args) => Box::pin(args.execute(home)).await,
+        Cli::PageTools(command) => {
+            *out = json!({});
+            *out = Box::pin(command.execute(&home)).await?;
+            Ok(())
+        }
         Cli::Browser(args) => {
             *out = json!({});
             *out = args.execute(home).await?;

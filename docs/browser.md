@@ -14,6 +14,16 @@ ch browser run-code 'async page => await page.getByRole("button").innerText()'
 ch browser close
 ```
 
+只需要一个文件时，用前台命令启动独立浏览器。命令完成后释放实例，已有的命名会话保持原状。输出路径必须是已有目录中的新文件。
+
+```sh
+ch screenshot https://example.com page.png --full-page --wait-for-selector=h1
+ch screenshot -b ff https://example.com page.jpg --viewport-size=1280,720 --save-har=page.har.zip
+ch pdf https://example.com page.pdf --paper-format=A4 --wait-for-timeout=250
+```
+
+可以指定 `--preset`、`--config`、`--executable-path`、`--user-data-dir`、`--device`、`--channel`、`--lang`、`--timezone`、`--geolocation`、`--color-scheme` 和 `--user-agent`。浏览器可写 `cr`、`ff` 或 `wk`，PDF 需要 Chromium。使用 `--save-storage` 保存状态，`--load-storage` 加载状态。用 `--save-har-glob` 限制归档的 URL，普通 HAR 内嵌正文，ZIP 单独存放正文。存储状态和归档可能包含登录信息，妥善保管。敏感的 HTTP 认证和代理配置建议放在私有预设，避免出现在命令行记录中。
+
 `snapshot` 给出可操作的引用。下一步可以直接 `click 引用`，也可以传 CSS、XPath 或角色定位器。页面变化后，传 `snapshot --since=快照ID` 查看差异。发生超时或引用失效时先重新观察，避免重复提交表单。
 
 默认输出包含会话和实例信息的 JSON。用 `ch browser --raw eval "document.title"` 只输出命令结果。`find Save --max-results=3` 最多选三个命中项，并保留附近的节点和上级结构。需要限制包括上下文在内的总行数时另加 `--limit=N`。快照、查找和求值可以用 `--filename="<auto>"` 将结果写入临时文件，回执包含路径、字节数和内容类型。组合键既能传 JSON 数组，也能重复指定，如 `click button --modifiers=Shift --modifiers=Alt`。
