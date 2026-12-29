@@ -93,7 +93,8 @@ struct Active {
     start: Instant,
     timer: TimeSlot,
     suspended: Vec<TimeSlot>,
-    steps: Vec<Instant>,
+    // Parallel steps may finish in any order, including equal titles.
+    steps: BTreeMap<String, Instant>,
     paths: Paths,
     review: bool,
     snapshots: Vec<Value>,
@@ -165,7 +166,7 @@ impl Worker<'_> {
             start: Instant::now(),
             timer: TimeSlot::new(case.timeout, None),
             suspended: Vec::new(),
-            steps: vec![],
+            steps: BTreeMap::new(),
             paths,
             review: false,
             snapshots: vec![],
@@ -335,12 +336,15 @@ impl Worker<'_> {
             "step" | "stepEnd" => {
                 let ms = number(&p, "timeout", 0)?;
                 if ms != 0 {
+                    let id = p["stepId"].as_str().context("missing step ID")?;
                     if event == "step" {
-                        current
-                            .steps
-                            .push(Instant::now() + Duration::from_millis(ms))
+                        let end = Instant::now() + Duration::from_millis(ms);
+                        ensure!(
+                            current.steps.insert(id.into(), end).is_none(),
+                            "duplicate timed step"
+                        );
                     } else {
-                        current.steps.pop().context("no timed step")?;
+                        current.steps.remove(id).context("no timed step")?;
                     }
                 }
                 if let Some(tx) = &self.run.stream {
@@ -507,7 +511,7 @@ impl Worker<'_> {
                 }
                 deadline(case.timer.start, case.timer.timeout)
                     .into_iter()
-                    .chain(case.steps.iter().copied())
+                    .chain(case.steps.values().copied())
                     .min()
             });
             // A headed page.pause() can also occur without --debug.
@@ -563,7 +567,7 @@ impl Worker<'_> {
                                 if let (Some(start), Some(case)) = (pause, &mut self.current) {
                                     let delay = start.elapsed();
                                     case.timer.start += delay;
-                                    for end in &mut case.steps {
+                                    for end in case.steps.values_mut() {
                                         *end += delay;
                                     }
                                 }
@@ -648,7 +652,7 @@ impl Worker<'_> {
                 if let Some(case) = &self.current
                     && let Some(label) = &case.timer.label
                     && let Some(end) = deadline(case.timer.start, case.timer.timeout)
-                    && case.steps.iter().all(|step| end <= *step)
+                    && case.steps.values().all(|step| end <= *step)
                 {
                     message = format!("{label} timed out after {} ms", case.timer.timeout);
                 }

@@ -123,9 +123,35 @@ pub(crate) struct Source {
     pub first: u32,
     pub text: String,
     pub columns: Vec<(u32, u32, u32)>,
+    // Original byte ranges of step expressions in a test module. Unlike
+    // execution order these still identify nesting after an await.
+    pub steps: Vec<(u32, u32)>,
 }
 
 impl Source {
+    // The VM reports one-based UTF-16 columns, while the parser stores
+    // byte offsets in the original source, including non-BMP characters.
+    pub(crate) fn offset(&self, site: &Value) -> Option<usize> {
+        let text = &self.text;
+        let line = site["line"].as_u64()?.checked_sub(1)? as usize;
+        let mut column = site["column"].as_u64()?.checked_sub(1)? as usize;
+        let start = if line == 0 {
+            0
+        } else {
+            text.match_indices('\n').nth(line - 1)?.0 + 1
+        };
+        for (at, ch) in text[start..].char_indices() {
+            if column == 0 {
+                return Some(start + at);
+            }
+            if ch == '\n' {
+                break;
+            }
+            column = column.checked_sub(ch.len_utf16())?;
+        }
+        None
+    }
+
     pub(crate) fn locate(sources: &[Self], line: u32, column: u32) -> (&Self, u32, u32) {
         // The browser prelude occupies the first line. Ordinary run
         // scripts use one source starting at line one with no rewrites.
@@ -631,6 +657,7 @@ impl Script {
                 first: 1,
                 text: code.clone(),
                 columns: Vec::new(),
+                steps: Vec::new(),
             }])
         } else {
             Arc::default()
@@ -778,12 +805,24 @@ impl Script {
                     let sources = functions.sources.clone();
                     globals.push((
                         "__chCallLocation",
-                        HostFunction::new(move |_, call| {
+                        HostFunction::new(move |args, call| {
                             let (line, column) = call.location().unwrap_or_default();
                             let (source, line, column) = Source::locate(&sources, line, column);
-                            HostValue::from_json(
-                                &json!({"file":source.file,"line":line,"column":column}),
-                            )
+                            let mut site = json!({"file":source.file,"line":line,"column":column});
+                            if matches!(args.first(), Some(HostValue::Bool(true)))
+                                && let Some(at) = source.offset(&site).map(|n| n as u32)
+                            {
+                                site["offset"] = json!(at);
+                                if let Some((start, end)) = source
+                                    .steps
+                                    .iter()
+                                    .filter(|&&(start, end)| start <= at && at < end)
+                                    .min_by_key(|&&(start, end)| end - start)
+                                {
+                                    site["range"] = json!([start, end]);
+                                }
+                            }
+                            HostValue::from_json(&site)
                         })
                         .into(),
                     ));

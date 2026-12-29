@@ -949,7 +949,7 @@ export default class Summary {
 
 每个报告器有独立的解释器。构造函数收到配置参数。用例开始和结束、步骤、标准输出、标准错误及全局错误分别送到对应的 `onTestBegin`、`onTestEnd`、`onStepBegin`、`onStepEnd`、`onStdOut`、`onStdErr` 和 `onError`。可以在 `onEnd` 返回 `{status: "failed"}` 改变退出状态，在 `onExit` 做最后的汇总。报告器的 `console` 文本由宿主写入配置的 `outputFile`，未指定时发往标准错误。每个报告器最多输出 8 MiB，无权启动浏览器、访问 Node 模块或自行读写文件。
 
-`test.step` 的第三个参数可传 `subtitle`、可序列化的 `params`、`location`、`timeout` 和 `box`。例如 `await test.step("加入购物车", add, {subtitle: "SKU 42", params: {sku: 42}, box: true})`。`box` 让错误指向调用步骤的位置。报告器通过 `step.params` 和 `step.subtitle` 查看步骤开始时的数据。失败的 `step.error` 和 `result.error` 有匹配的项目源码时包含 `location` 和带行号的 `snippet`。报告会保留这些内容，请避免在参数和源码中写入凭据。如果自定义报告器均以 `printsToStdio()` 返回 `false`，且没有其他终端报告器，默认在标准错误显示进度。可用 `--quiet` 关闭。
+`test.step` 的第三个参数可传 `subtitle`、可序列化的 `params`、`location`、`timeout` 和 `box`。例如 `await test.step("加入购物车", add, {subtitle: "SKU 42", params: {sku: 42}, box: true})`。`box` 让错误指向调用步骤的位置。用 `Promise.all` 并发运行的各步独立计时，开始和结束按步骤 ID 配对。异步回调内直接嵌套的 `test.step` 会按源码位置归入父步骤。通过其他模块的异步函数间接启动子步骤时，报告可能无法还原父级。报告器通过 `step.params` 和 `step.subtitle` 查看步骤开始时的数据。失败的 `step.error` 和 `result.error` 有匹配的项目源码时包含 `location` 和带行号的 `snippet`。报告会保留这些内容，请避免在参数和源码中写入凭据。如果自定义报告器均以 `printsToStdio()` 返回 `false`，且没有其他终端报告器，默认在标准错误显示进度。可用 `--quiet` 关闭。
 
 `preprocess({config, suite, testRun})` 在用例筛选后、分片前执行。可通过 `testRun.mode(suite)` 查询执行模式，用 `exclude`、`skip`、`fixme`、`fail` 调整用例或套件。自定义分片时调用 `testRun.skipSharding()`。准备和清理项目仅供查看。离线合并会回放用例和步骤，跳过预处理。
 

@@ -45,7 +45,8 @@ function __chSuite(api,browserDefaults) {
     }
     const root=group("",{})
     const stack=[root],cases=[],titles=new Set()
-    let current,stepPath=[],stages=[],active,aborted
+    let current,invoking,stages=[],active,aborted
+    const running=new Set()
     // Scope-private sentinels distinguish control flow from user errors
     // even when the error has the same name as a modifier.
     const skip={},skipStep={}
@@ -111,12 +112,11 @@ function __chSuite(api,browserDefaults) {
     // A boxed step moves the observable failure to its public call
     // site. Do not rewrite the Error object owned by the test.
     const boxes=new WeakMap()
-    let box
     function failure(e,ancestors=[]){
         const issue={message:String(e?.message??e?.error??e).slice(0,4096),stack:String(e?.stack??"").slice(0,8192)}
         if(!(e instanceof Error) && !issue.stack)issue.value=issue.message
         if(e instanceof Error){
-            const frames=boxes.get(e)??(!ancestors.length?box:undefined)
+            const frames=boxes.get(e)??(!ancestors.length?invoking?.box:undefined)
             if(frames)issue.stack=(issue.message+"\n"+frames).slice(0,8192)
         }
         // A matcher with a custom message need not mention expect() in
@@ -172,14 +172,24 @@ function __chSuite(api,browserDefaults) {
     }
     async function step(title,fn,options={},details){
         const info=here()
-        const prefix=stepPath
-        const path=[...prefix,title]
-        const row={title,titlePath:path,location:options.location??__chCallLocation(),annotations:[],attachments:[],...details}
+        // A synchronous child can inherit the invocation directly.
+        // After suspension use the enclosing step's source range, never
+        // the last sibling started by Promise.all. Framework phases own
+        // their whole callback even when it lives in a different module.
+        const {offset,range,...location}=__chCallLocation(true)
+        const parent=invoking??Array.from(running).reverse().find(s=>s.phase ||
+            (s.range && s.file===location.file && s.range[0]<=offset && offset<s.range[1] &&
+             (range?.[0]!==s.range[0] || range?.[1]!==s.range[1])))
+        const path=[...(parent?.row.titlePath??[]),title]
+        const id=String(info.steps.length)
+        const row={id,parentStepId:parent?.row.id,title,titlePath:path,location:options.location??location,
+            annotations:[],attachments:[],...details}
         // Capture the metadata now so later edits to a parameter object
         // do not change the step between live reporting and blob replay.
         if(options.subtitle!==undefined)row.subtitle=String(options.subtitle)
         if(options.params!==undefined)row.params=JSON.parse(JSON.stringify(options.params))
-        const outerBox=box
+        const box=parent?.box??(options.box?String(new Error().stack??"").split("\n").slice(1).join("\n"):undefined)
+        const frame={row,file:location.file,range,phase:!!details,box}
         const handle={
             titlePath:path,annotations:row.annotations,
             async attach(name,data){row.attachments.push(await info.attach(name,data))},
@@ -190,12 +200,15 @@ function __chSuite(api,browserDefaults) {
         const start=Date.now()
         row.startTime=start
         info.steps.push(row)
-        stepPath=path
         const deadline=options.timeout>0
-        if(deadline||args.reportSteps)signal({event:"step",timeout:deadline?options.timeout:0,row:args.reportSteps?row:undefined})
-        if(options.box&&!box)box=String(new Error().stack??"").split("\n").slice(1).join("\n")
+        if(deadline||args.reportSteps)signal({event:"step",stepId:id,timeout:deadline?options.timeout:0,row:args.reportSteps?row:undefined})
+        running.add(frame)
         try{
-            const value=await fn(handle)
+            const outer=invoking
+            let pending
+            invoking=frame
+            try{pending=fn(handle)}finally{invoking=outer}
+            const value=await pending
             row.status="passed"
             return value
         }catch(e){
@@ -207,10 +220,9 @@ function __chSuite(api,browserDefaults) {
             }
             if(e!==skipStep)throw e
         }finally{
-            box=outerBox
-            stepPath=prefix
+            running.delete(frame)
             row.duration=Date.now()-start
-            if(deadline||args.reportSteps)signal({event:"stepEnd",timeout:deadline?options.timeout:0,row:args.reportSteps?row:undefined})
+            if(deadline||args.reportSteps)signal({event:"stepEnd",stepId:id,timeout:deadline?options.timeout:0,row:args.reportSteps?row:undefined})
         }
     }
     step.skip=(title,fn,options)=>step(title,s=>s.skip(),options)
@@ -310,6 +322,25 @@ function __chSuite(api,browserDefaults) {
         }
         info._elapsed=()=>{info.duration=Date.now()-start}
         return info
+    }
+    // Offline reports use depth-first order. A later asynchronous
+    // child stays with its own parent even if a sibling began first.
+    function orderedSteps(rows){
+        const children=new Map()
+        for(const row of rows){
+            let group=children.get(row.parentStepId)
+            if(!group)children.set(row.parentStepId,group=[])
+            group.push(row)
+        }
+        const result=[]
+        function append(id){
+            for(const row of children.get(id)??[]){
+                result.push(row)
+                append(row.id)
+            }
+        }
+        append(undefined)
+        return result
     }
     async function run(){
         active=true
@@ -464,7 +495,7 @@ function __chSuite(api,browserDefaults) {
             info._elapsed()
             const {status,expectedStatus,errors,steps,attachments,annotations}=info
             current=undefined
-            signal({event:"end",status,expectedStatus,errors:reportErrors(errors),steps,attachments,annotations,_pageSnapshot:pageSnapshot,_blocked:blocked})
+            signal({event:"end",status,expectedStatus,errors:reportErrors(errors),steps:orderedSteps(steps),attachments,annotations,_pageSnapshot:pageSnapshot,_blocked:blocked})
             if(unexpected())break
         }
         return null

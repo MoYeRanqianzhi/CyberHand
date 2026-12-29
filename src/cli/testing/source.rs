@@ -765,6 +765,13 @@ fn parse(
                 }
             }
             AstKind::CallExpression(call) => {
+                // Mark expressions without rewriting an async callback.
+                // Its text can also be used for page-side evaluation.
+                if call.callee.get_member_expr().is_some_and(|member| {
+                    member.static_property_name().and_then(|s| s.as_str()) == Some("step")
+                }) {
+                    source.steps.push((call.span.start, call.span.end));
+                }
                 let Expression::Identifier(id) = call.callee.get_inner_expression() else {
                     continue;
                 };
@@ -886,6 +893,7 @@ pub(super) fn module(
             text,
             first: 0,
             columns: vec![],
+            steps: vec![],
         };
         units.push(
             parse(&mut resolver, &path, &mut paths, &mut source)

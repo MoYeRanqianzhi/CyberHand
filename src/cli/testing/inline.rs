@@ -42,7 +42,8 @@ impl Literal {
     /// function. An identifier may be shared by many calls and must not
     /// be replaced with generated code at any of those call sites.
     pub(super) fn perform(source: &Source, literals: &[Self], request: &Value) -> Result<Self> {
-        let at = offset(&source.text, &request["_site"])
+        let at = source
+            .offset(&request["_site"])
             .context("missing page.perform source location")?;
         let literal = literals
             .iter()
@@ -121,26 +122,6 @@ pub(super) struct Revisions {
     conflict: bool,
 }
 
-fn offset(text: &str, site: &Value) -> Option<usize> {
-    let line = site["line"].as_u64()?.checked_sub(1)? as usize;
-    let mut column = site["column"].as_u64()?.checked_sub(1)? as usize;
-    let start = if line == 0 {
-        0
-    } else {
-        text.match_indices('\n').nth(line - 1)?.0 + 1
-    };
-    for (at, ch) in text[start..].char_indices() {
-        if column == 0 {
-            return Some(start + at);
-        }
-        if ch == '\n' {
-            break;
-        }
-        column = column.checked_sub(ch.len_utf16())?;
-    }
-    None
-}
-
 impl Revisions {
     pub(super) fn record(
         &mut self,
@@ -150,7 +131,7 @@ impl Revisions {
         p: &Value,
     ) -> Result<Value> {
         use crate::agent::browser::SnapshotUpdate;
-        let at = offset(&source.text, &p["_site"]).with_context(|| {
+        let at = source.offset(&p["_site"]).with_context(|| {
             format!(
                 "invalid inline snapshot position {}:{}:{}",
                 source.file, p["_site"]["line"], p["_site"]["column"]

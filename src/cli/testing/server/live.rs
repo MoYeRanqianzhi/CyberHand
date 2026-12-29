@@ -161,8 +161,7 @@ pub(super) fn declarations(options: &Options, groups: Option<&[Group]>) -> Resul
 
 struct Attempt {
     id: String,
-    steps: Vec<String>,
-    sequence: usize,
+    steps: BTreeSet<String>,
     attachments: Vec<Value>,
 }
 
@@ -216,8 +215,7 @@ impl State {
                 key.to_owned(),
                 Attempt {
                     id,
-                    steps: vec![],
-                    sequence: 0,
+                    steps: BTreeSet::new(),
                     attachments: vec![],
                 },
             );
@@ -233,8 +231,11 @@ impl State {
         } else if let Some(current) = self.active.get_mut(key) {
             match kind {
                 "step" => {
-                    let id = current.sequence.to_string();
-                    current.sequence += 1;
+                    let id = row["id"].as_str().unwrap_or_default();
+                    ensure!(
+                        !id.is_empty() && current.steps.insert(id.into()),
+                        "invalid or duplicate step ID"
+                    );
                     let mut step = json!({"id":id,"title":row["title"],"category":row["category"].as_str().unwrap_or("test.step"),"startTime":row["startTime"]});
                     for field in ["params", "subtitle", "group"] {
                         if let Some(value) = row.get(field) {
@@ -244,10 +245,9 @@ impl State {
                     if row["location"].is_object() {
                         step["location"] = blob::location(root, &row["location"])
                     }
-                    if let Some(parent) = current.steps.last() {
+                    if let Some(parent) = row["parentStepId"].as_str() {
                         step["parentStepId"] = json!(parent)
                     }
-                    current.steps.push(id);
                     events.push(event(
                         "onStepBegin",
                         json!({"testId":key,"resultId":current.id,"step":step}),
@@ -255,8 +255,8 @@ impl State {
                 }
                 "stepEnd" => {
                     let indices = current.attach(key, row, &mut events);
-                    let id = current.steps.pop();
-                    ensure!(id.is_some(), "step end without a start");
+                    let id = row["id"].as_str().unwrap_or_default();
+                    ensure!(current.steps.remove(id), "step end without a start");
                     let mut step = json!({"id":id,"duration":row["duration"],"annotations":row["annotations"],"attachments":indices});
                     if let Some(value) = row.get("error") {
                         step["error"] = value.clone()

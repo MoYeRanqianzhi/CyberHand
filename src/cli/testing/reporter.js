@@ -104,17 +104,18 @@ async function __chReport(Reporter){
     async function step(test,row,enter){
         const {result,stack}=active.get(test)
         if(enter){
-            const parent=stack.at(-1)
+            const parent=row.id===undefined?stack.at(-1)?.entry:stack.find(s=>s.id===row.parentStepId)?.entry
             const entry={title:row.title,subtitle:row.subtitle,location:row.location,category:row.category??"test.step",
                 params:row.params,group:row.group,get parent(){return parent},steps:[],duration:-1,annotations:[],attachments:[],
                 startTime:new Date(row.startTime??result.startTime.getTime()),
                 titlePath:()=>[...(parent?.titlePath()??[]),row.title]}
             ;(parent??result).steps.push(entry)
-            stack.push(entry)
+            stack.push({id:row.id,entry})
             await invoke("onStepBegin",test,result,entry)
         }else{
-            const entry=stack.pop()
-            if(!entry)throw Error("Unbalanced step end")
+            const index=row.id===undefined?stack.length-1:stack.findIndex(s=>s.id===row.id)
+            if(index<0)throw Error("Unbalanced step end")
+            const {entry}=stack.splice(index,1)[0]
             entry.duration=row.duration??0
             entry.error=row.error??undefined
             entry.annotations=row.annotations??[]
