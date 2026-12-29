@@ -26,6 +26,9 @@ struct Transfer {
     frame: String,
     loader: String,
     document: bool,
+    // Retain the identity through redirects, even for a request that
+    // should never hold up the document's network milestone.
+    ignored: bool,
 }
 
 impl Activity {
@@ -78,9 +81,12 @@ impl Activity {
                 }
                 // A redirect can reuse its native ID or link a distinct
                 // request. Neither case creates an extra live transfer.
-                if let Some(old) = p["redirectedFrom"].as_str() {
-                    session.pending.remove(old);
-                }
+                let previous = p["redirectedFrom"].as_str().unwrap_or(request);
+                let ignored = session.pending.remove(previous).is_some_and(|t| t.ignored)
+                    || p["type"] == "EventSource"
+                    || p["request"]["url"]
+                        .as_str()
+                        .is_some_and(|url| url.ends_with("/favicon.ico"));
                 if session.pending.len() >= 8192 {
                     session.overflow = true;
                     return;
@@ -91,11 +97,14 @@ impl Activity {
                         frame: p["frameId"].as_str().unwrap_or(&target.native).into(),
                         loader: p["loaderId"].as_str().unwrap_or_default().into(),
                         document: p["type"] == "Document",
+                        ignored,
                     },
                 );
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
-                if let Some(transfer) = session.pending.remove(request) {
+                if let Some(transfer) = session.pending.remove(request)
+                    && !transfer.ignored
+                {
                     session.changed.insert(transfer.frame, now);
                 }
             }
@@ -207,7 +216,11 @@ impl State {
                 !session.overflow,
                 "network activity exceeded the tracking limit"
             );
-            if session.pending.values().any(|t| includes(&t.frame)) {
+            if session
+                .pending
+                .values()
+                .any(|t| !t.ignored && includes(&t.frame))
+            {
                 return Ok(None);
             }
             last = last.max(

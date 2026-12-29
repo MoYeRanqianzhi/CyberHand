@@ -90,8 +90,13 @@ fn resource(p: &Value) -> &'static str {
     if p["navigationId"].is_string() {
         return "Document";
     }
+    // EventSource shares a public content-policy category with short
+    // requests. Juggler exposes its persistent lifetime in internalCause.
+    if p["internalCause"] == "TYPE_INTERNAL_EVENTSOURCE" {
+        return "EventSource";
+    }
     match p["cause"].as_str() {
-        Some("TYPE_DOCUMENT" | "TYPE_SUBDOCUMENT") => "Document",
+        Some("TYPE_DOCUMENT" | "TYPE_SUBDOCUMENT" | "TYPE_REFRESH") => "Document",
         Some("TYPE_STYLESHEET") => "Stylesheet",
         Some("TYPE_IMAGE" | "TYPE_IMAGESET") => "Image",
         Some("TYPE_SCRIPT" | "TYPE_INTERNAL_SCRIPT") => "Script",
@@ -100,7 +105,9 @@ fn resource(p: &Value) -> &'static str {
         Some("TYPE_FETCH") => "Fetch",
         Some("TYPE_MEDIA") => "Media",
         Some("TYPE_WEBSOCKET") => "WebSocket",
-        Some("TYPE_BEACON") => "Ping",
+        Some("TYPE_BEACON") => "Beacon",
+        Some("TYPE_CSP_REPORT") => "CSPReport",
+        Some("TYPE_WEB_MANIFEST") => "Manifest",
         _ => "Other",
     }
 }
