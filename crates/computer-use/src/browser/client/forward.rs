@@ -136,7 +136,7 @@ struct Packet {
     params: Value,
 }
 
-pub(super) struct Forward {
+pub(in crate::browser) struct Forward {
     object: String,
     guid: String,
     rules: Rules,
@@ -151,7 +151,7 @@ fn command(guid: &str, method: &str, params: Value) -> Value {
 }
 
 impl Forward {
-    pub fn new(state: &State, playwright: &str, rules: Rules) -> Result<Self> {
+    pub(super) fn new(state: &State, playwright: &str, rules: Rules) -> Result<Self> {
         let pw = state.object(state.guid(playwright, "Playwright")?, "Playwright")?;
         let object = state
             .target(&pw.init, "socksSupport", "SocksSupport")
@@ -159,17 +159,23 @@ impl Forward {
             .id
             .clone();
         let guid = state.guid(&object, "SocksSupport")?.to_owned();
+        Ok(Self::channel(object, guid, rules))
+    }
+
+    // A JsonPipe keeps the nested client's object table outside Rust.
+    // Its only local responsibility is the granted network channel.
+    pub(in crate::browser) fn channel(object: String, guid: String, rules: Rules) -> Self {
         let (tx, rx) = mpsc::channel(32);
-        Ok(Self {
+        Self {
             object,
             guid,
             rules,
             tx,
             rx,
             sockets: HashMap::new(),
-        })
+        }
     }
-    pub fn live(&self, state: &State) -> bool {
+    pub(super) fn live(&self, state: &State) -> bool {
         state
             .guid(&self.object, "SocksSupport")
             .is_ok_and(|guid| guid == self.guid)

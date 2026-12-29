@@ -122,7 +122,7 @@ impl Channel {
         }
         let target = files
             .as_ref()
-            .and_then(|_| options.as_ref())
+            .and(options.as_ref())
             .map(|_| (guid.to_owned(), p["options"].clone()));
         let targets = self.recordings.targets.clone();
         if !api {

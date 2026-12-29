@@ -41,7 +41,7 @@ use std::{
     time::Duration,
 };
 use tokio::time::timeout;
-use transport::Rpc;
+pub(super) use transport::Rpc;
 use uuid::Uuid;
 
 const DEFAULT: Duration = Duration::from_secs(30);

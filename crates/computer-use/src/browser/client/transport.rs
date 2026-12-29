@@ -212,7 +212,7 @@ impl Drop for Cancel<'_> {
 }
 
 #[derive(Clone)]
-pub(super) struct Rpc {
+pub(in crate::browser) struct Rpc {
     commands: mpsc::Sender<Work>,
     data: Arc<Mutex<State>>,
     changed: watch::Receiver<()>,
@@ -228,6 +228,17 @@ impl Rpc {
         o: &ConnectOptions,
         target: &str,
     ) -> Result<impl Transport> {
+        Ok(Self::websocket_info(endpoint, o, target).await?.0)
+    }
+
+    // A local SDK also exposes the response headers of this upgrade.
+    // Validation and all privileged handshake fields are shared with
+    // the embedded client.
+    pub(in crate::browser) async fn websocket_info(
+        endpoint: &str,
+        o: &ConnectOptions,
+        target: &str,
+    ) -> Result<(impl Transport + use<>, hyper::HeaderMap)> {
         let network = o.expose_network.as_deref().filter(|s| !s.is_empty());
         ensure!(
             endpoint.starts_with("ws://") || endpoint.starts_with("wss://"),
@@ -301,7 +312,7 @@ impl Rpc {
         let config = WebSocketConfig::default()
             .max_message_size(Some(64 << 20))
             .max_frame_size(Some(64 << 20));
-        let (stream, _) = connect_async_with_config(request, Some(config), true)
+        let (stream, response) = connect_async_with_config(request, Some(config), true)
             .await
             .map_err(|e| match e {
                 tokio_tungstenite::tungstenite::Error::Http(r) => {
@@ -309,7 +320,7 @@ impl Rpc {
                 }
                 _ => anyhow::anyhow!("Playwright WebSocket connection failed"),
             })?;
-        Ok(stream)
+        Ok((stream, response.into_parts().0.headers))
     }
 
     pub async fn open(endpoint: &str, o: &ConnectOptions) -> Result<Self> {
@@ -327,6 +338,10 @@ impl Rpc {
             o.headers.is_empty() && o.launch_options.is_none(),
             "a browser pipe has no upgrade headers or launch options"
         );
+        Ok(Self::start(Self::pipe(endpoint).await?))
+    }
+
+    pub(in crate::browser) async fn pipe(endpoint: &str) -> Result<impl Transport + use<>> {
         #[cfg(windows)]
         {
             use tokio::net::windows::named_pipe::ClientOptions;
@@ -341,7 +356,7 @@ impl Rpc {
             let pipe = ClientOptions::new()
                 .open(endpoint)
                 .context("cannot open browser pipe")?;
-            Ok(Self::start(Pipe::new(pipe)))
+            Ok(Pipe::new(pipe))
         }
         #[cfg(target_os = "linux")]
         {
@@ -352,7 +367,7 @@ impl Rpc {
             let stream = tokio::net::UnixStream::connect(endpoint)
                 .await
                 .context("cannot open browser socket")?;
-            Ok(Self::start(Pipe::new(stream)))
+            Ok(Pipe::new(stream))
         }
     }
 
@@ -391,13 +406,13 @@ impl Rpc {
         }
     }
 
-    pub fn state<T>(&self, op: impl FnOnce(&mut State) -> T) -> T {
+    pub(super) fn state<T>(&self, op: impl FnOnce(&mut State) -> T) -> T {
         op(&mut self.data.lock().unwrap())
     }
     pub fn connected(&self) -> bool {
         !self.commands.is_closed()
     }
-    pub async fn temporary(&self) -> Result<Temporary<'_>> {
+    pub(super) async fn temporary(&self) -> Result<Temporary<'_>> {
         Ok(Temporary {
             permit: Some(self.commands.reserve().await.map_err(|_| self.error())?),
             handles: vec![],
@@ -406,7 +421,7 @@ impl Rpc {
     // An independent client can outlive many short operations. Keep
     // capacity for cancellation and replies even if it is never disposed
     // explicitly. Do not wait for a slot held by the same interpreter.
-    pub fn client_release(&self) -> Result<Release> {
+    pub(super) fn client_release(&self) -> Result<Release> {
         ensure!(
             self.commands.capacity() > 32,
             "too many live Playwright clients"
@@ -429,7 +444,7 @@ impl Rpc {
             ..self.clone()
         }
     }
-    pub async fn reserve_release(&self) -> Result<Release> {
+    pub(super) async fn reserve_release(&self) -> Result<Release> {
         let permit = self
             .commands
             .clone()
@@ -477,7 +492,7 @@ impl Rpc {
             )
         })
     }
-    pub async fn wait<T>(
+    pub(super) async fn wait<T>(
         &self,
         mut test: impl FnMut(&mut State) -> Result<Option<T>>,
     ) -> Result<T> {

@@ -2,6 +2,7 @@
 //! browser types, then routes each browser, context and page to exactly
 //! one child channel. Closing stdin retires them all together.
 pub(super) mod files;
+mod pipe;
 use super::{
     api,
     channel::{Access, Channel, reference, response, types},
@@ -208,6 +209,7 @@ struct Root {
 
 enum ResultObject {
     Browser(Box<Started>),
+    Pipe(pipe::Connection),
     Response(String, Box<crate::browser::ApiResponse>),
 }
 
@@ -415,6 +417,10 @@ pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
                             } else {Err(anyhow::anyhow!("request context closed"))};
                             out.push(response(id,result));
                         }
+                        Ok(ResultObject::Pipe(connection))=>{
+                            let result=connection.publish(&root.tools,&mut children,&mut out);
+                            out.push(response(id,Ok(result)));
+                        }
                         Ok(ResultObject::Browser(started))=>{
                             let relay=children.relay();
                             children.inflight.insert(id,relay.key);
@@ -449,6 +455,14 @@ pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
                         Ok(Box::pin(async move {
                             let started=Box::pin(launch(engine,message,files)).await?;
                             Ok(ResultObject::Browser(Box::new(started)))
+                        }))
+                    } else if guid==root.tools && method=="connect" {
+                        if active.len()+children.senders.len()>=16 {
+                            out.push(response(id,Err(anyhow::anyhow!("close a driver connection first"))));
+                            continue
+                        }
+                        Ok(Box::pin(async move {
+                            Ok(ResultObject::Pipe(pipe::open(message).await?))
                         }))
                     } else if root.requests.clients.contains_key(guid) && method=="fetch" {
                         root.fetch(guid.to_owned(),message["params"].clone(),message["metadata"]["timeout"].as_f64())

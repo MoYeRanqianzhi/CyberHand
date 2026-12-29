@@ -627,7 +627,7 @@ async fn inspect(endpoint: &str) -> anyhow::Result<String> {
 
 ### 供本地 SDK 启动
 
-语言绑定可以启动 `ch run-driver`，在标准输入输出上传递 Playwright 通道消息。每帧是四字节小端长度和对应字节数的 UTF-8 JSON，最多 64 MiB。第一条消息是根对象的 `initialize`，返回浏览器类型和设备目录。可从同一管道多次启动浏览器、创建持久上下文，或通过 `connectOverCDP` 接入 Chromium、WebKit。也可以直接用 `request.newContext()` 发出 HTTP 请求、读取响应和管理 Cookie，无需先启动浏览器。关闭输入时会释放所有连接并关闭驱动启动的浏览器。Rust 宿主可将自己的消息传输对象传给 `run_playwright_driver`。
+语言绑定可以启动 `ch run-driver`，在标准输入输出上传递 Playwright 通道消息。每帧是四字节小端长度和对应字节数的 UTF-8 JSON，最多 64 MiB。第一条消息是根对象的 `initialize`，返回浏览器类型和设备目录。可从同一管道多次启动浏览器、创建持久上下文，或通过 `connectOverCDP` 接入 Chromium、WebKit。`browserType.connect()` 可以通过驱动转接 Playwright WebSocket 或本机管道，WebSocket 支持 `exposeNetwork`。也可以直接用 `request.newContext()` 发出 HTTP 请求、读取响应和管理 Cookie，无需先启动浏览器。关闭输入时会释放所有连接并关闭驱动启动的浏览器。Rust 宿主可将自己的消息传输对象传给 `run_playwright_driver`。
 
 SDK 可使用 `tracing.start()`、`tracing.stop({path})`、`tracing.startHar()` 和 `routeFromHAR()`。浏览器上下文和独立请求都可以保存 HAR。单个归档的解包内容上限为 64 MiB，单独的 HAR 附件目录放在清单所在目录内。驱动保留调用栈中的文件名，只读取调用方显式列入 `additionalSources` 的源码。
 
