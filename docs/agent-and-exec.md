@@ -197,7 +197,7 @@ cyberhand agent --model local/vision --no-shell --continue --output report.md "�
 }
 ```
 
-推荐使用 Bash 或 PowerShell 7。`shell_program` 设为 `auto` 时，Windows 依次查找 Git Bash、PowerShell 7、Windows PowerShell 和 cmd，Linux 优先使用 Bash，找不到时使用 sh。解释器在每次请求开始时确定，主代理和各层子代理使用同一路径；命令失败不会自动换解释器重跑。
+推荐使用 Bash 或 PowerShell 7。`shell_program` 设为 `auto` 时，Windows 依次查找 Git Bash、PowerShell 7、Windows PowerShell 和 cmd，macOS 和 Linux 优先使用 Bash，找不到时使用 sh。解释器在每次请求开始时确定，主代理和各层子代理使用同一路径；命令失败不会自动换解释器重跑。
 
 也可以把 `shell_program` 指定为 `git-bash`、`pwsh`、`powershell`、`cmd`、`bash`、`sh` 或可执行文件的绝对路径，例如 `"D:\\Git\\bin\\bash.exe"`，路径中不要附加参数。自定义解释器按文件名识别 PowerShell 和 cmd，其他程序须支持 `-c`。指定的程序不可用时，会在请求模型之前报错，可用 `--no-shell` 跳过。
 
@@ -281,7 +281,7 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 
 **脚本内的任务**　Harness `run` 内的桌面调用只在前台执行。脚本用 [`tools.wait({id})`](run.md#单独管理子代理) 等待指定的子代理，用 `w.agent` 直接等待工作流中的报告。报告交给脚本处理，主模型收到脚本选出的结果，原有后台任务照常交付。
 
-例如，模型可以调用 `shell({"command":"cargo test","background":true,"timeout_s":1800})`，在测试期间读取文件，再调用 `wait({})`。如需取消，向 `stop` 传入 `{"id":"启动时返回的任务 ID"}`。任务 ID 只属于发起它的模型和本次运行；恢复会话不会重启后台进程，桌面会话 ID 也不能用来停止某一次操作。在 Windows 与 X11 上，双击 Esc 仍会停止整组桌面任务。
+例如，模型可以调用 `shell({"command":"cargo test","background":true,"timeout_s":1800})`，在测试期间读取文件，再调用 `wait({})`。如需取消，向 `stop` 传入 `{"id":"启动时返回的任务 ID"}`。任务 ID 只属于发起它的模型和本次运行；恢复会话不会重启后台进程，桌面会话 ID 也不能用来停止某一次操作。在 Windows、macOS 与 X11 上，双击 Esc 仍会停止整组桌面任务。
 
 **多指针并行**　两个桌面工具按 `pointer_id` 共享操作记录，默认名为 `main`。同一模型可以用不同的指针名和不同的 `window_id`，并行操作多个窗口中的无障碍控件。例如用 `notes` 和 `sheet` 分别获取两个窗口的 `snapshot`，随后用各自的指针名和返回的 `ref_id` 操作控件；两者的引用、颜色和历史彼此独立，摘要和恢复会话都会保留指针名。每个会话最多保留 64 个名称，每个名称限 1 至 48 个英文字母、数字、下划线或短横线。
 
@@ -351,7 +351,7 @@ CLI 和 Harness 把已提交的原声按顺序放进会话。语音回答紧跟�
 
 ## 停止与收尾
 
-停止的触发方式与清理细节见[安全停止与人工接管](desktop-control.md#安全停止与人工接管)：Windows 与 X11 默认双击 Esc，Wayland 在桌面门户中停止共享。停止时，CyberHand 尝试松开自己按下的键和鼠标按钮，返回 `status: handoff`、`reason: user_stop` 和 `message`。收到停止信息后，应等待用户明确允许再继续，避免自动重放。各模式的收尾方式如下：
+停止的触发方式与清理细节见[安全停止与人工接管](desktop-control.md#安全停止与人工接管)：Windows、macOS 与 X11 默认双击 Esc，Wayland 在桌面门户中停止共享。停止时，CyberHand 尝试松开自己按下的键和鼠标按钮，返回 `status: handoff`、`reason: user_stop` 和 `message`。收到停止信息后，应等待用户明确允许再继续，避免自动重放。各模式的收尾方式如下：
 
 - **use**　直接返回停止信息，不调用模型。
 - **agent**　从主模型或任一子代理首次取得桌面控制权起持续监听，包括两次桌面调用之间等待推理的时间。停止会结束整组任务，只请主模型做一次不带工具的文字收尾，结果为 `completed=false`，说明放在 `message` 中。最多等待 10 秒，收尾失败仍返回停止信息。只使用文件或网络的任务，可以用 Ctrl+C 中断进程。

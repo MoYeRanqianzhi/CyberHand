@@ -1,4 +1,4 @@
-//! Model-free desktop operations on Windows, Linux X11 and Wayland.
+//! Model-free desktop operations on Windows, macOS, Linux X11 and Wayland.
 //!
 //! Keep a [Computer] in the current task to reuse native resources. No model,
 //! background process or network endpoint is required for local use.

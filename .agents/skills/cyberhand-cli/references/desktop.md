@@ -1,5 +1,7 @@
 # Direct control
 
+On macOS 14 or later, use `ch use list-displays` to inspect the desktop without requesting screen capture. Retina coordinates are image pixels. Do not apply the display scale a second time. Use `cmd` for Command and `alt` for Option. Screenshots need Screen Recording, input and control inspection need Accessibility, and stop gestures need Input Monitoring. Follow the system prompt for the relevant app or its terminal and reopen it after permission changes.
+
 Run `cyberhand use [options] ACTION` once per action. Read `status` and `data` from the result.
 
 On Wayland, start with `list-displays`. Select the intended full monitor if the desktop prompts for access. GNOME and KDE use the desktop portal. wlroots compositors may expose capture and virtual input directly. The system pointer is shared, even with `cursor: false`. Check keyboard focus before typing. Use `scroll DX DY --at X Y` if pointer position is unavailable.

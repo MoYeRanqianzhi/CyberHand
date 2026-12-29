@@ -122,7 +122,7 @@ Shell runs as your OS user by default. Disable it in agent.shell or with --no-sh
 Pointer actions use the observed image, on the primary display by default.
 Use "cyberhand use list-displays" for IDs. Select the display again on resume.
 Keyboard actions go to the focused application.
-Windows and X11 stop on two Esc taps within 400 ms by default (stop.keys and stop.interval_ms).
+Windows, macOS and X11 stop on two Esc taps within 400 ms by default (stop.keys and stop.interval_ms).
 On Wayland use Ctrl+C or stop sharing in the desktop portal. There is no global Esc listener.
 A user_stop handoff ends desktop control before any text-only closing report."#)]
     Exec {
@@ -162,7 +162,7 @@ Local service (optional)
                             A stop sends one final receipt even while waiting for input.
   By default, use connects to an existing service or runs once locally.
   Annotations start the service on demand to keep drawings visible between calls.
-  On Windows and X11 tap Esc twice within 400 ms by default (stop.keys and stop.interval_ms).
+  On Windows, macOS and X11 tap Esc twice within 400 ms by default (stop.keys and stop.interval_ms).
   On Wayland use Ctrl+C or stop desktop sharing. The system pointer is shared.
   GNOME and KDE can prompt for a monitor and input permission. Choose the intended display.
   On reason=user_stop, discard pending commands and wait for new user instructions.
