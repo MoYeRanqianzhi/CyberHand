@@ -31,6 +31,50 @@ pub(super) enum Transport {
 }
 
 impl Remote {
+    pub fn isolated(&self) -> bool {
+        matches!(self.mode, Transport::Playwright { isolated: true })
+    }
+
+    // Explicit attachment preserves the remote page inventory. Select
+    // the protocol before validating the address and keep its handshake
+    // headers bound to the configured endpoint.
+    pub fn attach_options(&self, p: &mut Value) -> Result<()> {
+        match self.mode {
+            Transport::Playwright { .. } => {
+                ensure!(
+                    ["cdp", "endpointURL", "extension", "binding"]
+                        .iter()
+                        .all(|key| p.get(*key).is_none()),
+                    "choose one Playwright endpoint, debugger or extension"
+                );
+                p["action"] = json!("connect");
+            }
+            Transport::Cdp | Transport::Extension { .. } => {
+                ensure!(
+                    p["action"] == "attach" && p.get("wsEndpoint").is_none(),
+                    "connect requires a Playwright service. Use attach for a debugger or extension"
+                );
+                ensure!(
+                    p.get("extension").is_none()
+                        || matches!(self.mode, Transport::Extension { .. }),
+                    "a debugger target cannot use an extension"
+                );
+                if matches!(self.mode, Transport::Extension { .. }) {
+                    ensure!(
+                        p.get("cdp").is_none() && p.get("endpointURL").is_none(),
+                        "choose one debugger or extension target"
+                    );
+                }
+            }
+        }
+        if let Some(timeout) = self.timeout
+            && p.get("timeout").is_none()
+        {
+            p["timeout"] = json!(timeout);
+        }
+        Ok(())
+    }
+
     // A dedicated server usually has no contexts. Create an unnamed
     // private context so subsequent page and context calls agree on
     // their default destination. Existing shared contexts stay intact.
@@ -40,17 +84,12 @@ impl Remote {
         profile: &Profile,
         navigation: Option<Value>,
     ) -> Result<()> {
-        if let super::Session::Playwright(client) = browser {
-            if client.contexts().is_empty() {
-                client
-                    .new_default_context(&profile.context_options())
-                    .await?;
-            } else {
-                ensure!(
-                    !matches!(self.mode, Transport::Playwright { isolated: true }),
-                    "isolated connections require a server without shared contexts"
-                );
-            }
+        if let super::Session::Playwright(client) = browser
+            && client.contexts().is_empty()
+        {
+            client
+                .new_default_context(&profile.context_options())
+                .await?;
         }
         // Register on the context before the first document on an
         // empty server. Native extension targets need a live tab first.
@@ -381,16 +420,18 @@ pub(super) async fn attach(
             directory,
             approval,
         }) => {
-            extension = *kind;
+            if p.get("extension").is_none() {
+                extension = *kind;
+            }
             Some((directory, approval))
         }
         _ => None,
     };
     let mut executable = profile.launch.executable.clone();
     let mut data = profile.launch.profile.clone();
-    let mut directory = granted
-        .and_then(|(dir, _)| dir.as_deref())
-        .or_else(|| p["profileDirName"].as_str())
+    let mut directory = p["profileDirName"]
+        .as_str()
+        .or_else(|| granted.and_then(|(dir, _)| dir.as_deref()))
         .unwrap_or("Default")
         .to_owned();
     let mut limit = p["timeout"]
@@ -502,8 +543,16 @@ pub(super) async fn attach(
         if approval.resume_group {
             title = Some(super::session_name(p)?.to_owned());
         }
-        options = approval.clone();
-        options.name = label.into();
+        if access == Access::Direct {
+            options.color = options.color.or_else(|| approval.color.clone());
+            options.no_tab_group |= approval.no_tab_group;
+            options.background |= approval.background;
+            options.close_tabs_on_disconnect |= approval.close_tabs_on_disconnect;
+            options.resume_group |= approval.resume_group;
+        } else {
+            options = approval.clone();
+            options.name = label.into();
+        }
     }
     title = options
         .apply_headers(headers, access == Access::Direct || granted.is_some())?

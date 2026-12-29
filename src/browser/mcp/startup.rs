@@ -205,7 +205,11 @@ impl Defaults {
                 p.get("session").is_some(),
             )?;
         }
-        if let Some(title) = binding(&file)? {
+        // Publishing a freshly opened session is an opt-in. A file
+        // supplied to attach must never republish an existing browser.
+        if p["action"] == "open"
+            && let Some(title) = binding(&file)?
+        {
             ensure!(
                 !defaults.remote.as_ref().is_some_and(|r| matches!(
                     r.mode,
@@ -224,7 +228,7 @@ impl Defaults {
         let blocked = setting::<Vec<String>>(&file, "/network/blockedOrigins")?.unwrap_or_default();
         if !allowed.is_empty() || !blocked.is_empty() {
             ensure!(
-                defaults.remote.is_none(),
+                p["action"] == "open" && defaults.remote.is_none(),
                 "HTTP origin filtering requires a locally launched browser"
             );
             defaults.origin_policy = Some(cyberhand_computer_use::browser::OriginPolicy::new(

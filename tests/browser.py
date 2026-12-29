@@ -7019,6 +7019,10 @@ def check_servers(cli,root,origin,config):
     assert reader["session"]=="reader" and reader["transport"]=="playwright",reader
     assert cli("-s","reader","eval","window.early")["result"]==17
     cli("-s","reader","close")
+    # Attachment alone must not manufacture a page or a context.
+    attached=cli("attach","--config=remote.json")
+    assert attached["transport"]=="playwright" and not attached["result"]["contexts"]
+    cli("-s","reader","detach")
     host("server-close","--browser-id="+first["browserId"])
     retired(address)
     host("open",origin+"/first","--preset=test")

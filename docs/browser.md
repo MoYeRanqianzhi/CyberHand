@@ -185,7 +185,9 @@ ch browser -s docs close
 }
 ```
 
-也可用 `browser.cdpEndpoint`、`browser.cdpHeaders` 和 `browser.cdpTimeout` 接入调试地址，或用顶层 `extension: true` 请求 Playwright 扩展授权。两种方式都会接入已有资料，不能搭配 `isolated: true`。对于本地启动的浏览器，可用 `network.allowedOrigins` 和 `network.blockedOrigins` 数组过滤网页与浏览器关联的 API 请求。外部连接无法应用这一限制，配置冲突时会拒绝打开。
+使用同一份文件执行 `ch browser attach --config=remote.json` 或 `ch browser connect --config=remote.json` 时，保留服务端现有的上下文和标签。空服务端可用 `ch browser -s review tab-new https://example.org --isolated-context=work` 建立第一个独立上下文。连接前会核对显式地址和配置，不能将握手头转发给不同目标。
+
+`open` 和 `attach` 也可用 `browser.cdpEndpoint`、`browser.cdpHeaders` 和 `browser.cdpTimeout` 接入调试地址，或用顶层 `extension: true` 请求 Playwright 扩展授权。两种方式都会接入已有资料，不能搭配 `isolated: true`。对于本地启动的浏览器，可用 `network.allowedOrigins` 和 `network.blockedOrigins` 数组过滤网页与浏览器关联的 API 请求。外部连接无法应用这一限制，配置冲突时会拒绝打开。
 
 `browser.bind` 设为标题字符串或 `true` 时会向本机 Playwright 客户端注册浏览器，`true` 使用会话名。同一台机器上能读取注册信息的客户端可以操作共享页面。只在允许共享时显式开启，`unbind` 或关闭会话会撤销注册。不能再次发布接入的 Playwright 服务端。
 
