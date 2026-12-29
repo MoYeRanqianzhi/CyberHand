@@ -121,10 +121,14 @@ impl Attempt {
                 self.steps.insert(id.to_owned(), steps.len()).is_none(),
                 "duplicate step ID"
             );
-            steps.push(
-                json!({"titlePath":titles,"title":title,"category":step["category"],
-                "startTime":step["startTime"],"location":step["location"],"status":"interrupted"}),
-            );
+            let mut row = json!({"titlePath":titles,"title":title,"category":step["category"],
+                "startTime":step["startTime"],"location":step["location"],"status":"interrupted"});
+            for field in ["params", "subtitle"] {
+                if let Some(value) = step.get(field) {
+                    row[field] = value.clone();
+                }
+            }
+            steps.push(row);
         } else {
             let i = self.steps.remove(id).context("unmatched test step")?;
             let row = &mut steps[i];
@@ -584,8 +588,8 @@ impl Args {
             data["status"] = json!("error");
             data["result"] = json!("failed");
         }
+        let mut reporters = super::reporter::Reporters::new(&mut options).await?;
         worker::progress(&options, data["tests"].as_array().unwrap());
-        let mut reporters = super::reporter::Reporters::new(&options).await?;
         reporters.replay(&options, &data).await?;
         reporters.end(&mut data).await?;
         report::write_reports(&options, &base, &mut data)?;

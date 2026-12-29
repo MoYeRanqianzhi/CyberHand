@@ -97,7 +97,7 @@ async function __chReport(Reporter){
         const {result,stack}=active.get(test)
         if(enter){
             const parent=stack.at(-1)
-            const entry={title:row.title,location:row.location,category:row.category??"test.step",
+            const entry={title:row.title,subtitle:row.subtitle,location:row.location,category:row.category??"test.step",
                 params:row.params,get parent(){return parent},steps:[],duration:-1,annotations:[],attachments:[],
                 startTime:new Date(row.startTime??result.startTime.getTime()),
                 titlePath:()=>[...(parent?.titlePath()??[]),row.title]}
@@ -149,7 +149,8 @@ async function __chReport(Reporter){
         active.delete(test)
         await invoke("onTestEnd",test,result)
     }
-    let reply={preprocess:typeof listener.preprocess==="function"}
+    let reply={preprocess:typeof listener.preprocess==="function",
+        printsToStdio:await invoke("printsToStdio")!==false}
     for(;;){
         const msg=tools.report({op:"next",...reply})
         reply={}

@@ -79,9 +79,17 @@ function __chSuite(api,browserDefaults) {
     const describeRoot=Object.assign(describeApi(undefined),{
         configure,serial:describeApi("serial"),parallel:describeApi("parallel")
     })
+    // A boxed step moves the observable failure to its public call
+    // site. Do not rewrite the Error object owned by the test.
+    const boxes=new WeakMap()
+    let box
     function failure(e,ancestors=[]){
         const issue={message:String(e?.message??e?.error??e).slice(0,4096),stack:String(e?.stack??"").slice(0,8192)}
         if(!(e instanceof Error) && !issue.stack)issue.value=issue.message
+        if(e instanceof Error){
+            const frames=boxes.get(e)??(!ancestors.length?box:undefined)
+            if(frames)issue.stack=(issue.message+"\n"+frames).slice(0,8192)
+        }
         const snapshot=e?.matcherResult?.ariaSnapshot
         if(typeof snapshot==="string")issue.errorContext=snapshot.slice(0,8192)
         // Causes may refer to each other. Serialize a finite chain of
@@ -113,6 +121,11 @@ function __chSuite(api,browserDefaults) {
         const prefix=stepPath
         const path=[...prefix,title]
         const row={title,titlePath:path,location:options.location??__chCallLocation(),annotations:[],attachments:[]}
+        // Capture the metadata now so later edits to a parameter object
+        // do not change the step between live reporting and blob replay.
+        if(options.subtitle!==undefined)row.subtitle=String(options.subtitle)
+        if(options.params!==undefined)row.params=JSON.parse(JSON.stringify(options.params))
+        const outerBox=box
         const handle={
             titlePath:path,annotations:row.annotations,
             async attach(name,data){row.attachments.push(await info.attach(name,data))},
@@ -126,15 +139,21 @@ function __chSuite(api,browserDefaults) {
         stepPath=path
         const deadline=options.timeout>0
         if(deadline||args.reportSteps)signal({event:"step",timeout:deadline?options.timeout:0,row:args.reportSteps?row:undefined})
+        if(options.box&&!box)box=String(new Error().stack??"").split("\n").slice(1).join("\n")
         try{
             const value=await fn(handle)
             row.status="passed"
             return value
         }catch(e){
             if(e===skipStep||e===skip)row.status="skipped"
-            else {row.status="failed";row.error=failure(e)}
+            else {
+                if(box && e instanceof Error)boxes.set(e,box)
+                row.status="failed"
+                row.error=failure(e)
+            }
             if(e!==skipStep)throw e
         }finally{
+            box=outerBox
             stepPath=prefix
             row.duration=Date.now()-start
             if(deadline||args.reportSteps)signal({event:"stepEnd",timeout:deadline?options.timeout:0,row:args.reportSteps?row:undefined})

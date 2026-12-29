@@ -248,7 +248,7 @@ impl Args {
         out: &mut Value,
         start: Instant,
     ) -> Result<()> {
-        let mut reporters = reporter::Reporters::new(&options).await?;
+        let mut reporters = reporter::Reporters::new(&mut options).await?;
         let plan = Box::pin(ui::startup(
             &options,
             discover::plan(self, &options, &mut reporters),

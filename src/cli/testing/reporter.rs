@@ -128,10 +128,15 @@ fn declarations(groups: &[Group]) -> impl Iterator<Item = Value> {
 }
 
 impl Reporters {
-    pub async fn new(options: &Options) -> Result<Self> {
+    pub async fn new(options: &mut Options) -> Result<Self> {
         let mut sessions = vec![];
+        let mut prints = false;
         for reporter in &options.reporters {
             let Some(path) = &reporter.module else {
+                prints |= matches!(
+                    reporter.name.as_str(),
+                    "line" | "list" | "dot" | "github" | "failures"
+                );
                 continue;
             };
             let module = options.module(path)?;
@@ -144,8 +149,19 @@ impl Reporters {
                 preprocess: false,
                 changes: BTreeMap::new(),
             };
-            session.preprocess = session.send(Value::Null).await?["preprocess"] == true;
+            let ready = session.send(Value::Null).await?;
+            session.preprocess = ready["preprocess"] == true;
+            prints |= ready["printsToStdio"] == true;
             sessions.push(session);
+        }
+        // With only silent custom reporters the CLI still shows test
+        // progress on stderr. Keep the user's FullConfig unchanged.
+        if !sessions.is_empty() && !prints && !options.quiet {
+            options.reporters.push(super::config::Reporter {
+                name: "line".into(),
+                settings: json!({}),
+                module: None,
+            });
         }
         Ok(Self(sessions))
     }

@@ -255,6 +255,50 @@ def check(exe, root, server):
     assert "invalid resource member" in merge("bad")["error"]
     print("Blob shards, nested steps, restored attachments and input boundaries passed.")
 
+    write("steps/playwright.config.ts","""export default {workers:1,
+        reporter:[["./see.ts",{outputFile:"live.txt"}],["blob"]]}""")
+    write("steps/see.ts","""
+        export default class {
+            printsToStdio(){return false}
+            onStepBegin(test,result,s){
+                console.log("step",s.title,s.params?.item?.sku,s.subtitle)
+            }
+            onStepEnd(test,result,s){
+                console.log("end",s.title,s.error?.location?.line,
+                            s.error?.snippet?.includes("helper"))
+            }
+            onTestEnd(test,result){
+                console.log("done",test.title,result.error?.location?.line,
+                            result.error?.snippet?.includes("^"))
+            }
+        }
+    """)
+    write("steps/case.spec.ts","""import { test } from '@playwright/test'
+    async function helper() {
+        await test.step("part",async()=>{
+            throw new Error("inside helper")
+        })
+    }
+    test("box", async()=>{
+        const params={item:{sku:7}}
+        await test.step("outer", async()=>{params.item.sku=8;await helper()}, {box:true,params,subtitle:"item 7"})
+    })
+    test("normal", async()=>{
+        await helper()
+    })
+    """)
+    data=run("steps",fail=True)
+    logs=(root/"steps/live.txt").read_text()
+    assert "step outer 7 item 7" in logs and "done box 9 true" in logs, logs
+    assert "end part 9 true" in logs and "end part 4 true" in logs and "done normal 4 true" in logs
+    write("steps/merge.ts","""export default {reporter:[["./see.ts",{outputFile:"replay.txt"}]]}""")
+    result=subprocess.run([exe,"merge-reports","-c","merge.ts","blob-report"],cwd=root/"steps",
+                              capture_output=True,env=env,timeout=30)
+    assert result.returncode!=0 and json.loads(result.stdout)["result"]=="failed"
+    assert (root/"steps/replay.txt").read_text()==logs
+    assert b"unexpected" in result.stderr, result.stderr
+    print("Step metadata, boxed errors and snippets through reporter replay passed.")
+
     write("custom/playwright.config.ts","""
         export default {workers:1,reporter:[["./summary.ts",{outputFile:"result.txt"}],["blob"]]}
     """)

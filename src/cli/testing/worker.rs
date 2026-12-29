@@ -271,7 +271,14 @@ impl Worker<'_> {
                     }
                 }
                 if let Some(tx) = &self.run.stream {
-                    let _=tx.send(json!({"event":event,"id":self.cases[self.rows.len()].key,"row":p["row"]})).await;
+                    // Step callbacks run before the result is finalized.
+                    // Translate their frames using the same module map.
+                    let mut message =
+                        json!({"event":event,"id":self.cases[self.rows.len()].key,"row":p["row"]});
+                    if let Some(error) = message["row"].get_mut("error") {
+                        self.group.code.map_error(error);
+                    }
+                    let _ = tx.send(message).await;
                 }
             }
             "stdio" => {

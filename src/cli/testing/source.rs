@@ -180,6 +180,38 @@ pub(super) struct Program {
     literals: Vec<Vec<Literal>>,
 }
 
+// Render only the linked bytes, keeping both the line width and the
+// number of lines small enough for nested errors and report archives.
+// Preserve indentation tabs so the caret aligns in a source viewer.
+fn snippet(source: &str, line: u32, column: u32) -> String {
+    let mut out = String::new();
+    let line = line as usize;
+    for (index, text) in source
+        .lines()
+        .enumerate()
+        .skip(line.saturating_sub(3))
+        .take(5)
+    {
+        let current = index + 1 == line;
+        let marker = if current { '>' } else { ' ' };
+        let text = &text[..text.floor_char_boundary(text.len().min(384))];
+        let _ = writeln!(out, "{marker} {:4} | {text}", index + 1);
+        if current {
+            let offset = column.saturating_sub(1) as usize;
+            if offset <= text.len() {
+                let pad = text
+                    .chars()
+                    .take(offset)
+                    .map(|c| if c == '\t' { '\t' } else { ' ' })
+                    .collect::<String>();
+                let _ = writeln!(out, "       | {pad}^");
+            }
+        }
+    }
+    out.truncate(out.len().saturating_sub(1));
+    out
+}
+
 impl Program {
     // This is the linked graph including the entry point and indirect
     // imports. Match real paths so aliases cannot hide fixture changes.
@@ -225,9 +257,12 @@ impl Program {
             if line == 0 || line as usize > file.text.lines().count() {
                 continue;
             }
-            location.get_or_insert_with(
-                || serde_json::json!({"file":file.file,"line":line,"column":column}),
-            );
+            location.get_or_insert_with(|| {
+                (
+                    serde_json::json!({"file":file.file,"line":line,"column":column}),
+                    snippet(&file.text, line, column),
+                )
+            });
             let span = frame.get(0).unwrap();
             output.push_str(&stack[pos..span.start()]);
             let _ = write!(output, "{}:{line}:{column}", file.file);
@@ -236,11 +271,12 @@ impl Program {
                 break;
             }
         }
-        if let Some(location) = location {
+        if let Some((location, snippet)) = location {
             output.push_str(&stack[pos..]);
             output.truncate(output.floor_char_boundary(8192));
             error["stack"] = Value::String(output);
             error["location"] = location;
+            error["snippet"] = Value::String(snippet);
         }
     }
 
