@@ -282,12 +282,16 @@ impl Program {
         }
     }
 
-    pub fn reporter(mut self, args: Value) -> Result<Script> {
+    pub fn reporter(&self, args: Value) -> Result<Script> {
+        // Each listener gets fresh state from the same checked module graph.
         // Keep the prefix on the same line to preserve module locations.
-        self.code
-            .insert_str(0, "const console=__chReportConsole();");
-        self.code.push_str(include_str!("reporter.js"));
-        Script::reporter(self.code, args, self.sources)
+        let code = [
+            "const console=__chReportConsole();",
+            &self.code,
+            include_str!("reporter.js"),
+        ]
+        .concat();
+        Script::reporter(code, args, self.sources.clone())
     }
 
     pub fn script(&self, args: Value, tail: &str) -> Result<Script> {

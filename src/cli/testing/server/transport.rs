@@ -30,7 +30,7 @@ use tokio_tungstenite::{
 };
 
 #[derive(Clone)]
-pub(super) struct Client {
+pub(in crate::cli::testing) struct Client {
     tx: mpsc::Sender<Message>,
     pub intercept: bool,
     pub terminal: Option<(u16, u16)>,
@@ -70,6 +70,7 @@ struct Command {
 async fn connection(
     socket: WebSocketStream<TcpStream>,
     flags: &Flags,
+    trusted: Option<&super::Trusted>,
     home: &std::path::Path,
     exit: &Cancellation,
 ) -> Result<()> {
@@ -83,6 +84,8 @@ async fn connection(
     };
     let mut session = Session {
         flags,
+        trusted,
+        serializer: None,
         home: home.to_owned(),
         client: client.clone(),
         global: None,
@@ -211,6 +214,11 @@ impl Flags {
                 "--editor requires an absolute executable path"
             );
         }
+        let trusted = self
+            .allow_serializer
+            .as_deref()
+            .map(|name| super::Trusted::load(&self, name))
+            .transpose()?;
         let listener = TcpListener::bind((ip, self.port)).await?;
         let authority = listener.local_addr()?.to_string();
         let path = format!("/ws/{}", uuid::Uuid::new_v4().simple());
@@ -260,7 +268,9 @@ impl Flags {
                         .max_message_size(Some(4 << 20));
                     let upgrade = accept_hdr_async_with_config(stream, check, Some(config));
                     if let Ok(Ok(socket)) = timeout(Duration::from_secs(3), upgrade).await
-                        && let Err(error) = Box::pin(connection(socket, &self, &home, &exit)).await
+                        && let Err(error) =
+                            Box::pin(connection(socket, &self, trusted.as_ref(), &home, &exit))
+                                .await
                     {
                         eprintln!("test server connection: {error:#}");
                     }

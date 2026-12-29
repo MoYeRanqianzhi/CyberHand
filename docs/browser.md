@@ -1915,7 +1915,22 @@ ch init-skills --loop agents
 
 用 `findRelatedTestFiles` 查询依赖改动影响的测试，`watch` 订阅指定用例文件及导入，或在初始化时设置 `watchTestDirs`。服务内的 `clearCache` 重建依赖索引。独立命令 `ch clear-cache` 检查项目位置并返回持久缓存条目数。测试编译在内存中进行，退出即释放，不清理报告、快照或上次失败记录。
 
-`--preset`、`--test-env`、`--allow-web-server` 和 `--allow-git-info` 由启动者指定。安装浏览器、更新快照和打开编辑器分别需要 `--allow-install`、`--allow-updates` 和 `--editor 可执行文件绝对路径`。编辑器须接受 `--goto 文件:行:列`。只接受内置报告器，不执行客户端指定的序列化模块。
+`--preset`、`--test-env`、`--allow-web-server` 和 `--allow-git-info` 由启动者指定。安装浏览器、更新快照和打开编辑器分别需要 `--allow-install`、`--allow-updates` 和 `--editor 可执行文件绝对路径`。编辑器须接受 `--goto 文件:行:列`。客户端的 `reporters` 只接受内置报告器。
+
+若编辑器需要自定义消息格式，启动时加 `--allow-serializer ./editor.ts`。路径相对于测试配置目录。服务器启动时读取这个模块和它导入的项目文件，改动后需重启。编辑器在 `initialize` 中把 `serializer` 设为相同的名字或该文件的绝对路径，省略它可切回内置格式。每次列举、全局准备和运行都有独立的报告器实例。列举和全局准备在响应的 `report` 数组里返回消息，运行中每次调用 `_send` 都发送一个 `report` 事件。
+
+```ts
+export default class EditorReporter {
+  constructor({ _send }) { this.send = _send }
+  onBegin(config, suite) {
+    this.send({ tests: suite.allTests().map(t => ({ id: t.id, title: t.title })) })
+  }
+  onTestEnd(test, result) { this.send({ id: test.id, status: result.status }) }
+  onEnd(result) { this.send({ done: result.status }) }
+}
+```
+
+也支持 `version() { return "v2" }`，此时使用 `onConfigure(config)` 和 `onBegin(suite)`。模块使用内置报告器解释器，不能调用 Node.js 接口。
 
 ## 测试代理 MCP
 

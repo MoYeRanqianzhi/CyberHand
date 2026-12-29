@@ -9,22 +9,24 @@ use super::{
     Args,
     config::{self, Options},
     discover, global, inline,
-    reporter::Reporters,
+    reporter::{self, Reporters},
+    source,
     web_server::Environment,
     worker,
 };
 use crate::agent::browser::SnapshotUpdate;
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_computer_use::desktop::Cancellation;
-pub(super) use live::Run;
+pub(super) use live::{Run, Sink};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    rc::Rc,
     time::Duration,
 };
-use tokio::time::Instant;
+use tokio::{sync::Mutex, time::Instant};
 use transport::Client;
 
 #[derive(clap::Args)]
@@ -55,6 +57,9 @@ pub(in crate::cli) struct Flags {
     /// Permit snapshot and inline source changes requested by the editor.
     #[arg(long)]
     allow_updates: bool,
+    /// Authorize this project-relative JS/TS serializer for initialize.
+    #[arg(long, value_name = "FILE")]
+    allow_serializer: Option<String>,
     /// Absolute path to an editor accepting --goto file:line:column.
     #[arg(long)]
     editor: Option<PathBuf>,
@@ -169,10 +174,40 @@ impl Flags {
     }
 }
 
+// Link the operator's selection before accepting a connection. An editor
+// may identify that exact module, but its string is never a filesystem
+// lookup. New invocations get independent interpreters of the pinned code.
+struct Trusted {
+    name: String,
+    path: PathBuf,
+    program: source::Program,
+}
+
+impl Trusted {
+    fn load(flags: &Flags, name: &str) -> Result<Self> {
+        let (root, _) = config::file(&Args {
+            config: flags.config.clone(),
+            ..Default::default()
+        })?;
+        let path = source::resolve(&root, &root, &name.replace('\\', "/"))?;
+        let program = source::module(&root, &path, None, &Default::default())?;
+        Ok(Self {
+            name: name.to_owned(),
+            path,
+            program,
+        })
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        self.name == name || watch::display(&self.path) == watch::display(Path::new(name))
+    }
+}
+
 struct Global {
     options: Options,
     setup: global::Setup,
     report: Vec<Value>,
+    serialized: bool,
     // Only the variables actually changed by a setup hook travel to
     // the client. Unchanged host variables remain inside the runner.
     changes: Vec<(String, Option<String>)>,
@@ -198,6 +233,11 @@ impl Global {
         } else {
             "failed"
         };
+        // The setup reporter has already exited. Preserve its data for
+        // teardown without mixing built-in entries into a custom format.
+        if self.serialized {
+            return json!({"report":self.report,"status":status,"errors":errors});
+        }
         self.report.extend(errors.iter().map(live::error));
         self.report.push(live::end(status, start.elapsed()));
         json!({"report":self.report,"status":status})
@@ -206,6 +246,8 @@ impl Global {
 
 struct Session<'a> {
     flags: &'a Flags,
+    trusted: Option<&'a Trusted>,
+    serializer: Option<&'a source::Program>,
     home: PathBuf,
     client: Client,
     close_on_disconnect: bool,
@@ -255,7 +297,11 @@ impl Session<'_> {
         }
     }
 
-    async fn setup(&mut self, cancel: Cancellation) -> Result<Value> {
+    async fn setup(
+        &mut self,
+        cancel: Cancellation,
+        serializer: Option<&mut reporter::Session>,
+    ) -> Result<Value> {
         let previous = self.teardown().await;
         if previous["status"] != "passed" {
             return Ok(previous);
@@ -264,7 +310,13 @@ impl Session<'_> {
         let p = Parameters::default();
         let mut options = config::Options::load(&self.flags.args(&p)?, self.home.clone()).await?;
         let before = options.environment.borrow().clone();
-        let report = vec![live::configure(&options)];
+        let mut serializer = serializer;
+        let report = if let Some(session) = &mut serializer {
+            session.load(&options.config, std::iter::empty()).await?;
+            vec![]
+        } else {
+            vec![live::configure(&options)]
+        };
         let mut errors = vec![];
         let limit = worker::deadline(start, options.global_timeout);
         options.server = Some(Run::new(self.client.clone(), cancel, &p));
@@ -281,14 +333,36 @@ impl Session<'_> {
             .filter(|key| before.get(*key) != after.get(*key))
             .map(|key| (key.clone(), after.get(key).cloned()))
             .collect::<Vec<_>>();
-        let state = Global {
+        let mut state = Global {
             options,
             setup,
             report,
+            serialized: serializer.is_some(),
             changes,
         };
-        if !errors.is_empty() {
+        let mut status = if errors.is_empty() {
+            "passed"
+        } else {
+            "failed"
+        }
+        .to_owned();
+        if let Some(session) = serializer {
+            match live::finish(session, &status, &errors, start.elapsed()).await {
+                Ok(outcome) => {
+                    if errors.is_empty() {
+                        status = outcome;
+                    }
+                    state.report = session.messages();
+                }
+                Err(error) => {
+                    state.finish(errors).await;
+                    return Err(error);
+                }
+            }
+        }
+        if status != "passed" {
             let mut result = state.finish(errors).await;
+            result["status"] = json!(status);
             result["env"] = json!([]);
             return Ok(result);
         }
@@ -297,13 +371,28 @@ impl Session<'_> {
         Ok(result)
     }
 
-    async fn list(&mut self, p: &Parameters, files: bool, cancel: Cancellation) -> Result<Value> {
+    async fn list(
+        &mut self,
+        p: &Parameters,
+        files: bool,
+        cancel: Cancellation,
+        serializer: Option<&live::Serializer>,
+    ) -> Result<Value> {
         let start = Instant::now();
         let (args, mut options) = self.options(p).await?;
-        let mut report = if files {
-            live::declarations(&options, None)?
+        if let Some(session) = serializer {
+            session
+                .lock()
+                .await
+                .load(&options.config, std::iter::empty())
+                .await?;
+        }
+        let groups = if files {
+            None
         } else {
-            options.server = Some(Run::new(self.client.clone(), cancel, p));
+            let mut server = Run::new(self.client.clone(), cancel, p);
+            server.serializer = serializer.cloned();
+            options.server = Some(server);
             let mut reporters = Reporters::new(&mut options).await?;
             let groups = Box::pin(super::ui::startup(
                 &options,
@@ -311,8 +400,23 @@ impl Session<'_> {
             ))
             .await?;
             self.watch.record(&options, &groups);
-            live::declarations(&options, Some(&groups))?
+            Some(groups)
         };
+        if let Some(serializer) = serializer {
+            let mut session = serializer.lock().await;
+            if let Some(groups) = &groups {
+                session
+                    .load(&options.config, reporter::declarations(groups))
+                    .await?;
+            } else {
+                live::files(&mut session, &options).await?;
+            }
+            self.watch.configure(options)?;
+            session.send(json!({"event":"begin"})).await?;
+            let status = live::finish(&mut session, "passed", &[], start.elapsed()).await?;
+            return Ok(json!({"status":status,"report":session.messages()}));
+        }
+        let mut report = live::declarations(&options, groups.as_deref())?;
         self.watch.configure(options)?;
         report.push(live::end("passed", start.elapsed()));
         Ok(json!({"status":"passed","report":report}))
@@ -321,9 +425,24 @@ impl Session<'_> {
     async fn run(&mut self, p: &Parameters, cancel: Cancellation) -> Result<Value> {
         let start = Instant::now();
         let mut output = Value::Null;
+        let serializer = match self.serializer {
+            Some(module) => Some(Rc::new(Mutex::new(
+                reporter::Session::serializer(module, Sink::Live(self.client.clone())).await?,
+            ))),
+            None => None,
+        };
         let result = async {
             let (args, mut options) = self.options(p).await?;
-            options.server = Some(Run::new(self.client.clone(), cancel.clone(), p));
+            if let Some(session) = &serializer {
+                session
+                    .lock()
+                    .await
+                    .load(&options.config, std::iter::empty())
+                    .await?;
+            }
+            let mut server = Run::new(self.client.clone(), cancel.clone(), p);
+            server.serializer = serializer.clone();
+            options.server = Some(server);
             Box::pin(args.run_with(options, &mut output, start)).await
         }
         .await;
@@ -336,15 +455,11 @@ impl Session<'_> {
         } else {
             output["result"].as_str().unwrap_or("failed")
         };
+        let mut errors = vec![];
         if let Err(error) = result
             && !cancel.is_cancelled()
         {
-            self.client
-                .event(
-                    "report",
-                    live::error(&json!({"message":format!("{error:#}")})),
-                )
-                .await?;
+            errors.push(json!({"message":format!("{error:#}")}));
         }
         // Terminal reporters share the final outcome, including all retries.
         // Resize the editor's text only. A server never changes the parent
@@ -387,8 +502,17 @@ impl Session<'_> {
                 }
             }
         }
-        for error in output["errors"].as_array().into_iter().flatten() {
-            self.client.event("report", live::error(error)).await?;
+        errors.extend(output["errors"].as_array().into_iter().flatten().cloned());
+        if let Some(serializer) = serializer {
+            let mut session = serializer.lock().await;
+            if !session.active() {
+                bail!("serializer failed: {}", Value::Array(errors));
+            }
+            let status = live::finish(&mut session, status, &errors, start.elapsed()).await?;
+            return Ok(json!({"status":status}));
+        }
+        for error in errors {
+            self.client.event("report", live::error(&error)).await?;
         }
         self.client
             .event("report", live::end(status, start.elapsed()))
@@ -402,10 +526,18 @@ impl Session<'_> {
     async fn dispatch(&mut self, method: &str, args: Value, cancel: Cancellation) -> Result<Value> {
         match method {
             "initialize" => {
-                ensure!(
-                    args["serializer"].is_null(),
-                    "external serializer modules are unavailable"
-                );
+                self.serializer = match &args["serializer"] {
+                    Value::Null => None,
+                    Value::String(name) if name.is_empty() => None,
+                    Value::String(name) => Some(
+                        &self
+                            .trusted
+                            .filter(|m| m.matches(name))
+                            .context("serializer must match --allow-serializer")?
+                            .program,
+                    ),
+                    _ => bail!("expected a serializer module name"),
+                };
                 self.client.intercept = args["interceptStdio"] == true;
                 self.close_on_disconnect = args["closeOnDisconnect"] == true;
                 self.watch.directories(args["watchTestDirs"] == true)?;
@@ -466,17 +598,51 @@ impl Session<'_> {
             "runGlobalTeardown" => return Ok(self.teardown().await),
             "clearCache" => self.watch.clear()?,
             "runGlobalSetup" | "listFiles" | "listTests" => {
+                let serializer = match self.serializer {
+                    Some(module) => Some(Rc::new(Mutex::new(
+                        reporter::Session::serializer(
+                            module,
+                            Sink::Collect {
+                                items: vec![],
+                                bytes: 0,
+                            },
+                        )
+                        .await?,
+                    ))),
+                    None => None,
+                };
                 let result = if method == "runGlobalSetup" {
-                    Box::pin(self.setup(cancel)).await
+                    let mut held = match &serializer {
+                        Some(session) => Some(session.lock().await),
+                        None => None,
+                    };
+                    Box::pin(self.setup(cancel, held.as_deref_mut())).await
                 } else {
                     Box::pin(self.list(
                         &serde_json::from_value(args)?,
                         method == "listFiles",
                         cancel,
+                        serializer.as_ref(),
                     ))
                     .await
                 };
-                return Ok(result.unwrap_or_else(|error|json!({"status":"failed","env":[],"report":[live::error(&json!({"message":format!("{error:#}")})),live::end("failed",Duration::ZERO)]})));
+                let error = match result {
+                    Ok(result) => return Ok(result),
+                    Err(error) => error,
+                };
+                let issue = json!({"message":format!("{error:#}")});
+                if let Some(serializer) = serializer {
+                    let mut session = serializer.lock().await;
+                    if !session.active() {
+                        return Err(error);
+                    }
+                    let status =
+                        live::finish(&mut session, "failed", &[issue], Duration::ZERO).await?;
+                    return Ok(json!({"status":status,"report":session.messages(),"env":[]}));
+                }
+                return Ok(
+                    json!({"status":"failed","env":[],"report":[live::error(&issue),live::end("failed",Duration::ZERO)]}),
+                );
             }
             "runTests" => return Box::pin(self.run(&serde_json::from_value(args)?, cancel)).await,
             "watch" | "findRelatedTestFiles" => {

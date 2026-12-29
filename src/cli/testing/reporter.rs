@@ -16,7 +16,10 @@ pub(super) type Stream = Option<mpsc::Sender<Value>>;
 
 pub(super) struct Reporters(Vec<Session>);
 
-struct Session {
+pub(super) struct Session {
+    // Only an explicitly authorized serializer can send structured
+    // messages to the editor. Local reporters cannot address this sink.
+    sink: Option<super::server::Sink>,
     name: String,
     file: Option<PathBuf>,
     script: Script,
@@ -27,7 +30,36 @@ struct Session {
 }
 
 impl Session {
-    async fn send(&mut self, message: Value) -> Result<Value> {
+    pub(super) async fn serializer(
+        module: &super::source::Program,
+        sink: super::server::Sink,
+    ) -> Result<Self> {
+        let mut session = Self {
+            name: "serializer".into(),
+            file: None,
+            script: module.reporter(json!({"serializer":true}))?,
+            next: None,
+            output: vec![],
+            preprocess: false,
+            changes: BTreeMap::new(),
+            sink: Some(sink),
+        };
+        let ready = session.send(Value::Null).await?;
+        session.preprocess = ready["preprocess"] == true;
+        Ok(session)
+    }
+
+    // An exception or a timeout can end the interpreter before the
+    // runner unwinds. Its completed future must never be polled again.
+    pub(super) fn active(&self) -> bool {
+        self.next.is_some()
+    }
+
+    pub(super) fn messages(&mut self) -> Vec<Value> {
+        self.sink.as_mut().map_or_else(Vec::new, |sink| sink.take())
+    }
+
+    pub(super) async fn send(&mut self, message: Value) -> Result<Value> {
         tokio::time::timeout(Duration::from_secs(30), self.advance(message))
             .await
             .context("reporter callback timed out")?
@@ -54,6 +86,17 @@ impl Session {
                         Some("next") if !exiting => {
                             self.next = Some(call.reply);
                             return Ok(p);
+                        }
+                        Some("emit") => {
+                            self.sink
+                                .as_mut()
+                                .context("reporter has no editor")?
+                                .emit(
+                                    p.get("value")
+                                        .context("expected a serializer value")?
+                                        .clone(),
+                                )
+                                .await?;
                         }
                         Some("write") => {
                             let text = p["text"].as_str().context("invalid reporter output")?;
@@ -99,7 +142,11 @@ impl Session {
 
     // Feed declarations in batches rather than serializing a large suite
     // into the script argument. Imported attempts are sent separately.
-    async fn load(&mut self, config: &Value, rows: impl Iterator<Item = Value>) -> Result<()> {
+    pub(super) async fn load(
+        &mut self,
+        config: &Value,
+        rows: impl Iterator<Item = Value>,
+    ) -> Result<()> {
         self.send(json!({"event":"configure","config":config}))
             .await?;
         let mut batch = vec![];
@@ -117,7 +164,7 @@ impl Session {
     }
 }
 
-fn declarations(groups: &[Group]) -> impl Iterator<Item = Value> {
+pub(super) fn declarations(groups: &[Group]) -> impl Iterator<Item = Value> {
     groups.iter().flat_map(|g| {
         g.cases.iter().map(move |case| {
             let mut row = g.describe(case);
@@ -142,6 +189,7 @@ impl Reporters {
             let module = options.module(path)?;
             let mut session = Session {
                 name: reporter.name.clone(),
+                sink: None,
                 file: reporter.settings["outputFile"].as_str().map(PathBuf::from),
                 script: module.reporter(json!({"settings":reporter.settings}))?,
                 next: None,
@@ -173,7 +221,18 @@ impl Reporters {
         primary: impl Fn(usize) -> bool,
     ) -> Result<bool> {
         let mut unsharded = false;
-        for session in self.0.iter_mut().filter(|s| s.preprocess) {
+        // The editor's serializer is a reporter too. Apply its decisions
+        // before sharding and enforce the same dependency boundaries.
+        let mut serializer = match options.server.as_ref().and_then(|s| s.serializer.as_ref()) {
+            Some(session) => Some(session.lock().await),
+            None => None,
+        };
+        for session in self
+            .0
+            .iter_mut()
+            .chain(serializer.as_deref_mut())
+            .filter(|s| s.preprocess)
+        {
             session.load(&options.config, declarations(groups)).await?;
             let answer = session.send(json!({"event":"preprocess"})).await?;
             unsharded |= answer["unsharded"] == true;

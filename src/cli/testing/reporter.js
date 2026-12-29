@@ -14,7 +14,12 @@ function __chReportConsole(){
 }
 async function __chReport(Reporter){
     if(typeof Reporter!=="function")throw Error("Expected a default reporter class")
-    const listener=new Reporter(args.settings)
+    // A serializer gets a data-only channel to its own editor request.
+    // Ordinary reporters have no transport and retain their user options.
+    const settings=args.serializer?{_send:value=>tools.report({op:"emit",value})}:args.settings
+    const listener=new Reporter(settings)
+    const v2=typeof listener.version==="function"&&listener.version()==="v2"
+    let configured=false,begun=false
     const invoke=async(name,...params)=>{
         if(typeof listener[name]==="function")return await listener[name](...params)
     }
@@ -36,10 +41,13 @@ async function __chReport(Reporter){
         Object.defineProperty(node,"_append",{value:entry=>children.push(entry)})
         return node
     }
+    function projectSuite(name){
+        const project=config.projects.find(p=>p.name===name)??{name}
+        return root.suites.find(s=>s.title===name)??suite(root,"project",name,undefined,project,project.fullyParallel?"parallel":"default")
+    }
     function register(row){
-        const project=config.projects.find(p=>p.name===row.project)??{name:row.project}
-        let parent=root.suites.find(s=>s.title===row.project)
-        if(!parent)parent=suite(root,"project",row.project,undefined,project,project.fullyParallel?"parallel":"default")
+        let parent=projectSuite(row.project)
+        const project=parent.project()
         const location={file:row.file,line:row.line,column:row.column}
         for(let i=0;i<row.titlePath.length-1;i++){
             const title=row.titlePath[i]
@@ -149,6 +157,15 @@ async function __chReport(Reporter){
         active.delete(test)
         await invoke("onTestEnd",test,result)
     }
+    // A failed configuration can reach onEnd without any declarations.
+    // Keep begin before error for the original two-argument reporter API.
+    async function start(){
+        if(begun)return
+        begun=true
+        root??=suite(undefined,"root","")
+        if(v2)await invoke("onBegin",root)
+        else await invoke("onBegin",config,root)
+    }
     let reply={preprocess:typeof listener.preprocess==="function",
         printsToStdio:await invoke("printsToStdio")!==false}
     for(;;){
@@ -157,21 +174,33 @@ async function __chReport(Reporter){
         const test=cases.get(msg.id)
         switch(msg.event){
             case "configure":
-                config=__chFullConfig(msg.config)
+                // Preprocessing can change the suite before onBegin. The
+                // project objects seen by onConfigure keep their identity.
+                if(!configured){
+                    config=__chFullConfig(msg.config)
+                    if(v2)await invoke("onConfigure",config)
+                    configured=true
+                }
                 cases.clear()
                 modes.clear()
                 root=suite(undefined,"root","")
                 break
             case "load": for(const row of msg.rows)register(row);break
+            case "files":{
+                const parent=projectSuite(msg.project)
+                for(const {title,file} of msg.files)suite(parent,"file",title,{file,line:0,column:0},parent.project())
+                break
+            }
             case "preprocess": reply=await preprocess();break
-            case "begin": await invoke("onBegin",config,root);break
+            case "begin": await start();break
             case "test": await begin(test,msg.row);break
             case "step": case "stepEnd": await step(test,msg.row,msg.event==="step");break
             case "stdio": await output(test,msg.stream,msg.text);break
             case "finish": case "replay": await finish(test,msg.row,msg.event==="replay");break
             case "server": await invoke(msg.stream==="stdout"?"onStdOut":"onStdErr",msg.text);break
-            case "error": await invoke("onError",msg.error);break
+            case "error": if(!v2)await start();await invoke("onError",msg.error);break
             case "end":{
+                await start()
                 const result={status:msg.status,duration:msg.duration,startTime:new Date(msg.startTime)}
                 const change=await invoke("onEnd",result)
                 if(change?.status!==undefined)reply.status=change.status
