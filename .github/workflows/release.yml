@@ -433,39 +433,25 @@ jobs:
         run: |
           set -euo pipefail
           sha512sum --check --strict npm.sha512
-          version=${TAG#v}
-          core=${version%%-*}
-          channel=${version#"$core"}
-          mac_version=$core-0${channel/-/.}
           # Each entry pins its detector and application builds. Publish
           # both individual entries and the combined entry only after them.
-          for build in cyberhand-cpu-{linux-x64-gnu,win32-x64-msvc} \
+          for name in cyberhand-cpu-{linux-x64-gnu,win32-x64-msvc} \
                       cyberhand-cli-{linux-x64-gnu,win32-x64-msvc}{,-v2,-v3,-v4} \
                       cyberhand-harness-{linux-x64-gnu,win32-x64}{,-v2,-v3,-v4} \
                       cyberhand-{cli,harness}-darwin-{arm64,x64} \
                       cyberhand-cli cyberhand-harness cyberhand; do
             test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$COMMIT"
-            # Keep the publish allowlist independent of the uploaded
-            # tarballs. The four Mac variants use the component's own
-            # trusted publisher and must never replace its latest tag.
-            name=$build
-            release=$version
-            dist_tag=latest
-            if [[ $build == *-darwin-* ]]; then
-              name=${build%-darwin-*}
-              dist_tag=${build#"$name"-}
-              release=$mac_version.$dist_tag
-            fi
-            file="$name-$release.tgz"
+            file="$name-${TAG#v}.tgz"
             # Never republish an immutable version after a partial success.
             existing=$(curl -fsSL --retry 3 "https://registry.npmjs.org/$name" |
-              jq -r --arg v "$release" '.versions[$v].dist.integrity // empty')
+              jq -r --arg v "${TAG#v}" '.versions[$v].dist.integrity // empty')
             if [[ -n "$existing" ]]; then
               test "$existing" = "sha512-$(openssl dgst -sha512 -binary "$file" | openssl base64 -A)"
               continue
             fi
-            # Alpha entries go to latest as well, matching the GitHub release.
-            npm publish "./$file" --ignore-scripts --access public --provenance --tag "$dist_tag"
+            # Alpha builds go to latest as well, matching the GitHub release,
+            # so installing a package without a version gets this build.
+            npm publish "./$file" --ignore-scripts --access public --provenance --tag latest
           done
 
   publish:

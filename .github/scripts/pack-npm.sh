@@ -7,17 +7,9 @@ version=${1#v}
 out=$PWD/target/dist
 work=$(mktemp -d "$PWD/target/npm.XXXXXXXX")
 
-# Mac binaries share the two entry packages' trusted publishers. Use a
-# numeric first prerelease identifier so these architecture-only builds
-# sort below alpha, beta, rc and stable in a normal npm version range.
-core=${version%%-*}
-channel=${version#"$core"}
-mac_version=$core-0${channel/-/.}
-
 pack() {
-    local archive=${2:-$1-$version}
     (cd "$work/$1" && npm pack --ignore-scripts --pack-destination "$out")
-    test -s "$out/$archive.tgz"
+    test -s "$out/$1-$version.tgz"
 }
 
 for component in cpu cli harness; do
@@ -50,14 +42,6 @@ for component in cpu cli harness; do
         if [[ $target == win32-x64 && $component != harness ]]; then package_target+=-msvc; fi
         for tier in "${builds[@]}"; do
             package=$name-$package_target$tier
-            # The staging key also identifies the hash in the entry
-            # manifest, even when multiple versions share a registry name.
-            registry_name=$package
-            registry_version=$version
-            if [[ $target == darwin-* ]]; then
-                registry_name=$name
-                registry_version=$mac_version.$target
-            fi
             stage=$work/$package
             mkdir -p "$stage/bin"
             cp LICENSE "$stage/"
@@ -75,7 +59,7 @@ for component in cpu cli harness; do
                     printf '@"%%~dp0%s" %%*\r\n' "$file" > "$stage/bin/$command"
                 fi
             fi
-            jq --arg version "$registry_version" --arg package "$registry_name" --arg target "$target" \
+            jq --arg version "$version" --arg package "$package" --arg target "$target" \
                --arg command "bin/$command" --arg component "$component" --arg level "x86-64${tier:--v1}" '
                 ($target | split("-")) as $parts | .bin as $bin |
                 (if $parts[0] == "linux" then "Linux (glibc)"
@@ -90,11 +74,10 @@ for component in cpu cli harness; do
                 if $component == "cpu" then . else .bin = ($bin | map_values($command)) end
             ' < "$template" > "$stage/package.json"
             printf '%s %s\n' "$package" "$(sha256sum < "$asset" | cut -d' ' -f1)" >> "$work/$component.sha256"
-            archive=$registry_name-$registry_version
-            pack "$package" "$archive"
+            pack "$package"
             # Verify even the levels above the runner's CPU without ever
             # executing those builds on an incompatible host.
-            tar -xOf "$out/$archive.tgz" "package/bin/$file" | cmp - "$asset"
+            tar -xOf "$out/$package-$version.tgz" "package/bin/$file" | cmp - "$asset"
         done
     done
 done

@@ -8,7 +8,8 @@
 
 ## CyberHand Harness 实机验收
 
-- [ ] [macOS 原生验收与首次发布](plan/product-architecture.md#macos-原生验收与首次发布)。补齐授权后的真机操作、Apple Silicon 和首次发布前的四个 npm 包配置。
+- [x] [macOS 可信发布](plan/product-architecture.md#macos-原生验收与首次发布)。CLI 与 Harness 的 Apple Silicon、Intel 四个独立 npm 包已注册并绑定 GitHub Actions。
+- [ ] [macOS 原生验收与签名](plan/product-architecture.md#macos-原生验收与首次发布)。补齐授权后的真机操作、Apple Silicon 桌面验收、Developer ID 签名与公证。
 - [ ] [严重，复测双击 Esc 后的系统指针恢复](plan/manual-testing.md#改动后待真人复测)。在 Windows 连续坐标操作中随机打断，确认真实可见性。
 - [ ] [复测继续按钮、取回焦点和强制停止](plan/manual-testing.md#改动后待真人复测)。核对浮窗打开、收起和另一个应用获得焦点的情形。
 - [ ] [复测浮窗透明区域](plan/manual-testing.md#改动后待真人复测)。在不同屏幕缩放下核对点击穿透和附件边缘。

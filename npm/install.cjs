@@ -63,23 +63,17 @@ function detectTier() {
 }
 
 const tier = mac ? 'v1' : detectTier()
-// The Mac archives use the component's existing npm name at a dedicated
-// version. Pin that version here, never the moving darwin-* tag, so an
-// older entry can always install its own bytes after a later release.
-const [core, channel] = version.split('-')
-const nativeVersion = mac ? core + '-0.' + (channel ? channel + '.' : '') + target : version
 // Each entry declares its own public commands. Select by the long names so
 // the two aliases never cause a second download or a second executable.
 const pending = []
 for (const program of ['cyberhand', 'cyberhand-harness']) {
   if (!bin[program]) continue
-  const component = program === 'cyberhand' ? 'cyberhand-cli' : program
-  const base = component + '-' + (program === 'cyberhand' ? cliTarget : target)
+  const base = program === 'cyberhand' ? 'cyberhand-cli-' + cliTarget : program + '-' + target
   const native = base + (tier === 'v1' ? '' : '-' + tier)
   if (!Object.hasOwn(cyberhandSha256, native)) throw new Error('Unsupported CyberHand target: ' + target)
   const file = program + (windows ? '.exe' : '')
   const installed = path.join(__dirname, windows ? 'bin/' + file : bin[program])
-  if (!matches(installed, native)) pending.push({ native, name: mac ? component : native, file, installed })
+  if (!matches(installed, native)) pending.push({ native, file, installed })
 }
 
 // Rebuilds can reuse the selected binary offline. For a new install, let
@@ -96,13 +90,13 @@ if (pending.length) {
     execFileSync(process.execPath, [
       process.env.npm_execpath, 'install', '--no-global', '--prefix', stage, '--ignore-scripts',
       '--no-save', '--no-package-lock', '--no-bin-links', '--no-audit', '--no-fund',
-      ...pending.map(({ name }) => name + '@' + nativeVersion),
+      ...pending.map(({ native }) => native + '@' + version),
     ], { cwd: stage, env, stdio: 'inherit' })
     // Verify the complete selection before replacing either program. A
     // corrupt second archive must leave a working first program intact.
-    const verified = pending.map(({ native, name, file, installed }) => {
-      const binary = path.join(stage, 'node_modules', name, 'bin', file)
-      if (!matches(binary, native)) throw new Error(`SHA256 mismatch for ${name}@${nativeVersion}`)
+    const verified = pending.map(({ native, file, installed }) => {
+      const binary = path.join(stage, 'node_modules', native, 'bin', file)
+      if (!matches(binary, native)) throw new Error(`SHA256 mismatch for ${native}@${version}`)
       if (!windows) fs.chmodSync(binary, 0o755)
       return { binary, installed }
     })

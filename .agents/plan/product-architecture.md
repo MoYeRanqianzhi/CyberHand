@@ -82,7 +82,9 @@
 
 - 在允许相应权限的 Mac 上验证辅助功能、输入监控、双击 Esc 中断后光标恢复、麦克风录放。对照[权限说明](../../docs/install.md#macos-权限)分别验证授权和拒绝。多屏实机需要核对跨不同缩放比例移动时的取样位置。
 - Apple Silicon 需要原生运行，macOS 14 和 15 需要检查窗口背景采集与显示效果。两个架构在 GitHub 托管环境的打包和安装检查以工作流结果为准。
-- 首次发版前按[发布流程](../../docs/install.md#发布流程)为四个 Darwin 原生 npm 包分别配置可信发布。尚未进行 Developer ID 签名及公证。
+- 尚未进行 Developer ID 签名及公证。
+
+2026-12-30，已按[发布流程](../../docs/install.md#发布流程)为四个 Darwin 原生 npm 包分别注册文档版本并绑定 GitHub Actions 的 `release.yml` 和 `release` 环境。两个架构使用独立包名，版本与入口包一致。macOS 与其他平台共用七个 crates.io 源码包。
 
 ### 正文附件与下方预览
 

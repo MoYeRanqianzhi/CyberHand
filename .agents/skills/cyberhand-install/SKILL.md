@@ -52,7 +52,7 @@ Keep the verified file at a stable path such as `%LOCALAPPDATA%\CyberHand\CyberH
 Replace `PACKAGE` with one name from the table. Use `cyberhand` for both programs. Version `0.0.0-alpha.0` contains only documentation.
 
 - npm — `npm i -g --include=optional --allow-scripts=PACKAGE PACKAGE` selects the native build for the running Node.js architecture.
-- For a script-free npm install on macOS, run `npm i -g --ignore-scripts cyberhand-cli@darwin-arm64 cyberhand-harness@darwin-arm64`. Use `@darwin-x64` on Intel and omit any unwanted component. The plain package names point to the automatic installer.
+- For a script-free npm install on Apple Silicon, run `npm i -g --ignore-scripts cyberhand-cli-darwin-arm64 cyberhand-harness-darwin-arm64`. On Intel, use `cyberhand-cli-darwin-x64` and `cyberhand-harness-darwin-x64`. Omit any unwanted component.
 - Cargo — `cargo install --locked --version VERSION PACKAGE`, where `VERSION` is the [latest release](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest) without the leading `v`. Cargo skips pre-releases unless `--version` names one. For static linking set `$env:RUSTFLAGS = '-C target-feature=+crt-static'` on Windows or prefix the Linux command with `CXXSTDLIB_x86_64_unknown_linux_gnu='' RUSTFLAGS='-C link-arg=-l:libstdc++.a'`.
 - On macOS, use Xcode Command Line Tools, CMake and Perl, plus NASM for Intel. Set `export MACOSX_DEPLOYMENT_TARGET=14.0` before installing from Cargo. Use Option+X to open Harness and grant desktop permissions only when needed.
 - From source, run `cargo install --locked --path crates/bundle --target-dir target` for both. Use `--path .` for CLI or `--path crates/harness` for Harness alone.

@@ -54,14 +54,11 @@ const suffix = cpu === 'v1' ? '' : '-' + cpu
 
 const downloads = new Set()
 const routes = new Map()
-const tarballs = new Map()
 const server = createServer((request, response) => {
   const data = routes.get(request.url)
   if (!data) return response.writeHead(404).end()
   if (request.url.endsWith('.tgz')) {
-    // A Mac entry and its native archive share a package name. Track
-    // the complete selection to catch an extra or wrong-architecture fetch.
-    downloads.add(tarballs.get(request.url))
+    downloads.add(request.url.split('/')[1])
     // Stream the chosen files only. A runner need not retain every build
     // for both systems and all instruction sets in memory at once.
     createReadStream(dist + data).pipe(response)
@@ -71,17 +68,11 @@ const server = createServer((request, response) => {
 })
 server.listen(0, '127.0.0.1', () => {
   const registry = 'http://127.0.0.1:' + server.address().port
-  const metadata = new Map()
   for (const name of [...entries, ...assets.keys()]) {
-    const apple = name.match(/^(cyberhand-(?:cli|harness))-(darwin-(?:arm64|x64))$/)
-    const registryName = apple ? apple[1] : name
-    const label = apple ? apple[2] : 'latest'
-    const variant = apple ? version.replace(/^([^-]+)(?:-(.+))?$/, (_, core, channel) =>
-      core + '-0.' + (channel ? channel + '.' : '') + label) : version
-    const file = registryName + '-' + variant + '.tgz'
+    const file = name + '-' + version + '.tgz'
     const manifest = JSON.parse(execFileSync('tar', ['-xOf', dist + file, 'package/package.json']))
-    assert.equal(manifest.name, registryName)
-    assert.equal(manifest.version, variant)
+    assert.equal(manifest.name, name)
+    assert.equal(manifest.version, version)
     if (name in probes) {
       assert.equal(manifest.bin, undefined)
     } else if (name === 'cyberhand') {
@@ -111,23 +102,19 @@ server.listen(0, '127.0.0.1', () => {
         'Duplicate CPU builds for ' + name)
     } else {
       const linux = name.includes('-linux-x64-gnu')
+      const apple = name.includes('-darwin-')
       assert.deepEqual(manifest.os, [linux ? 'linux' : apple ? 'darwin' : 'win32'])
       assert.deepEqual(manifest.cpu, [name.endsWith('-arm64') ? 'arm64' : 'x64'])
       assert.deepEqual(manifest.libc, linux ? ['glibc'] : undefined)
       assert.equal(manifest.scripts, undefined)
     }
-    const route = '/' + registryName + '/-/' + file
+    const route = '/' + name + '/-/' + file
     manifest.dist = { integrity: 'sha512-' + hash('sha512', file, 'base64'), tarball: registry + route }
     routes.set(route, file)
-    tarballs.set(route, name)
-    const pack = metadata.get(registryName) ?? { name: registryName, versions: {}, 'dist-tags': {} }
-    assert(!Object.hasOwn(pack.versions, variant))
-    assert(!Object.hasOwn(pack['dist-tags'], label))
-    pack.versions[variant] = manifest
-    pack['dist-tags'][label] = variant
-    metadata.set(registryName, pack)
+    routes.set('/' + name, JSON.stringify({
+      name, versions: { [version]: manifest }, 'dist-tags': { latest: version },
+    }))
   }
-  for (const [name, pack] of metadata) routes.set('/' + name, JSON.stringify(pack))
   const test = spawn('pwsh', ['-NoProfile', '-File', '.github/scripts/test-install.ps1', tag, registry, cpu, targets[host]],
     { stdio: 'inherit' })
   test.on('exit', code => {
