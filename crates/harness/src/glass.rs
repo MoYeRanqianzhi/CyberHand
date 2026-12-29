@@ -118,7 +118,7 @@ impl Backdrop {
 
     // A transparent texel satisfies the shader binding without storing
     // desktop content when the compositor owns placement and blending.
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             width: 1,
             height: 1,

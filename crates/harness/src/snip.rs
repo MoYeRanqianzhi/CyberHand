@@ -139,7 +139,7 @@ impl Selection {
             rgba,
         };
         let mut frame = Frame {
-            info: [-1., 0.],
+            info: Frame::SNIP,
             scale: view.frame.scale,
             ..Default::default()
         };

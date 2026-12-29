@@ -1,13 +1,15 @@
 //! Logical-pixel geometry is shared by focus, pointer targeting and paint.
-//! A form has dense text and credentials, so it uses an opaque system-theme
-//! surface. Soft gradients are local artwork, never desktop captures.
+//! Controls are premultiplied color. Letters and line icons are only
+//! coverage, so a single stroke crossing two windows can change from dark
+//! to light without an opaque panel or another render on the UI thread.
+use crate::input::Line;
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Cursor, Edit, Editor, Ellipsize, EllipsizeHeightLimit, Family,
-    FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
+    Metrics, Shaping, SwashCache, Weight, Wrap,
 };
 use tiny_skia::{
-    FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap,
-    PixmapMut, Point, SpreadMode, Stroke, Transform,
+    BlendMode, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder,
+    Pixmap, PixmapMut, Point, SpreadMode, Stroke, Transform,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -33,63 +35,53 @@ impl Rect {
     }
 }
 
+/// Opacity is independent of the final color. Even a secondary label
+/// needs enough coverage to survive the transition through mid-gray.
 #[derive(Clone, Copy)]
-pub struct Theme {
-    pub dark: bool,
-    pub bg: u32,
-    pub card: u32,
-    pub text: u32,
-    pub sub: u32,
-    pub muted: u32,
-    pub line: u32,
-    pub accent: u32,
-    pub selected: u32,
-    pub hover: u32,
-    pub green: u32,
-    pub good: u32,
-    pub danger: u32,
+#[repr(u8)]
+pub enum Ink {
+    Strong = 255,
+    Body = 225,
+    Hint = 193,
 }
 
-impl Theme {
-    pub fn new(dark: bool) -> Self {
-        if dark {
-            Self {
-                dark,
-                bg: 0x161922,
-                card: 0x212632,
-                text: 0xf1f4fc,
-                sub: 0xb5bed2,
-                muted: 0x959fb6,
-                line: 0x363e50,
-                accent: 0xa2bcff,
-                selected: 0x2c3a60,
-                hover: 0x2b3244,
-                green: 0x71ddc0,
-                good: 0x193f3c,
-                danger: 0xff989d,
-            }
-        } else {
-            Self {
-                dark,
-                bg: 0xf7f9fd,
-                card: 0xffffff,
-                text: 0x182438,
-                sub: 0x4c5a74,
-                muted: 0x64728b,
-                line: 0xdde4f0,
-                accent: 0x335fc8,
-                selected: 0xe3ecff,
-                hover: 0xeef3fc,
-                green: 0x147b66,
-                good: 0xe2f7f0,
-                danger: 0xbb3d48,
-            }
+/// The desktop supplies the color of clear glass. Add tint sparingly to
+/// distinguish state, never to set a light or dark window background.
+#[derive(Clone, Copy)]
+pub enum Lens {
+    Clear,
+    Sidebar,
+    Field,
+    Hover,
+    Selected,
+    Primary,
+    Positive,
+    Caution,
+    Danger,
+    Popover,
+    Gem(u32, u32),
+}
+
+impl Lens {
+    fn tint(self) -> (u32, u32, u8) {
+        match self {
+            Self::Clear => (0xf3faff, 0xb1c9fc, 24),
+            Self::Sidebar => (0xc5e8ff, 0xcabfff, 22),
+            Self::Field => (0x364f88, 0x7796d2, 21),
+            Self::Hover => (0xb3eeff, 0xbbadff, 59),
+            Self::Selected => (0x44deff, 0x9779ff, 76),
+            Self::Primary => (0x28cafa, 0x8266ff, 120),
+            Self::Positive => (0x32eab9, 0x3bc4df, 104),
+            Self::Caution => (0xff9683, 0xf74d80, 49),
+            Self::Danger => (0xff9683, 0xf74d80, 122),
+            Self::Popover => (0xe7f6ff, 0xc4caff, 52),
+            Self::Gem(a, b) => (a, b, 134),
         }
     }
 }
 
 pub struct Fonts {
-    pub db: FontSystem,
+    pub line: Line,
     cache: SwashCache,
     // Retain only the active field's shaped glyphs. Hit testing uses the
     // very same advances and horizontal scroll as its rendered selection.
@@ -98,9 +90,9 @@ pub struct Fonts {
 }
 
 impl Fonts {
-    pub fn new(db: FontSystem) -> Self {
+    pub fn new(line: Line) -> Self {
         Self {
-            db,
+            line,
             cache: SwashCache::new(),
             active: None,
             caret: [0.; 2],
@@ -113,14 +105,14 @@ impl Fonts {
 }
 
 pub struct Painter<'a> {
-    pub theme: Theme,
+    pub maximized: bool,
     pub pix: &'a mut Pixmap,
     pub fonts: &'a mut Fonts,
     pub scale: f32,
     pub clip: [f32; 2],
 }
 
-pub(super) fn color(c: u32, a: u8) -> tiny_skia::Color {
+fn color(c: u32, a: u8) -> tiny_skia::Color {
     tiny_skia::Color::from_rgba8((c >> 16) as u8, (c >> 8) as u8, c as u8, a)
 }
 
@@ -146,12 +138,16 @@ fn rounded(b: Rect, radius: f32) -> Option<tiny_skia::Path> {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Minimize,
+    Maximize,
+    Restore,
     Plus,
     Search,
     Down,
     Right,
     Back,
     Check,
+    Alert,
     Edit,
     Copy,
     Reload,
@@ -181,9 +177,74 @@ impl Painter<'_> {
             Transform::from_row(s, 0., 0., s, 0., -(y0 as f32)),
         ))
     }
-    pub fn fill(&mut self, b: Rect, d: f32, c: u32) {
-        self.shade(b, d, c, c, 255);
+    /// Reuse the full-size ink and color planes for successive layouts.
+    /// Clearing both matters after scrolling, filtering or closing a menu.
+    pub fn clear(&mut self) {
+        self.pix.data_mut().fill(0);
+        let line = &mut self.fonts.line;
+        line.width = self.pix.width();
+        line.height = self.pix.height();
+        line.mask.resize((line.width * line.height) as usize, 0);
+        line.mask.fill(0);
+        self.fonts.active = None;
     }
+
+    pub fn wash(&mut self, b: Rect, d: f32, c: u32, alpha: u8) {
+        self.shade(b, d, c, c, alpha);
+    }
+
+    pub fn rule(&mut self, b: Rect) {
+        // A pale return under the hairline keeps the separator visible
+        // against dark backgrounds without dividing the form into boxes.
+        self.wash(b, 0., 0x253455, 39);
+        self.wash(r(b.x, b.y + b.h, b.w, 1. / self.scale), 0., 0xffffff, 68);
+    }
+
+    pub fn lens(&mut self, b: Rect, radius: f32, material: Lens) {
+        if b.clip(self.clip).h <= 0. {
+            return;
+        }
+        let (start, end, alpha) = material.tint();
+        self.shade(b, radius, start, end, alpha);
+        // The thin dark return follows the outside of the lens. An
+        // opposing pearl highlight and a softer, colored inner edge
+        // give the rim thickness without filling the middle with white.
+        let raised = matches!(material, Lens::Primary | Lens::Gem(..) | Lens::Popover);
+        let d = if raised { 2.4 } else { 1.6 };
+        self.edge(
+            b.inset(-0.5),
+            radius + 0.5,
+            1.25,
+            &[(0., 0x122a55, 30), (1., 0x13244a, 73)],
+        );
+        self.edge(
+            b,
+            radius,
+            d,
+            &[
+                (0., 0xeefbff, 55),
+                (0.37, 0xbeedff, 17),
+                (0.75, 0x9fcfff, 34),
+                (1., 0xe2c1ff, 82),
+            ],
+        );
+        self.edge(
+            b,
+            radius,
+            1.05,
+            &[
+                (0., 0xffffff, 210),
+                (0.28, 0xe6faff, 98),
+                (0.58, 0xf2f0ff, 38),
+                (1., 0xffffff, 152),
+            ],
+        );
+    }
+
+    pub fn focus(&mut self, b: Rect, radius: f32) {
+        self.edge(b, radius, 1.8, &[(0., 0x1eafff, 245), (1., 0x896eff, 244)]);
+    }
+
     pub fn shade(&mut self, b: Rect, d: f32, c: u32, end: u32, a: u8) {
         if b.w <= 0. || b.h <= 0. || b.clip(self.clip).h <= 0. {
             return;
@@ -213,15 +274,27 @@ impl Painter<'_> {
             }
         }
     }
-    pub fn outline(&mut self, b: Rect, d: f32, c: u32, width: f32) {
+    fn edge(&mut self, b: Rect, d: f32, width: f32, stops: &[(f32, u32, u8)]) {
         if b.clip(self.clip).h <= 0. {
             return;
         }
         if let Some(path) = rounded(b.inset(width * 0.5), d - width * 0.5)
+            && let Some(shader) = LinearGradient::new(
+                Point::from_xy(b.x, b.y),
+                Point::from_xy(b.x + b.w * 0.28, b.y + b.h),
+                stops
+                    .iter()
+                    .map(|&(at, rgb, a)| GradientStop::new(at, color(rgb, a)))
+                    .collect(),
+                SpreadMode::Pad,
+                Transform::identity(),
+            )
             && let Some((mut pix, tr)) = self.slice()
         {
-            let mut paint = Paint::default();
-            paint.set_color(color(c, 255));
+            let paint = Paint {
+                shader,
+                ..Default::default()
+            };
             pix.stroke_path(
                 &path,
                 &paint,
@@ -234,14 +307,85 @@ impl Painter<'_> {
             );
         }
     }
-    pub fn icon(&mut self, icon: Icon, x: f32, y: f32, size: f32, c: u32) {
+
+    /// Menus and confirmations transmit the desktop, never the form
+    /// underneath. Punch out both layers using the same rounded edge.
+    /// Otherwise an old field label remains in the compositor's separate
+    /// ink mask even when its color plane has already been covered.
+    pub fn popover(&mut self, b: Rect, radius: f32) {
+        let scale = self.scale;
+        let Some(path) = rounded(b, radius) else {
+            return;
+        };
+        if let Some((mut pix, tr)) = self.slice() {
+            let paint = Paint {
+                blend_mode: BlendMode::Clear,
+                ..Default::default()
+            };
+            pix.fill_path(&path, &paint, FillRule::Winding, tr, None);
+        }
+        self.stamp(b, &path, Transform::from_scale(scale, scale), None);
+        self.edge(
+            b.inset(-3.),
+            radius + 3.,
+            5.,
+            &[(0., 0x0e2150, 14), (1., 0x0a173e, 37)],
+        );
+        self.lens(b, radius, Lens::Popover);
+    }
+
+    /// Clip coverage to the same physical rows as the vector plane.
+    /// Only rasterize the bounding tile of an icon or an open popover.
+    fn stamp(&mut self, b: Rect, path: &tiny_skia::Path, tr: Transform, ink: Option<Ink>) {
+        let line = &mut self.fonts.line;
+        let s = self.scale;
+        let left = ((b.x * s).floor() as u32).min(line.width);
+        let top = ((b.y * s).floor().max((self.clip[0] * s).round()) as u32).min(line.height);
+        let end = (((b.x + b.w) * s).ceil() as u32).min(line.width);
+        let bottom =
+            (((b.y + b.h) * s).ceil().min((self.clip[1] * s).round()) as u32).min(line.height);
+        let Some(mut stamp) = Mask::new(end.saturating_sub(left), bottom.saturating_sub(top))
+        else {
+            return;
+        };
+        stamp.fill_path(
+            path,
+            FillRule::Winding,
+            true,
+            tr.post_translate(-(left as f32), -(top as f32)),
+        );
+        for (row, src) in stamp
+            .data()
+            .chunks_exact(stamp.width() as usize)
+            .enumerate()
+        {
+            let i = (top as usize + row) * line.width as usize + left as usize;
+            for (dst, &a) in line.mask[i..i + src.len()].iter_mut().zip(src) {
+                let v = ink.map_or(0, |tone| tone as u8);
+                *dst = ((u16::from(a) * u16::from(v) + u16::from(255 - a) * u16::from(*dst) + 127)
+                    / 255) as u8;
+            }
+        }
+    }
+
+    pub fn icon(&mut self, icon: Icon, x: f32, y: f32, size: f32, ink: Ink) {
+        if y + size * 0.5 <= self.clip[0] || y - size * 0.5 >= self.clip[1] {
+            return;
+        }
         let mut p = PathBuilder::new();
         let segments: &[&[(f32, f32)]] = match icon {
+            Icon::Minimize => &[&[(3., 10.), (17., 10.)]],
+            Icon::Maximize => &[&[(4., 4.), (16., 4.), (16., 16.), (4., 16.), (4., 4.)]],
+            Icon::Restore => &[
+                &[(3., 7.), (13., 7.), (13., 17.), (3., 17.), (3., 7.)],
+                &[(7., 4.), (7., 3.), (17., 3.), (17., 13.), (16., 13.)],
+            ],
             Icon::Plus => &[&[(4., 10.), (16., 10.)], &[(10., 4.), (10., 16.)]],
             Icon::Down => &[&[(5., 8.), (10., 13.), (15., 8.)]],
             Icon::Right => &[&[(8., 5.), (13., 10.), (8., 15.)]],
             Icon::Back => &[&[(9., 4.), (3., 10.), (9., 16.)], &[(3., 10.), (17., 10.)]],
             Icon::Check => &[&[(3., 10.), (8., 15.), (17., 5.)]],
+            Icon::Alert => &[&[(10., 3.), (10., 11.)], &[(10., 15.), (10., 16.)]],
             Icon::Close => &[&[(5., 5.), (15., 15.)], &[(15., 5.), (5., 15.)]],
             Icon::Search => {
                 p.push_circle(8.4, 8.4, 5.7);
@@ -314,34 +458,28 @@ impl Painter<'_> {
                 p.line_to(*x, *y);
             }
         }
-        if let Some(path) = p.finish()
-            && let Some((mut pix, tr)) = self.slice()
-        {
-            let mut paint = Paint::default();
-            paint.set_color(color(c, 255));
-            let stroke = Stroke {
-                width: 1.7,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Default::default()
-            };
-            pix.stroke_path(
-                &path,
-                &paint,
-                &stroke,
-                tr.pre_translate(x - size / 2., y - size / 2.)
-                    .pre_scale(size / 20., size / 20.),
-                None,
-            );
+        let stroke = Stroke {
+            width: 1.7,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        let s = self.scale;
+        if let Some(p) = p.finish().and_then(|p| p.stroke(&stroke, s)) {
+            let b = r(x - size * 0.5, y - size * 0.5, size, size);
+            let tr = Transform::from_scale(s, s)
+                .pre_translate(b.x, b.y)
+                .pre_scale(size / 20., size / 20.);
+            self.stamp(b.inset(-1.), &p, tr, Some(ink));
         }
     }
-    pub fn text(&mut self, b: Rect, text: &str, size: f32, c: u32) {
+    pub fn text(&mut self, b: Rect, text: &str, size: f32, c: Ink) {
         self.label(b, text, size, c, Align::Left, false);
     }
-    pub fn center(&mut self, b: Rect, text: &str, size: f32, c: u32) {
+    pub fn center(&mut self, b: Rect, text: &str, size: f32, c: Ink) {
         self.label(b, text, size, c, Align::Center, true);
     }
-    pub fn title(&mut self, b: Rect, text: &str, size: f32, c: u32) {
+    pub fn title(&mut self, b: Rect, text: &str, size: f32, c: Ink) {
         self.label(b, text, size, c, Align::Left, true);
     }
     fn buffer(
@@ -352,7 +490,7 @@ impl Painter<'_> {
         layout: Option<(f32, Align)>,
     ) -> Buffer {
         let font = size * self.scale;
-        let db = &mut self.fonts.db;
+        let db = &mut self.fonts.line.fonts;
         let mut buf = Buffer::new(db, Metrics::new(font, font * 1.55));
         buf.set_wrap(db, Wrap::None);
         if let Some((width, _)) = layout {
@@ -378,7 +516,7 @@ impl Painter<'_> {
     // painting. Long configuration IDs must also break without spaces.
     pub fn lines(&mut self, text: &str, width: f32, size: f32) -> Vec<String> {
         let mut buf = self.buffer(text, size, false, None);
-        let db = &mut self.fonts.db;
+        let db = &mut self.fonts.line.fonts;
         buf.set_wrap(db, Wrap::WordOrGlyph);
         buf.set_size(db, Some(width * self.scale), None);
         buf.shape_until_scroll(db, true);
@@ -390,7 +528,7 @@ impl Painter<'_> {
             })
             .collect()
     }
-    fn label(&mut self, b: Rect, text: &str, size: f32, c: u32, align: Align, bold: bool) {
+    fn label(&mut self, b: Rect, text: &str, size: f32, c: Ink, align: Align, bold: bool) {
         if b.w <= 0. || text.is_empty() || b.clip(self.clip).h <= 0. {
             return;
         }
@@ -412,23 +550,20 @@ impl Painter<'_> {
             let (a, z) = (x(range.start) - shift, x(range.end) - shift);
             let start = a.min(z).clamp(0., b.w);
             let width = (a.max(z).clamp(0., b.w) - start).max(0.);
-            self.fill(
+            self.wash(
                 r(b.x + start, b.y + (b.h - 21.) / 2., width, 21.),
-                2.,
-                if self.theme.dark { 0x435986 } else { 0xc9ddff },
+                3.,
+                0x629eff,
+                112,
             );
         }
-        self.glyphs(b, &buf, self.theme.text, shift);
+        self.glyphs(b, &buf, Ink::Strong, shift);
         let left = b.x + caret - shift;
-        self.fill(
-            r(left, b.y + (b.h - 18.) / 2., 1.4, 18.),
-            0.,
-            self.theme.accent,
-        );
+        self.wash(r(left, b.y + (b.h - 18.) / 2., 1.4, 18.), 0., 0x3c89ff, 255);
         self.fonts.caret = [left, b.y + b.h - 4.];
         self.fonts.active = Some((buf, (b.x - shift) * self.scale));
     }
-    fn glyphs(&mut self, b: Rect, buf: &Buffer, c: u32, shift: f32) {
+    fn glyphs(&mut self, b: Rect, buf: &Buffer, c: Ink, shift: f32) {
         let s = self.scale;
         let y0 = ((b.y + b.h * 0.5) * s - buf.metrics().line_height * 0.5).round() as i32;
         let x0 = ((b.x - shift) * s).round() as i32;
@@ -438,21 +573,17 @@ impl Painter<'_> {
         let right = (((b.x + b.w) * s).round() as i32).min(w);
         let top = ((clip.y * s).round() as i32).max(0);
         let bottom = (((clip.y + clip.h) * s).round() as i32).min(h);
-        let target = self.pix.data_mut();
+        let target = &mut self.fonts.line.mask;
         buf.draw(
-            &mut self.fonts.db,
+            &mut self.fonts.line.fonts,
             &mut self.fonts.cache,
-            Color::rgb((c >> 16) as u8, (c >> 8) as u8, c as u8),
+            Color::rgb(255, 255, 255),
             |x, y, dx, dy, ink| {
                 for row in (y0 + y).max(top)..(y0 + y + dy as i32).min(bottom) {
                     for col in (x0 + x).max(left)..(x0 + x + dx as i32).min(right) {
-                        let i = ((row * w + col) * 4) as usize;
-                        let a = ink.a() as u16;
-                        for (p, src) in target[i..i + 3].iter_mut().zip([ink.r(), ink.g(), ink.b()])
-                        {
-                            *p = ((u16::from(*p) * (255 - a) + u16::from(src) * a + 127) / 255)
-                                as u8;
-                        }
+                        let i = (row * w + col) as usize;
+                        let a = (u16::from(ink.a()) * u16::from(c as u8) + 127) / 255;
+                        target[i] = target[i].max(a as u8);
                     }
                 }
             },
