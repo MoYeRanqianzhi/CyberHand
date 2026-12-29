@@ -29,7 +29,72 @@ function __chAndroid(host,delay,errors,session){
             return send(action,{...options,androidDevice:row.id})
         }
         const views=new Map(),sockets=new Set(),browsers=new Set()
+        // A miss yields back to the interpreter, so a concurrent
+        // operation may reveal the widget. No input is ever retried
+        // after the host has begun sending it.
+        function selector(value,level=0){
+            if(!value||typeof value!=="object"||Array.isArray(value)||level>=16)
+                throw new TypeError("Expected Android selector")
+            const result={...value}
+            for(const field of ["clazz","pkg","res","desc","text"]){
+                const term=value[field]
+                if(term instanceof RegExp)result[field]={regex:term.source,flags:term.flags}
+            }
+            for(const field of ["hasChild","hasDescendant"]){
+                if(value[field]!==undefined){
+                    const child=value[field]
+                    result[field]={selector:selector(child.selector,level+1),maxDepth:child.maxDepth}
+                }
+            }
+            return result
+        }
+        async function ui(target,kind,params={},opts={}){
+            const query=target===undefined?undefined:selector(target)
+            if(!query&&!kind.startsWith("input"))throw new TypeError("Expected Android selector")
+            if(kind==="wait" && opts.state!==undefined && opts.state!=="gone" && opts.state!=="visible")
+                throw new TypeError("Expected Android wait state gone or visible")
+            const ms=duration(opts.timeout??limit()),end=ms?Date.now()+ms:Infinity
+            const failed=()=>new errors.TimeoutError("androidDevice."+kind+": Timeout "+ms+"ms exceeded")
+            for(;;){
+                let reply
+                try{
+                    reply=await call("ui",{selector:query,operation:{kind,...params},
+                        timeout:ms?Math.max(1,end-Date.now()):0})
+                }catch(error){
+                    if(/Android (operation|command) timed out/.test(error.message))throw failed()
+                    throw error
+                }
+                if(kind==="snapshot")return reply
+                if(kind==="info"){
+                    if(reply)return reply
+                }else if(reply!==(kind==="wait"&&opts.state==="gone"))return
+                const remaining=end-Date.now()
+                if(remaining<=0)throw failed()
+                await delay(Math.min(100,remaining))
+                if(Date.now()>=end)throw failed()
+            }
+        }
         const api={
+            input:{
+                type:text=>ui(undefined,"inputType",{text}),
+                press:key=>ui(undefined,"inputPress",{key}),
+                tap:point=>ui(undefined,"inputTap",{point}),
+                swipe:(from,segments,steps)=>ui(undefined,"inputSwipe",{from,segments,steps}),
+                drag:(from,to,steps)=>ui(undefined,"inputDrag",{from,to,steps})
+            },
+            snapshot:(target={})=>ui(target,"snapshot"),
+            info:(target,opts)=>ui(target,"info",{},opts),
+            wait:(target,opts)=>ui(target,"wait",{},opts),
+            fill:(target,text,opts)=>ui(target,"fill",{text},opts),
+            press:(target,key,opts)=>ui(target,"press",{key},opts),
+            tap:(target,opts={})=>ui(target,"tap",{duration:opts.duration},opts),
+            longTap:(target,opts)=>ui(target,"longTap",{},opts),
+            drag:(target,dest,opts={})=>ui(target,"drag",{dest,speed:opts.speed},opts),
+            fling:(target,direction,opts={})=>ui(target,"fling",{direction,speed:opts.speed},opts),
+            scroll:(target,direction,percent,opts={})=>ui(target,"scroll",{direction,percent,speed:opts.speed},opts),
+            swipe:(target,direction,percent,opts={})=>ui(target,"swipe",{direction,percent,speed:opts.speed},opts),
+            pinchOpen:(target,percent,opts={})=>ui(target,"pinchOpen",{percent,speed:opts.speed},opts),
+            pinchClose:(target,percent,opts={})=>ui(target,"pinchClose",{percent,speed:opts.speed},opts),
             model:()=>row.model,serial:()=>row.serial,isClosed:()=>closed,
             setDefaultTimeout(ms){timeout=duration(ms)},
             webViews:()=>Array.from(views.values(),v=>v.api),

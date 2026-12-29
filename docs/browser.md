@@ -460,6 +460,41 @@ try {
 - `push` 数组列出 `device.push(file, destination)` 可写的完整测试文件路径，仅允许 `/data/local/tmp/` 的直接子文件。写入可覆盖同名文件。
 - `installApks` 将每个获准测试 APK 的小写 SHA-256 摘要映射到安装参数数组。`device.installApk(file)` 使用这组参数。文件可用授权路径或 `Uint8Array` 表示。
 
+#### 原生控件和触摸
+
+在设备配置中增加 `"ui": ["example.shop"]`，授权读取这些测试应用在前台的无障碍树并向设备发送输入。只在独立测试设备上开启。授权应用可以改变前台窗口，系统按键和屏幕坐标也可能影响别的应用。需要额外的设备隔离时请使用单独的模拟器。
+
+```js
+const [device] = await _android.devices()
+try {
+    const form = {res: "example.shop:id/checkout"}
+    await device.wait({ ...form, hasDescendant: {selector: {text: /保存/}, maxDepth: 3} })
+    await device.fill({res: "example.shop:id/name"}, "示例")
+    await device.tap({text: "保存", enabled: true})
+    await device.wait(form, {state: "gone", timeout: 5000})
+    return await device.snapshot()
+} finally {
+    await device.close()
+}
+```
+
+`snapshot()` 立即读取当前树，没有匹配范围时返回 `null`。`info(selector)` 等待并返回首个匹配控件及其子树。字符串精确匹配，正则表达式使用 Rust 正则语法。支持 `text`、`desc`、`res`、`clazz`、`pkg`、从零开始的 `depth`、布尔状态、`hasChild` 和 `hasDescendant`。`mixed` 表示三态复选框的部分选中。密码字段省略文本。单次读取最多 4096 个节点，深度上限为 64，单项文本最多 4096 个 UTF-16 编码单元。
+
+控件支持 `fill`、`press`、`tap`、`longTap`、`drag`、`fling`、`swipe`、`scroll`、`pinchOpen` 和 `pinchClose`。距离用控件尺寸的比例表示，速度单位是像素每秒。`device.input` 提供 `type`、`press`、`tap`、`swipe` 和 `drag`，使用屏幕像素，每步 5 毫秒。等待可用 `setDefaultTimeout(ms)` 或单次 `timeout` 指定。单次设备通信和手势仍有 30 秒上限。
+
+原生控件需要 Android 8.0 及以上系统提供相应的 shell 无障碍接口。首次使用时在设备临时目录加载内嵌的 `display.dex`，通过创建它的 ADB 连接通信，不安装 APK。连接结束时释放系统接口并清理临时文件。限制 `app_process` 或不提供系统构造函数的设备会拒绝该功能。仅操作 WebView 时无需此授权。
+
+开发者可在 `crates/computer-use/src/browser/android` 目录用 JDK 21、Android SDK 36 和 Build Tools 36.0.0 重建并比较字节码。以下命令使用新的临时目录，普通 Rust 构建直接嵌入已提交的资源。
+
+```sh
+out=$(mktemp -d)
+jar="$ANDROID_HOME/platforms/android-36/android.jar"
+javac --release 8 -encoding UTF-8 -g:none -cp "$jar" -d "$out" Display.java
+java -cp "$ANDROID_HOME/build-tools/36.0.0/lib/d8.jar" com.android.tools.r8.D8 \
+    --release --min-api 26 --lib "$jar" --output "$out" "$out/org/cyberhand/Display.class"
+cmp "$out/classes.dex" display.dex
+```
+
 ### 连接 Playwright 服务器
 
 宿主在 `browser.jsonc` 的 `presets` 下配置命名预设，例如给 `lab` 设置 `browserName`、`wsEndpoint` 和 `contextOptions`。需要握手请求头时在同一预设使用 `wsHeaders`。每个新建的上下文独立应用这些默认设置。可以直接用 `tab-new URL --isolated-context=review` 创建首个页面，之后在同一连接中再次指定这个名称会复用该上下文。借用已打开的上下文会保留其原有设置和页面。

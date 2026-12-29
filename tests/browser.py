@@ -5229,6 +5229,7 @@ def check_android(cli, root):
     opened=False
     launched=None
     failed=[]
+    calls=[]
     class Adb(socketserver.StreamRequestHandler):
         def handle(self):
             try:
@@ -5266,6 +5267,37 @@ def check_android(cli, root):
             elif command=="exec:fixture":
                 opened=True
                 self.wfile.write(expected)
+            elif command.startswith("exec:file=$(mktemp "):
+                size=int(re.search(r"head -c (\d+)",command)[1])
+                assert self.rfile.read(size).startswith(b"dex\n")
+                self.wfile.write(b"CHUI1\n")
+                label="Name"
+                while True:
+                    header=self.rfile.read(4)
+                    if not header:
+                        return
+                    msg=json.loads(self.rfile.read(int.from_bytes(header,"big")))
+                    calls.append(msg)
+                    result=True
+                    if msg["op"]=="configure":
+                        assert msg["packages"]==["example.app"]
+                    elif msg["op"]=="tree":
+                        base=dict(pkg="example.app",bounds=dict(x=1,y=3,width=40,height=42),
+                                  enabled=True,clickable=True,scrollable=True,checkable=False,checked=False,
+                                  focusable=True,focused=False,selected=False,longClickable=False,desc="")
+                        result=[dict(base,parent=-1,clazz="List",text="",res="root"),
+                                dict(base,parent=0,clazz="Edit",text=label,res="name")]
+                    elif msg["op"]=="fill":
+                        assert msg["node"]==1
+                        label=msg["text"]
+                    elif msg["op"]=="press":
+                        assert msg["key"] in ("KEYCODE_ENTER","KEYCODE_DPAD_DOWN")
+                    elif msg["op"]=="touch":
+                        assert len(msg["points"]) in (1,2)
+                    else:
+                        assert msg["op"]=="type",msg
+                    reply=json.dumps({"result":result}).encode()
+                    self.wfile.write(len(reply).to_bytes(4,"big")+reply)
             elif command=="exec:screencap -p":
                 self.wfile.write(b"\x89PNG\r\n\x1a\n")
             elif command=="shell:echo":
@@ -5323,7 +5355,7 @@ def check_android(cli, root):
         adb.daemon_threads=True
         threading.Thread(target=adb.serve_forever,daemon=True).start()
         preset={"serial":"fixture","port":adb.server_address[1],"shell":["fixture"],"open":["shell:echo"],
-                "browser":{"proxy":{"server":"127.0.0.1:9999"}},"webViews":["example.app"],"screenshot":True,"push":["/data/local/tmp/test"],
+                "browser":{"proxy":{"server":"127.0.0.1:9999"}},"webViews":["example.app"],"ui":["example.app"],"screenshot":True,"push":["/data/local/tmp/test"],
                 "installApks":{hashlib.sha256(package).hexdigest():["-t"]}}
         (root/"home"/"browser.jsonc").write_text(json.dumps({"presets":{"android":{"android":preset}}}),encoding="utf8")
         try:
@@ -5336,6 +5368,22 @@ def check_android(cli, root):
                     ()=>d.launchBrowser({proxy:{server:"127.0.0.1:1"}}),()=>d.screenshot({path:"../escape.png"})]){
                     try{await op()}catch(e){denied.push(e.message)}
                 }
+                const target={res:"name",clazz:/edit/i}
+                const ready=d.wait({text:"changed"},{timeout:2500})
+                await d.fill(target,"changed")
+                await ready
+                await d.wait({text:"Name"},{state:"gone"})
+                if((await d.info({hasChild:{selector:target}})).children[0].text!=="changed")throw Error("child")
+                if((await d.snapshot()).res!=="root")throw Error("snapshot")
+                try{await d.wait({text:"absent"},{timeout:50})}catch(error){if(error.name==="TimeoutError")denied.push(error.message)}
+                await d.input.type("tap")
+                await d.input.press("DialDown")
+                await d.press(target,"Enter")
+                await d.tap(target,{duration:1})
+                await d.swipe(target,"left",0.5,{speed:3000})
+                await d.pinchOpen(target,0.7)
+                await d.input.swipe({x:1,y:2},[{x:3,y:5},{x:8,y:13}],2)
+                try{await d.tap(target,{duration:900,timeout:120})}catch(error){if(error.name==="TimeoutError")denied.push(error.message)}
                 const prior=d.webViews().length, pending=d.webView({pkg:"example.app"},{timeout:5000})
                 const output=await d.shell("fixture")
                 const v=await pending, page=await v.page()
@@ -5362,10 +5410,13 @@ def check_android(cli, root):
                 return [d.serial(),d.model(),prior,v.pkg(),v.pid(),output.toString(),value,image.length,echoed,same,closed,dark,denied]
             """,entry="run")["result"]
             assert data[:12]==["fixture","Mobile test",0,"example.app",425,"fixture\n","1",8,"echo\n",True,1,True],data
-            assert len(data[-1])==10 and not failed,(data,failed)
+            assert len(data[-1])==12 and not failed,(data,failed)
             assert (work/"device.png").read_bytes()==b"\x89PNG\r\n\x1a\n"
             assert cli('return (await _android.devices())[0].serial()',entry="run")["result"]=="fixture"
             assert cli('return (await _android.devices())[0].serial()',entry="run")["result"]=="fixture"
+            actions=[m["action"] for m in calls if m["op"]=="touch"]
+            assert actions[-1]==0 and actions.count(0)==actions.count(1)+1,actions
+            assert 261 in actions and 262 in actions and actions.index(261)<actions.index(262),actions
             assert "exec:other" not in seen and "shell:other" not in seen
             print("Android grants, device lease, binary transfers, browser launch and WebView page passed.")
         finally:

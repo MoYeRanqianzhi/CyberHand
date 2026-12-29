@@ -105,6 +105,39 @@ impl Device {
         let device = &self.device;
         match action {
             "android-views" => return self.views().await,
+            "android-ui" => {
+                let selector = p
+                    .get("selector")
+                    .map(|s| serde_json::from_value(s.clone()))
+                    .transpose()?;
+                let mut operation = p["operation"].clone();
+                let kind = string(&operation, "kind")?.to_owned();
+                let ms = p["timeout"].as_u64().context("expected Android timeout")?;
+                let work = async {
+                    if matches!(kind.as_str(), "info" | "snapshot" | "wait") {
+                        let info = device
+                            .info(selector.as_ref().context("expected Android selector")?)
+                            .await?;
+                        return if kind == "wait" {
+                            Ok(json!(info.is_some()))
+                        } else {
+                            Ok(serde_json::to_value(info)?)
+                        };
+                    }
+                    if kind == "inputPress" {
+                        operation["kind"] = json!("press");
+                    }
+                    let action = serde_json::from_value(operation)?;
+                    Ok(json!(device.act(selector.as_ref(), action).await?))
+                };
+                return if ms == 0 {
+                    Box::pin(work).await
+                } else {
+                    timeout(Duration::from_millis(ms), Box::pin(work))
+                        .await
+                        .context("Android operation timed out")?
+                };
+            }
             "android-screenshot" => {
                 return Ok(
                     json!({"base64":STANDARD.encode(device.screenshot().await?),"mime":"image/png"}),

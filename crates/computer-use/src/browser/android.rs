@@ -2,8 +2,15 @@
 //! speaks ADB's local server protocol itself. No adb process, USB
 //! enumeration, device pairing or driver installation occurs here.
 mod adb;
+mod input;
 mod launch;
+mod selector;
+mod ui;
+pub use input::{AndroidAction, AndroidDirection, AndroidPoint};
 pub use launch::{AndroidBrowser, AndroidLaunch};
+pub use selector::{
+    AndroidBounds, AndroidElementInfo, AndroidRelation, AndroidSelector, AndroidText,
+};
 
 use super::{Browser, Wire};
 use anyhow::{Context, Result, ensure};
@@ -44,6 +51,9 @@ pub struct AndroidOptions {
     pub socket_names: BTreeSet<String>,
     #[serde(default)]
     pub screenshot: bool,
+    /// Packages whose foreground accessibility trees and input may be used.
+    #[serde(default)]
+    pub ui: BTreeSet<String>,
     #[serde(default)]
     pub shell: BTreeSet<String>,
     #[serde(default)]
@@ -84,6 +94,7 @@ pub struct AndroidDevice {
     target: adb::Target,
     model: String,
     browser: tokio::sync::Mutex<Option<super::wire::WeakWire>>,
+    display: tokio::sync::Mutex<Option<ui::Display>>,
     closed: Arc<watch::Sender<bool>>,
 }
 
@@ -158,6 +169,7 @@ impl AndroidDevice {
                 target,
                 model,
                 browser: Default::default(),
+                display: Default::default(),
                 closed,
             }))
         })
@@ -177,6 +189,9 @@ impl AndroidDevice {
     /// Retire the connection without stopping any app or the ADB server.
     pub fn close(&self) {
         self.closed.send_replace(true);
+        if let Ok(mut slot) = self.display.try_lock() {
+            slot.take();
+        }
     }
 
     async fn perform<T>(&self, op: impl Future<Output = Result<T>>) -> Result<T> {
