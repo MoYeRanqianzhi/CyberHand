@@ -51,6 +51,10 @@ bool ch_display_matches(const CHDisplay *expected) {
         now.pixelsWide == expected->pixelsWide && now.pixelsHigh == expected->pixelsHigh;
 }
 
+// Prefix the internal capture bridge with the platform. The public C ABI
+// also exports ch_capture_open and ch_capture_close, with different types.
+// Both implementations live in the same Mach-O image for embedding hosts.
+//
 // The asynchronous framework may complete after a caller times out. Its
 // blocks retain only Objective-C objects. No output pointer or stack buffer
 // crosses the waiting boundary, even on cancellation or permission denial.
@@ -58,7 +62,7 @@ static dispatch_time_t deadline(void) {
     return dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC);
 }
 
-void *ch_capture_open(uint32_t id, const uint32_t *excluded, size_t count, bool prompt, int *status) {
+void *ch_macos_capture_open(uint32_t id, const uint32_t *excluded, size_t count, bool prompt, int *status) {
     @autoreleasepool {
         *status = -1;
         if (!CGPreflightScreenCaptureAccess() && (!prompt || !CGRequestScreenCaptureAccess())) {
@@ -95,11 +99,11 @@ void *ch_capture_open(uint32_t id, const uint32_t *excluded, size_t count, bool 
     }
 }
 
-void ch_capture_close(void *handle) {
+void ch_macos_capture_close(void *handle) {
     @autoreleasepool { (void)CFBridgingRelease(handle); }
 }
 
-int ch_capture_frame(void *handle, const CHDisplay *display,
+int ch_macos_capture_frame(void *handle, const CHDisplay *display,
                      size_t x, size_t y, size_t width, size_t height, uint8_t *pixels) {
     @autoreleasepool {
         SCContentFilter *filter = (__bridge SCContentFilter *)handle;

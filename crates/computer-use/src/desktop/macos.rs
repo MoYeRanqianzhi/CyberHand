@@ -25,15 +25,15 @@ struct Mode {
 unsafe extern "C" {
     fn ch_displays(modes: *mut Mode, capacity: u32) -> i32;
     fn ch_display_matches(mode: *const Mode) -> bool;
-    fn ch_capture_open(
+    fn ch_macos_capture_open(
         id: u32,
         exclude: *const u32,
         count: usize,
         prompt: bool,
         status: *mut i32,
     ) -> *mut c_void;
-    fn ch_capture_close(handle: *mut c_void);
-    fn ch_capture_frame(
+    fn ch_macos_capture_close(handle: *mut c_void);
+    fn ch_macos_capture_frame(
         handle: *mut c_void,
         mode: *const Mode,
         x: usize,
@@ -273,7 +273,7 @@ pub struct ScreenCapture {
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
         // SAFETY: each successful open transfers exactly one retained filter.
-        unsafe { ch_capture_close(self.filter.as_ptr()) };
+        unsafe { ch_macos_capture_close(self.filter.as_ptr()) };
     }
 }
 
@@ -303,7 +303,7 @@ impl ScreenCapture {
         // SAFETY: the list and error slot are borrowed synchronously. The
         // returned filter is retained independently of the completion block.
         let filter = NonNull::new(unsafe {
-            ch_capture_open(
+            ch_macos_capture_open(
                 output.mode.id,
                 exclude.as_ptr(),
                 exclude.len(),
@@ -350,7 +350,7 @@ impl ScreenCapture {
         // SAFETY: positive dimensions and crop were checked against the
         // original display. The bridge copies exactly w*h packed pixels.
         let status = unsafe {
-            ch_capture_frame(
+            ch_macos_capture_frame(
                 self.filter.as_ptr(),
                 &self.output.mode,
                 x as usize,
@@ -733,6 +733,39 @@ pub(crate) async fn monitor_accessibility(stop: &Stop, token: StopToken) -> Resu
     Err(Takeover.into())
 }
 
+/// Run a synchronous command-line host while servicing native overlay
+/// windows on the main thread. Call this once from main. GUI applications
+/// with their own AppKit event loop can use CyberHand from a worker directly.
+pub fn run_with_appkit<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    unsafe extern "C" {
+        fn ch_ui_loop();
+        fn ch_ui_done();
+        fn ch_is_main() -> bool;
+    }
+    // SAFETY: a Cocoa host running us on a worker owns the main loop.
+    if !unsafe { ch_is_main() } {
+        return work();
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            // SAFETY: the stop is queued even if the loop has not yet begun.
+            unsafe { ch_ui_done() }
+        }
+    }
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let _done = Done;
+            work()
+        });
+        // SAFETY: only the process main thread runs this private CLI loop.
+        unsafe { ch_ui_loop() }
+        worker
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,37 +808,4 @@ mod tests {
         }
         Ok(())
     }
-}
-
-/// Run a synchronous command-line host while servicing native overlay
-/// windows on the main thread. Call this once from main. GUI applications
-/// with their own AppKit event loop can use CyberHand from a worker directly.
-pub fn run_with_appkit<T: Send>(work: impl FnOnce() -> T + Send) -> T {
-    unsafe extern "C" {
-        fn ch_ui_loop();
-        fn ch_ui_done();
-        fn ch_is_main() -> bool;
-    }
-    // SAFETY: a Cocoa host running us on a worker owns the main loop.
-    if !unsafe { ch_is_main() } {
-        return work();
-    }
-    struct Done;
-    impl Drop for Done {
-        fn drop(&mut self) {
-            // SAFETY: the stop is queued even if the loop has not yet begun.
-            unsafe { ch_ui_done() }
-        }
-    }
-    std::thread::scope(|scope| {
-        let worker = scope.spawn(move || {
-            let _done = Done;
-            work()
-        });
-        // SAFETY: only the process main thread runs this private CLI loop.
-        unsafe { ch_ui_loop() }
-        worker
-            .join()
-            .unwrap_or_else(|e| std::panic::resume_unwind(e))
-    })
 }
