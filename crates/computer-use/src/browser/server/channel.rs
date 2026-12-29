@@ -94,7 +94,7 @@ pub(super) fn response(id: Value, result: Result<Value>) -> Value {
             let message = format!("{error:#}");
             let name = if message == CLOSED_OBJECT {
                 "TargetClosedError"
-            } else if message.contains("timed out") {
+            } else if message.contains("timed out") || error.is::<tokio::time::error::Elapsed>() {
                 "TimeoutError"
             } else if message == "operation aborted" {
                 "AbortError"
@@ -418,7 +418,7 @@ impl Channel {
                     let mut params=request.get("params").cloned().unwrap_or_else(||json!({}));
                     ensure!(params.is_object(),"expected channel parameters");
                     if let Some(ms)=request["metadata"]["timeout"].as_f64(){
-                        params["timeout"]=json!(if ms>0.{ms.ceil().clamp(1.,300000.) as u64}else{300000});
+                        params["timeout"]=json!(if ms>0.{ms.ceil().clamp(1.,300000.) as u64}else if method=="waitForFunction"{0}else{300000});
                     }
                     if matches!(method,"disconnectFromReusedContext"|"newContextForReuse") &&
                         self.objects.get(guid).is_some_and(|o|o.kind=="Browser"){

@@ -516,56 +516,113 @@ impl Page<'_> {
                 "awaitPromise":true,"userGesture":true,"returnByValue":!raw,"objectGroup":group}),
             )
         };
-        loop {
-            let response = self.call(method, params.clone()).await?;
-            if raw && !remote && response.get("exceptionDetails").is_none() {
-                let data = &response["result"];
-                let result = self.call(
+        if action == "handle-wait" {
+            return Box::pin(self.poll_function(p, run, world, method, params)).await;
+        }
+        let response = self.call(method, params).await?;
+        if raw && !remote && response.get("exceptionDetails").is_none() {
+            let data = &response["result"];
+            let result = self
+                .call(
                     "Runtime.callFunctionOn",
                     json!({
                         "executionContextId":world,"functionDeclaration":include_str!("return.js"),
                         "arguments":[argument(data)],"returnByValue":true,"objectGroup":group
                     }),
-                ).await;
-                if let Some(object) = data.get("objectId") {
-                    self.browser.wire.release(
-                        &self.session,
-                        "Runtime.releaseObject",
-                        json!({"objectId":object}),
-                    );
+                )
+                .await;
+            if let Some(object) = data.get("objectId") {
+                self.browser.wire.release(
+                    &self.session,
+                    "Runtime.releaseObject",
+                    json!({"objectId":object}),
+                );
+            }
+            return value(result?);
+        }
+        if !remote || response.get("exceptionDetails").is_some() {
+            return value(response);
+        }
+        let data = &response["result"];
+        if data.get("type").is_none() {
+            bail!("missing evaluation result")
+        }
+        self.remember_remote(run, world, data).await
+    }
+
+    // Keep the scheduling loop in Rust. Abandoning a pending wait drops
+    // its timer and cannot start another invocation in the renderer. A
+    // navigation can destroy the world even while a predicate is awaiting
+    // a promise that will never settle in the old document.
+    async fn poll_function(
+        &self,
+        p: &Value,
+        run: Uuid,
+        world: i64,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let wire = &self.browser.wire;
+        let destroyed = wire.wait(|s| {
+            let current = s
+                .find(&self.session)
+                .is_some_and(|t| t.worlds.values().any(|id| *id == world));
+            (!current).then_some(())
+        });
+        let polling = async {
+            let mut animation = None;
+            loop {
+                let result = wire
+                    .wait_evaluation(&self.session, method, params.clone())
+                    .await?;
+                if result.get("exceptionDetails").is_some() {
+                    return value(result);
                 }
-                return value(result?);
-            }
-            if !remote || response.get("exceptionDetails").is_some() {
-                return value(response);
-            }
-            let data = &response["result"];
-            if action == "handle-wait" {
+                let data = &result["result"];
+                ensure!(data.get("type").is_some(), "missing evaluation result");
                 let v = &data["value"];
                 let pending = data["type"] == "undefined"
                     || data["subtype"] == "null"
                     || v == false
                     || v == ""
-                    || v == 0
+                    || v.as_f64() == Some(0.)
                     || matches!(
                         data["unserializableValue"].as_str(),
                         Some("NaN" | "-0" | "0n")
                     );
-                if probe {
+                if p.get("target").is_some() {
                     return Ok(json!(!pending));
                 }
-                if pending {
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        p["polling"].as_u64().unwrap_or(16).clamp(1, 60000),
-                    ))
-                    .await;
-                    continue;
+                if !pending {
+                    return self.remember_remote(run, world, data).await;
+                }
+                if let Some(interval) = p["polling"].as_f64() {
+                    tokio::time::sleep(std::time::Duration::from_millis(interval.ceil() as u64))
+                        .await;
+                } else {
+                    // Use the browser's frame boundary, even on a high
+                    // refresh display or with a mocked page clock. Cache
+                    // only the utility world of this exact document.
+                    let id = match animation {
+                        Some(id) => id,
+                        None => {
+                            let id = self.world(false).await?;
+                            animation = Some(id);
+                            id
+                        }
+                    };
+                    let frame=wire.wait_evaluation(&self.session,"Runtime.callFunctionOn",json!({
+                        "executionContextId":id,"awaitPromise":true,"returnByValue":true,
+                        "functionDeclaration":"function(){return new Promise(requestAnimationFrame)}"
+                    })).await?;
+                    value(frame)?;
                 }
             }
-            if data.get("type").is_none() {
-                bail!("missing evaluation result")
-            }
-            return self.remember_remote(run, world, data).await;
+        };
+        tokio::select! {
+            biased;
+            result=destroyed=>{result?;bail!("Execution context was destroyed.")},
+            result=polling=>result,
         }
     }
 }

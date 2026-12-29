@@ -43,6 +43,15 @@ pub(super) fn expand_locator(p: &mut Value) -> Result<()> {
             "expected a script type"
         );
     }
+    if p["action"] == "handle-wait"
+        && let Some(interval) = p.get("polling")
+        && interval != "raf"
+    {
+        let ms = interval
+            .as_f64()
+            .context("Unknown polling option. Expected raf or a positive interval")?;
+        ensure!(ms > 0., "Cannot poll with non-positive interval");
+    }
     if p["action"] == "select" {
         if let Some(items) = p.get("optionHandles") {
             let items = items.as_array().context("expected option handles")?;
@@ -273,15 +282,18 @@ impl Browser {
         request: Value,
         trace: Option<&super::trace::Action>,
     ) -> Result<Value> {
-        if request["action"] != "handle-wait" || request.get("target").is_none() {
+        if request["action"] != "handle-wait" {
             return Box::pin(self.dispatch_once(request, trace)).await;
         }
-        // A locator predicate is a wait on a selector, not a particular
-        // node. Resolve its frame chain and execution world afresh on
-        // every attempt, with a single budget for all renderer calls.
-        timeout(duration(&request), async {
+        // A new document needs a fresh execution world. Keep one deadline
+        // across every navigation and every lookup in a locator's frame
+        // chain. Only locator waits discard the successful result.
+        let locator = request.get("target").is_some();
+        let limit = duration(&request);
+        let waiting = async {
             loop {
                 match Box::pin(self.dispatch_once(request.clone(), trace)).await {
+                    Ok(row) if !locator => return Ok(row),
                     Ok(mut row) if row["result"] == true => {
                         row["result"] = Value::Null;
                         return Ok(row);
@@ -291,6 +303,7 @@ impl Browser {
                         if matches!(
                             error.root_cause().to_string().as_str(),
                             "Cannot find context with specified id"
+                                | "Inspected target navigated or closed"
                                 | "Execution context was destroyed."
                                 | "frame has no active document"
                                 | "Document changed during lookup"
@@ -299,9 +312,18 @@ impl Browser {
                 }
                 sleep(Duration::from_millis(16)).await;
             }
-        })
-        .await
-        .context("locator.waitForFunction timed out")?
+        };
+        if limit.is_zero() {
+            waiting.await
+        } else {
+            timeout(limit, waiting).await.with_context(|| {
+                format!(
+                    "Timeout {}ms exceeded waiting for {}.waitForFunction",
+                    limit.as_millis(),
+                    if locator { "locator" } else { "frame" }
+                )
+            })?
+        }
     }
 
     async fn dispatch_once(
@@ -569,11 +591,17 @@ impl Browser {
                 // protocol calls and waits. Keeping a small cleanup margin
                 // lets the more specific locator timeout reach the caller.
                 let limit = duration(&request) + Duration::from_millis(100);
-                timeout(limit, Box::pin(page.perform(&action, &mut request, trace)))
-                    .await
-                    .with_context(|| {
+                let operation = Box::pin(page.perform(&action, &mut request, trace));
+                if matches!(action.as_str(), "handle-wait" | "wait-for-timeout") {
+                    // The retry loop owns the predicate deadline. A
+                    // requested sleep owns its timer directly, even
+                    // when longer than the ordinary action deadline.
+                    operation.await?
+                } else {
+                    timeout(limit, operation).await.with_context(|| {
                         format!("{action} timed out. Inspect the page before repeating it")
                     })??
+                }
             }
         };
         let mut response = json!({"browserId":self.id,"tab":tab});
@@ -939,9 +967,20 @@ impl Page<'_> {
                 }
             }
             "wait-for-timeout" => {
-                let ms = p["ms"].as_u64().context("expected ms")?;
-                ensure!(ms <= 300_000, "wait exceeds 300000 ms");
-                sleep(Duration::from_millis(ms)).await;
+                let ms = number(p, "ms")?;
+                ensure!(
+                    (0.0..=9_007_199_254_740_991.0).contains(&ms),
+                    "expected a non-negative delay in milliseconds"
+                );
+                // Do not narrow the delay to a signed 32-bit timer.
+                // Closing the page ends the wait without another input.
+                tokio::select! {
+                    _=sleep(Duration::from_millis(ms.ceil() as u64))=>{},
+                    result=self.browser.wire.wait(|s|s.find(&self.session).is_none().then_some(()))=>{
+                        result?;
+                        bail!("Target page, context or browser has been closed")
+                    }
+                }
             }
             "wait-for-load-state" => {
                 self.wait_ready(p["state"].as_str().unwrap_or("load"))

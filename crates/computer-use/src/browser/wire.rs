@@ -260,6 +260,19 @@ impl Wire {
         self.request(message(session, method, params), method, None)
     }
 
+    // The wait owns the deadline and observes destruction of the
+    // execution world. A pending predicate or a suspended frame can
+    // legitimately outlive the ordinary transport watchdog.
+    pub(super) async fn wait_evaluation(
+        &self,
+        session: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        self.exchange(message(session, method, params), method, None)
+            .await
+    }
+
     pub(super) async fn protocol_call(
         &self,
         session: &str,

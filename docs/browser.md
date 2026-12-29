@@ -1295,7 +1295,9 @@ await menu.waitForFunction((button, state) =>
     button.getAttribute("aria-expanded") === state, "true", {timeout: 3000})
 ```
 
-`locator.waitForFunction()` 成功时返回 `undefined`，条件抛错时立即失败。需要取回返回值的句柄时可用 `page.waitForFunction()`。传入 `{signal: controller.signal}` 后，同一脚本里的 `controller.abort(reason)` 只取消这次等待。
+`locator.waitForFunction()` 成功时返回 `undefined`，条件抛错时立即失败。`page.waitForFunction()` 和 `frame.waitForFunction()` 返回满足条件的值的句柄。默认在浏览器的动画帧上重试，也可以在第三个参数传 `{polling: 100}` 每隔 100 毫秒检查一次。页面导航后会在新文档里继续检查，之前的对象句柄会过期。
+
+`timeout: 0` 取消这项等待的时限，脚本自身的时间和停止限制仍生效。传入 `{signal: controller.signal}` 后，同一脚本里的 `controller.abort(reason)` 只取消这次等待。
 
 要逐行取表格的第二列，在 `nth(1)` 之后调用 `within()`。每个父元素都会单独计算一次子查询。组合定位器、`filter({has})` 和 `filter({hasNot})` 要在同一页的同一框架内使用。
 

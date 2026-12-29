@@ -232,7 +232,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 options._callbacks=true
                 options._debugger=true
             }
-            if(["handle-eval","handle-wait","handle-property","handle-json","pick-locator","add-script","add-style"].includes(action) || signal)options._cooperative=true
+            if(["handle-eval","handle-wait","handle-property","handle-json","pick-locator","add-script","add-style","wait-for-timeout"].includes(action) || signal)options._cooperative=true
             if(action.startsWith("handle-") || action==="add-script" || action==="add-style" || options._console)usedHandles=true
             if(usedHandles)options._handles=true
             if(handlers.size || options._dialogs || action==="cdp-send" || action==="pick-locator" || signal)options._callbacks=true
@@ -1103,7 +1103,9 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 pageErrors:async opts=>(await run("page-errors",{...opts,limit:200})).map(pageError),
                 async clearConsoleMessages(){await run("console",{onlyMessages:true,clear:true})},
                 async clearPageErrors(){await run("page-errors",{clear:true})},
-                waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:ms+1000}),
+                // The browser timer ends on page closure. Do not race
+                // it against a shorter default timeout on the channel.
+                waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:0}),
                 waitForURL:(url,opts={})=>typeof url==="function" || url instanceof RegExp || url instanceof URLPattern
                     ?waitNavigation(url,opts,true):run("wait-for-url",{...opts,url:pattern(url)}),
                 waitForLoadState:(state="load",opts)=>run("wait-for-load-state",{...opts,state}),

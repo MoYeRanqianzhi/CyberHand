@@ -2715,13 +2715,23 @@ def check_web_assertions(cli):
             await state.evaluate(el=>el.setAttribute("data-done",""))
             await concurrent
             result.push(await state.getAttribute("data-done"))
+            // A promise left in the old document must not hold the
+            // replacement hostage. A successful wait owns a live handle.
+            const pageReady=p.waitForFunction(()=>location.pathname==='/first'?window.ready:new Promise(()=>{}),null,{timeout:8000})
+            await p.waitForTimeout(45)
+            await p.goto("/first")
+            await p.evaluate(()=>window.ready={answer:42})
+            const ready=await pageReady
+            result.push(await ready.jsonValue())
+            await ready.dispose()
+            result.push(await reject(()=>p.waitForFunction(()=>true,null,{polling:-2}),/poll/i))
             return result
         }finally{
             await p.close()
             await page.bringToFront()
         }
     }""")["result"]
-    assert waits==["on","off",True,"ok","ok","new",True,True,True,["AbortError",True],1,19,""],waits
+    assert waits==["on","off",True,"ok","ok","new",True,True,True,["AbortError",True],1,19,"",{"answer":42},True],waits
     print("Live visibility filters, locator predicates, replacement frames and scoped abort passed.")
 
 
