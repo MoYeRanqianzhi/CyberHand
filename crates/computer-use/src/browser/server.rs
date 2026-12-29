@@ -2,6 +2,8 @@
 //! Launch grants new, isolated contexts. Binding an existing browser also
 //! publishes its current contexts. Neither gives a peer the process handle,
 //! host filesystem or another peer's private contexts.
+mod android;
+pub use android::AndroidServer;
 mod api;
 mod artifact;
 mod binding;

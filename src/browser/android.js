@@ -250,6 +250,18 @@ function __chAndroid(host,delay,errors,session){
     }
     return {
         setDefaultTimeout(ms){defaultTimeout=duration(ms)},
+        async launchServer(options={}){
+            const row=await send("launch-server",options)
+            let closed=false,stopping
+            const stop=()=>stopping??=(async()=>{
+                await send("server-close",{server:row.server})
+                closed=true
+                await events.emit("close")
+            })()
+            const server={wsEndpoint:()=>row.endpoint,isClosed:()=>closed,close:stop,kill:stop}
+            const events=__chEmitter(server,null,null,false,()=>defaultTimeout,delay)
+            return server
+        },
         async devices(options={}){
             const rows=await send("devices",options)
             const result=[]

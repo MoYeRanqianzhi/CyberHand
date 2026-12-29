@@ -2,6 +2,7 @@
 //! speaks ADB's local server protocol itself. No adb process, USB
 //! enumeration, device pairing or driver installation occurs here.
 mod adb;
+pub use super::server::AndroidServer;
 mod input;
 mod launch;
 mod selector;
@@ -181,6 +182,10 @@ impl AndroidDevice {
     }
     pub fn model(&self) -> &str {
         &self.model
+    }
+    /// Wait for device loss or explicit close without polling ADB.
+    pub async fn wait_closed(&self) {
+        let _ = self.closed.subscribe().wait_for(|v| *v).await;
     }
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow()

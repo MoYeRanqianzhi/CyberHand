@@ -5,8 +5,8 @@ use super::{Controller, Pool};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cyberhand_computer_use::browser::{
-    Browser,
-    android::{AndroidDevice, AndroidOptions, AndroidSocket, AndroidWebView},
+    Browser, ServerOptions,
+    android::{AndroidDevice, AndroidOptions, AndroidServer, AndroidSocket, AndroidWebView},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,6 +17,14 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct Store {
     devices: BTreeMap<Uuid, Rc<Device>>,
+    servers: BTreeMap<Uuid, Server>,
+}
+
+struct Server {
+    owner: String,
+    run: Uuid,
+    server: AndroidServer,
+    _lease: File,
 }
 
 struct Device {
@@ -40,6 +48,8 @@ impl Drop for Device {
 
 impl Store {
     pub(super) fn release(&mut self, owner: &Controller, run: Option<Uuid>) {
+        self.servers
+            .retain(|_, s| s.owner != owner.key || run.is_some_and(|r| r != s.run));
         self.devices.retain(|_, d| {
             let keep = d.owner != owner.key || run.is_some_and(|id| d.run != id);
             if !keep {
@@ -49,7 +59,7 @@ impl Store {
         });
     }
     pub(super) fn empty(&self) -> bool {
-        self.devices.is_empty()
+        self.devices.is_empty() && self.servers.is_empty()
     }
     fn device(&self, owner: &Controller, p: &Value) -> Result<(Uuid, Rc<Device>)> {
         let run = run_id(p)?;
@@ -215,24 +225,114 @@ impl Device {
     }
 }
 
+fn catalog<'a>(home: &Path, p: &'a Value) -> Result<(&'a str, Vec<AndroidOptions>, Value)> {
+    let preset = p
+        .get("preset")
+        .map(|_| string(p, "preset"))
+        .transpose()?
+        .unwrap_or("android");
+    let catalog: Value = crate::config::read_jsonc(home, "browser")?;
+    let settings = catalog["presets"][preset]
+        .get("android")
+        .context("Android requires a trusted android preset")?;
+    let grants = if settings.is_array() {
+        serde_json::from_value::<Vec<AndroidOptions>>(settings.clone())?
+    } else {
+        vec![serde_json::from_value(settings.clone())?]
+    };
+    ensure!(grants.len() <= 16, "too many Android devices in preset");
+    Ok((
+        preset,
+        grants,
+        catalog["presets"][preset]["androidServer"].clone(),
+    ))
+}
+
+fn lease(home: &Path, grant: &AndroidOptions) -> Result<File> {
+    let address = grant.address()?;
+    let key = format!(
+        "{:x}",
+        Sha256::digest(format!("{}\0{}", address, grant.serial))
+    );
+    let path = home.join("browser-devices");
+    std::fs::create_dir_all(&path)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.join(key))?;
+    lock.try_lock().context("Android device already in use")?;
+    Ok(lock)
+}
+
 impl Pool {
+    async fn launch_android_server(
+        &self,
+        home: &Path,
+        owner: &Controller,
+        p: &Value,
+    ) -> Result<Value> {
+        let run = run_id(p)?;
+        let (_, grants, settings) = catalog(home, p)?;
+        ensure!(
+            settings.is_object(),
+            "Android publication requires an androidServer preset"
+        );
+        let options: ServerOptions = serde_json::from_value(settings.clone())?;
+        for key in ["host", "port", "wsPath"] {
+            if let Some(value) = p.get(key) {
+                ensure!(
+                    value == &settings[key]
+                        || (key == "port" && value == 0 && options.port.is_none()),
+                    "Android listener must match the host preset"
+                );
+            }
+        }
+        let mut found = None;
+        for grant in grants {
+            if p.get("deviceSerialNumber")
+                .is_some_and(|v| v != &grant.serial)
+            {
+                continue;
+            }
+            let address = grant.address()?;
+            ensure!(
+                p.get("adbHost")
+                    .is_none_or(|v| v == &address.ip().to_string())
+                    && p.get("adbPort").is_none_or(|v| v == address.port()),
+                "ADB address must match the host preset"
+            );
+            let lock = lease(home, &grant)?;
+            if let Some(device) = AndroidDevice::find(grant).await? {
+                ensure!(
+                    found.is_none(),
+                    "more than one Android device available. Specify deviceSerialNumber"
+                );
+                found = Some((device, lock));
+            }
+        }
+        let (device, lock) = found.context("no matching Android device found")?;
+        let server = AndroidServer::launch(device, options).await?;
+        let key = Uuid::new_v4();
+        let row = json!({"server":key.to_string(),"endpoint":server.ws_endpoint()});
+        let mut store = self.4.borrow_mut();
+        ensure!(store.servers.len() < 16, "close an Android server first");
+        store.servers.insert(
+            key,
+            Server {
+                owner: owner.key.clone(),
+                run,
+                server,
+                _lease: lock,
+            },
+        );
+        Ok(row)
+    }
+
     async fn android_devices(&self, home: &Path, owner: &Controller, p: &Value) -> Result<Value> {
         let run = run_id(p)?;
-        let preset = p
-            .get("preset")
-            .map(|_| string(p, "preset"))
-            .transpose()?
-            .unwrap_or("android");
-        let catalog: Value = crate::config::read_jsonc(home, "browser")?;
-        let settings = catalog["presets"][preset]
-            .get("android")
-            .context("Android requires a trusted android preset")?;
-        let grants = if settings.is_array() {
-            serde_json::from_value::<Vec<AndroidOptions>>(settings.clone())?
-        } else {
-            vec![serde_json::from_value(settings.clone())?]
-        };
-        ensure!(grants.len() <= 16, "too many Android devices in preset");
+        let (preset, grants, _) = catalog(home, p)?;
         // A disconnected transport no longer owns the serial. Its
         // successor gets a fresh ID even in the same invocation.
         self.4
@@ -260,19 +360,7 @@ impl Pool {
             let (id, d) = if let Some(existing) = existing {
                 existing
             } else {
-                let key = format!(
-                    "{:x}",
-                    Sha256::digest(format!("{}\0{}", address, grant.serial))
-                );
-                let path = home.join("browser-devices");
-                std::fs::create_dir_all(&path)?;
-                let lock = File::options()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(path.join(key))?;
-                lock.try_lock().context("Android device already in use")?;
+                let lock = lease(home, &grant)?;
                 let Some(device) = AndroidDevice::find(grant).await? else {
                     continue;
                 };
@@ -314,7 +402,25 @@ impl Pool {
             self.3.as_ref().is_none_or(|d| d.origin_policy.is_none()),
             "Android cannot enforce HTTP origin filtering"
         );
-        let value = if action == "android-devices" {
+        let value = if action == "android-launch-server" {
+            self.launch_android_server(home, owner, p).await?
+        } else if action == "android-server-close" {
+            let key = uuid(p, "server")?;
+            let run = run_id(p)?;
+            let entry = {
+                let mut store = self.4.borrow_mut();
+                ensure!(
+                    store
+                        .servers
+                        .get(&key)
+                        .is_some_and(|s| s.owner == owner.key && s.run == run),
+                    "Android server closed or owned by another run"
+                );
+                store.servers.remove(&key).unwrap()
+            };
+            entry.server.close().await?;
+            Value::Null
+        } else if action == "android-devices" {
             self.android_devices(home, owner, p).await?
         } else {
             let (id, d) = self.4.borrow().device(owner, p)?;

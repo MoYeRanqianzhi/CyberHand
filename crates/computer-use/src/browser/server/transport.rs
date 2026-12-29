@@ -174,6 +174,16 @@ impl Socket {
             endpoint,
         ))
     }
+    pub(super) async fn android(&mut self) -> Result<impl Transport> {
+        loop {
+            let Incoming::Web(stream, authority, path) = self.accept().await? else {
+                unreachable!("Android uses WebSocket transport")
+            };
+            if let Ok(socket) = upgrade(stream, authority, path, "android").await {
+                return Ok(socket);
+            }
+        }
+    }
     async fn accept(&mut self) -> Result<Incoming> {
         match self {
             Self::Web {
@@ -238,6 +248,41 @@ impl Socket {
     }
 }
 
+async fn upgrade(
+    stream: TcpStream,
+    authority: String,
+    path: String,
+    engine: &'static str,
+) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>> {
+    // A loopback address alone does not exclude a web page
+    // connecting via WebSocket. Require the exact authority,
+    // endpoint and engine, and reject browser-originated handshakes.
+    #[allow(clippy::result_large_err)]
+    let accept = move |req: &Request, res: Response| {
+        let headers = req.headers();
+        if req.uri().path_and_query().map(|s| s.as_str()) != Some(&path)
+            || headers.get("host").and_then(|v| v.to_str().ok()) != Some(&authority)
+            || headers.contains_key("origin")
+            || headers
+                .get("x-playwright-browser")
+                .is_some_and(|v| v != engine)
+        {
+            let mut denied = ErrorResponse::new(None);
+            *denied.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+            return Err(denied);
+        }
+        Ok(res)
+    };
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME));
+    Ok(timeout(
+        HANDSHAKE,
+        accept_hdr_async_with_config(stream, accept, Some(config)),
+    )
+    .await??)
+}
+
 impl Incoming {
     async fn run(
         self,
@@ -249,39 +294,15 @@ impl Incoming {
         match self {
             Self::Local(stream) => {
                 let _visit = activity.enter();
-                Channel::serve(browser, Pipe::new(stream), shutdown, visible).await
+                Channel::serve(browser, Pipe::new(stream), shutdown, visible, None).await
             }
             Self::Web(stream, authority, path) => {
-                // A loopback address alone does not exclude a web page
-                // connecting via WebSocket. Require the exact authority,
-                // endpoint and engine, and reject browser-originated handshakes.
-                let engine = browser.engine().family();
-                #[allow(clippy::result_large_err)]
-                let accept = move |req: &Request, res: Response| {
-                    let headers = req.headers();
-                    if req.uri().path_and_query().map(|s| s.as_str()) != Some(&path)
-                        || headers.get("host").and_then(|v| v.to_str().ok()) != Some(&authority)
-                        || headers.contains_key("origin")
-                        || headers
-                            .get("x-playwright-browser")
-                            .is_some_and(|v| v != engine)
-                    {
-                        let mut denied = ErrorResponse::new(None);
-                        *denied.status_mut() =
-                            tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
-                        return Err(denied);
-                    }
-                    Ok(res)
-                };
-                let config = WebSocketConfig::default()
-                    .max_message_size(Some(MAX_FRAME))
-                    .max_frame_size(Some(MAX_FRAME));
                 let socket = tokio::select! {
                     _=shutdown.changed()=>return Ok(()),
-                    s=timeout(HANDSHAKE,accept_hdr_async_with_config(stream,accept,Some(config)))=>s??,
+                    result=upgrade(stream,authority,path,browser.engine().family())=>result?,
                 };
                 let _visit = activity.enter();
-                Channel::serve(browser, socket, shutdown, visible).await
+                Channel::serve(browser, socket, shutdown, visible, None).await
             }
         }
     }

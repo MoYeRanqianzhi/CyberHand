@@ -5357,7 +5357,7 @@ def check_android(cli, root):
         preset={"serial":"fixture","port":adb.server_address[1],"shell":["fixture"],"open":["shell:echo"],
                 "browser":{"proxy":{"server":"127.0.0.1:9999"}},"webViews":["example.app"],"ui":["example.app"],"screenshot":True,"push":["/data/local/tmp/test"],
                 "installApks":{hashlib.sha256(package).hexdigest():["-t"]}}
-        (root/"home"/"browser.jsonc").write_text(json.dumps({"presets":{"android":{"android":preset}}}),encoding="utf8")
+        (root/"home"/"browser.jsonc").write_text(json.dumps({"presets":{"android":{"android":preset,"androidServer":{}}}}),encoding="utf8")
         try:
             data=cli("--browser-root=mobile",r"""
                 const [d]=await _android.devices()
@@ -5418,6 +5418,68 @@ def check_android(cli, root):
             assert actions[-1]==0 and actions.count(0)==actions.count(1)+1,actions
             assert 261 in actions and 262 in actions and actions.index(261)<actions.index(262),actions
             assert "exec:other" not in seen and "shell:other" not in seen
+            if os.environ.get("CH_TEST_PLAYWRIGHT_CORE"):
+                # Use the official client solely as an interoperability
+                # peer. A local test service passes it the ephemeral URL.
+                peer=r"""
+                    const { _android }=require(process.env.CH_TEST_PLAYWRIGHT_CORE)
+                    ;(async()=>{
+                        const device=await _android.connect(process.argv[1],{timeout:5000})
+                        try{
+                            const v=await device.webView({pkg:"example.app"},{timeout:1500})
+                            const page=await v.page()
+                            await page.setContent('<button onclick="this.textContent=42">Go</button>')
+                            await page.getByRole("button").click()
+                            const value=await page.locator("button").textContent()
+                            await page.context().close()
+                            const context=await device.launchBrowser({colorScheme:"dark"})
+                            const dark=await context.pages()[0].evaluate(()=>matchMedia("(prefers-color-scheme:dark)").matches)
+                            await context.close()
+                            await device.fill({res:"name"},"Peer",{timeout:3000})
+                            const info=await device.info({text:/Peer/})
+                            const socket=await device.open("shell:echo")
+                            const reply=new Promise(resolve=>socket.once("data",b=>resolve(b.toString())))
+                            await socket.write(Buffer.from("stream\n"))
+                            const echoed=await reply
+                            await socket.close()
+                            const output=(await device.shell("fixture")).toString()
+                            let denied=false
+                            try{await device.shell("other")}catch{denied=true}
+                            console.log(JSON.stringify([device.model(),device.serial(),value,dark,info.text,echoed,output,denied]))
+                        }finally{await device.close()}
+                    })().catch(e=>{console.error(e);process.exitCode=1})
+                """
+                results=[]
+                class Guest(BaseHTTPRequestHandler):
+                    def log_message(self,*args):
+                        pass
+                    def do_POST(self):
+                        url=self.rfile.read(int(self.headers["Content-Length"])).decode()
+                        try:
+                            result=subprocess.run(["node","-e",peer,url],capture_output=True,text=True,timeout=20)
+                            results.append((result.returncode,result.stdout,result.stderr))
+                        except Exception as e:
+                            results.append((1,"",str(e)))
+                        self.send_response(200)
+                        self.end_headers()
+                with ThreadingHTTPServer(("127.0.0.1",0),Guest) as guest:
+                    threading.Thread(target=guest.serve_forever,daemon=True).start()
+                    try:
+                        closed=cli(r"""
+                            const server=await _android.launchServer({deviceSerialNumber:"fixture"})
+                            try{
+                                const api=await request.newContext()
+                                await api.post(args.origin,{data:server.wsEndpoint()})
+                                await api.dispose()
+                            }finally{await server.close()}
+                            return server.isClosed()
+                        ""","--args="+json.dumps({"origin":"http://127.0.0.1:"+str(guest.server_port)}),entry="run")["result"]
+                        assert closed and results and results[0][0]==0,results
+                        assert json.loads(results[0][1])==["Mobile test","fixture","42",True,"Peer","stream\n","fixture\n",True],results
+                        assert not failed,failed
+                        print("Official Android client against CyberHand passed.")
+                    finally:
+                        guest.shutdown()
             print("Android grants, device lease, binary transfers, browser launch and WebView page passed.")
         finally:
             adb.shutdown()

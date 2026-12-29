@@ -495,6 +495,12 @@ java -cp "$ANDROID_HOME/build-tools/36.0.0/lib/d8.jar" com.android.tools.r8.D8 \
 cmp "$out/classes.dex" display.dex
 ```
 
+#### 向 Playwright 客户端提供设备
+
+需要让另一个客户端连接时，在预设中与 `android` 并列写入 `"androidServer": {}`。用 `const server = await _android.launchServer({deviceSerialNumber: "emulator-5554"})` 启动，`server.wsEndpoint()` 返回临时回环地址。Rust 应用可以使用 `AndroidServer::launch(device, options)`。同时只接待一个客户端，断开后可重新连接。调用 `await server.close()` 或结束所属运行会撤销服务。只需传入 `preset` 即可更换已授权的配置。
+
+地址持有者可以使用预设授予的全部设备操作。不要将地址传入网页或共享日志。默认随机分配端口和路径。需要固定值时由宿主在 `androidServer` 中写入 `host`、`port` 和 `wsPath`，只支持回环地址。启动服务与直接使用设备互斥。
+
 ### 连接 Playwright 服务器
 
 宿主在 `browser.jsonc` 的 `presets` 下配置命名预设，例如给 `lab` 设置 `browserName`、`wsEndpoint` 和 `contextOptions`。需要握手请求头时在同一预设使用 `wsHeaders`。每个新建的上下文独立应用这些默认设置。可以直接用 `tab-new URL --isolated-context=review` 创建首个页面，之后在同一连接中再次指定这个名称会复用该上下文。借用已打开的上下文会保留其原有设置和页面。

@@ -61,10 +61,49 @@ pub(super) struct Channel {
     pub(super) cursor: u64,
     outgoing: Vec<Value>,
     closing: bool,
+    device_child: bool,
 }
 
 pub(super) fn reference(guid: &str) -> Value {
     json!({"guid":guid})
+}
+
+pub(super) fn response(id: Value, result: Result<Value>) -> Value {
+    match result {
+        // A void write/close has no result field. The official
+        // WritableStream forwards a truthy value as a stream error.
+        Ok(Value::Null) => json!({"id":id}),
+        Ok(value) => json!({"id":id,"result":value}),
+        Err(error) => {
+            let message = format!("{error:#}");
+            let name = if message == CLOSED_OBJECT {
+                "TargetClosedError"
+            } else if message.contains("timed out") {
+                "TimeoutError"
+            } else if message == "operation aborted" {
+                "AbortError"
+            } else {
+                "Error"
+            };
+            json!({"id":id,"error":{"error":{"name":name,"message":message}}})
+        }
+    }
+}
+
+// Both pre-launched endpoints expose the same SDK roots. The selected
+// browser or device is published separately by its connection owner.
+pub(super) fn types(mut create: impl FnMut(&'static str, Value) -> String) -> Value {
+    let mut init = json!({});
+    for name in ["chromium", "firefox", "webkit"] {
+        init[name] = reference(&create(
+            "BrowserType",
+            json!({"name":name,"executablePath":""}),
+        ));
+    }
+    for (key, kind) in [("android", "Android"), ("electron", "Electron")] {
+        init[key] = reference(&create(kind, json!({})));
+    }
+    init
 }
 
 struct Done {
@@ -89,6 +128,7 @@ impl Channel {
         mut stream: impl Transport,
         mut shutdown: watch::Receiver<()>,
         visible: super::Published,
+        device: Option<super::android::ContextOwner>,
     ) -> Result<()> {
         let cursor = browser.event_cursor();
         let mut peer = Self {
@@ -113,8 +153,22 @@ impl Channel {
             cursor,
             outgoing: Vec::new(),
             closing: false,
+            device_child: device.is_some(),
         };
         peer.browser.wire.state(|s| s.sessions.connect(peer.run));
+        if let Some(owner) = device {
+            // An Android context is owned directly by the remote
+            // device. Publish only its pages, never a Browser object
+            // through which the peer could create other contexts.
+            let context = peer.publish_context(&owner.guid, "", owner.options);
+            for tab in peer.browser.tabs() {
+                peer.publish_page(&tab)?;
+            }
+            for worker in peer.browser.service_workers(Some(""))? {
+                peer.publish_service_worker(&worker.id, &worker.context, &worker.url);
+            }
+            peer.reply(owner.id, Ok(json!({"context":reference(&context)})));
+        }
         let result = tokio::select! {
             _=shutdown.changed()=>Ok(()),
             result=Box::pin(peer.interact(&mut stream,visible))=>result,
@@ -334,25 +388,7 @@ impl Channel {
             self.outgoing.push(failure.reply(id));
             return;
         }
-        self.outgoing.push(match result {
-            // A void write/close has no result field. The official
-            // WritableStream forwards a truthy value as a stream error.
-            Ok(Value::Null) => json!({"id":id}),
-            Ok(value) => json!({"id":id,"result":value}),
-            Err(error) => {
-                let message = format!("{error:#}");
-                let name = if message == CLOSED_OBJECT {
-                    "TargetClosedError"
-                } else if message.contains("timed out") {
-                    "TimeoutError"
-                } else if message == "operation aborted" {
-                    "AbortError"
-                } else {
-                    "Error"
-                };
-                json!({"id":id,"error":{"error":{"name":name,"message":message}}})
-            }
-        });
+        self.outgoing.push(response(id, result));
     }
     pub fn emit(&mut self, guid: &str, method: &str, params: Value) {
         self.outgoing
@@ -485,20 +521,7 @@ impl Channel {
     fn initialize(&mut self) -> Result<Value> {
         ensure!(self.objects.is_empty(), "connection is already initialized");
         let root = Scope::default();
-        let mut init = json!({});
-        for name in ["chromium", "firefox", "webkit"] {
-            let guid = self.create(
-                "",
-                "BrowserType",
-                &root,
-                json!({"name":name,"executablePath":""}),
-                Value::Null,
-            );
-            init[name] = reference(&guid)
-        }
-        for (key, kind) in [("android", "Android"), ("electron", "Electron")] {
-            init[key] = reference(&self.create("", kind, &root, json!({}), Value::Null))
-        }
+        let mut init = types(|kind, options| self.create("", kind, &root, options, Value::Null));
         let family = self.browser.engine().family();
         let version = self
             .browser
@@ -561,7 +584,9 @@ impl Channel {
         for child in [trace, debug, api] {
             self.adopt(&guid, &child)
         }
-        self.emit(parent, "context", json!({"context":reference(&guid)}));
+        if !self.device_child {
+            self.emit(parent, "context", json!({"context":reference(&guid)}));
+        }
         guid
     }
     pub(super) fn publish_page(&mut self, tab: &Tab) -> Result<String> {
@@ -847,6 +872,13 @@ impl Channel {
                     .context("new tab closed")?;
                 let page = self.publish_page(&tab)?;
                 json!({"page":reference(&page)})
+            }
+            ("BrowserContext", "close") if self.device_child => {
+                self.close_targets("");
+                self.emit(guid, "close", json!({}));
+                self.dispose(guid);
+                self.closing = true;
+                json!({})
             }
             ("BrowserContext", "close") => {
                 ensure!(
