@@ -1206,6 +1206,12 @@ await page.unroute(order)
 
 也可以先调用 `page.waitForEvent("dialog")`，在收到确认框后决定。拒绝时文档和已有句柄仍可用。接受后可通过 `page.waitForEvent("close")` 确认页面已关闭。`browser.newPage()` 创建的单页上下文在关闭时会直接释放整个上下文。
 
+### 下拉框和多选框
+
+`await field.selectOption("北京")` 按值或标签匹配。用 `{value: "bj"}`、`{label: "北京"}` 或 `{index: 1}` 指定匹配方式，索引从 0 开始。选项有相同的值时，可以用 `await field.selectOption(await field.locator("option").nth(1).elementHandle())` 选中第二项。已释放的句柄无法使用。
+
+多选框接受数组，例如 `await field.selectOption(["北京", "上海"])`。返回值按页面顺序排列。同一项只选一次。单选框采用页面里第一个符合条件的选项。目标尚未出现或未启用时，操作会等待。传 `null` 或空数组可清空选择。
+
 ### 上传与拖放
 
 用 `dragTo` 拖动页面中的元素。起点和终点分别以元素内边距区域的左上角为原点。省略位置时使用可见部分的中心。跨框架拖动时，两个定位器从同一页面或同一个 `Frame` 出发，用 `frameLocator` 进入各自的子框架。

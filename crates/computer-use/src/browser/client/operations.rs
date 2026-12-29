@@ -498,6 +498,25 @@ impl PlaywrightBrowser {
                 }
                 "dragAndDrop"
             }
+            "select" if p["optionHandles"].is_array() => {
+                let owner = run_id(p)?;
+                // Resolve local IDs through this run's handle table. A
+                // channel GUID must never come directly from script data.
+                args["elements"] = self.rpc.state(|s| -> Result<Value> {
+                    let mut elements = Vec::new();
+                    for item in p["optionHandles"].as_array().unwrap() {
+                        let guid = s.handle(
+                            item.as_str().context("expected option handle")?,
+                            owner,
+                            page,
+                        )?;
+                        s.object(&guid, "ElementHandle")?;
+                        elements.push(json!({"guid":guid}));
+                    }
+                    Ok(Value::Array(elements))
+                })?;
+                "selectOption"
+            }
             "select" => {
                 let values = &p["values"];
                 let items = values
@@ -511,7 +530,7 @@ impl PlaywrightBrowser {
                             if v.is_string() {
                                 json!({"valueOrLabel":v})
                             } else {
-                                fields(v, "value label index")
+                                fields(v, "valueOrLabel value label index")
                             }
                         })
                         .collect(),

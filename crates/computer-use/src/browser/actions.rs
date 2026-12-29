@@ -33,6 +33,20 @@ pub(super) fn number(p: &Value, name: &str) -> Result<f64> {
 // the normal frame path, before either transport queries the final DOM.
 // A structured target is already resolved into steps by the interpreter.
 pub(super) fn expand_locator(p: &mut Value) -> Result<()> {
+    if p["action"] == "select" {
+        if let Some(items) = p.get("optionHandles") {
+            let items = items.as_array().context("expected option handles")?;
+            ensure!(
+                p.get("values").is_none()
+                    && !items.is_empty()
+                    && items.len() <= 2048
+                    && items.iter().all(Value::is_string),
+                "expected up to 2048 option handles without values"
+            );
+        } else {
+            validate_options(p.get("values").context("missing selection values")?)?;
+        }
+    }
     // Expand the destination before the source. A frame path pasted
     // into one argument must never change the base of the other.
     if p["action"] == "drag" && p["to"].is_string() {
@@ -82,6 +96,42 @@ pub(super) fn target(p: &Value) -> Result<Locator> {
             .context("expected target selector or snapshot ref")?,
     )
 }
+
+// Validate descriptors before dispatch. Silently discarding an invalid
+// field could turn a misspelled choice into a match for the first option.
+fn validate_options(values: &Value) -> Result<()> {
+    let items = values
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(values));
+    for (index, item) in items.iter().enumerate() {
+        if item.is_string() {
+            continue;
+        }
+        let fields = item
+            .as_object()
+            .with_context(|| format!("options[{index}]: expected a string or option descriptor"))?;
+        ensure!(
+            !fields.is_empty(),
+            "options[{index}]: expected value, label or index"
+        );
+        for (name, value) in fields {
+            match name.as_str() {
+                "value" | "valueOrLabel" | "label" => ensure!(
+                    value.is_string(),
+                    "options[{index}].{name}: expected string"
+                ),
+                "index" => ensure!(
+                    value.is_u64(),
+                    "options[{index}].index: expected non-negative integer"
+                ),
+                _ => bail!("unknown selection field options[{index}].{name}"),
+            }
+        }
+    }
+    Ok(())
+}
+
 // Both transports execute a form as one input sequence. Validate the
 // complete set of instructions before touching the first control. Build
 // a fresh action for each field so nested data cannot change the page,
@@ -112,6 +162,7 @@ pub(super) fn form_actions(p: &Value) -> Result<Vec<(&'static str, Value)>> {
                 _ => bail!("expected a boolean for form field {index}"),
             },
             "combobox" | "select" => {
+                validate_options(value)?;
                 params["values"] = value.clone();
                 "select"
             }

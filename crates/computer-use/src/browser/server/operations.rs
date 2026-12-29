@@ -244,12 +244,11 @@ fn locator_action(method: &str, p: &Value, out: &mut Value, first: bool) -> Resu
         "selectText" => "select-text",
         "scrollIntoViewIfNeeded" => "scroll",
         "selectOption" => {
-            ensure!(p.get("elements").is_none(), "expected option values");
-            let mut values = vec![];
-            for option in p["options"].as_array().into_iter().flatten() {
-                values.push(option.get("valueOrLabel").unwrap_or(option).clone())
-            }
-            out["values"] = json!(values);
+            ensure!(
+                p.get("options").is_none_or(Value::is_array),
+                "expected option descriptors"
+            );
+            out["values"] = p.get("options").cloned().unwrap_or_else(|| json!([]));
             "select"
         }
         "dragAndDrop" => {
@@ -577,6 +576,36 @@ pub(super) fn prepare(
             out["arg"] = json!(["value", spec]);
             out["remote"] = json!(true);
             "handle-eval"
+        }
+        ("Frame" | "ElementHandle", "selectOption") if p.get("elements").is_some() => {
+            // The peer can only use live elements from this tab. The
+            // final frame is known after resolving the select locator.
+            ensure!(
+                p.get("options").is_none(),
+                "cannot mix option handles and descriptors"
+            );
+            let mut handles = Vec::new();
+            for item in p["elements"]
+                .as_array()
+                .context("expected option elements")?
+            {
+                let element = peer
+                    .objects
+                    .get(text(item, "guid")?)
+                    .context("unknown option handle")?;
+                ensure!(
+                    element.kind == "ElementHandle" && element.scope.tab == scope.tab,
+                    "option belongs to another page"
+                );
+                handles.push(text(&element.data, "id")?);
+            }
+            if handles.is_empty() {
+                out["values"] = json!([]);
+            } else {
+                out["optionHandles"] = json!(handles);
+            }
+            copy(p, &mut out, "force");
+            "select"
         }
         ("Frame" | "ElementHandle", "setInputFiles" | "drop") => {
             peer.upload_args(object, method, p, &mut out)?;

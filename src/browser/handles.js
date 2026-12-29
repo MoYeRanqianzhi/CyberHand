@@ -85,7 +85,7 @@ function __chHandles() {
             }
             const target=[{by:"handle",value:row.id}]
             const obj=row.element?loc(target):{}
-            const ref={id:row.id,disposed:false}
+            const ref={id:row.id,element:row.element,disposed:false}
             handles.set(obj,ref)
             function alive(){if(ref.disposed)throw new Error("Handle disposed")}
             Object.assign(obj,{
@@ -198,6 +198,18 @@ function __chHandles() {
     // Reuse the same handle identity map as evaluateHandle, including
     // the frame or worker that owns the original console argument.
     attach.console=(owner,rows)=>rows.map(binders.get(owner))
+    // Matching by element identity is essential for duplicate values.
+    // Only handles registered in this interpreter can nominate a node.
+    attach.selection=values=>{
+        const items=values==null?[]:Array.isArray(values)?values:[values]
+        if(!items.some(item=>handles.has(item)))return {values:items}
+        return {optionHandles:items.map(item=>{
+            const entry=handles.get(item)
+            if(!entry?.element)throw new TypeError("Expected a list of option element handles")
+            if(entry.disposed)throw new Error("Handle disposed")
+            return entry.id
+        })}
+    }
     attach.pack=pack
     attach.decode=decode
     return attach

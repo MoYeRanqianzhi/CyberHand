@@ -396,6 +396,17 @@ impl<'b> Page<'b> {
                 references.push(step);
             }
         }
+        // Append option handles after the locator references. Resolve
+        // each through the same run, document and isolated world, so
+        // distinct options with the same value keep their identity.
+        let mut option_nodes = Vec::new();
+        if operation == "select"
+            && let Some(handles) = options["optionHandles"].as_array()
+        {
+            option_nodes.extend(handles.iter().map(|id| json!({"by":"handle","value":id})));
+            args[2]["value"]["optionHandles"] = json!(option_nodes.len());
+            references.extend(option_nodes.iter_mut());
+        }
         // The complete composite must run atomically in a single world.
         // Only an explicit page-world factory moves it out of isolation.
         let world = self.world(main).await?;

@@ -672,7 +672,22 @@ def check_scoped_locators(cli, tab):
     assert result==[["Almond","Berry"],["BBerry"],["Berry"],[["blue","3px","none"]]*2,
                     [["green","","none"]],[],[],2,"inside"],result
     cli("tab-select",tab)
-    print("Per-parent queries, handle filters, scoped test IDs, highlights and frame checks passed.")
+    # Duplicate values require the real option node. The returned
+    # multi-select values follow DOM order and contain no duplicates.
+    choices=cli("run-code",r"""async page=>{
+        const p=await page.context().newPage()
+        try{
+            await p.setContent('<select><option value=x>first</option><option value=x>second</option><option value=y label="Last   choice">third</option></select>')
+            const field=p.locator("select")
+            const second=await p.$("option:nth-child(2)")
+            await field.selectOption(second)
+            const index=await field.evaluate(el=>el.selectedIndex)
+            await field.evaluate(el=>el.multiple=true)
+            return [index,await field.selectOption(["Last choice","x","x"]),await field.selectOption(null)]
+        }finally{await p.close();await page.bringToFront()}
+    }""")["result"]
+    assert choices==[1,["x","y"],[]],choices
+    print("Per-parent queries, handle filters, selection, test IDs, highlights and frame checks passed.")
 
 
 def check_page_storage(cli, tab):

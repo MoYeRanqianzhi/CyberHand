@@ -990,7 +990,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     type:(text,opts)=>op("type",{...opts,text}),
                     getAttribute:(name,opts)=>op("attribute",{...opts,name}),
                     setChecked:(checked,opts)=>op(checked?"check":"uncheck",opts),
-                    selectOption:(values,opts)=>op("select",{...opts,values:values??[]}),
+                    selectOption:(values,opts)=>op("select",{...opts,...attachHandles.selection(values)}),
                     async setInputFiles(files,opts){await op("upload",{...opts,...fileArgs(files)})},
                     async drop({files=[],data},opts){await op("drop",{...opts,data,...fileArgs(files)})},
                     dragTo(to,opts){

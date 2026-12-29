@@ -1043,14 +1043,34 @@ function (steps, operation, options, ...refs) {
   if (operation==="select") {
     const field=el.control||el
     if (field.localName!=="select") throw new Error("Expected a select element")
-    const wanted=Array.isArray(options.values)?options.values:[options.values]
-    const selected=wanted.map(v=>Array.from(field.options).find(o=>typeof v==="string"?
-      o.value===v||o.label===v: v && ["index","value","label"].every(k=>v[k]===undefined||o[k]===v[k])))
-    if (selected.some(o=>!o)) return {retry:"Waiting for requested options"}
-    if (!field.multiple && selected.length>1) throw new Error("Select only one option")
+    // Walk in DOM order. A single-select takes the first matching
+    // option, even if a later choice came first in the input. For a
+    // multi-select, one node can satisfy several equivalent requests.
+    const nodes=options.optionHandles
+    const wanted=nodes?refs.slice(-nodes):Array.isArray(options.values)?options.values:[options.values]
+    const pending=new Set(wanted),selected=[]
+    for(const option of field.options){
+      if(!pending.size)break
+      const before=pending.size
+      const label=tidy(option.label)
+      const either=value=>value===option.value||tidy(value)===label
+      for(const entry of pending){
+        const match=nodes?entry===option:typeof entry==="string"?either(entry):
+          (entry.valueOrLabel===undefined||either(entry.valueOrLabel)) &&
+          (entry.value===undefined||entry.value===option.value) &&
+          (entry.label===undefined||tidy(entry.label)===label) &&
+          (entry.index===undefined||entry.index===option.index)
+        if(match)pending.delete(entry)
+      }
+      if(pending.size===before)continue
+      if(disabled(option))return {retry:"Waiting for option to be enabled"}
+      selected.push(option)
+      if(!field.multiple)break
+    }
+    if(pending.size && (field.multiple||!selected.length))return {retry:"Waiting for requested options"}
     field.selectedIndex=-1
-    for (const option of selected) option.selected=true
-    field.dispatchEvent(new Event("input",{bubbles:true}))
+    for(const option of selected)option.selected=true
+    field.dispatchEvent(new Event("input",{bubbles:true,composed:true}))
     field.dispatchEvent(new Event("change",{bubbles:true}))
     return selected.map(o=>o.value)
   }
