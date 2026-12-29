@@ -842,7 +842,7 @@ ch browser --controller review -s "$session" resume
 
 `attach` 返回测试浏览器的当前信息。后续命令直接使用同一短期名称，可用 `--tab` 指定暂停的标签，用 `--pause-id` 和 `--browser-id` 核对目标。调试通道随用例结束撤销，无法用它发布、关闭或替换工作进程的浏览器。中途关闭暂停的标签会使该次操作报告错误。
 
-报告器可在配置中使用 `reporter: [["html", {outputFolder: "site", title: "Checkout"}], ["json", {outputFile: "data/run.json"}], ["junit", {outputFile: "data/run.xml", includeProjectInTestName: true}]]`。输出路径相对于配置根目录，目标文件须为新文件。JSON 同时提供 `tests`、按项目和用例组织的 `suites` 以及 `stats`。JUnit 输出包含附件路径。选择 `github` 时向标准错误写入带文件和行号的工作流批注。
+报告器可在配置中使用 `reporter: [["html", {outputFolder: "site", title: "Checkout"}], ["json", {outputFile: "data/run.json"}], ["junit", {outputFile: "data/run.xml", includeProjectInTestName: true}]]`。输出路径相对于配置根目录，目标文件须为新文件。JSON 同时提供 `tests`、按项目和用例组织的 `suites` 以及 `stats`。`suites` 中的失败尝试有源码映射时会给出 `errorLocation`，分片运行的 `shardIndex` 从 1 开始，合并 blob 报告时保留。JUnit 输出包含附件路径。选择 `github` 时向标准错误写入带文件和行号的工作流批注。
 
 运行 `ch show-report` 打开当前工作区和控制者最近生成的 HTML 报告。也可以提供 HTML 文件、目录或根目录包含 `index.html` 的 ZIP。默认使用独立的临时浏览器和回环端口 9323。可用 `--browser firefox`、`--executable PATH`、`--host localhost` 和 `--port 0` 选择浏览器及本地端口。指定 `--no-open` 时仅打印含私有地址的 JSON，关闭服务用 Ctrl+C。HTML 报告可包含脚本，只打开可信来源的报告。
 

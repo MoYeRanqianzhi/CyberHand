@@ -224,9 +224,9 @@ impl Log {
         let mut result = json!({"id":id,"duration":row["duration"],"status":row["status"],
             "errors":row["errors"].as_array().cloned().unwrap_or_default(),
             "annotations":row["annotations"].as_array().cloned().unwrap_or_default()});
-        // Consumers unaware of CyberHand's file comparisons ignore the
-        // extra results. They contain no paths to archive members to read.
-        for field in ["snapshots", "snapshotReview"] {
+        // A re-export can contain attempts from several input shards.
+        // Keep their indices alongside the extra comparison results.
+        for field in ["snapshots", "snapshotReview", "shardIndex"] {
             if let Some(value) = row.get(field) {
                 result[field] = value.clone();
             }

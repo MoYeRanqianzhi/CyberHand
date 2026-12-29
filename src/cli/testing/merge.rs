@@ -73,6 +73,9 @@ struct Shard {
     // emitting worker and need not be unique across different tests.
     running: BTreeMap<(String, String), Attempt>,
     version: u64,
+    // Keep the originating shard on each attempt. The merged report
+    // itself can span several shards and has no single current index.
+    shard: Option<u64>,
     ended: bool,
 }
 
@@ -230,6 +233,7 @@ impl Shard {
             "onBlobReportMetadata" => {
                 ensure!(self.version == 0, "duplicate blob header");
                 self.version = p["version"].as_u64().context("missing blob version")?;
+                self.shard = p["shard"]["current"].as_u64().filter(|n| *n > 0);
                 ensure!(
                     (1..=2).contains(&self.version),
                     "unsupported blob report version {}",
@@ -238,6 +242,9 @@ impl Shard {
             }
             "onConfigure" => {
                 let config = &p["config"];
+                self.shard = self
+                    .shard
+                    .or_else(|| config["shard"]["current"].as_u64().filter(|n| *n > 0));
                 merged.workers = merged
                     .workers
                     .saturating_add(config["workers"].as_u64().unwrap_or(1) as usize);
@@ -303,10 +310,15 @@ impl Shard {
                 if test["retries"].is_number() {
                     row["retries"] = test["retries"].clone();
                 }
-                row["results"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(attempt.end(test, result)?);
+                let mut completed = attempt.end(test, result)?;
+                if let Some(index) = result["shardIndex"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .or(self.shard)
+                {
+                    completed["shardIndex"] = json!(index);
+                }
+                row["results"].as_array_mut().unwrap().push(completed);
             }
             "onStdIO" if !p["testId"].is_string() || !p["resultId"].is_string() => (),
             "onAttach" | "onStepBegin" | "onStepEnd" | "onStdIO" => {

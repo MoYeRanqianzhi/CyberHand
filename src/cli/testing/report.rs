@@ -584,6 +584,14 @@ fn json_report(options: &Options, out: &Value) -> Result<Vec<u8>> {
                     row.get("startTime").unwrap_or(&out["startTime"])
                 )?);
                 row["error"] = row["errors"][0].clone();
+                // Use the mapped error site, which can be in a fixture or
+                // imported file rather than at the test declaration.
+                if row["error"]["location"].is_object() {
+                    row["errorLocation"] = row["error"]["location"].clone();
+                }
+                if let Some((current, _)) = options.shard {
+                    row["shardIndex"] = json!(current);
+                }
                 for name in ["stdout", "stderr", "errors", "attachments", "steps"] {
                     if !row[name].is_array() {
                         row[name] = json!([])
