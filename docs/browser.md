@@ -173,6 +173,15 @@ ch browser -s docs close
 
 直接 CLI 还可以使用 `ch browser --config ./browser.json open` 或 `ch browser open --config=browser.ini`。没有指定配置文件时会查找当前目录的 `.playwright/cli.config.json`，用户主目录下的同名文件提供缺省值。自动发现只读取显示、设备、语言、时区、定位、操作和导航时限、空闲时限、控制台级别与快照边界等设置。程序路径、配置目录、代理、初始化代码和登录状态等需要显式配置。选择 `--preset` 后不合并自动发现的文件。
 
+直接 CLI 的 `open`、`attach` 和 `connect` 可重复指定 `--init-script=FILE` 和 `--init-page=FILE`。显式配置和命名预设分别用 `browser.initScript` 和 `browser.initPage` 字符串数组，命令行同名选项替换该数组。命令行路径相对于当前目录，文件内的路径相对于配置文件。只加载可信代码。
+
+```sh
+ch browser -s docs open https://example.org --init-script=seed.js --init-page=setup.ts
+ch browser -s docs tab-new https://example.org/help
+```
+
+`seed.js` 在新文档的网页脚本前执行，不会重跑已加载的文档。`setup.ts` 的默认导出函数接收 `{ page }`，在每个标签首次使用时运行一次。新开标签时先在空白页执行它，再访问指定地址。同一标签内的后续 CLI 命令可以复用函数注册的回调和闭包。初始化模块不能借用 CLI 的文件权限。模块写法和限制见下文 MCP 的 `--init-page` 说明。
+
 打开会话时可用 `--timeout-action`、`--timeout-navigation`、`--idle-timeout`、`--test-id-attribute`、`--snapshot-boxes` 和 `--console-level`。对应的 `PLAYWRIGHT_MCP_` 环境变量后缀为 `TIMEOUT_ACTION`、`TIMEOUT_NAVIGATION`、`IDLE_TIMEOUT`、`TEST_ID_ATTRIBUTE`、`SNAPSHOT_BOXES` 和 `CONSOLE_LEVEL`。命令行优先于环境变量，环境变量优先于文件。文件使用 `timeouts.action`、`timeouts.navigation`、`timeouts.idle`、`testIdAttribute`、`snapshot.boxes` 和 `console.level`。未设导航时限时沿用操作时限，单次命令的 `--timeout` 优先，单位为毫秒。
 
 - 默认每次启动都使用临时数据目录。同一份预设可以同时启动多个独立浏览器。`idleTimeout` 为毫秒，`0` 关闭空闲回收。直接 CLI 启动的无头浏览器默认空闲 60 分钟后回收，有界面和外部连接默认不回收。通过脚本、Harness 或 MCP 打开的会话默认 30 分钟。

@@ -52,13 +52,17 @@ impl Remote {
                 );
             }
         }
+        // Register on the context before the first document on an
+        // empty server. Native extension targets need a live tab first.
+        let playwright = matches!(browser, super::Session::Playwright(_));
+        if playwright {
+            profile.install_scripts(browser, None).await?;
+        }
         if browser.selected().is_empty() {
             browser.execute(json!({"action":"tab-new"})).await?;
         }
-        for code in profile.scripts.iter() {
-            browser
-                .execute(json!({"action":"add-init-script","contextWide":true,"code":code}))
-                .await?;
+        if !playwright {
+            profile.install_scripts(browser, None).await?;
         }
         if let Some(mut p) = navigation {
             profile.resolve_url(&mut p)?;

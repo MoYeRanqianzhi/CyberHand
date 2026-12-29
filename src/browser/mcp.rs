@@ -14,7 +14,8 @@ mod codegen;
 pub(crate) mod environment;
 mod init;
 mod inputs;
-pub(super) use init::Pages;
+pub(super) use init::{Pages, Program as PageProgram};
+pub(super) use startup::scripts;
 mod output;
 mod remote;
 mod settings;
@@ -1374,9 +1375,6 @@ impl Gateway {
         self.run.set(None);
     }
     pub async fn reap(&self) {
-        if self.init.is_some() {
-            self.retire_hooks().await
-        }
         self.pool.reap().await;
         if let Some(member) = &self.shared {
             member.reap().await;

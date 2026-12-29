@@ -126,7 +126,7 @@ pub(super) fn setting<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
-fn scripts(paths: Vec<PathBuf>) -> Result<Rc<[String]>> {
+pub(in crate::browser) fn scripts(paths: Vec<PathBuf>) -> Result<Rc<[String]>> {
     let mut remaining = 8_u64 << 20;
     let mut sources = vec![];
     ensure!(paths.len() <= 64, "use at most 64 initialization scripts");

@@ -53,6 +53,7 @@ Server       launch-server [--port=0] [--allowed-hosts=HOST,...]  server-status 
              bind TITLE [--isolated] [--port=0]  unbind  (keep endpoints private)
 Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  show --kill
              --headed  --persistent  --profile=DIR  --config=FILE  --idle-timeout=MS
+             --init-script=FILE  --init-page=FILE  --timeout-action=MS  --timeout-navigation=MS
              --service-workers=allow|block  --allow-file-navigation  --sandbox | --no-sandbox
              --args=JSON  --env=JSON  --ignore-default-args=JSON  --timeout=MS
              --is-local  --no-defaults  --artifacts-dir=DIR  --downloads-path=DIR  --traces-dir=DIR
@@ -306,6 +307,15 @@ pub(super) fn resolve_files(base: &Path, value: &mut Value) -> Result<()> {
             ] {
                 if let Some(raw) = group.get(key).and_then(Value::as_str) {
                     group.insert(key.to_owned(), json!(base.join(raw)));
+                }
+            }
+            for key in ["initScript", "initPage"] {
+                if let Some(paths) = group.get_mut(key).and_then(Value::as_array_mut) {
+                    for path in paths {
+                        *path = json!(
+                            base.join(path.as_str().context("expected an initialization file")?)
+                        );
+                    }
                 }
             }
             if let Some(paths) = group.get_mut("extensions").and_then(Value::as_array_mut) {
@@ -713,7 +723,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
                     p[key] = json!([])
                 }
                 p[key].as_array_mut().unwrap().extend(items.iter().cloned());
-            } else if matches!(key, "header" | "removeHeader") {
+            } else if matches!(key, "header" | "removeHeader" | "initPage" | "initScript") {
                 if p[key].is_null() {
                     p[key] = json!([]);
                 }
@@ -833,6 +843,15 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
     if let Some(config) = p["config"].as_str().map(str::to_owned) {
         p["configuration"] = configuration(&config)?;
         p["configName"] = json!(config);
+    }
+    for key in ["initScript", "initPage"] {
+        if let Some(paths) = p.get_mut(key).and_then(Value::as_array_mut) {
+            for path in paths {
+                *path = json!(std::path::absolute(
+                    path.as_str().context("expected initialization file")?
+                )?);
+            }
+        }
     }
     if let Some(path) = p["storageState"].as_str() {
         p["storageState"] = serde_json::from_slice(&read(path)?)?;

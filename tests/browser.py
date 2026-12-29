@@ -6920,9 +6920,28 @@ def check_owned_cleanup(cli, root):
 
 
 def check_direct_options(cli,start,root):
-    """Search budgets count matches, and CLI files use the returned value's type."""
-    cli("open","--config=browser.json")
+    """Page setup belongs to a tab. Search and file outputs use the resulting page."""
+    hooks = root / "direct-hooks"
+    hooks.mkdir()
+    (hooks / "seed.js").write_text("window.seed = (window.seed || 0) + 1")
+    (hooks / "page.ts").write_text("""
+        export default async ({ page }) => {
+            let count: number = 0
+            const title = page.title.bind(page)
+            page.title = async () => (++count) + ':' + await title()
+        }
+    """)
+    config = json.loads((root / "browser.json").read_text(encoding="utf-8"))
+    config["browser"].update(initScript=["seed.js"], initPage=["page.ts"])
+    (hooks / "browser.json").write_text(json.dumps(config), encoding="utf-8")
+    cli("open","/first","--config=direct-hooks/browser.json")
     try:
+        assert cli("eval","window.seed")["result"] == 1
+        assert cli("title")["result"].startswith("1:")
+        assert cli("title")["result"].startswith("2:")
+        cli("tab-new","/first")
+        assert cli("title")["result"].startswith("1:")
+        assert cli("eval","window.seed")["result"] == 1
         assert cli("get-config")["result"]["idleTimeout"] == 3_600_000
         config = cli("config-print")["result"]
         assert config["timeouts"]["idle"] == 3_600_000 and config["browser"]["isolated"]

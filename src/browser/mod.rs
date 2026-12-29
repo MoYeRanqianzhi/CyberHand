@@ -372,16 +372,32 @@ impl Pool {
 
     pub async fn reap(&self) {
         let mut retired = Vec::new();
-        self.0.borrow_mut().retain(|_, slot| {
-            if Rc::strong_count(slot) > 1 {
-                return true;
-            }
+        let mut hooks = Vec::new();
+        self.0.borrow_mut().retain(|(key, session), slot| {
+            // A shared MCP slot stays mounted after individual pages
+            // close. Retire its hooks even while another peer owns it.
+            let mounted = Rc::strong_count(slot) > 1;
             let Ok(mut state) = slot.state.try_lock() else {
                 return true;
             };
-            if state.as_ref().is_some_and(|i| {
-                i.browser.connected() && i.expires().is_none_or(|t| t > Instant::now())
-            }) {
+            if let Some(entry) = state.as_mut()
+                && (mounted
+                    || (entry.browser.connected()
+                        && entry.expires().is_none_or(|t| t > Instant::now())))
+            {
+                // A tab can disappear without a close command. Retire
+                // its interpreter for CLI and MCP sessions alike.
+                for run in entry.page_hooks.retire(&entry.browser) {
+                    let owner = Controller {
+                        key: key.clone(),
+                        label: entry.label.clone(),
+                        client_name: None,
+                    };
+                    hooks.push((owner, session.clone(), run));
+                }
+                return true;
+            }
+            if mounted {
                 return true;
             }
             if let Some(entry) = state.take() {
@@ -389,6 +405,9 @@ impl Pool {
             }
             false
         });
+        for (owner, session, run) in hooks {
+            self.release_run(&owner, &session, Some(run)).await;
+        }
         for browser in retired {
             let _ = browser.close().await;
         }
@@ -746,6 +765,14 @@ impl Pool {
             if p.get("url").is_some() {
                 profile.commands.command("goto", &mut p);
             }
+            // A page initializer can intercept the very first request.
+            // Publish the blank tab first so its own script can address
+            // the correct browser without retaining this state lock.
+            let first_navigation = if profile.page_program.is_some() && action == "open" {
+                mcp::Gateway::defer_navigation(&mut p)
+            } else {
+                None
+            };
             let script_owner = if let Some(stream) = &stream {
                 Some(stream.run())
             } else if mobile {
@@ -799,7 +826,19 @@ impl Pool {
                     "a Playwright connection cannot select a local user data directory"
                 );
                 let client = Box::pin(self.connect_playwright(owner, &profile, &p, access)).await?;
-                (Session::Playwright(Box::new(client)), None)
+                let mut session = Session::Playwright(Box::new(client));
+                // A direct connection may publish no contexts at all.
+                // Leave it empty until the caller asks for a page.
+                if remote.is_none()
+                    && !profile.scripts.is_empty()
+                    && session.context_id(None).is_ok()
+                    && let Err(error) =
+                        Box::pin(profile.install_scripts(&mut session, Some(""))).await
+                {
+                    let _ = session.close().await;
+                    return Err(error);
+                }
+                (session, None)
             } else {
                 let mut browser = if let Some(stream) = stream {
                     Box::pin(stream.attach(&profile, &p)).await?
@@ -838,7 +877,7 @@ impl Pool {
                         .await
                         .map(Some);
                     }
-                    if !profile.no_defaults
+                    if remote.is_none()
                         && (profile.electron.is_some() || !browser.selected().is_empty())
                     {
                         Box::pin(profile.configure(&mut browser, None, true)).await?;
@@ -962,6 +1001,14 @@ impl Pool {
                     .await?["result"]
                         .take();
                 }
+            }
+            if let Some(program) = state
+                .as_ref()
+                .and_then(|entry| entry.profile.page_program.clone())
+            {
+                drop(state);
+                let hooks = mcp::Gateway::for_hooks(home, self, program)?;
+                return Box::pin(hooks.created(owner, row, first_navigation)).await;
             }
             return Ok(row);
         }
@@ -1132,6 +1179,43 @@ impl Pool {
             return Ok(row);
         }
         entry.last = Instant::now();
+        // Page setup can issue its own browser commands. Release the
+        // lock only for a configured direct session and pin the original
+        // instance and tab before letting any of those commands run.
+        let mut created = None;
+        let new_tab = matches!(action.as_str(), "tab-new" | "tab-select");
+        if access == Access::Direct
+            && let Some(program) = &entry.profile.page_program
+            && (new_tab
+                || (mcp::Gateway::page_action(&action) && entry.page_hooks.needs(&tab, &action)?))
+        {
+            let hooks = mcp::Gateway::for_hooks(home, self, program.clone())?;
+            if new_tab {
+                let navigation = mcp::Gateway::defer_navigation(&mut p);
+                created = Some((hooks, navigation));
+            } else {
+                let id = entry.browser.id().to_owned();
+                p["browserId"] = json!(id);
+                p["tab"] = json!(tab);
+                // Only the CLI client writes the returned bytes. Its
+                // local output filename grants no access to a page hook.
+                if matches!(action.as_str(), "screenshot" | "pdf") {
+                    p.as_object_mut().unwrap().remove("filename");
+                }
+                drop(state);
+                if let Some(row) = Box::pin(hooks.initialize_page(owner, &p, &action)).await? {
+                    return Ok(row);
+                }
+                state = slot.state.lock().await;
+                let live = state.as_mut().context("browser closed during page setup")?;
+                ensure!(
+                    live.browser.id() == id,
+                    "browser replaced during page setup"
+                );
+                ensure!(!live.human_control(), "browser is under human control");
+            }
+        }
+        let entry = state.as_mut().context("browser closed")?;
         // A plain run can start with a page operation in an existing
         // session. Supply the binding on that same receipt so synchronous
         // metadata does not need a second command or a selection race.
@@ -1256,6 +1340,10 @@ impl Pool {
         }
         result["session"] = json!(name);
         result["controller"] = json!(entry.label);
+        if let Some((hooks, navigation)) = created {
+            drop(state);
+            return Box::pin(hooks.created(owner, result, navigation)).await;
+        }
         Ok(result)
     }
 }
@@ -1311,6 +1399,16 @@ impl Instance {
                 if matches!(self.browser, Session::Playwright(_)) || p["reuse"] == true {
                     p["options"] = profile.context_options();
                     let result = Box::pin(self.browser.execute(p)).await?;
+                    if let Err(error) =
+                        Box::pin(profile.install_scripts(&mut self.browser, Some(&name))).await
+                    {
+                        let _ = Box::pin(
+                            self.browser
+                                .execute(json!({"action":"context-close","name":name})),
+                        )
+                        .await;
+                        return Err(error);
+                    }
                     self.contexts.insert(name, profile);
                     return Ok(result);
                 }
@@ -1344,10 +1442,29 @@ impl Instance {
                     .to_owned();
                 let profile = self.contexts.get(&name).unwrap_or(&self.profile);
                 profile.resolve_url(&mut p)?;
-                if matches!(self.browser, Session::Playwright(_)) {
-                    // A previously unseen explicit name creates an isolated
-                    // context. Pass the same validated preset as context-new.
+                if let Session::Playwright(client) = &mut self.browser {
+                    // When scripts are present, make an implicit context
+                    // explicit so its first page sees the same setup as
+                    // all later tabs. Never replace a shared context.
                     p["options"] = profile.context_options();
+                    if !profile.scripts.is_empty() && client.context_id(Some(&name)).is_err() {
+                        if name.is_empty() {
+                            Box::pin(client.new_default_context(&p["options"])).await?;
+                        } else {
+                            Box::pin(client.execute(
+                                json!({"action":"context-new","name":name,"options":p["options"]}),
+                            ))
+                            .await?;
+                        }
+                        if let Err(error) =
+                            Box::pin(profile.install_scripts(&mut self.browser, Some(&name))).await
+                        {
+                            if let Session::Playwright(client) = &mut self.browser {
+                                let _ = Box::pin(client.close_context(&name)).await;
+                            }
+                            return Err(error);
+                        }
+                    }
                     return Box::pin(self.browser.execute(p)).await;
                 }
                 let url = p.as_object_mut().unwrap().remove("url");
@@ -1361,8 +1478,7 @@ impl Instance {
                     .to_owned();
                 let configured=async {
                     let first=!self.initialized.contains(&name);
-                    let configure=!profile.no_defaults || !name.is_empty();
-                    if configure && !self.contexts.contains_key(&name) && (first || self.attached) {
+                    if !self.contexts.contains_key(&name) && (first || self.attached) {
                         profile.configure(self.browser.native_mut()?,(!name.is_empty()).then_some(name.as_str()),first).await?;
                     }
                     self.initialized.insert(name);

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{cell::Cell, collections::BTreeMap, path::PathBuf, rc::Rc, sync::Arc};
 use uuid::Uuid;
 
-pub(super) struct Program {
+pub(in crate::browser) struct Program {
     code: String,
     sources: Arc<[Source]>,
     live: Cell<usize>,
@@ -76,6 +76,10 @@ impl Drop for Live {
 
 enum State {
     Done,
+    // While an invocation is suspended its Target owns a second
+    // reference. If the IPC client disconnects, the next reap can
+    // release outstanding routes and input without replaying setup.
+    Running(Rc<Cell<Option<Uuid>>>),
     Failed(String),
     Live(Box<Live>),
 }
@@ -84,11 +88,30 @@ enum State {
 pub(in crate::browser) struct Pages(BTreeMap<String, State>);
 
 impl Pages {
+    // Most page commands use the ordinary browser path. Only a new
+    // page or a registered callback needs the script interpreter.
+    pub(in crate::browser) fn needs(&self, tab: &str, action: &str) -> Result<bool> {
+        Ok(match self.0.get(tab) {
+            Some(State::Done) => false,
+            Some(State::Running(_)) => bail!("page hook is busy or interrupted"),
+            Some(State::Failed(message)) => bail!("{message}"),
+            Some(State::Live(live)) => live.handles(action),
+            None => !tab.is_empty(),
+        })
+    }
+
     // Closing a popup or an entire context does not necessarily issue a
     // tab-close command. Consult the actual browser before retaining JS.
     pub(in crate::browser) fn retire(&mut self, browser: &Session) -> Vec<Uuid> {
         let mut retired = Vec::new();
         self.0.retain(|tab, state| {
+            if let State::Running(run) = state {
+                if Rc::strong_count(run) != 1 {
+                    return true;
+                }
+                retired.extend(run.take());
+                *state = State::Failed("page hook interrupted. Reopen the tab".into());
+            }
             if browser.check_tab(tab).is_ok() {
                 return true;
             }
@@ -113,6 +136,7 @@ struct Target<'a> {
     session: &'a str,
     instance: String,
     tab: String,
+    running: Rc<Cell<Option<Uuid>>>,
 }
 
 impl Target<'_> {
@@ -196,6 +220,7 @@ impl Target<'_> {
             program.sources.clone(),
         )?;
         let run = script.browser_run;
+        self.running.set(Some(run));
         gateway.hook_run.set(Some(run));
         let start = async {
             let signal = self.drive(gateway, &mut script, None).await?;
@@ -303,25 +328,93 @@ impl Target<'_> {
 }
 
 impl Gateway {
-    pub(super) async fn retire_hooks(&self) {
-        let mut pending = Vec::new();
-        for ((key, session), slot) in self.pool.0.borrow().iter() {
-            if let Ok(mut guard) = slot.state.try_lock()
-                && let Some(entry) = guard.as_mut()
-            {
-                for run in entry.page_hooks.retire(&entry.browser) {
-                    let owner = Controller {
-                        key: key.clone(),
-                        label: entry.label.clone(),
-                        client_name: None,
-                    };
-                    pending.push((owner, session.clone(), run))
+    // Session startup supplies the only program. Reuse the same page
+    // adapter for local CLI verbs without passing the direct caller's
+    // launch or filesystem access to any nested script operation.
+    pub(in crate::browser) fn for_hooks(
+        home: &std::path::Path,
+        pool: &crate::browser::Pool,
+        program: Rc<Program>,
+    ) -> Result<Self> {
+        Ok(Self {
+            pool: pool.clone(),
+            init: Some(program),
+            ..Self::new(home.to_owned(), Default::default())?
+        })
+    }
+
+    pub(in crate::browser) fn defer_navigation(p: &mut Value) -> Option<Value> {
+        let url = p.as_object_mut()?.remove("url")?;
+        Some(json!({"action":"goto","url":url,"waitUntil":p["waitUntil"],"timeout":p["timeout"]}))
+    }
+
+    pub(in crate::browser) async fn created(
+        &self,
+        owner: &Controller,
+        mut row: Value,
+        navigation: Option<Value>,
+    ) -> Result<Value> {
+        if row["tab"].as_str().is_some_and(|id| !id.is_empty()) {
+            self.initialize_page(owner, &row, "initialize").await?;
+            if let Some(mut goto) = navigation {
+                for key in ["session", "tab", "browserId"] {
+                    goto[key] = row[key].clone()
                 }
+                let result = Box::pin(self.command(owner, goto)).await?;
+                row["url"] = result["url"].clone();
+            }
+            // Page setup can navigate or create a child frame. The
+            // original blank-page metadata is no longer authoritative.
+            let identity = json!({
+                "action": "info",
+                "session": row["session"],
+                "browserId": row["browserId"],
+                "tab": row["tab"],
+                "_realms": true
+            });
+            let current = self
+                .pool
+                .call(&self.home, owner, super::Access::Tool, identity)
+                .await?;
+            if row["result"]["tabs"].is_array() {
+                row["result"]["tabs"] = current["result"]["tabs"].clone()
+            }
+            if row.get("realms").is_some() {
+                row["realms"] = current["realms"].clone()
+            }
+            if current["url"].is_string() {
+                row["url"] = current["url"].clone()
             }
         }
-        for (owner, session, run) in pending {
-            self.pool.release_run(&owner, &session, Some(run)).await;
-        }
+
+        Ok(row)
+    }
+
+    pub(in crate::browser) fn page_action(action: &str) -> bool {
+        !matches!(
+            action,
+            "list"
+                | "info"
+                | "tab-list"
+                | "close"
+                | "close-all"
+                | "detach"
+                | "tab-close"
+                | "context-close"
+                | "context-new"
+                | "debug-status"
+                | "resume"
+                | "devices"
+                | "get-config"
+                | "config-print"
+                | "launch-server"
+                | "bind"
+                | "unbind"
+                | "server-close"
+                | "server-status"
+                | "resume-operation"
+                | "abandon-operation"
+        ) && !action.starts_with("api-")
     }
 
     pub(super) async fn initialized(
@@ -336,69 +429,15 @@ impl Gateway {
         ) {
             // Create the blank tab first. Setup may grant permissions,
             // intercept traffic or replace goto before the first request.
-            let url = if matches!(action, "open" | "tab-new") {
-                p.as_object_mut().unwrap().remove("url")
+            let navigation = if matches!(action, "open" | "tab-new") {
+                Self::defer_navigation(&mut p)
             } else {
                 None
             };
-            let mut goto =
-                json!({"action":"goto","waitUntil":p["waitUntil"],"timeout":p["timeout"]});
-            let mut row = self.submit(owner, action, p).await?;
-            if row["tab"].as_str().is_some_and(|id| !id.is_empty()) {
-                self.initialize_page(owner, &row, "initialize").await?;
-                if let Some(url) = url {
-                    for key in ["session", "tab", "browserId"] {
-                        goto[key] = row[key].clone()
-                    }
-                    goto["url"] = url;
-                    let result = Box::pin(self.command(owner, goto)).await?;
-                    row["url"] = result["url"].clone();
-                }
-                // Page setup can navigate or create a child frame. The
-                // original blank-page metadata is no longer authoritative.
-                let identity = json!({
-                    "action": "info",
-                    "session": row["session"],
-                    "browserId": row["browserId"],
-                    "tab": row["tab"],
-                    "_realms": true
-                });
-                let current = self
-                    .pool
-                    .call(&self.home, owner, super::Access::Tool, identity)
-                    .await?;
-                if row["result"]["tabs"].is_array() {
-                    row["result"]["tabs"] = current["result"]["tabs"].clone()
-                }
-                if row.get("realms").is_some() {
-                    row["realms"] = current["realms"].clone()
-                }
-                if current["url"].is_string() {
-                    row["url"] = current["url"].clone()
-                }
-            }
-            return Ok(row);
+            let row = self.submit(owner, action, p).await?;
+            return self.created(owner, row, navigation).await;
         }
-        if !matches!(
-            action,
-            "list"
-                | "close"
-                | "close-all"
-                | "detach"
-                | "tab-close"
-                | "context-close"
-                | "context-new"
-                | "debug-status"
-                | "resume"
-                | "devices"
-                | "launch-server"
-                | "bind"
-                | "unbind"
-                | "server-close"
-                | "server-status"
-                | "resume-operation"
-                | "abandon-operation"
-        ) && !action.starts_with("api-")
+        if Self::page_action(action)
             && let Some(row) = self.initialize_page(owner, &p, action).await?
         {
             return Ok(row);
@@ -406,7 +445,7 @@ impl Gateway {
         self.submit(owner, action, p).await
     }
 
-    async fn initialize_page(
+    pub(in crate::browser) async fn initialize_page(
         &self,
         owner: &Controller,
         p: &Value,
@@ -428,12 +467,14 @@ impl Gateway {
             let Some(entry) = guard.as_mut() else {
                 return Ok(None);
             };
+            let controlled = entry.human_control();
             let tab = p["tab"]
                 .as_str()
                 .unwrap_or_else(|| entry.browser.selected());
             if tab.is_empty()
                 || entry.browser.check_tab(tab).is_err()
                 || p.get("browserId").is_some_and(|v| v != entry.browser.id())
+                || !entry.page_hooks.needs(tab, action)?
             {
                 return Ok(None);
             }
@@ -442,20 +483,13 @@ impl Gateway {
                 session,
                 instance: entry.browser.id().into(),
                 tab: tab.into(),
+                running: Rc::default(),
             };
             let hooks = &mut entry.page_hooks.0;
-            match hooks.get(tab) {
-                Some(State::Done) => return Ok(None),
-                Some(State::Failed(message)) => bail!("{message}"),
-                Some(State::Live(live)) if !live.handles(action) => return Ok(None),
-                _ => {}
-            }
-            // Do not replay a partially executed initializer after a
-            // cancellation. Closing the tab releases this record.
-            let state = hooks.insert(
-                tab.into(),
-                State::Failed("page hook interrupted. Reopen the tab".into()),
-            );
+            // A wrapper can supply its own response without issuing a
+            // browser action. Observe takeover even on that path.
+            ensure!(!controlled, "browser is under human control");
+            let state = hooks.insert(tab.into(), State::Running(target.running.clone()));
             (target, state)
         };
         let mut state = match state {
@@ -470,6 +504,7 @@ impl Gateway {
             && live.handles(action)
         {
             let run = live.script.browser_run;
+            target.running.set(Some(run));
             self.hook_run.set(Some(run));
             match target.invoke(self, live, p, action).await {
                 Ok(response) => result = Ok(Some(response)),

@@ -44,6 +44,7 @@ pub(super) struct Profile {
     pub slow_mo: std::time::Duration,
     pub idle_timeout: u64,
     pub commands: super::mcp::CommandDefaults,
+    pub page_program: Option<std::rc::Rc<super::mcp::PageProgram>>,
     pub name: Option<String>,
     context: Value,
     pub scripts: std::rc::Rc<[String]>,
@@ -261,6 +262,8 @@ impl Profile {
         if !direct {
             for key in [
                 "executable",
+                "initScript",
+                "initPage",
                 "seleniumGrid",
                 "profile",
                 "userDataDir",
@@ -880,11 +883,37 @@ impl Profile {
         } else {
             None
         };
+        // Only explicit CLI launches and the configured MCP host can
+        // install page code. A session command can neither replace a
+        // running hook nor supply its own path to the resident process.
+        let initialize =
+            direct && matches!(p["action"].as_str(), Some("open" | "attach" | "connect"));
+        let paths = |key: &str| -> Result<Vec<PathBuf>> {
+            let Some(values) = option(key).or_else(|| defaults["browser"].get(key)) else {
+                return Ok(Vec::new());
+            };
+            let values = values
+                .as_array()
+                .context("expected a list of initialization files")?;
+            ensure!(values.len() <= 64, "too many initialization files");
+            values.iter().map(read_path).collect()
+        };
+        let scripts = if initialize {
+            super::mcp::scripts(paths("initScript")?)?
+        } else {
+            host.map(|h| h.scripts.clone()).unwrap_or_default()
+        };
+        let page_program = if initialize {
+            super::mcp::PageProgram::load(&paths("initPage")?)?
+        } else {
+            None
+        };
         let profile = Self {
             launch,
             grid,
             electron,
-            scripts: host.map(|h| h.scripts.clone()).unwrap_or_default(),
+            scripts,
+            page_program,
             #[cfg(windows)]
             managed: configured_dir.is_none(),
             // An inline parameter or nested context option cannot grant
@@ -1137,6 +1166,29 @@ impl Profile {
         Ok(())
     }
 
+    // Keep initialization outside the context options sent to peers.
+    // Only the source crosses the connection, never its local path.
+    fn script_commands<'a>(&'a self, name: Option<&'a str>) -> impl Iterator<Item = Value> + 'a {
+        self.scripts.iter().map(move |source| {
+            let mut p = json!({"action":"add-init-script","contextWide":true,"code":source});
+            if let Some(context) = name {
+                p["context"] = json!(context)
+            }
+            p
+        })
+    }
+
+    pub async fn install_scripts(
+        &self,
+        browser: &mut super::Session,
+        name: Option<&str>,
+    ) -> Result<()> {
+        for command in self.script_commands(name) {
+            Box::pin(browser.execute(command)).await?;
+        }
+        Ok(())
+    }
+
     // Seed the complete context before it can be observed by API
     // requests or a script. A second tab must never undo a logout.
     pub async fn configure(
@@ -1145,18 +1197,16 @@ impl Profile {
         name: Option<&str>,
         initialize: bool,
     ) -> Result<()> {
-        browser
-            .configure_context(name, &self.context, initialize)
-            .await?;
+        if !self.no_defaults || name.is_some() {
+            browser
+                .configure_context(name, &self.context, initialize)
+                .await?;
+        }
         if initialize {
             // Register once per context, before the first navigation.
             // Re-registering for each tab would duplicate event handlers.
-            for source in self.scripts.iter() {
-                let mut p = json!({"action":"add-init-script","contextWide":true,"code":source});
-                if let Some(context) = name {
-                    p["context"] = json!(context)
-                }
-                Box::pin(browser.execute(p)).await?;
+            for command in self.script_commands(name) {
+                Box::pin(browser.execute(command)).await?;
             }
         }
         Ok(())
