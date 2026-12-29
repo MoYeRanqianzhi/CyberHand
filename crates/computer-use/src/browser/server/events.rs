@@ -359,6 +359,21 @@ impl Channel {
                     }
                 }
             }
+            "navigationfailed" => {
+                // An error is a terminal notification, never a commit.
+                // A detached child may no longer have a channel object.
+                let mut destination = scope.clone();
+                if d["main"] != true {
+                    destination.frame = d["id"].as_str().map(str::to_owned);
+                }
+                if let Ok(frame) = self.frame(&destination) {
+                    self.emit(
+                        &frame,
+                        "navigated",
+                        json!({"url":d["url"],"name":d["name"],"error":d["error"]}),
+                    );
+                }
+            }
             "framenavigated" => self.navigation(&page, &scope, d)?,
             "frameattached" => {
                 if let Some(id) = d["frameId"].as_str() {

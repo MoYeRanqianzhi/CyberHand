@@ -209,7 +209,10 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
             const {ready,live,candidate,pending,reject}=__chEventMatches(active,predicate,dialog)
             const read=async()=>{
                 let after=await start(name)
-                if(initial && live())candidate(initial(),null)
+                if(initial && live()){
+                    const frame=initial()
+                    candidate({frame,url:frame.url()},null)
+                }
                 while(live()){
                     const waitMs=Math.max(0,Math.min(200,end-Date.now()))
                     const batch=await command("events",{event:name,after,waitMs,contextWide:wide,_console:name==="console",_terminal:true})
@@ -219,6 +222,9 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
                         if(row.event!==name){
                             if(!wide && row.event==="crash")throw new Error("Page crashed")
                             if(!wide && row.event==="close")throw new Error("Target page, context or browser has been closed")
+                            if(navigation && row.event==="navigationfailed" &&
+                                row.data.id===(owner._frameId()??owner.mainFrame()._frameId()))
+                                throw new Error("Navigation failed: "+row.data.error)
                             if(navigation && row.event==="framedetached" &&
                                 owner._frameId() && (row.data.id??row.data.frameId)===owner._frameId())
                                 throw new Error("Navigating frame was detached")
@@ -227,7 +233,11 @@ function __chEmitter(owner, command, decode, wide, timeout, delay, untilClose=ne
                         }
                         const value=await decode(row)
                         if(!live())return
-                        candidate(value,navigation?(row.data.sameDocument?null:row.data.loaderId):value)
+                        // The live Frame may already show a later URL.
+                        // Only navigation matching uses the frozen event
+                        // URL. Public listeners still get the live object.
+                        if(navigation)candidate({frame:value,url:row.data.url},row.data.sameDocument?null:row.data.loaderId)
+                        else candidate(value,value)
                         // An already fulfilled predicate gets its turn
                         // before a later terminal event in the same batch.
                         if(pending())await Promise.resolve()

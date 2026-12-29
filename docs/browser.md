@@ -1195,6 +1195,8 @@ if (!page.isClosed()) await page.bringToFront()
 
 用定位器执行 `click()` 或 `press()` 时，如果操作触发了当前标签页的顶层导航，默认等到浏览器提交新文档或结束这次导航。此时图片等资源可能还在加载。要等待应用就绪，可继续等待目标元素或 `page.waitForLoadState()`。需要自己管理跳转时可传 `{noWaitAfter: true}`，命令行用 `--no-wait-after`。通过坐标点击或直接使用 `page.keyboard` 不会触发这一等待。
 
+导航请求被取消或连接失败时，`waitForNavigation()` 和 `waitForURL()` 会收到所等框架的错误。子框架的失败不会结束主页面的等待。若脚本连续修改两次历史记录，导航谓词仍能匹配中间的地址。
+
 导航等待中的函数接收 `URL`，例如 `await page.waitForURL(url => url.pathname === "/done")`。等待请求和响应时，函数接收对应的 `Request` 和 `Response`。先开始等待再触发导航，避免错过立即完成的请求。
 
 ```js

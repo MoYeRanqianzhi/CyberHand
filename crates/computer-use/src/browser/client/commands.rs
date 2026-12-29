@@ -678,8 +678,13 @@ impl PlaywrightBrowser {
             ),
             "unknown lifecycle state"
         );
+        let mut after = self.rpc.state(|s| s.journal.cursor());
         let waiting = self.rpc.wait(|s| {
             let f = s.object(frame, "Frame")?;
+            if expected.is_some() {
+                s.journal
+                    .check_navigation(&mut after, &s.object(&f.parent, "Page")?.id, &f.id)?;
+            }
             let url = text(&f.init, "url")?;
             let loaded = phase == "commit"
                 || f.init["loadStates"]

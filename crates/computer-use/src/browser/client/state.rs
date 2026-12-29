@@ -608,6 +608,15 @@ impl State {
                     }
                 }
             }
+            ("Frame", "navigated") if p["error"].is_string() => {
+                // A failed navigation leaves the document and all its
+                // active bindings intact. Only the waiters should fail.
+                if let Ok(tab) = self.tab(&source.parent) {
+                    let data = json!({"id":source.id,"main":source.init["parentFrame"].is_null(),
+                        "error":p["error"],"name":source.init["name"],"url":source.init["url"]});
+                    self.journal.push(&tab, "navigationfailed", data);
+                }
+            }
             ("Frame", "navigated") if p["error"].is_null() => {
                 let page = source.parent.clone();
                 if p["newDocument"].is_object() {

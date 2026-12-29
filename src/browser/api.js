@@ -1325,12 +1325,14 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 const end=ms?Date.now()+ms:Infinity
                 const selectedFrame=()=>frame?page:page.mainFrame()
                 const matches=__chMatchURL(url,page._baseURL(),true)
+                const phase=opts.waitUntil??"load"
+                if(!["commit","load","domcontentloaded","networkidle"].includes(phase))
+                    throw new TypeError("Unknown navigation wait state")
                 const key=await events.navigation({
                     timeout:ms,signal:opts.signal,
-                    predicate:target=>target===selectedFrame() && matches(target)
+                    predicate:event=>event.frame===selectedFrame() && matches({url:()=>event.url})
                 },includeCurrent?selectedFrame:null)
                 __chCheckSignal(opts.signal)
-                const phase=opts.waitUntil??"load"
                 if(phase!=="commit"){
                     const left=ms?Math.max(1,end-Date.now()):0
                     await page.waitForLoadState(phase,{timeout:left,signal:opts.signal})

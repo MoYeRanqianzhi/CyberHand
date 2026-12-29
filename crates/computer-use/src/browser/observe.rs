@@ -249,6 +249,30 @@ impl State {
             if let Some(id) = &worker {
                 value["workerId"] = json!(id);
             }
+            // A failed provisional document does not replace the live
+            // frame. Forward its error separately, keeping the current
+            // URL, name, handles and lifecycle intact. A protocol
+            // redirect can deliberately cancel the old transfer.
+            if name == "requestfailed"
+                && value["resourceType"] == "Document"
+                && let Some(id) = value["frameId"].as_str()
+                && let Some(frame) = self
+                    .frames_for(&target.session)
+                    .into_iter()
+                    .find(|f| f.id == id)
+                && (value["loaderId"].is_null()
+                    || frame.loader_id.as_deref() != value["loaderId"].as_str())
+                && !(self.engine.inspector()
+                    && self.history.iter().rev().any(|(_, e)| {
+                        e["sessionId"] == target.session
+                            && e["method"] == "Page.navigationRedirect"
+                            && e["params"]["loaderId"] == value["loaderId"]
+                    }))
+            {
+                self.journal.push(owner,"navigationfailed",json!({
+                    "id":id,"main":frame.parent_id.is_none(),"url":frame.url,"name":frame.name,"error":value["failure"]
+                }));
+            }
             self.journal.push(owner, name, value);
         }
         let (name, data) = match method {
@@ -263,7 +287,18 @@ impl State {
             "Page.frameDetached" if p["reason"] != "swap" => ("framedetached", p.clone()),
             "Page.frameNavigated" => ("framenavigated", p["frame"].clone()),
             "Page.navigatedWithinDocument" => {
-                ("framenavigated", json!({"id":p["frameId"],"url":p["url"]}))
+                // The inspector sends only the new URL. A history
+                // entry preserves the name of an existing child frame.
+                let name = self
+                    .frames_for(&target.session)
+                    .into_iter()
+                    .find(|frame| p["frameId"] == frame.id)
+                    .map(|f| f.name)
+                    .unwrap_or_default();
+                (
+                    "framenavigated",
+                    json!({"id":p["frameId"],"url":p["url"],"name":name,"sameDocument":true}),
+                )
             }
             "Inspector.targetCrashed" => ("crash", Value::Null),
             "Page.domContentEventFired" if session == target.session => {
@@ -289,6 +324,27 @@ impl State {
 }
 
 impl Journal {
+    // URL waits share the same bounded journal as script and SDK
+    // subscribers. Inspect only events newer than this waiter's cursor.
+    pub(super) fn check_navigation(&self, after: &mut u64, tab: &str, frame: &str) -> Result<()> {
+        for row in self
+            .rows
+            .iter()
+            .rev()
+            .take_while(|r| r.entry.cursor > *after)
+        {
+            let e = &row.entry;
+            if e.event == "navigationfailed" && e.tab == tab && e.data["id"] == frame {
+                anyhow::bail!(
+                    "navigation failed: {}",
+                    e.data["error"].as_str().unwrap_or("request aborted")
+                );
+            }
+        }
+        *after = self.next;
+        Ok(())
+    }
+
     pub(super) fn cursor(&self) -> u64 {
         self.next
     }
@@ -389,6 +445,7 @@ pub(super) struct Query<'a> {
 impl Query<'_> {
     fn accepts(&self, name: &str) -> bool {
         self.event.is_none_or(|filter| filter == name)
+            || self.terminal && self.event == Some("framenavigated") && name == "navigationfailed"
             || self.terminal
                 && matches!(
                     name,

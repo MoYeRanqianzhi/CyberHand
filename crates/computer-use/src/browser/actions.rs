@@ -862,6 +862,7 @@ impl Page<'_> {
             }
             "go-back" | "go-forward" | "reload" => {
                 validate_load_state(until)?;
+                let mut cursor = self.browser.event_cursor();
                 let (previous, before) =
                     self.attached(|t| (t.loader.clone(), t.load.history_position))?;
                 if action == "reload" {
@@ -897,8 +898,16 @@ impl Page<'_> {
                 self.browser
                     .wire
                     .wait(|s| match s.find(&self.session) {
-                        Some(t) if t.load.history_position == before && t.dialog.is_none() => None,
-                        Some(_) => Some(Ok(())),
+                        Some(t) => {
+                            if let Err(error) =
+                                s.journal
+                                    .check_navigation(&mut cursor, &t.info.id, &t.native)
+                            {
+                                return Some(Err(error));
+                            }
+                            (t.load.history_position != before || t.dialog.is_some())
+                                .then_some(Ok(()))
+                        }
                         None => Some(Err(anyhow::anyhow!("page closed during navigation"))),
                     })
                     .await??;
@@ -1062,8 +1071,14 @@ impl Page<'_> {
                 // requested load state of the matching document.
                 validate_load_state(until)?;
                 let pattern = super::route::url_pattern(&p["url"])?;
-                let matches = |s: &super::events::State| -> Result<bool> {
+                let mut after = self.browser.event_cursor();
+                let mut matches = |s: &super::events::State| -> Result<bool> {
                     let top = s.find(&self.top).context("tab closed during URL wait")?;
+                    s.journal.check_navigation(
+                        &mut after,
+                        &top.info.id,
+                        self.frame.as_deref().unwrap_or(&top.native),
+                    )?;
                     if let Some(id) = &self.frame {
                         let frames = s.frames_for(&self.top);
                         let frame = frames
