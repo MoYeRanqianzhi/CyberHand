@@ -45,6 +45,7 @@ pub(super) struct Object {
 pub(super) struct Access {
     pub device: Option<super::android::ContextOwner>,
     pub member: Option<super::room::Member>,
+    pub forward: Option<Box<super::forward::Forward>>,
 }
 
 pub(super) struct Channel {
@@ -71,6 +72,7 @@ pub(super) struct Channel {
     closing: bool,
     device_child: bool,
     pub(super) member: Option<super::room::Member>,
+    forward: Option<Box<super::forward::Forward>>,
 }
 
 pub(super) fn reference(guid: &str) -> Value {
@@ -164,6 +166,7 @@ impl Channel {
             closing: false,
             device_child: access.device.is_some(),
             member: access.member,
+            forward: access.forward,
         };
         peer.browser.wire.state(|s| s.sessions.connect(peer.run));
         if let Some(owner) = access.device {
@@ -185,6 +188,7 @@ impl Channel {
         };
         // Drop all pending futures before releasing this peer's renderer
         // objects. A connection never performs global wire cleanup.
+        peer.forward = None;
         peer.browser.release_input();
         ScriptCommands::default().release(&peer.browser, Some(peer.run));
         let _ = timeout(Duration::from_millis(300), stream.close()).await;
@@ -301,6 +305,11 @@ impl Channel {
                 _=async { updates.as_mut().unwrap().changed().await }, if updates.is_some() => {
                     updates.as_mut().unwrap().apply(self)?;
                 },
+                packet=super::forward::Forward::next(&mut self.forward)=>{
+                    let (method,params)=packet?;
+                    let guid=self.forward.as_ref().unwrap().guid.clone();
+                    self.emit(&guid,method,params);
+                }
                 result=visible.changed()=>{
                     if result.is_err(){return Ok(())}
                     self.revoke(&visible.borrow_and_update());
@@ -335,8 +344,18 @@ impl Channel {
                     // Recent clients prefix command numbers with a random
                     // connection ID. Preserve both representations exactly.
                     let id=request["id"].clone();
-                    ensure!((id.as_u64().is_some_and(|i|i>0)||id.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))&&!active.contains_key(&id)&&!self.debug.stopped_request(&id),"invalid channel command id");
                     let guid=text(&request,"guid")?;
+                    let normal=id.as_u64().is_some_and(|i|i>0)||id.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128);
+                    // Official clients reserve negative IDs for network
+                    // traffic. A full queue of page commands must never
+                    // block the replies needed to finish those commands.
+                    if let Some(forward)=self.forward.as_mut().filter(|f|!f.guid.is_empty() && f.guid==guid) {
+                        ensure!((normal||id.as_i64().is_some_and(|v|v<0))&&!active.contains_key(&id)&&!self.debug.stopped_request(&id),"invalid forwarding id");
+                        let reply=forward.reply(method,&request["params"]).map(|_|Value::Null);
+                        self.reply(id,reply);
+                        continue
+                    }
+                    ensure!(normal&&!active.contains_key(&id)&&!self.debug.stopped_request(&id),"invalid channel command id");
                     let mut params=request.get("params").cloned().unwrap_or_else(||json!({}));
                     ensure!(params.is_object(),"expected channel parameters");
                     if let Some(ms)=request["metadata"]["timeout"].as_f64(){
@@ -548,6 +567,11 @@ impl Channel {
         ensure!(self.objects.is_empty(), "connection is already initialized");
         let root = Scope::default();
         let mut init = types(|kind, options| self.create("", kind, &root, options, Value::Null));
+        if self.forward.is_some() {
+            let guid = self.create("", "SocksSupport", &root, json!({}), Value::Null);
+            init["socksSupport"] = reference(&guid);
+            self.forward.as_mut().unwrap().guid = guid;
+        }
         let family = self.browser.engine().family();
         let version = self
             .browser

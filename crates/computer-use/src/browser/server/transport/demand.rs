@@ -202,6 +202,7 @@ impl Extension {
 
 struct Start {
     inspect: bool,
+    network: Option<crate::browser::client::forward::Rules>,
     launch: Launch,
     slow_mo: Duration,
 }
@@ -225,10 +226,10 @@ impl Start {
             ensure!(values.next().is_none(), "duplicate browser header");
             Ok(value.filter(|s| !s.is_empty()).map(str::to_owned))
         };
-        ensure!(
-            field("proxy", "x-playwright-proxy")?.is_none(),
-            "network forwarding unavailable"
-        );
+        let network = field("proxy", "x-playwright-proxy")?
+            .as_deref()
+            .map(crate::browser::client::forward::Rules::parse)
+            .transpose()?;
         let mut inspect = false;
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
             if key == "connect" {
@@ -290,12 +291,18 @@ impl Start {
             );
             launch.proxy = settings.proxy;
         }
+        ensure!(
+            network.is_none()
+                || (options.mode == PlaywrightServerMode::Default && launch.proxy.is_none()),
+            "exposeNetwork requires a dedicated browser without a launch proxy"
+        );
         let slow_mo = settings
             .slow_mo
             .map(|v| Duration::from_secs_f64(v / 1000.0))
             .unwrap_or(options.slow_mo);
         Ok(Self {
             inspect,
+            network,
             launch,
             slow_mo,
         })
@@ -311,7 +318,7 @@ async fn connect(
     let Incoming::Web(stream, authority, path) = incoming else {
         unreachable!("run-server accepts only WebSocket connections")
     };
-    let (socket, start) = tokio::select! {
+    let (socket, mut start) = tokio::select! {
         _ = shutdown.changed() => return Ok(()),
         result = handshake(stream, &authority, &options.allowed_hosts, |req| Start::parse(req, &path, &options)) => result?,
     };
@@ -331,6 +338,12 @@ async fn connect(
         };
         return Box::pin(Channel::serve(guest, socket, shutdown, visible, access)).await;
     }
+    let mut access = Access::default();
+    if let Some(rules) = start.network {
+        let (proxy, forward) = crate::browser::server::forward::Forward::open(rules).await?;
+        start.launch.proxy = Some(proxy);
+        access.forward = Some(forward);
+    }
     let browser = tokio::select! {
         _ = shutdown.changed() => return Ok(()),
         result = Box::pin(Browser::launch_for_server(start.launch)) => result?,
@@ -341,7 +354,7 @@ async fn connect(
         socket,
         shutdown,
         visible,
-        Default::default(),
+        access,
     ))
     .await;
     // Keep process ownership entirely outside the channel. A transport

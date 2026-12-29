@@ -11,7 +11,7 @@ mod commands;
 mod debugger;
 mod expect;
 pub use expect::PlaywrightAssertion;
-mod forward;
+pub(super) mod forward;
 mod input;
 mod network;
 mod operations;

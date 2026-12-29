@@ -25,7 +25,7 @@ enum Host {
 
 /// A host pattern never matches an IP by substring. Numeric addresses
 /// and the special loopback rule have their own exact matching rules.
-pub(super) struct Rules(Vec<(Host, Option<u16>)>);
+pub(in crate::browser) struct Rules(Vec<(Host, Option<u16>)>);
 impl Rules {
     pub fn parse(pattern: &str) -> Result<Self> {
         ensure!(
@@ -85,7 +85,7 @@ impl Rules {
         Ok(Self(rules))
     }
 
-    fn permits(&self, host: &str, port: u16) -> bool {
+    pub(in crate::browser) fn permits(&self, host: &str, port: u16) -> bool {
         let ip = host.parse::<IpAddr>().ok();
         if ip.is_none() && !valid_domain(host, false) {
             return false;

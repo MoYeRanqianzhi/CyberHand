@@ -12,6 +12,7 @@ mod channel;
 pub(super) mod debugger;
 mod events;
 pub(super) mod expect;
+mod forward;
 mod handlers;
 mod network;
 mod operations;

@@ -6443,12 +6443,17 @@ def check_foreground_servers(executable,root,origin,engine):
                     const engine = require(process.env.CH_TEST_PLAYWRIGHT_CORE)[process.argv[3]]
                     const assert = require('assert').strict
                     ;(async () => {
-                      const [a,b] = await Promise.all([1,2].map(() => engine.connect(process.argv[1], {
+                      const port = new URL(process.argv[2]).port
+                      const forward = process.argv[4] === 'run-server'
+                      const [a,b] = await Promise.all([1,2].map(i => engine.connect(process.argv[1], {
+                        exposeNetwork:forward && i === 1 ? 'local.playwright:'+port : undefined,
                         timeout:15000,launchOptions:{headless:true,executablePath:'client-path-must-not-launch'}
                       })))
                       try {
                         const p = await a.newPage()
-                        await p.goto(process.argv[2],{timeout:5000})
+                        const url = forward ? 'http://local.playwright:'+port+'/first' : process.argv[2]
+                        await p.goto(url,{timeout:8000})
+                        if (forward) assert.equal((await p.request.get(url,{timeout:5000})).status(),200)
                         assert.equal(await p.title(),'Local only')
                         assert.equal(b.contexts().length,0)
                         await a.close()
@@ -6456,7 +6461,7 @@ def check_foreground_servers(executable,root,origin,engine):
                       } finally {await Promise.all([a.close(),b.close()])}
                     })().catch(e => { console.error(e); process.exitCode=1 })
                 """
-                subprocess.run(["node","-e",script,line.split()[-1],origin+"/first",engine],check=True,timeout=45)
+                subprocess.run(["node","-e",script,line.split()[-1],origin+"/first",engine,mode],check=True,timeout=45)
             finally:
                 svc.stdin.close()
                 assert svc.wait(timeout=20)==0
