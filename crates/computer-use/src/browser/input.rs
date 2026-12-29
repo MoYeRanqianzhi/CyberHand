@@ -599,7 +599,7 @@ impl Page<'_> {
                 .query(
                     target,
                     "drop",
-                    json!({"position":p["position"], "timeout":p["timeout"]}),
+                    json!({"position":p["position"], "timeout":p["timeout"], "scroll":p["scroll"]}),
                 )
                 .await?;
             let node = self
@@ -1055,8 +1055,10 @@ impl Page<'_> {
 
     fn point(&self, point: &Value) -> Result<(f64, f64)> {
         Ok((
-            point["x"].as_f64().context("missing x")? + self.offset[0],
-            point["y"].as_f64().context("missing y")? + self.offset[1],
+            point["x"].as_f64().context("missing x")?
+                + point["frameOffset"][0].as_f64().unwrap_or(self.offset[0]),
+            point["y"].as_f64().context("missing y")?
+                + point["frameOffset"][1].as_f64().unwrap_or(self.offset[1]),
         ))
     }
 
@@ -1070,7 +1072,7 @@ impl Page<'_> {
         let dest = Locator::from_value(to)?;
         let mut page = self.clone();
         let lookup = json!({"position":options["targetPosition"],"timeout":options["timeout"],
-            "force":options["force"] == true,"_dragging":true});
+            "force":options["force"] == true,"scroll":options["scroll"],"_dragging":true});
         if let Some(path) = options.get("toFrames") {
             let path = path.as_array().context("expected a drop frame path")?;
             ensure!(path.len() <= 32, "too many nested drop frames");
@@ -1093,11 +1095,7 @@ impl Page<'_> {
             page = page.frame_by_id(&reference.frame).await?;
         }
         let end = page.query(&dest, "drag", lookup).await?;
-        let point = page.point(&end)?;
-        if options["force"] != true {
-            page.check_frame_hit(point).await?;
-        }
-        Ok(point)
+        page.point(&end)
     }
 
     pub(super) async fn gesture(
@@ -1137,9 +1135,10 @@ impl Page<'_> {
             actions: vec![],
         };
         let modifiers = held.pointer_modifiers(&options["modifiers"]).await?;
-        let result = self
-            .pointer_action(target, action, options, trace, steps, modifiers)
-            .await;
+        // A pointer action can itself wait on frame paths and drag
+        // targets. Allocate that state only after acquiring the sequence.
+        let result =
+            Box::pin(self.pointer_action(target, action, options, trace, steps, modifiers)).await;
         // Restore the keyboard before waiting for navigation, including
         // when a trial, an early return or a failed lookup sent no clicks.
         let restored = held.finish().await;
@@ -1170,9 +1169,6 @@ impl Page<'_> {
             return Ok(None);
         }
         if options["trial"] == true {
-            if target.is_some() && options["force"] != true {
-                self.check_frame_hit(self.point(&start)?).await?;
-            }
             if action == "drag" {
                 self.drag_point(options).await?;
             }

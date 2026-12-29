@@ -339,12 +339,10 @@ impl Client {
         }
         if self.firefox {
             let raw = self.page(sid, |page| Ok(page.raw_frame(&world.frame)?.to_owned()))?;
-            self.render(
-                sid,
-                "Page.scrollIntoViewIfNeeded",
-                json!({"frameId":raw,"objectId":object}),
-            )
-            .await
+            let mut params = p.clone();
+            params["frameId"] = json!(raw);
+            self.render(sid, "Page.scrollIntoViewIfNeeded", params)
+                .await
         } else {
             self.render(sid, "DOM.scrollIntoViewIfNeeded", p.clone())
                 .await

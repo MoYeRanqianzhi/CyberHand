@@ -199,7 +199,7 @@ fn locator_action(method: &str, p: &Value, out: &mut Value, first: bool) -> Resu
     copy(
         p,
         out,
-        "position modifiers force trial delay button clickCount noWaitAfter waitUntil steps",
+        "position modifiers force trial delay button clickCount noWaitAfter waitUntil steps scroll",
     );
     Ok(match method {
         "goto" => {

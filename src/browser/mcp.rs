@@ -336,20 +336,31 @@ const TOOLS: &[Spec] = &[
         "click",
         "Click a ref or selector",
         "target",
-        "element doubleClick button modifiers",
+        "element doubleClick button modifiers position scroll trial",
     ),
-    ("hover", "Hover over an element", "target", "element"),
+    (
+        "hover",
+        "Hover over an element",
+        "target",
+        "element modifiers position scroll trial",
+    ),
+    (
+        "scroll_into_view",
+        "Reveal a stable element without clicking it",
+        "target",
+        "element",
+    ),
     (
         "drag",
         "Drag from one element to another",
         "startTarget endTarget",
-        "startElement endElement",
+        "startElement endElement sourcePosition targetPosition scroll trial steps",
     ),
     (
         "drop",
         "Drop approved files or typed data on an element",
         "target",
-        "element paths data",
+        "element paths data position",
     ),
     (
         "type",
@@ -624,9 +635,9 @@ fn property(key: &str) -> Value {
             json!({"type":"string","description":"Browser name within this conversation."})
         }
         "tab" => json!({"type":"string","description":"Stable tab ID, independent of selection."}),
-        "timeout" | "clickCount" | "delay" | "times" | "maxResults" | "status" | "index"
-        | "limit" | "after" | "waitMs" | "depth" | "width" | "height" | "duration" | "fps"
-        | "offset" | "length" | "quality" => {
+        "timeout" | "steps" | "clickCount" | "delay" | "times" | "maxResults" | "status"
+        | "index" | "limit" | "after" | "waitMs" | "depth" | "width" | "height" | "duration"
+        | "fps" | "offset" | "length" | "quality" => {
             json!({"type":"integer","minimum":0})
         }
         "time" | "latency" | "download" | "upload" | "x" | "y" | "startX" | "startY" | "endX"
@@ -645,6 +656,7 @@ fn property(key: &str) -> Value {
         | "webmcp"
         | "fullPage"
         | "omitBackground"
+        | "trial"
         | "doubleClick"
         | "slowly"
         | "submit"
@@ -690,6 +702,11 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
             (
                 k.to_owned(),
                 match (spec.0, k) {
+                    ("click"|"hover"|"drag", "scroll")=>json!({"type":"string","enum":["auto","none"],"description":"Use none to keep the page and scroll containers in place."}),
+                    ("click"|"hover"|"drag"|"drop","position"|"sourcePosition"|"targetPosition")=>json!({
+                        "type":"object","additionalProperties":false,"required":["x","y"],
+                        "properties":{"x":{"type":"number"},"y":{"type":"number"}}
+                    }),
                     ("pdf_save","width"|"height")=>json!({"type":["string","number"]}),
                     ("pdf_save","scale")=>json!({"type":"number"}),
                     ("pdf_save","preferCSSPageSize"|"displayHeaderFooter"|"tagged"|"outline")=>json!({"type":"boolean"}),
@@ -980,6 +997,7 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
                 action = "fill".into()
             }
         }
+        "scroll_into_view" => action = "scroll".into(),
         "click" if p["doubleClick"] == true => action = "dblclick".into(),
         "drag" => {
             p["target"] = take(&mut p, "startTarget");

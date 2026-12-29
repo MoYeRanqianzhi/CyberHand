@@ -1203,22 +1203,48 @@ function (steps, operation, options, ...refs) {
   }
   // A real hit test precedes trusted browser input. Retrying after dispatch
   // could double-submit a form, so retries stop at this boundary.
-  el.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"})
-  const r=rect(el)
-  const left=Math.max(r.x,0), top=Math.max(r.y,0)
-  const right=Math.min(r.x+r.width,innerWidth), bottom=Math.min(r.y+r.height,innerHeight)
-  if (right<=left || bottom<=top) return {retry:"Target lies outside the viewport"}
-  const x=options.position?r.x+el.clientLeft+options.position.x:(left+right)/2
-  const y=options.position?r.y+el.clientTop+options.position.y:(top+bottom)/2
-  if (!options.force) {
+  const align=options._align||"nearest"
+  if(options.scroll!=="none" && (!options.position || options._align))
+    el.scrollIntoView({block:align,inline:align,behavior:"instant"})
+  // Inline text can be split across lines, leaving the center of its
+  // bounding box in whitespace. A display:contents container only has
+  // boxes for its children. Keep the original element as the hit target.
+  const contents=getComputedStyle(el).display==="contents"
+  let boxes
+  if(contents){
+    const range=document.createRange()
+    range.selectNodeContents(el)
+    boxes=range.getClientRects()
+  }else boxes=el.getClientRects()
+  const bounds=rect(el)
+  if(!boxes.length && options.force)throw Error("Element is not visible")
+  let x,y,r,intercepted=false
+  for(const box of boxes){
+    if(!box.width||!box.height)continue
+    r=contents?{x:box.x,y:box.y,width:box.width,height:box.height}:bounds
+    if(options.position){
+      x=r.x+el.clientLeft+options.position.x
+      y=r.y+el.clientTop+options.position.y
+      if(x<0||y<0||x>=innerWidth||y>=innerHeight)break
+    }else{
+      const left=Math.max(box.left,0),top=Math.max(box.top,0)
+      const right=Math.min(box.right,innerWidth),bottom=Math.min(box.bottom,innerHeight)
+      if(right<=left||bottom<=top)continue
+      x=(left+right)/2
+      y=(top+bottom)/2
+    }
+    if(options.force)return {x,y,box:r}
     let hit=document.elementFromPoint(x,y)
-    while (hit?.shadowRoot) {
+    while(hit?.shadowRoot){
       const inner=hit.shadowRoot.elementFromPoint(x,y)
-      if (!inner || inner===hit) break
+      if(!inner||inner===hit)break
       hit=inner
     }
-    for (; hit && hit!==el; hit=parent(hit)) {}
-    if (!hit) return {retry:"Another element intercepts pointer events"}
+    for(;hit&&hit!==el;hit=composedParent(hit)){}
+    if(hit)return {x,y,box:r}
+    intercepted=true
+    if(options.position)break
   }
-  return {x,y,box:r}
+  return {retry:intercepted?"Another element intercepts pointer events":"Element is outside of the viewport",
+    realign:true,reveal:contents||!!options.position}
 }

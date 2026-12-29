@@ -73,7 +73,8 @@ Clock        clock-install [TIME]  clock-pause-at TIME  clock-resume
              clock-set-fixed-time TIME  clock-set-system-time TIME
              clock-run-for MS|HH:MM:SS  clock-fast-forward MS|HH:MM:SS
              clock-status  clock-reset
-Actions      click [--no-wait-after]  dblclick  tap  check  uncheck  hover  focus  blur  scroll
+Actions      click [--no-wait-after] [--scroll=auto|none]  dblclick  tap  check  uncheck
+             hover  focus  blur  scroll
              fill TARGET TEXT  clear TARGET  select TARGET VALUE  drag FROM TO
              upload PATH... [--target=SELECTOR]  drop TARGET --path=FILE
              downloads  download ID  download-save ID FILE  download-cancel ID  download-delete ID

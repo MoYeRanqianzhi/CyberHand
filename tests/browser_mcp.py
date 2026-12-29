@@ -640,6 +640,13 @@ def exercise(binary, root, origin, *options, testing=False, environment=None):
                 "csharp":'await page.GetByRole(AriaRole.Button, new() { Name = "Submit" }).ClickAsync();'
             }
             assert click==expected[language],click
+            if language=="typescript":
+                # Replay the preparation without adding a second click.
+                reveal=browser("scroll_into_view",target="button")["code"]
+                trial=browser("click",target="button",scroll="none",trial=True,
+                              modifiers=[],position={"x":8,"y":8})["code"]
+                assert "scrollIntoViewIfNeeded" in reveal and "scroll: 'none'" in trial and "modifiers: []" in trial,trial
+                nav["code"]+="\n"+reveal+"\n"+trial
             text="quote: '\\\" ; throw Error('unexpected') //"
             field="input[aria-label]"
             fill=browser("type",target=field,text=text,submit=True)["code"]

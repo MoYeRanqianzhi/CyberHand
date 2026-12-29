@@ -457,24 +457,41 @@ impl<'a> Page<'a> {
     // An element can have a layout box inside a hidden frame. Observe
     // each owner in its own parent world while computing the offsets.
     pub(super) async fn frame_with_visibility(&self, id: &str) -> Result<(Page<'a>, bool)> {
-        self.frame_path(id, None).await
+        self.frame_path(id, None, None).await
     }
 
-    // A hit in the child document is insufficient when an overlay in
-    // an ancestor intercepts the pointer. A held drag cannot hover to
-    // probe this without already moving the item being dragged.
-    pub(super) async fn check_frame_hit(&self, point: (f64, f64)) -> Result<()> {
-        if let Some(id) = &self.frame {
-            let (current, hit) = self.frame_path(id, Some(point)).await?;
-            ensure!(
-                hit && current.offset == self.offset,
-                "target frame moved or is obscured"
-            );
+    // Every owner must receive the same physical point. This also
+    // checks trial actions, taps and drop targets without sending a
+    // probing mouse move that could disturb an existing drag.
+    pub(super) async fn frame_point(
+        &self,
+        id: &str,
+        point: &mut Value,
+        options: &Value,
+    ) -> Result<()> {
+        let x = super::actions::number(point, "x")?;
+        let y = super::actions::number(point, "y")?;
+        let align =
+            (options["scroll"] != "none").then(|| options["_align"].as_str().unwrap_or("nearest"));
+        let (current, hit) = self.frame_path(id, Some((x, y)), align).await?;
+        ensure!(
+            self.session == current.session,
+            "frame changed renderer during input"
+        );
+        if !hit && options["force"] != true {
+            *point = json!({"retry":"Target frame is hidden or obscured","realign":true});
+        } else {
+            point["frameOffset"] = json!(current.offset);
         }
         Ok(())
     }
 
-    async fn frame_path(&self, id: &str, hit: Option<(f64, f64)>) -> Result<(Page<'a>, bool)> {
+    async fn frame_path(
+        &self,
+        id: &str,
+        hit: Option<(f64, f64)>,
+        align: Option<&str>,
+    ) -> Result<(Page<'a>, bool)> {
         let mut visible = true;
         let frames = self.frames();
         let top = &frames.first().context("no main frame")?.id;
@@ -497,41 +514,12 @@ impl<'a> Page<'a> {
         let mut page = self.browser.page(Some(&root))?;
         page.run = self.run;
         page.engines = self.engines.clone();
+        // Find renderer sessions from the outside in. Measure the
+        // owners from the inside out because scrolling a descendant
+        // can move any of its ancestors, including across processes.
+        let mut owners = Vec::with_capacity(path.len());
         for key in path.into_iter().rev() {
-            let backend = page.owner_backend(key).await?;
-            let group = super::locator::Group {
-                page: &page,
-                name: uuid::Uuid::new_v4().to_string(),
-            };
-            let owner = page
-                .call(
-                    "DOM.resolveNode",
-                    json!({"backendNodeId":backend,
-                "executionContextId":page.world(false).await?,"objectGroup":group.name}),
-                )
-                .await?;
-            let point=super::value(page.call("Runtime.callFunctionOn",json!({
-                "objectId":text(&owner["object"],"objectId")?,"returnByValue":true,
-                "arguments":hit.map(|(x,y)|json!([{"value":x-page.offset[0]},{"value":y-page.offset[1]}])).unwrap_or_else(||json!([])),
-                "functionDeclaration":r#"function(x,y){
-                    const r=this.getBoundingClientRect(),s=getComputedStyle(this)
-                    if(!r.width||!r.height)return [0,0,false]
-                    let visible=s.visibility==='visible'
-                    if(x!==undefined){
-                        let node=this
-                        while(node){
-                            const root=node.getRootNode()
-                            if(root.elementFromPoint(x,y)!==node){visible=false;break}
-                            node=root.host
-                        }
-                    }
-                    return [r.left+this.clientLeft+parseFloat(s.paddingLeft),r.top+this.clientTop+parseFloat(s.paddingTop),visible]
-                }"#
-            })).await?)?;
-            drop(group);
-            visible &= point[2] == true;
-            page.offset[0] += point[0].as_f64().context("invalid iframe position")?;
-            page.offset[1] += point[1].as_f64().context("invalid iframe position")?;
+            owners.push((page.clone(), key));
             if let Some((sid, target)) = self.browser.wire.state(|s| {
                 s.targets
                     .iter()
@@ -542,6 +530,59 @@ impl<'a> Page<'a> {
                 page.id = target;
             }
             page.frame = Some(key.clone());
+        }
+        for (parent, key) in owners.into_iter().rev() {
+            let backend = parent.owner_backend(key).await?;
+            let group = super::locator::Group {
+                page: &parent,
+                name: uuid::Uuid::new_v4().to_string(),
+            };
+            let owner = parent
+                .call(
+                    "DOM.resolveNode",
+                    json!({"backendNodeId":backend,
+                    "executionContextId":parent.world(false).await?,"objectGroup":group.name}),
+                )
+                .await?;
+            let args = hit
+                .map(|(x, y)| {
+                    json!([
+                        {"value":x+page.offset[0]},{"value":y+page.offset[1]},{"value":align}
+                    ])
+                })
+                .unwrap_or_else(|| json!([]));
+            let point=super::value(parent.call("Runtime.callFunctionOn",json!({
+                "objectId":text(&owner["object"],"objectId")?,"returnByValue":true,
+                "arguments":args,
+                "functionDeclaration":r#"function(x,y,align){
+                    if(align)this.scrollIntoView({block:align,inline:align,behavior:"instant"})
+                    const r=this.getBoundingClientRect(),s=getComputedStyle(this)
+                    if(!r.width||!r.height)return [0,0,false]
+                    let left=r.left+this.clientLeft+parseFloat(s.paddingLeft)
+                    let top=r.top+this.clientTop+parseFloat(s.paddingTop)
+                    let visible=s.visibility==='visible'
+                    if(x!==undefined){
+                        // Account for axis-aligned scaling of the frame.
+                        // Convert this point only, not the child viewport.
+                        if(this.offsetWidth && this.offsetHeight &&
+                            (s.transform!=="none"||Math.abs(r.width-this.offsetWidth)>0.5||Math.abs(r.height-this.offsetHeight)>0.5)){
+                            left=r.left+(left-r.left+x)*r.width/this.offsetWidth-x
+                            top=r.top+(top-r.top+y)*r.height/this.offsetHeight-y
+                        }
+                        let node=this
+                        while(node){
+                            const root=node.getRootNode()
+                            if(root.elementFromPoint(left+x,top+y)!==node){visible=false;break}
+                            node=root.host
+                        }
+                    }
+                    return [left,top,visible]
+                }"#
+            })).await?)?;
+            drop(group);
+            visible &= point[2] == true;
+            page.offset[0] += point[0].as_f64().context("invalid iframe position")?;
+            page.offset[1] += point[1].as_f64().context("invalid iframe position")?;
         }
         Ok((page, visible))
     }

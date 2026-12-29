@@ -43,6 +43,20 @@ pub(super) fn prepare_command(p: &mut Value) -> Result<()> {
         );
         *raw = json!(ms.ceil() as u64);
     }
+    if matches!(
+        p["action"].as_str(),
+        Some("click" | "dblclick" | "hover" | "tap" | "check" | "uncheck" | "drag" | "drop")
+    ) {
+        ensure!(
+            p.get("scroll")
+                .is_none_or(|mode| mode == "auto" || mode == "none"),
+            "scroll must be auto or none"
+        );
+        if let Some(position) = p.get("position") {
+            number(position, "x")?;
+            number(position, "y")?;
+        }
+    }
     if matches!(p["action"].as_str(), Some("add-script" | "add-style")) {
         ensure!(
             matches!((p.get("url"), p.get("content")), (Some(Value::String(s)), None) | (None, Some(Value::String(s))) if !s.is_empty()),

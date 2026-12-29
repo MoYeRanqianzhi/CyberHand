@@ -354,8 +354,15 @@ impl Renderer<'_> {
                 };
                 self.invoke("page", "setViewportSize", &args)
             }
-            "click" | "mouse_click_xy" | "mouse_down" | "mouse_up" => {
+            "click" | "hover" | "drag" | "mouse_click_xy" | "mouse_down" | "mouse_up" => {
                 let (receiver, owner, method, args) = match name {
+                    "hover" => (target()?, "Locator", "hover", String::new()),
+                    "drag" => (
+                        target()?,
+                        "Locator",
+                        "dragTo",
+                        self.locator(targets.get(1)?)?,
+                    ),
                     "mouse_click_xy" => (mouse.into(), "Mouse", "click", point("x", "y")?),
                     "mouse_down" => (mouse.into(), "Mouse", "down", String::new()),
                     "mouse_up" => (mouse.into(), "Mouse", "up", String::new()),
@@ -374,7 +381,9 @@ impl Renderer<'_> {
                 if let Some(button) = p["button"].as_str().filter(|s| *s != "left") {
                     opts.push(("button", self.member("MouseButton", button)?))
                 }
-                if let Some(keys) = p["modifiers"].as_array().filter(|keys| !keys.is_empty()) {
+                // An explicit empty list temporarily releases held
+                // modifiers. Preserve it in the generated program.
+                if let Some(keys) = p["modifiers"].as_array() {
                     let names = keys
                         .iter()
                         .map(|v| {
@@ -391,7 +400,26 @@ impl Renderer<'_> {
                         .collect::<Option<Vec<_>>>()?;
                     opts.push(("modifiers", self.list(names, "KeyboardModifier")));
                 }
-                for k in ["delay", "clickCount"] {
+                if let Some(mode) = p["scroll"].as_str() {
+                    opts.push(("scroll", self.member("ScrollMode", mode)?));
+                }
+                if p["trial"] == true {
+                    opts.push(("trial", self.boolean(true)));
+                }
+                for k in ["position", "sourcePosition", "targetPosition"] {
+                    if let Some(pos) = p.get(k) {
+                        let x = pos["x"].as_number()?;
+                        let y = pos["y"].as_number()?;
+                        let rendered = match self.language {
+                            Java => format!("{x}, {y}"),
+                            Csharp => format!("new() {{ X = {x}f, Y = {y}f }}"),
+                            Python => format!(r#"{{"x": {x}, "y": {y}}}"#),
+                            _ => format!("{{ x: {x}, y: {y} }}"),
+                        };
+                        opts.push((k, rendered));
+                    }
+                }
+                for k in ["delay", "clickCount", "steps"] {
                     if p.get(k).is_some() {
                         opts.push((k, number(k)?))
                     }
@@ -419,8 +447,7 @@ impl Renderer<'_> {
                 };
                 self.invoke(keyboard, "press", &self.quote(p["key"].as_str()?))
             }
-            "hover" => self.invoke(&target()?, "hover", ""),
-            "drag" => self.invoke(&target()?, "dragTo", &self.locator(targets.get(1)?)?),
+            "scroll_into_view" => self.invoke(&target()?, "scrollIntoViewIfNeeded", ""),
             "select_option" => {
                 self.invoke(&target()?, "selectOption", &self.strings(&p["values"])?)
             }
@@ -582,7 +609,7 @@ impl Gateway {
         let mut requested = Vec::new();
         match name {
             "type" | "verify_value" => requested.push((&p["target"], true)),
-            "click" | "hover" | "select_option" | "verify_list_visible" => {
+            "click" | "hover" | "scroll_into_view" | "select_option" | "verify_list_visible" => {
                 requested.push((&p["target"], false))
             }
             "take_screenshot" if p.get("target").is_some() => requested.push((&p["target"], false)),

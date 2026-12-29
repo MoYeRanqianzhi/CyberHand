@@ -1104,6 +1104,10 @@ await expect(page).toHaveURL(url => url.pathname === "/orders")
 
 `check()` 和 `uncheck()` 先读取当前状态。状态已经符合要求时，即使控件隐藏或禁用，也不会点击。要切换单选按钮，请勾选同组的另一个选项。
 
+点击、悬停、轻触、勾选和拖放会自动滚动。用 `await button.click({scroll: "none", trial: true})` 检查当前位置能否点击。它不会滚动或发出点击。命令行可用 `ch browser click TARGET --scroll=none --trial`。需要点按长画布中的某个位置时，传入相对于内边距边缘的 `position: {x, y}`。
+
+MCP 的 `browser_scroll_into_view` 只滚动到目标。`browser_click`、`browser_hover` 和 `browser_drag` 支持 `scroll` 和 `trial`。拖放可以分别指定 `sourcePosition`、`targetPosition` 和移动步数 `steps`。
+
 ### 处理意外遮挡
 
 本地页面和 Playwright 通道都支持定位器处理器。连接远端时，脚本保留回调和它捕获的变量，远端只通知哪些重试点可以重新检查遮挡。取消或超时会停止等待，不会重放已经发出的点击。若回调还在运行，同一页面不会再次进入该回调。

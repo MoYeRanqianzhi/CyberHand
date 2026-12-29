@@ -547,7 +547,11 @@ impl<'b> Page<'b> {
                 // The engine accounts for all clipping ancestors and
                 // display:contents. Only missing layout or a replaced
                 // element calls for another sample.
-                let params = json!({"objectId":response["result"]["objectId"]});
+                let mut params = json!({"objectId":response["result"]["objectId"]});
+                if let Some(position) = options.get("position").filter(|v| v.is_object()) {
+                    params["rect"] =
+                        json!({"x":position["x"],"y":position["y"],"width":1,"height":1});
+                }
                 return match self.call("DOM.scrollIntoViewIfNeeded", params).await {
                     Ok(_) => Ok(json!(true)),
                     Err(e)
@@ -579,18 +583,32 @@ impl<'b> Page<'b> {
                 .await?;
             return Ok(node["node"].take());
         }
-        value(response)
+        let mut result = value(response)?;
+        if let Some(id) = &self.frame
+            && matches!(
+                operation,
+                "click" | "dblclick" | "check" | "uncheck" | "hover" | "tap" | "drag" | "drop"
+            )
+            && result.get("box").is_some()
+        {
+            // Frame traversal is only needed for pointer targets inside
+            // an iframe. Keep its protocol state out of every locator
+            // future, including nested input and observation calls.
+            Box::pin(self.frame_point(id, &mut result, options)).await?;
+        }
+        Ok(result)
     }
 
     pub(super) async fn query(
         &self,
         locator: &Locator,
         operation: &str,
-        options: Value,
+        mut options: Value,
     ) -> Result<Value> {
         let limit = super::actions::duration(&options);
         let deadline = (!limit.is_zero()).then(|| Instant::now() + limit);
         let mut point = None;
+        let mut alignment = 0usize;
         loop {
             let result = match self.resolve(locator, operation, &options).await {
                 Ok(r) => r,
@@ -608,6 +626,23 @@ impl<'b> Page<'b> {
             };
             let reason = if let Some(reason) = result["retry"].as_str() {
                 point = None;
+                if result["realign"] == true {
+                    // A position can be outside the visible part of a
+                    // large element. Ask the renderer for just that
+                    // rectangle. For sticky headers, try other edges.
+                    let scroll = options["scroll"] != "none";
+                    if scroll && result["reveal"] == true && alignment == 0 {
+                        self.resolve(locator, "scroll", &options).await?;
+                        alignment = 1;
+                        continue;
+                    }
+                    ensure!(options["force"] != true, "{reason}");
+                    if scroll {
+                        let edges = ["end", "center", "start", "nearest"];
+                        options["_align"] = json!(edges[alignment % edges.len()]);
+                        alignment = alignment.wrapping_add(1);
+                    }
+                }
                 reason
             } else if result.get("box").is_some()
                 && result.get("x").is_some()
