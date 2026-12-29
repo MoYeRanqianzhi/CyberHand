@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Mutex, time::Instant};
+mod android;
 pub(crate) mod command;
 mod connection;
 mod debug;
@@ -126,9 +127,9 @@ pub(crate) enum Access {
 }
 
 struct Instance {
-    // An app's privileged inspector lives only for its launching run.
+    // The privileged application or device inspector belongs to one run.
     // A direct CLI session instead has an explicit close lifecycle.
-    electron_owner: Option<uuid::Uuid>,
+    script_owner: Option<uuid::Uuid>,
     binding: Option<Rc<server::Binding>>,
     control: Option<review::Control>,
     debugger: debug::Debugger,
@@ -174,6 +175,7 @@ pub(crate) struct Pool(
     // These settings never travel in a command. Only the embedding
     // host can grant access to a launch path, profile or initial state.
     Option<Rc<profile::Defaults>>,
+    Rc<RefCell<android::Store>>,
 );
 
 fn session_name(p: &Value) -> Result<&str> {
@@ -215,6 +217,7 @@ impl Pool {
             Default::default(),
             Default::default(),
             defaults,
+            Default::default(),
         )
     }
     pub async fn release_all(&self, owner: &Controller) {
@@ -224,6 +227,7 @@ impl Pool {
     // No final browser command is required. An interrupted script may
     // have registrations in several sessions or only an API request.
     async fn release_sessions(&self, owner: &Controller, run: Option<uuid::Uuid>) {
+        self.4.borrow_mut().release(owner, run);
         self.2
             .borrow_mut()
             .retain(|(id, key), _| id != &owner.key || run.is_some_and(|run| run != *key));
@@ -241,6 +245,7 @@ impl Pool {
 
     pub async fn shutdown(&self) {
         self.2.borrow_mut().clear();
+        *self.4.borrow_mut() = Default::default();
         let entries = std::mem::take(&mut *self.0.borrow_mut());
         futures_util::future::join_all(entries.into_values().map(|slot| async move {
             if let Some(entry) = slot.state.lock().await.take() {
@@ -252,6 +257,7 @@ impl Pool {
 
     pub async fn release_run(&self, owner: &Controller, name: &str, run: Option<uuid::Uuid>) {
         if let Some(id) = run {
+            self.4.borrow_mut().release(owner, Some(id));
             self.2.borrow_mut().remove(&(owner.key.clone(), id));
         }
         let slot = self
@@ -264,9 +270,7 @@ impl Pool {
             let Some(instance) = state.as_mut() else {
                 return;
             };
-            if instance.electron_owner.is_some()
-                && (run.is_none() || instance.electron_owner == run)
-            {
+            if instance.script_owner.is_some() && (run.is_none() || instance.script_owner == run) {
                 let app = state.take().unwrap();
                 let _ = Box::pin(app.browser.close()).await;
                 return;
@@ -337,7 +341,7 @@ impl Pool {
             .min()
     }
     pub fn empty(&self) -> bool {
-        self.0.borrow().is_empty()
+        self.0.borrow().is_empty() && self.4.borrow().empty()
     }
 
     pub async fn reap(&self) {
@@ -524,10 +528,17 @@ impl Pool {
         mut p: Value,
         upload: Option<tempfile::TempDir>,
     ) -> Result<Value> {
+        let mobile = p.get("androidDevice").is_some() && p["action"] == "open";
+        if mobile {
+            ensure!(
+                p.get("preset").is_none() && p.get("electron").is_none(),
+                "Android pages use the device's preset"
+            );
+        }
         let defaults = self
             .3
             .as_deref()
-            .filter(|_| matches!(p["action"].as_str(), Some("open" | "launch-server")));
+            .filter(|_| !mobile && matches!(p["action"].as_str(), Some("open" | "launch-server")));
         let registry = defaults
             .and_then(|settings| settings.registry.as_ref())
             .filter(|registry| p["action"] == "open" && registry.includes(&p));
@@ -559,6 +570,9 @@ impl Pool {
                 p.get("files").is_none(),
                 "file transfer requires explicit host authorization"
             );
+        }
+        if action.starts_with("android-") {
+            return Box::pin(self.android(home, owner, &p, &action)).await;
         }
         let scoped_api = action == "api-new" && p["scoped"] == true;
         if (action.starts_with("api-") && action != "api-fetch" && !scoped_api)
@@ -674,7 +688,16 @@ impl Pool {
                 "HTTP origin filtering requires a locally launched browser"
             );
             let profile = profile::Profile::configured(home, owner, &name, &p, access, defaults)?;
-            let electron_owner = if profile.electron.is_some() && access != Access::Direct {
+            let script_owner = if mobile {
+                ensure!(
+                    profile.electron.is_none()
+                        && profile.launch.profile.is_none()
+                        && profile.launch.browser == Engine::Chromium
+                        && self.3.as_ref().is_none_or(|d| d.origin_policy.is_none()),
+                    "expected an authorized Android browser session"
+                );
+                Some(android::run_id(&p)?)
+            } else if profile.electron.is_some() && access != Access::Direct {
                 ensure!(
                     p.get("preset").is_some(),
                     "a script requires a named Electron preset"
@@ -702,7 +725,7 @@ impl Pool {
                 }
             }
             let label = format!("{} · {name}", owner.label);
-            let attached = matches!(action.as_str(), "attach" | "connect");
+            let attached = mobile || matches!(action.as_str(), "attach" | "connect");
             let (mut browser, binding) = if action == "connect" {
                 ensure!(
                     profile.launch.profile.is_none(),
@@ -711,7 +734,9 @@ impl Pool {
                 let client = Box::pin(self.connect_playwright(owner, &profile, &p, access)).await?;
                 (Session::Playwright(Box::new(client)), None)
             } else {
-                let mut browser = if let Some(options) = &profile.electron {
+                let mut browser = if mobile {
+                    Box::pin(self.android_browser(owner, &p)).await?
+                } else if let Some(options) = &profile.electron {
                     Box::pin(Browser::launch_electron((**options).clone())).await?
                 } else if action == "attach" {
                     Box::pin(connection::attach(&profile, &label, remote, &p, access)).await?
@@ -796,7 +821,7 @@ impl Pool {
             let debugger = debug::Debugger::default();
             let browser_has_page = !browser.selected().is_empty();
             *state = Some(Instance {
-                electron_owner,
+                script_owner,
                 binding: binding.map(Rc::new),
                 control: None,
                 scripts: Default::default(),
@@ -871,13 +896,15 @@ impl Pool {
         let entry = state
             .as_mut()
             .context("browser disconnected. Explicitly reopen the session")?;
-        if entry.profile.electron.is_some() && access != Access::Direct {
+        if (entry.script_owner.is_some() || entry.profile.electron.is_some())
+            && access != Access::Direct
+        {
             let run = p["_site"]["run"]
                 .as_str()
                 .and_then(|s| uuid::Uuid::parse_str(s).ok());
             ensure!(
-                run.is_some() && run == entry.electron_owner,
-                "Electron belongs to another run"
+                run.is_some() && run == entry.script_owner,
+                "application or device belongs to another run"
             );
         }
         if let Some(expected) = p.get("browserId") {

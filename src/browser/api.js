@@ -1352,8 +1352,9 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             return __chElectron(app,app._openApp,options,attachHandles,delay,errors)
         }
     }
+    const _android=__chAndroid(host,delay,errors,name=>session(name||autoName("android")))
     const browser=session()
-    return {browser,_electron,page:browser.page(),request:__chRequestFactory(host,undefined,defaults),...engines,expect:__chExpect(delay,host),selectors,devices,errors}
+    return {browser,_electron,_android,page:browser.page(),request:__chRequestFactory(host,undefined,defaults),...engines,expect:__chExpect(delay,host),selectors,devices,errors}
 }
 
 // Registrations are private to the live page object in this interpreter.

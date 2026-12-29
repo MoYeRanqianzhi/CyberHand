@@ -45,6 +45,7 @@ fn file_path(action: &str) -> bool {
     matches!(
         action,
         "screenshot"
+            | "android-screenshot"
             | "pdf"
             | "state-save"
             | "api-storage-state"
@@ -383,7 +384,15 @@ pub(crate) fn prepare(
         .or_else(|| p.get("path").filter(|_| file_path(&action)));
     if let Some(name) = name {
         let path = name.as_str().context("expected file name")?;
-        if matches!(action.as_str(), "add-init-script" | "selector-source") {
+        if matches!(action.as_str(), "android-push" | "android-install") {
+            ensure!(p.get("base64").is_none(), "choose a file or Android bytes");
+            let (_, file) = files::browser_input(root, access, path)?;
+            let mut data = Vec::new();
+            file.take((64 << 20) + 1).read_to_end(&mut data)?;
+            ensure!(data.len() <= 64 << 20, "Android transfer exceeds 64 MiB");
+            p["base64"] = json!(STANDARD.encode(data));
+            p.as_object_mut().unwrap().remove("filename");
+        } else if matches!(action.as_str(), "add-init-script" | "selector-source") {
             ensure!(
                 p.get("code").is_none(),
                 "supply either a file or inline code"

@@ -23,7 +23,7 @@ const SUITE: &str = concat!(
     "\n",
     include_str!("cli/testing/fixtures.js"),
 );
-const SUITE_PRELUDE: &str = "const process={env:args.env??{}};const __chTestAPI=__chSuite({browser,request,chromium,firefox,webkit,_electron,expect,selectors,devices,errors},__chBrowserDefaults);const {test,mergeTests,mergeExpects,defineConfig,console}=__chTestAPI;";
+const SUITE_PRELUDE: &str = "const process={env:args.env??{}};const __chTestAPI=__chSuite({browser,request,chromium,firefox,webkit,_electron,_android,expect,selectors,devices,errors},__chBrowserDefaults);const {test,mergeTests,mergeExpects,defineConfig,console}=__chTestAPI;";
 const LOCATOR_TEXT: &str = cyberhand_computer_use::browser::Locator::JAVASCRIPT_FORMATTER;
 const ARIA_MATCHER: &str = cyberhand_computer_use::browser::AriaOptions::JAVASCRIPT_MATCHER;
 const BROWSER: &str = concat!(
@@ -32,6 +32,8 @@ const BROWSER: &str = concat!(
     include_str!("browser/cdp.js"),
     "\n",
     include_str!("browser/electron.js"),
+    "\n",
+    include_str!("browser/android.js"),
     "\n",
     include_str!("browser/debug.js"),
     "\n",
@@ -49,7 +51,7 @@ const BROWSER: &str = concat!(
     "\n",
     include_str!("browser/websocket.js"),
 );
-const PRELUDE: &str = "const {Blob,File,FormData,multipart:__chMultipart}=__chFormTypes();const __chBrowserDefaults={};const {browser,page,request,chromium,firefox,webkit,_electron,expect,selectors,devices,errors}=__browserAPI(tools.browser,__chDelay,__chBrowserDefaults);const {AbortController,AbortSignal,setTimeout,clearTimeout}=__chAbortTypes();";
+const PRELUDE: &str = "const {Blob,File,FormData,multipart:__chMultipart}=__chFormTypes();const __chBrowserDefaults={};const {browser,page,request,chromium,firefox,webkit,_electron,_android,expect,selectors,devices,errors}=__browserAPI(tools.browser,__chDelay,__chBrowserDefaults);const {AbortController,AbortSignal,setTimeout,clearTimeout}=__chAbortTypes();";
 
 /// Workflow identity is captured in Rust closures, never read from JS
 /// arguments. A retained method cannot reopen a finished group.
@@ -150,6 +152,7 @@ fn browser_data(args: &mut Value) -> bool {
             &["body", "bodyBase64", "json", "postData", "postDataBase64"],
         ),
         Some("upload" | "drop") => (false, &["payloads"]),
+        Some("android-push" | "android-install" | "android-write") => (false, &["base64"]),
         Some("expect-screenshot") => (false, &["expected"]),
         Some("set-content") => (false, &["html"]),
         Some("add-script" | "add-style") => (false, &["content"]),
@@ -647,7 +650,7 @@ impl Script {
                 code.push_str("\n;return await __chTestAPI.run()\n");
             }
             if hook {
-                code.insert_str(0, "const __chTestAPI={chromium,firefox,webkit,_electron,expect,selectors,devices,request,errors};");
+                code.insert_str(0, "const __chTestAPI={chromium,firefox,webkit,_electron,_android,expect,selectors,devices,request,errors};");
             }
             code.insert_str(0, PRELUDE);
             code.push_str("\n}finally{expect._finish()}\n");

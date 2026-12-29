@@ -449,6 +449,7 @@ async fn serve(service: std::sync::Weak<Service>, mut rx: mpsc::UnboundedReceive
             .unwrap_or_default(),
         Default::default(),
         None,
+        Default::default(),
     );
     let mut jobs = JoinSet::new();
     let panels = super::review::Panels::default();

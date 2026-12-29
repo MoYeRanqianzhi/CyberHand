@@ -417,6 +417,47 @@ try {
 
 Rust 宿主通过 `Browser::launch_electron(ElectronLaunch)` 启动应用，使用 `first_electron_window` 获取窗口，使用 `page(Some(&tab.id))` 取得页面。显式开启 `allow_main_process` 后可通过 `electron_evaluate` 传递 JSON 参数。应用与浏览器的关闭都由 `Browser::close` 负责。
 
+### 操作 Android 测试设备
+
+`_android` 连接本机已经获准访问测试设备的 ADB 服务。在配置目录的 `browser.jsonc` 中按序列号授权。只使用专门用于测试的手机或模拟器。默认端口是 5037。脚本可以选择预设，不能更换服务或扩大权限。
+
+```json
+{
+  "presets": {
+    "android": {
+      "android": {
+        "serial": "emulator-5554",
+        "webViews": ["example.shop"],
+        "screenshot": true
+      }
+    }
+  }
+}
+```
+
+```js
+const [device] = await _android.devices()
+if (!device) throw Error("测试设备未连接")
+try {
+    const view = await device.webView({pkg: "example.shop"}, {timeout: 5000})
+    const page = await view.page()
+    await page.getByRole("button", {name: "保存"}).click()
+    return [device.model(), await page.title()]
+} finally {
+    await device.close()
+}
+```
+
+应用须主动开启 WebView 调试。已有视图可用 `device.webViews()` 枚举。无法按进程名识别时可在预设中用 `socketNames` 指定完整调试套接字名，再用 `device.webView({socketName})` 获取。页面通过设备上的套接字连接，不开放主机调试端口。`device.screenshot()` 返回设备屏幕的 PNG，`page.screenshot()` 只截页面。文件读写遵循当前工作区授权。
+
+`_android.devices({preset: "lab"})` 使用指定预设。`android` 可填多个设备配置组成的数组。当前运行持有设备，在同一 CyberHand 配置目录内其他控制者无法同时使用。关闭设备或结束运行时释放连接。重新连接的设备需要新句柄。Rust 应用使用 `browser::android::AndroidDevice::find(AndroidOptions)`，调用 `web_views` 和 `connect_to_web_view` 后得到普通 `Browser`。
+
+设备命令和文件传送默认关闭。只为受信任的运行环境开放所需项目。
+
+- `shell` 和 `open` 数组分别列出 `device.shell(command)` 和 `device.open(command)` 允许的完整字符串。后者返回可写的数据流，授权交互式命令会一并授予其接受输入的能力。
+- `push` 数组列出 `device.push(file, destination)` 可写的完整测试文件路径，仅允许 `/data/local/tmp/` 的直接子文件。写入可覆盖同名文件。
+- `installApks` 将每个获准测试 APK 的小写 SHA-256 摘要映射到安装参数数组。`device.installApk(file)` 使用这组参数。文件可用授权路径或 `Uint8Array` 表示。
+
 ### 连接 Playwright 服务器
 
 宿主在 `browser.jsonc` 的 `presets` 下配置命名预设，例如给 `lab` 设置 `browserName`、`wsEndpoint` 和 `contextOptions`。需要握手请求头时在同一预设使用 `wsHeaders`。每个新建的上下文独立应用这些默认设置。可以直接用 `tab-new URL --isolated-context=review` 创建首个页面，之后在同一连接中再次指定这个名称会复用该上下文。借用已打开的上下文会保留其原有设置和页面。

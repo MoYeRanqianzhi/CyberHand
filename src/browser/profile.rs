@@ -295,6 +295,10 @@ impl Profile {
             defaults.is_null() || defaults.is_object(),
             "configuration must be an object"
         );
+        ensure!(
+            defaults.get("android").is_none(),
+            "use _android.devices for this preset"
+        );
         let option = |key: &str| p.get(key).or_else(|| defaults.get(key));
         let launch_options = defaults["browser"]
             .get("launchOptions")
@@ -697,7 +701,11 @@ impl Profile {
             p["action"] != "attach" || context.get("device").is_none(),
             "device presets require a new browser. Use a separate isolated session"
         );
-        if p["action"] != "attach" && electron.is_none() && context.get("viewport").is_none() {
+        if p["action"] != "attach"
+            && p.get("androidDevice").is_none()
+            && electron.is_none()
+            && context.get("viewport").is_none()
+        {
             context["viewport"] = json!({"width":1280,"height":720});
         }
         if p["action"] == "open"

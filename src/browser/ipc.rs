@@ -64,7 +64,9 @@ async fn connect(home: &Path, p: &Value, allow_test: bool) -> Result<Option<Box<
         ensure!(
             matches!(
                 p["action"].as_str(),
-                Some("open" | "attach" | "connect" | "launch-server" | "api-new")
+                Some(
+                    "open" | "attach" | "connect" | "launch-server" | "api-new" | "android-devices"
+                )
             ),
             "no running browser session. Use browser open first"
         );
@@ -202,7 +204,10 @@ impl ScriptClient {
         // also asked for a file. Plain tool calls keep artifact receipts.
         let bytes = super::command::return_contents(&p);
         let mut row = request(pipe, p, Access::Tool, &self.owner, self.root.as_deref()).await?;
-        self.published |= matches!(action.as_str(), "launch-server" | "bind");
+        self.published |= matches!(
+            action.as_str(),
+            "launch-server" | "bind" | "android-devices"
+        );
         if !bytes
             && matches!(
                 action.as_str(),

@@ -806,9 +806,10 @@ pub(crate) fn prepare(p: &mut Value) -> Result<Option<PathBuf>> {
 pub(crate) fn return_contents(p: &Value) -> bool {
     p.get("_site").is_some()
         && match p["action"].as_str() {
-            Some("pdf" | "screenshot" | "expect-screenshot" | "cdp-tracing-stop") => {
-                p["_bytes"] == true
-            }
+            Some(
+                "pdf" | "screenshot" | "android-screenshot" | "android-shell" | "expect-screenshot"
+                | "cdp-tracing-stop",
+            ) => p["_bytes"] == true,
             Some("state-save" | "api-storage-state") => true,
             _ => false,
         }
@@ -959,6 +960,7 @@ fn publish_result(
         || matches!(
             action,
             "screenshot"
+                | "android-screenshot"
                 | "pdf"
                 | "video-stop"
                 | "page-video-save"

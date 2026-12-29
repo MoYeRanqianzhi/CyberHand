@@ -5212,6 +5212,155 @@ def check_cdp_downloads(cli,root,origin):
     print("CDP default policy protection, private downloads, cleanup and scoped video artifacts passed.")
 
 
+def check_android(cli, root):
+    """A local ADB fixture routes just one socket to a temporary browser."""
+    import select
+    import socket
+    import socketserver
+
+    (root/"home").mkdir(exist_ok=True)
+    cli("-s","phone","open","/first","--config=browser.json","--profile=android-test")
+    port,path=(root/"android-test"/"DevToolsActivePort").read_text().splitlines()[:2]
+    view="webview_devtools_remote_425"
+    expected=b"fixture\n"
+    payload=b"a"*65537
+    package=b"package"
+    seen=[]
+    opened=False
+    failed=[]
+    class Adb(socketserver.StreamRequestHandler):
+        def handle(self):
+            try:
+                self.dialogue()
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            except Exception as error:
+                failed.append(str(error))
+                raise
+
+        def request_text(self):
+            size=int(self.rfile.read(4),16)
+            return self.rfile.read(size).decode()
+
+        def dialogue(self):
+            nonlocal opened
+            command=self.request_text()
+            if command=="host:track-devices-l":
+                data=b"other device transport_id:1\nfixture device model:Test transport_id:234\n"
+                self.wfile.write(b"OKAY%04x"%len(data)+data)
+                self.rfile.read(1)
+                return
+            assert command=="host:transport-id:234",command
+            self.wfile.write(b"OKAY")
+            command=self.request_text()
+            seen.append(command)
+            self.wfile.write(b"OKAY")
+            if command=="exec:getprop ro.product.model":
+                self.wfile.write(b"Mobile test\n")
+            elif command=="exec:cat /proc/net/unix":
+                if opened:
+                    self.wfile.write(("0000: 0000 0000 00010000 0001 01 98 @"+view+"\n").encode())
+            elif command=="exec:ps -A -o PID,NAME":
+                self.wfile.write(b"PID NAME\n425 example.app\n")
+            elif command=="exec:fixture":
+                opened=True
+                self.wfile.write(expected)
+            elif command=="exec:screencap -p":
+                self.wfile.write(b"\x89PNG\r\n\x1a\n")
+            elif command=="shell:echo":
+                self.wfile.write(self.rfile.readline())
+                self.rfile.read(1)
+            elif command=="sync:":
+                def size():
+                    return int.from_bytes(self.rfile.read(4),"little")
+                assert self.rfile.read(4)==b"SEND"
+                assert self.rfile.read(size())==b"/data/local/tmp/test,420"
+                data=b""
+                while True:
+                    tag=self.rfile.read(4)
+                    n=size()
+                    if tag==b"DONE":
+                        break
+                    assert tag==b"DATA" and n<=65536
+                    data+=self.rfile.read(n)
+                assert data==payload
+                self.wfile.write(b"OKAY\0\0\0\0")
+            elif command=="exec:cmd package install -t -S 7":
+                assert self.rfile.read(7)==package
+                self.wfile.write(b"Success\n")
+            elif command=="localabstract:"+view:
+                line=self.rfile.readline()
+                assert line==b"GET /devtools/browser HTTP/1.1\r\n",line
+                with socket.create_connection(("127.0.0.1",int(port))) as chrome:
+                    chrome.sendall(("GET "+path+" HTTP/1.1\r\n").encode())
+                    while True:
+                        header=self.rfile.readline()
+                        chrome.sendall(header)
+                        if header==b"\r\n":
+                            break
+                    while True:
+                        ready=select.select([chrome,self.request],[],[],30)[0]
+                        if not ready:
+                            return
+                        for source in ready:
+                            data=source.recv(65536)
+                            if not data:
+                                return
+                            (self.request if source is chrome else chrome).sendall(data)
+            else:
+                raise AssertionError(command)
+
+    work=root/"mobile"
+    work.mkdir()
+    (work/"input.txt").write_bytes(payload)
+    with socketserver.ThreadingTCPServer(("127.0.0.1",0),Adb) as adb:
+        adb.daemon_threads=True
+        threading.Thread(target=adb.serve_forever,daemon=True).start()
+        preset={"serial":"fixture","port":adb.server_address[1],"shell":["fixture"],"open":["shell:echo"],
+                "webViews":["example.app"],"screenshot":True,"push":["/data/local/tmp/test"],
+                "installApks":{hashlib.sha256(package).hexdigest():["-t"]}}
+        (root/"home"/"browser.jsonc").write_text(json.dumps({"presets":{"android":{"android":preset}}}),encoding="utf8")
+        try:
+            data=cli("--browser-root=mobile",r"""
+                const [d]=await _android.devices()
+                const denied=[]
+                for(const op of [()=>_android.devices({port:2}),()=>d.shell("other"),()=>d.open("shell:other"),
+                    ()=>d.installApk(new Uint8Array([1])),()=>d.push("input.txt","/data/local/tmp/other"),
+                    ()=>d.screenshot({path:"../escape.png"})]){
+                    try{await op()}catch(e){denied.push(e.message)}
+                }
+                const prior=d.webViews().length, pending=d.webView({pkg:"example.app"},{timeout:5000})
+                const output=await d.shell("fixture")
+                const v=await pending, page=await v.page()
+                await page.setContent('<button onclick="this.innerText=1">Tap</button>')
+                await page.getByRole("button").click()
+                const value=await page.getByRole("button").innerText()
+                const image=await d.screenshot({path:"device.png"})
+                await d.push("input.txt","/data/local/tmp/test")
+                await d.installApk(new TextEncoder().encode("package"),{args:["-t"]})
+                const socket=await d.open("shell:echo")
+                await socket.write(new TextEncoder().encode("echo\n"))
+                const echoed=await new Promise(resolve=>socket.once("data",b=>resolve(b.toString())))
+                await socket.close()
+                let closed=0
+                d.on("close",()=>{closed++})
+                const same=(await _android.devices())[0]===d
+                await d.close()
+                await d.close()
+                return [d.serial(),d.model(),prior,v.pkg(),v.pid(),output.toString(),value,image.length,echoed,same,closed,denied]
+            """,entry="run")["result"]
+            assert data[:11]==["fixture","Mobile test",0,"example.app",425,"fixture\n","1",8,"echo\n",True,1],data
+            assert len(data[-1])==6 and not failed,(data,failed)
+            assert (work/"device.png").read_bytes()==b"\x89PNG\r\n\x1a\n"
+            assert cli('return (await _android.devices())[0].serial()',entry="run")["result"]=="fixture"
+            assert cli('return (await _android.devices())[0].serial()',entry="run")["result"]=="fixture"
+            assert "exec:other" not in seen and "shell:other" not in seen
+            print("Android grants, device lease, binary transfers, events and WebView page passed.")
+        finally:
+            adb.shutdown()
+            cli("-s","phone","close")
+
+
 def check_cdp(cli, root, origin):
     """Use only the private test browser's published debugger endpoint."""
     (root/"home").mkdir(exist_ok=True)
@@ -6590,6 +6739,7 @@ def check(folder, binary, server, engine=None):
         a = cli(*open_args, "--webmcp")
         check_webmcp(cli,"chromium")
         check_string_evaluation(cli)
+        check_android(cli, root)
         check_cdp(cli, root, origin)
         check_cdp_sessions(cli, origin)
         check_chromium_tracing(cli, root)
