@@ -105,8 +105,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process"] }
 
 # The isolated transport fixture plays the user on a separate X connection.

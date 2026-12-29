@@ -1,10 +1,18 @@
 //! Common physical input boundary. Mouse and key events are only issued here,
 //! never by an accessibility target or an untrusted transport command.
 mod capture;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 mod stop;
 #[cfg(windows)]
 #[doc(hidden)]
 pub use capture::capture_helper;
+#[cfg(target_os = "macos")]
+use macos::KeyboardTarget;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::Native;
+#[cfg(target_os = "macos")]
+pub use macos::{ScreenCapture, displays, pointer, run_with_appkit, virtual_key as macos_key_code};
 pub(crate) use stop::StopSource;
 pub use stop::{Cancellation, StopToken};
 #[cfg(windows)]
@@ -631,7 +639,7 @@ impl CaptureSource {
         {
             ScreenCapture::bound(&self.display, region, self.grant.clone())
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             ScreenCapture::for_region(&self.display, region)
         }
@@ -685,6 +693,8 @@ impl Desktop {
     /// already request the permissions they need after validation.
     pub async fn authorize_input(&self) -> Result<()> {
         self.native.interrupt.check()?;
+        #[cfg(target_os = "macos")]
+        self.native.authorize()?;
         #[cfg(target_os = "linux")]
         if let Some(n) = self.wayland() {
             // Upgrading a read-only grant changes the monitor binding.
@@ -1001,7 +1011,7 @@ impl Desktop {
         // The first point is reached before pressing. Keep the guard live
         // across each await, including a pause at a repeated vertex.
         self.target().await?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let (source, hold) = (self.native.pointer_window()?, self.down(button)?);
         #[cfg(target_os = "linux")]
         let (source, hold) = match &self.native {
@@ -1207,6 +1217,9 @@ impl Desktop {
         // A passive listener can join while a chord is being held across
         // awaits. Publish ownership before pressing and drop it *after*
         // releasing, including on cancellation. A tap never spans an await.
+        // Quartz seeds its listener from hardware state and tags every
+        // synthetic event, so no additional ownership marker is needed.
+        #[cfg(not(target_os = "macos"))]
         let _ownership = (!keys.is_empty() && !matches!(a, Action::Press { .. }))
             .then(|| self.native.publish_hold(&keys))
             .transpose()?;
@@ -1273,6 +1286,10 @@ impl Desktop {
                 if matches!(a, Action::Double { .. }) {
                     sleep(Duration::from_millis(50)).await;
                     self.target().await?;
+                    // Quartz does not infer consecutive taps from time alone.
+                    // Mark just the second press and its matching release.
+                    #[cfg(target_os = "macos")]
+                    self.native.second_click();
                     self.down(*button)?.release()?;
                 }
             }

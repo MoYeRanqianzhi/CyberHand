@@ -383,8 +383,11 @@ mod tests {
     #[test]
     fn an_old_result_cannot_populate_a_new_draft_with_the_same_path() {
         let mut input = Input::default();
-        // Use the bundled image so this test also runs from a crates.io archive.
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/afterglow.webp");
+        // Keep the real file read, including the path-reuse race, when a
+        // test executable runs on a different machine from its compiler.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("afterglow.webp");
+        fs::write(&path, include_bytes!("../assets/afterglow.webp")).unwrap();
         let mut cache = Thumbnails::default();
         assert!(input.attach(path.clone()));
         let first = input.files[0].id;

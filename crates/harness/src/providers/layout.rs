@@ -1,7 +1,7 @@
 //! Build the hit map during layout. Scrolled-off rows remain in keyboard
 //! order but their pointer targets are clipped to the visible viewport.
 use super::{
-    draw::{Icon, Painter, Rect, r},
+    draw::{Icon, Ink, Lens, Painter, Rect, r},
     form::{Form, MODES, SERVICE, api_name},
     page::{Action, Geometry, Hit, Page, Scroll},
 };
@@ -28,12 +28,13 @@ pub fn paint(p: &mut Painter<'_>, page: &Page, width: f32, height: f32) -> Geome
         side,
         area: None,
     };
-    ui.p.pix.fill(super::draw::color(ui.p.theme.bg, 255));
+    ui.p.clear();
     ui.sidebar();
     match &page.form {
         Some(form) => ui.editor(form),
         None => ui.overview(),
     }
+    ui.caption();
     if page.menu.is_some() {
         ui.menu();
     }
@@ -116,49 +117,39 @@ impl Ui<'_, '_> {
         if max > 0. {
             let len = (view.h * (view.h / content)).max(32.).min(view.h);
             let y = view.y + (view.h - len) * (self.page.scroll[i] / max).clamp(0., 1.);
-            let thumb = r(view.x + view.w - 10., y, 6., len);
-            self.p
-                .shade(thumb, 3., self.p.theme.muted, self.p.theme.muted, 98);
+            let thumb = r(view.x + view.w - 9., y, 4., len);
+            self.p.wash(thumb, 3., 0x1c315b, 117);
+            self.p.wash(thumb.inset(1.), 2., 0xe2f3ff, 111);
             self.geo.scroll[i] = Scroll { view, max, thumb };
         }
     }
 
     fn button(&mut self, b: Rect, label: &str, icon: Option<Icon>, style: Style, action: Action) {
-        let t = self.p.theme;
         let (hot, focus) = self.hit(b, action);
-        let ink = match style {
-            Style::Primary => {
-                let colors = if hot {
-                    (0x3b87ee, 0x5468e5)
-                } else {
-                    (0x3079db, 0x505ed8)
-                };
-                self.p.shade(b, 10., colors.0, colors.1, 255);
-                0xffffff
-            }
-            Style::Destructive => {
-                self.p.fill(b, 10., 0xb33a45);
-                0xffffff
-            }
-            _ => {
-                if hot || style == Style::Plain {
-                    self.p.fill(b, 10., if hot { t.hover } else { t.card });
-                }
-                if style == Style::Plain {
-                    self.p.outline(b, 10., t.line, 1.);
-                }
-                if style == Style::Danger {
-                    t.danger
-                } else if hot {
-                    t.accent
-                } else {
-                    t.sub
-                }
-            }
+        let radius = b.h * 0.5;
+        let surface = match style {
+            Style::Primary => Some(Lens::Primary),
+            Style::Destructive => Some(Lens::Danger),
+            Style::Danger if hot => Some(Lens::Danger),
+            Style::Plain | Style::Quiet if hot => Some(Lens::Hover),
+            Style::Plain => Some(Lens::Clear),
+            Style::Danger => Some(Lens::Caution),
+            Style::Quiet => None,
         };
-        if focus && self.page.keyboard {
-            self.p.outline(b.inset(-2.), 12., t.accent, 1.6);
+        if let Some(material) = surface {
+            self.p.lens(b, radius, material);
+            if hot && matches!(style, Style::Primary | Style::Destructive) {
+                self.p.wash(b, radius, 0xebfaff, 49);
+            }
         }
+        if focus && self.page.keyboard {
+            self.p.focus(b.inset(-2.), radius + 2.);
+        }
+        let ink = if !hot && style == Style::Quiet {
+            Ink::Body
+        } else {
+            Ink::Strong
+        };
         if let Some(icon) = icon {
             let w = if label.is_empty() {
                 0.
@@ -177,17 +168,15 @@ impl Ui<'_, '_> {
     }
 
     fn badge(&mut self, x: f32, y: f32, text: &str, good: bool) -> f32 {
-        let t = self.p.theme;
         let w = self.p.width(text, 11.5) + 19.;
         let b = r(x, y - 11., w, 22.);
-        self.p.fill(b, 7., if good { t.good } else { t.selected });
         self.p
-            .center(b, text, 11.5, if good { t.green } else { t.accent });
+            .lens(b, 11., if good { Lens::Positive } else { Lens::Hover });
+        self.p.center(b, text, 11.5, Ink::Strong);
         w
     }
 
     fn field(&mut self, b: Rect, key: &'static str, label: &str, hint: &str) {
-        let t = self.p.theme;
         let search = key == "search";
         let locked = key == "id"
             && self
@@ -205,18 +194,21 @@ impl Ui<'_, '_> {
         }
         if !label.is_empty() {
             self.p
-                .title(r(b.x, b.y - 25., b.w, 21.), label, 12.5, t.sub);
+                .title(r(b.x, b.y - 25., b.w, 21.), label, 12.5, Ink::Body);
         }
-        self.p.fill(b, 10., if locked { t.hover } else { t.card });
-        self.p.outline(
-            b,
-            10.,
-            if focus || hot { t.accent } else { t.line },
-            if focus { 1.65 } else { 1. },
-        );
+        let radius = if search { b.h * 0.5 } else { 15. };
+        if locked {
+            self.p.wash(b, radius, 0x697ba5, 24);
+        } else {
+            self.p
+                .lens(b, radius, if hot { Lens::Hover } else { Lens::Field });
+            if focus {
+                self.p.focus(b, radius);
+            }
+        }
         let inner = if search {
             self.p
-                .icon(Icon::Search, b.x + 17., b.y + b.h * 0.5, 17., t.muted);
+                .icon(Icon::Search, b.x + 17., b.y + b.h * 0.5, 17., Ink::Hint);
             if !self.page.filter.is_empty() {
                 self.button(
                     r(b.x + b.w - 33., b.y + 4., 28., b.h - 8.),
@@ -245,60 +237,55 @@ impl Ui<'_, '_> {
                 r(inner.x + 2., inner.y, inner.w - 2., inner.h),
                 hint,
                 13.,
-                t.muted,
+                Ink::Hint,
             );
         }
         if focus {
             self.p.field_text(inner, &self.page.edit);
         } else if !value.is_empty() {
-            self.p
-                .text(inner, &value, 14., if locked { t.sub } else { t.text });
+            self.p.text(
+                inner,
+                &value,
+                14.,
+                if locked { Ink::Body } else { Ink::Strong },
+            );
         }
     }
 
     fn select(&mut self, b: Rect, key: &'static str, label: &str, value: &str) {
-        let t = self.p.theme;
         let (hot, focus) = self.hit(b, Action::Select(key));
         self.p
-            .title(r(b.x, b.y - 25., b.w, 21.), label, 12.5, t.sub);
-        self.p.fill(b, 10., if hot { t.hover } else { t.card });
-        self.p.outline(
-            b,
-            10.,
-            if focus { t.accent } else { t.line },
-            if focus { 1.6 } else { 1. },
-        );
+            .title(r(b.x, b.y - 25., b.w, 21.), label, 12.5, Ink::Body);
         self.p
-            .text(r(b.x + 12., b.y, b.w - 42., b.h), value, 14., t.text);
+            .lens(b, 15., if hot { Lens::Hover } else { Lens::Clear });
+        if focus {
+            self.p.focus(b, 15.);
+        }
         self.p
-            .icon(Icon::Down, b.x + b.w - 19., b.y + b.h / 2., 16., t.muted);
+            .text(r(b.x + 12., b.y, b.w - 42., b.h), value, 14., Ink::Strong);
+        self.p
+            .icon(Icon::Down, b.x + b.w - 19., b.y + b.h / 2., 16., Ink::Hint);
     }
 
     fn sidebar(&mut self) {
-        let t = self.p.theme;
         let tr = |z, e| self.page.lang.tr(z, e);
         let w = self.side;
         let h = self.height;
-        let (a, b) = if t.dark {
-            (0x1e283b, 0x201f30)
-        } else {
-            (0xe6f0ff, 0xefedfb)
-        };
-        self.p.shade(r(0., 0., w, h), 0., a, b, 255);
-        self.p.fill(r(w - 1., 0., 1., h), 0., t.line);
+        // Float a single translucent navigation lens inside the outer
+        // silhouette. The headroom also doubles as the window drag area.
+        // The shared shader draws the same contact pointer as the bar.
         self.p
-            .shade(r(20., 23., 36., 36.), 11., 0x1ac1d3, 0x665be5, 255);
-        self.p.icon(Icon::Layers, 38., 41., 24., 0xffffff);
+            .lens(r(16., 16., w - 16., h - 32.), 23., Lens::Sidebar);
         self.p
-            .title(r(67., 18., w - 73., 26.), "CyberHand", 17., t.text);
+            .title(r(69., 25., w - 81., 26.), "CyberHand", 17., Ink::Strong);
         self.p.text(
-            r(67., 41., w - 73., 20.),
+            r(69., 48., w - 81., 20.),
             tr("模型配置", "Model settings"),
             12.5,
-            t.sub,
+            Ink::Body,
         );
         self.field(
-            r(16., 82., w - 32., 37.),
+            r(27., 83., w - 38., 37.),
             "search",
             "",
             tr("搜索渠道或模型", "Find providers or models"),
@@ -306,22 +293,26 @@ impl Ui<'_, '_> {
         let catalog = &self.page.catalog;
         let sources = catalog.sources().count();
         self.p.title(
-            r(22., 136., w - 65., 25.),
+            r(34., 135., w - 80., 25.),
             if catalog.inline_file.is_some() {
                 tr("模型来源", "Sources")
             } else {
                 tr("渠道", "Providers")
             },
             13.,
-            t.sub,
+            Ink::Body,
         );
-        self.p
-            .center(r(w - 47., 136., 30., 25.), &sources.to_string(), 13., t.sub);
-        self.start(0, r(0., 167., w, h - 245.));
+        self.p.center(
+            r(w - 47., 136., 30., 25.),
+            &sources.to_string(),
+            13.,
+            Ink::Body,
+        );
+        self.start(0, r(16., 166., w - 16., h - 245.));
         let mut y = 171. - self.page.scroll[0];
         let current = catalog.source_for(&self.page.current);
         for name in catalog.sources().filter(|p| self.page.matches(p)) {
-            let b = r(12., y, w - 26., 57.);
+            let b = r(25., y, w - 38., 57.);
             y += 63.;
             let (hot, focus) = self.hit(b, Action::Provider(name.to_owned()));
             if b.clip(self.p.clip).h <= 0. {
@@ -333,35 +324,39 @@ impl Ui<'_, '_> {
                     .form
                     .as_ref()
                     .is_some_and(|f| !f.model && f.existing.is_none());
-            if selected {
-                self.p
-                    .shade(r(b.x, b.y + 2., b.w, b.h), 13., 0x385592, 0x7664bb, 20);
-                self.p.fill(b, 13., t.card);
-            } else if hot {
-                self.p.shade(b, 13., t.card, t.card, 160);
+            if selected || hot {
+                self.p.lens(
+                    b,
+                    18.,
+                    if selected {
+                        Lens::Selected
+                    } else {
+                        Lens::Hover
+                    },
+                );
             }
             if focus && self.page.keyboard {
-                self.p.outline(b, 13., t.accent, 1.6);
+                self.p.focus(b, 18.);
             }
             let (from, to) = gradient(name);
             self.p
-                .shade(r(b.x + 11., b.y + 12., 33., 33.), 10., from, to, 255);
+                .lens(r(b.x + 11., b.y + 12., 33., 33.), 12., Lens::Gem(from, to));
             if name.is_empty() {
                 self.p
-                    .icon(Icon::Layers, b.x + 27.5, b.y + 28.5, 22., 0xffffff);
+                    .icon(Icon::Layers, b.x + 27.5, b.y + 28.5, 22., Ink::Strong);
             } else {
                 self.p.center(
                     r(b.x + 11., b.y + 12., 33., 33.),
                     &initials(name),
                     16.,
-                    0xffffff,
+                    Ink::Strong,
                 );
             }
             self.p.title(
                 r(b.x + 55., b.y + 6., b.w - 75., 24.),
                 &clean(catalog.source_label(name)),
                 14.,
-                if selected { t.accent } else { t.text },
+                Ink::Strong,
             );
             let count = catalog.models(name).count();
             let meta = if name.is_empty() {
@@ -373,23 +368,32 @@ impl Ui<'_, '_> {
             } else {
                 format!("{count} models")
             };
-            self.p
-                .text(r(b.x + 55., b.y + 29., b.w - 70., 20.), &meta, 12., t.muted);
+            self.p.text(
+                r(b.x + 55., b.y + 29., b.w - 70., 20.),
+                &meta,
+                12.,
+                Ink::Hint,
+            );
             if current == Some(name) {
-                self.p
-                    .fill(r(b.x + b.w - 16., b.y + 14., 7., 7.), 3.5, t.green);
+                // The open provider can differ from the one in use.
+                // A small saturated bead stays distinct on a pale desktop.
+                self.p.lens(
+                    r(b.x + b.w - 18., b.y + 14., 9., 9.),
+                    4.5,
+                    Lens::Gem(0x04d8ae, 0x0087a0),
+                );
             }
         }
         if y == 171. - self.page.scroll[0] {
             self.p.center(
-                r(12., y + 4., w - 24., 35.),
+                r(25., y + 4., w - 38., 35.),
                 if sources == 0 {
                     tr("暂无渠道", "No providers yet")
                 } else {
                     tr("未找到渠道", "No matches")
                 },
                 13.,
-                t.muted,
+                Ink::Hint,
             );
         }
         self.end(y + 3.);
@@ -399,7 +403,7 @@ impl Ui<'_, '_> {
             return;
         }
         self.button(
-            r(16., h - 59., w - 32., 39.),
+            r(28., h - 67., w - 40., 39.),
             tr("添加渠道", "Add provider"),
             Some(Icon::Plus),
             Style::Plain,
@@ -407,8 +411,44 @@ impl Ui<'_, '_> {
         );
     }
 
+    /// Keep the window actions separate from the provider actions.
+    /// Appending them after the content preserves the initial Tab order
+    /// and lets the menu and confirmation replace their hit targets.
+    fn caption(&mut self) {
+        let x = self.width - 127.;
+        self.p.lens(r(x, 24., 102., 34.), 17., Lens::Clear);
+        for (i, (action, icon)) in [
+            (Action::Minimize, Icon::Minimize),
+            (
+                Action::Maximize,
+                if self.p.maximized {
+                    Icon::Restore
+                } else {
+                    Icon::Maximize
+                },
+            ),
+            (Action::Close, Icon::Close),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let b = r(x + i as f32 * 34., 24., 34., 34.);
+            let (hot, focus) = self.hit(b, action);
+            if hot {
+                self.p.lens(
+                    b.inset(2.),
+                    15.,
+                    if i == 2 { Lens::Danger } else { Lens::Hover },
+                );
+            }
+            if focus && self.page.keyboard {
+                self.p.focus(b, 17.);
+            }
+            self.p.icon(icon, b.x + 17., 41., 15., Ink::Body);
+        }
+    }
+
     fn overview(&mut self) {
-        let t = self.p.theme;
         let tr = |z, e| self.page.lang.tr(z, e);
         let x = self.side + 30.;
         let w = self.width - x - 30.;
@@ -418,19 +458,14 @@ impl Ui<'_, '_> {
         if name.is_empty() && c.inline_file.is_none() {
             let y = (h - 72.) / 2.;
             let cx = x + w / 2.;
-            self.p.shade(
-                r(cx - 30., y - 104., 60., 60.),
-                19.,
-                0x1ac1d3,
-                0x665be5,
-                255,
-            );
-            self.p.icon(Icon::Layers, cx, y - 74., 36., 0xffffff);
+            self.p
+                .lens(r(cx - 30., y - 104., 60., 60.), 22., Lens::Primary);
+            self.p.icon(Icon::Layers, cx, y - 74., 36., Ink::Strong);
             self.p.center(
                 r(x, y - 25., w, 34.),
                 tr("添加第一个渠道", "Add your first provider"),
                 21.,
-                t.text,
+                Ink::Strong,
             );
             self.p.center(
                 r(x, y + 15., w, 25.),
@@ -439,7 +474,7 @@ impl Ui<'_, '_> {
                     "Set a base URL and protocol, then add your models.",
                 ),
                 14.,
-                t.sub,
+                Ink::Body,
             );
             self.button(
                 r(cx - 83., y + 63., 166., 41.),
@@ -452,8 +487,12 @@ impl Ui<'_, '_> {
             return;
         }
         if name.is_empty() {
-            self.p
-                .title(r(x, 22., w, 39.), c.source_label(name), 24., t.text);
+            self.p.title(
+                r(x, 22., w - 119., 39.),
+                c.source_label(name),
+                24.,
+                Ink::Strong,
+            );
             self.p.text(
                 r(x, 67., w, 26.),
                 tr(
@@ -461,7 +500,7 @@ impl Ui<'_, '_> {
                     "You can select an inline profile as your main model.",
                 ),
                 14.,
-                t.sub,
+                Ink::Body,
             );
             self.p.text(
                 r(x, 95., w, 26.),
@@ -470,14 +509,15 @@ impl Ui<'_, '_> {
                     "Read-only here. Edit models in this file and press F5 to reload.",
                 ),
                 13.,
-                t.sub,
+                Ink::Body,
             );
         } else {
             let p = c.provider(name);
             let title = clean(name);
-            self.p.title(r(x, 22., w - 162., 39.), &title, 24., t.text);
+            self.p
+                .title(r(x, 22., w - 262., 39.), &title, 24., Ink::Strong);
             self.button(
-                r(x + w - 143., 27., 143., 35.),
+                r(x + w - 244., 24., 132., 34.),
                 tr("编辑渠道", "Edit provider"),
                 Some(Icon::Edit),
                 Style::Plain,
@@ -490,8 +530,9 @@ impl Ui<'_, '_> {
             } else {
                 url
             };
-            self.p.icon(Icon::Link, x + 9., 80., 17., t.muted);
-            self.p.text(r(x + 26., 67., w - 27., 26.), link, 14., t.sub);
+            self.p.icon(Icon::Link, x + 9., 80., 17., Ink::Hint);
+            self.p
+                .text(r(x + 26., 67., w - 27., 26.), link, 14., Ink::Body);
 
             let env = p["api_key_env"].as_str().filter(|k| !k.is_empty());
             let key = c.keys.contains(name);
@@ -501,14 +542,15 @@ impl Ui<'_, '_> {
                 (_, true) => tr("已保存本地密钥", "Local key saved").into(),
                 _ => tr("未设置密钥", "No key configured").into(),
             };
-            self.p.icon(Icon::Key, x + 9., 108., 17., t.muted);
+            self.p.icon(Icon::Key, x + 9., 108., 17., Ink::Hint);
             self.p
-                .text(r(x + 26., 95., w - 26., 26.), &info, 13., t.sub);
+                .text(r(x + 26., 95., w - 26., 26.), &info, 13., Ink::Body);
         }
-        self.p.fill(r(x, 139., w, 1.), 0., t.line);
+        self.p.rule(r(x, 139., w, 1.));
         let models = self.page.matching_models(name).collect::<Vec<_>>();
         let label = format!("{}  {}", tr("模型", "Models"), models.len());
-        self.p.title(r(x, 155., w - 165., 36.), &label, 18., t.text);
+        self.p
+            .title(r(x, 155., w - 165., 36.), &label, 18., Ink::Strong);
         if !name.is_empty() {
             self.button(
                 r(x + w - 126., 155., 126., 36.),
@@ -519,13 +561,18 @@ impl Ui<'_, '_> {
             );
         }
 
-        self.start(1, r(self.side, 201., self.width - self.side, h - 264.));
+        // At the default height four cards fit between the header and
+        // footer. Clip in the gap so a fifth rim cannot touch the rule.
+        self.start(
+            1,
+            r(self.side, 201., self.width - self.side - 12., h - 279.),
+        );
         let mut y = 208. - self.page.scroll[1];
         if models.is_empty() {
             let empty = r(x, y, w, 137.);
-            self.p.fill(empty, 15., t.card);
-            self.p.outline(empty, 15., t.line, 1.);
-            self.p.icon(Icon::Box, x + w / 2., y + 44., 28., t.accent);
+            self.p.lens(empty, 21., Lens::Clear);
+            self.p
+                .icon(Icon::Box, x + w / 2., y + 44., 28., Ink::Strong);
             self.p.center(
                 r(x + 15., y + 70., w - 30., 26.),
                 if self.page.filter.trim().is_empty() {
@@ -537,20 +584,19 @@ impl Ui<'_, '_> {
                     tr("没有匹配的模型", "No matching models.")
                 },
                 14.,
-                t.sub,
+                Ink::Body,
             );
             y += 148.;
         }
         for (id, m) in models {
-            self.model_card(r(x, y, w, 104.), id, m);
-            y += 116.;
+            self.model_card(r(x, y, w, 98.), id, m);
+            y += 108.;
         }
-        self.end(y + 2.);
+        self.end(y - 2.);
         self.footer(None);
     }
 
     fn model_card(&mut self, b: Rect, id: &str, m: &Model) {
-        let t = self.p.theme;
         let tr = |z, e| self.page.lang.tr(z, e);
         let (x, y, w) = (b.x, b.y, b.w);
         let selected = id == self.page.current;
@@ -570,28 +616,37 @@ impl Ui<'_, '_> {
             }
             return;
         }
-        self.p
-            .shade(r(x, y + 3., w, 104.), 15., 0x304879, 0x304879, 9);
-        self.p.fill(b, 15., t.card);
-        if selected {
-            self.p.shade(b, 15., t.selected, t.card, 125);
-        }
-        self.p.outline(
+        self.p.lens(
             b,
-            15.,
-            if hot || selected || (focus && self.page.keyboard) {
-                t.accent
+            21.,
+            if selected {
+                Lens::Selected
+            } else if hot {
+                Lens::Hover
             } else {
-                t.line
+                Lens::Clear
             },
-            if focus && self.page.keyboard { 2. } else { 1. },
         );
-        self.p.fill(r(x + 17., y + 16., 38., 38.), 12., t.selected);
-        self.p.icon(Icon::Box, x + 36., y + 35., 22., t.accent);
+        if focus && self.page.keyboard {
+            self.p.focus(b, 21.);
+        }
+        let mark = if selected {
+            Lens::Positive
+        } else {
+            Lens::Hover
+        };
+        self.p.lens(r(x + 17., y + 16., 38., 38.), 14., mark);
+        self.p.icon(
+            if selected { Icon::Check } else { Icon::Box },
+            x + 36.,
+            y + 35.,
+            22.,
+            Ink::Strong,
+        );
         let width = use_button.x - x - 75.;
         let title = clean(if inline { id } else { &m.name });
         self.p
-            .title(r(x + 68., y + 11., width, 26.), &title, 16., t.text);
+            .title(r(x + 68., y + 11., width, 26.), &title, 16., Ink::Strong);
         let detail = if inline && m.name != m.id && m.name != id {
             format!(
                 "{}   /   {}   /   {}",
@@ -605,9 +660,9 @@ impl Ui<'_, '_> {
             format!("{}   /   {}", clean(&m.id), api_name(m))
         };
         self.p
-            .text(r(x + 68., y + 36., width, 22.), &detail, 12.5, t.muted);
+            .text(r(x + 68., y + 36., width, 22.), &detail, 12.5, Ink::Hint);
         let mut left = x + 68.;
-        left += self.badge(left, y + 78., &clean(&m.kind), false) + 8.;
+        left += self.badge(left, y + 74., &clean(&m.kind), false) + 8.;
         let tags = [
             Modality::Text,
             Modality::Image,
@@ -630,10 +685,10 @@ impl Ui<'_, '_> {
             capabilities.push_str(&format!("     {} {n}", tr("上下文", "Context")));
         }
         self.p.text(
-            r(left, y + 66., (x + w - left - 20.).max(0.), 24.),
+            r(left, y + 62., (x + w - left - 20.).max(0.), 24.),
             &capabilities,
             12.,
-            t.sub,
+            Ink::Body,
         );
         if selected {
             self.badge(use_button.x + 2., y + 35., tr("当前主模型", "In use"), true);
@@ -652,13 +707,12 @@ impl Ui<'_, '_> {
                 x + w - 34.,
                 y + 34.,
                 17.,
-                if hot { t.accent } else { t.muted },
+                if hot { Ink::Strong } else { Ink::Hint },
             );
         }
     }
 
     fn editor(&mut self, f: &Form) {
-        let t = self.p.theme;
         let tr = |z, e| self.page.lang.tr(z, e);
         let x = self.side + 30.;
         let w = self.width - x - 30.;
@@ -678,7 +732,7 @@ impl Ui<'_, '_> {
             (true, false) => tr("编辑模型", "Edit model"),
         };
         self.p
-            .title(r(x + 44., 17., w - 180., 43.), title, 21., t.text);
+            .title(r(x + 44., 17., w - 289., 43.), title, 21., Ink::Strong);
         let context = if f.model {
             format!("{}   /   {}", clean(&self.page.provider), f.effective_api())
         } else {
@@ -689,18 +743,18 @@ impl Ui<'_, '_> {
             .into()
         };
         self.p
-            .text(r(x + 44., 52., w - 50., 22.), &context, 12.5, t.muted);
+            .text(r(x + 44., 56., w - 50., 22.), &context, 12.5, Ink::Hint);
         if f.model && !new {
             self.button(
-                r(x + w - 119., 26., 119., 35.),
+                r(x + w - 233., 24., 119., 34.),
                 tr("复制为新模型", "Duplicate"),
                 Some(Icon::Copy),
                 Style::Plain,
                 Action::Copy,
             );
         }
-        self.p.fill(r(x, 86., w, 1.), 0., t.line);
-        self.start(1, r(self.side, 87., self.width - self.side, h - 157.));
+        self.p.rule(r(x, 86., w, 1.));
+        self.start(1, r(self.side, 87., self.width - self.side - 12., h - 157.));
         let y = 130. - self.page.scroll[1];
         let bottom = if f.model {
             self.model_fields(f, x, y, w)
@@ -712,7 +766,6 @@ impl Ui<'_, '_> {
     }
 
     fn provider_fields(&mut self, f: &Form, x: f32, y: f32, w: f32) -> f32 {
-        let t = self.p.theme;
         let tr = |z, e| self.page.lang.tr(z, e);
         let half = (w - 18.) * 0.5;
         let second = x + half + 18.;
@@ -749,7 +802,7 @@ impl Ui<'_, '_> {
                 "Keep the gateway path prefix. Loopback services can use HTTP.",
             ),
         };
-        self.p.text(r(x, y + 121., w, 22.), help, 12., t.muted);
+        self.p.text(r(x, y + 121., w, 22.), help, 12., Ink::Hint);
         let key = f
             .existing
             .as_ref()
@@ -802,7 +855,7 @@ impl Ui<'_, '_> {
                 "Environment variables take priority. Leave both blank for an unauthenticated service.",
             ),
             12.,
-            t.muted,
+            Ink::Hint,
         );
         self.field(
             r(x, y + 351., w, 38.),
@@ -814,7 +867,6 @@ impl Ui<'_, '_> {
     }
 
     fn model_fields(&mut self, f: &Form, x: f32, y: f32, w: f32) -> f32 {
-        let t = self.p.theme;
         let tr = |z, e| self.page.lang.tr(z, e);
         let half = (w - 18.) * 0.5;
         let second = x + half + 18.;
@@ -855,7 +907,7 @@ impl Ui<'_, '_> {
             } else {
                 tr("输出", "Output")
             };
-            self.p.title(r(x, top, 59., 32.), label, 13., t.sub);
+            self.p.title(r(x, top, 59., 32.), label, 13., Ink::Body);
             let unit = (w - 58. - 5. * 6.) / 6.7;
             let mut left = x + 58.;
             for (i, mode) in MODES.into_iter().enumerate() {
@@ -863,33 +915,21 @@ impl Ui<'_, '_> {
                 let b = r(left, top, width, 32.);
                 let active = f.has_mode(key, mode);
                 let (hot, focus) = self.hit(b, Action::Toggle(key, mode));
-                self.p.fill(
-                    b,
-                    9.,
-                    if active {
-                        t.selected
-                    } else if hot {
-                        t.hover
-                    } else {
-                        t.card
-                    },
-                );
-                self.p.outline(
-                    b,
-                    9.,
-                    if focus || hot {
-                        t.accent
-                    } else if active {
-                        t.selected
-                    } else {
-                        t.line
-                    },
-                    if focus { 1.7 } else { 1. },
-                );
+                let material = if active {
+                    Lens::Selected
+                } else if hot {
+                    Lens::Hover
+                } else {
+                    Lens::Clear
+                };
+                self.p.lens(b, 14., material);
+                if focus {
+                    self.p.focus(b, 14.);
+                }
                 let check = active && unit > 78.;
                 if check {
                     self.p
-                        .icon(Icon::Check, b.x + 13., top + 16., 13., t.accent);
+                        .icon(Icon::Check, b.x + 13., top + 16., 13., Ink::Strong);
                 }
                 let text = if check {
                     r(b.x + 14., b.y, b.w - 16., b.h)
@@ -900,7 +940,7 @@ impl Ui<'_, '_> {
                     text,
                     mode_label(i, self.page.lang.0),
                     12.5,
-                    if active { t.accent } else { t.muted },
+                    if active { Ink::Strong } else { Ink::Hint },
                 );
                 left += width + 6.;
             }
@@ -918,7 +958,7 @@ impl Ui<'_, '_> {
             tr("服务端搜索", "Hosted search"),
             f.enabled("web_search"),
         );
-        self.p.fill(r(x, y + 276., w, 1.), 0., t.line);
+        self.p.rule(r(x, y + 276., w, 1.));
         self.field(
             r(x, y + 315., half, 37.),
             "efforts",
@@ -957,23 +997,23 @@ impl Ui<'_, '_> {
         let b = r(x, y + 444., w, 39.);
         let (hot, focus) = self.hit(b, Action::Advanced);
         if hot {
-            self.p.fill(b, 9., t.hover);
+            self.p.lens(b, 14., Lens::Hover);
         }
         if focus {
-            self.p.outline(b, 9., t.accent, 1.4);
+            self.p.focus(b, 14.);
         }
         self.p.icon(
             if f.advanced { Icon::Down } else { Icon::Right },
             x + 11.,
             y + 464.,
             17.,
-            t.accent,
+            Ink::Strong,
         );
         self.p.title(
             r(x + 29., y + 444., w - 30., 39.),
             tr("高级设置", "Advanced settings"),
             13.,
-            t.accent,
+            Ink::Strong,
         );
         if !f.advanced {
             return y + 483.;
@@ -1021,7 +1061,7 @@ impl Ui<'_, '_> {
             r(x, y + 781., w, 26.),
             tr("每百万 Token 价格", "Price per million tokens"),
             14.,
-            t.text,
+            Ink::Strong,
         );
         for (i, (key, label)) in [
             ("cost_input", tr("输入", "Input")),
@@ -1044,45 +1084,31 @@ impl Ui<'_, '_> {
     }
 
     fn switch(&mut self, b: Rect, key: &'static str, label: &str, on: bool) {
-        let t = self.p.theme;
         let (hot, focus) = self.hit(b, Action::Toggle(key, ""));
-        self.p.title(r(b.x, b.y, b.w - 53., b.h), label, 13., t.sub);
+        self.p
+            .title(r(b.x, b.y, b.w - 53., b.h), label, 13., Ink::Body);
         let slider = r(b.x + b.w - 40., b.y + 5., 40., 22.);
-        self.p.fill(
-            slider,
-            11.,
-            if on {
-                0x4574e2
-            } else if t.dark {
-                0x495369
-            } else {
-                0xc7d0e1
-            },
+        self.p
+            .lens(slider, 11., if on { Lens::Primary } else { Lens::Field });
+        let knob = r(
+            slider.x + if on { 21. } else { 3. },
+            slider.y + 3.,
+            16.,
+            16.,
         );
-        self.p.fill(
-            r(
-                slider.x + if on { 21. } else { 3. },
-                slider.y + 3.,
-                16.,
-                16.,
-            ),
-            8.,
-            0xffffff,
-        );
+        self.p.lens(knob, 8., Lens::Gem(0xffffff, 0xe3ebff));
         if hot || focus {
-            self.p.outline(slider.inset(-2.), 13., t.accent, 1.4);
+            self.p.focus(slider.inset(-2.), 13.);
         }
     }
 
     fn footer(&mut self, form: Option<&Form>) {
-        let t = self.p.theme;
         let tr = |z, e| self.page.lang.tr(z, e);
         let x = self.side + 30.;
         let w = self.width - x - 30.;
         let h = self.height;
         let y = h - 70.;
-        self.p
-            .fill(r(self.side, y, self.width - self.side, 1.), 0., t.line);
+        self.p.rule(r(x, y, w, 1.));
         let mut info = x;
         let end = if let Some(f) = form {
             if f.existing.is_some() {
@@ -1121,6 +1147,17 @@ impl Ui<'_, '_> {
             x + w - 105.
         };
         if let Some((msg, error)) = &self.page.notice {
+            // Glyph color follows the desktop, including inside status
+            // messages. Use both shape and tint to distinguish failure
+            // from success instead of relying on red or green text.
+            let (material, icon) = if *error {
+                (Lens::Danger, Icon::Alert)
+            } else {
+                (Lens::Positive, Icon::Check)
+            };
+            self.p.lens(r(info, y + 24., 22., 22.), 11., material);
+            self.p.icon(icon, info + 11., y + 35., 15., Ink::Strong);
+            info += 30.;
             if *error {
                 // A validation reason must be readable even on small
                 // screens. The detail popover can be dismissed with Esc.
@@ -1131,21 +1168,29 @@ impl Ui<'_, '_> {
                     r(info, y + 14., end - info, 42.),
                     if long { short } else { &msg },
                     12.5,
-                    t.danger,
+                    Ink::Strong,
                 );
                 if long {
-                    self.hit(r(info, y + 14., end - info, 42.), Action::Details);
+                    let b = r(info - 30., y + 14., end - info + 30., 42.);
+                    let (hot, focus) = self.hit(b, Action::Details);
+                    if hot || focus {
+                        self.p.focus(b.inset(-1.), 15.);
+                    }
                 }
             } else {
                 self.p
-                    .text(r(info, y + 14., end - info, 42.), msg, 13., t.green);
+                    .text(r(info, y + 14., end - info, 42.), msg, 13., Ink::Strong);
             }
         } else if form.is_some() {
             self.p.text(
                 r(info, y + 14., end - info, 42.),
-                tr("Ctrl+S 保存", "Ctrl+S to save"),
+                if cfg!(target_os = "macos") {
+                    tr("⌘S 保存", "⌘S to save")
+                } else {
+                    tr("Ctrl+S 保存", "Ctrl+S to save")
+                },
                 12.,
-                t.muted,
+                Ink::Hint,
             );
         } else {
             let name = if self.page.current.is_empty() {
@@ -1158,49 +1203,46 @@ impl Ui<'_, '_> {
                 )
             };
             self.p
-                .text(r(info, y + 14., end - info, 42.), &name, 13., t.sub);
+                .text(r(info, y + 14., end - info, 42.), &name, 13., Ink::Body);
         }
     }
 
     fn menu(&mut self) {
         let menu = self.page.menu.as_ref().unwrap();
-        let t = self.p.theme;
         let a = menu.anchor;
-        let rows = menu
-            .items
-            .len()
-            .min(((self.height - 40.) / 33.) as usize)
-            .min(11);
-        let w = a.w.max(232.).min(self.width - 24.);
-        let h = rows as f32 * 33. + 12.;
-        let x = a.x.min(self.width - w - 12.);
-        let y = if a.y + a.h + 6. + h < self.height {
+        // Keep the caption and footer clear even at minimum height. The
+        // protocol picker fits all eleven rows by tightening their pitch
+        // slightly. If neither side is tall enough, center the glass over
+        // the field and keep it stationary while the selection changes.
+        let top = 66.;
+        let bottom = self.height - 74.;
+        let rows = menu.items.len().min(11);
+        let pitch = ((bottom - top - 12.) / rows as f32).min(33.);
+        let w = a.w.max(232.).min(self.width - 36.);
+        let h = rows as f32 * pitch + 12.;
+        let x = a.x.min(self.width - w - 18.);
+        let y = if a.y + a.h + 6. + h <= bottom {
             a.y + a.h + 6.
+        } else if a.y - h - 6. >= top {
+            a.y - h - 6.
         } else {
-            (a.y - h - 6.).max(10.)
+            (a.y + (a.h - h) * 0.5).clamp(top, (bottom - h).max(top))
         };
         let b = r(x, y, w, h);
         // Keep form targets in tab order while a menu is open. Only
         // rows appended after this boundary can receive pointer clicks.
         self.geo.menu_start = Some(self.geo.hits.len());
-        self.p.shade(
-            r(x - 4., y + 1., w + 8., h + 7.),
-            15.,
-            0x162d53,
-            0x162d53,
-            25,
-        );
-        self.p.fill(b, 12., t.card);
-        self.p.outline(b, 12., t.line, 1.);
+        self.p.popover(b, 19.);
         let skip = menu
             .index
             .saturating_sub(rows / 2)
             .min(menu.items.len() - rows);
         for (i, (val, label)) in menu.items.iter().enumerate().skip(skip).take(rows) {
-            let b = r(x + 6., y + 6. + (i - skip) as f32 * 33., w - 12., 33.);
+            let b = r(x + 6., y + 6. + (i - skip) as f32 * pitch, w - 12., pitch);
             let (hot, _) = self.hit(b, Action::Pick(i));
             if i == menu.index || hot {
-                self.p.fill(b, 7., if hot { t.hover } else { t.selected });
+                self.p
+                    .lens(b, 14., if hot { Lens::Hover } else { Lens::Selected });
             }
             if self
                 .page
@@ -1209,15 +1251,14 @@ impl Ui<'_, '_> {
                 .is_some_and(|f| f.get(menu.key) == val)
             {
                 self.p
-                    .icon(Icon::Check, b.x + 15., b.y + 16., 15., t.accent);
+                    .icon(Icon::Check, b.x + 15., b.y + pitch * 0.5, 15., Ink::Strong);
             }
             self.p
-                .text(r(b.x + 32., b.y, b.w - 43., b.h), label, 13.5, t.text);
+                .text(r(b.x + 32., b.y, b.w - 43., b.h), label, 13.5, Ink::Strong);
         }
     }
 
     fn confirm(&mut self) {
-        let t = self.p.theme;
         let tr = |z, e| self.page.lang.tr(z, e);
         let f = self.page.form.as_ref();
         let detail = matches!(self.page.confirm, Some(Action::Details));
@@ -1273,27 +1314,27 @@ impl Ui<'_, '_> {
             ),
         };
         self.geo.hits.clear();
-        self.p.shade(
-            r(0., 0., self.width, self.height),
-            0.,
-            0x111c32,
-            0x111c32,
-            100,
-        );
+        // De-emphasize the inactive form without darkening the
+        // translucent dialog or drawing a rectangular desktop scrim.
+        for coverage in &mut self.p.fonts.line.mask {
+            *coverage /= 3;
+        }
+        self.p
+            .wash(r(0., 0., self.width, self.height), 0., 0x18264a, 28);
         let w = 490.;
         let x = (self.width - w) / 2.;
         let lines = self.p.lines(&clean(note), w - 52., 14.);
         let h = 154. + lines.len() as f32 * 22.;
         let y = (self.height - h) / 2.;
-        self.p.fill(r(x, y, w, h), 20., t.card);
+        self.p.popover(r(x, y, w, h), 26.);
         self.p
-            .title(r(x + 26., y + 19., w - 52., 35.), title, 19., t.text);
+            .title(r(x + 26., y + 19., w - 52., 35.), title, 19., Ink::Strong);
         for (i, line) in lines.iter().enumerate() {
             self.p.text(
                 r(x + 26., y + 62. + 22. * i as f32, w - 52., 22.),
                 line,
                 14.,
-                t.sub,
+                Ink::Body,
             );
         }
         if !detail {

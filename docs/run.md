@@ -176,7 +176,7 @@ return await review.wait()
 
 ## 停止与资源限制
 
-- **CLI**　按 Ctrl+C 中断脚本。首次尝试桌面调用后，Windows 与 X11 还会持续监听[停止快捷键](desktop-control.md#安全停止与人工接管)。桌面调用失败会结束整段 CLI 脚本。用户接管时，丢弃后续动作并等待新的指示。
+- **CLI**　按 Ctrl+C 中断脚本。首次尝试桌面调用后，Windows、macOS 与 X11 还会持续监听[停止快捷键](desktop-control.md#安全停止与人工接管)。桌面调用失败会结束整段 CLI 脚本。用户接管时，丢弃后续动作并等待新的指示。
 - **Harness**　在 `/tasks` 或 `chh tasks` 中查看 `run` 和它的子任务。用 `/stop ID` 或 `chh stop ID` 单独停止脚本，主模型可以继续处理当前请求。省略 ID 会停止整组任务。脚本子代理的任务与报告保留在子会话中，主日志只保留关联信息、状态和计数。恢复会话不会重放脚本或复活句柄。
 - **回执**　`calls` 统计已处理的工具调用，`executed` 统计脚本直接发起的桌面批次中已确认完成的操作，含批次末尾的观察和委托回报的动作数。独立的 `pointer`、`list-displays`、批注和子代理内部操作不计入 `executed`。`failed_index` 从 0 开始，指向出错批次中的动作。`partial:true` 提醒你检查未确认的影响。即使计数为 0，也应先检查目标再重试。
 

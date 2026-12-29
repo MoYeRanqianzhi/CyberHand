@@ -9,6 +9,9 @@ pub use native::x11_display;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod native;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod native;
 
 use crate::{Action, Computer, Request, Response, annotation, connected::Connection};
 use anyhow::{Context, Result, ensure};

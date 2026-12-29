@@ -3205,8 +3205,12 @@ async fn export_only_the_requested_workspace_file_without_overwriting() -> Resul
         json!({"completed":true,"text":"saved","files":["report.md"]}),
     )];
     r.calls(&finish).await?;
-    let result = end(proc, true).await?;
-    assert_eq!(result["files"], json!([dest]));
+    // macOS resolves /var to /private/var when the child obtains its
+    // working directory. Require exactly one absolute export and compare
+    // its resolved path so both spellings still have to name final.md.
+    let [reported]: [PathBuf; 1] = serde_json::from_value(end(proc, true).await?["files"].take())?;
+    assert!(reported.is_absolute());
+    assert_eq!(reported.canonicalize()?, dest.canonicalize()?);
     assert_eq!(fs::read_to_string(&dest)?, "verified");
     assert_eq!(fs::read_to_string(dir.join("report.md"))?, "verified");
     let blocked = end(peer.start(&args, None).await?, false).await?;

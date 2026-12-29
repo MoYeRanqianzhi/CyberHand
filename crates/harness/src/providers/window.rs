@@ -2,7 +2,7 @@
 //! floating draft. No redraw timer runs once a scroll has settled.
 use super::{
     Language,
-    draw::{Fonts, Painter, Theme},
+    draw::{Fonts, Painter},
     layout,
     page::{Action, Effect, Geometry, Page},
     store::Catalog,
@@ -23,7 +23,7 @@ use winit::{
     event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::ActiveEventLoop,
     keyboard::{Key, ModifiersState, NamedKey},
-    window::{CursorIcon, Icon, Window, WindowId},
+    window::{CursorIcon, Icon, ResizeDirection, Window, WindowId},
 };
 
 pub(crate) struct Editor {
@@ -34,7 +34,8 @@ pub(crate) struct Editor {
     geo: Geometry,
     pub(super) page: Page,
     pub changed: Instant,
-    dark: bool,
+    cursor: CursorIcon,
+    last_title_press: Option<(Instant, [f32; 2])>,
     scale: f32,
     mouse: [f32; 2],
     modifiers: ModifiersState,
@@ -43,6 +44,45 @@ pub(crate) struct Editor {
     last_click: Option<(Instant, Action)>,
     scrolling: Option<Instant>,
     visible: bool,
+}
+
+// Resize only inside the visible lip. The transparent margin is already
+// excluded by the native glass region. A wider diagonal grip keeps the
+// curved corners usable without covering the scrollbar or the caption.
+fn resize_direction([x, y]: [f32; 2], [w, h]: [f32; 2]) -> Option<ResizeDirection> {
+    use ResizeDirection::*;
+    let x_edge = x.min(w - x);
+    let y_edge = y.min(h - y);
+    let lip = placement::POPUP_INSET + 6.;
+    let corner = placement::POPUP_INSET + 19.;
+    if x_edge < corner && y_edge < corner && x_edge + y_edge < 36. {
+        return Some(match (x < w * 0.5, y < h * 0.5) {
+            (true, true) => NorthWest,
+            (true, false) => SouthWest,
+            (false, true) => NorthEast,
+            (false, false) => SouthEast,
+        });
+    }
+    if x_edge < lip {
+        Some(if x < w * 0.5 { West } else { East })
+    } else if y_edge < lip {
+        Some(if y < h * 0.5 { North } else { South })
+    } else {
+        None
+    }
+}
+
+#[test]
+fn resize_grips_leave_the_caption_and_scrollbar_reachable() {
+    use ResizeDirection::*;
+    let grip = |x, y| resize_direction([x, y], [1040., 718.]);
+    assert_eq!(grip(15., 16.), Some(NorthWest));
+    assert_eq!(grip(1024., 702.), Some(SouthEast));
+    assert_eq!(grip(530., 708.), Some(South));
+    assert_eq!(grip(1030., 270.), Some(East));
+    assert_eq!(grip(1019., 270.), None);
+    assert_eq!(grip(1014., 25.), None);
+    assert_eq!(grip(998., 41.), None);
 }
 
 impl Editor {
@@ -60,23 +100,20 @@ impl Editor {
         let h = (718. * dpi).round().min((bottom - top - 80).max(1) as f64) as u32;
         let at = PhysicalPosition::new(
             left + (right - left - w as i32) / 2,
-            top + (bottom - top - h as i32 - 36) / 2,
+            top + (bottom - top - h as i32) / 2,
         );
-        let line = Line::new(800, 1.);
+        let mut line = Line::new(w, dpi as f32);
         let lang = Language(line.chinese);
-        let fonts = line.into_fonts();
         #[cfg(windows)]
-        let fonts = {
-            let mut fonts = fonts;
+        {
             let dir = std::path::PathBuf::from(
                 std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
             )
             .join("Fonts");
             for face in ["seguisb.ttf", "msyhbd.ttc"] {
-                let _ = fonts.db_mut().load_font_file(dir.join(face));
+                let _ = line.fonts.db_mut().load_font_file(dir.join(face));
             }
-            fonts
-        };
+        }
         let icon = Icon::from_rgba(
             crate::tray::pixels(Task::Idle, false)
                 .into_iter()
@@ -90,29 +127,47 @@ impl Editor {
             .with_visible(false)
             .with_title(lang.tr("CyberHand   模型配置", "CyberHand   Model settings"))
             .with_window_icon(icon)
+            .with_decorations(false)
+            .with_transparent(true)
             .with_position(at)
             .with_inner_size(PhysicalSize::new(w, h))
-            .with_min_inner_size(LogicalSize::new(780., 500.))
+            // A system minimum larger than the work area would push the
+            // caption or save controls off a small, high-DPI screen.
+            .with_min_inner_size(LogicalSize::new(
+                780_f64.min(f64::from(w) / dpi),
+                500_f64.min(f64::from(h) / dpi),
+            ))
+            // The live swap chain stores the ink strip below the visible
+            // client. Keep both halves within the 8192-pixel device cap.
+            .with_max_inner_size(PhysicalSize::new(
+                8192,
+                if cfg!(windows) { 4096 } else { 8192 },
+            ))
             .with_resizable(true);
         #[cfg(windows)]
         let attrs = {
             use winit::platform::windows::WindowAttributesExtWindows;
             attrs
                 .with_no_redirection_bitmap(true)
+                .with_undecorated_shadow(false)
                 .with_drag_and_drop(false)
         };
         let window = Arc::new(events.create_window(attrs)?);
-        let sheet = pollster::block_on(Sheet::new(window.clone(), gpu))?;
-        let dark = window.theme() == Some(winit::window::Theme::Dark);
-        let mut editor = Self {
+        let size = window.inner_size();
+        line.width = size.width;
+        line.height = size.height;
+        line.mask.resize((line.width * line.height) as usize, 0);
+        let sheet = pollster::block_on(Sheet::new(window.clone(), gpu, &line, dpi as f32))?;
+        Ok(Self {
             window,
             sheet,
-            fonts: Fonts::new(fonts),
+            fonts: Fonts::new(line),
             pixels: tiny_skia::Pixmap::new(1, 1).unwrap(),
             geo: Geometry::default(),
             page: Page::new(catalog, lang, current),
             changed: Instant::now(),
-            dark,
+            cursor: CursorIcon::Default,
+            last_title_press: None,
             scale: dpi as f32,
             mouse: [-1.; 2],
             modifiers: ModifiersState::empty(),
@@ -121,10 +176,7 @@ impl Editor {
             last_click: None,
             scrolling: None,
             visible: false,
-        };
-        editor.redraw()?;
-        editor.show();
-        Ok(editor)
+        })
     }
 
     pub fn id(&self) -> WindowId {
@@ -144,21 +196,31 @@ impl Editor {
             self.window.request_redraw();
         }
     }
-    pub fn show(&mut self) {
-        self.window.set_visible(true);
-        self.window.set_minimized(false);
+    pub fn show(&mut self) -> Result<()> {
+        if !self.visible {
+            // Refresh before remapping. In particular, the first visible
+            // frame after Hide All must not show a previous desktop.
+            self.sheet.prepare(&self.window);
+            self.redraw()?;
+            self.window.set_visible(true);
+            self.visible = true;
+        }
+        if self.window.is_minimized() == Some(true) {
+            self.window.set_minimized(false);
+        }
         crate::focus::activate(&self.window);
-        self.visible = true;
         self.window.request_redraw();
+        Ok(())
     }
 
-    pub fn confirm_close(&mut self) {
-        self.show();
+    pub fn confirm_close(&mut self) -> Result<()> {
         self.choose(Action::Close);
+        self.show()
     }
 
     pub fn hide(&mut self) {
         self.window.set_visible(false);
+        self.sheet.discard_sample();
         self.visible = false;
         self.scrolling = None;
     }
@@ -220,7 +282,7 @@ impl Editor {
                 pix: &mut self.pixels,
                 fonts: &mut self.fonts,
                 scale,
-                theme: Theme::new(self.dark),
+                maximized: self.window.is_maximized(),
                 clip: [0., h as f32 / scale],
             };
             self.geo = layout::paint(&mut p, &self.page, w as f32 / scale, h as f32 / scale);
@@ -243,7 +305,8 @@ impl Editor {
                 PhysicalSize::new(1u32, (scale * 18.) as u32),
             );
         }
-        self.sheet.present(&self.window, size, self.pixels.data())
+        self.sheet
+            .present(&self.window, &self.fonts.line, self.pixels.data(), scale)
     }
 
     fn scroll(&mut self, i: usize, delta: f32) {
@@ -276,6 +339,20 @@ impl Editor {
     }
 
     fn choose(&mut self, action: Action) -> Effect {
+        // Keep closing in Page so its unsaved-changes check also guards
+        // the caption button, Ctrl+W and the system close request.
+        match action {
+            Action::Minimize => {
+                self.window.set_minimized(true);
+                return Effect::None;
+            }
+            Action::Maximize => {
+                self.window.set_maximized(!self.window.is_maximized());
+                self.window.request_redraw();
+                return Effect::None;
+            }
+            _ => {}
+        }
         let effect = self.page.choose(action, &self.geo);
         self.update();
         effect
@@ -300,7 +377,7 @@ impl Editor {
 
     fn key(&mut self, key: KeyEvent, clipboard: &Clipboard) -> Effect {
         let shift = self.modifiers.shift_key();
-        let ctrl = self.modifiers.control_key();
+        let ctrl = crate::edit_modifier(self.modifiers);
         let k = key.logical_key.as_ref();
         if key.repeat && matches!(k, Key::Named(NamedKey::Enter | NamedKey::Escape)) {
             return Effect::None;
@@ -441,7 +518,24 @@ impl Editor {
         Effect::None
     }
 
+    fn grip(&self) -> Option<ResizeDirection> {
+        if self.page.confirm.is_some() || self.page.menu.is_some() || self.window.is_maximized() {
+            return None;
+        }
+        resize_direction(
+            self.mouse,
+            [
+                self.pixels.width() as f32 / self.scale,
+                self.pixels.height() as f32 / self.scale,
+            ],
+        )
+    }
+
     fn mouse_down(&mut self) {
+        if let Some(direction) = self.grip() {
+            let _ = self.window.drag_resize_window(direction);
+            return;
+        }
         if self.page.confirm.is_none() && self.page.menu.is_none() {
             for (i, s) in self.geo.scroll.iter().enumerate() {
                 if s.max > 0. && s.thumb.inset(-3.).hit(self.mouse) {
@@ -459,6 +553,22 @@ impl Editor {
         if self.page.confirm.is_some() && hit.is_none() {
             return;
         }
+        // Let the system perform the move so snap, mixed-DPI monitors
+        // and compositor-owned Wayland positions follow native rules.
+        if hit.is_none() && self.mouse[1] < 67. {
+            if self.last_title_press.take().is_some_and(|(time, at)| {
+                time.elapsed() < Duration::from_millis(380)
+                    && (at[0] - self.mouse[0]).abs() <= 5.
+                    && (at[1] - self.mouse[1]).abs() <= 5.
+            }) {
+                self.choose(Action::Maximize);
+            } else {
+                self.last_title_press = Some((Instant::now(), self.mouse));
+                let _ = self.window.drag_window();
+            }
+            return;
+        }
+        self.last_title_press = None;
         let double = hit.as_ref().is_some_and(|a| {
             self.last_click
                 .as_ref()
@@ -507,13 +617,17 @@ impl Editor {
             return;
         }
         let over = self.geo.hit(point);
-        if self.page.hover != over {
-            let cursor = match over {
-                Some(Action::Field(_)) => CursorIcon::Text,
-                Some(_) => CursorIcon::Pointer,
-                None => CursorIcon::Default,
-            };
+        let cursor = match (self.grip(), &over) {
+            (Some(direction), _) => direction.into(),
+            (_, Some(Action::Field(_))) => CursorIcon::Text,
+            (_, Some(_)) => CursorIcon::Pointer,
+            _ => CursorIcon::Default,
+        };
+        if cursor != self.cursor {
             self.window.set_cursor(cursor);
+            self.cursor = cursor;
+        }
+        if self.page.hover != over {
             self.page.hover = over;
             self.window.request_redraw();
         }
@@ -521,7 +635,9 @@ impl Editor {
 
     pub(super) fn event(&mut self, event: WindowEvent, clipboard: &Clipboard) -> Result<Effect> {
         match event {
-            WindowEvent::RedrawRequested => self.redraw()?,
+            // A late focus or resize notification must not render the
+            // parked form. show() paints the new backdrop before mapping.
+            WindowEvent::RedrawRequested if self.visible => self.redraw()?,
             // A hidden or minimized surface can stop delivering redraw
             // events. Do not keep an already-due scroll deadline alive.
             WindowEvent::Occluded(true) => {
@@ -532,10 +648,7 @@ impl Editor {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.window.request_redraw()
             }
-            WindowEvent::ThemeChanged(theme) => {
-                self.dark = theme == winit::window::Theme::Dark;
-                self.window.request_redraw();
-            }
+            WindowEvent::Moved(_) => self.sheet.moved(&self.window),
             WindowEvent::CloseRequested => return Ok(self.choose(Action::Close)),
             WindowEvent::Destroyed => return Ok(Effect::Close),
             WindowEvent::Focused(false) => {
@@ -580,7 +693,8 @@ impl Editor {
                     self.navigate_menu(d > 0.);
                     self.window.request_redraw();
                 } else {
-                    let i = usize::from(self.mouse[0] >= self.geo.scroll[0].view.w);
+                    let side = self.geo.scroll[0].view;
+                    let i = usize::from(self.mouse[0] >= side.x + side.w);
                     self.scroll(i, d);
                 }
             }

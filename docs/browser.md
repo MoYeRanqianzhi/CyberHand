@@ -648,7 +648,7 @@ try {
 
 #### Rust 接口
 
-用 `Browser::connect_playwright` 连接受信任的 Playwright 1.67 通道端点。支持 WS(S)、Windows 本地命名管道和 Linux Unix 套接字。引擎必须与服务器一致。与本地启动相同，凭浏览器和标签 ID 选择目标。两个客户端连接同一服务时各自持有独立的 ID。关闭连接会保留宿主浏览器。
+用 `Browser::connect_playwright` 连接受信任的 Playwright 1.67 通道端点。支持 WS(S)、Windows 本地命名管道以及 macOS 和 Linux 的 Unix 套接字。引擎必须与服务器一致。与本地启动相同，凭浏览器和标签 ID 选择目标。两个客户端连接同一服务时各自持有独立的 ID。关闭连接会保留宿主浏览器。
 
 ```rust
 use cyberhand_computer_use::browser::{Browser, ConnectOptions, Engine, Locator};

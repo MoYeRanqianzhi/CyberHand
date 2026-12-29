@@ -6,6 +6,11 @@ mod native;
 #[cfg(target_os = "linux")]
 #[path = "access/linux.rs"]
 mod native;
+#[cfg(target_os = "macos")]
+#[path = "access/macos.rs"]
+mod native;
+#[cfg(target_os = "macos")]
+pub use native::selected_files;
 pub use native::selected_text;
 
 use crate::{
@@ -583,6 +588,10 @@ fn cursor_point(v: &Value, role: &str, _owner: Option<isize>) -> Option<Point> {
     // AT-SPI includes the label in a GTK check button's allocation. Its
     // leading square includes the indicator and the theme's outer padding.
     let (extent, right) = (24., false);
+    // AX checkboxes on macOS include their label. Bound the inset by
+    // the physical row height so Retina indicators scale with the control.
+    #[cfg(target_os = "macos")]
+    let (extent, right) = (h, false);
     let inset = w.min(h).min(extent) / 2.;
     let tip = if right { x + w - inset } else { x + inset };
     Some([tip.floor() as i32, center[1]])

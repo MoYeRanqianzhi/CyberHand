@@ -28,6 +28,11 @@ struct Frame {
 @group(0) @binding(3) var linear: sampler;
 @group(0) @binding(4) var photos: texture_2d<f32>;
 
+// Match Frame::SNIP and Frame::SHEET. Positive info.x values remain
+// ordinary popup insets and zero belongs to the input capsule.
+const SNIP: f32 = -1.;
+const SHEET: f32 = -2.;
+
 // The first instance covers the window. A second draw adds tightly
 // bounded quads for inline chips and the stack across the lower lip.
 struct Vertex {
@@ -76,7 +81,15 @@ fn popupInk(transmitted: vec3f) -> vec3f {
     return select(vec3f(.99, .99, 1.), vec3f(.04, .065, .14), luminance(transmitted) > .47);
 }
 
+// AppKit material modes 2 and 3 use real compositor glass. The theme is
+// a contrast hint only. ScreenCaptureKit is never used for decoration.
+// Mode 1 carries DirectComposition ink in a separate presentation strip.
+// Mode 4 submits the same coverage to a dedicated Metal layer mask.
+fn appKitMaterial() -> bool { return u.desktopBlend > 1.5; }
+fn separateInk() -> bool { return (u.desktopBlend > .5 && !appKitMaterial()) || u.desktopBlend > 3.5; }
+
 fn behind(uv: vec2f) -> vec3f {
+    if appKitMaterial() { return select(vec3f(.86), vec3f(.16), u.desktopBlend > 2.5); }
     // A compositor that owns placement cannot supply a pre-map sample.
     // Use a light tint of known brightness to keep text legible over
     // both dark and light windows without requesting a screen share.
@@ -115,7 +128,7 @@ fn resolveGlass(layer: vec4f, uv: vec2f, coverage: f32) -> vec4f {
 // around the circular ends. All distances here are logical pixels.
 fn refractDesktop(p: vec2f, uv: vec2f, normal: vec2f, d: f32, radius: f32) -> vec4f {
     if u.matte > .5 { return vec4f(behind(uv), 1.) * .72; }
-    if u.stale > .5 { return vec4f(0.); }
+    if u.stale > .5 || appKitMaterial() { return vec4f(0.); }
     let band = min(14., radius * .46);
     let roll = clamp(1. + d / band, 0., 1.);
     let slope = roll * roll;
@@ -165,7 +178,7 @@ fn polishedRim(base: vec4f, p: vec2f, n: vec2f, d: f32, light: vec3f) -> vec4f {
     let shine = diagonal * diagonal * diagonal;
     // Only the editor has an animation clock. Popups redraw on demand
     // and should not jump between phases when a cursor enters or leaves.
-    let travel = p.x * .013 + p.y * .019 - select(u.time, 0., u.info.x > 0.) * .68;
+    let travel = p.x * .013 + p.y * .019 - select(u.time, 0., u.info.x != 0.) * .68;
     let beam = bell(3.3 * sin(travel));
     let flash = min(1., shine + .34 * beam + .62 * proximity);
     let split = .5 + .5 * sin(travel + 1.1);
@@ -373,6 +386,20 @@ fn inkEdge(label: vec2f, size: vec2f) -> vec2f {
                         textureSampleLevel(ink, linear, at - other, 0.).r);
     let peak = max(corners.xy, corners.zw);
     return vec2f(max(peak.x, peak.y), dot(corners, vec4f(.25)));
+}
+
+// AppKit does not expose arbitrary pixels from the other applications
+// behind this window to Metal. Limit the contrasting underprint to a
+// subpixel fringe around each stroke. A full-strength tint across a menu
+// would obscure the same desktop colors the clear lens should transmit.
+fn popupLetter(layer: vec4f, pixel: vec2f, light: vec3f, alpha: f32) -> vec4f {
+    var base = layer;
+    if appKitMaterial() {
+        let fringe = inkEdge(pixel, vec2f(textureDimensions(ink)));
+        let under = select(vec3f(1.), vec3f(.02,.03,.06), u.desktopBlend > 2.5);
+        base = coat(base, under, .53 * fringe.x + .19 * fringe.y);
+    }
+    return coat(base, popupInk(light), alpha);
 }
 
 // A cool edge behind the pearly strokes keeps small type visible even
@@ -784,7 +811,7 @@ fn timelineIcon(p: vec2f) -> f32 {
 // Bend the sample over a shorter distance at these small rounded ends.
 // Live popups get their blur from the compositor and have no local sample.
 fn headerLight(p: vec2f, uv: vec2f, n: vec2f, d: f32) -> vec3f {
-    if u.desktopBlend > .5 { return vec3f(0.); }
+    if separateInk() { return vec3f(0.); }
     return behind(uv - (n * bell(d / 3.5) * 6. + p * .02) * u.scale / u.pixels);
 }
 
@@ -859,8 +886,8 @@ fn toolbar(pixel: vec2f, mask: bool) -> vec4f {
     lens = coat(lens, vec3f(.09,.13,.26), .07 * hover);
     let tone = select(vec3f(.26,.47,.92), vec3f(.96,.32,.44), playing);
     lens = coat(lens, tone, accent);
-    if u.desktopBlend < .5 {
-        lens = coat(lens, popupInk(transmitted), coverage);
+    if !separateInk() {
+        lens = popupLetter(lens, pixel, transmitted, coverage);
     }
     return resolveGlass(lens * inside(d), uv, inside(d));
 }
@@ -980,13 +1007,28 @@ fn details(frag: vec2f) -> vec4f {
     // A native popup has its own compositor blur, independent of the
     // editor texture. Never displace a photograph or its caption.
     var split = vec3f(0.);
-    if u.desktopBlend < .5 {
+    if !separateInk() {
         split = behind(uv - (n * bell(d / 5.) * 11. + p * .012) / extent);
     }
-    var layer = polishedRim(vec4f(split, 1.) * select(.88, 0., u.desktopBlend > .5), p, n, d, vec3f(0.));
+    // With no sample the neutral fallback needs only enough light for
+    // dark text. Let a compositor transmit the real desktop through it.
+    let transmission = select(.88, .68, u.matte > .5 && u.info.x == SHEET);
+    var layer = polishedRim(vec4f(split, 1.) * select(transmission, 0., u.desktopBlend > .5), p, n, d, vec3f(0.));
     layer = mix(outer, layer, inside(d));
     layer = resolveGlass(layer, uv, inside(d));
-    if voiceCard {
+    // A settings sheet uses the popup optics and live contrast mask,
+    // with one premultiplied layer for the variable-size control layout.
+    // Read it at the client pixel, not the displaced desktop position:
+    // refraction must never move a control away from its hit rectangle.
+    if u.info.x == SHEET {
+        let controls = textureLoad(photos, vec2i(pixel), 0);
+        layer = controls + layer * (1. - controls.a);
+        let mark = q - vec2f(46., 47.);
+        if all(abs(mark) < vec2f(23.)) {
+            let logo = emblem(mark / 1.15, 0.);
+            layer = logo + layer * (1. - logo.a);
+        }
+    } else if voiceCard {
         layer = userVoice(q, layer);
     } else if result {
         if submit { return submitButton(buttonPoint, frag, layer); }
@@ -1040,8 +1082,8 @@ fn details(frag: vec2f) -> vec4f {
             layer = coat(layer, vec3f(.93,.99,1.), .9*bell((dNode+.6)/.78));
         }
     }
-    if u.desktopBlend > .5 { return layer; }
-    return coat(layer, popupInk(split), coverage);
+    if separateInk() { return layer; }
+    return popupLetter(layer, pixel, split, coverage);
 }
 
 // A frozen desktop stays at 1:1. Selection and crosshair use physical
@@ -1076,13 +1118,32 @@ fn snip(p: vec2f) -> vec4f {
     return vec4f(color, 1.);
 }
 
+// Share coverage across the Windows strip and the full-size macOS mask.
+// Spoken controls paint their own pearlescent glyphs in the color pass.
+fn editorInk(pos: vec2f) -> vec4f {
+    let size = vec2f(textureDimensions(ink));
+    if (nativeVoice() && u.wave.y > u.wave.x) || any(pos < vec2f(0.)) || any(pos >= size) {
+        return vec4f(0.);
+    }
+    return vec4f(textureLoad(ink, vec2i(pos), 0).r * (.75 + .25 * u.filled));
+}
+
+@fragment
+fn appKitInk(vertexIn: Vertex) -> @location(0) vec4f {
+    let pixel = vertexIn.position.xy;
+    // details chooses the mask half before testing any of the toolbar
+    // geometry. Do not invert photos, the waveform or the submit button.
+    if u.info.x != 0. { return details(pixel + vec2f(0., u.pixels.y)); }
+    return editorInk(pixel - u.textOrigin);
+}
+
 @fragment
 fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     // Fragment coordinates start at the surface origin even when the
     // viewport covers just a panel below the editor.
     let frag = vec4f(vertexIn.position.xy - u.viewport, vertexIn.position.zw);
-    if u.info.x < 0. {return snip(frag.xy);}
-    if u.info.x > 0. {return details(frag.xy);}
+    if u.info.x == SNIP {return snip(frag.xy);}
+    if u.info.x != 0. {return details(frag.xy);}
     if vertexIn.instance != 0u {
         return attachment(frag.xy, u.items[vertexIn.instance - 1u]);
     }
@@ -1094,11 +1155,7 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     if frag.y >= u.pixels.y {
         // The compositor uses this strip as a mask over its live contrast
         // brush. Keep it in the same swap chain as the animated glass.
-        let pos = frag.xy - vec2f(origin.x, u.pixels.y);
-        if spoken || pos.x < 0. || pos.x >= maskSize.x { return vec4f(0.); }
-        let inkStrength = (.75 + .25 * u.filled);
-        let a = textureLoad(ink, vec2i(pos), 0).r * inkStrength;
-        return vec4f(a);
+        return editorInk(frag.xy - vec2f(origin.x, u.pixels.y));
     }
     let size = u.pixels / u.scale;
     let p = (frag.xy - vec2f(u.pixels.x * .5, u.centerY)) / u.scale;
@@ -1173,7 +1230,7 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
         if label.x > ends.x && label.x < ends.y && abs(lineY) < 11. {
             body = coat(body, vec3f(.20, .52, 1.), .38);
         }
-        if u.desktopBlend < .5 {
+        if !separateInk() {
             let coverage = textureLoad(ink, vec2i(label), 0).r;
             let fringe = inkEdge(label, maskSize).x;
             let contrast = abs(luminance(body.rgb + behind(uv) * (1. - body.a)) - luminance(foreground));

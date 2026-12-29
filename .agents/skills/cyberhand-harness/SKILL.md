@@ -6,7 +6,9 @@ license: MIT
 
 # CyberHand Harness
 
-Use `cyberhand-harness status` to inspect the running instance and `cyberhand-harness reload` after editing settings. Both return JSON without opening a window. If the app is stopped, launch `cyberhand-harness` or start hidden with `cyberhand-harness --background`. Use the tray or launch again to open the editor. On Windows and X11 you can also press Alt+X and drag the left pointer to move the editor. On Wayland the compositor places the window.
+Use `cyberhand-harness status` to inspect the running instance and `cyberhand-harness reload` after editing settings. Both return JSON without opening a window. If the app is stopped, launch `cyberhand-harness` or start hidden with `cyberhand-harness --background`. Use the tray or launch again to open the editor. On Windows, macOS and X11 you can also press Alt+X and drag the left pointer to move the editor. On Wayland the compositor places the window.
+
+On macOS 14 or later, Alt means Option. Press Option+X or use the menu bar icon to open the editor. Use Command+V for paste and Command+Z for undo. The glass interface needs no screen recording permission. Request microphone access only for recording features.
 
 Use the same `CYBERHAND_HOME` for startup and control commands. Only one instance owns a desktop. To change homes, exit the running instance first.
 

@@ -43,7 +43,16 @@ impl Offscreen {
     pub fn draw(&mut self, renderer: &Renderer, frame: &Frame) -> Result<&mut [u8]> {
         // Submit the render and its copy together. Only one frame is in
         // flight, so slow software devices cannot accumulate pending work.
-        let mut encoder = renderer.encode(&self.target, frame);
+        let encoder = renderer.encode(&self.target, frame);
+        #[cfg(all(test, target_os = "macos"))]
+        let encoder = if frame.blend == DesktopBlend::AppKitInk {
+            // In the test binary only, reuse the color target to inspect
+            // coverage after the draw. Production never reads it back.
+            renderer.encode_ink(encoder, &self.target)
+        } else {
+            encoder
+        };
+        let mut encoder = encoder;
         encoder.copy_texture_to_buffer(
             self.target.as_image_copy(),
             TexelCopyBufferInfo {

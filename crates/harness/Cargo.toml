@@ -24,8 +24,8 @@ http = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-# Use the same in-process vector rasterizer as the desktop core for
-# the static provider form. The floating editor retains its glass pass.
+# Rasterize the provider controls and glyph coverage separately. The
+# same glass shader composites them over the desktop as the floating UI.
 tiny-skia = "0.11"
 # Decode local previews in process. Keep animation, parallel decoding and
 # unrelated formats out of the desktop application and the CLI.
@@ -58,6 +58,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading", "Win32_Security", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Magnification",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "29", default-features = false, features = ["std", "metal", "wgsl"] }
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = { version = "0.9", features = ["vendored"] }

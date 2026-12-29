@@ -62,7 +62,7 @@ fn embedded_stages_match_an_optimized_wgsl_draw() -> Result<()> {
     };
     let mut target = offscreen::Offscreen::new(&gpu.device, w, h, format);
     let mut render = |gpu: Graphics| -> Result<Vec<u8>> {
-        let renderer = Renderer::new(gpu, &line, &bg);
+        let renderer = Renderer::new(gpu, &line, &bg, &frame)?;
         renderer.upload_photo(0, &[32, 72, 240, 255].repeat((SIDE * SIDE) as usize));
         Ok(target.draw(&renderer, &frame)?.to_vec())
     };
@@ -70,7 +70,7 @@ fn embedded_stages_match_an_optimized_wgsl_draw() -> Result<()> {
     let module = gpu
         .device
         .create_shader_module(include_wgsl!("../glass.wgsl"));
-    gpu.pipeline = Graphics::pipeline(&gpu.device, format, (module.clone(), module));
+    gpu.pipeline = Graphics::pipeline(&gpu.device, format, (module.clone(), module), "fragment");
     let reference = render(gpu)?;
     assert!(
         reference
@@ -106,7 +106,7 @@ fn shaped_windows_transmit_full_color_and_clip_the_desktop_after_a_move() -> Res
         rgba: vec![230, 148, 62, 255],
     };
     let mut target = offscreen::Offscreen::new(&gpu.device, w, h, format);
-    let renderer = Renderer::new(gpu, &line, &bg);
+    let renderer = Renderer::new(gpu, &line, &bg, &frame)?;
     let center = (75 * w as usize + 390) * 4;
     let card = (130 * w as usize + 142) * 4;
     let pixels = target.draw(&renderer, &frame)?;
@@ -150,7 +150,7 @@ fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
             height: 1,
             rgba: vec![32, 32, 32, 255],
         };
-        let mut renderer = Renderer::new(gpu.clone(), &line, &flat);
+        let mut renderer = Renderer::new(gpu.clone(), &line, &flat, &frame)?;
         let mut target =
             offscreen::Offscreen::new(&renderer.gpu.device, w, h + line.height, format);
         let at = |x, y| (4 * (y * w + x)) as usize;
@@ -159,6 +159,19 @@ fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
         let mask = at(0, h);
         let original = target.draw(&renderer, &frame)?.to_vec();
         assert!(original[mask..].iter().any(|&a| a > 190));
+        #[cfg(target_os = "macos")]
+        {
+            // Metal uses a full-window mask. Compare its physical origin
+            // with the existing compact strip, including Retina scaling.
+            let mut plane = offscreen::Offscreen::new(&gpu.device, w, h, format);
+            frame.blend = DesktopBlend::AppKitInk;
+            let coverage = plane.draw(&renderer, &frame)?;
+            let top = text_origin(h, scale, line.height)[1] as u32;
+            assert!(coverage[..at(0, top)].iter().all(|&v| v == 0));
+            assert!(coverage[at(0, top)..at(0, top + line.height)] == original[mask..]);
+            assert!(coverage[at(0, top + line.height)..].iter().all(|&v| v == 0));
+            frame.blend = DesktopBlend::Live;
+        }
 
         // A white strip with two vertical edges at equal offsets lets us
         // measure magnification from pixels independently of the shader.
@@ -168,7 +181,7 @@ fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
             pixels[at(center - span, y)..at(center + span, y)].fill(224);
         }
         let stripes = Backdrop::blur(&pixels, w, h, scale);
-        renderer.update_background(&line, &stripes);
+        renderer.update_background(&stripes);
         let layer = target.draw(&renderer, &frame)?;
         assert!(layer[mask..] == original[mask..]);
         let transmitted = |x| {
@@ -194,7 +207,7 @@ fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
         for y in 0..h {
             pixels[at(inset, y)..at(w - inset, y)].fill(224);
         }
-        renderer.update_background(&line, &Backdrop::blur(&pixels, w, h, scale));
+        renderer.update_background(&Backdrop::blur(&pixels, w, h, scale));
         let ends = target.draw(&renderer, &frame)?.to_vec();
         let x = ((SHADOW + 2.) * scale) as u32;
         for end in [x, w - 1 - x] {
@@ -264,7 +277,7 @@ fn preview_glass_on_contrasting_desktops() -> Result<()> {
         let format = TextureFormat::Rgba8Unorm;
         let gpu = pollster::block_on(adapter(&instance, None)).context("no graphics adapter")?;
         let gpu = pollster::block_on(Graphics::get(instance.clone(), gpu, format, None))?;
-        let mut renderer = Renderer::new(gpu, &line, &bg);
+        let mut renderer = Renderer::new(gpu, &line, &bg, &Frame::default())?;
         let mut target = offscreen::Offscreen::new(&renderer.gpu.device, w, h, format);
         // Leave room for the compositor's separate text mask. Measure
         // the coverage of controls without counting refracted patterns
@@ -583,7 +596,7 @@ fn page_strip_transmits_the_same_desktop_as_the_show_card() -> Result<()> {
         height: 1,
         rgba: vec![255; 4],
     };
-    let renderer = Renderer::new(gpu, &line, &white);
+    let renderer = Renderer::new(gpu, &line, &white, &Frame::default())?;
     for blend in [DesktopBlend::Live, DesktopBlend::Alpha] {
         let mut frame = Frame {
             scale,
@@ -629,6 +642,65 @@ fn page_strip_transmits_the_same_desktop_as_the_show_card() -> Result<()> {
 
 #[test]
 #[ignore = "requires a GPU adapter"]
+fn settings_glass_keeps_controls_and_contrast_aligned_at_fractional_dpi() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = instance();
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Rgba8Unorm;
+    let gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    let (w, h) = (495, 267);
+    let mut line = Line::new(w, 1.25);
+    line.width = w;
+    line.height = h;
+    line.mask = vec![0; (w * h) as usize];
+    let at = |x: u32, y: u32| (y * w + x) as usize;
+    // One glyph crosses a light/dark boundary. A sample far from the
+    // origin also catches accidentally binding the small thumbnail atlas.
+    for x in 206..286 {
+        line.mask[at(x, 137)] = 255;
+    }
+    let mut controls = vec![0; (w * h * 4) as usize];
+    let spot = at(422, 211) * 4;
+    controls[spot..spot + 4].copy_from_slice(&[16, 40, 71, 81]);
+    let bg = Backdrop {
+        width: w,
+        height: 1,
+        rgba: (0..w)
+            .flat_map(|x| if x < w / 2 { [0, 0, 0, 255] } else { [255; 4] })
+            .collect(),
+    };
+    let mut frame = Frame {
+        scale: 1.25,
+        info: Frame::SHEET,
+        ..Frame::default()
+    };
+    let renderer = Renderer::new(gpu, &line, &bg, &frame)?;
+    renderer.update_sheet(&controls);
+    let mut target = offscreen::Offscreen::new(&renderer.gpu.device, w, h, format);
+    let sampled = target.draw(&renderer, &frame)?;
+    assert!(sampled[4 * at(208, 137)] > 240 && sampled[4 * at(281, 137)] < 30);
+    assert!(sampled[4 * at(208, 136)] < 10 && sampled[4 * at(281, 136)] > 215);
+    // A missing or invalidated sample cannot continue affecting the ink.
+    frame.matte = true;
+    let fallback = target.draw(&renderer, &frame)?;
+    assert!(fallback[4 * at(208, 137)] < 30);
+    assert_eq!(fallback[4 * at(208, 136)], fallback[4 * at(281, 136)]);
+    frame.matte = false;
+    frame.blend = DesktopBlend::Live;
+    let mut live = offscreen::Offscreen::new(&renderer.gpu.device, w, h * 2, format);
+    let layers = live.draw(&renderer, &frame)?;
+    assert_eq!(&layers[spot..spot + 4], &controls[spot..spot + 4]);
+    assert_eq!(layers[spot - 1], 0);
+    assert_eq!(layers[4 * at(208, 137) + 3], 0);
+    assert_eq!(layers[4 * at(208, 137 + h) + 3], 255);
+    assert_eq!(layers[4 * at(281, 137 + h) + 3], 255);
+    assert_eq!(layers[3], 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
 fn history_lenses_keep_their_gaps_and_follow_local_contrast() -> Result<()> {
     #[cfg(target_os = "linux")]
     let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
@@ -654,7 +726,7 @@ fn history_lenses_keep_their_gaps_and_follow_local_contrast() -> Result<()> {
             .flat_map(|y| if y < 22 { [0, 0, 0, 255] } else { [255; 4] })
             .collect(),
     };
-    let renderer = Renderer::new(gpu, &line, &bg);
+    let renderer = Renderer::new(gpu, &line, &bg, &Frame::default())?;
     for blend in [DesktopBlend::Alpha, DesktopBlend::Live] {
         let height = if blend == DesktopBlend::Live {
             h * 2
@@ -721,7 +793,7 @@ fn result_keeps_the_click_at_the_original_tip_and_stops_when_disabled() -> Resul
     };
     let format = TextureFormat::Rgba8Unorm;
     let gpu = pollster::block_on(Graphics::get(instance, gpu, format, None))?;
-    let renderer = Renderer::new(gpu, &line, &bg).detail(
+    let renderer = Renderer::new(gpu, &line, &bg, &Frame::default())?.detail(
         PhysicalSize::new(w, h),
         &labels.mask,
         Some(&photo),

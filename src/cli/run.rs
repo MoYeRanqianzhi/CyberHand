@@ -42,7 +42,7 @@ and executed before retrying. executed counts confirmed batch operations.
 With partial:true the last operation may also have affected the target.
 Browser pages can use the network. No shell, module loading or general file API. Review scripts before
 running them. They can operate real applications. Ctrl+C stops the script.
-Windows and X11 also listen for the stop shortcut during desktop operation."#;
+Windows, macOS and X11 also listen for the stop shortcut during desktop operation."#;
 
 #[derive(clap::Args)]
 pub(super) struct Args {

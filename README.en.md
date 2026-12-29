@@ -24,13 +24,13 @@ Models can reason, but they have no hands. CyberHand packs screen capture, keybo
 
 ## Why CyberHand
 
-- **One file, nothing else to install**　Screen capture (GDI and DXGI on Windows, MIT-SHM on X11, PipeWire and wlroots protocols on Wayland), input injection, UI Automation and AT-SPI are all implemented in CyberHand itself, and libjpeg-turbo with its NASM SIMD code, OpenH264 and SQLite are compiled in. Each program runs on its own, with no desktop automation tools, FFmpeg or extra codec libraries to install. CI checks every executable's dynamic dependencies and launches the CLI alone on an empty `PATH`.
+- **One file, nothing else to install**　Screen capture (GDI and DXGI on Windows, ScreenCaptureKit on macOS, MIT-SHM on X11, PipeWire and wlroots protocols on Wayland), input injection, UI Automation, macOS Accessibility and AT-SPI are all implemented in CyberHand itself, and libjpeg-turbo with its NASM SIMD code, OpenH264 and SQLite are compiled in. Each program runs on its own, with no desktop automation tools, FFmpeg or extra codec libraries to install. CI checks every executable's dynamic dependencies and launches the CLI alone on an empty `PATH`.
 - **Milliseconds at work, near silence at rest**　When idle, CyberHand runs purely on system events: it neither captures the screen nor polls the pointer. When it acts, a persistent connection brings a full 2560×1600 Windows screenshot, JPEG encoding and file write included, down to a median of 20.38 ms. A 1280×800 X11 capture takes 1.30 ms, and a Windows pointer query 0.08 ms. Large frames are cut into 16-row bands and encoded on several threads.
 - **Measured down to the instruction**　Knuth warned that premature optimization is the root of all evil, then added: "Yet we should not pass up our opportunities in that critical 3%." Screen capture sits squarely in that 3%. So that unchanged JPEG bands can skip re-encoding, we gave the pixel check an AVX2 path, then pitted hand-written assembly against Rust intrinsics frame by frame across 15 scenarios and 19,800 frames. The assembly never won consistently, so the Rust version stayed, and we keep trying assembly on the hot paths. The [full report](docs/jpeg-avx2.md) records every number.
-- **Many hands make light work**　Coordinate input drives the real keyboard and mouse, with modifier combinations, long presses and continuous strokes of up to 2,048 points. Accessibility input talks straight to Windows UI Automation and Linux AT-SPI, acting on controls by what they are rather than where they sit, without taking the mouse or falling back to coordinate clicks. Several tasks can work on unrelated controls at once, each marked by a cursor in its own color, while coordinate tasks share a single input lock and take turns.
+- **Many hands make light work**　Coordinate input drives the real keyboard and mouse, with modifier combinations, long presses and continuous strokes of up to 2,048 points. Accessibility input talks straight to Windows UI Automation, macOS Accessibility and Linux AT-SPI, acting on controls by what they are rather than where they sit, without taking the mouse or falling back to coordinate clicks. Several tasks can work on unrelated controls at once, each marked by a cursor in its own color, while coordinate tasks share a single input lock and take turns.
 - **Annotations that stay out of the way**　Arrows, highlights, spotlights, numbered badges, a laser pointer and scalable image pins draw on top of any application. They never steal focus or move the pointer, and clicks pass straight through to the controls beneath. Each session keeps its own layers, undo history and stash.
-- **A stop button you can always reach**　On Windows and X11, press Esc twice within 400 ms: CyberHand tries to release every key and mouse button it holds, takes down its annotations and hands control back to you. It ignores only the keystrokes it sends itself, so remote control, accessibility keyboards and other software can stop it too. On Wayland, stop sharing in the system portal; an embedding host can cancel from another thread at any time.
-- **A desktop assistant one keystroke away**　On Windows and X11, Alt+X summons Harness, a frosted-glass overlay. Give the built-in agent a task by text, voice, attachments, selected text or a screen snip. Harness can read replies aloud, learn your voice from a short sample, wake on a phrase through a wake-word service you provide, and, with Qwen realtime models, hold full-duplex voice calls (`/duplex`) and share the main screen live (`/live`).
+- **A stop button you can always reach**　On Windows, macOS and X11, press Esc twice within 400 ms. CyberHand tries to release every key and mouse button it holds, takes down its annotations and hands control back to you. It ignores only the keystrokes it sends itself, so remote control, accessibility keyboards and other software can stop it too. On Wayland, stop sharing in the system portal; an embedding host can cancel from another thread at any time.
+- **A desktop assistant one keystroke away**　Press Option+X on Mac or Alt+X on Windows and X11 to open Harness. Give the built-in agent a task by text, voice, attachments, selected text or a screen snip. Harness can read replies aloud, learn your voice from a short sample, wake on a phrase through a wake-word service you provide, and, with Qwen realtime models, hold full-duplex voice calls (`/duplex`) and share the main screen live (`/live`).
 
 ## In action
 
@@ -77,14 +77,14 @@ Read https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/main/.agents/ski
 
 ### Install by hand
 
-npm installs the CLI (`ch`) and Harness (`chh`) in one step. The installer detects which instruction-set level your CPU supports and downloads only the matching native programs, which run without Node.js.
+npm installs the CLI (`ch`) and Harness (`chh`) in one step. The installer checks the system and CPU and downloads only the matching native programs, which run without Node.js.
 
 ```sh
 npm i -g --include=optional --allow-scripts=cyberhand cyberhand
 ```
 
 <details>
-<summary>Installing one component at a time: Linux and Windows scripts, npm and Cargo</summary>
+<summary>Install individual components with macOS, Linux or Windows scripts, npm or Cargo</summary>
 
 The scripts and npm install the latest release. Cargo passes over pre-releases unless told otherwise, so its examples name the version. To use a script, [download it](docs/install.md#直接安装) first. Before installing with Cargo, [set up static linking](docs/install.md#npm-与-cargo), and afterwards run `cyberhand install-aliases` once to create the short commands.
 
@@ -96,14 +96,17 @@ The scripts and npm install the latest release. Cargo passes over pre-releases u
 
 | Method | CLI only | Harness only | Both |
 | --- | --- | --- | --- |
+| macOS 14+ | `sh install.sh cli` | `sh install.sh harness` | `sh install.sh both` |
 | Linux x86-64 | `sh install.sh cli` | `sh install.sh harness` | `sh install.sh both` |
 | Windows x64 | `.\install.ps1 cli -Dir "$HOME\.local\bin"` | `.\install.ps1 harness -Dir "$HOME\.local\bin"` | `.\install.ps1 both -Dir "$HOME\.local\bin"` |
 | npm | `npm i -g --include=optional --allow-scripts=cyberhand-cli cyberhand-cli` | `npm i -g --include=optional --allow-scripts=cyberhand-harness cyberhand-harness` | `npm i -g --include=optional --allow-scripts=cyberhand cyberhand` |
 | Cargo | `cargo install --locked --version 0.1.0-alpha.15 cyberhand-cli` | `cargo install --locked --version 0.1.0-alpha.15 cyberhand-harness` | `cargo install --locked --version 0.1.0-alpha.15 cyberhand` |
 
-On Linux the short commands are relative symlinks. On Windows they are small forwarding files that work from PowerShell, cmd and Git Bash without Python. Add the install directory to `PATH`, then check with `ch --version` or `chh --version`.
+On macOS and Linux the short commands are relative symlinks. On Windows they are small forwarding files that work from PowerShell, cmd and Git Bash without Python. Add the install directory to `PATH`, then check with `ch --version` or `chh --version`.
 
 </details>
+
+**macOS 14 or later** supports Apple Silicon and Intel. Press **Option+X** to open Harness. Grant [screen recording, accessibility, input monitoring or microphone access](docs/install.md#macos-权限) as needed. The glass interface works without screen recording permission.
 
 ### Try it in thirty seconds
 
@@ -119,7 +122,7 @@ The catalog starts empty. In a running Harness, type `/providers` to open [model
 
 ### x86-64 levels
 
-The install scripts and the npm entry packages check both the processor's instructions and the operating system's support for saving register state, then pick the highest level the machine can run. Each component downloads the build for that level only.
+These levels apply to Linux and Windows. The install scripts and the npm entry packages check both the processor's instructions and the operating system's support for saving register state, then pick the highest level the machine can run. Each component downloads the build for that level only.
 
 | Level | Main requirements (cumulative) | Example Linux CLI file |
 | --- | --- | --- |

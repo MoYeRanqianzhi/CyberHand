@@ -19,9 +19,9 @@ The catalog starts empty. Define the provider and deployments in `models.json`, 
 - An ID without a provider prefix refers to an inline `models` entry in `config.json` or `config.jsonc`. A plain `base_url` defaults to text input. Declare `input` explicitly before using images.
 - `agent.max_subagents` limits concurrent workers across all levels of one request. The default is 4, excluding the main agent. Set it to 0 to disable subagents and Harness workflows. Model delegation through `computer_exec` is independent.
 - `agent.file_access` defaults to `full` for local files. Use `workspace` to restrict file tools and deliverables to the session directory. Your journal, direct children's journals and listed skills remain readable. Control Shell separately with `agent.shell` or `--no-shell`. MCP and desktop access are independent.
-- Shell defaults to enabled. `agent.shell_program` defaults to `auto`. Windows tries Git Bash, PowerShell 7, Windows PowerShell and cmd in order. Linux prefers Bash and falls back to sh. Choose `git-bash`, `pwsh`, `powershell`, `cmd`, `bash`, `sh` or an absolute executable path without arguments. Custom shells other than PowerShell and cmd must accept `-c`.
-- On Windows and X11, set `--cursor-detail` for `use` or `exec` to `pointer`, `name`, `title` or `summary`. `--cursor-color '#BA4871'` assigns an accessibility color. `--no-cursor` hides the pointer unless `cursor.required` is true.
-- On Windows and X11, press `stop.keys` in order, releasing between presses. The default is two Esc taps within 400 ms.
+- Shell defaults to enabled. `agent.shell_program` defaults to `auto`. Windows tries Git Bash, PowerShell 7, Windows PowerShell and cmd in order. Linux and macOS prefer Bash and fall back to sh. Choose `git-bash`, `pwsh`, `powershell`, `cmd`, `bash`, `sh` or an absolute executable path without arguments. Custom shells other than PowerShell and cmd must accept `-c`.
+- On Windows, macOS and X11, set `--cursor-detail` for `use` or `exec` to `pointer`, `name`, `title` or `summary`. `--cursor-color '#BA4871'` assigns an accessibility color. `--no-cursor` hides the pointer unless `cursor.required` is true.
+- On Windows, macOS and X11, press `stop.keys` in order, releasing between presses. The default is two Esc taps within 400 ms.
 - Wayland shares the system pointer and has no global stop shortcut. Use Ctrl+C or end desktop sharing. `cursor.required` rejects an operation that cannot display the required overlay.
 
 ## Add profiles in `models.json`

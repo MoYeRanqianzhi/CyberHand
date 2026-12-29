@@ -1,13 +1,12 @@
 # Run the documented commands from independent prefixes, including paths
 # with spaces. Keep npm and all other runtimes off PATH during each smoke test.
-param([string] $Tag, [string] $Registry, [string] $Cpu)
+param([string] $Tag, [string] $Registry, [string] $Cpu, [string] $Platform)
 $ErrorActionPreference = 'Stop'
 $version = $Tag.Substring(1)
 $dist = (Resolve-Path 'target/dist').Path
 $extension = if ($IsWindows) { '.exe' } else { '' }
-$platform = if ($IsWindows) { 'windows-x64' } else { 'linux-x64' }
 $level = if ($Cpu -eq 'v1') { '' } else { "-$Cpu" }
-$probe = "cyberhand-cpu-$platform$extension"
+$probe = "cyberhand-cpu-$Platform$extension"
 $root = [IO.Directory]::CreateTempSubdirectory('cyberhand installs ').FullName
 $programs = @{
     cli = @('cyberhand', 'ch')
@@ -17,6 +16,7 @@ $programs = @{
 # The Windows native pair uses two different suffixes. Resolve each name
 # separately for both the install request and the on-disk package check.
 function Get-CyberHandNativePackage($Component) {
+    if ($IsMacOS) { return "cyberhand-$Component-darwin-$($Platform.Split('-')[1])" }
     if (-not $IsWindows) { return "cyberhand-$Component-linux-x64-gnu$level" }
     if ($Component -eq 'cli') { return "cyberhand-cli-win32-x64-msvc$level" }
     return "cyberhand-harness-win32-x64$level"
@@ -55,7 +55,7 @@ function Test-CyberHandCommands($Bin, $Components, $NpmRoot, $Tier = $level, [sw
                 if (-not (Test-Path -LiteralPath "$package/native-notices.txt")) { throw "Missing notices for $component" }
             }
             # The script and npm must deliver the same verified bytes.
-            if ((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath "$dist/$program-$platform$Tier$extension").Hash) {
+            if ((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath "$dist/$program-$Platform$Tier$extension").Hash) {
                 throw "Installed program differs from the release asset at $installed"
             }
             foreach ($command in $program, $short) {
@@ -92,8 +92,10 @@ function Test-CyberHandCommands($Bin, $Components, $NpmRoot, $Tier = $level, [sw
 # must also leave even the valid first command uninstalled.
 $broken = (New-Item -ItemType Directory -Path "$root/broken").FullName
 $rejected = "$root/rejected"
-Copy-Item -LiteralPath "$dist/SHA256SUMS", "$dist/cyberhand-$platform$extension" -Destination $broken
-foreach ($file in "cyberhand-harness-$platform$extension", $probe) {
+Copy-Item -LiteralPath "$dist/SHA256SUMS", "$dist/cyberhand-$Platform$extension" -Destination $broken
+$damaged = @("cyberhand-harness-$Platform$extension")
+if (-not $IsMacOS) { $damaged += $probe }
+foreach ($file in $damaged) {
     Set-Content -LiteralPath "$broken/$file" -Value 'truncated'
     $expected = "SHA256 mismatch for $file"
     if ($IsWindows) {
@@ -112,7 +114,8 @@ foreach ($file in "cyberhand-harness-$platform$extension", $probe) {
 
 # Explicit selections must work up to the detected level. Above that level
 # the installer must refuse before starting an incompatible application.
-foreach ($choice in 'v1', 'v2', 'v3', 'v4') {
+$levels = if (-not $IsMacOS) { 'v1', 'v2', 'v3', 'v4' }
+foreach ($choice in $levels) {
     $bin = Join-Path $root "pinned $choice"
     $expected = "This machine supports $Cpu, requested $choice"
     if ($IsWindows) {

@@ -156,7 +156,7 @@ impl FontFile {
             options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
         }
         let file = options.open(path).ok()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let meta = file.metadata().ok()?;
@@ -166,7 +166,7 @@ impl FontFile {
         }
         // SAFETY: only system-installed fonts at the fixed paths below are
         // mapped. Windows retains the read-only sharing mode for the view.
-        // On Linux we trust the administrator to replace packaged, root-owned
+        // On Unix we trust the administrator to replace packaged, root-owned
         // fonts by rename, never to truncate a mapped file in place.
         let bytes = unsafe { Mmap::map(&file).ok()? };
         let font = Self { bytes, index };
@@ -264,6 +264,15 @@ pub(crate) fn font(chinese: bool) -> Option<FontFile> {
         ),
         (
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".to_string(),
+            0,
+        ),
+    ];
+    #[cfg(target_os = "macos")]
+    let fonts = [
+        ("/System/Library/Fonts/PingFang.ttc".to_string(), 0),
+        ("/System/Library/Fonts/SFNS.ttf".to_string(), 0),
+        (
+            "/System/Library/Fonts/Supplemental/Arial.ttf".to_string(),
             0,
         ),
     ];
@@ -534,6 +543,7 @@ impl Renderer {
 
 // Both native surfaces expect premultiplied BGRA. Once rasterization is
 // complete, swap channels in the original allocation before uploading it.
+#[cfg(any(windows, target_os = "linux"))]
 pub fn bgra(pix: Pixmap) -> Vec<u8> {
     let mut bytes = pix.take();
     for p in bytes.as_chunks_mut::<4>().0 {

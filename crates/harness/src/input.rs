@@ -565,18 +565,18 @@ impl Input {
     pub fn edit_key(&mut self, key: &KeyEvent, modifiers: ModifiersState) -> bool {
         let shift = modifiers.shift_key();
         match key.logical_key.as_ref() {
-            Key::Character("z" | "Z") if modifiers.control_key() => self.undo(),
+            Key::Character("z" | "Z") if crate::edit_modifier(modifiers) => self.undo(),
             Key::Named(NamedKey::ArrowLeft) => self.step(false, shift),
             Key::Named(NamedKey::ArrowRight) => self.step(true, shift),
             Key::Named(NamedKey::Home) => self.place(0, shift),
             Key::Named(NamedKey::End) => self.place(usize::MAX, shift),
             Key::Named(NamedKey::Backspace) => self.delete(false),
             Key::Named(NamedKey::Delete) => self.delete(true),
-            Key::Character("a" | "A") if modifiers.control_key() => {
+            Key::Character("a" | "A") if crate::edit_modifier(modifiers) => {
                 self.place(0, false);
                 self.place(usize::MAX, true);
             }
-            _ if !modifiers.control_key() && !modifiers.super_key() => {
+            _ if !crate::edit_modifier(modifiers) && !modifiers.super_key() => {
                 let Some(text) = &key.text else { return false };
                 self.replace(text);
             }

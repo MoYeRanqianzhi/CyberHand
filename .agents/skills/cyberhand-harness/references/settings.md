@@ -8,7 +8,7 @@ Open `/settings` from the editor or choose **Settings** in the tray. Use `/mic` 
 
 Use **User voice** or `/user-voice` to manage the optional [voice sample](voice.md#user-voice). It is stored separately from `app.json`. Changes take effect on the next task or call without a reload.
 
-On Windows and X11, choose **Keyboard shortcuts** or enter `/shortcuts` directly. Select an action with Up or Down, press Enter or Right, then press a new combination and choose a single or double press. Esc, Left or **Back** returns one level with the same action selected.
+On Windows, macOS and X11, choose **Keyboard shortcuts** or enter `/shortcuts` directly. Select an action with Up or Down, press Enter or Right, then press a new combination and choose a single or double press. Esc, Left or **Back** returns one level with the same action selected.
 
 For saved preferences, click or press Enter to save. Press S to apply until reload or exit. These are the `app.json` defaults.
 
@@ -49,6 +49,8 @@ For saved preferences, click or press Enter to save. Press S to apply until relo
 
 Run `chh providers` or enter `/providers` in the editor. You can also open **Providers and models** from `/settings`. With Harness stopped, the command opens only the settings window. Closing it exits without starting the resident app.
 
+Drag empty space in the glass header to move the window, double-click it to maximize or restore, and drag an edge to resize. In a resident session, `chh hide-all` keeps unsaved edits. Run `chh providers` again to return to the form.
+
 1. Choose **Add provider** and enter an ID, protocol and base URL. Use a key variable or store a local key in `auth.json`. Leaving a saved key blank keeps it. Clear it before changing the provider URL.
 2. Add a model with its service ID, input and output modalities, tool support and effort levels. **Advanced settings** includes per-model endpoints, live screen routes and prices. Saving updates the shared `models.json` or `models.jsonc` locally.
 3. Choose **Use model** for a tool-capable language model with text input and output. This saves the Harness selection in `app.json`. CLI defaults stay unchanged.
@@ -74,7 +76,7 @@ Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves 
 
 File tools and Show cards accept local paths by default (`agent.file_access` is `full`). Use `workspace` to restrict them to the session directory. Your journal, direct children's journals and listed skills remain readable. Shell, MCP and desktop permissions are independent.
 
-Use `agent.shell_program` in `config.json` to select `auto`, `git-bash`, `pwsh`, `powershell`, `cmd`, `bash`, `sh` or an absolute executable path. The default `auto` tries Git Bash, PowerShell 7, Windows PowerShell and cmd on Windows, or Bash then sh on Linux. Reload when idle.
+Use `agent.shell_program` in `config.json` to select `auto`, `git-bash`, `pwsh`, `powershell`, `cmd`, `bash`, `sh` or an absolute executable path. The default `auto` tries Git Bash, PowerShell 7, Windows PowerShell and cmd on Windows, or Bash then sh on Linux and macOS. Reload when idle.
 
 Set `agent.max_subagents` in `config.json` to limit concurrent workers across all levels of a request. The default is 4, excluding the main agent. Set it to 0 to disable delegation. Stopping a worker also cancels its descendants.
 

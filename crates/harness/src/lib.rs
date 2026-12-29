@@ -9,6 +9,8 @@ mod delivery;
 mod focus;
 mod glass;
 mod input;
+#[cfg(target_os = "macos")]
+mod macos;
 mod messages;
 mod palette;
 mod picker;
@@ -67,8 +69,15 @@ fn wayland() -> bool {
             std::sync::LazyLock::new(cyberhand_computer_use::desktop::is_wayland);
         *WAYLAND
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     false
+}
+
+// Command is the native editing modifier on macOS. Keep Ctrl available
+// for existing bindings and use the original modifier bits for global
+// shortcuts, where Ctrl and Command must remain distinguishable.
+fn edit_modifier(modifiers: ModifiersState) -> bool {
+    modifiers.control_key() || (cfg!(target_os = "macos") && modifiers.super_key())
 }
 
 struct Preview {
@@ -175,6 +184,11 @@ impl Preview {
         let attrs = {
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             attrs.with_x11_window_type(vec![WindowType::Utility])
+        };
+        #[cfg(target_os = "macos")]
+        let attrs = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs.with_accepts_first_mouse(true).with_has_shadow(false)
         };
         let window = Arc::new(events.create_window(attrs)?);
         #[cfg(target_os = "linux")]
@@ -479,7 +493,7 @@ impl Preview {
         if self.window.is_visible() == Some(true)
             && let Some(bg) = self.lens.refresh(&self.window, size, self.frame.scale)
         {
-            self.canvas.renderer.update_background(&self.line, &bg);
+            self.canvas.renderer.update_background(&bg);
         }
         let range = self.lens.fraction(size);
         self.frame.stale = range.is_none();
@@ -500,7 +514,7 @@ impl Preview {
         self.frame.ripple = self.dropped.map_or(0., |start| {
             (1. - (now - start).as_secs_f32() / 0.65).max(0.)
         });
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.canvas.draw(&self.frame)?;
         #[cfg(target_os = "linux")]
         if wayland() && self.panel.popup.is_some() {
@@ -946,7 +960,9 @@ impl Preview {
                         }
                         return Ok(());
                     }
-                    Key::Character("c" | "C" | "x" | "X") if self.modifiers.control_key() => {
+                    Key::Character("c" | "C" | "x" | "X")
+                        if crate::edit_modifier(self.modifiers) =>
+                    {
                         let line = self.picker.line.as_mut().unwrap_or(&mut self.input);
                         if !key.repeat
                             && line.copy_selection(
@@ -968,7 +984,8 @@ impl Preview {
                     }
                     Key::Character("/")
                         if !key.repeat
-                            && (!self.input.inline_commands() || self.modifiers.control_key()) =>
+                            && (!self.input.inline_commands()
+                                || crate::edit_modifier(self.modifiers)) =>
                     {
                         self.start_picker("/");
                         return Ok(());
@@ -1767,8 +1784,7 @@ impl App {
         {
             // Never let a tray action silently discard a partially typed
             // credential. Resolve this window before quitting the resident.
-            editor.confirm_close();
-            return Ok(());
+            return editor.confirm_close();
         }
         // The modal recorder owns the microphone. In particular, a second
         // wake gesture cannot turn its sample or the parked draft into a
@@ -2622,7 +2638,7 @@ impl App {
         {
             let editor = self.preview.as_ref().filter(|v| {
                 v.window.id() == id
-                    && v.modifiers.control_key()
+                    && crate::edit_modifier(v.modifiers)
                     && v.input.pending.is_empty()
                     && !v.panel.settings
                     && v.showcase.is_none()
@@ -3066,6 +3082,18 @@ enum Operation {
 /// Run Harness on the main thread. Handle aliases and skills before
 /// connecting to the display or touching a running instance.
 pub fn run() -> Result<()> {
+    // Both standalone and bundled entry points call this function. A
+    // bin-specific linker flag in the Harness crate would leave the
+    // bundle without its microphone purpose string and TCC could abort
+    // it on first use. Retain the exact bytes through full LTO here.
+    #[cfg(target_os = "macos")]
+    {
+        const PLIST: &[u8] = include_bytes!("macos/Info.plist");
+        #[used]
+        #[unsafe(link_section = "__TEXT,__info_plist")]
+        static INFO: [u8; PLIST.len()] = *include_bytes!("macos/Info.plist");
+        std::hint::black_box(&INFO);
+    }
     let Args {
         background,
         command,
@@ -3095,6 +3123,16 @@ pub fn run() -> Result<()> {
     } else {
         use winit::platform::x11::EventLoopBuilderExtX11;
         builder.with_x11();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        // The status item owns the resident lifetime. Do not add a Dock
+        // window or take activation when starting in background mode.
+        builder
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(!background)
+            .with_default_menu(false);
     }
     let events = builder.build()?;
     // A standalone settings page has no microphone, global bindings or

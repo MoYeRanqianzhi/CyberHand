@@ -363,7 +363,7 @@ impl Rpc {
                 .context("cannot open browser pipe")?;
             Ok(Pipe::new(pipe))
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             ensure!(
                 std::path::Path::new(endpoint).is_absolute(),

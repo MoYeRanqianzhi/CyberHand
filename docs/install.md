@@ -3,9 +3,10 @@
 > 凡事豫则立，不豫则废。
 > ——《中庸》
 
-CyberHand 为 Windows x64 和 Linux x86-64（glibc）提供预编译程序，也可以从源码构建。每个程序都能独立运行，无需另装桌面自动化工具、FFmpeg 或其他编解码库。最省事的装法见 [README](../README.md#安装与试用)；本页介绍其余安装方式、源码构建与 Wayland 授权，最后一节是写给维护者的发布流程。
+CyberHand 为 Windows x64、macOS 14 及以上版本（Apple Silicon 与 Intel）和 Linux x86-64（glibc）提供预编译程序，也可以从源码构建。每个程序都能独立运行，无需另装桌面自动化工具、FFmpeg 或其他编解码库。最省事的装法见 [README](../README.md#安装与试用)；本页介绍其余安装方式、源码构建与 Wayland 授权，最后一节是写给维护者的发布流程。
 
 - [直接安装](#直接安装)
+- [macOS 权限](#macos-权限)
 - [npm 与 Cargo](#npm-与-cargo)
 - [给其他 Agent 使用的 Skill](#给其他-agent-使用的-skill)
 - [从源码构建](#从源码构建)
@@ -19,6 +20,8 @@ CyberHand 为 Windows x64 和 Linux x86-64（glibc）提供预编译程序，也
 | 平台 | 默认安装目录 | 自定义目录 | CLI 基线文件 | Harness 基线文件 |
 | --- | --- | --- | --- | --- |
 | Windows x64 | `%USERPROFILE%\.local\bin` | `-Dir "$HOME\bin"` | `cyberhand-windows-x64.exe` | `cyberhand-harness-windows-x64.exe` |
+| macOS Apple Silicon | `~/.local/bin` | `--dir "$HOME/bin"` | `cyberhand-macos-arm64` | `cyberhand-harness-macos-arm64` |
+| macOS Intel | `~/.local/bin` | `--dir "$HOME/bin"` | `cyberhand-macos-x64` | `cyberhand-harness-macos-x64` |
 | Linux x86-64（glibc） | `~/.local/bin` | `--dir "$HOME/bin"` | `cyberhand-linux-x64` | `cyberhand-harness-linux-x64` |
 
 ```sh
@@ -33,11 +36,13 @@ Invoke-WebRequest https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/do
 
 脚本默认安装最新发布的版本；要安装其他版本，用 `--version` 或 `-Version` 指定已发布的标签。升级已有程序时加 `--force` 或 `-Force`，但遇到其他程序的同名短命令，脚本仍会停止。
 
-Linux 的短命令是相对符号链接，Windows 使用小型转发文件，PowerShell、cmd 与 Git Bash 都能调用，无需 Python。把安装目录加入 `PATH` 后，运行 `ch --version` 或 `chh --version` 验证。
+macOS 和 Linux 的短命令是相对符号链接，Windows 使用小型转发文件，PowerShell、cmd 与 Git Bash 都能调用，无需 Python。把安装目录加入 `PATH` 后，运行 `ch --version` 或 `chh --version` 验证。
 
 ### x86-64 指令集
 
-安装脚本与 npm 入口包会检测处理器指令，以及操作系统保存寄存器状态的能力，自动选择本机支持的最高档位，每个组件只下载这一档的程序。脚本先验证检测器的 SHA-256，在临时目录中运行它，安装完成后只保留所选程序和短命令。
+macOS 按 Apple Silicon 或 Intel 选择单个原生版本，使用 `install.sh` 时省略 `--cpu`。npm 依据当前 Node.js 的架构选择版本，建议在 Apple Silicon 上使用原生 arm64 Node.js。
+
+Windows 和 Linux 的安装脚本与 npm 入口包会检测处理器指令，以及操作系统保存寄存器状态的能力，自动选择本机支持的最高档位，每个组件只下载这一档的程序。脚本先验证检测器的 SHA-256，在临时目录中运行它，安装完成后只保留所选程序和短命令。
 
 | 档位 | 主要要求（逐档累加） | Linux CLI 文件示例 |
 | --- | --- | --- |
@@ -50,11 +55,26 @@ Linux 的短命令是相对符号链接，Windows 使用小型转发文件，Pow
 
 ### 离线与手动安装
 
-**离线安装**　把同一版本的 `SHA256SUMS` 与所选程序放进一个目录，指定版本并加上 `--from 目录` 或 `-From 目录`。要自动选档，目录中还需有同版本的 `cyberhand-cpu-linux-x64` 或 `cyberhand-cpu-windows-x64.exe`；没有检测器时默认选 v1。
+**离线安装**　把同一版本的 `SHA256SUMS` 与所选程序放进一个目录，指定版本并加上 `--from 目录` 或 `-From 目录`。Windows 和 Linux 要自动选档，目录中还需有同版本的 `cyberhand-cpu-linux-x64` 或 `cyberhand-cpu-windows-x64.exe`；没有检测器时默认选 v1。
 
-**手动安装**　Windows 用 `Get-FileHash .\cyberhand*-windows-x64*.exe -Algorithm SHA256` 与清单逐项比对；Linux 用 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选文件都显示 `OK`，再用 `chmod +x` 赋予执行权限。校验后，把程序改名为 `cyberhand` 或 `cyberhand-harness`（Windows 保留 `.exe`），放进 `PATH` 中的同一目录，然后运行 `cyberhand install-aliases` 建立短命令。
+**手动安装**　Windows 用 `Get-FileHash .\cyberhand*-windows-x64*.exe -Algorithm SHA256` 与清单逐项比对；macOS 用 `shasum -a 256 cyberhand*-macos-*` 逐项比对，Linux 用 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选文件都显示 `OK`，再用 `chmod +x` 赋予执行权限。校验后，把程序改名为 `cyberhand` 或 `cyberhand-harness`（Windows 保留 `.exe`），放进 `PATH` 中的同一目录，然后运行 `cyberhand install-aliases` 建立短命令。
 
 Linux 预编译程序在 Ubuntu 22.04 上构建。旧系统若缺少对应版本的 glibc，可以[从源码构建](#从源码构建)。
+
+## macOS 权限
+
+安装后可先运行 `ch use list-displays` 查看显示器，或用 `chh` 打开浮窗。**Option+X** 唤出输入框，菜单栏图标也能打开它。显示玻璃效果本身无需录屏或麦克风权限。
+
+在“系统设置 → 隐私与安全性”里按实际用途授权。查看系统提示中列出的应用，从终端运行时可能显示终端宿主。修改权限后重新打开相应程序，使用常驻服务时也重新启动该服务。
+
+| 需要的操作 | 对应权限 |
+| --- | --- |
+| 截图、截取选区、向模型共享画面 | 屏幕录制或屏幕与系统音频录制 |
+| 发送键鼠事件、读取或操作控件、从其他应用读取选区 | 辅助功能 |
+| 在其他应用有焦点时监听双击 Esc 等停止手势 | 输入监控 |
+| 使用 Harness 录音、语音唤醒或实时通话 | 麦克风 |
+
+未允许监听停止手势时，需要该保护的操作会返回权限提示。请按需开启权限，普通文字对话和配置模型无需桌面控制权限。Mac 的按键名称、Retina 坐标及停止方式见[桌面控制](desktop-control.md)。
 
 ## npm 与 Cargo
 
@@ -66,7 +86,7 @@ Linux 预编译程序在 Ubuntu 22.04 上构建。旧系统若缺少对应版本
 npm i -g --include=optional --allow-scripts=cyberhand cyberhand
 ```
 
-`--include=optional` 保留本机的 CPU 检测包，`--allow-scripts` 允许所选入口包在安装时通过 npm 获取同版本的程序并校验 SHA-256。合装包只检测一次，两个程序使用同一档位。检测器没有公开的命令，程序运行时也不需要 Node.js。命令默认安装最新发布的版本，要固定版本，在包名后加 `@` 和版本号。
+在 Windows 和 Linux 上，`--include=optional` 保留本机的 CPU 检测包，`--allow-scripts` 允许所选入口包在安装时通过 npm 获取同版本的程序并校验 SHA-256。合装包只检测一次，两个程序使用同一档位。检测器没有公开的命令，程序运行时也不需要 Node.js。命令默认安装最新发布的版本，要固定版本，在包名后加 `@` 和版本号。
 
 确认目标机器支持相应档位后，也可以直接安装[对应的程序包](#持续集成与发布)。这种方式不运行安装脚本，也就跳过了 CPU 检测。入口包与程序包提供相同的长短命令，每个组件任选一种即可。
 
@@ -79,6 +99,13 @@ npm i -g --ignore-scripts cyberhand-cli-linux-x64-gnu-v3
 ### Cargo
 
 Cargo 需要[原生构建工具](#从源码构建)。从注册表安装时，Cargo 不会读取本仓库的 `.cargo/config.toml`；为了静态链接运行库，请在专用终端中先设置平台变量，再安装。Cargo 默认不选预发布版，因此下例用 `--version` 写明了版本号。
+
+```sh
+# macOS 14+ (Apple Silicon / Intel)
+export MACOSX_DEPLOYMENT_TARGET=14.0
+cargo install --locked --version 0.1.0-alpha.15 cyberhand
+cyberhand install-aliases
+```
 
 ```sh
 # Linux x86-64 GNU
@@ -151,6 +178,8 @@ npx skills sync -a universal -y
 
 准备好目标平台的 C 与 C++ 工具链、CMake 和 Perl。编译 AV1 编码器需要 Perl，Windows 可以把 Git 安装目录中的 `usr/bin` 追加到构建进程的 `PATH`。x86 与 x86-64 还必须安装 NASM 并加入 `PATH`。libjpeg-turbo、OpenH264、libaom、Rust VP9 编码器与 SQLite 都随程序一起编译，运行时不需要这些构建工具。
 
+**macOS**　使用 Xcode 命令行工具及 macOS 14 或更新的 SDK，准备 CMake 和 Perl。Intel 构建需安装新版 NASM。Apple Silicon 直接使用 ARM SIMD。仓库默认部署目标为 macOS 14，在仓库外通过 Cargo 构建时请设置 `MACOSX_DEPLOYMENT_TARGET=14.0`。CLI 和 Harness 分别生成独立的 Mach-O 文件。
+
 **Windows**　使用 Visual Studio 的 C++ 桌面开发工具和配套的 CMake。CI 与发布包保留 `x86_64-pc-windows-msvc` 目标和静态 C 运行库，原生 C 与 C++ 代码用 `clang-cl` 编译，JPEG 使用 Ninja 和 NASM。用 Clang 复现发布构建、改用 MinGW-w64 GCC，以及宿主的链接设置，见[核心库文档](../crates/computer-use/README.md)。本机也可以使用 MSVC 的 `cl.exe`；若 `PATH` 中的 CMake 识别不了当前的 Visual Studio，可以把 `CMAKE` 指向配套的 `cmake.exe`。
 
 **Linux x86-64 GNU**　需要能提供静态 `libstdc++.a` 的 C++ 工具链。CI 与发布包用 Clang 编译原生代码，CLI 内置 X11、Wayland、D-Bus 和 PipeWire 的协议客户端。在 Ubuntu 上，可以安装 `build-essential clang cmake nasm perl`，再用下面的命令复现：
@@ -178,7 +207,7 @@ cyberhand install-aliases
 
 ### 构建后试用
 
-下面以 PowerShell 为例；在 Linux 上，把可执行文件路径改为 `./target/release/cyberhand`。
+下面以 PowerShell 为例；在 macOS 和 Linux 上，把可执行文件路径改为 `./target/release/cyberhand`。
 
 ```powershell
 cargo build --release --locked
@@ -195,10 +224,11 @@ $shot | Select-Object session, path, width, height
 
 | 用途 | 额外要求 |
 | --- | --- |
+| macOS | 已登录的图形桌面，按操作授予[系统权限](#macos-权限) |
 | Windows 坐标操作 | 交互式 Windows 桌面，目标程序需允许当前进程输入 |
 | Linux X11 | XTEST。停止快捷键使用 XInput 2.1，光标使用 SHAPE 与 XFixes 4 |
 | Linux Wayland | GNOME、KDE 的桌面门户与 PipeWire，或 wlroots 合成器提供的原生协议，见[在 Wayland 上使用](#在-wayland-上使用) |
-| 无障碍操作 | Windows 使用系统的 UI Automation。Linux 需要桌面会话的 AT-SPI 服务与用户会话总线，X11 的快捷键监听还需要 XInput 2.1 与 XFixes。目标应用须暴露对应的控件和操作 |
+| 无障碍操作 | Windows 使用系统的 UI Automation，macOS 使用系统辅助功能。Linux 需要桌面会话的 AT-SPI 服务与用户会话总线，X11 的快捷键监听还需要 XInput 2.1 与 XFixes。目标应用须暴露对应的控件和操作 |
 | Skydive | 进程内采集与 H.264 编码。所选屏幕的长边最多 3840 像素、短边最多 2160 像素。奇数尺寸只在右侧或底部补齐一个像素，坐标仍以原始画面为准 |
 
 桌面采集、输入、无障碍协议与光标都由 CyberHand 直接实现，Linux 版本还把 D-Bus 客户端库编入了可执行文件。`exec` 与 `agent` 需要能访问的模型服务；只用文本、文件和网络工具的 `agent` 任务不需要图形桌面。
@@ -229,28 +259,28 @@ cyberhand use --once --display eDP-1 screenshot
 
 ### 持续集成
 
-推送到 `main` 或提交拉取请求时，CI 会检查格式，在 Windows 与 Ubuntu 上运行 Clippy 和工作区测试，检查可执行文件的动态依赖，并在空 `PATH` 下单独启动 CLI。两端还会在工作区外构建[核心库文档](../crates/computer-use/README.md)中的 Rust 示例，核对依赖与动态链接；Linux 会在隔离桌面中运行这个示例，检查同一任务的连续两次截图只在内存中传递。
+推送到 `main` 或提交拉取请求时，CI 会检查格式，在 macOS、Windows 与 Ubuntu 上运行 Clippy 和工作区测试，检查可执行文件的动态依赖，并在空 `PATH` 下单独启动 CLI。macOS 还会核对 C 库的导出符号和安装名称。Windows 和 Ubuntu 会在工作区外构建[核心库文档](../crates/computer-use/README.md)中的 Rust 示例，核对依赖与动态链接；Linux 会在隔离桌面中运行这个示例，检查同一任务的连续两次截图只在内存中传递。
 
 CI 还用项目声明的最低 Rust 版本检查 Linux 编译，并在 Xvfb 中验证单次操作、常驻服务、用户接管、GTK 无障碍、双屏坐标、视频解码，以及关闭共享内存后的采集。模型回环在本地运行，无需密钥。真实的 Windows 桌面与 UI Automation 需要按[测试指南](benchmarks.md#自动化与实机测试)单独验证。
 
 ### 发布流程
 
-推送版本标签会自动触发 [Release 工作流](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/release.yml)。工作流对标签指向的提交运行完整 CI，并从七个 crate 的源码包构建项目。Windows 与 Linux 上的安装测试覆盖 Cargo、npm 和安装脚本，分别验证只装 CLI、只装 Harness 与同时安装两者。检查通过后，工作流先向两个注册表发布，再创建 GitHub Release。
+推送版本标签会自动触发 [Release 工作流](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/release.yml)。工作流对标签指向的提交运行完整 CI，并从七个 crate 的源码包构建项目。Windows、macOS 与 Linux 上的安装测试覆盖 Cargo、npm 和安装脚本，分别验证只装 CLI、只装 Harness 与同时安装两者。检查通过后，工作流先向两个注册表发布，再创建 GitHub Release。
 
 **可信发布**　两个注册表都需要**逐包**配置可信发布，包括各自的 `cyberhand` 合装包。发布者填写 GitHub Actions 仓库 `MoYeRanqianzhi/CyberHand`、工作流文件名 `release.yml` 和环境 `release`，该环境只允许 `v*` 标签。CI 通过 OIDC 换取临时权限，无需保存注册表令牌。新增包在首次自动发布前需要完成注册和绑定：为每个 npm 包勾选允许 `npm publish`，并按 [npm 可信发布说明](https://docs.npmjs.com/trusted-publishers/#trusted-publisher-configuration-expiry)，在配置创建后两天内通过该配置成功发布一次。
 
 **crates.io**　按依赖顺序发布七个源码包：四个库 `cyberhand-config`、`cyberhand-computer-use`、`cyberhand-model-api` 与 `cyberhand-agent-core`，两个独立包 `cyberhand-cli` 与 `cyberhand-harness`，以及依赖它们同一精确版本的合装包 `cyberhand`。
 
-**npm**　同一版本发布 21 个无作用域包：先发布两个检测包 `cyberhand-cpu-win32-x64-msvc`、`cyberhand-cpu-linux-x64-gnu` 和 16 个程序包，再发布两个独立入口和合装入口 `cyberhand`。合装入口复用下表两行的程序包；在基线包名末尾加上 `-v2`、`-v3` 或 `-v4`，即为其余三个[指令集档位](#x86-64-指令集)。
+**npm**　同一版本发布 25 个无作用域包。先发布两个检测包 `cyberhand-cpu-win32-x64-msvc`、`cyberhand-cpu-linux-x64-gnu` 和 20 个程序包，再发布两个独立入口和合装入口 `cyberhand`。合装入口复用下表两行的程序包；在 Windows 或 Linux 基线包名末尾加上 `-v2`、`-v3` 或 `-v4`，即为其余三个[指令集档位](#x86-64-指令集)。
 
-| npm 入口包 | Windows x64 基线 | Linux x64 基线（glibc） |
-| --- | --- | --- |
-| `cyberhand-cli` | `cyberhand-cli-win32-x64-msvc` | `cyberhand-cli-linux-x64-gnu` |
-| `cyberhand-harness` | `cyberhand-harness-win32-x64` | `cyberhand-harness-linux-x64-gnu` |
+| npm 入口包 | Windows x64 基线 | Linux x64 基线（glibc） | macOS Apple Silicon | macOS Intel |
+| --- | --- | --- | --- | --- |
+| `cyberhand-cli` | `cyberhand-cli-win32-x64-msvc` | `cyberhand-cli-linux-x64-gnu` | `cyberhand-cli-darwin-arm64` | `cyberhand-cli-darwin-x64` |
+| `cyberhand-harness` | `cyberhand-harness-win32-x64` | `cyberhand-harness-linux-x64-gnu` | `cyberhand-harness-darwin-arm64` | `cyberhand-harness-darwin-x64` |
 
 工作流使用显式编译目标，把构建脚本和过程宏保留在宿主指令集。每个档位都会检查可执行文件架构、动态依赖和 JPEG 编译选项。构建机只运行它支持的档位，日志会注明哪些更高档位只做了静态检查。安装测试验证自动选档、手动指定和拒绝不兼容的档位。
 
-**GitHub Release**　两个注册表都发布成功后，GitHub Release 提供 23 个独立文件：Windows 与 Linux 各有四档 CLI、四档 Harness、一个 CPU 检测器和一份安装脚本，另附 `CyberHand.ico`、`LICENSE.txt` 与 `SHA256SUMS`。各档共用一份可选的 [Windows 快捷方式图标](../.agents/skills/cyberhand-install/SKILL.md#windows-shortcut-icon)，全部下载链接见[安装 Skill](../.agents/skills/cyberhand-install/SKILL.md#downloads)。
+**GitHub Release**　两个注册表都发布成功后，GitHub Release 提供 27 个独立文件。macOS 提供两种架构各一对程序，与 Linux 共用安装脚本。Windows 与 Linux 各有四档 CLI、四档 Harness、一个 CPU 检测器和一份安装脚本，另附 `CyberHand.ico`、`LICENSE.txt` 与 `SHA256SUMS`。各档共用一份可选的 [Windows 快捷方式图标](../.agents/skills/cyberhand-install/SKILL.md#windows-shortcut-icon)，全部下载链接见[安装 Skill](../.agents/skills/cyberhand-install/SKILL.md#downloads)。
 
 ### 发布新版本
 

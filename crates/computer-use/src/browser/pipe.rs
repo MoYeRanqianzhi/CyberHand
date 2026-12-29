@@ -8,7 +8,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     thread,
 };
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
@@ -77,7 +77,7 @@ impl Pipe {
 
 // The browser may close both halves using shutdown(2). Pass sockets,
 // outside the range being remapped, and keep CLOEXEC on the originals.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(super) fn spawn(cmd: &mut Command) -> Result<(Leader, Pipe)> {
     use std::os::{fd::AsRawFd, unix::net::UnixStream};
     let (parent, child) = UnixStream::pair()?;

@@ -96,7 +96,7 @@ def downloads(repo, tag, manifest):
 
 两个程序均可独立运行。只想用浮窗时，单独下载 Harness 即可。
 
-### 用脚本自动选择 CPU 档位
+### 用脚本自动选择平台和架构
 
 下载对应脚本，核对 {asset("SHA256SUMS")} 后在下载目录运行。`both` 同时安装两个程序，也可改为 `cli` 或 `harness`。
 
@@ -104,16 +104,24 @@ def downloads(repo, tag, manifest):
 | --- | --- | --- |
 | Windows x64 | {asset("install.ps1")} | `.\\install.ps1 both -Version {tag}` |
 | Linux x64（glibc） | {asset("install.sh")} | `sh install.sh both --version {tag}` |
+| macOS 14+ | {asset("install.sh")} | `sh install.sh both --version {tag}` |
 
 ### 手动下载二进制文件
 
-不确定选哪档时下载 **v1**，文件名没有档位后缀。也可运行 CPU 检测器（{asset("cyberhand-cpu-windows-x64.exe", "Windows")} / {asset("cyberhand-cpu-linux-x64", "Linux")}），按输出选择对应列。检测器只用于选档，运行程序时无需保留。
+macOS 按处理器选择，无需运行 CPU 检测器。
+
+| macOS 14+ | CLI | Harness |
+| --- | --- | --- |
+| Apple Silicon | {asset("cyberhand-macos-arm64")} | {asset("cyberhand-harness-macos-arm64")} |
+| Intel | {asset("cyberhand-macos-x64")} | {asset("cyberhand-harness-macos-x64")} |
+
+Windows 和 Linux 不确定选哪档时下载 **v1**，文件名没有档位后缀。也可运行 CPU 检测器（{asset("cyberhand-cpu-windows-x64.exe", "Windows")} / {asset("cyberhand-cpu-linux-x64", "Linux")}），按输出选择对应列。检测器只用于选档，运行程序时无需保留。
 
 | 系统 | 程序 | 基础版 | v2 | v3 | v4 |
 | --- | --- | --- | --- | --- | --- |
 {chr(10).join(rows)}
 
-运行前请核对 {asset("SHA256SUMS")}。手动安装时将程序改名为 `cyberhand` 或 `cyberhand-harness`，Windows 保留 `.exe`，Linux 用 `chmod +x` 添加执行权限。{asset("CyberHand.ico")} 供 Windows 快捷方式使用。
+运行前请核对 {asset("SHA256SUMS")}。手动安装时将程序改名为 `cyberhand` 或 `cyberhand-harness`，Windows 保留 `.exe`，macOS 和 Linux 用 `chmod +x` 添加执行权限。{asset("CyberHand.ico")} 供 Windows 快捷方式使用。
 
 [安装与升级]({repo}/blob/{tag}/README.md#安装与试用)　[CPU 档位说明]({repo}/blob/{tag}/README.md#x86-64-指令集)　{asset("LICENSE.txt", "许可与第三方声明")}"""
 

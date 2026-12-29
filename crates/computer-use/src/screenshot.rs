@@ -62,7 +62,7 @@ fn temporary_path(root: &Path, session_id: &str) -> Result<PathBuf> {
     );
     #[cfg(windows)]
     let app = "cyberhand";
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let app = &format!("cyberhand-{}", rustix::process::geteuid().as_raw());
     let mut dir = root.to_path_buf();
     // Check each component before descending. In a shared /tmp another user
@@ -88,7 +88,7 @@ fn private_directory(dir: &Path) -> Result<()> {
     let meta = match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let builder = &mut fs::DirBuilder::new();
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
                 builder.mode(0o700);
@@ -103,7 +103,7 @@ fn private_directory(dir: &Path) -> Result<()> {
         result => result?,
     };
     ensure!(meta.is_dir(), "expected a directory without symlinks");
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         ensure!(
@@ -198,7 +198,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn shared_or_redirected_temp_directories_are_rejected() -> Result<()> {
         use std::os::unix::fs::{PermissionsExt, symlink};
