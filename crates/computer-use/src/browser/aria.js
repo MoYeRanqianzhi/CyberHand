@@ -5,7 +5,7 @@
 function collectAria(root,opts,semantics) {
   const {computedRole,label,exposed,visible,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}=semantics
   const {ai,boxes}=opts
-  const [a,b,c,d,e,f]=opts.transform??[1,0,0,1,0,0]
+  const [a,b,c,d,e,f,g,h,i]=opts.transform??[1,0,0,1,0,0,0,0,1]
   const ids=ai?registry():null
   const seen=new Set()
   let budget=2<<20
@@ -38,11 +38,17 @@ function collectAria(root,opts,semantics) {
     if(node.placeholder && tidy(node.placeholder)!==item.name)item.placeholder=text(node.placeholder)
     if(boxes){
       const r=node.getBoundingClientRect()
-      // Project all corner extrema after composing ancestor transforms.
-      const ax=a*r.width,bx=b*r.width,cy=c*r.height,dy=d*r.height
-      item.box={x:a*r.x+c*r.y+e+Math.min(0,ax)+Math.min(0,cy),
-        y:b*r.x+d*r.y+f+Math.min(0,bx)+Math.min(0,dy),
-        width:Math.abs(ax)+Math.abs(cy),height:Math.abs(bx)+Math.abs(dy)}
+      // Perspective changes the scale across one box. Extremes are
+      // still at its corners while it is in front of the camera.
+      let x=Infinity,y=Infinity,right=-Infinity,bottom=-Infinity
+      for(const u of [r.left,r.right])for(const v of [r.top,r.bottom]){
+        const w=g*u+h*v+i
+        if(!(w>0))return
+        const px=(a*u+c*v+e)/w,py=(b*u+d*v+f)/w
+        x=Math.min(x,px);right=Math.max(right,px)
+        y=Math.min(y,py);bottom=Math.max(bottom,py)
+      }
+      item.box={x,y,width:right-x,height:bottom-y}
     }
   }
   function visit(node,out,nesting,pointer){

@@ -403,7 +403,7 @@ impl<'a> Page<'a> {
                     masks.len() < 4096,
                     "narrow the screenshot mask to at most 4096 elements"
                 );
-                page.transform.bounds(&mut rect);
+                page.transform.bounds(&mut rect)?;
                 rect.x -= left;
                 rect.y -= top;
                 masks.push(rect);
@@ -442,7 +442,7 @@ impl<'a> Page<'a> {
                     .frame_by_id(frame)
                     .await?
                     .transform
-                    .bounds(&mut rect);
+                    .bounds(&mut rect)?;
             }
             Some(rect)
         } else {

@@ -12,56 +12,70 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-// A child viewport can be rotated or mirrored. Compose complete maps
-// before taking an axis-aligned bound so nested rotations can cancel.
+// A frame's viewport is a plane. The three rows of its projective
+// transform are (a,c,e), (b,d,f), (g,h,i). Keep the homogeneous
+// denominator until after composition so nested rotations, mirrors
+// and perspectives can cancel before rounding the final bounds.
 #[derive(Clone, Copy, Serialize, Deserialize)]
-pub(super) struct FrameTransform([f64; 6]);
+pub(super) struct FrameTransform([f64; 9]);
 
 impl Default for FrameTransform {
     fn default() -> Self {
-        Self([1., 0., 0., 1., 0., 0.])
+        Self([1., 0., 0., 1., 0., 0., 0., 0., 1.])
     }
 }
 
 impl FrameTransform {
-    pub fn point(self, x: f64, y: f64) -> (f64, f64) {
-        let [a, b, c, d, e, f] = self.0;
-        (a * x + c * y + e, b * x + d * y + f)
+    pub fn point(self, x: f64, y: f64) -> Result<(f64, f64)> {
+        let [a, b, c, d, e, f, g, h, i] = self.0;
+        let w = g * x + h * y + i;
+        let point = ((a * x + c * y + e) / w, (b * x + d * y + f) / w);
+        ensure!(
+            w > 0. && point.0.is_finite() && point.1.is_finite(),
+            "frame point is outside the projected plane"
+        );
+        Ok(point)
     }
 
     fn inside(self, parent: Self) -> Self {
-        let [a, b, c, d, e, f] = self.0;
-        let [u, v, w, z, _, _] = parent.0;
-        let (x, y) = parent.point(e, f);
+        let [a, b, c, d, e, f, g, h, i] = self.0;
+        let [u, v, w, z, x, y, r, s, t] = parent.0;
         Self([
-            u * a + w * b,
-            v * a + z * b,
-            u * c + w * d,
-            v * c + z * d,
-            x,
-            y,
+            u * a + w * b + x * g,
+            v * a + z * b + y * g,
+            u * c + w * d + x * h,
+            v * c + z * d + y * h,
+            u * e + w * f + x * i,
+            v * e + z * f + y * i,
+            r * a + s * b + t * g,
+            r * c + s * d + t * h,
+            r * e + s * f + t * i,
         ])
     }
 
-    pub fn bounds(self, rect: &mut super::ScreenshotClip) {
-        let [a, b, c, d, _, _] = self.0;
-        let (x, y) = self.point(rect.x, rect.y);
-        let (ax, bx, cy, dy) = (
-            a * rect.width,
-            b * rect.width,
-            c * rect.height,
-            d * rect.height,
-        );
-        rect.x = x + ax.min(0.) + cy.min(0.);
-        rect.y = y + bx.min(0.) + dy.min(0.);
-        rect.width = ax.abs() + cy.abs();
-        rect.height = bx.abs() + dy.abs();
+    pub fn bounds(self, rect: &mut super::ScreenshotClip) -> Result<()> {
+        let right = rect.x + rect.width;
+        let bottom = rect.y + rect.height;
+        let (mut x0, mut y0) = self.point(rect.x, rect.y)?;
+        let (mut x1, mut y1) = (x0, y0);
+        for (x, y) in [(right, rect.y), (right, bottom), (rect.x, bottom)] {
+            let (x, y) = self.point(x, y)?;
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+        rect.x = x0;
+        rect.y = y0;
+        rect.width = x1 - x0;
+        rect.height = y1 - y0;
+        Ok(())
     }
 
     pub fn map_box(self, rect: &mut Value) -> Result<()> {
         if rect.is_object() {
             let mut bounds = serde_json::from_value(rect.take())?;
-            self.bounds(&mut bounds);
+            self.bounds(&mut bounds)?;
             *rect = json!(bounds)
         }
         Ok(())
@@ -537,7 +551,7 @@ impl<'a> Page<'a> {
         if !hit && options["force"] != true {
             *point = json!({"retry":"Target frame is hidden or obscured","realign":true});
         } else {
-            point["framePoint"] = json!(current.transform.point(x, y));
+            point["framePoint"] = json!(current.transform.point(x, y)?);
             current.transform.map_box(&mut point["box"])?;
         }
         Ok(())
@@ -602,12 +616,12 @@ impl<'a> Page<'a> {
                 )
                 .await?;
             let id = text(&owner["object"], "objectId")?;
-            let mut args = hit
-                .map(|(x, y)| {
-                    let (x, y) = page.transform.point(x, y);
-                    json!([{"value":x},{"value":y},{"value":align}])
-                })
-                .unwrap_or_else(|| json!([]));
+            let mut args = if let Some((x, y)) = hit {
+                let (x, y) = page.transform.point(x, y)?;
+                json!([{"value":x},{"value":y},{"value":align}])
+            } else {
+                json!([])
+            };
             let mut measurement = loop {
                 let request = json!({
                     "objectId":id,"returnByValue":true,

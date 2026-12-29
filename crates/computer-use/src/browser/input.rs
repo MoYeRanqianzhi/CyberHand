@@ -1057,10 +1057,10 @@ impl Page<'_> {
         if let Some(mapped) = point.get("framePoint") {
             return Ok(serde_json::from_value(mapped.clone())?);
         }
-        Ok(self.transform.point(
+        self.transform.point(
             point["x"].as_f64().context("missing x")?,
             point["y"].as_f64().context("missing y")?,
-        ))
+        )
     }
 
     // A drop target can appear in a sibling renderer after the press.

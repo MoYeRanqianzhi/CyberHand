@@ -2,7 +2,7 @@
 // are synthetic and cannot satisfy a site's isTrusted checks. Keep the
 // dispatcher in the inspector object table, never on the page global.
 // A document replacement drops the dispatcher and all held DOM nodes.
-(()=>{
+(frameMap=>{
     let previous,pressed,drag
     const flags=p=>({
         altKey:!!(p.modifiers&1),ctrlKey:!!(p.modifiers&2),
@@ -75,9 +75,18 @@
             node=next
             if(node.shadowRoot){root=node.shadowRoot;continue}
             if(node.contentDocument){
-                const box=node.getBoundingClientRect()
-                x-=box.left+node.clientLeft
-                y-=box.top+node.clientTop
+                // The inspector receives a point in the parent viewport.
+                // Invert the same projection used to select this frame.
+                const {map,visible}=frameMap.call(node)
+                if(!visible)break
+                const [a,b,c,d,e,f,g,h,i]=map
+                const ax=a-x*g,bx=b-y*g,ay=c-x*h,by=d-y*h
+                const dx=x*i-e,dy=y*i-f,det=ax*by-ay*bx
+                if(!det)break
+                const u=(dx*by-dy*ay)/det,v=(ax*dy-bx*dx)/det
+                if(!(g*u+h*v+i>0) || u<0 || v<0)break
+                x=u
+                y=v
                 root=node.contentDocument
                 continue
             }
@@ -161,4 +170,4 @@
         }
         return keyboard(kind,p)
     }
-})()
+})

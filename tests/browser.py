@@ -3191,6 +3191,12 @@ def check_aria_snapshots(cli):
         await nested.evaluate(el=>el.textContent="again")
         await nested.click()
         expect(await nested.textContent()).toBe("123")
+        // Checking the action receipt alone would miss a successful
+        // click on the background of the same projected frame.
+        await p.locator("iframe").evaluate(el=>el.style.transform="perspective(420px) rotateY(-43deg)")
+        await nested.evaluate(el=>el.textContent="again")
+        await nested.click()
+        expect(await nested.textContent()).toBe("123")
         await nested.evaluate(el=>el.replaceWith(el.cloneNode(true)))
         try{await selected.click({timeout:400})}catch(e){rejected++}
         await p.goto("/fresh")

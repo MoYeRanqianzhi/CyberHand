@@ -295,7 +295,7 @@ impl Client {
                 .render(
                     sid,
                     "Runtime.evaluate",
-                    json!({"expression":include_str!("webview_input.js")}),
+                    json!({"expression":concat!(include_str!("webview_input.js"),"(", include_str!("../frame-map.js"),")")}),
                 )
                 .await?;
             let object = text(&data["result"], "objectId")?.to_owned();
