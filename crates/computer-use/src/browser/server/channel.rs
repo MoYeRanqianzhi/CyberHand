@@ -1238,14 +1238,7 @@ impl Channel {
             "webStorageItems" => json!({"items":result}),
             "webStorageGetItem" if !result.is_null() => json!({"value":result}),
             "ariaSnapshot" | "ariaSnapshotJSON" => json!({"snapshot":result}),
-            "storageState" => {
-                normalize_cookies(&mut result["cookies"])?;
-                result
-            }
-            "cookies" => {
-                normalize_cookies(&mut result)?;
-                json!({"cookies":result})
-            }
+            "storageState" | "cookies" => return cookie_result(method, result),
             "selectOption" => json!({"values":result}),
             "title" | "content" | "isChecked" | "isDisabled" | "isEnabled" | "isHidden"
             | "isVisible" | "isEditable" | "queryCount" | "getAttribute" | "textContent"
@@ -1282,8 +1275,24 @@ impl Command {
 // Chromium leaves an unspecified SameSite out and represents partition
 // keys as objects. Both cookie responses use the channel's stricter
 // shape, including state exported without a live page.
-fn normalize_cookies(cookies: &mut Value) -> Result<()> {
+// The local jar stores only the fields supplied by the caller. The SDK
+// requires all NetworkCookie fields, including the session expiry sentinel.
+pub(super) fn cookie_result(method: &str, mut result: Value) -> Result<Value> {
+    let cookies = if method == "storageState" {
+        &mut result["cookies"]
+    } else {
+        &mut result
+    };
     for cookie in cookies.as_array_mut().context("expected cookie array")? {
+        if cookie["expires"].is_null() {
+            cookie["expires"] = json!(-1)
+        }
+        if cookie["httpOnly"].is_null() {
+            cookie["httpOnly"] = json!(false)
+        }
+        if cookie["secure"].is_null() {
+            cookie["secure"] = json!(false)
+        }
         if cookie["sameSite"].is_null() {
             cookie["sameSite"] = json!("Lax")
         }
@@ -1295,5 +1304,9 @@ fn normalize_cookies(cookies: &mut Value) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(if method == "storageState" {
+        result
+    } else {
+        json!({"cookies":result})
+    })
 }

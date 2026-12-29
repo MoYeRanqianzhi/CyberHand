@@ -20,7 +20,7 @@ struct Body {
 
 #[derive(Default)]
 pub(super) struct Store {
-    clients: HashMap<String, Arc<ApiRequestContext>>,
+    pub(super) clients: HashMap<String, Arc<ApiRequestContext>>,
     bodies: HashMap<String, Body>,
 }
 
@@ -69,7 +69,7 @@ impl Store {
         Ok(json!({"response":meta}))
     }
 
-    fn response(&mut self, guid: &str, method: &str, p: &Value) -> Result<Value> {
+    pub(super) fn response(&mut self, guid: &str, method: &str, p: &Value) -> Result<Value> {
         let id = text(p, "fetchUid")?;
         let Some(body) = self.bodies.get(id).filter(|body| body.owner == guid) else {
             return Ok(if method == "fetchLog" {
@@ -97,7 +97,7 @@ fn pairs(rows: &Value) -> Result<Value> {
     Ok(json!(encoded.finish()))
 }
 
-fn options(p: &Value) -> Result<Value> {
+pub(super) fn options(p: &Value) -> Result<Value> {
     let mut out = json!({});
     copy(
         p,
@@ -147,24 +147,48 @@ fn options(p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+// Standalone request contexts work before a browser exists. The SDK
+// driver and WebSocket server normalize exactly the same wire options.
+pub(super) async fn client(p: &Value) -> Result<ApiRequestContext> {
+    let mut config = json!({});
+    copy(
+        p,
+        &mut config,
+        "baseURL userAgent ignoreHTTPSErrors extraHTTPHeaders failOnStatusCode maxRedirects httpCredentials proxy storageState",
+    );
+    // The peer can provide its own inline identity for an isolated
+    // client. A path never grants access to files on this host.
+    if let Some(entries) = p.get("clientCertificates") {
+        config["clientCertificates"] = entries.clone();
+    }
+    ApiRequestContext::create(config).await
+}
+
+pub(super) fn cookie_action(api: &ApiRequestContext, method: &str, p: &Value) -> Result<Value> {
+    let mut args = json!({});
+    let action = operations::context_action(method, p, &mut args)?;
+    match action {
+        "state-save" => api.storage_state(),
+        "cookie-list" => Ok(json!(api.cookies(&args)?)),
+        "cookie-add" => {
+            api.add_cookies(args["cookies"].as_array().context("expected cookies")?)?;
+            Ok(Value::Null)
+        }
+        "cookie-clear" => {
+            api.clear_cookies(&args)?;
+            Ok(Value::Null)
+        }
+        _ => unreachable!(),
+    }
+}
+
 impl Channel {
     pub(super) async fn new_request(&mut self, parent: &str, p: &Value) -> Result<Value> {
         ensure!(
             self.requests.clients.len() < 32,
             "too many API request contexts"
         );
-        let mut config = json!({});
-        copy(
-            p,
-            &mut config,
-            "baseURL userAgent ignoreHTTPSErrors extraHTTPHeaders failOnStatusCode maxRedirects httpCredentials proxy storageState",
-        );
-        // The peer can provide its own inline identity for an isolated
-        // client. A path never grants access to files on this host.
-        if let Some(entries) = p.get("clientCertificates") {
-            config["clientCertificates"] = entries.clone();
-        }
-        let client = ApiRequestContext::create(config)
+        let client = client(p)
             .await?
             .with_origin_policy(self.browser.wire.state(|s| s.origin_policy.clone()));
         let scope = Scope::default();
@@ -243,25 +267,10 @@ impl Channel {
                         self, object, method, p, None,
                     )?));
                 };
-                let mut args = json!({});
-                let action = operations::context_action(method, p, &mut args)?;
+                let p = p.clone();
+                let method = method.to_owned();
                 Ok(Command::operation(Box::pin(async move {
-                    let api = client;
-                    match action {
-                        "state-save" => api.storage_state(),
-                        "cookie-list" => Ok(json!(api.cookies(&args)?)),
-                        "cookie-add" => {
-                            api.add_cookies(
-                                args["cookies"].as_array().context("expected cookies")?,
-                            )?;
-                            Ok(Value::Null)
-                        }
-                        "cookie-clear" => {
-                            api.clear_cookies(&args)?;
-                            Ok(Value::Null)
-                        }
-                        _ => unreachable!(),
-                    }
+                    cookie_action(&client, &method, &p)
                 })))
             }
             _ => bail!("unsupported API request method {method}"),

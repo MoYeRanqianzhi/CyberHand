@@ -2,9 +2,10 @@
 //! browser types, then routes each browser, context and page to exactly
 //! one child channel. Closing stdin retires them all together.
 use super::{
+    api,
     channel::{Access, Channel, reference, response, types},
     operations,
-    relay::{Children, Relay, publish},
+    relay::{Children, Relay, event, publish},
 };
 use crate::browser::{
     Browser, CdpOptions, Engine, Launch, actions::text, devices, wire::Transport,
@@ -192,7 +193,135 @@ async fn launch(engine: Engine, message: Value) -> Result<Started> {
     })
 }
 
-fn initialize(out: &mut Vec<Value>, id: Value) -> HashMap<String, Engine> {
+// LocalUtils and independent requests belong to the SDK root. No lazy
+// HTTP operation creates a hidden browser process or attaches to a page.
+struct Root {
+    engines: HashMap<String, Engine>,
+    tools: String,
+    sdk: String,
+    requests: api::Store,
+}
+
+enum ResultObject {
+    Browser(Box<Started>),
+    Response(String, Box<crate::browser::ApiResponse>),
+}
+
+type Task = BoxFuture<'static, Result<ResultObject>>;
+
+impl Root {
+    fn fetch(&self, guid: String, mut p: Value, timeout: Option<f64>) -> Result<Task> {
+        let client = self
+            .requests
+            .clients
+            .get(&guid)
+            .context("request context closed")?
+            .clone();
+        let url = text(&p, "url")?.to_owned();
+        if let Some(ms) = timeout
+            && ms > 0.0
+        {
+            p["timeout"] = json!(ms.ceil().min(300000.) as u64);
+        }
+        let opts = api::options(&p)?;
+        Ok(Box::pin(async move {
+            let response = client.fetch(&url, &opts).await?;
+            Ok(ResultObject::Response(guid, Box::new(response)))
+        }))
+    }
+
+    async fn dispatch(
+        &mut self,
+        guid: &str,
+        method: &str,
+        p: &Value,
+        out: &mut Vec<Value>,
+    ) -> Result<Value> {
+        if guid == self.sdk {
+            ensure!(method == "newRequest", "unknown SDK method {method}");
+            ensure!(
+                self.requests.clients.len() < 32,
+                "too many API request contexts"
+            );
+            let client = api::client(p).await?;
+            let trace = publish(out, "", "Tracing", json!({}));
+            let owner = publish(
+                out,
+                "",
+                "APIRequestContext",
+                json!({"tracing":reference(&trace)}),
+            );
+            out.push(event(&owner, "__adopt__", reference(&trace)));
+            self.requests
+                .clients
+                .insert(owner.clone(), std::sync::Arc::new(client));
+            return Ok(json!({"request":reference(&owner)}));
+        }
+        if guid == self.tools {
+            return utilities(method, p);
+        }
+        let client = self
+            .requests
+            .clients
+            .get(guid)
+            .context("request context closed")?;
+        match method {
+            "fetchResponseBody" | "fetchLog" | "disposeAPIResponse" => {
+                self.requests.response(guid, method, p)
+            }
+            "storageState" | "cookies" => {
+                super::channel::cookie_result(method, api::cookie_action(client, method, p)?)
+            }
+            "addCookies" | "clearCookies" => api::cookie_action(client, method, p),
+            "dispose" => {
+                self.requests.dispose(guid);
+                out.push(event(guid, "__dispose__", json!({"reason":"scopeClosed"})));
+                Ok(Value::Null)
+            }
+            _ => bail!("unsupported API request method {method}"),
+        }
+    }
+}
+
+fn utilities(method: &str, p: &Value) -> Result<Value> {
+    match method {
+        "globToRegex" => {
+            let mut pattern = text(p, "glob")?.to_owned();
+            if !pattern.starts_with('*')
+                && let Some(base) = p["baseURL"].as_str()
+            {
+                let mut origin = url::Url::parse(base)?;
+                if p["webSocketUrl"] == true && matches!(origin.scheme(), "http" | "https") {
+                    let scheme = if origin.scheme() == "https" {
+                        "wss"
+                    } else {
+                        "ws"
+                    };
+                    origin
+                        .set_scheme(scheme)
+                        .map_err(|_| anyhow::anyhow!("invalid WebSocket base URL"))?;
+                }
+                pattern = origin
+                    .join(&pattern)?
+                    .to_string()
+                    .replace("%7B", "{")
+                    .replace("%7D", "}");
+            }
+            Ok(json!({"regex":crate::browser::pattern(&pattern)?.as_str()}))
+        }
+        "asLocatorDescription" => {
+            let locator = serde_json::to_string(text(p, "selector")?)?;
+            let description = match text(p, "sdkLanguage")? {
+                "csharp" => format!("Locator({locator})"),
+                _ => format!("locator({locator})"),
+            };
+            Ok(json!({"description":description}))
+        }
+        _ => bail!("unsupported local SDK method {method}"),
+    }
+}
+
+fn initialize(out: &mut Vec<Value>, id: Value) -> Root {
     let mut engines = HashMap::new();
     let mut init = types(|kind, mut fields| {
         let engine = match fields["name"].as_str() {
@@ -225,7 +354,12 @@ fn initialize(out: &mut Vec<Value>, id: Value) -> HashMap<String, Engine> {
     init["utils"] = reference(&tools);
     let sdk = publish(out, "", "Playwright", init);
     out.push(response(id, Ok(json!({"playwright":reference(&sdk)}))));
-    engines
+    Root {
+        engines,
+        tools,
+        sdk,
+        requests: Default::default(),
+    }
 }
 
 /// Serve a trusted local Playwright SDK over a framed transport until EOF.
@@ -242,11 +376,11 @@ pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
         "invalid driver initializer"
     );
     let mut out = Vec::new();
-    let engines = initialize(&mut out, first["id"].clone());
+    let mut root = initialize(&mut out, first["id"].clone());
     let (tx, mut messages) = mpsc::channel(64);
     let mut children = Children::new(tx);
     let mut active = HashMap::<Value, AbortHandle>::new();
-    let mut pending = FuturesUnordered::<BoxFuture<'static, (Value, Result<Started>)>>::new();
+    let mut pending = FuturesUnordered::<BoxFuture<'static, (Value, Result<ResultObject>)>>::new();
     let result = async {
         loop {
             if !out.is_empty() {
@@ -259,7 +393,13 @@ pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
                 Some((id,result))=pending.next(),if !pending.is_empty()=>{
                     active.remove(&id);
                     match result {
-                        Ok(started)=>{
+                        Ok(ResultObject::Response(guid,reply))=>{
+                            let result = if root.requests.clients.contains_key(&guid) {
+                                root.requests.publish(&guid,*reply)
+                            } else {Err(anyhow::anyhow!("request context closed"))};
+                            out.push(response(id,result));
+                        }
+                        Ok(ResultObject::Browser(started))=>{
                             let relay=children.relay();
                             children.inflight.insert(id,relay.key);
                             children.start(relay.key,started.serve(relay));
@@ -284,20 +424,38 @@ pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
                         continue
                     }
                     let guid=text(&message,"guid")?;
-                    if let Some(&engine)=engines.get(guid){
+                    let task:Result<Task>=if let Some(&engine)=root.engines.get(guid){
                         if active.len()+children.senders.len()>=16 {
                             out.push(response(id,Err(anyhow::anyhow!("close a driver browser first"))));
                             continue
                         }
-                        let (stop,cancel)=AbortHandle::new_pair();
-                        active.insert(id.clone(),stop);
-                        pending.push(Box::pin(async move {
-                            let result=Abortable::new(Box::pin(launch(engine,message)),cancel).await
-                                .unwrap_or_else(|_|Err(anyhow::anyhow!("operation aborted")));
-                            (id,result)
-                        }));
-                    } else if let Err(error)=children.deliver(message) {
-                        out.push(response(id,Err(error)));
+                        Ok(Box::pin(async move {
+                            let started=Box::pin(launch(engine,message)).await?;
+                            Ok(ResultObject::Browser(Box::new(started)))
+                        }))
+                    } else if root.requests.clients.contains_key(guid) && method=="fetch" {
+                        root.fetch(guid.to_owned(),message["params"].clone(),message["metadata"]["timeout"].as_f64())
+                    } else if guid==root.tools || guid==root.sdk || root.requests.clients.contains_key(guid) {
+                        let result=Box::pin(root.dispatch(guid,method,&message["params"],&mut out)).await;
+                        out.push(response(id,result));
+                        continue
+                    } else {
+                        if let Err(error)=children.deliver(message) {
+                            out.push(response(id,Err(error)));
+                        }
+                        continue
+                    };
+                    match task {
+                        Err(error)=>out.push(response(id,Err(error))),
+                        Ok(work)=>{
+                            let (stop,cancel)=AbortHandle::new_pair();
+                            active.insert(id.clone(),stop);
+                            pending.push(Box::pin(async move {
+                                let result=Abortable::new(work,cancel).await
+                                    .unwrap_or_else(|_|Err(anyhow::anyhow!("operation aborted")));
+                                (id,result)
+                            }));
+                        }
                     }
                 }
             }
