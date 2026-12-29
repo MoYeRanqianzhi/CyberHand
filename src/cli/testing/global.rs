@@ -141,6 +141,86 @@ async fn invoke(
     hook.run(options, setup, limit).await
 }
 
+// A server can retain the setup between test runs. It owns both the
+// returned closures and the shared web servers until explicit teardown
+// or disconnect. Project-specific servers are scoped to their own run.
+pub(super) struct Setup {
+    shared: Servers,
+    cleanups: Vec<Hook>,
+    setup_ready: bool,
+}
+
+impl Setup {
+    pub async fn start(
+        options: &Options,
+        limit: Option<Instant>,
+        stream: &super::reporter::Stream,
+        errors: &mut Vec<Value>,
+    ) -> Self {
+        let mut cleanups = vec![];
+        let mut shared = Servers::default();
+        if let Err(error) = Box::pin(super::ui::startup(
+            options,
+            shared.start(&options.servers, options, limit, stream),
+        ))
+        .await
+        {
+            errors.push(failure("webServer", &options.root, error));
+        }
+        let setup_ready = errors.is_empty();
+        for path in options.setup.iter().filter(|_| setup_ready) {
+            match Box::pin(super::ui::startup(
+                options,
+                invoke(options, path, true, limit),
+            ))
+            .await
+            {
+                Ok(Some(hook)) => cleanups.push(hook),
+                Ok(None) => {}
+                Err(error) => {
+                    errors.push(failure("globalSetup", path, error));
+                    break;
+                }
+            }
+        }
+        Self {
+            shared,
+            cleanups,
+            setup_ready,
+        }
+    }
+
+    pub async fn finish(self, options: &Options, limit: Option<Instant>, errors: &mut Vec<Value>) {
+        let Self {
+            shared,
+            cleanups,
+            setup_ready,
+        } = self;
+        // An expired test budget still permits bounded cleanup. Each phase
+        // runs even if a previous cleanup failed. Returned callbacks unwind
+        // like a stack, then explicit teardown files run in declared order.
+        let limit_for_cleanup = limit.map(|end| {
+            if end <= Instant::now() {
+                Instant::now() + Duration::from_secs(30)
+            } else {
+                end
+            }
+        });
+        for hook in cleanups.into_iter().rev() {
+            let path = hook.path.clone();
+            if let Err(error) = Box::pin(hook.run(options, false, limit_for_cleanup)).await {
+                errors.push(failure("cleanup", &path, error));
+            }
+        }
+        for path in options.teardown.iter().filter(|_| setup_ready) {
+            if let Err(error) = Box::pin(invoke(options, path, false, limit_for_cleanup)).await {
+                errors.push(failure("globalTeardown", path, error));
+            }
+        }
+        shared.stop().await;
+    }
+}
+
 pub(super) async fn run(
     options: &Options,
     groups: Vec<Group>,
@@ -148,34 +228,9 @@ pub(super) async fn run(
     stream: super::reporter::Stream,
 ) -> Result<Results> {
     let limit = worker::deadline(start, options.global_timeout);
-    let mut cleanups = vec![];
     let mut errors = vec![];
-    let mut shared = Servers::default();
+    let shared = Box::pin(Setup::start(options, limit, &stream, &mut errors)).await;
     let mut projects = Servers::default();
-    if let Err(error) = Box::pin(super::ui::startup(
-        options,
-        shared.start(&options.servers, options, limit, &stream),
-    ))
-    .await
-    {
-        errors.push(failure("webServer", &options.root, error));
-    }
-    let setup_ready = errors.is_empty();
-    for path in options.setup.iter().filter(|_| setup_ready) {
-        match Box::pin(super::ui::startup(
-            options,
-            invoke(options, path, true, limit),
-        ))
-        .await
-        {
-            Ok(Some(hook)) => cleanups.push(hook),
-            Ok(None) => {}
-            Err(error) => {
-                errors.push(failure("globalSetup", path, error));
-                break;
-            }
-        }
-    }
     // Project servers surround only the workers. Selection includes
     // dependencies and cleanup projects regardless of case sharding.
     if errors.is_empty() {
@@ -202,28 +257,7 @@ pub(super) async fn run(
     ))
     .await;
     projects.stop().await;
-    // An expired test budget still permits bounded cleanup. Each phase
-    // runs even if a previous cleanup failed. Returned callbacks unwind
-    // like a stack, then explicit teardown files run in declared order.
-    let limit_for_cleanup = limit.map(|end| {
-        if end <= Instant::now() {
-            Instant::now() + Duration::from_secs(30)
-        } else {
-            end
-        }
-    });
-    for hook in cleanups.into_iter().rev() {
-        let path = hook.path.clone();
-        if let Err(error) = Box::pin(hook.run(options, false, limit_for_cleanup)).await {
-            errors.push(failure("cleanup", &path, error));
-        }
-    }
-    for path in options.teardown.iter().filter(|_| setup_ready) {
-        if let Err(error) = Box::pin(invoke(options, path, false, limit_for_cleanup)).await {
-            errors.push(failure("globalTeardown", path, error));
-        }
-    }
-    shared.stop().await;
+    Box::pin(shared.finish(options, limit, &mut errors)).await;
     let mut results = results?;
     results.timed_out |= limit.is_some_and(|end| end <= Instant::now());
     results.errors = errors;

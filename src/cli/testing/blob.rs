@@ -17,7 +17,7 @@ const LOG_LIMIT: usize = 64 << 20;
 pub(super) const RESOURCE_LIMIT: u64 = 128 << 20;
 pub(super) const TOTAL_LIMIT: u64 = 1 << 30;
 
-fn location(root: &Path, value: &Value) -> Value {
+pub(super) fn location(root: &Path, value: &Value) -> Value {
     let file = Path::new(value["file"].as_str().unwrap_or_default());
     let file = file
         .strip_prefix(root)
@@ -27,7 +27,7 @@ fn location(root: &Path, value: &Value) -> Value {
     json!({"file":file,"line":value["line"].as_u64().unwrap_or(1),"column":value["column"].as_u64().unwrap_or(1)})
 }
 
-fn add_test(root: &Path, suites: &mut Vec<Value>, test: &Value) {
+pub(super) fn add_test(root: &Path, suites: &mut Vec<Value>, test: &Value) {
     let titles = test["titlePath"].as_array().unwrap();
     let loc = location(root, test);
     let mut entries = suites;
@@ -43,6 +43,38 @@ fn add_test(root: &Path, suites: &mut Vec<Value>, test: &Value) {
     }
     entries.push(json!({"testId":test["testId"],"title":test["title"],"location":loc,"tags":test["tags"],"locks":test["locks"],
         "repeatEachIndex":test["repeatEachIndex"],"retries":test["retries"],"annotations":test["annotations"]}));
+}
+
+// Live and archived reports use the same root-relative source locations
+// and project hierarchy. Keep private launch options out of both.
+pub(super) fn configuration(options: &Options) -> Value {
+    let mut config = report::public_config(options);
+    let settings = config.as_object_mut().unwrap();
+    settings.remove("projects");
+    if let Some(path) = settings["configFile"].as_str() {
+        config["configFile"] = json!(Path::new(path).file_name());
+    }
+    config
+}
+
+pub(super) fn project(options: &Options, name: &str, suites: Vec<Value>) -> Value {
+    let p = options.projects.iter().find(|p| p.name == name);
+    let settings = p.map(|p| &p.settings).unwrap_or(&Value::Null);
+    let test_dir = p
+        .and_then(|p| p.directory.strip_prefix(&options.root).ok())
+        .unwrap_or(Path::new(""));
+    let mut project = json!({"name":name,"testDir":test_dir.to_string_lossy().replace('\\',"/"),
+                "outputDir":p.map_or(&options.output,|p|&p.output).to_string_lossy().replace('\\',"/"),
+                "snapshotDir":settings["snapshotDir"].as_str().unwrap_or_default(),
+                "suites":suites,"testIgnore":[],"testMatch":[],"grep":[],"grepInvert":[],"use":{},
+                "dependencies":settings["dependencies"].as_array().cloned().unwrap_or_default(),
+                "metadata":settings["metadata"].as_object().cloned().unwrap_or_default(),
+                "timeout":p.map_or(30000,|p|p.timeout),"repeatEach":p.map_or(1,|p|p.repeat),
+                "retries":p.map_or(0,|p|p.retries.max)});
+    if let Some(value) = settings.get("teardown") {
+        project["teardown"] = value.clone();
+    }
+    project
 }
 
 #[derive(Default)]
@@ -69,17 +101,12 @@ impl Log {
     }
 
     fn configure(&mut self, options: &Options, out: &Value) -> Result<()> {
-        let mut config = report::public_config(options);
+        let config = configuration(options);
         self.emit(
             "onBlobReportMetadata",
             json!({"version":2,"userAgent":concat!("CyberHand/",env!("CARGO_PKG_VERSION")),
             "shard":config["shard"],"pathSeparator":"/"}),
         )?;
-        let settings = config.as_object_mut().unwrap();
-        settings.remove("projects");
-        if let Some(path) = settings["configFile"].as_str() {
-            config["configFile"] = json!(Path::new(path).file_name());
-        }
         self.emit("onConfigure", json!({"config":config}))?;
         let mut projects = BTreeMap::new();
         for test in out["tests"].as_array().unwrap() {
@@ -87,22 +114,7 @@ impl Log {
             add_test(&options.root, projects.entry(project).or_default(), test);
         }
         for (name, suites) in projects {
-            let p = options.projects.iter().find(|p| p.name == name);
-            let settings = p.map(|p| &p.settings).unwrap_or(&Value::Null);
-            let test_dir = p
-                .and_then(|p| p.directory.strip_prefix(&options.root).ok())
-                .unwrap_or(Path::new(""));
-            let mut project = json!({"name":name,"testDir":test_dir.to_string_lossy().replace('\\',"/"),
-                "outputDir":p.map_or(&options.output,|p|&p.output).to_string_lossy().replace('\\',"/"),
-                "snapshotDir":settings["snapshotDir"].as_str().unwrap_or_default(),
-                "suites":suites,"testIgnore":[],"testMatch":[],"grep":[],"grepInvert":[],"use":{},
-                "dependencies":settings["dependencies"].as_array().cloned().unwrap_or_default(),
-                "metadata":settings["metadata"].as_object().cloned().unwrap_or_default(),
-                "timeout":p.map_or(30000,|p|p.timeout),"repeatEach":p.map_or(1,|p|p.repeat),
-                "retries":p.map_or(0,|p|p.retries.max)});
-            if let Some(value) = settings.get("teardown") {
-                project["teardown"] = value.clone();
-            }
+            let project = project(options, name, suites);
             self.emit("onProject", json!({"project":project}))?;
         }
         self.emit("onBegin", Value::Null)
