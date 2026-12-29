@@ -2,7 +2,7 @@
 //! delimiter. Keep the complete prefix and payload on the reader thread
 //! so an outgoing notification cannot interrupt a partially read frame.
 use anyhow::{Context, Result, ensure};
-use cyberhand_computer_use::browser::{CdpTransport, run_playwright_driver};
+use cyberhand_computer_use::browser::{CdpTransport, run_playwright_driver_with_android};
 use serde_json::Value;
 use std::io::{Read, Write};
 use tokio::sync::mpsc;
@@ -65,7 +65,11 @@ impl CdpTransport for Pipe {
     }
 }
 
-pub(super) async fn serve() -> Result<()> {
+pub(super) async fn serve(home: &std::path::Path, preset: Option<&str>) -> Result<()> {
+    let (grants, _leases) = preset
+        .map(|name| crate::browser::driver_grants(home, name))
+        .transpose()?
+        .unwrap_or_default();
     let (tx, input) = mpsc::channel(2);
     std::thread::Builder::new()
         .name("playwright-driver-input".into())
@@ -80,10 +84,13 @@ pub(super) async fn serve() -> Result<()> {
         })?;
     // The SDK owns process shutdown and closes its pipe on interruption.
     // Keep dispatching until that EOF so the driver can close its browsers.
-    let mut driver = Box::pin(run_playwright_driver(Pipe {
-        input,
-        output: Vec::new(),
-    }));
+    let mut driver = Box::pin(run_playwright_driver_with_android(
+        Pipe {
+            input,
+            output: Vec::new(),
+        },
+        grants,
+    ));
     tokio::select! {
         result = &mut driver => result,
         _ = tokio::signal::ctrl_c() => driver.await,

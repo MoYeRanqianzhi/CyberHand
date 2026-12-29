@@ -18,6 +18,7 @@ use std::{
 };
 use tokio::{sync::Mutex, time::Instant};
 mod android;
+pub(crate) use android::driver_grants;
 pub(crate) mod command;
 mod connection;
 mod debug;

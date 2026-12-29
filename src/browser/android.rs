@@ -392,6 +392,17 @@ fn catalog<'a>(home: &Path, p: &'a Value) -> Result<(&'a str, Vec<AndroidOptions
     ))
 }
 
+// A local driver has one parent for its entire lifetime. Reserve each
+// selected device once, using the same lock as a Harness invocation.
+pub(crate) fn driver_grants(home: &Path, preset: &str) -> Result<(Vec<AndroidOptions>, Vec<File>)> {
+    let (_, grants, _) = catalog(home, &json!({"preset":preset}))?;
+    let locks = grants
+        .iter()
+        .map(|g| lease(home, g))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((grants, locks))
+}
+
 fn lease(home: &Path, grant: &AndroidOptions) -> Result<File> {
     let address = grant.address()?;
     lease_key(home, &format!("{}\0{}", address, grant.serial))

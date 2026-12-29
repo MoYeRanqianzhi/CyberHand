@@ -635,6 +635,8 @@ SDK 可使用 `tracing.start()`、`tracing.stop({path})`、`tracing.startHar()` 
 
 本地 SDK 的 `_electron.launch({executablePath, args, cwd, env})` 需要提供 Electron 可执行文件，应用使用临时资料目录。可通过 `firstWindow()`、`windows()` 和 `browserWindow(page)` 操作窗口，用 `evaluate()`、`evaluateHandle()` 和 `console` 事件访问主进程。主进程代码具有应用的系统权限，不能使用不可信的脚本。标准管道不会把操作系统的子进程对象传给 SDK。
 
+如需使用 `_android.devices()`，用 `ch run-driver --android-preset=android` 选择本机配置的设备预设。未指定时设备列表为空，不会访问 ADB。驱动在运行期间占用预设中列出的设备，沿用脚本的设备锁和授权列表。多次枚举会复用在线设备，断开后需要重新获取设备对象。支持 ADB 进程通知时，WebView 列表会在进程变化后刷新。宿主 Rust 接口为 `run_playwright_driver_with_android`。
+
 只允许可信的本机父进程访问这条管道。它具有选择程序、环境、资料目录、调试端点和文件的权限。请勿直接转发网页、模型或网络连接的输入。该接口按通道消息互通，绑定自带的驱动查找和版本选择仍由调用方配置。
 
 ### 供 Playwright 客户端连接

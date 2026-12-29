@@ -112,8 +112,13 @@ pub(super) struct ContextOwner {
     pub options: Value,
 }
 
-type Views = BTreeMap<String, AndroidWebView>;
-fn update(views: &mut Views, live: Vec<AndroidWebView>, owner: &str, out: &mut Vec<Value>) {
+pub(super) type Views = BTreeMap<String, AndroidWebView>;
+pub(super) fn update(
+    views: &mut Views,
+    live: Vec<AndroidWebView>,
+    owner: &str,
+    out: &mut Vec<Value>,
+) {
     views.retain(|key, v| {
         if live.contains(v) {
             return true;
@@ -371,7 +376,24 @@ async fn serve(device: Arc<AndroidDevice>, mut stream: impl Transport) -> Result
         first["id"].clone(),
         Ok(json!({"playwright":reference(&sdk)})),
     ));
+    Box::pin(device_channel(device, stream, guid, views, out, false)).await
+}
+
+// The SDK and WebSocket transports share a single device dispatcher.
+// A local channel owns its attachment. A standalone server keeps the
+// same grant after a client leaves so a later client may reconnect.
+pub(super) async fn device_channel(
+    device: Arc<AndroidDevice>,
+    mut stream: impl Transport,
+    guid: String,
+    mut views: Views,
+    mut out: Vec<Value>,
+    owned: bool,
+) -> Result<()> {
     let (tx, mut messages) = mpsc::channel(64);
+    let (view_tx, mut changes) = mpsc::channel(1);
+    let mut tracking = Box::pin(device.web_view_changes(view_tx));
+    let mut watching = true;
     let mut children = Children::new(tx);
     let mut active = HashMap::<Value, AbortHandle>::new();
     let mut pending = FuturesUnordered::<BoxFuture<'static, (Value, Result<Outcome>)>>::new();
@@ -391,6 +413,11 @@ async fn serve(device: Arc<AndroidDevice>, mut stream: impl Transport) -> Result
             return Ok(());
         }
         tokio::select! {
+            _=device.wait_closed()=>return Ok(()),
+            // Some ADB versions lack process tracking. Device commands
+            // still refresh their views synchronously in that case.
+            _=&mut tracking, if watching=>watching=false,
+            Some(live)=changes.recv(), if watching=>update(&mut views,live,&guid,&mut out),
             Some((key,message))=messages.recv()=>children.forward(key,message,&mut out)?,
             _=children.tasks.join_next(),if !children.tasks.is_empty()=>{},
             Some((id,result))=pending.next(),if !pending.is_empty()=>{
@@ -441,6 +468,7 @@ async fn serve(device: Arc<AndroidDevice>, mut stream: impl Transport) -> Result
                     continue
                 }
                 if method=="close"{
+                    if owned{device.close()}
                     out.push(response(id,Ok(Value::Null)));
                     out.push(event(&guid,"close",json!({})));
                     closing=true;

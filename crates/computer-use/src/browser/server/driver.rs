@@ -1,6 +1,7 @@
 //! Playwright SDK driver for a trusted, local parent. The root grants
 //! browser types, then routes each browser, context and page to exactly
 //! one child channel. Closing stdin retires them all together.
+mod devices;
 pub(super) mod files;
 mod pipe;
 use super::{
@@ -9,9 +10,7 @@ use super::{
     operations,
     relay::{Children, Relay, event, publish},
 };
-use crate::browser::{
-    Browser, CdpOptions, Engine, Launch, actions::text, devices, wire::Transport,
-};
+use crate::browser::{Browser, CdpOptions, Engine, Launch, actions::text, wire::Transport};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{
     StreamExt,
@@ -250,6 +249,7 @@ async fn launch(engine: Option<Engine>, message: Value, files: files::Files) -> 
 struct Root {
     engines: HashMap<String, Engine>,
     electron: String,
+    android: String,
     tools: String,
     sdk: String,
     requests: api::Store,
@@ -257,6 +257,7 @@ struct Root {
 }
 
 enum ResultObject {
+    Devices(devices::Found),
     Value(Value),
     Browser(Box<Started>),
     Pipe(pipe::Connection),
@@ -401,7 +402,7 @@ fn initialize(out: &mut Vec<Value>, id: Value) -> Root {
         }
         guid
     });
-    let descriptors: Vec<_> = devices()
+    let descriptors: Vec<_> = crate::browser::devices()
         .iter()
         .map(|(name, device)| json!({"name":name,"descriptor":device}))
         .collect();
@@ -412,11 +413,13 @@ fn initialize(out: &mut Vec<Value>, id: Value) -> Root {
         json!({"deviceDescriptors":descriptors}),
     );
     init["utils"] = reference(&tools);
+    let android = init["android"]["guid"].as_str().unwrap().to_owned();
     let init_electron = init["electron"]["guid"].as_str().unwrap().to_owned();
     let sdk = publish(out, "", "Playwright", init);
     out.push(response(id, Ok(json!({"playwright":reference(&sdk)}))));
     Root {
         electron: init_electron,
+        android,
         engines,
         tools,
         sdk,
@@ -430,7 +433,18 @@ fn initialize(out: &mut Vec<Value>, id: Value) -> Root {
 /// local debugger endpoints. Never expose this API on a network listener
 /// or pass it messages from an untrusted tool or browser document. For
 /// isolated WebSocket clients use [super::PlaywrightServer] instead.
-pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
+pub async fn run_playwright_driver(stream: impl Transport) -> Result<()> {
+    run_playwright_driver_with_android(stream, Vec::new()).await
+}
+
+/// Serve a local SDK with explicit grants for dedicated Android test
+/// devices. Only matching online transports are visible to devices().
+/// This never starts ADB, installs a driver or selects another serial.
+pub async fn run_playwright_driver_with_android(
+    mut stream: impl Transport,
+    grants: Vec<crate::browser::android::AndroidOptions>,
+) -> Result<()> {
+    let mut devices = devices::Devices::new(grants)?;
     let Some(first) = stream.receive().await? else {
         return Ok(());
     };
@@ -456,6 +470,10 @@ pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
                 Some((id,result))=pending.next(),if !pending.is_empty()=>{
                     active.remove(&id);
                     match result {
+                        Ok(ResultObject::Devices(found))=>{
+                            let payload=devices.publish(found,&root.android,&mut children,&mut out);
+                            out.push(response(id,Ok(payload)));
+                        }
                         Ok(ResultObject::Value(value))=>out.push(response(id,Ok(value))),
                         Ok(ResultObject::Response(guid,reply))=>{
                             let result = if root.requests.clients.contains_key(&guid) {
@@ -503,6 +521,8 @@ pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
                             let started=Box::pin(launch(engine,message,files)).await?;
                             Ok(ResultObject::Browser(Box::new(started)))
                         }))
+                    } else if guid==root.android && method=="devices" {
+                        devices.find(&message["params"])
                     } else if guid==root.tools && method=="connect" {
                         if active.len()+children.senders.len()>=16 {
                             out.push(response(id,Err(anyhow::anyhow!("close a driver connection first"))));

@@ -19,7 +19,7 @@ pub(super) struct Target {
     id: u64,
 }
 
-async fn frame(socket: &mut TcpStream) -> Result<Vec<u8>> {
+pub(super) async fn frame(socket: &mut TcpStream) -> Result<Vec<u8>> {
     let mut size = [0; 4];
     socket.read_exact(&mut size).await?;
     ensure!(size.iter().all(u8::is_ascii_hexdigit), "invalid ADB length");

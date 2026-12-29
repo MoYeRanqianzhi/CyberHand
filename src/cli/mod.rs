@@ -62,7 +62,11 @@ enum Cli {
     /// Show a test report directory, HTML file or ZIP on loopback.
     ShowReport(show_report::Args),
     /// Serve a trusted local Playwright SDK over binary stdin and stdout.
-    RunDriver,
+    RunDriver {
+        /// Reserve the Android devices listed in a trusted browser preset.
+        #[arg(long)]
+        android_preset: Option<String>,
+    },
     /// Serve Playwright clients on loopback with one process per connection.
     RunServer(browser_server::Run),
     /// Launch one browser and serve private Playwright contexts on loopback.
@@ -381,7 +385,9 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             *out = args.execute(home).await?;
             Ok(())
         }
-        Cli::RunDriver => Box::pin(browser_driver::serve()).await,
+        Cli::RunDriver { android_preset } => {
+            Box::pin(browser_driver::serve(&home, android_preset.as_deref())).await
+        }
         Cli::RunServer(args) => Box::pin(args.execute(home)).await,
         Cli::LaunchServer(args) => Box::pin(args.execute(home)).await,
         Cli::Browser(args) => {

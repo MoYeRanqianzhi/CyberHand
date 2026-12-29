@@ -331,6 +331,30 @@ impl AndroidDevice {
 }
 
 impl AndroidDevice {
+    // ADB's process change stream is a wakeup only. Never expose the
+    // PID list or treat membership as authorization. Resolve fresh
+    // sockets against the original device grant after each change.
+    pub(super) async fn web_view_changes(
+        &self,
+        tx: tokio::sync::mpsc::Sender<Vec<AndroidWebView>>,
+    ) -> Result<()> {
+        if self.grant.web_views.is_empty() && self.grant.socket_names.is_empty() {
+            return Ok(());
+        }
+        let mut stream = self.perform(self.target.service("track-jdwp")).await?;
+        loop {
+            adb::frame(&mut stream).await?;
+            // A process can appear before its WebView has opened the
+            // debugging socket. Coalesce a burst and allow startup to settle.
+            for ms in [150, 850] {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                if tx.send(self.web_views().await?).await.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     /// Discover only WebViews that have enabled debugging in an
     /// authorized package. A socket can also be named explicitly for
     /// embedders that do not put a PID in the abstract socket name.

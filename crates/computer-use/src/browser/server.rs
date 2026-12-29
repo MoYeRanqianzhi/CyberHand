@@ -12,7 +12,7 @@ mod channel;
 pub(super) mod debugger;
 mod driver;
 mod electron;
-pub use driver::run_playwright_driver;
+pub use driver::{run_playwright_driver, run_playwright_driver_with_android};
 mod events;
 pub(super) mod expect;
 mod forward;
