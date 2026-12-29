@@ -1,7 +1,7 @@
 //! A native inspector shares the renderer registrations and the window
 //! used by channel peers. Its controls are delivered in process, without
 //! publishing a server or granting another browser client access.
-use super::{Store, panel};
+use super::{RecorderContextOptions, RecorderLaunchOptions, Store, panel};
 use crate::browser::Browser;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,12 @@ pub struct RecorderOptions {
     pub language: Option<String>,
     /// The attribute used when generating test ID locators.
     pub test_id_attribute_name: Option<String>,
+    /// Emulation defaults for the generated program, independent of the live context.
+    pub device: Option<String>,
+    /// Portable launch options to include in the exported program.
+    pub launch_options: Option<RecorderLaunchOptions>,
+    /// Portable context options overriding the chosen device in exported code.
+    pub context_options: Option<RecorderContextOptions>,
     /// Stop before the next script action in this context.
     pub pause_on_next_statement: bool,
     /// Hide the current action title while recording.
@@ -60,11 +66,24 @@ impl RecorderOutput {
     /// Stop accepting input and export the final statement list. Never
     /// present a truncated sequence as a complete recording.
     pub async fn finish(self) -> Result<Vec<String>> {
+        self.complete().await?;
+        Ok(self.view.borrow().lines.iter().cloned().collect())
+    }
+
+    /// Stop recording and return the complete source shown by the inspector
+    /// together with its action count. No filesystem access is performed.
+    pub async fn finish_program(self) -> Result<(String, usize)> {
+        self.complete().await?;
+        let snapshot = self.view.borrow();
+        Ok((snapshot.source(), snapshot.lines.len()))
+    }
+
+    async fn complete(&self) -> Result<()> {
         self.stop.send_replace(());
         self.wait_closed().await;
         let snapshot = self.view.borrow();
         ensure!(snapshot.error.is_empty(), "{}", snapshot.error);
-        Ok(snapshot.lines.iter().cloned().collect())
+        Ok(())
     }
 }
 

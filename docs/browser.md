@@ -49,7 +49,9 @@ ch test flow.spec.ts
 
 `codegen` 显示私有录制面板。关闭面板、关闭最后一个页面或按 Ctrl+C 后输出代码，省略 `-o` 时在 JSON 的 `result.code` 中返回。默认生成 `playwright-test`，其他目标有 `cyberhand`、`javascript`、`python`、`python-async`、`python-pytest`、`java`、`java-junit`、`csharp`、`csharp-mstest`、`csharp-nunit`、`csharp-xunit`。其他语言的源码供各自的 SDK 使用。
 
-回放前核对地址和输入。自动记录的起始地址仅限没有用户信息、查询串和片段的 HTTP(S) 地址。其余地址请自行补充。密码和文件使用占位符，普通表单的文本会进入源码。`cyberhand` 脚本使用 `args.secret`、`args.files` 和可选的 `args.preset`，外部 SDK 示例从 `TEST_SECRET`、`TEST_FILE` 取值。预设和资料目录不会写进代码。Rust 宿主在 `show_recorder` 后调用 `recorder_output` 取得句柄，以 `wait_closed()` 等待，以 `finish()` 停止并读取语句。
+选择 **Full program** 预览或复制完整程序，选 **Actions only** 只看操作。回放会保留命令行显式指定的设备、视口、语言、时区、配色、定位、用户代理和服务工作线程设置。设备会展开为参数，单独指定的参数优先。定位和自定义用户代理也会出现在源码中。来自预设和配置文件的设置不会自动导出。
+
+回放前核对地址和输入。自动记录的起始地址仅限没有用户信息、查询串和片段的 HTTP(S) 地址。其余地址请自行补充。密码和文件使用占位符，普通表单的文本会进入源码。`cyberhand` 脚本使用 `args.secret`、`args.files` 和可选的 `args.preset`，外部 SDK 示例从 `TEST_SECRET`、`TEST_FILE` 取值。预设和资料目录不会写进代码。Rust 宿主在 `show_recorder` 后调用 `recorder_output` 取得句柄，以 `wait_closed()` 等待，用 `finish()` 停止并读取语句，或用 `finish_program()` 取得完整程序及操作数。
 
 `snapshot` 给出可操作的引用。下一步可以直接 `click 引用`，也可以传 CSS、XPath 或角色定位器。页面变化后，传 `snapshot --since=快照ID` 查看差异。发生超时或引用失效时先重新观察，避免重复提交表单。
 
@@ -1452,6 +1454,8 @@ Harness 的浏览器在浮窗里管理。用 `/tasks` 选择「审阅」，或�
 通过 Playwright 通道连接带界面的服务端时，脚本可以用 `await context.showRecorder({mode:"recording"})` 请求打开服务端的录制器。连接有界面的 CyberHand 服务端时，Playwright 客户端也可以用 `await context._showRecorder({mode: 'recording'})` 打开交互式录制器。面板在浏览器所在的机器上打开，使用独立的临时上下文，不会出现在客户端的页面列表中。选 **Pick locator** 后点击目标可复制定位器，这次点击会被拦截。选 **Record** 继续记录，选 **Stop** 解除页面监听。可用 **Pause next**、**Step** 和 **Resume** 调试同一连接的操作。
 
 传入 `mode: 'inspecting'` 可从拾取模式开始。`testIdAttributeName` 指定测试属性，`language` 选择生成代码的语言，`pauseOnNextStatement` 在下一步暂停。面板只保留最近 1024 条、合计 512 KiB 以内的操作。用 **Copy** 复制代码，远程调用不能通过 `outputFile` 或 `saveStorage` 写入宿主文件。面板与同一连接、同一上下文的程序化录制互斥，关闭面板或断开连接会清理监听。
+
+用 `device`、`launchOptions` 和 `contextOptions` 调整生成程序的环境。这三个选项只影响回放代码。例如 `await context.showRecorder({mode:"recording", language:"playwright-test", device:"Pixel 7", contextOptions:{locale:"fr-FR"}})` 会生成法语设备测试。启动选项限 `headless`、`channel` 和 `slowMo`。上下文选项限屏幕与视口、设备像素比、移动和触摸模式、语言和时区、配色、用户代理、定位和权限、离线、JavaScript、下载及服务工作线程策略。测试框架管理的启动参数由运行器决定。
 
 连接 CyberHand 服务端的 Playwright 客户端可通过 `BrowserContext` 的 `startRecording` 和 `stopRecording` 通道订阅整个上下文。`recorderEvent` 区分新增动作、更新动作和弹窗、下载、对话框信号。每次订阅单独合并连续输入和双击，包含随后新开的页面，停止或断开一个订阅不影响其他订阅。敏感输入和本地文件用 `inputs` 占位，录制事件不会附带这些值。
 

@@ -205,6 +205,41 @@ impl Settings {
         }
     }
 
+    // Use only explicit public emulation settings for generated code.
+    // The merged profile also contains private settings and paths.
+    fn emulation(&self, p: &mut Value) -> Result<()> {
+        for (key, value) in [
+            ("locale", &self.lang),
+            ("userAgent", &self.user_agent),
+            ("timezoneId", &self.timezone),
+            ("colorScheme", &self.color_scheme),
+        ] {
+            if let Some(value) = value {
+                p[key] = json!(value)
+            }
+        }
+        if let Some(raw) = &self.viewport_size {
+            let (width, height) = raw
+                .split_once([',', 'x'])
+                .context("expected WIDTH,HEIGHT")?;
+            p["viewport"] = command::viewport_size(&format!("{}x{}", width.trim(), height.trim()))?;
+        }
+        if let Some(raw) = &self.geolocation {
+            let (a, b) = raw.split_once(',').context("expected latitude,longitude")?;
+            let (lat, lon) = (a.trim().parse::<f64>()?, b.trim().parse::<f64>()?);
+            ensure!(
+                (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon),
+                "invalid coordinates"
+            );
+            p["geolocation"] = json!({"latitude":lat,"longitude":lon});
+            p["permissions"] = json!(["geolocation"]);
+        }
+        if self.block_service_workers {
+            p["serviceWorkers"] = json!("block");
+        }
+        Ok(())
+    }
+
     fn profile(&self, home: &Path, headed: bool, engine: Option<Engine>) -> Result<Profile> {
         let mut p = json!({"action":"open","headed":headed,"timeout":self.limit()});
         if let Some(config) = &self.config {
@@ -242,35 +277,7 @@ impl Settings {
                 p[key] = json!(std::path::absolute(path)?);
             }
         }
-        for (key, value) in [
-            ("locale", &self.lang),
-            ("userAgent", &self.user_agent),
-            ("timezoneId", &self.timezone),
-            ("colorScheme", &self.color_scheme),
-        ] {
-            if let Some(value) = value {
-                p[key] = json!(value)
-            }
-        }
-        if let Some(raw) = &self.viewport_size {
-            let (width, height) = raw
-                .split_once([',', 'x'])
-                .context("expected WIDTH,HEIGHT")?;
-            p["viewport"] = command::viewport_size(&format!("{}x{}", width.trim(), height.trim()))?;
-        }
-        if let Some(raw) = &self.geolocation {
-            let (a, b) = raw.split_once(',').context("expected latitude,longitude")?;
-            let (lat, lon) = (a.trim().parse::<f64>()?, b.trim().parse::<f64>()?);
-            ensure!(
-                (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon),
-                "invalid coordinates"
-            );
-            p["geolocation"] = json!({"latitude":lat,"longitude":lon});
-            p["permissions"] = json!(["geolocation"]);
-        }
-        if self.block_service_workers {
-            p["serviceWorkers"] = json!("block");
-        }
+        self.emulation(&mut p)?;
         if let Some(server) = &self.proxy_server {
             p["proxy"] = proxy(server, self.proxy_bypass.as_deref())?;
         }
@@ -484,7 +491,7 @@ impl Interactive {
         let result=async {
             let har=settings.begin_har(&browser)?;
             let recorder=if let Some(export)=export {
-                Box::pin(browser.show_recorder(None,export.options())).await?;
+                Box::pin(browser.show_recorder(None,export.options(self)?)).await?;
                 Some(browser.recorder_output(None)?)
             } else {None};
             if let Some(url)=url {
@@ -511,8 +518,8 @@ impl Interactive {
             }
             let mut out=json!({"status":"ok","browser":profile.launch.browser,"result":"closed"});
             if let (Some(handle),Some(export))=(recorder,export) {
-                let actions=handle.finish().await?;
-                export.publish(profile.launch.browser,&actions,&mut out)?;
+                let (code,actions)=handle.finish_program().await?;
+                export.publish(code,actions,&mut out)?;
             }
             settings.finish(&browser,har,&mut out).await?;
             Ok::<_,anyhow::Error>(out)

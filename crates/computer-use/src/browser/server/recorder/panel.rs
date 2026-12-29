@@ -2,6 +2,7 @@
 //! It is never added to the connection's published object table. Input
 //! from the inspector belongs to its original document and generation,
 //! so closing or navigating the window also revokes the controls.
+use super::program::Program;
 use crate::browser::{Browser, value, wire::Wire};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -16,7 +17,7 @@ use uuid::Uuid;
 const WINDOW: &str = "inspector";
 const SOURCE: &str = include_str!("panel.js");
 
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 pub(super) struct View {
     pub mode: String,
     pub locator: String,
@@ -27,9 +28,21 @@ pub(super) struct View {
     pub call: String,
     #[serde(skip)]
     bytes: usize,
+    #[serde(skip)]
+    program: Program,
 }
 
 impl View {
+    pub fn source(&self) -> String {
+        self.program.render(&self.lines)
+    }
+
+    fn payload(&self) -> Value {
+        let mut view = json!(self);
+        view["source"] = json!(self.source());
+        view
+    }
+
     pub fn clear(&mut self) {
         self.lines.clear();
         self.bytes = 0;
@@ -118,6 +131,7 @@ impl Panel {
         tx: mpsc::Sender<Command>,
         tracking: bool,
         mode: &str,
+        program: Program,
     ) -> Result<Self> {
         let mut browser = host.view();
         browser.guest = true;
@@ -130,13 +144,20 @@ impl Panel {
         let page = browser.page(None)?;
         let initial = View {
             mode: mode.into(),
-            ..Default::default()
+            locator: String::new(),
+            lines: VecDeque::new(),
+            error: String::new(),
+            paused: None,
+            armed: false,
+            call: String::new(),
+            bytes: 0,
+            program,
         };
         let world = page.world(false).await?;
         let reply=page.call("Runtime.callFunctionOn",json!({
             "executionContextId":world,
             "functionDeclaration":format!("function(initial){{if(location.href==='about:blank'&&!window.opener)return ({SOURCE}\n)(initial)}}"),
-            "arguments":[{"value":initial}],"returnByValue":false
+            "arguments":[{"value":initial.payload()}],"returnByValue":false
         })).await?;
         let object = reply["result"]["objectId"]
             .as_str()
@@ -201,7 +222,7 @@ async fn refresh(
     updates: &mut watch::Receiver<View>,
 ) -> Result<()> {
     while updates.changed().await.is_ok() {
-        let view = json!(*updates.borrow_and_update());
+        let view = updates.borrow_and_update().payload();
         let response = wire
             .call(
                 session,

@@ -94,7 +94,9 @@ async fn private_inspector_records_picks_and_releases_its_pause() -> Result<()> 
         &mut peer,
         &context,
         "showRecorder",
-        json!({"mode":"recording","testIdAttributeName":"data-key","pauseOnNextStatement":true}),
+        json!({"mode":"recording","testIdAttributeName":"data-key","pauseOnNextStatement":true,
+            "device":"Pixel 7","launchOptions":{"executablePath":"private-binary"},
+            "contextOptions":{"locale":"fr-FR","httpCredentials":{"password":"private-value"}}}),
     )
     .await?;
     reply(&mut peer).await?;
@@ -136,6 +138,14 @@ async fn private_inspector_records_picks_and_releases_its_pause() -> Result<()> 
     ui.click(&Locator::css("#resume")).await?;
     reply(&mut peer).await?;
     wait("document.querySelector('#code').textContent.includes('getByTestId')").await?;
+    ui.click(&Locator::css("#program")).await?;
+    wait("document.querySelector('#code').textContent.includes('fr-FR')").await?;
+    let source = ui
+        .evaluate("document.querySelector('#code').textContent")
+        .await?;
+    let source = source.as_str().unwrap();
+    assert!(source.contains("2.625") && source.contains("getByTestId"));
+    assert!(!source.contains("private-"));
     ui.click(&Locator::css("#inspecting")).await?;
     wait("document.querySelector('#inspecting').getAttribute('aria-pressed')==='true'").await?;
     page.click(&Locator::css("button")).await?;

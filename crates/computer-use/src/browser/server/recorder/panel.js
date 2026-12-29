@@ -79,6 +79,16 @@
     }
     const locator=pane("locator","Locator","Pick a target in the inspected tab.")
     const code=pane("code","Actions","Choose Record and interact with a page in this context.")
+    // A copy always uses the exact text on screen. The host formats
+    // the program using the same template as the file export.
+    let current=initial, full=false
+    const toggle=button(code.head,"program","Full program",()=>{
+        full=!full
+        toggle.textContent=full?"Actions only":"Full program"
+        toggle.setAttribute("aria-pressed",String(full))
+        render(current)
+        code.pre.scrollTop=0
+    })
     button(code.head,"clear","Clear")
     const error=node("p",body)
     error.setAttribute("role","alert")
@@ -94,7 +104,8 @@
             idle:"Input recording stopped."}[view.mode]
         locator.pre.textContent=view.locator
         locator.copy.disabled=!view.locator
-        const source=view.lines.join("\n")
+        current=view
+        const source=full?view.source:view.lines.join("\n")
         if(code.pre.textContent!==source){
             const atEnd=code.pre.scrollHeight-code.pre.scrollTop-code.pre.clientHeight<16
             code.pre.textContent=source

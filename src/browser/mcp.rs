@@ -745,6 +745,8 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
                     ("show_recorder","options") => json!({"type":"object","additionalProperties":false,
                         "properties":{"mode":{"type":"string","enum":["recording","inspecting"]},
                         "language":{"type":"string"},"testIdAttributeName":{"type":"string"},
+                        "device":{"type":"string"},"launchOptions":{"type":"object"},
+                        "contextOptions":{"type":"object"},
                         "pauseOnNextStatement":{"type":"boolean"},"omitCallTracking":{"type":"boolean"}}}),
                     ("start_video", "cursor") => json!({"type":"boolean"}),
                     ("video_show_actions", "style") => json!({"type":"object"}),

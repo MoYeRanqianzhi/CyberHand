@@ -88,6 +88,8 @@ impl PlaywrightBrowser {
                             | "pauseOnNextStatement"
                             | "testIdAttributeName"
                             | "device"
+                            | "launchOptions"
+                            | "contextOptions"
                             | "omitCallTracking"
                     ))),
                 "unsupported remote recorder options"
@@ -98,9 +100,15 @@ impl PlaywrightBrowser {
                     .is_none_or(|v| v == "inspecting" || v == "recording"),
                 "invalid recorder mode"
             );
-            self.rpc
-                .call(&ctx, "showRecorder", options.clone(), limit)
-                .await?;
+            let (launch, context) = crate::browser::server::replay_options(options)?;
+            let mut settings = options.clone();
+            if options.get("launchOptions").is_some() {
+                settings["launchOptions"] = launch;
+            }
+            if options.get("contextOptions").is_some() {
+                settings["contextOptions"] = context;
+            }
+            self.rpc.call(&ctx, "showRecorder", settings, limit).await?;
             return Ok(Value::Null);
         }
         if action == "inspector-pause" {

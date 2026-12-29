@@ -22,8 +22,11 @@ mod handlers;
 mod network;
 mod operations;
 mod recorder;
-pub(super) use recorder::{Inspector, parse_locator};
-pub use recorder::{RecorderMode, RecorderOptions, RecorderOutput};
+pub(super) use recorder::{Inspector, parse_locator, replay_options};
+pub use recorder::{
+    RecorderContextOptions, RecorderLaunchOptions, RecorderLocation, RecorderMode, RecorderOptions,
+    RecorderOutput,
+};
 mod recording;
 mod relay;
 mod reuse;

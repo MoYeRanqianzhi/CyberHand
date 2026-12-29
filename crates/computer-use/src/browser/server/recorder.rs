@@ -9,6 +9,7 @@ mod locator;
 pub(super) use locator::describe;
 pub(in crate::browser) use locator::parse_locator;
 mod panel;
+mod program;
 use super::channel::{Channel, Object, reference};
 use crate::browser::{
     Engine, aria,
@@ -19,6 +20,8 @@ use anyhow::{Context, Result, ensure};
 pub(in crate::browser) use local::Inspector;
 pub use local::{RecorderMode, RecorderOptions, RecorderOutput};
 use panel::Panel;
+pub(in crate::browser) use program::replay_options;
+pub use program::{RecorderContextOptions, RecorderLaunchOptions, RecorderLocation};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Notify;
@@ -648,6 +651,7 @@ impl Store {
                     self.controls.sender.clone(),
                     p["omitCallTracking"] != true,
                     mode,
+                    program::Program::new(browser.engine(), attribute, p)?,
                 ))
                 .await?,
             )
