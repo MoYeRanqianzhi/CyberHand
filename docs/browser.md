@@ -1102,7 +1102,9 @@ await expect.poll(() => page.title(), {intervals: [100, 250]}).toContain("Saved"
 await expect(Promise.resolve({count: 3})).resolves.toEqual({count: expect.any(Number)})
 ```
 
-`expect.poll(fn)` 重读结果，默认等待 5 秒。`await expect(fn).toPass({timeout: 5000})` 会重新执行整个回调，默认没有单独的超时。请把提交、付款等有副作用的动作放在回调之外。两种等待都使用宿主时间，停止工作流会中断它自己的轮询。
+`expect.poll(fn)` 重读结果，默认等待 5 秒。`await expect(fn).toPass({timeout: 5000})` 会重新执行整个回调，默认没有单独的超时。请把提交、付款等有副作用的动作放在回调之外。两种等待都使用宿主时间。回调返回的 Promise 一直未完成时也会受断言超时限制。传入 `signal` 可取消等待，停止工作流会中断它自己的轮询。超时不会撤销回调已产生的副作用。
+
+`expect.soft.poll(...)`、`expect.soft.configure(...)` 和 `expect.soft.extend(...)` 都保留软断言行为。`expect.extend` 添加的新匹配器也能用在原实例上，替换同名内置匹配器只影响返回的新实例。同步自定义匹配器可用于嵌套比较，例如 `expect(result).toEqual({count: check.toBeEven()})`。测试中用 `expect.getState()` 读取当前测试名和源码路径。
 
 `expect.soft(value, "检查名称")` 记录失败并继续执行，结束时仍会报告失败。自定义匹配器可用 `expect.extend()` 添加。匹配器中可以读取 `this.isNot`、`this.promise` 和 `this.timeout`。`this.utils` 提供 `matcherHint`、`stringify`、`printExpected`、`printReceived`、`printWithType`、`diff` 和 `printDiffOrStringify`。格式化会截断过宽或过深的值，诊断使用纯文本。每个工作流有独立的 `w.expect`，可以共用外层的普通变量。
 

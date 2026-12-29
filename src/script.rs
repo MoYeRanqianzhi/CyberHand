@@ -1092,6 +1092,15 @@ mod tests {
             const more=expect.extend({toDivide(n,d){return {pass:n%d===0,message:()=>"divisor"}}})
             more(6).toDivide(2)
             more(5).not.toDivide(2)
+            expect([6,5]).toEqual([expect.toDivide(3),more.not.toDivide(2)])
+            await expect.soft.poll(()=>6).toDivide(2)
+            await expect(()=>Promise.resolve(5)).resolves.toBe(5)
+            // A callback with no further wakeups must still honor its
+            // own deadline and release the script's host timer.
+            let expired=false
+            try{await expect.poll(()=>new Promise(()=>{}),{timeout:30}).toBe(1)}
+            catch(e){expired=e.matcherResult?.timedOut}
+            expect(expired).toBe(true)
             let count=0
             await expect.poll(()=>++count,{timeout:1000,intervals:[10]}).toBe(3)
             let short=0
