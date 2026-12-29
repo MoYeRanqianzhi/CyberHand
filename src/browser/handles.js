@@ -181,6 +181,15 @@ function __chHandles() {
         // App inspectors have a JavaScript realm but no DOM.
         if(!loc)return handle
         selectors(page)
+        // Tag handles retain the concrete element in its original
+        // document even if a later insertion has identical content.
+        const addTag=async(action,{content,url,path,type,timeout,signal}={})=>{
+            if([content,url,path].filter(v=>v!==undefined).length!==1)
+                throw new TypeError("Specify one of content, url or path")
+            return handle(await run(action,{content,url,filename:path,type,timeout,signal,remote:true}))
+        }
+        page.addScriptTag=opts=>addTag("add-script",opts)
+        page.addStyleTag=opts=>addTag("add-style",opts)
         page._frameOwner=async child=>handle(await run("handle-frame-owner",{child}))
         page._chooserElement=async chooserId=>handle(await run("handle-chooser",{chooserId}))
         page.waitForFunction=(fn,arg,opts)=>evaluate(fn,arg,{...opts,wait:true})

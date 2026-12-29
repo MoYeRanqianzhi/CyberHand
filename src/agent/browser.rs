@@ -392,10 +392,17 @@ pub(crate) fn prepare(
             ensure!(data.len() <= 64 << 20, "Android transfer exceeds 64 MiB");
             p["base64"] = json!(STANDARD.encode(data));
             p.as_object_mut().unwrap().remove("filename");
-        } else if matches!(action.as_str(), "add-init-script" | "selector-source") {
+        } else if matches!(
+            action.as_str(),
+            "add-init-script" | "selector-source" | "add-script" | "add-style"
+        ) {
+            // A page tag gets the authorized bytes only. Never forward
+            // the host's file name to the renderer or a remote browser.
+            let tag = matches!(action.as_str(), "add-script" | "add-style");
+            let field = if tag { "content" } else { "code" };
             ensure!(
-                p.get("code").is_none(),
-                "supply either a file or inline code"
+                p.get(field).is_none() && (!tag || p.get("url").is_none()),
+                "supply either a file, URL or inline code"
             );
             let (_, file) = files::browser_input(root, access, path)?;
             let mut source = String::new();
@@ -409,7 +416,7 @@ pub(crate) fn prepare(
                 source.len() <= limit,
                 "browser script exceeds {limit} bytes"
             );
-            p["code"] = json!(source);
+            p[field] = json!(source);
             p.as_object_mut().unwrap().remove("filename");
         } else if action == "state-load" {
             p["state"] = read_state(root, access, path)?;

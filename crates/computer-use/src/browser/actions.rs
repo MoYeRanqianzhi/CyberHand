@@ -33,6 +33,16 @@ pub(super) fn number(p: &Value, name: &str) -> Result<f64> {
 // the normal frame path, before either transport queries the final DOM.
 // A structured target is already resolved into steps by the interpreter.
 pub(super) fn expand_locator(p: &mut Value) -> Result<()> {
+    if matches!(p["action"].as_str(), Some("add-script" | "add-style")) {
+        ensure!(
+            matches!((p.get("url"), p.get("content")), (Some(Value::String(s)), None) | (None, Some(Value::String(s))) if !s.is_empty()),
+            "expected one nonempty URL or tag content"
+        );
+        ensure!(
+            p.get("type").is_none_or(Value::is_string),
+            "expected a script type"
+        );
+    }
     if p["action"] == "select" {
         if let Some(items) = p.get("optionHandles") {
             let items = items.as_array().context("expected option handles")?;
@@ -845,18 +855,56 @@ impl Page<'_> {
                 return self.evaluate(code).await;
             }
             "add-script" | "add-style" => {
-                let script = action == "add-script";
-                self.evaluate_on(None,r#"async p=>{
-                    const element=document.createElement(p.script?'script':p.url?'link':'style')
-                    if (p.type) element.type=p.type
+                // Inline scripts (including modules) have no reliable load
+                // event. Give the document a task to report an enforced
+                // policy violation without using its possibly paused timers.
+                // Linked resources and stylesheets can load imports and
+                // must finish loading before the caller inspects the DOM.
+                const INSERT: &str = r#"async p=>{
+                    const node=document.createElement(p.script?"script":p.url?"link":"style")
+                    if(p.script)node.type=p.type||(p.url?"":"text/javascript")
+                    else if(!p.url)node.type="text/css"
                     if(p.url){
-                       if(p.script) element.src=p.url
-                       else {element.rel='stylesheet';element.href=p.url}
-                    } else element.textContent=p.content
-                    const ready=p.url?new Promise((ok,no)=>{element.onload=()=>ok();element.onerror=()=>no(new Error('resource failed'))}):null
-                    document.head.append(element)
-                    if(ready) await ready
-                }"#,json!({"script":script,"url":p["url"],"type":p["type"],"content":p["content"]})).await?;
+                        if(p.script)node.src=p.url
+                        else {node.rel="stylesheet";node.href=p.url}
+                    }else node.textContent=p.content
+                    const kind=p.script?"script":"style"
+                    const turn=p.script&&!p.url?new MessageChannel():null
+                    let violation
+                    try{
+                        await new Promise((ok,fail)=>{
+                            // Firefox can block an inline stylesheet without
+                            // delivering either load or error to the node.
+                            if(!p.url){
+                                violation=e=>{
+                                    if(e.disposition==="enforce"&&e.blockedURI==="inline"&&
+                                        e.effectiveDirective.startsWith(kind+"-src")&&
+                                        (e.target===node||e.target===document))
+                                        fail(Error("Content Security Policy blocked inline "+kind))
+                                }
+                                document.addEventListener("securitypolicyviolation",violation,true)
+                            }
+                            if(turn)turn.port1.onmessage=()=>ok()
+                            else node.onload=()=>ok()
+                            node.onerror=()=>fail(Error("Failed to load "+(node.src||node.href||"inline "+kind)))
+                            document.head.append(node)
+                            turn?.port2.postMessage(null)
+                        })
+                    }finally{
+                        if(violation)document.removeEventListener("securitypolicyviolation",violation,true)
+                        turn?.port1.close()
+                        turn?.port2.close()
+                        node.onload=node.onerror=null
+                    }
+                    if(p.retain)return node
+                }"#;
+                let spec = json!({"script":action=="add-script","url":p["url"],"type":p["type"],
+                    "content":p["content"],"retain":p["remote"]==true});
+                if p["remote"] == true {
+                    let request = json!({"code":INSERT,"arg":["value",spec],"remote":true});
+                    return Box::pin(self.handle("handle-eval", &request)).await;
+                }
+                self.evaluate_on(None, INSERT, spec).await?;
             }
             "request-gc" => return self.call("HeapProfiler.collectGarbage", json!({})).await,
             "dialog" => return Ok(json!(self.attached(|t| t.dialog.clone())?)),

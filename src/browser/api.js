@@ -232,8 +232,8 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 options._callbacks=true
                 options._debugger=true
             }
-            if(["handle-eval","handle-wait","handle-property","handle-json","pick-locator"].includes(action) || signal)options._cooperative=true
-            if(action.startsWith("handle-") || options._console)usedHandles=true
+            if(["handle-eval","handle-wait","handle-property","handle-json","pick-locator","add-script","add-style"].includes(action) || signal)options._cooperative=true
+            if(action.startsWith("handle-") || action==="add-script" || action==="add-style" || options._console)usedHandles=true
             if(usedHandles)options._handles=true
             if(handlers.size || options._dialogs || action==="cdp-send" || action==="pick-locator" || signal)options._callbacks=true
             if(cdp.active() && !action.startsWith("cdp-"))options._cdp=true
@@ -770,6 +770,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 if(["handle-eval","handle-wait","handle-property","handle-json","eval","goto","reload","go-back","go-forward","click","dblclick",
                     "tap","press","keydown","keyup","type","fill","select","set-content","dispatch-event","wait-for-timeout",
                     "mousemove","mousedown","mouseup","mousewheel","insert-text","check","uncheck","hover","focus","drag",
+                    "add-script","add-style",
                     "wait-for-load-state","wait-for-url","webmcp-call"].includes(action))p._dialogs=true
                 if(frame?.parentId)p.frameId=frame.id
                 if (state.tab) p.tab=state.tab
@@ -1080,7 +1081,6 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 childFrames:()=>state.tree.children(frame?.id),_frameId:()=>frame?.id,_loader:()=>frame?.loaderId,
                 _resolveFrame:state.tree.get,_worker:state.tree.byWorker,
                 _contentFrame:async target=>state.tree.get(await run("content-frame",{target})),
-                addScriptTag:opts=>run("add-script",opts),addStyleTag:opts=>run("add-style",opts),
                 setDefaultTimeout(ms){state.timeout=ms},setDefaultNavigationTimeout(ms){state.navigationTimeout=ms},
                 async setViewportSize(size){await run("resize",size)},
                 viewportSize:()=>state.viewport ? {...state.viewport} : null,emulateMedia:opts=>run("emulate-media",opts),

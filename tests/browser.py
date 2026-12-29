@@ -486,6 +486,7 @@ def check_file_events(cli, root, tab, *, official=False):
     site=root/("drops-"+tab)
     site.mkdir()
     (site/"real.txt").write_text("from disk",encoding="utf8")
+    (site/"test.js").write_text("window.injected=41",encoding="utf8")
     script=r"""async page=>{
         const ctx=await browser.newContext()
         const p=await ctx.newPage()
@@ -577,10 +578,21 @@ def check_file_events(cli, root, tab, *, official=False):
         await p.locator("button").dispatchEvent("drop",{dataTransfer})
         await p.dispatchEvent("button","wheel",{deltaY:72})
         data.push(await p.evaluate(()=>[window.payload,window.delta]))
+        // A path is resolved in the authorized file root. The resulting
+        // node and the inline stylesheet both belong to this document.
+        const script=await p.addScriptTag({path:"test.js",type:"module"})
+        await p.waitForFunction("window.injected===41")
+        const sheet=await p.addStyleTag({content:"button{color:rgb(1,2,3)}"})
+        data.push(await script.evaluate(el=>[el.tagName,el.type,!el.src]),
+            await sheet.evaluate(el=>[el.tagName,getComputedStyle(document.querySelector("button")).color]))
+        await sheet.evaluate(el=>el.remove())
+        data.push(await sheet.evaluate(el=>el.isConnected))
+        await Promise.all([script.dispose(),sheet.dispose()])
         await ctx.close()
         return data
     }""","--browser-root="+site.name)["result"]
-    assert disk==["real.txt","from disk",["shared",72]],disk
+    assert disk==["real.txt","from disk",["shared",72],["SCRIPT","module",True],
+                  ["STYLE","rgb(1, 2, 3)"],False],disk
     child=cli("run-code",r"""async page=>{
         const ctx=await browser.newContext()
         const p=await ctx.newPage()

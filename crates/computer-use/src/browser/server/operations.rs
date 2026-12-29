@@ -565,14 +565,13 @@ pub(super) fn prepare(
             "dispatch"
         }
         ("Frame", "addScriptTag" | "addStyleTag") => {
-            let mut spec = json!({"script":method=="addScriptTag"});
-            copy(p, &mut spec, "type content url");
-            out["code"] = json!(
-                "async p=>{const el=document.createElement(p.script?'script':p.url?'link':'style');if(p.type)el.type=p.type;if(p.url){if(p.script)el.src=p.url;else{el.href=p.url;el.rel='stylesheet'}}else el.textContent=p.content;const ready=p.url?new Promise((ok,no)=>{el.onload=ok;el.onerror=()=>no(Error('resource failed'))}):null;document.head.append(el);await ready;return el}"
-            );
-            out["arg"] = json!(["value", spec]);
+            copy(p, &mut out, "type content url");
             out["remote"] = json!(true);
-            "handle-eval"
+            if method == "addScriptTag" {
+                "add-script"
+            } else {
+                "add-style"
+            }
         }
         ("Frame" | "ElementHandle", "selectOption") if p.get("elements").is_some() => {
             // The peer can only use live elements from this tab. The

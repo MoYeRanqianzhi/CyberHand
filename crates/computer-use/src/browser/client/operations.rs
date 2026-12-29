@@ -820,6 +820,27 @@ impl PlaywrightBrowser {
             // The selector overload returns void. Only frame-level
             // waitForFunction transfers a remote handle to the script.
             "handle-wait" if has_target => Value::Null,
+            "add-script" | "add-style" => {
+                let node = &result["element"];
+                if p["remote"] == true {
+                    let owner = run_id(p)?;
+                    self.rpc.state(|s| s.publish(node, owner))?
+                } else {
+                    // Command-only insertions return no handle. Dispose
+                    // the protocol wrapper while leaving the node intact.
+                    let guid = text(node, "guid")?;
+                    self.rpc.state(|s| -> Result<()> {
+                        let object = s.object(guid, "ElementHandle")?;
+                        ensure!(
+                            object.parent == frame && object.owner.is_none(),
+                            "unexpected tag handle"
+                        );
+                        Ok(())
+                    })?;
+                    self.rpc.call(guid, "dispose", json!({}), limit).await?;
+                    Value::Null
+                }
+            }
             "handle-eval" | "handle-property" | "handle-wait" | "handle-node"
             | "handle-frame-owner" => self.rpc.state(|s| {
                 s.publish(

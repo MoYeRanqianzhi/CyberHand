@@ -1656,6 +1656,21 @@ Chromium、Firefox 和 WebKit 都支持 `worker.evaluate()`、`worker.evaluateHa
 
 `evaluateHandle()` 可保留页面里的对象，`locator.elementHandle()` 可固定某个元素。句柄可以作为同一执行环境的求值参数，使用完调用 `dispose()`。定位器在每次操作时重新查找元素，适合页面重新渲染后的交互。
 
+给当前文档添加脚本或样式时，可在页面或框架上调用 `addScriptTag()`、`addStyleTag()`。在 `url`、`content`、`path` 中选一项。`url` 由浏览器加载，`path` 由宿主在授权的输入目录中读取。两种方法都返回元素句柄。`dispose()` 释放句柄，样式仍然有效。要撤销样式，可以先移除节点。
+
+```js
+const sheet = await page.addStyleTag({content: ".banner { display: none }"})
+try {
+    await page.addScriptTag({type: "module", path: "report.js"})
+    await page.waitForFunction(() => window.reportReady === true)
+} finally {
+    await sheet.evaluate(node => node.remove())
+    await sheet.dispose()
+}
+```
+
+外部资源加载失败会抛出异常。内联或从文件加入的模块可能还在加载依赖，等待业务条件通过后再读取结果。
+
 用 `exposeFunction()` 允许页面调用本次脚本的闭包。`exposeBinding()` 还会提供来源信息。示例只向顶层文档提供计算结果。
 
 ```js
