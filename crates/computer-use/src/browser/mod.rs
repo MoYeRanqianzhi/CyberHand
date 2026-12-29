@@ -462,7 +462,7 @@ impl Browser {
         // once, only while we own the untouched startup blank. Errors,
         // partially initialized documents and user operations never retry.
         if options.browser == Engine::Firefox && browser.selected.is_empty() {
-            let (id, mut opening) = browser.attach_blank(None).await?;
+            let (id, mut opening) = browser.attach_blank(None, false).await?;
             let first_signal = browser.wire.wait(|s| {
                 s.targets
                     .iter()
@@ -848,8 +848,15 @@ impl Browser {
         videos.and(traces)
     }
 
-    async fn attach_blank(&mut self, context: Option<&str>) -> Result<(String, Opening)> {
+    async fn attach_blank(
+        &mut self,
+        context: Option<&str>,
+        background: bool,
+    ) -> Result<(String, Opening)> {
         let mut params = json!({"url":"about:blank"});
+        if background {
+            params["background"] = json!(true)
+        }
         ensure!(
             !self.guest || context.is_some() || self.contexts.contains_key(""),
             "private connections require a context"
@@ -881,8 +888,19 @@ impl Browser {
         Ok((id, opening))
     }
 
+    /// Open and select a new page in this context.
     pub async fn new_page(&mut self, context: Option<&str>) -> Result<String> {
-        let (id, mut opening) = self.attach_blank(context).await?;
+        self.create_page(context, false).await
+    }
+
+    /// Request a background tab and leave this connection's selection
+    /// unchanged. Address the returned tab explicitly until selecting it.
+    pub async fn new_background_page(&mut self, context: Option<&str>) -> Result<String> {
+        self.create_page(context, true).await
+    }
+
+    async fn create_page(&mut self, context: Option<&str>, background: bool) -> Result<String> {
+        let (id, mut opening) = self.attach_blank(context, background).await?;
         self.wait_initialized(&id).await?;
         #[cfg(windows)]
         if self.engine() == Engine::WebKit {
@@ -905,7 +923,9 @@ impl Browser {
         }
         Box::pin(self.page(Some(&id))?.seed_pending_session()).await?;
         opening.id.clear();
-        self.selected = id.clone();
+        if !background {
+            self.selected.clone_from(&id);
+        }
         Ok(id)
     }
 

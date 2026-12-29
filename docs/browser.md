@@ -221,6 +221,8 @@ try {
 
 脚本需要指定实际路径时，请先在可信预设中配置 `userDataDir`，首个参数传这个预设名或相同的绝对路径。脚本不能自行选择宿主的其他目录或可执行文件。`chromium.executablePath()` 等方法返回宿主发现的已安装浏览器路径，找不到安装时会报错。
 
+要在后台打开新页，用 `await context.newPage({background: true})`，也可同时传入 `url`。CLI 用 `ch browser tab-new URL --background`，MCP 用 `browser_tabs` 的 `action: "new"` 和 `background: true`。新标签的 ID 在回执的 `tab` 中，当前选择保持不变。后续操作用新页句柄或明确传入该 ID。Rust 的 `Browser` 和 `PlaywrightBrowser` 都提供 `new_background_page`。
+
 `browser.newPage()` 为单个新页面创建独立上下文，关闭该页也会释放上下文。要让多个标签共享资料，先调用 `browser.newContext()`，再用该上下文的 `newPage()` 创建各个标签。
 
 批量任务可在同一浏览器连接上用 `newContextForReuse` 重复应用一份配置。每次只有一个可复用的上下文，普通 `newContext` 可同时使用。调用 `ctx.release()` 或 `browser.disconnectFromReusedContext()` 释放当前任务，旧的上下文和页面句柄随即失效。直接 `ctx.close()` 会销毁本次上下文。
@@ -1224,6 +1226,8 @@ await page.reload()
 ```
 
 重载时这条路由已经撤销。也可显式调用 `await rule.dispose()` 提前撤销单次注册，不影响同一地址的其他处理器。解释器用专用属性键实现 `Symbol.dispose` 和 `Symbol.asyncDispose`，不提供任意新建符号的功能。强制停止解释器时不能依赖脚本清理。
+
+### 事件与页面内容
 
 `waitForEvent()` 可接受异步的 `predicate`。等待前一个事件的条件返回时，后续事件仍会进入判断，第一个满足条件并完成判断的事件会结束等待。超时包含条件运行的时间。Worker 和 WebSocket 关闭后，在它们上面等待其他事件的操作会收到关闭错误。
 

@@ -690,15 +690,18 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 // extension service workers. Keep the legacy query.
                 backgroundPages:()=>[],
                 serviceWorkers:()=>ctx._services.list(),
-                async newPage(url) {
+                async newPage(options) {
                     if(ctx._ownedPage)throw new Error("Please use browser.newContext() for multi-page scripts")
-                    const params={}
+                    // The URL shorthand predates the options argument.
+                    // Never stringify an options object as the first URL.
+                    const {url,background}=typeof options==="string"?{url:options}:options??{}
+                    const params={background}
                     if (key !== undefined) params.context = key
                     if(closed)throw new Error("Browser context was closed")
                     if (url !== undefined && !handlers.size) params.url = url
                     return observe(async()=>{
                         const row = await send("tab-new",params)
-                        selected=row.tab
+                        if(!background)selected=row.tab
                         const state=bind(row.tab,key)
                         state.recordVideo=!!row.recordVideo
                         state.tree.update(row.realms)

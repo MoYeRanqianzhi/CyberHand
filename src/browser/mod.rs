@@ -1344,7 +1344,12 @@ impl Instance {
                 let url = p.as_object_mut().unwrap().remove("url");
                 let old = self.browser.selected().to_owned();
                 let mut result = Box::pin(self.browser.execute(p.clone())).await?;
-                let id = self.browser.selected().to_owned();
+                // A background page deliberately leaves the selection
+                // untouched. Configure and navigate only the returned ID.
+                let id = result["tab"]
+                    .as_str()
+                    .context("missing created tab")?
+                    .to_owned();
                 let configured=async {
                     let first=!self.initialized.contains(&name);
                     let configure=!profile.no_defaults || !name.is_empty();
@@ -1359,7 +1364,7 @@ impl Instance {
                 }.await;
                 if let Err(e) = configured {
                     let _ = self.browser.native_mut()?.close_page(&id).await;
-                    if !old.is_empty() {
+                    if !old.is_empty() && p["background"] != true {
                         let _ = self.browser.native_mut()?.select(&old).await;
                     }
                     return Err(e);

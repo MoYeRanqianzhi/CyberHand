@@ -3,7 +3,7 @@
 // came from a custom selector. Console queries operate locally and
 // never publish node IDs to the controller.
 function collectAria(root,opts,semantics) {
-  const {computedRole,label,exposed,visible,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}=semantics
+  const {computedRole,label,associatedLabels,exposed,visible,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}=semantics
   const {ai,boxes}=opts
   const [a,b,c,d,e,f,g,h,i]=opts.transform??[1,0,0,1,0,0,0,0,1]
   const ids=ai?registry():null
@@ -63,7 +63,7 @@ function collectAria(root,opts,semantics) {
     if(tag==="br"){append(out," ");return}
     let kind=computedRole(node)
     if(tag==="iframe" || tag==="frame")kind="iframe"
-    const explicit=node.hasAttribute("aria-label") || node.hasAttribute("aria-labelledby") || node.labels?.length
+    const explicit=node.hasAttribute("aria-label") || node.hasAttribute("aria-labelledby") || associatedLabels(node).length
     const block=style.display!=="inline"
     const hit=style.cursor==="pointer"
     const name=text(label(node))

@@ -1120,7 +1120,8 @@ impl Channel {
                     "too many pages on this connection"
                 );
                 let name = (!scope.context.is_empty()).then_some(scope.context.as_str());
-                let id = Box::pin(self.browser.new_page(name)).await?;
+                let background = crate::browser::actions::background(&params)?;
+                let id = Box::pin(self.browser.create_page(name, background)).await?;
                 let tab = self
                     .browser
                     .tabs()

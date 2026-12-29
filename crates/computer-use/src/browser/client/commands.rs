@@ -528,7 +528,13 @@ impl PlaywrightBrowser {
                 Value::Null
             }
             "tab-new" => {
-                tab = self.open_page(p["context"].as_str(), &p["options"]).await?;
+                tab = self
+                    .open_page(
+                        p["context"].as_str(),
+                        &p["options"],
+                        crate::browser::actions::background(&p)?,
+                    )
+                    .await?;
                 if let Some(url) = p["url"].as_str()
                     && let Err(e) = self.page(Some(&tab))?.goto(url).await
                 {

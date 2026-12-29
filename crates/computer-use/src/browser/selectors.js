@@ -32,6 +32,28 @@ function (steps, operation, options, ...refs) {
     // Custom engines may also return elements outside the live tree.
     return result.concat(Array.from(wanted))
   }
+  // Form-associated custom elements expose labels through ElementInternals
+  // in their own world. The inverse HTMLLabelElement.control association
+  // is available here without invoking page code or attaching internals.
+  // Scope it to one root and query. Recorder semantics outlive DOM edits.
+  const customLabels=operation==="semantics"?null:new WeakMap()
+  function associatedLabels(node){
+    if(node.labels?.length)return node.labels
+    if(!node.localName.includes("-"))return []
+    const root=node.getRootNode()
+    let byControl=customLabels?.get(root)
+    if(!byControl){
+      byControl=new Map()
+      for(const label of root.querySelectorAll("label")){
+        const control=label.control
+        if(!control)continue
+        if(!byControl.has(control))byControl.set(control,[])
+        byControl.get(control).push(label)
+      }
+      customLabels?.set(root,byControl)
+    }
+    return byControl.get(node)??[]
+  }
   // A referenced label can contribute its text even if its own role
   // prohibits a name. At the query root those roles always have an
   // empty name. Other roles such as listitem require an explicit name.
@@ -96,10 +118,11 @@ function (steps, operation, options, ...refs) {
       const title=node.getAttribute("title")||""
       if(tag==="input" && ["button","submit","reset"].includes(node.type))
         return node.value || (node.type==="submit"?"Submit":node.type==="reset"?"Reset":title)
-      if(node.labels?.length){
+      const associated=associatedLabels(node)
+      if(associated.length){
         // Marking the control visited before following its labels keeps
         // a wrapping label from inserting the control's own value.
-        const labels=Array.from(node.labels,el=>source(el,depth+1,viaId)).join(" ")
+        const labels=Array.from(associated,el=>source(el,depth+1,viaId)).join(" ")
         if(tidy(labels))return labels
       }
       if(tag==="input" && node.type==="image")return node.alt || title || "Submit"
@@ -156,7 +179,7 @@ function (steps, operation, options, ...refs) {
     if(refs.length)return refs.some(el=>match(elementText(el),value,exact))
     const author=node.getAttribute("aria-label")
     if(tidy(author))return match(author,value,exact)
-    return !!node.labels?.length && Array.from(node.labels).some(el=>match(elementText(el),value,exact))
+    return Array.from(associatedLabels(node)).some(el=>match(elementText(el),value,exact))
   }
   // Cache only for this resolution. Page changes between retries must
   // affect both the text of a container and its smallest matching child.
@@ -818,10 +841,10 @@ function (steps, operation, options, ...refs) {
     const hint=[field.autocomplete,field.id,field.name,field.getAttribute("aria-label"),
       field.getAttribute("placeholder"),field.getAttribute("title"),
       idRefs(field,"aria-labelledby").map(el=>el.textContent).join(" "),
-      Array.from(field.labels||[],el=>el.textContent).join(" ")].join(" ")
+      Array.from(associatedLabels(field),el=>el.textContent).join(" ")].join(" ")
     return field.type==="password" || /pass(word|code)?|token|cc-|one-time|secret|otp|cvc|cvv|密码|验证码/i.test(hint)
   }
-  const semantics={query,label,role,computedRole,level,visible,exposed,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}
+  const semantics={query,label,associatedLabels,role,computedRole,level,visible,exposed,disabled,tidy,sensitive,children,pseudo,namedByContent,stateRoles,ariaState}
   if (operation==="semantics") return semantics
   // The console and picker may keep this callback for the life
   // of a document. Release text and visibility caches after each use.

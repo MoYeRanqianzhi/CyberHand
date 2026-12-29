@@ -545,16 +545,30 @@ impl PlaywrightBrowser {
     /// native connections. Omission can only address the default context
     /// of this connection and never falls back to a different controller's tab.
     pub async fn new_page(&mut self, context: Option<&str>) -> Result<String> {
-        self.open_page(context, &Value::Null).await
+        self.open_page(context, &Value::Null, false).await
     }
-    async fn open_page(&mut self, context: Option<&str>, options: &Value) -> Result<String> {
+    /// Ask the peer to open the page without changing the active tab.
+    pub async fn new_background_page(&mut self, context: Option<&str>) -> Result<String> {
+        self.open_page(context, &Value::Null, true).await
+    }
+    async fn open_page(
+        &mut self,
+        context: Option<&str>,
+        options: &Value,
+        background: bool,
+    ) -> Result<String> {
         if let Some(name) = context.filter(|name| !name.is_empty())
             && !self.contexts.contains_key(name)
         {
             self.configured_context(Some(name), options, false).await?;
         }
         let guid = self.context(context.unwrap_or_default())?;
-        let result = self.rpc.call(&guid, "newPage", json!({}), DEFAULT).await?;
+        let params = if background {
+            json!({"background":true})
+        } else {
+            json!({})
+        };
+        let result = self.rpc.call(&guid, "newPage", params, DEFAULT).await?;
         let id = self.rpc.state(|s| -> Result<_> {
             let page = s.target(&result, "page", "Page")?;
             ensure!(
@@ -563,7 +577,9 @@ impl PlaywrightBrowser {
             );
             Ok(page.id.clone())
         })?;
-        self.selected.clone_from(&id);
+        if !background {
+            self.selected.clone_from(&id);
+        }
         Ok(id)
     }
     pub async fn close_page(&mut self, id: &str) -> Result<()> {

@@ -317,7 +317,7 @@ const TOOLS: &[Spec] = &[
         "tabs",
         "List, select, create or close a tab",
         "action",
-        "index url isolatedContext",
+        "index url isolatedContext background",
     ),
     ("get_config", "Inspect non-secret browser settings", "", ""),
     (
@@ -692,6 +692,7 @@ fn property(key: &str) -> Value {
         | "coverage"
         | "step"
         | "reportAnonymousScripts"
+        | "background"
         | "resetOnNavigation" => json!({"type":"boolean"}),
         "paths" | "items" | "values" | "modifiers" | "headers" | "mask" => {
             json!({"type":"array","items":{"type":"string"}})
@@ -1554,12 +1555,17 @@ impl Gateway {
         if let Some(member) = member {
             member.pin(owner, &action, &mut p).await;
         }
+        // A shared MCP cursor belongs to this connection. A creation
+        // receipt names the new page even when it was never selected.
+        let background = action == "tab-new" && p["background"] == true;
         let mut row = if self.init.is_some() {
             Box::pin(self.initialized(owner, &action, p)).await?
         } else {
             self.submit(owner, &action, p).await?
         };
-        if let Some(member) = member {
+        if let Some(member) = member
+            && !background
+        {
             member.observed(owner, &name, &action, &mut row);
         }
         Ok(row)

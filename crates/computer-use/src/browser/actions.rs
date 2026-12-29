@@ -24,6 +24,15 @@ pub(super) fn text<'a>(p: &'a Value, name: &str) -> Result<&'a str> {
         .as_str()
         .with_context(|| format!("expected string {name}"))
 }
+pub(super) fn background(p: &Value) -> Result<bool> {
+    // Default to a foreground page only when the option was omitted.
+    // A malformed request must not accidentally move the user's focus.
+    p.get("background")
+        .map(|v| v.as_bool().context("expected boolean background"))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
 pub(super) fn number(p: &Value, name: &str) -> Result<f64> {
     p[name]
         .as_f64()
@@ -530,7 +539,9 @@ impl Browser {
                 Value::Null
             }
             "tab-new" => {
-                tab = self.new_page(request["context"].as_str()).await?;
+                tab = self
+                    .create_page(request["context"].as_str(), background(&request)?)
+                    .await?;
                 if let Some(url) = request["url"].as_str() {
                     self.page(Some(&tab))?.goto(url).await?;
                 }

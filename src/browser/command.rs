@@ -58,7 +58,7 @@ Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  s
              --is-local  --no-defaults  --artifacts-dir=DIR  --downloads-path=DIR  --traces-dir=DIR
              --browser-id=ID rejects a session that has since been replaced
 Pages        goto URL  go-back  go-forward  reload  title  url  content [--include-shadow]  set-content HTML
-             tab-list  tab-new [URL]  tab-select ID|INDEX  tab-close [ID|INDEX]
+             tab-list  tab-new [URL] [--background]  tab-select ID|INDEX  tab-close [ID|INDEX]
              context-new NAME [--reuse] [--options=JSON]  context-close NAME [--release]
              frames  --frame=SELECTOR
 Observation  snapshot [TARGET] [--since=ID]  find TEXT [--regex] [--max-results=N]  read TARGET
