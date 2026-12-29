@@ -1564,10 +1564,20 @@ def check_targeted_input(cli):
             try{await act();result.push(false)}catch{result.push(true)}
         }
         result.push(await editor.locator("body").textContent(),await page.innerText("button"),await page.inputValue("input"))
+        // A satisfied check and an impossible radio change must both
+        // leave page listeners alone. Scrolling preserves visible content.
+        await page.setContent('<div style="overflow:auto;height:250px"><input type=radio checked onclick="this.value=1" value=0><input type=checkbox hidden checked disabled><p style="height:800px"></p><button>End</button></div>')
+        await page.check("input[type=checkbox]",{timeout:1000})
+        const radio=page.locator("input[type=radio]")
+        try{await radio.uncheck();result.push(false)}catch(e){result.push(e.message.includes("Cannot uncheck radio button"))}
+        await radio.scrollIntoViewIfNeeded()
+        result.push(await radio.inputValue(),await page.locator("div").evaluate(node=>node.scrollTop))
+        await page.locator("button").scrollIntoViewIfNeeded()
+        result.push(await page.locator("div").evaluate(node=>node.scrollTop>0))
         await page.goto("/first")
         return result
     }""")["result"]
-    assert focus==["parent","child123",True,True,"parent","",True,True,"newkeep","0","6"],focus
+    assert focus==["parent","child123",True,True,"parent","",True,True,"newkeep","0","6",True,"0",0,True],focus
     check_keyboard(cli)
     # Read the synchronous URL before any extra wait or protocol call.
     urls = cli("run-code", r"""async page=>{

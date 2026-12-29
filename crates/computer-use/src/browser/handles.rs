@@ -565,6 +565,12 @@ impl Page<'_> {
         method: &str,
         params: Value,
     ) -> Result<Value> {
+        const NEXT_FRAME: &str = r#"function(){
+            return new Promise(done=>{
+                const id=requestAnimationFrame(()=>{clearTimeout(timer);done()})
+                const timer=setTimeout(()=>{cancelAnimationFrame(id);done()},100)
+            })
+        }"#;
         let wire = &self.browser.wire;
         let destroyed = wire.wait(|s| {
             let current = s
@@ -603,9 +609,10 @@ impl Page<'_> {
                     tokio::time::sleep(std::time::Duration::from_millis(interval.ceil() as u64))
                         .await;
                 } else {
-                    // Use the browser's frame boundary, even on a high
-                    // refresh display or with a mocked page clock. Cache
-                    // only the utility world of this exact document.
+                    // Prefer real animation frames in the utility world.
+                    // A headless renderer may suspend them even while
+                    // document timers run. Cancel the pending callback
+                    // before resampling a predicate in a suspended view.
                     let id = match animation {
                         Some(id) => id,
                         None => {
@@ -614,10 +621,13 @@ impl Page<'_> {
                             id
                         }
                     };
-                    let frame=wire.wait_call(&self.session,"Runtime.callFunctionOn",json!({
+                    let request = json!({
                         "executionContextId":id,"awaitPromise":true,"returnByValue":true,
-                        "functionDeclaration":"function(){return new Promise(requestAnimationFrame)}"
-                    })).await?;
+                        "functionDeclaration":NEXT_FRAME
+                    });
+                    let frame = wire
+                        .wait_call(&self.session, "Runtime.callFunctionOn", request)
+                        .await?;
                     value(frame)?;
                 }
             }

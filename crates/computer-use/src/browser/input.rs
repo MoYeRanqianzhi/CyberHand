@@ -1060,21 +1060,21 @@ impl Page<'_> {
             Some(l) => self.query(l, action, options.clone()).await?,
             None => options.clone(),
         };
-        if options["trial"] == true {
-            if action == "drag" {
-                if options["force"] != true {
-                    self.check_frame_hit(self.point(&start)?).await?;
-                }
-                self.drag_point(options).await?;
-            }
-            return Ok(());
-        }
         let check = match action {
             "check" => Some(true),
             "uncheck" => Some(false),
             _ => None,
         };
         if check.is_some_and(|v| start["checked"] == v) {
+            return Ok(());
+        }
+        if options["trial"] == true {
+            if target.is_some() && options["force"] != true {
+                self.check_frame_hit(self.point(&start)?).await?;
+            }
+            if action == "drag" {
+                self.drag_point(options).await?;
+            }
             return Ok(());
         }
         if let Some(debug) = &self.browser.debug_input {
@@ -1106,14 +1106,14 @@ impl Page<'_> {
             // A trace snapshot or a moving cursor adds time for a reflow
             // or overlay. Revalidate before any trusted pointer input.
             let current = self.query(locator, action, options.clone()).await?;
+            if check.is_some_and(|v| current["checked"] == v) {
+                return Ok(());
+            }
             let (cx, cy) = self.point(&current)?;
             ensure!(
                 (x - cx).abs() < 0.5 && (y - cy).abs() < 0.5,
                 "target moved during input preparation"
             );
-            if check.is_some_and(|v| current["checked"] == v) {
-                return Ok(());
-            }
         }
         let _input = self.sequence()?;
         let (buttons, mut modifiers) = self.input(|i| (i.buttons, i.modifiers))?;

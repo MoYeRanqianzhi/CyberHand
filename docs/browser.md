@@ -1098,6 +1098,12 @@ await expect(page).toHaveURL(url => url.pathname === "/orders")
 
 `toHaveText([...])` 和 `toHaveClass([...])` 按顺序逐项检查整个列表。`toContainText([...])` 允许跳过中间项，`toContainClass()` 按完整类名检查。`toHaveJSProperty("data.item", value)` 在页面环境读取属性，支持点分路径。
 
+### 滚动与勾选
+
+`await locator.scrollIntoViewIfNeeded()` 会等待目标布局稳定，已完全露出的目标会留在原位。使用 Rust 时可调用 `page.scroll_into_view_if_needed(&locator).await?`。`boundingBox()` 读取布局，所以设置了 `visibility: hidden` 的元素仍可能有矩形。
+
+`check()` 和 `uncheck()` 先读取当前状态。状态已经符合要求时，即使控件隐藏或禁用，也不会点击。要切换单选按钮，请勾选同组的另一个选项。
+
 ### 处理意外遮挡
 
 本地页面和 Playwright 通道都支持定位器处理器。连接远端时，脚本保留回调和它捕获的变量，远端只通知哪些重试点可以重新检查遮挡。取消或超时会停止等待，不会重放已经发出的点击。若回调还在运行，同一页面不会再次进入该回调。

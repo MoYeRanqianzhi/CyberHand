@@ -312,6 +312,45 @@ impl Client {
         result
     }
 
+    async fn scroll(&self, sid: &str, p: &Value) -> Result<Value> {
+        let (_, world, _) = self.world(sid, p)?;
+        let object = text(p, "objectId")?;
+        if self.webview {
+            // Stock WebKit exposes this operation on Element only. Use
+            // the receiver's own document and keep hidden layout boxes.
+            let response = self
+                .evaluate(
+                    sid,
+                    "Runtime.callFunctionOn",
+                    &json!({
+                        "objectId":object,"returnByValue":true,
+                        "functionDeclaration":r#"function(){
+                    if(!this.isConnected)throw Error("Node is detached from document")
+                    if(!this.getClientRects().length && getComputedStyle(this).display!=="contents")
+                        throw Error("Node does not have a layout object")
+                    this.scrollIntoViewIfNeeded()
+                    return true
+                }"#
+                    }),
+                )
+                .await?;
+            super::super::value(response)?;
+            return Ok(json!({}));
+        }
+        if self.firefox {
+            let raw = self.page(sid, |page| Ok(page.raw_frame(&world.frame)?.to_owned()))?;
+            self.render(
+                sid,
+                "Page.scrollIntoViewIfNeeded",
+                json!({"frameId":raw,"objectId":object}),
+            )
+            .await
+        } else {
+            self.render(sid, "DOM.scrollIntoViewIfNeeded", p.clone())
+                .await
+        }
+    }
+
     async fn set_files(&self, sid: &str, p: &Value) -> Result<Value> {
         let options = if p["objectId"].is_string() {
             p.clone()
@@ -436,6 +475,7 @@ impl Client {
             "DOM.resolveNode" => self.resolve(sid, p).await,
             "DOM.getFrameOwner" => self.frame_owner(sid, p).await,
             "DOM.setFileInputFiles" => self.set_files(sid, p).await,
+            "DOM.scrollIntoViewIfNeeded" => self.scroll(sid, p).await,
             _ => bail!("unsupported inspector DOM operation {method}"),
         }
     }

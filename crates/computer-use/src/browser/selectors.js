@@ -381,9 +381,10 @@ function (steps, operation, options, ...refs) {
   }
   function checked(node){
     const field=control(node)
+    if(field.matches('input[type="checkbox"],input[type="radio"]'))return field.checked
     if(!stateRoles.checked.has(role(field)))
       throw Error("Not a checkbox or radio button")
-    return field.checked??(field.getAttribute("aria-checked")?.toLowerCase()==="true")
+    return field.getAttribute("aria-checked")?.toLowerCase()==="true"
   }
   const rect = el => {
     const {x,y,width,height}=el.getBoundingClientRect()
@@ -887,7 +888,8 @@ function (steps, operation, options, ...refs) {
     visible,hidden:node=>!visible(node),enabled:node=>!disabled(control(node)),
     disabled:node=>disabled(control(node)),editable:node=>editable(control(node)),checked,
     focused:node=>node.getRootNode().activeElement===node,
-    "bounding-box":node=>visible(node)?rect(node):null,
+    // A transparent or visibility:hidden control still occupies space.
+    "bounding-box":node=>node.getClientRects().length?rect(node):null,
     "text-content":node=>node.textContent,"inner-text":node=>node.innerText,
     "inner-html":node=>node.innerHTML,"outer-html":node=>node.outerHTML,
     attribute:node=>node.getAttribute(options.name),
@@ -910,7 +912,8 @@ function (steps, operation, options, ...refs) {
     "check-state":node=>{
       const field=control(node)
       const value=checked(field)
-      return field.indeterminate||field.getAttribute("aria-checked")==="mixed"?"mixed":value
+      if(field.matches('input[type="checkbox"],input[type="radio"]'))return field.indeterminate?"mixed":value
+      return field.getAttribute("aria-checked")?.toLowerCase()==="mixed"?"mixed":value
     }
   }
   if(operation==="assertion-value"){
@@ -1012,15 +1015,27 @@ function (steps, operation, options, ...refs) {
   if(Object.prototype.hasOwnProperty.call(reads,operation))return reads[operation](el)
   switch (operation) {
     case "node": return options.action==="handle-node" && options.state==="visible" && !visible(el)?null:el
+    case "scroll":
     case "stable": return new Promise((resolve,reject)=>{
-      // Compare consecutive rendered frames. Rust controls whether to
-      // issue another sample after movement, cancellation or timeout.
-      requestAnimationFrame(()=>{
+      // A headless view can report a visible document while suppressing
+      // animation callbacks. In that case force two separate layout reads.
+      // Cancel the unused callback so retries cannot accumulate listeners.
+      function sample(read){
+        const id=requestAnimationFrame(()=>{clearTimeout(timer);read()})
+        const timer=setTimeout(()=>{cancelAnimationFrame(id);read()},64)
+      }
+      sample(()=>{
         const first=rect(el)
-        requestAnimationFrame(()=>{
-          if(!el.isConnected)return reject(Error("Element is not attached to the DOM"))
+        sample(()=>{
+          if(!el.isConnected){
+            if(operation==="scroll")return resolve(null)
+            return reject(Error("Element is not attached to the DOM"))
+          }
           const second=rect(el)
-          resolve(Object.keys(first).every(key=>first[key]===second[key]))
+          const stable=Object.keys(first).every(key=>first[key]===second[key])
+          // Return the sampled element itself for native scrolling. A
+          // second lookup could scroll a newly inserted replacement.
+          resolve(operation==="scroll"?(stable?el:null):stable)
         })
       })
     })
@@ -1051,7 +1066,6 @@ function (steps, operation, options, ...refs) {
       const box=rect(el)
       return {box,x:box.x,y:box.y}
     }
-    case "scroll": el.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});return true
     case "select-text": {
       if(!options.force && !visible(el))return {retry:"Element is not visible"}
       selectContent(control(el))
@@ -1118,10 +1132,19 @@ function (steps, operation, options, ...refs) {
     case "generate-locator": return normalized(el)
     case "describe-locator": return {steps:normalized(el),sensitive:sensitive(el)}
   }
-  if (!options.force && !visible(el)) return {retry:"Element is not visible"}
   const field=control(el)
+  // A satisfied state change is a read even when the control is hidden
+  // or disabled. A selected radio cannot be cleared by clicking it.
+  const change=operation==="check"||operation==="uncheck"
+  if(change){
+    const state=checked(field)
+    if(state===(operation==="check"))return {checked:state}
+    if(state && field.matches('input[type="radio"]'))
+      throw Error("Cannot uncheck radio button. Select another radio button in the same group.")
+  }
+  if (!options.force && !visible(el)) return {retry:"Element is not visible"}
   if (!options.force && inert(field))return {retry:"Element is inert"}
-  if (!options.force && !["hover","scroll","drop","drag"].includes(operation) && disabled(field))
+  if (!options.force && !["hover","drop","drag"].includes(operation) && disabled(field))
     return {retry:"Element is disabled"}
   if (operation==="fill") {
     if(!field.matches("input,textarea") && !field.isContentEditable)
@@ -1197,9 +1220,5 @@ function (steps, operation, options, ...refs) {
     for (; hit && hit!==el; hit=parent(hit)) {}
     if (!hit) return {retry:"Another element intercepts pointer events"}
   }
-  // Validate checkability before the first pointer event. A failed
-  // check on an ordinary button must not trigger its click handler.
-  const result={x,y,box:r}
-  if(operation==="check"||operation==="uncheck")result.checked=checked(field)
-  return result
+  return {x,y,box:r}
 }

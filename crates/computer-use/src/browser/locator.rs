@@ -499,7 +499,7 @@ impl<'b> Page<'b> {
         } else {
             QUERY
         };
-        let remote = matches!(operation, "node" | "nodes" | "file-input");
+        let remote = matches!(operation, "node" | "nodes" | "file-input" | "scroll");
         // WebKit denies focus in a cross-origin frame without a gesture
         // in that frame. Grant it to the focus operation only. Merely
         // looking up an element must not activate its document.
@@ -539,6 +539,33 @@ impl<'b> Page<'b> {
                     nodes.push(node["node"]["backendNodeId"].take());
                 }
                 return Ok(Value::Array(nodes));
+            }
+            if operation == "scroll" {
+                if response["result"]["subtype"] != "node" {
+                    return Ok(json!({"retry":"Waiting for an attached, stable element"}));
+                }
+                // The engine accounts for all clipping ancestors and
+                // display:contents. Only missing layout or a replaced
+                // element calls for another sample.
+                let params = json!({"objectId":response["result"]["objectId"]});
+                return match self.call("DOM.scrollIntoViewIfNeeded", params).await {
+                    Ok(_) => Ok(json!(true)),
+                    Err(e)
+                        if e.root_cause()
+                            .to_string()
+                            .contains("Node does not have a layout object") =>
+                    {
+                        Ok(json!({"retry":"Element has no layout box"}))
+                    }
+                    Err(e)
+                        if e.root_cause()
+                            .to_string()
+                            .contains("Node is detached from document") =>
+                    {
+                        Ok(json!({"retry":"Element detached before scrolling"}))
+                    }
+                    Err(e) => Err(e),
+                };
             }
             if response["result"]["subtype"] != "node" {
                 return Ok(json!({"retry":"No matching element"}));
@@ -606,6 +633,14 @@ impl<'b> Page<'b> {
 
     pub(super) async fn node(&self, locator: &Locator) -> Result<Value> {
         self.query(locator, "node", json!({})).await
+    }
+
+    /// Wait for stable layout and reveal the element in its scroll
+    /// containers, leaving a fully visible element in place.
+    pub async fn scroll_into_view_if_needed(&self, locator: &Locator) -> Result<()> {
+        let _input = self.sequence()?;
+        self.query(locator, "scroll", json!({})).await?;
+        Ok(())
     }
 
     pub async fn count(&self, locator: &Locator) -> Result<usize> {

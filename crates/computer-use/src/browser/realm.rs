@@ -468,7 +468,7 @@ impl<'a> Page<'a> {
             let (current, hit) = self.frame_path(id, Some(point)).await?;
             ensure!(
                 hit && current.offset == self.offset,
-                "drag frame moved or is obscured"
+                "target frame moved or is obscured"
             );
         }
         Ok(())
