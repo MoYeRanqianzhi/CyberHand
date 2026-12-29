@@ -1,6 +1,7 @@
 //! Playwright SDK driver for a trusted, local parent. The root grants
 //! browser types, then routes each browser, context and page to exactly
 //! one child channel. Closing stdin retires them all together.
+pub(super) mod files;
 use super::{
     api,
     channel::{Access, Channel, reference, response, types},
@@ -28,6 +29,7 @@ pub(super) struct LaunchReply {
     pub parent: String,
     pub persistent: bool,
     pub options: Value,
+    pub files: files::Files,
 }
 
 struct Started {
@@ -105,7 +107,7 @@ fn path(p: &Value, key: &str) -> Result<Option<PathBuf>> {
         .transpose()
 }
 
-async fn launch(engine: Engine, message: Value) -> Result<Started> {
+async fn launch(engine: Engine, message: Value, files: files::Files) -> Result<Started> {
     let method = text(&message, "method")?;
     let p = &message["params"];
     let ms = message["metadata"]["timeout"]
@@ -189,6 +191,7 @@ async fn launch(engine: Engine, message: Value) -> Result<Started> {
             parent: text(&message, "guid")?.into(),
             persistent,
             options,
+            files,
         },
     })
 }
@@ -200,6 +203,7 @@ struct Root {
     tools: String,
     sdk: String,
     requests: api::Store,
+    local: files::Local,
 }
 
 enum ResultObject {
@@ -224,8 +228,14 @@ impl Root {
             p["timeout"] = json!(ms.ceil().min(300000.) as u64);
         }
         let opts = api::options(&p)?;
+        let trace = self.local.api.get(&guid).cloned();
         Ok(Box::pin(async move {
-            let response = client.fetch(&url, &opts).await?;
+            let response = if let Some(trace) = trace {
+                let guard = trace.read().await;
+                client.fetch_traced(&url, &opts, &guard).await?
+            } else {
+                client.fetch(&url, &opts).await?
+            };
             Ok(ResultObject::Response(guid, Box::new(response)))
         }))
     }
@@ -252,13 +262,17 @@ impl Root {
                 json!({"tracing":reference(&trace)}),
             );
             out.push(event(&owner, "__adopt__", reference(&trace)));
+            self.local.traces.insert(trace, owner.clone());
             self.requests
                 .clients
                 .insert(owner.clone(), std::sync::Arc::new(client));
             return Ok(json!({"request":reference(&owner)}));
         }
         if guid == self.tools {
-            return utilities(method, p);
+            return self.local.command(method, p).await;
+        }
+        if self.local.traces.contains_key(guid) {
+            return self.local.record(guid, method, p).await;
         }
         let client = self
             .requests
@@ -275,6 +289,7 @@ impl Root {
             "addCookies" | "clearCookies" => api::cookie_action(client, method, p),
             "dispose" => {
                 self.requests.dispose(guid);
+                self.local.forget(guid);
                 out.push(event(guid, "__dispose__", json!({"reason":"scopeClosed"})));
                 Ok(Value::Null)
             }
@@ -359,6 +374,7 @@ fn initialize(out: &mut Vec<Value>, id: Value) -> Root {
         tools,
         sdk,
         requests: Default::default(),
+        local: Default::default(),
     }
 }
 
@@ -429,13 +445,14 @@ pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
                             out.push(response(id,Err(anyhow::anyhow!("close a driver browser first"))));
                             continue
                         }
+                        let files = root.local.files.clone();
                         Ok(Box::pin(async move {
-                            let started=Box::pin(launch(engine,message)).await?;
+                            let started=Box::pin(launch(engine,message,files)).await?;
                             Ok(ResultObject::Browser(Box::new(started)))
                         }))
                     } else if root.requests.clients.contains_key(guid) && method=="fetch" {
                         root.fetch(guid.to_owned(),message["params"].clone(),message["metadata"]["timeout"].as_f64())
-                    } else if guid==root.tools || guid==root.sdk || root.requests.clients.contains_key(guid) {
+                    } else if guid==root.tools || guid==root.sdk || root.requests.clients.contains_key(guid) || root.local.traces.contains_key(guid) {
                         let result=Box::pin(root.dispatch(guid,method,&message["params"],&mut out)).await;
                         out.push(response(id,result));
                         continue

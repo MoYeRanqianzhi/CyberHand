@@ -1,6 +1,6 @@
 //! Recordings are scoped to their tracing dispatcher. A client chooses
-//! matching rules and receives a stream. It never opens a file on the
-//! server, even when the protocol also carries its local output path.
+//! matching rules. Only the trusted local driver grants file access.
+//! Remote clients receive a stream even if their options include paths.
 use super::{
     channel::{Channel, Command, Object, Outcome},
     operations::copy,
@@ -16,6 +16,8 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct Store {
     hars: HashMap<Uuid, (String, HarRecording)>,
+    pub files: Option<super::driver::files::Files>,
+    targets: Arc<std::sync::Mutex<HashMap<Uuid, (String, Value)>>>,
     pub api: HashMap<String, Arc<RwLock<ApiTracing>>>,
 }
 impl Store {
@@ -29,11 +31,15 @@ impl Store {
 
     pub fn forget(&mut self, guid: &str, parent: &str) {
         self.hars.retain(|_, (owner, _)| owner != guid);
+        self.targets
+            .lock()
+            .unwrap()
+            .retain(|_, (owner, _)| owner != guid);
         self.api.remove(parent);
     }
 }
 
-fn options(p: &Value) -> Result<HarOptions> {
+pub(super) fn options(p: &Value) -> Result<HarOptions> {
     let mut settings = json!({});
     copy(p, &mut settings, "mode content");
     if let Some(pattern) = p.get("urlGlob") {
@@ -48,7 +54,7 @@ fn options(p: &Value) -> Result<HarOptions> {
 // Keep filenames out of the host's writer and the client's stack path.
 // Trace titles and group locations are inert metadata. Group locations
 // cannot implicitly grant access to source files.
-fn trace_command(method: &str, p: &Value) -> Result<Value> {
+pub(super) fn trace_command(method: &str, p: &Value, local: bool) -> Result<Value> {
     let mut out = json!({});
     out["action"] = json!(match method {
         "tracingStart" => {
@@ -70,7 +76,8 @@ fn trace_command(method: &str, p: &Value) -> Result<Value> {
         "tracingGroupEnd" => "tracing-group-end",
         "tracingStopChunk" => {
             ensure!(
-                matches!(p["mode"].as_str(), Some("archive" | "discard")),
+                matches!(p["mode"].as_str(), Some("archive" | "discard"))
+                    || local && p["mode"] == "entries",
                 "remote traces require archive mode"
             );
             out["discard"] = json!(p["mode"] == "discard");
@@ -105,9 +112,19 @@ impl Channel {
             None
         };
         let export = method == "harExport";
+        let files = self.recordings.files.clone();
+        let entries = files.clone().filter(|_| p["mode"] == "entries");
         if export {
-            ensure!(p["mode"] == "archive", "remote HAR requires archive mode");
+            ensure!(
+                p["mode"] == "archive" || entries.is_some(),
+                "remote HAR requires archive mode"
+            );
         }
+        let target = files
+            .as_ref()
+            .and_then(|_| options.as_ref())
+            .map(|_| (guid.to_owned(), p["options"].clone()));
+        let targets = self.recordings.targets.clone();
         if !api {
             if let Some(options) = options.take() {
                 let tab = if let Some(target) = p.get("page") {
@@ -131,6 +148,9 @@ impl Channel {
                     p["options"]["recordOnRoute"] == true,
                 )?;
                 self.recordings.hars.insert(id, (guid.into(), handle));
+                if let Some(target) = target {
+                    targets.lock().unwrap().insert(id, target);
+                }
                 return Ok(Command::Reply(json!({"harId":id.to_string()})));
             }
             if export || method == "harRecordRequest" {
@@ -156,6 +176,11 @@ impl Channel {
                 let (_, har) = self.recordings.hars.remove(&id).unwrap();
                 return Ok(Command::Work(Box::pin(async move {
                     let archive = har.stop().await?;
+                    let target = targets.lock().unwrap().remove(&id);
+                    if let Some(files) = entries {
+                        let (_, target) = target.context("missing HAR target")?;
+                        return Ok(Outcome::Value(files.har(archive, target).await?));
+                    }
                     Ok(Outcome::Archive(
                         tokio::task::spawn_blocking(move || archive.zip()).await??,
                     ))
@@ -163,7 +188,7 @@ impl Channel {
             }
         }
         let args = if options.is_none() && !export {
-            Some(trace_command(method, p)?)
+            Some(trace_command(method, p, files.is_some())?)
         } else {
             None
         };
@@ -187,13 +212,20 @@ impl Channel {
             let result = if let Some(trace) = trace {
                 let mut trace = trace.write().await;
                 if let Some(options) = options {
-                    return Ok(Outcome::Value(
-                        json!({"harId":trace.start_har(options)?.to_string()}),
-                    ));
+                    let id = trace.start_har(options)?;
+                    if let Some(target) = target {
+                        targets.lock().unwrap().insert(id, target);
+                    }
+                    return Ok(Outcome::Value(json!({"harId":id.to_string()})));
                 }
                 if let Some(id) = archive {
                     let har = trace.stop_har(id)?;
                     drop(trace);
+                    let target = targets.lock().unwrap().remove(&id);
+                    if let Some(files) = entries {
+                        let (_, target) = target.context("missing API HAR target")?;
+                        return Ok(Outcome::Value(files.har(har, target).await?));
+                    }
                     return Ok(Outcome::Archive(
                         tokio::task::spawn_blocking(move || har.zip()).await??,
                     ));
@@ -210,7 +242,11 @@ impl Channel {
                 ));
             }
             if let Some(encoded) = result["base64"].as_str() {
-                return Ok(Outcome::Archive(STANDARD.decode(encoded)?));
+                let body = STANDARD.decode(encoded)?;
+                if let Some(files) = entries {
+                    return Ok(Outcome::Value(files.entries(body).await?));
+                }
+                return Ok(Outcome::Archive(body));
             }
             // A discarded chunk still has a structured response. The
             // client validates the object even when both fields are

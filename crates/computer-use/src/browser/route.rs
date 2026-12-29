@@ -141,7 +141,7 @@ struct Rule {
 // Replay compares the method, complete URL and request payload before
 // selecting the closest recorded request headers. An archive may not
 // refer to files on the host or send data to an unrecorded endpoint.
-struct Archive {
+pub(super) struct Archive {
     entries: BTreeMap<(String, String), Vec<Recorded>>,
     fallback: bool,
 }
@@ -211,7 +211,7 @@ impl Recorded {
 }
 
 impl Archive {
-    fn parse(value: &Value, fallback: bool) -> Result<Self> {
+    pub(super) fn parse(value: &Value, fallback: bool) -> Result<Self> {
         let mut entries: BTreeMap<(String, String), Vec<Recorded>> = BTreeMap::new();
         let rows = match value["log"]["entries"].as_array() {
             Some(rows) => rows.as_slice(),
@@ -288,6 +288,31 @@ impl Archive {
         }
         Ok(Self { entries, fallback })
     }
+    // A local language binding supplies the body as base64. Normalize
+    // into the same form used for an intercepted native request so header
+    // selection, multipart matching and redirect handling cannot diverge.
+    pub(super) fn lookup(&self, p: &Value) -> Result<Value> {
+        let mut url = origin(text(p, "url")?)?;
+        url.set_fragment(None);
+        let mut fields = json!({});
+        for entry in headers(&p["headers"])? {
+            fields[text(&entry, "name")?] = entry["value"].clone();
+        }
+        let query = json!({"request":{"url":url.as_str(),"method":text(p,"method")?,
+            "headers":fields,"postDataBase64":p["postData"]},"restartNavigation":true,
+            "resourceType":if p["isNavigationRequest"]==true {"Document"}else{"Other"}});
+        Ok(match self.find(&query) {
+            Some(Replay::Redirect(url)) => json!({"action":"redirect","redirectURL":url}),
+            Some(Replay::Response(entry)) => match &entry.response {
+                Some(row) => {
+                    json!({"action":"fulfill","status":row["responseCode"],"headers":row["responseHeaders"],"body":row["body"]})
+                }
+                None => json!({"action":"fulfill","status":0,"headers":[],"body":""}),
+            },
+            None => json!({"action":"noentry"}),
+        })
+    }
+
     fn find(&self, p: &Value) -> Option<Replay<'_>> {
         let request = &p["request"];
         let mut key = (

@@ -175,6 +175,7 @@ impl Channel {
         if let Some(owner) = access.driver {
             // The driver has already initialized Playwright and the three
             // BrowserTypes. Publish only this launch under its issuing type.
+            peer.recordings.files = Some(owner.files);
             let guid = peer.publish_browser(&owner.parent);
             peer.publish_existing(&guid, &owner.options)?;
             let mut result = json!({"browser":reference(&guid)});
