@@ -1208,6 +1208,16 @@ await page.unroute(order)
 
 ### 上传与拖放
 
+用 `dragTo` 拖动页面中的元素。起点和终点分别以元素内边距区域的左上角为原点。省略位置时使用可见部分的中心。跨框架拖动时，两个定位器从同一页面或同一个 `Frame` 出发，用 `frameLocator` 进入各自的子框架。
+
+```js
+const card = page.getByTestId("card")
+const column = page.frameLocator("#board").getByRole("region", {name: "已完成"})
+await card.dragTo(column, {sourcePosition: {x: 12, y: 8}, targetPosition: {x: 30, y: 25}, steps: 8})
+```
+
+命令行可用 `ch browser drag "#card" "#done" --source-position='{"x":12,"y":8}' --steps=8`。用 `trial: true` 只检查两端是否就绪。若放置区在按下鼠标后才出现，直接执行拖动。网页可以捕获鼠标事件，也可以拒绝接收拖放，操作后应核对页面状态。
+
 `locator.setInputFiles()` 和文件选择器的 `setFiles()` 可以接收已授权的路径，也可以直接传入含 `name`、`mimeType` 和 `Uint8Array` 的内存文件。空数组会清空输入框，`chooser.cancel()` 会保留已选文件。通过 `chooser.element()` 可以取得打开选择器的输入框。出现新的选择器后，先前的选择器不能再操作它。
 
 ```js

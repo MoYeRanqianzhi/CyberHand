@@ -1051,9 +1051,11 @@ impl Profile {
                     visible_steps(value, true, 0)?;
                 }
             }
-            if let Some(frames) = p.get_mut("frames").and_then(Value::as_array_mut) {
-                for frame in frames {
-                    visible_steps(frame, false, 0)?;
+            for key in ["frames", "toFrames"] {
+                if let Some(frames) = p.get_mut(key).and_then(Value::as_array_mut) {
+                    for frame in frames {
+                        visible_steps(frame, false, 0)?;
+                    }
                 }
             }
             if let Some(masks) = p.get_mut("mask").and_then(Value::as_array_mut) {

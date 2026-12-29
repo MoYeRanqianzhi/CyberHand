@@ -69,7 +69,13 @@ pub(super) fn attach(options: &Value, out: &mut Value) -> Result<()> {
         return Ok(());
     };
     let mut used = serde_json::Map::new();
-    let mut todo = vec![&out["target"], &out["to"], &out["frames"], &out["mask"]];
+    let mut todo = vec![
+        &out["target"],
+        &out["to"],
+        &out["frames"],
+        &out["toFrames"],
+        &out["mask"],
+    ];
     while let Some(v) = todo.pop() {
         if let Some(path) = v.as_array() {
             todo.extend(path);

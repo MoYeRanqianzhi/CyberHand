@@ -483,6 +483,9 @@ impl PlaywrightBrowser {
             "drag" => {
                 let mut dest = p.clone();
                 dest["target"] = p["to"].clone();
+                if let Some(frames) = p.get("toFrames") {
+                    dest["frames"] = frames.clone();
+                }
                 args["source"] = args["selector"].take();
                 args["target"] = json!(
                     self.target(frame, &dest)?

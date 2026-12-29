@@ -256,10 +256,14 @@ fn locator_action(method: &str, p: &Value, out: &mut Value, first: bool) -> Resu
             selector::apply(out, text(p, "source")?, first)?;
             let mut target = json!({});
             selector::apply(&mut target, text(p, "target")?, first)?;
-            ensure!(
-                target["frames"] == out["frames"],
-                "cross-frame drag is unavailable"
-            );
+            // Each selector starts at the receiving frame. An empty
+            // destination path can mean dragging out of a child.
+            if target["frames"] != out["frames"] {
+                out["toFrames"] = target
+                    .get_mut("frames")
+                    .map(Value::take)
+                    .unwrap_or_else(|| json!([]));
+            }
             out["to"] = target["target"].take();
             copy(p, out, "sourcePosition targetPosition");
             "drag"

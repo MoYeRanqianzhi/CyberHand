@@ -33,6 +33,28 @@ pub(super) fn number(p: &Value, name: &str) -> Result<f64> {
 // the normal frame path, before either transport queries the final DOM.
 // A structured target is already resolved into steps by the interpreter.
 pub(super) fn expand_locator(p: &mut Value) -> Result<()> {
+    // Expand the destination before the source. A frame path pasted
+    // into one argument must never change the base of the other.
+    if p["action"] == "drag" && p["to"].is_string() {
+        let mut dest = json!({"target":p["to"].take()});
+        if let Some(base) = p.get("frames") {
+            dest["frames"] = base.clone();
+        }
+        expand_target(&mut dest)?;
+        p["to"] = dest["target"].take();
+        expand_target(p)?;
+        if dest["frames"] != p["frames"] {
+            p["toFrames"] = dest
+                .get_mut("frames")
+                .map(Value::take)
+                .unwrap_or_else(|| json!([]));
+        }
+        return Ok(());
+    }
+    expand_target(p)
+}
+
+fn expand_target(p: &mut Value) -> Result<()> {
     let Some(source) = p["target"].as_str() else {
         return Ok(());
     };
@@ -895,6 +917,9 @@ impl Page<'_> {
             }
             "click" | "dblclick" | "hover" | "drag" | "check" | "uncheck" | "tap" => {
                 let query = has_target.then(|| target(p)).transpose()?;
+                if action == "drag" && p.get("sourcePosition").is_some() {
+                    p["position"] = p["sourcePosition"].take();
+                }
                 self.gesture(query.as_ref(), action, p, trace).await?;
             }
             "bounding-box" => {

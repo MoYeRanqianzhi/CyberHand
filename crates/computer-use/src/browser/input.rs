@@ -811,11 +811,58 @@ impl Page<'_> {
         self.gesture(Some(target), "click", &json!({}), None).await
     }
 
+    /// Drag within the current frame. Each endpoint is resolved at the
+    /// moment it is needed so a drop zone can appear after mouse down.
+    pub async fn drag_to(&self, source: &Locator, target: &Locator) -> Result<()> {
+        self.gesture(Some(source), "drag", &json!({"to":target}), None)
+            .await
+    }
+
     fn point(&self, point: &Value) -> Result<(f64, f64)> {
         Ok((
             point["x"].as_f64().context("missing x")? + self.offset[0],
             point["y"].as_f64().context("missing y")? + self.offset[1],
         ))
+    }
+
+    // A drop target can appear in a sibling renderer after the press.
+    // Re-enter from the common root, preserving the original tab and
+    // interpreter. Suppress locator handlers throughout the held gesture.
+    async fn drag_point(&self, options: &Value) -> Result<(f64, f64)> {
+        let Some(to) = options.get("to") else {
+            return self.point(&json!({"x":options["toX"],"y":options["toY"]}));
+        };
+        let dest = Locator::from_value(to)?;
+        let mut page = self.clone();
+        let lookup = json!({"position":options["targetPosition"],"timeout":options["timeout"],
+            "force":options["force"] == true,"_dragging":true});
+        if let Some(path) = options.get("toFrames") {
+            let path = path.as_array().context("expected a drop frame path")?;
+            ensure!(path.len() <= 32, "too many nested drop frames");
+            let frames = self.frames();
+            let base = options["frameId"]
+                .as_str()
+                .unwrap_or(&frames.first().context("no main frame")?.id);
+            page = self.frame_by_id(base).await?;
+            for owner in options.get("frame").into_iter().chain(path) {
+                let node = page
+                    .query(&Locator::from_value(owner)?, "node", lookup.clone())
+                    .await?;
+                page = page.frame_from_node(&node).await?;
+            }
+        }
+        if let Some(reference) = dest
+            .leading_reference()
+            .and_then(|name| page.aria_reference(name))
+        {
+            page = page.frame_by_id(&reference.frame).await?;
+        }
+        let end = page.query(&dest, "drag", lookup).await?;
+        let point = page.point(&end)?;
+        if options["force"] != true {
+            page.check_frame_hit(point).await?;
+        }
+        Ok(point)
     }
 
     pub(super) async fn gesture(
@@ -825,11 +872,41 @@ impl Page<'_> {
         options: &Value,
         trace: Option<&super::trace::Action>,
     ) -> Result<()> {
+        // Reject invalid paths before sending even the first mouse
+        // event. A single move is useful to sliders that count updates.
+        let steps = if action == "drag" {
+            let steps = options
+                .get("steps")
+                .map(|n| n.as_u64().context("expected integer drag steps"))
+                .transpose()?
+                .unwrap_or(12);
+            ensure!((1..=2048).contains(&steps), "drag steps must be 1..2048");
+            if let Some(to) = options.get("to") {
+                Locator::from_value(to)?;
+            }
+            for key in ["position", "targetPosition"] {
+                if let Some(p) = options.get(key) {
+                    ensure!(
+                        p["x"].is_number() && p["y"].is_number(),
+                        "invalid drag position"
+                    );
+                }
+            }
+            steps
+        } else {
+            0
+        };
         let mut start = match target {
             Some(l) => self.query(l, action, options.clone()).await?,
             None => options.clone(),
         };
         if options["trial"] == true {
+            if action == "drag" {
+                if options["force"] != true {
+                    self.check_frame_hit(self.point(&start)?).await?;
+                }
+                self.drag_point(options).await?;
+            }
             return Ok(());
         }
         let check = match action {
@@ -945,20 +1022,7 @@ impl Page<'_> {
                 sleep(Duration::from_millis(delay)).await;
             }
             if action == "drag" {
-                let end = if let Some(to) = options.get("to") {
-                    let dest = Locator::from_value(to)?;
-                    self.query(
-                        &dest,
-                        "drag",
-                        json!({"position":options["targetPosition"],"timeout":options["timeout"],"_dragging":true}),
-                    )
-                    .await?
-                } else {
-                    json!({"x":options["toX"],"y":options["toY"]})
-                };
-                let (tx, ty) = self.point(&end)?;
-                let steps = options["steps"].as_u64().unwrap_or(12);
-                ensure!((2..=2048).contains(&steps), "drag steps must be 2..2048");
+                let (tx, ty) = self.drag_point(options).await?;
                 for k in 1..=steps {
                     let t = k as f64 / steps as f64;
                     let (mx, my) = (x + (tx - x) * t, y + (ty - y) * t);

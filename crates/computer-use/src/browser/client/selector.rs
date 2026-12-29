@@ -412,6 +412,10 @@ impl super::PlaywrightBrowser {
         limit: Duration,
     ) -> Result<String> {
         let mut current = frame.to_owned();
+        // dragAndDrop has one receiving frame and two selectors. Keep
+        // both paths relative to that receiver even though each custom
+        // factory is installed in its own final document.
+        let keep_path = p["action"] == "drag";
         let obj = p.as_object_mut().context("expected locator")?;
         let mut frames = obj
             .remove("frames")
@@ -424,11 +428,11 @@ impl super::PlaywrightBrowser {
             })
             .unwrap_or_default();
         if let Some(frame) = obj.remove("frame") {
-            frames.push(frame)
+            frames.insert(0, frame)
         }
         ensure!(frames.len() <= 64, "too many nested frames");
-        for mut target in frames {
-            self.install_path(page, &current, &mut target, sources, run, limit)
+        for target in &mut frames {
+            self.install_path(page, &current, target, sources, run, limit)
                 .await?;
             let params = json!({"target":target,"_script":run.to_string()});
             let child =
@@ -441,7 +445,12 @@ impl super::PlaywrightBrowser {
                 s.selector_context(page, child)?;
                 Ok(child.to_owned())
             })?;
-            p["frameId"] = child;
+            if !keep_path {
+                p["frameId"] = child;
+            }
+        }
+        if keep_path {
+            p["frames"] = Value::Array(frames);
         }
         for name in ["target", "to"] {
             if let Some(path) = p.get_mut(name) {
@@ -453,7 +462,7 @@ impl super::PlaywrightBrowser {
                 }
             }
         }
-        Ok(current)
+        Ok(if keep_path { frame.to_owned() } else { current })
     }
     pub(super) async fn prepare_selectors(
         &self,
@@ -481,6 +490,24 @@ impl super::PlaywrightBrowser {
                 .1;
             self.install_target(page, &id, mask, &sources, run, limit)
                 .await?;
+        }
+        if p["action"] == "drag" && p.get("toFrames").is_some() {
+            let to = p
+                .as_object_mut()
+                .unwrap()
+                .remove("to")
+                .context("missing drag destination")?;
+            let mut dest = json!({"action":"drag","target":to,"frames":p["toFrames"].take()});
+            if let Some(owner) = p.get("frame") {
+                dest["frame"] = owner.clone();
+            }
+            self.install_target(page, frame, &mut dest, &sources, run, limit)
+                .await?;
+            self.install_target(page, frame, p, &sources, run, limit)
+                .await?;
+            p["to"] = dest["target"].take();
+            p["toFrames"] = dest["frames"].take();
+            return Ok(frame.to_owned());
         }
         self.install_target(page, frame, p, &sources, run, limit)
             .await

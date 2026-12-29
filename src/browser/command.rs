@@ -297,8 +297,9 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
         }
         "params" | "stateJson" | "headers" | "modifiers" | "arg" | "fields" | "init"
         | "credentials" | "permissions" | "clip" | "mask" | "margin" | "position" | "viewport"
-        | "screen" | "geolocation" | "options" | "metadata" | "firefoxUserPrefs"
-        | "webkitSettings" | "args" | "env" | "ignoreDefaultArgs" | "launchOptions" => {
+        | "sourcePosition" | "targetPosition" | "screen" | "geolocation" | "options"
+        | "metadata" | "firefoxUserPrefs" | "webkitSettings" | "args" | "env"
+        | "ignoreDefaultArgs" | "launchOptions" => {
             serde_json::from_str(raw).with_context(|| format!("{key} expects JSON"))?
         }
         _ => json!(raw),

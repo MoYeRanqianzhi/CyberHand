@@ -701,11 +701,10 @@ impl PlaywrightBrowser {
     pub(super) fn target(&self, frame: &str, p: &Value) -> Result<Option<String>> {
         let resolve = |key: &str| self.resolve(frame, p, key);
         let mut path = String::new();
-        for frame in p["frames"]
-            .as_array()
+        for frame in p
+            .get("frame")
             .into_iter()
-            .flatten()
-            .chain(p.get("frame"))
+            .chain(p["frames"].as_array().into_iter().flatten())
         {
             path.push_str(&selector::path(frame, 0, &resolve)?);
             path.push_str(" >> internal:control=enter-frame >> ");

@@ -1505,7 +1505,27 @@ def check_targeted_input(cli):
     }""")["result"]
     assert focus==["parent","child123",True,True,"parent",""],focus
     check_keyboard(cli)
-    print("Verified cross-origin input, keyboard events and refusal to type after redirected focus.")
+    # Inspect the actual press and release inside the two documents.
+    # Coordinates from a parent cannot be reused inside an offset iframe.
+    dragged = cli("run-code", r"""async page=>{
+        const p=await page.context().newPage()
+        try{
+            await p.setContent('<div id="item" style="height:50px">item</div><iframe srcdoc="<div id=zone style=height:60px>zone</div>"></iframe>')
+            await p.evaluate(()=>{
+                window.hits=[]
+                for(const w of [window,frames[0]])for(const name of ["mousedown","mouseup"])
+                    w.document.addEventListener(name,e=>hits.push([name,e.target.id,e.offsetX,e.offsetY]))
+            })
+            const item=p.locator("#item"), zone=p.frameLocator("iframe").locator("#zone")
+            await item.dragTo(zone,{steps:1,sourcePosition:{x:12,y:13},targetPosition:{x:35,y:21}})
+            await p.evaluate(()=>document.querySelector("iframe").style.pointerEvents="none")
+            let blocked=false
+            try{await item.dragTo(zone,{trial:true,timeout:800})}catch{blocked=true}
+            return [blocked,await p.evaluate(()=>hits)]
+        }finally{await p.close();await page.bringToFront()}
+    }""")["result"]
+    assert dragged == [True,[["mousedown","item",12,13],["mouseup","zone",35,21]]],dragged
+    print("Verified cross-origin input, drag coordinates, keyboard and focus redirection.")
 
 
 def check_inspector(cli, root, tab):

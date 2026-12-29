@@ -63,7 +63,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
     // a selector string, DOM property or serialized locator supplied by a page.
     function withEngines(options){
         if(!registered.size)return
-        const paths=[options.target,options.to,...(options.frames||[])]
+        const paths=[options.target,options.to,...(options.frames||[]),...(options.toFrames||[])]
         if(options.action==="screenshot")
             for(const mask of options.mask||[])paths.push(mask.target,...(mask.frames||[]))
         const used=new Map()
@@ -993,7 +993,17 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                     selectOption:(values,opts)=>op("select",{...opts,values:values??[]}),
                     async setInputFiles(files,opts){await op("upload",{...opts,...fileArgs(files)})},
                     async drop({files=[],data},opts){await op("drop",{...opts,data,...fileArgs(files)})},
-                    dragTo:(to,opts)=>op("drag",{...opts,to:steps(to)}),
+                    dragTo(to,opts){
+                        if(!to?._steps || to._frameScope===frameScope)
+                            return op("drag",{...opts,to:steps(to)})
+                        // A drag spans two independent frame paths. Both must
+                        // start at the same Page or explicit Frame so the
+                        // protocol can send them in one input operation.
+                        const [root,toFrames]=JSON.parse(to._frameScope)
+                        if(to.page()!==state.page || root!==(frame?.parentId?frame.id:null))
+                            throw new Error("Drag locators must share a page and frame root. Use frameLocator for child frames")
+                        return op("drag",{...opts,to:to._steps,toFrames})
+                    },
                     dispatchEvent:(type,eventInit,opts)=>op("dispatch",{...opts,type,init:eventInit}),
                     async highlight(opts={}) {
                         const identifier=await op("highlight",{...opts,disposable:true})

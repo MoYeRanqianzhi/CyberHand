@@ -424,6 +424,24 @@ impl<'a> Page<'a> {
     // An element can have a layout box inside a hidden frame. Observe
     // each owner in its own parent world while computing the offsets.
     pub(super) async fn frame_with_visibility(&self, id: &str) -> Result<(Page<'a>, bool)> {
+        self.frame_path(id, None).await
+    }
+
+    // A hit in the child document is insufficient when an overlay in
+    // an ancestor intercepts the pointer. A held drag cannot hover to
+    // probe this without already moving the item being dragged.
+    pub(super) async fn check_frame_hit(&self, point: (f64, f64)) -> Result<()> {
+        if let Some(id) = &self.frame {
+            let (current, hit) = self.frame_path(id, Some(point)).await?;
+            ensure!(
+                hit && current.offset == self.offset,
+                "drag frame moved or is obscured"
+            );
+        }
+        Ok(())
+    }
+
+    async fn frame_path(&self, id: &str, hit: Option<(f64, f64)>) -> Result<(Page<'a>, bool)> {
         let mut visible = true;
         let frames = self.frames();
         let top = &frames.first().context("no main frame")?.id;
@@ -461,7 +479,21 @@ impl<'a> Page<'a> {
                 .await?;
             let point=super::value(page.call("Runtime.callFunctionOn",json!({
                 "objectId":text(&owner["object"],"objectId")?,"returnByValue":true,
-                "functionDeclaration":"function(){const r=this.getBoundingClientRect(),s=getComputedStyle(this);return r.width&&r.height?[r.left+this.clientLeft+parseFloat(s.paddingLeft),r.top+this.clientTop+parseFloat(s.paddingTop),s.visibility==='visible']:[0,0,false]}"
+                "arguments":hit.map(|(x,y)|json!([{"value":x-page.offset[0]},{"value":y-page.offset[1]}])).unwrap_or_else(||json!([])),
+                "functionDeclaration":r#"function(x,y){
+                    const r=this.getBoundingClientRect(),s=getComputedStyle(this)
+                    if(!r.width||!r.height)return [0,0,false]
+                    let visible=s.visibility==='visible'
+                    if(x!==undefined){
+                        let node=this
+                        while(node){
+                            const root=node.getRootNode()
+                            if(root.elementFromPoint(x,y)!==node){visible=false;break}
+                            node=root.host
+                        }
+                    }
+                    return [r.left+this.clientLeft+parseFloat(s.paddingLeft),r.top+this.clientTop+parseFloat(s.paddingTop),visible]
+                }"#
             })).await?)?;
             drop(group);
             visible &= point[2] == true;
