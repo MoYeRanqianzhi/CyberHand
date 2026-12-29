@@ -189,7 +189,7 @@ impl Channel {
             self.recorder_navigation(&scope.context, &scope.tab, url);
         }
         let mut nav = json!({"url":url,"name":name});
-        if data.get("loaderId").is_some() || parent.is_some() {
+        if data.get("loaderId").is_some() || (parent.is_some() && data["sameDocument"] != true) {
             nav["newDocument"] = self.document_request(scope, data);
             self.clear_lifecycle(&frame);
             self.lifecycle_sequence = None;

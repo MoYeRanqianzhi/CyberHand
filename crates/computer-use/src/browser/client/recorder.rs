@@ -44,6 +44,12 @@ impl Store {
         }
     }
 
+    pub(super) fn direct(&mut self, page: &str) {
+        if let Some(capture) = self.pages.get_mut(page) {
+            capture.history.navigation.direct();
+        }
+    }
+
     pub(super) fn navigate(&mut self, page: &str, url: &str) {
         if let Some(capture) = self.pages.get_mut(page) {
             capture.history.navigate(url)

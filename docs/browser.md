@@ -1472,6 +1472,8 @@ Harness 的浏览器在浮窗里管理。用 `/tasks` 选择「审阅」，或�
 
 传入 `mode: 'inspecting'` 可从拾取模式开始。`testIdAttributeName` 指定测试属性，`language` 选择生成代码的语言，`pauseOnNextStatement` 在下一步暂停。面板只保留最近 1024 条、合计 512 KiB 以内的操作。用 **Copy** 复制代码，远程调用不能通过 `outputFile` 或 `saveStorage` 写入宿主文件。面板与同一连接、同一上下文的程序化录制互斥，关闭面板或断开连接会清理监听。
 
+录制器会为每个标签分别处理导航。通过 `goto` 发起的跳转单独录制。点击、按键或表单操作后 5 秒内网页自己触发的跳转由该动作带出，此时在地址栏手动输入的新地址也可能被省略。面板只把不含账号、查询参数和片段的 HTTP 或 HTTPS 地址写进程序。回放前请检查导航步骤。
+
 在 **Assert** 区选择 **Visible**、**Text**、**Value or checked** 或 **ARIA snapshot** 后，点击页面上的目标即可添加断言。拾取不会激活目标。可连续选取，用 **Record** 恢复普通录制。值断言会读取输入框、文本区或下拉框的当前值，复选框和单选框则记录点击前的勾选状态。密码、文件和标记为敏感的字段不提供值断言。选择无障碍快照时会略去链接地址和临时焦点，仍需检查页面中可见的文字和表单数据。
 
 本机面板可以用 `assertingVisibility`、`assertingText`、`assertingValue` 或 `assertingSnapshot` 作为初始模式。连接官方服务时请用 `recording` 或 `inspecting` 打开面板，再在面板里选断言。独立 JavaScript 程序包含断言时还需 `@playwright/test` 提供 `expect`，CyberHand 脚本可以直接用内置断言。

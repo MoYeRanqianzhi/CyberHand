@@ -1,7 +1,7 @@
 //! The extension debugger records without showing the local inspector.
 //! A separate listener per context keeps element references and popup
 //! aliases local to the page that produced them.
-use super::{Language, Store};
+use super::Store;
 use crate::browser::{Browser, BrowserEvent, server::relay::event};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -126,18 +126,21 @@ impl Capture {
             let source = self.sources.get_mut(name).unwrap();
             let mut changed = false;
             let mut rows = Vec::new();
-            listener.drain(|_, row| rows.push(row));
+            listener.drain(|tab, row| rows.push((tab, row)));
             ensure!(
                 !listener.overflow,
                 "debug recording exceeded the event buffer"
             );
-            for mut row in rows {
+            for (tab, mut row) in rows {
                 if row["event"] == "picked" {
                     let fields = row.as_object_mut().unwrap();
                     fields.remove("event");
                     fields.remove("code");
                     out.push(event("DebugController", "inspectRequested", row));
                 } else if let Some(code) = row["code"].as_str() {
+                    if let Some(declaration) = listener.declare_page(&tab) {
+                        source.push(&declaration, false)?;
+                    }
                     source.push(code, row["event"] == "actionUpdated")?;
                     changed = true;
                 }
@@ -155,36 +158,19 @@ impl Capture {
                         listener.signal(tab.opener.as_deref().unwrap(), "popup", Some(&tab.id))
                     }
                     "dialog" | "download" => listener.signal(&item.tab, &item.event, None),
-                    "framenavigated"
-                        if listener.last.is_none()
-                            && item.data.get("parentId").is_none()
-                            && listener.feed.picker.is_none() =>
-                    {
-                        // URLs with user information, query parameters or
-                        // fragments must not be copied into generated code.
-                        let Ok(url) = url::Url::parse(&tab.url) else {
+                    "framenavigated" if item.data["parentId"].is_null() => {
+                        let Some(url) = item.data["url"].as_str() else {
                             continue;
                         };
-                        if !matches!(url.scheme(), "http" | "https")
-                            || !url.username().is_empty()
-                            || url.password().is_some()
-                            || url.query().is_some()
-                            || url.fragment().is_some()
-                        {
-                            continue;
+                        for line in listener.navigation(&item.tab, url) {
+                            // The initial blank fixture is just a placeholder
+                            // until the first real address has been observed.
+                            let replace = source.actions.len() == 1
+                                && source.actions[0] == "  await page.goto('about:blank');"
+                                && line.starts_with("await page.goto(");
+                            source.push(&line, replace)?;
+                            changed = true;
                         }
-                        let alias = listener.page(&item.tab);
-                        let code = format!(
-                            "await {alias}.goto({});",
-                            Language::JavaScript.quote(url.as_str())
-                        );
-                        source.push(
-                            &code,
-                            source.actions.last().is_some_and(|last| {
-                                last.starts_with(&format!("  await {alias}.goto("))
-                            }),
-                        )?;
-                        changed = true;
                         continue;
                     }
                     _ => continue,

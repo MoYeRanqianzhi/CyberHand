@@ -687,7 +687,13 @@ impl State {
                     "Page.navigatedWithinDocument" => {
                         if p["frameId"] == t.native {
                             t.load.history_position = self.sequence;
-                            t.info.url = field(p, "url")
+                            t.info.url = field(p, "url");
+                            if t.info.kind == "page"
+                                && let Some(recorder) =
+                                    self.scripts.iter_mut().find_map(|s| s.recorder(&t.info.id))
+                            {
+                                recorder.navigate(&t.info.url)
+                            }
                         } else if let Some(id) = p["frameId"].as_str()
                             && let Some(load) = t.child_loads.get_mut(id)
                         {

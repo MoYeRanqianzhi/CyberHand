@@ -379,10 +379,16 @@ impl PlaywrightBrowser {
         let mut page_op = false;
         let method = match action {
             "goto" => {
+                self.rpc.state(|s| {
+                    if s.main(page).ok() == Some(frame) {
+                        s.recorder.direct(page);
+                    }
+                });
                 args = fields(p, "url waitUntil referer");
                 "goto"
             }
             "go-back" | "go-forward" | "reload" => {
+                self.rpc.state(|s| s.recorder.direct(page));
                 page_op = true;
                 match action {
                     "go-back" => "goBack",

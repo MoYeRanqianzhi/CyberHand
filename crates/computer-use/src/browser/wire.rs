@@ -452,10 +452,13 @@ async fn pump(
                     let msg = &command.0;
                     if matches!(msg["method"].as_str(),Some("Page.navigate"|"Page.reload"|"Page.navigateToHistoryEntry"))
                         && let Some(sid) = msg["sessionId"].as_str()
-                        && let Some(mut source) = super::coverage::Source::checkpoint(&mut state.lock().unwrap(), sid)
                     {
-                        commands.push((message(sid,source.method,source.params.take()),None,None));
-                        sources.insert(sequence,source);
+                        let mut shared = state.lock().unwrap();
+                        shared.recording_navigation(sid, &msg["params"]["frameId"]);
+                        if let Some(mut source) = super::coverage::Source::checkpoint(&mut shared, sid) {
+                            commands.push((message(sid,source.method,source.params.take()),None,None));
+                            sources.insert(sequence,source);
+                        }
                     }
                     commands.push(command);
                 },

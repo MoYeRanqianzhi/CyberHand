@@ -287,18 +287,22 @@ impl State {
             "Page.frameDetached" if p["reason"] != "swap" => ("framedetached", p.clone()),
             "Page.frameNavigated" => ("framenavigated", p["frame"].clone()),
             "Page.navigatedWithinDocument" => {
-                // The inspector sends only the new URL. A history
-                // entry preserves the name of an existing child frame.
-                let name = self
+                // Same-document updates also occur in child frames.
+                // Preserve their ancestry so navigation observers never
+                // treat an iframe's history as a change to the page URL.
+                let mut data =
+                    json!({"id":p["frameId"],"url":p["url"],"name":"","sameDocument":true});
+                if let Some(frame) = self
                     .frames_for(&target.session)
                     .into_iter()
                     .find(|frame| p["frameId"] == frame.id)
-                    .map(|f| f.name)
-                    .unwrap_or_default();
-                (
-                    "framenavigated",
-                    json!({"id":p["frameId"],"url":p["url"],"name":name,"sameDocument":true}),
-                )
+                {
+                    data["name"] = json!(frame.name);
+                    if let Some(parent) = frame.parent_id {
+                        data["parentId"] = json!(parent);
+                    }
+                }
+                ("framenavigated", data)
             }
             "Inspector.targetCrashed" => ("crash", Value::Null),
             "Page.domContentEventFired" if session == target.session => {

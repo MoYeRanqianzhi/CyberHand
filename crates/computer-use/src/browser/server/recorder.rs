@@ -14,7 +14,7 @@ use super::channel::{Channel, Object, reference};
 use crate::browser::{
     Engine, aria,
     init::Registration,
-    record::{Feed, Input, Observation, Recording, chord, modifier_names},
+    record::{Entry, Feed, Input, Navigation, Observation, Recording, chord, modifier_names},
 };
 use anyhow::{Context, Result, ensure};
 pub(in crate::browser) use local::Inspector;
@@ -52,6 +52,8 @@ struct Listener {
 struct PageAlias {
     name: String,
     declared: bool,
+    navigation: Navigation,
+    address: Option<String>,
 }
 
 struct Action {
@@ -362,41 +364,68 @@ impl Listener {
                         format!("page{n}")
                     },
                     declared: false,
+                    navigation: Navigation::default(),
+                    address: None,
                 }
             })
             .name
             .clone()
     }
 
-    // Standalone programs create the first page. Every independent
-    // tab after it must share the original context. A popup already
-    // declared by its opener must never get a second newPage or goto.
-    fn prepare_page(&mut self, tab: &str, url: Option<&str>) {
-        if self.pages.get(tab).is_some_and(|page| page.declared) {
-            return;
-        }
+    // Standalone programs create the first page. An independent tab
+    // shares its context, while a popup already has its own binding.
+    fn declare_page(&mut self, tab: &str) -> Option<String> {
         let name = self.page(tab);
-        self.pages.get_mut(tab).unwrap().declared = true;
-        let mut lines = Vec::new();
-        if name != "page" {
-            lines.push(match self.language {
-                Language::JavaScript => format!("const {name} = await page.context().newPage();"),
-                Language::Python(wait) => format!(
-                    "{name} = {}page.context.new_page()",
-                    if wait { "await " } else { "" }
-                ),
-                Language::Java => format!("Page {name} = page.context().newPage();"),
-                Language::CSharp => format!("var {name} = await page.Context.NewPageAsync();"),
-            });
+        let page = self.pages.get_mut(tab).unwrap();
+        if std::mem::replace(&mut page.declared, true) || name == "page" {
+            return None;
         }
-        if let Some(url) = url {
-            lines.push(
-                self.language
-                    .statement(&name, "goto", &self.language.quote(url)),
-            );
+        Some(match self.language {
+            Language::JavaScript => format!("const {name} = await page.context().newPage();"),
+            Language::Python(wait) => format!(
+                "{name} = {}page.context.new_page()",
+                if wait { "await " } else { "" }
+            ),
+            Language::Java => format!("Page {name} = page.context().newPage();"),
+            Language::CSharp => format!("var {name} = await page.Context.NewPageAsync();"),
+        })
+    }
+
+    // The first interaction can precede the initial navigation event,
+    // or take place on an existing tab. Use only that observation's
+    // public URL. All later navigations carry their own address.
+    fn page_lines(&mut self, tab: &str, address: Option<&str>) -> Vec<String> {
+        let mut lines = self.declare_page(tab).into_iter().collect::<Vec<_>>();
+        let page = self.pages.get_mut(tab).unwrap();
+        if let Some(url) = address
+            && page.address.as_deref() != Some(url)
+        {
+            page.address = Some(url.to_owned());
+            if !page.navigation.follows_input() {
+                lines.push(
+                    self.language
+                        .statement(&page.name, "goto", &self.language.quote(url)),
+                );
+            }
         }
         if !lines.is_empty() {
             self.last = None;
+        }
+        lines
+    }
+
+    fn navigation(&mut self, tab: &str, url: &str) -> Vec<String> {
+        if self.registration.is_some()
+            && self.feed.picker.is_none()
+            && let Some(address) = crate::browser::record::public_address(url)
+        {
+            return self.page_lines(tab, Some(&address));
+        }
+        Vec::new()
+    }
+
+    fn show_lines(&self, lines: Vec<String>) {
+        if !lines.is_empty() {
             self.panel.as_ref().unwrap().view.send_modify(|view| {
                 for code in lines {
                     view.record(&json!({"event":"actionAdded","code":code}));
@@ -406,13 +435,8 @@ impl Listener {
     }
 
     fn panel_navigation(&mut self, tab: &str, url: &str) {
-        if self.panel.is_some()
-            && self.registration.is_some()
-            && self.feed.picker.is_none()
-            && let Some(address) = crate::browser::record::public_address(url)
-        {
-            self.prepare_page(tab, Some(&address));
-        }
+        let lines = self.navigation(tab, url);
+        self.show_lines(lines);
     }
 
     fn page_closed(&mut self, tab: &str) {
@@ -461,8 +485,12 @@ impl Listener {
             return Some(json!({"event":"unavailable"}));
         }
         let wire = selector(&input, &frames, &self.feed.attribute)?;
-        if self.panel.is_some() && self.feed.picker != Some("pick") {
-            self.prepare_page(&tab, url.as_deref());
+        if self.panel.is_some()
+            && self.feed.picker != Some("pick")
+            && !self.pages.get(&tab).is_some_and(|page| page.declared)
+        {
+            let lines = self.page_lines(&tab, url.as_deref());
+            self.show_lines(lines);
         }
         let page = self.page(&tab);
         let lang = self.language;
@@ -569,6 +597,7 @@ impl Listener {
             }
             _ => return None,
         };
+        self.pages.get_mut(&tab).unwrap().navigation.input();
         data["name"] = json!(kind);
         let mut current = Action {
             tab,
@@ -661,7 +690,9 @@ impl Listener {
             if let Some(new_page) = popup
                 && !self.overflow
             {
-                self.pages.get_mut(new_page).unwrap().declared = true;
+                let child = self.pages.get_mut(new_page).unwrap();
+                child.declared = true;
+                child.navigation.input();
             }
         }
         json!({"event":"signalAdded","data":data,"code":code})
@@ -882,7 +913,17 @@ impl Listener {
                 .send_modify(|v| v.error = "Input recording exceeded the event buffer.".into());
         }
         self.overflow |= batch.overflow;
-        for observation in batch.items {
+        for entry in batch.items {
+            let observation = match entry {
+                Entry::Action(observation) => observation,
+                Entry::Direct(tab) => {
+                    if let Some(page) = self.pages.get_mut(&tab) {
+                        page.navigation.direct();
+                        page.address = None;
+                    }
+                    continue;
+                }
+            };
             let tab = observation.tab.clone();
             if let Some(event) = self.action(observation) {
                 if let Some(panel) = &self.panel {
@@ -1014,7 +1055,12 @@ impl Channel {
     }
 
     pub(super) fn recorder_navigation(&mut self, name: &str, tab: &str, url: &str) {
-        if let Some(listener) = self.recorder.active.get_mut(name) {
+        if let Some(listener) = self.recorder.active.get_mut(name)
+            && listener.panel.is_some()
+        {
+            // An input or explicit navigation marker can arrive in the
+            // same dispatch batch as the document commit.
+            listener.drain(|_, _| {});
             listener.panel_navigation(tab, url);
         }
     }

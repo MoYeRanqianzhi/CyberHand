@@ -7,7 +7,10 @@ use super::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -55,9 +58,17 @@ pub(super) fn public_address(url: &str) -> Option<String> {
     (parsed.username().is_empty() && parsed.password().is_none()).then(|| parsed.into())
 }
 
+// A direct navigation is a boundary between inputs even if the
+// recorder thread has not consumed the previous input yet. Queue it
+// with those inputs, without retaining a potentially private address.
+pub(super) enum Entry {
+    Action(Observation),
+    Direct(String),
+}
+
 #[derive(Default)]
 pub(super) struct Batch {
-    pub items: Vec<Observation>,
+    pub items: Vec<Entry>,
     pub overflow: bool,
     bytes: usize,
 }
@@ -76,7 +87,7 @@ impl Feed {
     pub fn drain(&self) -> Batch {
         std::mem::take(&mut *self.batch.lock().unwrap())
     }
-    fn push(&self, row: Option<Observation>, size: usize) {
+    fn push(&self, row: Option<Entry>, size: usize) {
         let mut batch = self.batch.lock().unwrap();
         if let Some(row) = row
             && !batch.overflow
@@ -164,10 +175,31 @@ impl Step {
     }
 }
 
+// A click can cause multiple commits, including client-side redirects.
+// A later address-bar navigation on the same page must not be suppressed
+// forever. An explicit controller command ends the association immediately.
+#[derive(Default)]
+pub(super) struct Navigation {
+    input: Option<Instant>,
+}
+impl Navigation {
+    pub fn input(&mut self) {
+        self.input = Some(Instant::now());
+    }
+    pub fn direct(&mut self) {
+        self.input = None;
+    }
+    pub fn follows_input(&self) -> bool {
+        self.input
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    }
+}
+
 pub(super) struct Recording {
     pub key: String,
     pub run: Option<Uuid>,
     pub feed: Option<Arc<Feed>>,
+    pub navigation: Navigation,
     steps: Vec<Step>,
     bytes: usize,
     truncated: bool,
@@ -179,6 +211,7 @@ impl Recording {
             key: format!("__ch_record_{}", Uuid::new_v4().simple()),
             run,
             feed: None,
+            navigation: Navigation::default(),
             steps: vec![],
             bytes: 0,
             truncated: false,
@@ -244,6 +277,9 @@ impl Recording {
             self.truncated = true;
             return;
         }
+        if !matches!(step.action, "goto" | "address") {
+            self.navigation.input();
+        }
         self.bytes += step.bytes();
         self.steps.push(step)
     }
@@ -255,14 +291,7 @@ impl Recording {
         if !matches!(address.scheme(), "https" | "http") {
             return;
         }
-        if self.steps.last().is_some_and(|s| {
-            matches!(
-                s.action,
-                "click" | "dblclick" | "press" | "check" | "uncheck"
-            )
-        }) {
-            // The preceding user action already triggered this navigation.
-            // Replaying it separately can submit a form a second time.
+        if self.navigation.follows_input() {
             return;
         }
         let sensitive = !address.username().is_empty()
@@ -508,6 +537,39 @@ fn frame_locator(frames: &[Frame], id: &str) -> Option<String> {
 }
 
 impl State {
+    // This runs on the wire just before sending the command so an
+    // earlier trusted click cannot consume the explicit request.
+    pub fn recording_navigation(&mut self, session: &str, frame: &Value) {
+        if self.scripts.is_empty() {
+            return;
+        }
+        let Some(page) = self.targets.iter().find(|t| {
+            t.session == session && t.info.kind == "page" && (frame.is_null() || frame == &t.native)
+        }) else {
+            return;
+        };
+        for recorder in self
+            .scripts
+            .iter_mut()
+            .filter(|s| {
+                s.context == page.info.context
+                    && s.tab.as_ref().is_none_or(|id| *id == page.info.id)
+            })
+            .filter_map(|s| s.recording.as_mut())
+        {
+            if let Some(feed) = &recorder.feed {
+                if feed.picker.is_none() {
+                    feed.push(
+                        Some(Entry::Direct(page.info.id.clone())),
+                        page.info.id.len(),
+                    );
+                }
+            } else {
+                recorder.navigation.direct();
+            }
+        }
+    }
+
     pub fn record_action(&mut self, session: &str, p: &Value) {
         let Some(target) = self.find(session) else {
             return;
@@ -555,7 +617,7 @@ impl State {
                         .as_ref()
                         .and_then(|r| r.url.as_ref())
                         .map_or(0, String::len);
-                feed.push(row, size);
+                feed.push(row.map(Entry::Action), size);
             } else if p["overflow"] == true {
                 recorder.truncated = true
             } else if let Some(payload) = p["payload"].as_str() {
