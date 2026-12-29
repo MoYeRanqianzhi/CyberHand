@@ -20,7 +20,11 @@ use futures_util::{
 };
 use serde_json::{Value, json};
 pub use signals::{DriverSignals, LaunchSignals};
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, watch},
     time::timeout,
@@ -30,6 +34,7 @@ pub(super) struct LaunchReply {
     pub id: Value,
     pub parent: String,
     pub persistent: bool,
+    pub deferred: HashSet<String>,
     pub options: Value,
     pub files: files::Files,
 }
@@ -176,6 +181,52 @@ async fn chromium_attachment(endpoint: &str, mut cdp: CdpOptions) -> Result<Brow
     }
 }
 
+// Only pages already present at attachment participate in the initial
+// wait. A busy renderer may finish later without delaying usable tabs.
+async fn initial_pages(browser: &Browser, p: &Value) -> Result<HashSet<String>> {
+    let limit = p
+        .get("maxPageAttachTime")
+        .map(|n| {
+            n.as_f64()
+                .filter(|t| (0.0..=300_000.).contains(t))
+                .context("invalid maxPageAttachTime")
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let pages: HashSet<_> = browser.tabs().into_iter().map(|tab| tab.id).collect();
+    let wait = async {
+        if p["isWebView"] == true {
+            futures_util::stream::iter(pages.clone())
+                .for_each_concurrent(8, |id| async move {
+                    // A renderer may close independently of its siblings.
+                    let _ = browser.restore_web_view(&id).await;
+                })
+                .await;
+        }
+        browser
+            .wire
+            .wait(|s| {
+                (!s.targets
+                    .iter()
+                    .any(|t| pages.contains(&t.info.id) && t.initializing != 0))
+                .then_some(())
+            })
+            .await
+    };
+    if limit == 0. {
+        wait.await?;
+    } else if let Ok(result) = timeout(Duration::from_secs_f64(limit / 1000.), wait).await {
+        result?;
+    }
+    Ok(browser.wire.state(|s| {
+        s.targets
+            .iter()
+            .filter(|t| t.initializing != 0 && pages.contains(&t.info.id))
+            .map(|t| t.info.id.clone())
+            .collect()
+    }))
+}
+
 async fn launch(
     engine: Option<Engine>,
     message: Value,
@@ -211,6 +262,7 @@ async fn launch(
     if persistent || attached {
         operations::copy(p, &mut options, "selectorEngines testIdAttributeName");
     }
+    let mut deferred = HashSet::new();
     let start = async {
         let browser = if let Some(engine) = engine {
             if attached {
@@ -226,7 +278,17 @@ async fn launch(
                 match engine {
                     Engine::Firefox => bail!("Firefox requires a Juggler transport"),
                     Engine::WebKit => Box::pin(Browser::connect_webkit(endpoint, cdp)).await?,
-                    _ => Box::pin(chromium_attachment(endpoint, cdp)).await?,
+                    _ => {
+                        // The overall deadline includes discovery, the extension
+                        // prompt when present, and the initial renderer wait.
+                        timeout(cdp.timeout, async {
+                            let browser = Box::pin(chromium_attachment(endpoint, cdp)).await?;
+                            deferred = initial_pages(&browser, p).await?;
+                            Ok::<_, anyhow::Error>(browser)
+                        })
+                        .await
+                        .context("browser connection timed out")??
+                    }
                 }
             } else {
                 ensure!(
@@ -326,6 +388,7 @@ async fn launch(
             id: message["id"].clone(),
             parent: text(&message, "guid")?.into(),
             persistent,
+            deferred,
             options,
             files,
         },

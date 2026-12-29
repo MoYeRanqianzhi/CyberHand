@@ -631,6 +631,8 @@ async fn inspect(endpoint: &str) -> anyhow::Result<String> {
 
 本地 SDK 的 `chromium.connectOverCDP()` 也接受裸通道名、`remote-debugging://chrome?userDataDir=...` 和 `extension://chrome/Profile%201`。扩展默认选 Playwright，传 `headers: {"x-cyberhand-extension":"cyberhand"}` 可选 CyberHand。两者均在浏览器中确认共享范围。扩展地址可以用 `executablePath` 明确指定程序，目录和程序都要求绝对路径。只把可信的本机输入传给驱动。
 
+Chromium 接入时可用 `maxPageAttachTime` 限制等待已有标签初始化的毫秒数。超时后先返回已就绪的页面，其余标签通过上下文的 `page` 事件到达。`isWebView: true` 会在主脚本环境缺失时请求 WebView 重新发送，Android 的 `connectToWebView` 自动执行此检查。
+
 本地 SDK 的 `browser.bind(title, options)` 返回 `{endpoint}`，可交给另一客户端的 `browserType.connect(endpoint)`。默认使用本机管道，指定 `host` 或 `port` 时使用回环 WebSocket。只共享发布时已有的普通上下文，复用中的测试上下文和之后创建的上下文保持私有。借用端不能再次发布。`browser.unbind()` 会断开借用端，保留原页面。`workspaceDir` 和 `metadata` 仅作描述，驱动不会自动登记名称。
 
 本地 SDK 可用 `setInputFiles` 上传文件或目录，用 `download.path()` 和 `download.saveAs()` 读取及保存下载。录像选项 `recordVideo.dir` 指定输出目录，`video.path()` 在页面关闭前也能返回预定文件名。要在页面关闭后读取完整录像，可以先调用 `video.saveAs()`，再关闭页面并等待保存完成。通过网络连接时用 `saveAs()` 把文件传到客户端。

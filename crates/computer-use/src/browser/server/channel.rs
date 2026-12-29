@@ -54,6 +54,7 @@ pub(super) struct Channel {
     pub run: Uuid,
     pub objects: HashMap<String, Object>,
     pub(super) private: HashSet<String>,
+    deferred: HashSet<String>,
     pub(super) reusable: Option<super::reuse::Reusable>,
     subscriptions: HashSet<(String, String)>,
     pub(super) requests: api::Store,
@@ -149,6 +150,7 @@ impl Channel {
             run: Uuid::new_v4(),
             objects: HashMap::new(),
             private: HashSet::new(),
+            deferred: Default::default(),
             reusable: None,
             subscriptions: HashSet::new(),
             requests: api::Store::default(),
@@ -176,6 +178,7 @@ impl Channel {
             // The driver has already initialized Playwright and the three
             // BrowserTypes. Publish only this launch under its issuing type.
             peer.recordings.files = Some(owner.files);
+            peer.deferred = owner.deferred;
             if peer.browser.electron.is_some() {
                 let result = peer.publish_electron(&owner.parent, owner.options)?;
                 peer.reply(owner.id, Ok(result));
@@ -325,6 +328,9 @@ impl Channel {
             .as_ref()
             .map_or(0, |(node, _)| node.state(|s| s.sequence));
         loop {
+            if !self.deferred.is_empty() {
+                self.publish_attached()?;
+            }
             self.events().await?;
             self.bindings().await?;
             self.routes().await?;
@@ -364,7 +370,7 @@ impl Channel {
                     if result.is_err(){return Ok(())}
                     self.revoke(&visible.borrow_and_update());
                 },
-                _=wire.wait(|s|(s.journal.advanced(cursor) || s.calls.waiting(self.run) || s.sessions.ready(self.run) ||
+                _=wire.wait(|s|(s.journal.advanced(cursor) || Self::attachment_changed(&self.deferred, s) || s.calls.waiting(self.run) || s.sessions.ready(self.run) ||
                     s.targets.iter().any(|t|t.routes.waiting(self.run)||t.frame_waiting(self.run))).then_some(()))=>{if !self.browser.connected(){return Ok(())}},
                 _=self.handlers.ready.notified()=>self.locator_events(),
                 _=self.recorder.ready.notified()=>self.record_actions(),
@@ -649,6 +655,41 @@ impl Channel {
         )
     }
 
+    // Initialization replies update the wire without generating page
+    // events. Wake on a completed or detached initial target, then retire
+    // the ID before publishing it, so the idle connection stays asleep.
+    fn attachment_changed(deferred: &HashSet<String>, s: &crate::browser::events::State) -> bool {
+        !deferred.is_empty()
+            && s.targets
+                .iter()
+                .filter(|t| t.initializing != 0 && deferred.contains(&t.info.id))
+                .count()
+                != deferred.len()
+    }
+
+    fn publish_attached(&mut self) -> Result<()> {
+        let ready = self.browser.wire.state(|s| {
+            let mut ready = Vec::new();
+            self.deferred.retain(|id| {
+                let Some(t) = s.targets.iter().find(|t| t.info.id == *id) else {
+                    return false;
+                };
+                if t.initializing != 0 {
+                    return true;
+                }
+                ready.push(t.info.clone());
+                false
+            });
+            ready
+        });
+        for tab in ready {
+            if self.browser.context_name(&tab.id).is_some() {
+                self.publish_page(&tab)?;
+            }
+        }
+        Ok(())
+    }
+
     fn publish_existing(&mut self, browser: &str, options: &Value) -> Result<()> {
         for name in self.browser.contexts.keys().cloned().collect::<Vec<_>>() {
             self.publish_context(
@@ -662,7 +703,9 @@ impl Channel {
             );
         }
         for tab in self.browser.tabs() {
-            self.publish_page(&tab)?;
+            if !self.deferred.contains(&tab.id) {
+                self.publish_page(&tab)?;
+            }
         }
         for name in self.browser.contexts.keys().cloned().collect::<Vec<_>>() {
             for worker in self.browser.service_workers(Some(&name))? {

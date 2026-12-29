@@ -440,7 +440,9 @@ impl AndroidDevice {
                 self.web_views().await?.contains(view),
                 "Android WebView changed during connection"
             );
-            self.connect_browser(socket).await
+            let browser = self.connect_browser(socket).await?;
+            browser.restore_web_view(&browser.selected).await?;
+            Ok(browser)
         })
         .await
     }

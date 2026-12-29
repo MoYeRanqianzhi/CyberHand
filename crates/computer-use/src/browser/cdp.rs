@@ -196,6 +196,42 @@ impl Browser {
         }
     }
 
+    // Some WebViews acknowledge Runtime.enable without replaying the
+    // existing main world. Request a fresh replay only for that exact
+    // attachment. A newer tab with the same native ID cannot inherit it.
+    pub(super) async fn restore_web_view(&self, id: &str) -> Result<()> {
+        let page = self.page(Some(id))?;
+        let session = &page.session;
+        let ready = |s: &super::events::State| {
+            s.find(session)
+                .is_none_or(|t| t.worlds.contains_key(&t.native))
+                .then_some(())
+        };
+        // A response on the renderer session also lets the initial
+        // Runtime.enable finish before deciding a replay is necessary.
+        if self.wire.state(|s| ready(s)).is_some() {
+            return Ok(());
+        }
+        self.wire.call(session, "Runtime.enable", json!({})).await?;
+        for _ in 0..10 {
+            if self.wire.state(|s| ready(s)).is_some() {
+                break;
+            }
+            // Submit both messages together. The attachment deadline may
+            // cancel the wait at any point without leaving Runtime off.
+            self.wire.release_all(vec![
+                (session.clone(), "Runtime.disable", json!({})),
+                (session.clone(), "Runtime.enable", json!({})),
+            ]);
+            if let Ok(result) =
+                tokio::time::timeout(Duration::from_millis(250), self.wire.wait(ready)).await
+            {
+                return result;
+            }
+        }
+        Ok(())
+    }
+
     // The same local-file grant and default-profile policy apply after
     // discovery or when the embedding application opens the transport.
     async fn configure_attachment(mut self, options: CdpOptions) -> Result<Self> {
