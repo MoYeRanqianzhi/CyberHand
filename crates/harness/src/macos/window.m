@@ -17,6 +17,7 @@ typedef struct { float x, y, width, height, radius; } CHLens;
 @property(nonatomic,strong) id local;
 @property(nonatomic,strong) id global;
 @property(nonatomic) BOOL passive;
+@property(nonatomic) BOOL frosted;
 @end
 
 @implementation CHSurface
@@ -229,7 +230,16 @@ void *ch_material_ink(void *ptr, bool editor, bool sheet) {
     }
 }
 
-static NSView *material(NSRect frame, CGFloat corner, bool editor, bool sheet) {
+// Blur the live material before the Metal plane, never the title,
+// photos or text. The view's shape and first responder stay intact
+// when a resident window changes its finish.
+static void applyOptics(NSView *glass, bool editor, bool sheet, bool frosted) {
+    glass.alphaValue = frosted ? 1.0 : (editor ? 0.79 : (sheet ? 1.0 : 0.91));
+    CGFloat radius = frosted ? (editor ? 8.0 : 14.0) : (editor ? 2.3 : 4.5);
+    glass.layer.filters = optics(radius, !sheet);
+}
+
+static NSView *material(NSRect frame, CGFloat corner, bool editor, bool sheet, bool frosted) {
     NSView *glass = clearGlass(frame, corner);
     if (glass) {
         // Clear glass transmits the desktop colors, but on an active
@@ -246,8 +256,7 @@ static NSView *material(NSRect frame, CGFloat corner, bool editor, bool sheet) {
         // Only attenuate the material. Changing window.alphaValue would
         // also wash out text and icons. Allow a little direct light in the
         // editor, keeping dense menus closer to the defocused glass.
-        glass.alphaValue = editor ? 0.79 : (sheet ? 1.0 : 0.91);
-        glass.layer.filters = optics(editor ? 2.3 : 4.5, !sheet);
+        applyOptics(glass, editor, sheet, frosted);
         return clip;
     }
     // Sonoma and Sequoia still have behind-window vibrancy. Use a real
@@ -263,7 +272,7 @@ static NSView *material(NSRect frame, CGFloat corner, bool editor, bool sheet) {
 }
 
 bool ch_material_region(void *ptr, const CHBand *bands, size_t count,
-                         const CHLens *lenses, size_t n, bool editor, bool sheet) {
+                         const CHLens *lenses, size_t n, bool editor, bool sheet, bool frosted) {
     @autoreleasepool {
         CHSurface *host = surface((__bridge NSView *)ptr);
         if (!host || n>4) return false;
@@ -278,7 +287,7 @@ bool ch_material_region(void *ptr, const CHBand *bands, size_t count,
             CHLens rect = lenses[i];
             NSRect frame = NSMakeRect(rect.x,rect.y,rect.width,rect.height);
             if (i>=host.materials.count) {
-                NSView *lens = material(frame,rect.radius,editor,sheet);
+                NSView *lens = material(frame,rect.radius,editor,sheet,frosted);
                 [host addSubview:lens positioned:NSWindowBelow relativeTo:host.plane];
                 [host.materials addObject:lens];
             } else {
@@ -287,9 +296,13 @@ bool ch_material_region(void *ptr, const CHBand *bands, size_t count,
                 lens.layer.cornerRadius = rect.radius;
                 if (![lens isKindOfClass:NSVisualEffectView.class]) {
                     [(id<CHGlassView>)lens.subviews.firstObject setCornerRadius:rect.radius];
+                    if (host.frosted != frosted) {
+                        applyOptics(lens.subviews.firstObject, editor, sheet, frosted);
+                    }
                 }
             }
         }
+        host.frosted = frosted;
         [host refresh];
         return true;
     }

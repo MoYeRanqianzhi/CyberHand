@@ -20,6 +20,11 @@ pub(crate) struct Sheet {
 }
 
 impl Sheet {
+    pub fn style(&mut self, appearance: super::Appearance, lights: Option<super::traffic::Lights>) {
+        self.frame.appearance = appearance;
+        self.frame.lights = lights;
+    }
+
     pub async fn new(
         window: Arc<Window>,
         cached: Option<&Graphics>,

@@ -18,6 +18,7 @@ unsafe extern "C" {
         n: usize,
         editor: bool,
         sheet: bool,
+        frosted: bool,
     ) -> bool;
     fn ch_dark_material() -> bool;
     fn ch_visible_area(display: u32, insets: *mut i32) -> bool;
@@ -76,6 +77,7 @@ pub fn shape(
     lenses: &[[f32; 5]],
     editor: bool,
     sheet: bool,
+    frosted: bool,
 ) -> Result<()> {
     // SAFETY: AppKit copies the bands and consumes the geometry before return.
     ensure!(
@@ -88,6 +90,7 @@ pub fn shape(
                 lenses.len(),
                 editor,
                 sheet,
+                frosted,
             )
         },
         "cannot align the glass material with its input region"

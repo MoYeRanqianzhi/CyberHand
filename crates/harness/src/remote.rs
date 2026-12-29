@@ -154,6 +154,24 @@ pub enum Operation {
         #[arg(long)]
         temporary: bool,
     },
+    /// Use glass traffic lights for the available window actions.
+    TrafficLights {
+        value: Switch,
+        #[arg(long)]
+        temporary: bool,
+    },
+    /// Use a single theme-based text color instead of local contrast.
+    UniformText {
+        value: Switch,
+        #[arg(long)]
+        temporary: bool,
+    },
+    /// Reduce background detail with a translucent frosted backing.
+    FrostedGlass {
+        value: Switch,
+        #[arg(long)]
+        temporary: bool,
+    },
     /// Draw and manage this Harness's overlays. Defaults to the pinned session.
     #[command(
         after_help = "Use the same drawing words as cyberhand use annotate. Pass batch - for JSON on stdin.
@@ -962,6 +980,9 @@ impl App {
         status["timeline"] = json!(self.preview.as_ref().and_then(|v| v.panel.timeline_scope()));
         status["replaying"] = json!(self.replaying());
         status["attachments"] = json!(input.files.len());
+        status["traffic_lights"] = json!(c.app.traffic_lights);
+        status["uniform_text"] = json!(c.app.uniform_text);
+        status["frosted_glass"] = json!(c.app.frosted_glass);
         status["smooth_pointer"] = json!(c.app.smooth_pointer);
         status["keep_open_after_send"] = json!(c.app.keep_open_after_send);
         status["auto_record_next_turn"] = json!(c.app.auto_record_next_turn);
@@ -1343,6 +1364,16 @@ impl App {
                 return self
                     .control_setting(Setting::GlassAnnotations(value == Switch::On), temporary);
             }
+            TrafficLights { value, temporary } => {
+                return self
+                    .control_setting(Setting::TrafficLights(value == Switch::On), temporary);
+            }
+            UniformText { value, temporary } => {
+                return self.control_setting(Setting::UniformText(value == Switch::On), temporary);
+            }
+            FrostedGlass { value, temporary } => {
+                return self.control_setting(Setting::FrostedGlass(value == Switch::On), temporary);
+            }
             SmoothPointer { value, temporary } => {
                 return self
                     .control_setting(Setting::SmoothPointer(value == Switch::On), temporary);
@@ -1522,6 +1553,27 @@ mod tests {
     fn typed_control_commands_do_not_launch_a_second_editor() {
         let cases = [
             (vec!["status"], Operation::Status),
+            (
+                vec!["uniform-text", "on", "--temporary"],
+                Operation::UniformText {
+                    value: Switch::On,
+                    temporary: true,
+                },
+            ),
+            (
+                vec!["traffic-lights", "off"],
+                Operation::TrafficLights {
+                    value: Switch::Off,
+                    temporary: false,
+                },
+            ),
+            (
+                vec!["frosted-glass", "on"],
+                Operation::FrostedGlass {
+                    value: Switch::On,
+                    temporary: false,
+                },
+            ),
             (
                 vec!["glass-annotations", "off", "--temporary"],
                 Operation::GlassAnnotations {

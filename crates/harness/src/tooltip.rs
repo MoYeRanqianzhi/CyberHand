@@ -107,7 +107,7 @@ impl Preview {
             events,
             parent,
             canvas,
-            scale,
+            frame,
             contents,
             Some(center),
             info.picture.as_ref(),
@@ -137,6 +137,11 @@ impl Popup {
         Ok(())
     }
 
+    pub fn appearance(&mut self, appearance: crate::render::Appearance) {
+        self.frame.appearance = appearance;
+        self.window.request_redraw();
+    }
+
     pub fn redraw(&mut self) -> Result<()> {
         self.canvas.draw(&self.frame)
     }
@@ -148,14 +153,16 @@ impl Popup {
         events: &ActiveEventLoop,
         parent: &Arc<Window>,
         canvas: &Canvas,
-        scale: f32,
+        parent_frame: &Frame,
         contents: Contents,
         center: Option<f32>,
         photo: Option<&image::RgbaImage>,
     ) -> Result<Self> {
         let size = PhysicalSize::new(contents.width, contents.height);
+        let scale = parent_frame.scale;
         let mut frame = Frame {
             scale,
+            appearance: parent_frame.appearance,
             info: contents.info,
             ..Default::default()
         };

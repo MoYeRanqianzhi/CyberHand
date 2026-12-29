@@ -1039,7 +1039,7 @@ impl Preview {
             events,
             &self.window,
             &self.canvas,
-            self.frame.scale,
+            &self.frame,
             contents,
             None,
             None,
@@ -1271,8 +1271,15 @@ mod tests {
     #[test]
     fn wayland_settings_only_offer_available_actions() {
         let panel = Controls::default().settings(true);
-        assert_eq!(panel.rows.len(), 7);
-        assert_eq!(panel.rows[6].command, Some(Command::Providers));
+        assert_eq!(panel.rows.len(), 10);
+        assert_eq!(panel.rows[9].command, Some(Command::Providers));
+        for (row, setting) in panel.rows[6..9].iter().zip([
+            Setting::TrafficLights(!cfg!(target_os = "macos")),
+            Setting::UniformText(true),
+            Setting::FrostedGlass(true),
+        ]) {
+            assert_eq!(row.command, Some(Command::Apply(setting, true)));
+        }
         assert_eq!(panel.accept(), Some(Command::Microphones));
         assert_eq!(panel.rows[1].command, Some(Command::UserVoice));
         assert_eq!(

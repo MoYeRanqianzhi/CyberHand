@@ -26,6 +26,7 @@ mod contrast;
 mod offscreen;
 mod region;
 pub(super) mod sheet;
+pub(crate) mod traffic;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -517,9 +518,9 @@ impl Canvas {
             } => {
                 #[cfg(windows)]
                 if let Some(layers) = composition
-                    && !state.popup()
+                    && state.info != Frame::SNIP
                 {
-                    layers.refract(!state.stale)?;
+                    layers.finish(state)?;
                 }
                 (surface, config)
             }
@@ -588,6 +589,17 @@ pub enum DesktopBlend {
     AppKitInk = 4,
 }
 
+/// A snapshot shared by the editor, its popups and independent windows.
+/// Keep this out of Graphics. A parked device can outlive a reload, and
+/// a style change needs no new surface, pipeline or desktop capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Appearance {
+    pub traffic_lights: bool,
+    pub uniform_text: bool,
+    pub frosted_glass: bool,
+    pub dark: bool,
+}
+
 /// Text endpoints are physical pixels from the shaper. Attachments and
 /// their vertical offset share logical geometry with pointer hit testing.
 #[derive(Default)]
@@ -622,6 +634,8 @@ pub struct Frame {
     // own navigation and never participates in the unread count.
     pub pages: Pages,
     pub history: Option<HistoryBar>,
+    pub appearance: Appearance,
+    pub lights: Option<traffic::Lights>,
     // Popups share two uniform rows because only one surface type is
     // drawn per pass. In a result, exhibit holds the mode (-1 for a
     // document, -2 during replay), hover ID, thumb center and enabled
@@ -699,7 +713,9 @@ pub struct Renderer {
 // Keep the floating controls in fixed, aligned rows even when absent.
 // WGSL locates the eight microphone vectors and all attachment records
 // by byte offset, so omitting an empty row would shift every later field.
-const PARAMS: usize = 56;
+// The original caption leaves both light rows zero. Keep the appearance
+// row aligned on all backends, including precompiled DXBC on Windows.
+const PARAMS: usize = 68;
 const FRAME_FLOATS: usize = PARAMS + crate::audio::BARS;
 const FRAME_BYTES: u64 = size_of::<[f32; FRAME_FLOATS + 8 * (MAX_FILES + MAX_CARDS)]>() as u64;
 
@@ -1249,7 +1265,7 @@ impl Renderer {
             blend
         };
         let mut data = [0.; FRAME_FLOATS];
-        data[..PARAMS - 8].copy_from_slice(&[
+        data[..48].copy_from_slice(&[
             width as f32,
             height as f32,
             f.scale,
@@ -1307,8 +1323,17 @@ impl Renderer {
             u8::from(f.matte) as f32,
             f.card_top(),
         ]);
-        data[PARAMS - 8..PARAMS - 4].copy_from_slice(&f.pages.uniforms());
-        data[PARAMS - 4..PARAMS].copy_from_slice(&toolbar_uniforms(f.history));
+        data[48..52].copy_from_slice(&f.pages.uniforms());
+        data[52..56].copy_from_slice(&toolbar_uniforms(f.history));
+        if let Some(lights) = f.lights {
+            data[56..64].copy_from_slice(&lights.uniforms());
+        }
+        data[64..PARAMS].copy_from_slice(&[
+            f32::from(f.appearance.uniform_text),
+            f32::from(f.appearance.frosted_glass),
+            f32::from(f.appearance.dark),
+            0.,
+        ]);
         data[PARAMS..].copy_from_slice(&f.bars);
         self.gpu
             .queue

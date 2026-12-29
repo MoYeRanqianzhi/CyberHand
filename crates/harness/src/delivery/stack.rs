@@ -150,6 +150,7 @@ impl App {
         photo: Option<Arc<image::RgbaImage>>,
         wait: bool,
     ) -> Result<()> {
+        self.refresh_theme(events);
         let hidden = self.shows_hidden();
         let index = self.shows.notices.len();
         // Hiding applies to this stack only. Once its last item is gone,
@@ -171,6 +172,7 @@ impl App {
                 self.show_gpu(),
                 self.preview.is_some(),
                 Contents {
+                    appearance: self.controls.appearance(),
                     photo,
                     pages,
                     ..Default::default()
@@ -274,6 +276,7 @@ impl App {
                 gpu.as_ref(),
                 true,
                 Contents {
+                    appearance: self.controls.appearance(),
                     photo: notice.photo.clone(),
                     pages,
                     offset: notice.offset,

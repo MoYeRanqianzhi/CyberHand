@@ -696,6 +696,72 @@ fn settings_glass_keeps_controls_and_contrast_aligned_at_fractional_dpi() -> Res
     assert_eq!(layers[4 * at(208, 137 + h) + 3], 255);
     assert_eq!(layers[4 * at(281, 137 + h) + 3], 255);
     assert_eq!(layers[3], 0);
+    // The classic caption parks the translucent logo beneath the red
+    // light's future position. Preserve the full frame as the reference.
+    let original = layers.to_owned();
+
+    // Change material on this same surface. The mask must stay live
+    // under frost alone and disappear entirely for inline uniform ink.
+    // Any remaining coverage would invert the new glyphs a second time.
+    frame.appearance.frosted_glass = true;
+    let frost = live.draw(&renderer, &frame)?;
+    assert!((75..145).contains(&frost[4 * at(208, 110) + 3]));
+    assert_eq!(frost[4 * at(208, 137 + h) + 3], 255);
+    assert_eq!(frost[3], 0);
+    frame.appearance.uniform_text = true;
+    for dark in [false, true] {
+        frame.appearance.dark = dark;
+        for frosted in [false, true] {
+            frame.appearance.frosted_glass = frosted;
+            let ink = live.draw(&renderer, &frame)?;
+            assert!(ink[4 * at(0, h)..].iter().all(|&v| v == 0));
+            let left = ink[4 * at(208, 137)];
+            assert_eq!(left, ink[4 * at(281, 137)]);
+            assert!(if dark { left > 240 } else { left < 30 });
+            let sampled = target.draw(
+                &renderer,
+                &Frame {
+                    scale: frame.scale,
+                    info: frame.info,
+                    appearance: frame.appearance,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(left, sampled[4 * at(208, 137)]);
+            assert_eq!(left, sampled[4 * at(281, 137)]);
+        }
+    }
+    // Place the same centers used by the pointer hit map on the
+    // fractional-DPI sheet. Hovering any lens reveals the whole group.
+    frame.appearance = Appearance::default();
+    frame.lights = Some(traffic::SETTINGS);
+    let pixel = |light| {
+        let [x, y, _] = traffic::SETTINGS.cell(light);
+        at((x * 1.25) as u32, (y * 1.25) as u32) * 4
+    };
+    let buttons = live.draw(&renderer, &frame)?.to_owned();
+    let red = pixel(traffic::Light::Close);
+    let yellow = pixel(traffic::Light::Minimize);
+    let green = pixel(traffic::Light::Zoom);
+    // Measure the premultiplied layer before desktop composition. A
+    // solid pastel can look like tinted glass on one wallpaper but
+    // would hide the desktop on every other one. The side lip five
+    // points from center should carry substantially more pigment.
+    for center in [red, yellow, green] {
+        let alpha = buttons[center + 3];
+        assert!((65..117).contains(&alpha), "center alpha {alpha}");
+        assert!(buttons[center + 7 * 4 + 3] > alpha + 48);
+    }
+    assert!(buttons[red] > 2 * buttons[red + 1]);
+    assert!(buttons[yellow] > buttons[yellow + 1] && buttons[yellow + 1] > buttons[yellow + 2]);
+    assert!(buttons[green + 1] > 2 * buttons[green]);
+    frame.lights.as_mut().unwrap().hover = Some(traffic::Light::Zoom);
+    let hover = live.draw(&renderer, &frame)?;
+    assert!(hover[red] < buttons[red] / 2 && hover[yellow] < buttons[yellow] / 2);
+    frame.lights = None;
+    let clear = live.draw(&renderer, &frame)?;
+    assert!(clear == original);
+    assert_eq!(clear[4 * at(208, 137 + h) + 3], 255);
     Ok(())
 }
 

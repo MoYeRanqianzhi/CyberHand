@@ -46,7 +46,14 @@ impl InputRegion {
                 .chain(header.into_iter().flatten())
                 .map(|g| g.lens(frame.scale))
                 .collect::<Vec<_>>();
-            crate::macos::shape(&self.window, bands, &lenses, !frame.popup(), frame.sheet())
+            crate::macos::shape(
+                &self.window,
+                bands,
+                &lenses,
+                !frame.popup(),
+                frame.sheet(),
+                frame.appearance.frosted_glass,
+            )
         }
         #[cfg(windows)]
         {
@@ -82,6 +89,11 @@ pub(super) type Band = [i32; 4];
 
 #[derive(Default)]
 struct Outline {
+    // On macOS the native material shares the region's independent
+    // lenses. A finish change needs one native update even when all
+    // their dimensions stayed fixed, never one per animation frame.
+    #[cfg(target_os = "macos")]
+    frosted: bool,
     scale: f32,
     popup: bool,
     pages: usize,
@@ -94,6 +106,17 @@ impl Outline {
     fn update(&mut self, size: PhysicalSize<u32>, frame: &Frame) -> Option<&[Band]> {
         let scale = frame.scale;
         let popup = frame.popup();
+        // On a material-only change reuse the scanlines, but present
+        // them once to AppKit. Rebuilding the same outline would trip
+        // the identical-bands check below and leave the old blur active.
+        #[cfg(target_os = "macos")]
+        let material_changed = {
+            let changed = self.frosted != frame.appearance.frosted_glass;
+            self.frosted = frame.appearance.frosted_glass;
+            changed
+        };
+        #[cfg(not(target_os = "macos"))]
+        let material_changed = false;
         let cards = frame.cards.iter().map(|c| c.footprint(frame.hovered));
         // On a history card a longer counter or a missing player changes
         // where a click lands. Hover and playback only repaint the same
@@ -104,7 +127,7 @@ impl Outline {
             && self.history == frame.history
             && self.cards.iter().copied().eq(cards.clone())
         {
-            return None;
+            return material_changed.then_some(&self.bands);
         }
         self.scale = scale;
         self.popup = popup;
@@ -161,7 +184,7 @@ impl Outline {
         }
         // The end of a lift animation may move by less than one pixel.
         // Avoid a window-position notification or X round trip in that case.
-        if self.bands == bands {
+        if !material_changed && self.bands == bands {
             return None;
         }
         self.bands = bands;
@@ -237,6 +260,23 @@ mod tests {
         bands
             .iter()
             .any(|&[l, t, r, b]| l <= x && x < r && t <= y && y < b)
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn changing_glass_finish_updates_appkit_once_without_a_resize() {
+        let size = PhysicalSize::new(520, 106);
+        let mut outline = Outline::default();
+        let mut frame = Frame {
+            scale: 1.,
+            ..Default::default()
+        };
+        let clear = outline.update(size, &frame).unwrap().to_vec();
+        for frosted in [true, false] {
+            frame.appearance.frosted_glass = frosted;
+            assert_eq!(outline.update(size, &frame), Some(clear.as_slice()));
+            assert!(outline.update(size, &frame).is_none());
+        }
     }
 
     #[test]

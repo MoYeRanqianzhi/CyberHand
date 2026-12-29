@@ -11,7 +11,7 @@ use crate::{
     clipboard::Clipboard,
     input::{Line, Task},
     placement,
-    render::{Graphics, sheet::Sheet},
+    render::{Appearance, Graphics, sheet::Sheet},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -29,6 +29,7 @@ use winit::{
 pub(crate) struct Editor {
     window: Arc<Window>,
     sheet: Sheet,
+    appearance: Appearance,
     pixels: tiny_skia::Pixmap,
     fonts: Fonts,
     geo: Geometry,
@@ -90,6 +91,7 @@ impl Editor {
         events: &ActiveEventLoop,
         gpu: Option<&Graphics>,
         current: &str,
+        appearance: Appearance,
     ) -> Result<Self> {
         let catalog = Catalog::open(&cyberhand_config::home()?)?;
         let monitor = placement::monitor_at(events, placement::pointer())
@@ -152,6 +154,13 @@ impl Editor {
                 .with_undecorated_shadow(false)
                 .with_drag_and_drop(false)
         };
+        #[cfg(target_os = "macos")]
+        let attrs = {
+            // The first click on an inactive window belongs to the light
+            // under the pointer. AppKit must not consume it just to focus.
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs.with_accepts_first_mouse(true).with_has_shadow(false)
+        };
         let window = Arc::new(events.create_window(attrs)?);
         let size = window.inner_size();
         line.width = size.width;
@@ -161,6 +170,7 @@ impl Editor {
         Ok(Self {
             window,
             sheet,
+            appearance,
             fonts: Fonts::new(line),
             pixels: tiny_skia::Pixmap::new(1, 1).unwrap(),
             geo: Geometry::default(),
@@ -196,6 +206,27 @@ impl Editor {
             self.window.request_redraw();
         }
     }
+    pub fn appearance(&mut self, appearance: Appearance) {
+        if self.appearance == appearance {
+            return;
+        }
+        if self.appearance.traffic_lights != appearance.traffic_lights {
+            // The old hits could otherwise close or save the form in the
+            // short interval before winit delivers the next paint. Leave
+            // the keyboard focus, edit buffer and scroll position intact.
+            self.pressed = None;
+            self.drag = None;
+            self.last_title_press = None;
+            self.last_click = None;
+            self.page.hover = None;
+            self.geo = Geometry::default();
+            self.cursor = CursorIcon::Default;
+            self.window.set_cursor(self.cursor);
+        }
+        self.appearance = appearance;
+        self.window.request_redraw();
+    }
+
     pub fn show(&mut self) -> Result<()> {
         if !self.visible {
             // Refresh before remapping. In particular, the first visible
@@ -222,6 +253,8 @@ impl Editor {
         self.window.set_visible(false);
         self.sheet.discard_sample();
         self.visible = false;
+        self.mouse = [-1.; 2];
+        self.page.hover = None;
         self.scrolling = None;
     }
 
@@ -277,15 +310,26 @@ impl Editor {
         }
         // An edit, search or resize can reduce the document height.
         // Clamp on the new geometry before presenting a blank viewport.
+        let maximized = self.window.is_maximized();
+        // An IPC change can move the caption while the pointer is
+        // stationary. Resolve it against the new geometry once, before
+        // accepting a press, without overriding keyboard navigation.
+        let recheck_hover = self.geo.hits.is_empty() && self.mouse[0] >= 0.;
         for _ in 0..2 {
             let mut p = Painter {
                 pix: &mut self.pixels,
                 fonts: &mut self.fonts,
                 scale,
-                maximized: self.window.is_maximized(),
+                maximized,
                 clip: [0., h as f32 / scale],
             };
-            self.geo = layout::paint(&mut p, &self.page, w as f32 / scale, h as f32 / scale);
+            self.geo = layout::paint(
+                &mut p,
+                &self.page,
+                w as f32 / scale,
+                h as f32 / scale,
+                self.appearance.traffic_lights,
+            );
             let mut changed = false;
             for (i, scroll) in self.geo.scroll.iter().enumerate() {
                 self.page.target[i] = self.page.target[i].min(scroll.max);
@@ -298,6 +342,9 @@ impl Editor {
                 break;
             }
         }
+        if recheck_hover {
+            self.pointer(self.mouse);
+        }
         if self.page.field().is_some() {
             let [x, y] = self.fonts.caret.map(|n| (n * scale).round() as i32);
             self.window.set_ime_cursor_area(
@@ -305,6 +352,28 @@ impl Editor {
                 PhysicalSize::new(1u32, (scale * 18.) as u32),
             );
         }
+        let lights = self.appearance.traffic_lights.then(|| {
+            use crate::render::traffic::{Light, SETTINGS};
+            let light = |action: &Action| match action {
+                Action::Close => Some(Light::Close),
+                Action::Minimize => Some(Light::Minimize),
+                Action::Maximize => Some(Light::Zoom),
+                _ => None,
+            };
+            let mut lights = SETTINGS;
+            // Modal confirmation and dropdowns own all input. A previous
+            // hover must not advertise a clickable control behind them.
+            if self.page.confirm.is_none() && self.page.menu.is_none() {
+                lights.hover = self.page.hover.as_ref().and_then(light);
+                lights.pressed = self.pressed.as_ref().and_then(light);
+                if self.page.keyboard {
+                    lights.focus = self.page.focus.as_ref().and_then(light);
+                }
+            }
+            lights.zoomed = maximized;
+            lights
+        });
+        self.sheet.style(self.appearance, lights);
         self.sheet
             .present(&self.window, &self.fonts.line, self.pixels.data(), scale)
     }
@@ -532,6 +601,11 @@ impl Editor {
     }
 
     fn mouse_down(&mut self) {
+        // The empty layout lasts until the next redraw after a style
+        // switch. Treating that gap as a blank title would start a drag.
+        if self.geo.hits.is_empty() || self.mouse[0] < 0. {
+            return;
+        }
         if let Some(direction) = self.grip() {
             let _ = self.window.drag_resize_window(direction);
             return;
@@ -665,6 +739,15 @@ impl Editor {
             ]),
             WindowEvent::CursorLeft { .. } => {
                 self.page.hover = None;
+                self.mouse = [-1.; 2];
+                // A release outside a frameless window can arrive with
+                // the last in-window position. Do not close a draft on it.
+                if matches!(
+                    self.pressed,
+                    Some(Action::Close | Action::Minimize | Action::Maximize)
+                ) {
+                    self.pressed = None;
+                }
                 self.window.request_redraw();
             }
             WindowEvent::MouseInput {
@@ -682,6 +765,7 @@ impl Editor {
                     {
                         return Ok(self.choose(a));
                     }
+                    self.window.request_redraw();
                 }
             }
             WindowEvent::MouseWheel { delta, .. } if self.page.confirm.is_none() => {
