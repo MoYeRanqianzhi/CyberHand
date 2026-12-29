@@ -69,7 +69,7 @@ pub use capture::{
     ScreenshotAnimations, ScreenshotCaret, ScreenshotClip, ScreenshotFormat, ScreenshotMask,
     ScreenshotOptions, ScreenshotScale,
 };
-pub use cdp::CdpOptions;
+pub use cdp::{CdpOptions, ChromiumAttachment};
 pub use client::{
     ConnectOptions, PlaywrightApiRequestContext, PlaywrightAssertion, PlaywrightBrowser,
     PlaywrightPage, RemoteLaunchOptions,

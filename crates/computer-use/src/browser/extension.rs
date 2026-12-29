@@ -2,7 +2,7 @@
 //! extension origin may claim the unpredictable loopback path. After the
 //! upgrade the listening socket goes away. There is no HTTP command server.
 use super::{Browser, Engine, launch, wire::Wire};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::Path, time::Duration};
@@ -77,6 +77,42 @@ pub struct Approval {
     pub no_tab_group: bool,
     pub close_tabs_on_disconnect: bool,
     pub resume_group: bool,
+}
+
+impl Approval {
+    /// Interpret only the extension's display and tab group options.
+    /// A script without the host's group grant can adjust presentation
+    /// but cannot resume an existing group or close tabs on disconnect.
+    /// The caller's identity remains visible alongside a supplied label.
+    pub fn apply_headers(
+        &mut self,
+        headers: std::collections::BTreeMap<String, String>,
+        allow_group_control: bool,
+    ) -> Result<Option<String>> {
+        let mut title = None;
+        for (name, value) in headers {
+            match name
+                .to_ascii_lowercase()
+                .strip_prefix("x-playwright-extension-")
+            {
+                Some("tab-group") => self.no_tab_group = !value.parse::<bool>()?,
+                Some("tab-group-color") => self.color = Some(value),
+                Some("background") => self.background = value.parse()?,
+                Some("tab-group-title") if allow_group_control => title = Some(value),
+                Some("client-name" | "tab-group-title") => {
+                    self.name = format!("{} · {value}", self.name)
+                }
+                Some("resume-session") if allow_group_control => {
+                    self.resume_group = value.parse()?
+                }
+                Some("close-tabs-on-disconnect") if allow_group_control => {
+                    self.close_tabs_on_disconnect = value.parse()?
+                }
+                _ => bail!("unsupported extension option. The browser must approve sharing tabs"),
+            }
+        }
+        Ok(title)
+    }
 }
 
 /// An invitation may be opened by a trusted embedder or by [Self::open].

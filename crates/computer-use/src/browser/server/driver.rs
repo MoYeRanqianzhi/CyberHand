@@ -122,6 +122,60 @@ fn path(p: &Value, key: &str) -> Result<Option<PathBuf>> {
         .transpose()
 }
 
+// Only the local SDK parent can name profile directories and executables.
+// Network peers cannot redirect a CDP failure into a local invitation.
+async fn chromium_attachment(endpoint: &str, mut cdp: CdpOptions) -> Result<Browser> {
+    use crate::browser::{Approval, ChromiumAttachment, Extension, Invitation};
+    match ChromiumAttachment::parse(endpoint)? {
+        None => Browser::connect_over_cdp(endpoint, cdp).await,
+        Some(ChromiumAttachment::Debugging {
+            channel,
+            user_data_dir,
+        }) => {
+            let address = channel.debugging_endpoint(user_data_dir).await?;
+            // The profile establishes locality, but download redirection
+            // still requires the parent's explicit isLocal grant.
+            cdp.no_defaults |= !cdp.is_local;
+            cdp.is_local = true;
+            Browser::connect_over_cdp(&address, cdp).await
+        }
+        Some(ChromiumAttachment::Extension {
+            channel,
+            user_data_dir,
+            executable_path,
+            profile_directory,
+        }) => {
+            let mut approval = Approval {
+                name: format!(
+                    "CyberHand SDK · {:.8}",
+                    uuid::Uuid::new_v4().simple().to_string()
+                ),
+                ..Default::default()
+            };
+            let mut extension = Extension::Playwright;
+            if let Some(key) = cdp
+                .headers
+                .keys()
+                .find(|name| name.eq_ignore_ascii_case("x-cyberhand-extension"))
+                .cloned()
+            {
+                extension = serde_json::from_value(json!(cdp.headers.remove(&key)))?;
+            }
+            let title = approval.apply_headers(cdp.headers, true)?;
+            let invitation = Invitation::for_group(extension, approval, title.as_deref()).await?;
+            invitation.open(
+                channel,
+                executable_path.as_deref(),
+                profile_directory.as_deref().unwrap_or("Default"),
+                user_data_dir.as_deref(),
+            )?;
+            invitation
+                .accept_with_artifacts(cdp.timeout, cdp.artifacts)
+                .await
+        }
+    }
+}
+
 async fn launch(
     engine: Option<Engine>,
     message: Value,
@@ -154,6 +208,9 @@ async fn launch(
         signals.closing(serde::Deserialize::deserialize(p)?)
     };
     let mut options = json!({});
+    if persistent || attached {
+        operations::copy(p, &mut options, "selectorEngines testIdAttributeName");
+    }
     let start = async {
         let browser = if let Some(engine) = engine {
             if attached {
@@ -169,7 +226,7 @@ async fn launch(
                 match engine {
                     Engine::Firefox => bail!("Firefox requires a Juggler transport"),
                     Engine::WebKit => Box::pin(Browser::connect_webkit(endpoint, cdp)).await?,
-                    _ => Box::pin(Browser::connect_over_cdp(endpoint, cdp)).await?,
+                    _ => Box::pin(chromium_attachment(endpoint, cdp)).await?,
                 }
             } else {
                 ensure!(

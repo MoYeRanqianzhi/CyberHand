@@ -1,8 +1,10 @@
 //! Chromium's HTTP discovery document and the browser WebSocket belong
 //! to one user-approved connection. No redirects, browser cookies or
 //! credentials from the script's API request context are involved.
+mod attachment;
 use super::{Browser, request, wire::Wire};
 use anyhow::{Context, Result, ensure};
+pub use attachment::ChromiumAttachment;
 use http_body_util::{BodyExt, Full};
 use hyper::{
     HeaderMap, Request,

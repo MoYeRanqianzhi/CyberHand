@@ -2,13 +2,12 @@
 //! consent UI. A refused CDP connection never falls back to a different
 //! browser or opens an extension invitation in the user's default profile.
 use super::{Access, Browser, Engine, Extension, profile::Profile};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use cyberhand_computer_use::browser::{
-    Approval, CdpOptions, ConnectOptions, Invitation, PlaywrightBrowser,
+    Approval, CdpOptions, ChromiumAttachment, ConnectOptions, Invitation, PlaywrightBrowser,
 };
-use reqwest::Url;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 // A default remote connection is a host grant, never a set of fields
 // supplied by a browser script. Keep connection options out of responses
@@ -360,95 +359,6 @@ impl super::Pool {
     }
 }
 
-fn channel(name: &str) -> Result<Engine> {
-    let channel: Engine =
-        serde_json::from_value(json!(name)).context("expected a Chromium channel")?;
-    ensure!(
-        channel.family() == "chromium",
-        "expected a Chromium channel"
-    );
-    Ok(channel)
-}
-
-fn default_data(engine: Engine) -> Result<PathBuf> {
-    #[cfg(windows)]
-    let path = {
-        let base =
-            std::env::var_os("LOCALAPPDATA").context("no local application data directory")?;
-        PathBuf::from(base).join(match engine {
-            Engine::Chrome => "Google/Chrome/User Data",
-            Engine::Msedge => "Microsoft/Edge/User Data",
-            Engine::ChromeBeta => "Google/Chrome Beta/User Data",
-            Engine::ChromeDev => "Google/Chrome Dev/User Data",
-            Engine::ChromeCanary => "Google/Chrome SxS/User Data",
-            Engine::MsedgeBeta => "Microsoft/Edge Beta/User Data",
-            Engine::MsedgeDev => "Microsoft/Edge Dev/User Data",
-            Engine::MsedgeCanary => "Microsoft/Edge SxS/User Data",
-            _ => "Chromium/User Data",
-        })
-    };
-    #[cfg(target_os = "linux")]
-    let path = {
-        let setting = |key: &str| {
-            std::env::var_os(key)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
-        if let Some(dir) = setting("CHROME_USER_DATA_DIR") {
-            dir
-        } else {
-            let root = setting("CHROME_CONFIG_HOME")
-                .or_else(|| setting("XDG_CONFIG_HOME"))
-                .or_else(|| setting("HOME").map(|dir| dir.join(".config")))
-                .context("no browser configuration directory")?;
-            root.join(match engine {
-                Engine::Chrome => "google-chrome",
-                Engine::Msedge => "microsoft-edge",
-                Engine::ChromeBeta => "google-chrome-beta",
-                Engine::ChromeDev => "google-chrome-unstable",
-                Engine::ChromeCanary => "google-chrome-canary",
-                Engine::MsedgeBeta => "microsoft-edge-beta",
-                Engine::MsedgeDev => "microsoft-edge-dev",
-                Engine::MsedgeCanary => "microsoft-edge-canary",
-                _ => "chromium",
-            })
-        }
-    };
-    ensure!(path.is_absolute(), "expected absolute browser profile root");
-    Ok(path)
-}
-
-// Only an explicit host request may name a local debugging profile.
-// Read the one browser-advertised port, never probe other endpoints.
-async fn debugging_address(root: PathBuf) -> Result<String> {
-    use tokio::io::AsyncReadExt;
-    let path = root.join("DevToolsActivePort");
-    ensure!(
-        tokio::fs::symlink_metadata(&path).await?.is_file(),
-        "expected browser port file"
-    );
-    let mut text = String::new();
-    tokio::fs::File::open(path)
-        .await?
-        .take(1025)
-        .read_to_string(&mut text)
-        .await?;
-    ensure!(text.len() <= 1024, "invalid debugging endpoint");
-    let mut lines = text.lines();
-    let port = lines
-        .next()
-        .and_then(|v| v.parse::<u16>().ok())
-        .filter(|v| *v != 0)
-        .context("invalid debugging port")?;
-    let path = lines.next().context("missing browser endpoint")?;
-    ensure!(
-        path.strip_prefix("/devtools/browser/")
-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()),
-        "invalid browser endpoint"
-    );
-    Ok(format!("ws://127.0.0.1:{port}{path}"))
-}
-
 pub(super) async fn attach(
     profile: &Profile,
     label: &str,
@@ -516,45 +426,13 @@ pub(super) async fn attach(
         "CDP and browser extensions require Chromium"
     );
     if let Some(raw) = endpoint {
-        let mut location = if raw.contains("://") {
-            Url::parse(&raw)?
-        } else {
-            channel(&raw)?;
-            Url::parse(&format!("remote-debugging://{raw}"))?
-        };
-        if matches!(location.scheme(), "extension" | "remote-debugging") {
-            ensure!(
-                location.username().is_empty()
-                    && location.password().is_none()
-                    && location.port().is_none()
-                    && location.fragment().is_none(),
-                "invalid browser URL"
-            );
-            engine = channel(location.host_str().context("missing browser channel")?)?;
-            for (key, value) in location.query_pairs() {
-                ensure!(
-                    trusted,
-                    "profile and executable paths require an explicit host preset"
-                );
-                let path = PathBuf::from(value.as_ref());
-                ensure!(path.is_absolute(), "expected an absolute browser path");
-                match key.as_ref() {
-                    "userDataDir" => data = Some(path),
-                    "executablePath" if location.scheme() == "extension" => executable = Some(path),
-                    _ => bail!("unexpected browser connection option"),
-                }
-            }
-            if location.scheme() == "remote-debugging" {
-                ensure!(
-                    trusted && matches!(location.path(), "" | "/"),
-                    "expected a trusted browser channel"
-                );
-                let root = if let Some(dir) = data {
-                    dir
-                } else {
-                    default_data(engine)?
-                };
-                let url = debugging_address(root).await?;
+        match ChromiumAttachment::parse(&raw)? {
+            Some(ChromiumAttachment::Debugging {
+                channel,
+                user_data_dir,
+            }) => {
+                ensure!(trusted, "expected a trusted browser channel");
+                let url = channel.debugging_endpoint(user_data_dir.or(data)).await?;
                 let options = CdpOptions {
                     headers,
                     timeout,
@@ -566,36 +444,41 @@ pub(super) async fn attach(
                 };
                 return Browser::connect_over_cdp(&url, options).await;
             }
-            if p.get("extension").is_none() && granted.is_none() {
-                extension = Extension::Playwright
-            }
-            let path = location.path().strip_prefix('/').unwrap_or(location.path());
-            if !path.is_empty() {
-                // Decode exactly one percent-encoded profile component.
-                // Literal '+' characters are not spaces in URL paths.
-                let encoded = path.replace('+', "%2B").replace('&', "%26");
-                location.set_query(Some(&format!("name={encoded}")));
-                directory = location
-                    .query_pairs()
-                    .next()
-                    .context("missing profile name")?
-                    .1
-                    .into_owned();
+            Some(ChromiumAttachment::Extension {
+                channel,
+                user_data_dir,
+                executable_path,
+                profile_directory,
+            }) => {
                 ensure!(
-                    trusted || directory == "Default",
-                    "profile selection requires a host preset"
+                    trusted || (user_data_dir.is_none() && executable_path.is_none()),
+                    "profile and executable paths require an explicit host preset"
                 );
+                engine = channel;
+                executable = executable_path.or(executable);
+                data = user_data_dir.or(data);
+                if p.get("extension").is_none() && granted.is_none() {
+                    extension = Extension::Playwright
+                }
+                if let Some(profile) = profile_directory {
+                    ensure!(
+                        trusted || profile == "Default",
+                        "profile selection requires a host preset"
+                    );
+                    directory = profile;
+                }
             }
-        } else {
-            ensure!(trusted, "a debugger URL must be supplied by the host");
-            let options = CdpOptions {
-                headers,
-                timeout,
-                is_local: profile.is_local.unwrap_or(false),
-                no_defaults: profile.no_defaults,
-                artifacts: profile.launch.artifacts.clone(),
-            };
-            return Browser::connect_over_cdp(&raw, options).await;
+            None => {
+                ensure!(trusted, "a debugger URL must be supplied by the host");
+                let options = CdpOptions {
+                    headers,
+                    timeout,
+                    is_local: profile.is_local.unwrap_or(false),
+                    no_defaults: profile.no_defaults,
+                    artifacts: profile.launch.artifacts.clone(),
+                };
+                return Browser::connect_over_cdp(&raw, options).await;
+            }
         }
     } else if engine == Engine::Chromium {
         engine = Engine::Chrome;
@@ -618,27 +501,9 @@ pub(super) async fn attach(
         options = approval.clone();
         options.name = label.into();
     }
-    for (name, value) in headers {
-        match name
-            .to_ascii_lowercase()
-            .strip_prefix("x-playwright-extension-")
-        {
-            Some("tab-group") => options.no_tab_group = !value.parse::<bool>()?,
-            Some("tab-group-color") => options.color = Some(value),
-            Some("background") => options.background = value.parse()?,
-            Some("tab-group-title") if access == Access::Direct || granted.is_some() => {
-                title = Some(value)
-            }
-            Some("client-name" | "tab-group-title") => options.name = format!("{label} · {value}"),
-            Some("resume-session") if access == Access::Direct || granted.is_some() => {
-                options.resume_group = value.parse()?
-            }
-            Some("close-tabs-on-disconnect") if access == Access::Direct || granted.is_some() => {
-                options.close_tabs_on_disconnect = value.parse()?
-            }
-            _ => bail!("unsupported extension option. The browser must approve sharing tabs"),
-        }
-    }
+    title = options
+        .apply_headers(headers, access == Access::Direct || granted.is_some())?
+        .or(title);
     let invitation = Invitation::for_group(extension, options, title.as_deref()).await?;
     invitation.open(engine, executable.as_deref(), &directory, data.as_deref())?;
     invitation
