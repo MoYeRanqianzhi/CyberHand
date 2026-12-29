@@ -469,12 +469,13 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             owner.route=async(match,fn,opts={})=>{
                 if(typeof fn!=="function")throw new TypeError("Expected a route handler")
                 const check=urlPredicate(match)
-                const rule=await raw("route",{...opts,pattern:check?"**/*":pattern(match),handler:true})
+                const rule=await raw("route",{...opts,pattern:check?"**/*":pattern(match),handler:true,urlPredicate:!!check})
                 handlers.set(rule.id,{match,fn,owner,invoke:async item=>{
                     const source=item.serviceWorker?owner._services.source(item.serviceWorker):pages.get(item.tab)?.page??owner
                     const req=__chTraffic(source,raw,true)(item.request).request
                     const answer=(decision,options)=>raw("route-answer",{ticket:item.ticket,decision,options})
-                    return __chRoute(fn,req,answer,check,owner)
+                    const accept=check?async url=>await check(url) && await answer("claim"):null
+                    return __chRoute(fn,req,answer,accept,owner)
                 }})
             }
             owner.unroute=async(match,fn)=>{

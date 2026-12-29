@@ -1163,6 +1163,8 @@ return (await reply).status()
 
 示例使用当前上下文的 `baseURL`。以 `*` 开头的模式跨来源匹配。单个 `*` 不跨越路径分隔符，`/**/` 可匹配零层或多层目录，`?` 代表查询分隔符，花括号内用逗号分隔备选值。URL 等待、框架查找、网络路由和 HAR 过滤共用这套规则。
 
+路由的 `{times: 1}` 只消耗一次匹配机会。函数条件和 `URLPattern` 跳过的请求不会消耗次数。`context.route` 在整个上下文中共享次数，`page.route` 只对当前页计数。
+
 对于带命名参数的路径，可创建 `URLPattern`。它也能用于 `waitForURL`、`waitForNavigation`、`frame`、`waitForRequest`、`waitForResponse`、`routeWebSocket`、`routeFromHAR` 和 `toHaveURL`。只给出 `pathname` 时不限定主机。需要限制来源时，在规则中指定协议和主机，或使用带基准地址的字符串构造函数。
 
 ```js

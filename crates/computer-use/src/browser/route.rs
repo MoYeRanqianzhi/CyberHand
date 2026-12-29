@@ -43,6 +43,7 @@ struct Paused {
     ticket: Uuid,
     request: Value,
     delivered: bool,
+    claimed: bool,
     bytes: usize,
 }
 
@@ -118,6 +119,7 @@ struct Rule {
     wide: bool,
     channel: bool,
     handler: Option<Uuid>,
+    predicate: bool,
     recording: Option<(Uuid, Uuid)>,
     archive: Option<Archive>,
     id: Uuid,
@@ -709,6 +711,7 @@ impl Rule {
             } else {
                 None
             },
+            predicate: p["handler"] == true && p["urlPredicate"] == true,
             handler: if p["handler"] == true {
                 Some(super::callbacks::run_id(p)?)
             } else {
@@ -848,6 +851,30 @@ impl Routes {
         self.paused
             .iter()
             .any(|p| p.ticket == ticket && p.run == run)
+    }
+
+    // A script predicate uses a broad native filter. Only the owning
+    // script can reserve a hit once its predicate has accepted the URL.
+    // Requests that arrived together can all be paused before any of
+    // their predicates complete, including across pages in one context.
+    pub fn claim(&mut self, ticket: Uuid, run: Uuid) -> Result<Value> {
+        let item = self
+            .paused
+            .iter_mut()
+            .find(|item| item.ticket == ticket && item.run == run && item.delivered)
+            .context("request expired or belongs to another script")?;
+        ensure!(!item.claimed, "request was already matched");
+        item.claimed = true;
+        let Some(rule) = self.rules.iter().find(|r| r.id == item.rule) else {
+            return Ok(json!(false));
+        };
+        ensure!(rule.predicate, "expected a URL predicate");
+        let claimed = rule
+            .hits
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |hits| {
+                (hits < rule.limit).then(|| hits + 1)
+            });
+        Ok(json!(claimed.is_ok()))
     }
 
     // A channel may dispose a Route before a handler replies, for
@@ -1272,7 +1299,9 @@ impl Routes {
                 true
             });
         let (command, mut args) = if let Some(rule) = rule {
-            rule.hits.fetch_add(1, Ordering::Relaxed);
+            if !rule.predicate {
+                rule.hits.fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(run) = rule.handler {
                 let bytes = p.to_string().len();
                 if self.paused.len() >= 64
@@ -1292,6 +1321,7 @@ impl Routes {
                     ticket: Uuid::new_v4(),
                     request: p.clone(),
                     delivered: false,
+                    claimed: false,
                     bytes,
                 });
                 return None;
@@ -1466,7 +1496,8 @@ impl Routes {
                 self.rules.retain(|r| {
                     r.channel
                         || r.wide != (p["contextWide"] == true)
-                        || p.get("pattern").is_some_and(|v| *v != r.source)
+                        || p.get("pattern")
+                            .is_some_and(|v| r.predicate || *v != r.source)
                         || p.get("id").is_some_and(|id| *id != r.id.to_string())
                 });
                 Ok(json!({"removed":old-self.rules.len()}))
@@ -1529,12 +1560,15 @@ impl super::Browser {
         if action == "route-answer" {
             let ticket = Uuid::parse_str(text(p, "ticket")?)?;
             let run = super::callbacks::run_id(p)?;
-            let (effect, idle) = wire.state(|s| -> Result<_> {
+            let (reply, effect, idle) = wire.state(|s| -> Result<_> {
                 let t = s
                     .targets
                     .iter_mut()
                     .find(|t| t.routes.owns(ticket, run))
                     .context("request was already handled or belongs to another run")?;
+                if p["decision"] == "claim" {
+                    return Ok((t.routes.claim(ticket, run)?, None, None));
+                }
                 let (network, effect) = t.routes.answer(&t.session, p)?;
                 t.routes.record_hits(&t.session, &mut s.hars);
                 if let Some((_, "Fetch.fulfillRequest", args)) = &effect {
@@ -1543,8 +1577,15 @@ impl super::Browser {
                 if let Some((_, "Fetch.continueRequest", args)) = &effect {
                     s.hars.continued(&t.session, &network, args);
                 }
-                Ok((effect, (!t.routes.active()).then(|| t.session.clone())))
+                Ok((
+                    Value::Null,
+                    effect,
+                    (!t.routes.active()).then(|| t.session.clone()),
+                ))
             })?;
+            if !reply.is_null() {
+                return Ok(reply);
+            }
             let result = if let Some((session, method, args)) = effect {
                 wire.call(&session, method, args).await.map(|_| ())
             } else {

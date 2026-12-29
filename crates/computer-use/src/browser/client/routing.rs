@@ -161,24 +161,27 @@ impl PlaywrightBrowser {
         if action == "route-answer" {
             let run = run_id(p)?;
             let ticket = Uuid::parse_str(text(p, "ticket")?)?;
-            let replies = self.rpc.state(|s| -> Result<_> {
+            let (result, replies) = self.rpc.state(|s| -> Result<_> {
                 let rules = s
                     .routes
                     .values_mut()
                     .find(|r| r.owns(ticket, run))
                     .context("request expired or belongs to another script")?;
+                if p["decision"] == "claim" {
+                    return Ok((rules.claim(ticket, run)?, vec![]));
+                }
                 let (_, effect) = rules.answer("", p)?;
                 let hits = rules.take_hits();
                 let mut effects = s.har_hits(hits)?;
                 if let Some(e) = effect {
                     effects.push(s.route_reply(e)?)
                 }
-                Ok(effects)
+                Ok((Value::Null, effects))
             })?;
             for (guid, method, args) in replies {
                 self.rpc.call(&guid, method, args, limit).await?;
             }
-            return Ok(Value::Null);
+            return Ok(result);
         }
         let wide = p["contextWide"] == true;
         let (id, kind) = if wide {
