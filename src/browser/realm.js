@@ -204,9 +204,9 @@ function __chRealms(state,makePage,attachHandles,services) {
         find(filter){
             const params=typeof filter==="string"?{name:filter}:filter
             const name=params.name, url=params.url
-            const matches=(test,val)=>test===undefined || (typeof test==="function"?test(new URL(val)):
-                test instanceof RegExp?test.test(val):test===val)
-            return view(frames.find(f=>!f.detached && matches(name,f.name) && matches(url,f.url)))
+            const matchURL=__chMatchURL(url,state.page._baseURL(),true)
+            const matchName=value=>name===undefined || (name instanceof RegExp?name.test(value):name===value)
+            return view(frames.find(f=>!f.detached && matchName(f.name) && matchURL({url:()=>f.url})))
         }
     }
 }

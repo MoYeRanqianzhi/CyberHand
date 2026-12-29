@@ -647,8 +647,13 @@ impl State {
                     }
                 }
                 if let Ok(tab) = self.tab(&page) {
-                    self.journal
-                        .push(&tab, "framenavigated", json!(self.frame(guid)?))
+                    // Same-document updates retain the frame loader, but
+                    // a navigation waiter must not return its old response.
+                    let mut data = json!(self.frame(guid)?);
+                    if !p["newDocument"].is_object() {
+                        data["sameDocument"] = json!(true);
+                    }
+                    self.journal.push(&tab, "framenavigated", data)
                 }
             }
             ("Frame", "loadstate") => {

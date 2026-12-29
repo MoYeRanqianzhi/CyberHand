@@ -4,11 +4,8 @@
 function __chSocketRule(match,fn,base){
     if(typeof fn!=="function")throw new TypeError("Expected a WebSocket route handler")
     const connections=new Map()
-    if(typeof match==="string" && !match.startsWith("*") && (base || /^wss?:\/\//i.test(match))){
-        match=new URL(match,base).href.replace(/^http/i,"ws")
-    }
-    const matches=typeof match==="function"?url=>match(new URL(url)):
-        url=>__chMatchURL(match)({url:()=>url})
+    const test=__chMatchURL(match,base,true,true)
+    const matches=url=>test({url:()=>url})
     function encode(message){
         if(typeof message==="string")return message
         if(!(message instanceof Uint8Array))throw new TypeError("Expected a string or Uint8Array")

@@ -768,6 +768,29 @@ impl Script {
                         })
                         .into(),
                     ));
+                    // Host-side URL parsing is pure. A compiled expression
+                    // can be used repeatedly without a tool call per event.
+                    globals.push((
+                        "__chURLGlob",
+                        HostFunction::new(|args, _| {
+                            let [HostValue::String(input), base, HostValue::Bool(socket)] =
+                                args.as_slice()
+                            else {
+                                return Err(HostValue::from("expected a URL glob"));
+                            };
+                            let base = match base {
+                                HostValue::String(s) => s.as_str(),
+                                _ => None,
+                            };
+                            let glob = input
+                                .as_str()
+                                .ok_or_else(|| HostValue::from("invalid URL glob"))?;
+                            cyberhand_computer_use::browser::url_glob_regex(glob, base, *socket)
+                                .map(|regex| HostValue::from(regex.as_str().to_owned()))
+                                .map_err(|error| HostValue::from(error.to_string()))
+                        })
+                        .into(),
+                    ));
                     // Synchronous parsing builds a descriptor without
                     // touching a page. A later action resolves it against
                     // the then-current document in the chosen browser.

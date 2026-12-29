@@ -153,25 +153,120 @@ fn navigation_url(url: &str, allow_files: bool) -> Result<Url> {
     Ok(parsed)
 }
 
-// URL globs match the whole URL. Escape all regular-expression syntax
-// before recognizing a single-component * or a recursive **.
-fn pattern(glob: &str) -> Result<regex::Regex> {
-    let mut chars = glob.chars().peekable();
+/// Resolve an HTTP or WebSocket match expression in its owning context.
+/// Leading stars deliberately span origins. Protect glob punctuation
+/// across URL parsing without changing already percent-encoded literals.
+pub fn resolve_url_glob(input: &str, base: Option<&str>, socket: bool) -> Result<String> {
+    ensure!(input.len() <= 128 << 10, "URL glob exceeds 128 KiB");
+    // Backslashes quote glob punctuation. A quoted query separator is
+    // still a separator in a URL and must not turn into a path slash.
+    if !input.contains(['*', '{', '}', '\\']) && base.is_none() {
+        return Ok(Url::parse(input).map_or_else(|_| input.to_owned(), |url| url.to_string()));
+    }
+    let input = input.replace(r"\\?", "?").replace(r"\?", "?");
+    let mark = if input.to_ascii_lowercase().contains("chglob")
+        || base.is_some_and(|url| url.to_ascii_lowercase().contains("chglob"))
+    {
+        format!("chglob{}", Uuid::new_v4().simple())
+    } else {
+        "chglob".to_owned()
+    };
+    let protect = [('\\', "back"), ('{', "left"), ('}', "right")];
+    let mut path = input.clone();
+    for (ch, tag) in protect {
+        path = path.replace(ch, &format!("{mark}{tag}"));
+    }
+    let mut url = if path.starts_with('*') {
+        // Encode spaces and non-ASCII path/query bytes without attaching
+        // an origin. Opaque schemes such as data: can retain raw spaces.
+        if !path.contains('/') && !path.contains('?') {
+            return Ok(input);
+        }
+        let parsed = Url::parse("https://glob.invalid/")?.join(&path)?;
+        parsed[url::Position::BeforePath..]
+            .trim_start_matches('/')
+            .to_owned()
+    } else if let Some((scheme, tail)) = path
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.contains(['*', '{']) || scheme.contains(&mark))
+    {
+        // URL parsers require a literal scheme. Use a hierarchical URL
+        // to canonicalize the host and path independently of the glob.
+        format!(
+            "{}:{}",
+            scheme.to_ascii_lowercase(),
+            &Url::parse(&format!("http://{tail}"))?.as_str()[5..]
+        )
+    } else {
+        let mut origin = base.map(Url::parse).transpose()?;
+        if socket
+            && let Some(origin) = &mut origin
+            && matches!(origin.scheme(), "http" | "https")
+        {
+            origin
+                .set_scheme(if origin.scheme() == "https" {
+                    "wss"
+                } else {
+                    "ws"
+                })
+                .map_err(|_| anyhow::anyhow!("invalid WebSocket base URL"))?;
+        }
+        match Url::options().base_url(origin.as_ref()).parse(&path) {
+            Ok(url) => url.to_string(),
+            Err(_) => path,
+        }
+    };
+    for (ch, tag) in protect {
+        url = url.replace(&format!("{mark}{tag}"), &ch.to_string());
+    }
+    Ok(url)
+}
+
+/// Compile a complete URL glob. The returned expression also works in
+/// JavaScript, so local waits and native network interception can share
+/// one interpretation of escapes, alternation and directory boundaries.
+pub fn url_glob_regex(glob: &str, base: Option<&str>, socket: bool) -> Result<regex::Regex> {
+    let resolved = resolve_url_glob(glob, base, socket)?;
+    let mut chars = resolved.chars().peekable();
+    let mut group = false;
+    let mut slash = false;
     let mut pattern = String::from("^");
     while let Some(c) = chars.next() {
         match c {
-            '*' if chars.next_if_eq(&'*').is_some() => pattern.push_str(".*"),
+            '\\' => pattern.push_str(&regex::escape(&chars.next().unwrap_or('\\').to_string())),
+            '*' if chars.next_if_eq(&'*').is_some() => {
+                while chars.next_if_eq(&'*').is_some() {}
+                if slash && chars.next_if_eq(&'/').is_some() {
+                    pattern.push_str("(?:.*/)?");
+                    continue;
+                }
+                pattern.push_str(".*");
+            }
             '*' => pattern.push_str("[^/]*"),
-            '{' => pattern.push_str("(?:"),
-            '}' => pattern.push(')'),
-            ',' if pattern.rfind("(?:") > pattern.rfind(')') => pattern.push('|'),
+            '{' => {
+                ensure!(!group, "invalid URL glob: nested '{{' is not supported");
+                group = true;
+                pattern.push_str("(?:");
+            }
+            '}' => {
+                ensure!(group, "invalid URL glob: unmatched '}}'");
+                group = false;
+                pattern.push(')');
+            }
+            ',' if group => pattern.push('|'),
             _ => pattern.push_str(&regex::escape(&c.to_string())),
         }
+        slash = c == '/';
     }
+    ensure!(!group, "invalid URL glob: unmatched '{{'");
     pattern.push('$');
     Ok(regex::RegexBuilder::new(&pattern)
         .size_limit(1 << 20)
         .build()?)
+}
+
+fn pattern(glob: &str) -> Result<regex::Regex> {
+    url_glob_regex(glob, None, false)
 }
 
 /// A native browser instance. Dropping a launched browser releases only

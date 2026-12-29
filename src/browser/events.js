@@ -112,7 +112,8 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
     owner.listenerCount=name=>listeners.get(name)?.length??0
     owner.listeners=name=>(listeners.get(name)||[]).map(item=>item.fn)
     owner.eventNames=()=>Array.from(listeners.keys())
-    owner.waitForEvent=async(name,opts={})=>{
+    owner.waitForEvent=(name,opts={})=>wait(name,opts)
+    async function wait(name,opts,initial,navigation){
         const predicate=typeof opts==="function"?opts:opts.predicate
         const ms=opts.timeout??timeout()??30000
         if(local(name))return __chListen(owner,name,opts,ms,delay)
@@ -125,6 +126,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
             }
             if(name==="dialog"){dialog=true;waitingForDialog++}
             let after=await start(name)
+            if(initial && active() && await predicate(initial()))return null
             while(active()){
                 const waitMs=Math.max(0,Math.min(200,end-Date.now()))
                 const batch=await command("events",{event:name,after,waitMs,contextWide:wide})
@@ -133,6 +135,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
                     if(!active())return
                     const value=await decode(row)
                     if(active() && (!predicate || await predicate(value))){
+                        if(navigation)return row.data.sameDocument?null:row.data.loaderId
                         if(active() && dialog)value._observed=true
                         return value
                     }
@@ -163,6 +166,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
     }
     return {
         active,
+        navigation:(opts,initial)=>wait("framenavigated",opts,initial,true),
         wantsDialog:()=>waitingForDialog>0 || listeners.has("dialog"),
         emit,
         async before() {
@@ -193,22 +197,13 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
     }
 }
 
-function __chMatchURL(expected) {
-    if(typeof expected==="function")return expected
-    if(expected instanceof RegExp)return value=>{expected.lastIndex=0;return expected.test(value.url())}
-    let pattern="^",group=0
-    const value=String(expected)
-    for(let i=0;i<value.length;i++){
-        const c=value[i]
-        if(c==="*" && value[i+1]==="*"){i++;pattern+=".*"}
-        else if(c==="*")pattern+="[^/]*"
-        else if(c==="{"){pattern+="(?:";group++}
-        else if(c==="}" && group){pattern+=")";group--}
-        else if(c==="," && group)pattern+="|"
-        else pattern+="\\.^$+?()[]|".includes(c)?"\\"+c:c
-    }
-    const re=new RegExp(pattern+"$")
-    return row=>re.test(row.url())
+// Request and response predicates receive their rich objects. A navigation
+// predicate instead receives the committed URL of the matching frame.
+function __chMatchURL(expected,base,asURL=false,socket=false) {
+    if(typeof expected==="function")return asURL?value=>expected(new URL(value.url())):expected
+    if(expected==null||expected==="")return ()=>true
+    const re=expected instanceof RegExp?expected:new RegExp(__chURLGlob(String(expected),base,socket))
+    return row=>{re.lastIndex=0;return re.test(row.url())}
 }
 
 function __chBytes(value) {

@@ -1153,6 +1153,16 @@ await page.close({runBeforeUnload:true})
 if (!page.isClosed()) await page.bringToFront()
 ```
 
+导航等待中的函数接收 `URL`，例如 `await page.waitForURL(url => url.pathname === "/done")`。等待请求和响应时，函数接收对应的 `Request` 和 `Response`。先开始等待再触发导航，避免错过立即完成的请求。
+
+```js
+const reply = page.waitForResponse("/api/**/{cart,checkout}?currency=CNY")
+await page.getByRole("button", {name: "结账"}).click()
+return (await reply).status()
+```
+
+示例使用当前上下文的 `baseURL`。以 `*` 开头的模式跨来源匹配。单个 `*` 不跨越路径分隔符，`/**/` 可匹配零层或多层目录，`?` 代表查询分隔符，花括号内用逗号分隔备选值。URL 等待、框架查找、网络路由和 HAR 过滤共用这套规则。
+
 事件等待可传入 `{signal: controller.signal}`。调用 `controller.abort(reason)` 会结束这一次等待并移除对应的临时监听器，异常名为 `AbortError`，`cause` 保留原始原因。设 `timeout: 0` 可以关闭超时，仍可主动取消。页面、上下文、调试会话、Worker、WebSocket 和 WebMCP 都支持这一用法。用 `prependListener` 将监听器放在同名事件的队首，`prependOnceListener` 只响应本对象的第一次匹配事件。
 
 也可以先调用 `page.waitForEvent("dialog")`，在收到确认框后决定。拒绝时文档和已有句柄仍可用。接受后可通过 `page.waitForEvent("close")` 确认页面已关闭。`browser.newPage()` 创建的单页上下文在关闭时会直接释放整个上下文。

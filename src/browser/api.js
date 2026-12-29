@@ -1031,7 +1031,8 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 async clearConsoleMessages(){await run("console",{onlyMessages:true,clear:true})},
                 async clearPageErrors(){await run("page-errors",{clear:true})},
                 waitForTimeout:ms=>run("wait-for-timeout",{ms,timeout:ms+1000}),
-                waitForURL:(url,opts)=>run("wait-for-url",{...opts,url:pattern(url)}),
+                waitForURL:(url,opts={})=>typeof url==="function" || url instanceof RegExp
+                    ?waitNavigation(url,opts,true):run("wait-for-url",{...opts,url:pattern(url)}),
                 waitForLoadState:(state="load",opts)=>run("wait-for-load-state",{...opts,state}),
                 requestGC:()=>run("request-gc"),dragAndDrop:(from,to,opts)=>loc(steps(from),"one").dragTo(to,opts),
                 recording:{start:()=>run("recording-start"),read:()=>run("recording-read"),
@@ -1221,17 +1222,35 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 (_,owner)=>owner===(frame?page:page.mainFrame()),()=>undefined)
             page._events=events
             page._decode=decode
-            page.waitForRequest=(match,opts)=>page.waitForEvent("request",{...opts,predicate:__chMatchURL(match)})
+            page.waitForRequest=(match,opts)=>page.waitForEvent("request",{...opts,predicate:__chMatchURL(match,page._baseURL())})
             page.waitForWebSocket=opts=>page.waitForEvent("websocket",opts)
-            page.waitForResponse=(match,opts)=>page.waitForEvent("response",{...opts,predicate:__chMatchURL(match)})
-            page.waitForNavigation=async opts=>{
-                const match=opts?.url?__chMatchURL(opts.url):null
-                const navigated=await page.waitForEvent("framenavigated",{...opts,predicate:f=>f===(frame?page:page.mainFrame()) && (!match || match(f))})
-                await page.waitForLoadState(opts?.waitUntil??"load",opts)
-                const loaderId=navigated._loader()
-                if(!loaderId)return null
-                return traffic.navigation(await raw("request-metadata",{document:true,loaderId}))
+            page.waitForResponse=(match,opts)=>page.waitForEvent("response",{...opts,predicate:__chMatchURL(match,page._baseURL())})
+            // Read the current frame only after reserving a cursor. A
+            // same-task navigation can commit between the two operations.
+            // Its event remains visible even if the predicate is async.
+            async function waitNavigation(url,opts,includeCurrent){
+                const defaults=context(state.ctx)._options
+                const ms=opts.timeout??state.navigationTimeout??defaults.navigationTimeout??state.timeout??defaults.timeout??navigationTimeout??timeout??30000
+                const end=ms?Date.now()+ms:Infinity
+                const selectedFrame=()=>frame?page:page.mainFrame()
+                const matches=__chMatchURL(url,page._baseURL(),true)
+                const key=await events.navigation({
+                    timeout:ms,signal:opts.signal,
+                    predicate:target=>target===selectedFrame() && matches(target)
+                },includeCurrent?selectedFrame:null)
+                __chCheckSignal(opts.signal)
+                const phase=opts.waitUntil??"load"
+                if(phase!=="commit"){
+                    const left=ms?Math.max(1,end-Date.now()):0
+                    await page.waitForLoadState(phase,{timeout:left,signal:opts.signal})
+                }
+                // A hash change or history update has no new HTTP
+                // response even though the frame keeps its old loader.
+                if(includeCurrent)return
+                if(!key)return null
+                return traffic.navigation(await raw("request-metadata",{document:true,loaderId:key}))
             }
+            page.waitForNavigation=(opts={})=>waitNavigation(opts.url,opts,false)
             page.requests=async()=>(await raw("requests",{all:true,static:true,limit:100,metadata:true})).map(row=>traffic(row).request)
             for (const action of ["click","dblclick","tap","hover","check","uncheck","focus","fill","press","type","getAttribute",
                 "setChecked","selectOption","setInputFiles","dispatchEvent","innerText","innerHTML","textContent","inputValue",

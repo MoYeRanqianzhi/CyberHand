@@ -502,28 +502,12 @@ impl Root {
 fn utilities(method: &str, p: &Value) -> Result<Value> {
     match method {
         "globToRegex" => {
-            let mut pattern = text(p, "glob")?.to_owned();
-            if !pattern.starts_with('*')
-                && let Some(base) = p["baseURL"].as_str()
-            {
-                let mut origin = url::Url::parse(base)?;
-                if p["webSocketUrl"] == true && matches!(origin.scheme(), "http" | "https") {
-                    let scheme = if origin.scheme() == "https" {
-                        "wss"
-                    } else {
-                        "ws"
-                    };
-                    origin
-                        .set_scheme(scheme)
-                        .map_err(|_| anyhow::anyhow!("invalid WebSocket base URL"))?;
-                }
-                pattern = origin
-                    .join(&pattern)?
-                    .to_string()
-                    .replace("%7B", "{")
-                    .replace("%7D", "}");
-            }
-            Ok(json!({"regex":crate::browser::pattern(&pattern)?.as_str()}))
+            let pattern = crate::browser::url_glob_regex(
+                text(p, "glob")?,
+                p["baseURL"].as_str(),
+                p["webSocketUrl"] == true,
+            )?;
+            Ok(json!({"regex":pattern.as_str()}))
         }
         "asLocatorDescription" => {
             let description = super::recorder::describe(text(p, "selector")?, &p["sdkLanguage"]);

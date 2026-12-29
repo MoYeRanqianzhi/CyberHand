@@ -1370,7 +1370,7 @@ impl Instance {
                 }
                 return Ok(result);
             }
-            "route-from-har" | "har-start" => {
+            "route-from-har" | "har-start" | "route" | "unroute" | "wait-for-url" => {
                 let tab = p["tab"].as_str().unwrap_or(self.browser.selected());
                 let name = p["context"]
                     .as_str()
@@ -1378,14 +1378,21 @@ impl Instance {
                 let profile = name
                     .and_then(|key| self.contexts.get(key))
                     .unwrap_or(&self.profile);
-                if let Some(base) = profile.base_url() {
-                    for key in ["urlFilter", "pattern", "url"] {
-                        if let Some(path) = p[key]
-                            .as_str()
-                            .filter(|s| !s.starts_with('*') && !s.contains("://"))
-                        {
-                            p[key] = json!(reqwest::Url::parse(base)?.join(path)?.as_str());
-                        }
+                // Resolve registration and removal against the same
+                // context, including when another tab is selected.
+                let keys: &[&str] = match action {
+                    "har-start" => &["urlFilter"],
+                    "route-from-har" => &["pattern", "url"],
+                    "wait-for-url" => &["url"],
+                    _ => &["pattern"],
+                };
+                for &key in keys {
+                    if let Some(glob) = p[key].as_str() {
+                        p[key] = json!(cyberhand_computer_use::browser::resolve_url_glob(
+                            glob,
+                            profile.base_url(),
+                            false
+                        )?);
                     }
                 }
             }
