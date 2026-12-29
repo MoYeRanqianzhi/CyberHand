@@ -44,6 +44,7 @@ pub(super) struct Object {
 #[derive(Default)]
 pub(super) struct Access {
     pub device: Option<super::android::ContextOwner>,
+    pub driver: Option<super::driver::LaunchReply>,
     pub member: Option<super::room::Member>,
     pub forward: Option<Box<super::forward::Forward>>,
 }
@@ -71,6 +72,7 @@ pub(super) struct Channel {
     outgoing: Vec<Value>,
     closing: bool,
     device_child: bool,
+    persistent: bool,
     pub(super) member: Option<super::room::Member>,
     forward: Option<Box<super::forward::Forward>>,
 }
@@ -165,10 +167,26 @@ impl Channel {
             outgoing: Vec::new(),
             closing: false,
             device_child: access.device.is_some(),
+            persistent: access.driver.as_ref().is_some_and(|d| d.persistent),
             member: access.member,
             forward: access.forward,
         };
         peer.browser.wire.state(|s| s.sessions.connect(peer.run));
+        if let Some(owner) = access.driver {
+            // The driver has already initialized Playwright and the three
+            // BrowserTypes. Publish only this launch under its issuing type.
+            let guid = peer.publish_browser(&owner.parent);
+            peer.publish_existing(&guid, &owner.options)?;
+            let mut result = json!({"browser":reference(&guid)});
+            if let Ok(context) = peer.context("") {
+                result[if owner.persistent {
+                    "context"
+                } else {
+                    "defaultContext"
+                }] = reference(&context);
+            }
+            peer.reply(owner.id, Ok(result));
+        }
         if let Some(owner) = access.device {
             // An Android context is owned directly by the remote
             // device. Publish only its pages, never a Browser object
@@ -572,6 +590,14 @@ impl Channel {
             init["socksSupport"] = reference(&guid);
             self.forward.as_mut().unwrap().guid = guid;
         }
+        let browser = self.publish_browser("");
+        init["preLaunchedBrowser"] = reference(&browser);
+        let playwright = self.create("", "Playwright", &root, init, Value::Null);
+        self.publish_existing(&browser, &json!({}))?;
+        Ok(json!({"playwright":reference(&playwright)}))
+    }
+
+    fn publish_browser(&mut self, parent: &str) -> String {
         let family = self.browser.engine().family();
         let version = self
             .browser
@@ -581,18 +607,27 @@ impl Channel {
         // Playwright's standard initializer does not promise isolated
         // reuse. Advertise the per-connection slot explicitly so guests
         // never reset a different connection's browser-wide checkout.
-        let browser = self.create(
-            "",
+        self.create(
+            parent,
             "Browser",
-            &root,
+            &Scope::default(),
             json!({"name":family,"browserName":family,"version":version,
             "userAgent":self.browser.user_agent(),"contextReuseScope":"connection"}),
             Value::Null,
-        );
-        init["preLaunchedBrowser"] = reference(&browser);
-        let playwright = self.create("", "Playwright", &root, init, Value::Null);
+        )
+    }
+
+    fn publish_existing(&mut self, browser: &str, options: &Value) -> Result<()> {
         for name in self.browser.contexts.keys().cloned().collect::<Vec<_>>() {
-            self.publish_context(&browser, &name, json!({}));
+            self.publish_context(
+                browser,
+                &name,
+                if name.is_empty() {
+                    options.clone()
+                } else {
+                    json!({})
+                },
+            );
         }
         for tab in self.browser.tabs() {
             self.publish_page(&tab)?;
@@ -602,7 +637,7 @@ impl Channel {
                 self.publish_service_worker(&worker.id, &worker.context, &worker.url);
             }
         }
-        Ok(json!({"playwright":reference(&playwright)}))
+        Ok(())
     }
 
     pub(super) fn publish_context(&mut self, parent: &str, name: &str, options: Value) -> String {
@@ -934,7 +969,9 @@ impl Channel {
                 let page = self.publish_page(&tab)?;
                 json!({"page":reference(&page)})
             }
-            ("BrowserContext", "close") if self.device_child => {
+            ("BrowserContext", "close")
+                if self.device_child || (self.persistent && scope.context.is_empty()) =>
+            {
                 self.close_targets("");
                 self.emit(guid, "close", json!({}));
                 self.dispose(guid);

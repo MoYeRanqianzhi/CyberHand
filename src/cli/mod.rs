@@ -12,6 +12,7 @@ use cyberhand_computer_use::{
     screenshot::Screenshot,
 };
 mod agent_input;
+mod browser_driver;
 mod browser_server;
 mod mcp;
 pub(crate) mod resident;
@@ -60,6 +61,8 @@ enum Cli {
     ShowTrace(trace::Show),
     /// Show a test report directory, HTML file or ZIP on loopback.
     ShowReport(show_report::Args),
+    /// Serve a trusted local Playwright SDK over binary stdin and stdout.
+    RunDriver,
     /// Serve Playwright clients on loopback with one process per connection.
     RunServer(browser_server::Run),
     /// Launch one browser and serve private Playwright contexts on loopback.
@@ -378,6 +381,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             *out = args.execute(home).await?;
             Ok(())
         }
+        Cli::RunDriver => Box::pin(browser_driver::serve()).await,
         Cli::RunServer(args) => Box::pin(args.execute(home)).await,
         Cli::LaunchServer(args) => Box::pin(args.execute(home)).await,
         Cli::Browser(args) => {
@@ -583,7 +587,7 @@ pub fn run_cli() {
     // Foreground protocol servers own the interrupt while draining sessions.
     let protocol = matches!(
         entry.as_deref(),
-        Some("mcp" | "run-test-mcp-server" | "run-server" | "launch-server")
+        Some("mcp" | "run-test-mcp-server" | "run-server" | "launch-server" | "run-driver")
     );
     let parsed = if entry.as_deref() == Some("mcp") {
         Cli::try_parse_from(crate::browser::mcp::environment::arguments())

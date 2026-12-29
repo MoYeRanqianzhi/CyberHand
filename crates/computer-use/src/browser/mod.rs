@@ -103,7 +103,7 @@ pub use request::{ApiRequestContext, ApiResponse, PreparedFetch};
 use serde_json::{Value, json};
 pub use server::{
     BrowserServer, PlaywrightServer, PlaywrightServerMode, PlaywrightServerOptions, RecorderMode,
-    RecorderOptions, ServerOptions,
+    RecorderOptions, ServerOptions, run_playwright_driver,
 };
 pub use session::{CdpEvent, CdpSession, ChromiumTrace, ChromiumTracingOptions};
 pub use settings::{

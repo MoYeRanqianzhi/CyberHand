@@ -1,0 +1,317 @@
+//! Playwright SDK driver for a trusted, local parent. The root grants
+//! browser types, then routes each browser, context and page to exactly
+//! one child channel. Closing stdin retires them all together.
+use super::{
+    channel::{Access, Channel, reference, response, types},
+    operations,
+    relay::{Children, Relay, publish},
+};
+use crate::browser::{
+    Browser, CdpOptions, Engine, Launch, actions::text, devices, wire::Transport,
+};
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{
+    StreamExt,
+    future::{AbortHandle, Abortable, BoxFuture},
+    stream::FuturesUnordered,
+};
+use serde_json::{Value, json};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+use tokio::{
+    sync::{mpsc, watch},
+    time::timeout,
+};
+
+pub(super) struct LaunchReply {
+    pub id: Value,
+    pub parent: String,
+    pub persistent: bool,
+    pub options: Value,
+}
+
+struct Started {
+    browser: Browser,
+    reply: LaunchReply,
+    attached: bool,
+}
+
+impl Started {
+    async fn serve(self, relay: Relay) -> Result<()> {
+        let guest = self
+            .browser
+            .guest_view(self.attached || self.reply.persistent);
+        let (_shutdown, closing) = watch::channel(());
+        let (_published, visible) = watch::channel(guest.contexts.values().cloned().collect());
+        let access = Access {
+            driver: Some(self.reply),
+            ..Default::default()
+        };
+        let result = Box::pin(Channel::serve(guest, relay, closing, visible, access)).await;
+        result.and(Box::pin(self.browser.close()).await)
+    }
+}
+
+// SDKs serialize environment overrides as ordered name/value entries.
+// Only the trusted driver accepts local path and process overrides.
+// They are never read by the WebSocket browser service.
+fn launch_options(engine: Engine, p: &Value) -> Result<Launch> {
+    let mut args = json!({"browser":engine});
+    operations::copy(
+        p,
+        &mut args,
+        "args ignoreDefaultArgs chromiumSandbox firefoxUserPrefs webkitSettings proxy",
+    );
+    if let Some(channel) = p.get("channel") {
+        let channel: Engine = serde_json::from_value(channel.clone())?;
+        ensure!(
+            channel.family() == engine.family(),
+            "browser and channel do not match"
+        );
+        args["browser"] = json!(channel);
+    }
+    if let Some(path) = path(p, "executablePath")? {
+        args["executable"] = json!(path);
+    }
+    if let Some(flag) = p.get("headless") {
+        args["headed"] = json!(!flag.as_bool().context("invalid headless setting")?);
+    }
+    if p["ignoreAllDefaultArgs"] == true {
+        args["ignoreDefaultArgs"] = json!(true);
+    }
+    if let Some(values) = p.get("env") {
+        let mut env = json!({});
+        for pair in values.as_array().context("expected environment entries")? {
+            env[text(pair, "name")?] = Value::String(text(pair, "value")?.to_owned());
+        }
+        args["env"] = env;
+    }
+    let mut options: Launch = serde_json::from_value(args)?;
+    options.artifacts.root = path(p, "artifactsDir")?;
+    options.artifacts.downloads = path(p, "downloadsPath")?;
+    options.artifacts.traces = path(p, "tracesDir")?;
+    Ok(options)
+}
+
+fn path(p: &Value, key: &str) -> Result<Option<PathBuf>> {
+    p.get(key)
+        .map(|v| -> Result<PathBuf> {
+            let raw = v
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("expected non-empty path")?;
+            Ok(std::path::absolute(raw)?)
+        })
+        .transpose()
+}
+
+async fn launch(engine: Engine, message: Value) -> Result<Started> {
+    let method = text(&message, "method")?;
+    let p = &message["params"];
+    let ms = message["metadata"]["timeout"]
+        .as_f64()
+        .unwrap_or(30_000.)
+        .ceil()
+        .clamp(0., 300000.) as u64;
+    let delay = p
+        .get("slowMo")
+        .map(|n| {
+            n.as_f64()
+                .filter(|v| (0.0..=300000.).contains(v))
+                .context("invalid slowMo")
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let persistent = method == "launchPersistentContext";
+    let attached = method == "connectOverCDP";
+    let mut options = json!({});
+    let browser = if attached {
+        let mut cdp = CdpOptions::default();
+        if let Some(headers) = p.get("headers") {
+            cdp.headers = serde_json::from_value(operations::headers(headers)?)?;
+        }
+        cdp.timeout = Duration::from_millis(if ms == 0 { 300000 } else { ms });
+        cdp.is_local = p["isLocal"] == true;
+        cdp.no_defaults = p["noDefaults"] == true;
+        cdp.artifacts.root = path(p, "artifactsDir")?;
+        let endpoint = text(p, "endpointURL")?;
+        match engine {
+            Engine::Firefox => bail!("Firefox requires a Juggler transport"),
+            Engine::WebKit => Box::pin(Browser::connect_webkit(endpoint, cdp)).await?,
+            _ => Box::pin(Browser::connect_over_cdp(endpoint, cdp)).await?,
+        }
+    } else {
+        ensure!(
+            matches!(method, "launch" | "launchPersistentContext"),
+            "unsupported browser type method {method}"
+        );
+        let mut settings = launch_options(engine, p)?;
+        settings.timeout = Some(ms);
+        if persistent {
+            let dir = text(p, "userDataDir")?;
+            if !dir.is_empty() {
+                settings.profile = Some(std::path::absolute(dir)?);
+            }
+            let mut browser = Box::pin(Browser::launch(settings)).await?;
+            // Do not echo process options, secrets or storage to observers.
+            operations::copy(
+                p,
+                &mut options,
+                "acceptDownloads baseURL bypassCSP colorScheme contrast deviceScaleFactor forcedColors geolocation hasTouch isMobile javaScriptEnabled locale noDefaultViewport offline permissions reducedMotion screen serviceWorkers strictSelectors timezoneId userAgent viewport",
+            );
+            if options.get("viewport").is_none() && options["noDefaultViewport"] != true {
+                options["viewport"] = json!({"width":1280,"height":720});
+            }
+            let mut ctx = options.clone();
+            operations::copy(
+                p,
+                &mut ctx,
+                "storageState httpCredentials clientCertificates ignoreHTTPSErrors recordVideo",
+            );
+            if let Some(headers) = p.get("extraHTTPHeaders") {
+                ctx["extraHTTPHeaders"] = operations::headers(headers)?;
+            }
+            if let Err(error) = Box::pin(browser.configure_context(None, &ctx, true)).await {
+                let _ = Box::pin(browser.close()).await;
+                return Err(error);
+            }
+            browser
+        } else {
+            Box::pin(Browser::launch_for_server(settings)).await?
+        }
+    };
+    browser.set_slow_mo(Duration::from_secs_f64(delay / 1000.));
+    Ok(Started {
+        browser,
+        attached,
+        reply: LaunchReply {
+            id: message["id"].clone(),
+            parent: text(&message, "guid")?.into(),
+            persistent,
+            options,
+        },
+    })
+}
+
+fn initialize(out: &mut Vec<Value>, id: Value) -> HashMap<String, Engine> {
+    let mut engines = HashMap::new();
+    let mut init = types(|kind, mut fields| {
+        let engine = match fields["name"].as_str() {
+            Some("chromium") => Some(Engine::Chromium),
+            Some("firefox") => Some(Engine::Firefox),
+            Some("webkit") => Some(Engine::WebKit),
+            _ => None,
+        };
+        if let Some(e) = engine
+            && let Ok(executable) = e.executable()
+        {
+            fields["executablePath"] = json!(executable);
+        }
+        let guid = publish(out, "", kind, fields);
+        if let Some(e) = engine {
+            engines.insert(guid.clone(), e);
+        }
+        guid
+    });
+    let descriptors: Vec<_> = devices()
+        .iter()
+        .map(|(name, device)| json!({"name":name,"descriptor":device}))
+        .collect();
+    let tools = publish(
+        out,
+        "",
+        "LocalUtils",
+        json!({"deviceDescriptors":descriptors}),
+    );
+    init["utils"] = reference(&tools);
+    let sdk = publish(out, "", "Playwright", init);
+    out.push(response(id, Ok(json!({"playwright":reference(&sdk)}))));
+    engines
+}
+
+/// Serve a trusted local Playwright SDK over a framed transport until EOF.
+/// The parent can choose native executables, environment, profiles and
+/// local debugger endpoints. Never expose this API on a network listener
+/// or pass it messages from an untrusted tool or browser document. For
+/// isolated WebSocket clients use [super::PlaywrightServer] instead.
+pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
+    let Some(first) = stream.receive().await? else {
+        return Ok(());
+    };
+    ensure!(
+        first["guid"] == "" && first["method"] == "initialize",
+        "invalid driver initializer"
+    );
+    let mut out = Vec::new();
+    let engines = initialize(&mut out, first["id"].clone());
+    let (tx, mut messages) = mpsc::channel(64);
+    let mut children = Children::new(tx);
+    let mut active = HashMap::<Value, AbortHandle>::new();
+    let mut pending = FuturesUnordered::<BoxFuture<'static, (Value, Result<Started>)>>::new();
+    let result = async {
+        loop {
+            if !out.is_empty() {
+                for value in out.drain(..){ stream.send(value).await?; }
+                stream.flush().await?;
+            }
+            tokio::select! {
+                Some((key,message))=messages.recv()=>children.forward(key,message,&mut out)?,
+                _=children.tasks.join_next(),if !children.tasks.is_empty()=>{},
+                Some((id,result))=pending.next(),if !pending.is_empty()=>{
+                    active.remove(&id);
+                    match result {
+                        Ok(started)=>{
+                            let relay=children.relay();
+                            children.inflight.insert(id,relay.key);
+                            children.start(relay.key,started.serve(relay));
+                        }
+                        Err(error)=>out.push(response(id,Err(error))),
+                    }
+                }
+                incoming=stream.receive()=>{
+                    let Some(message)=incoming? else {return Ok(())};
+                    let method=text(&message,"method")?;
+                    if method=="__waitInfo__"{continue}
+                    if method=="__abort__" {
+                        if let Some(handle)=active.get(&message["params"]["id"]){handle.abort()}
+                        else{let _=children.deliver(message);}
+                        continue
+                    }
+                    let id=message["id"].clone();
+                    ensure!((id.as_u64().is_some_and(|i|i>0)||id.as_str().is_some_and(|s|!s.is_empty()&&s.len()<=128))
+                        && !active.contains_key(&id) && !children.inflight.contains_key(&id),"invalid driver command ID");
+                    if active.len()+children.inflight.len()>=128 {
+                        out.push(response(id,Err(anyhow::anyhow!("too many pending driver commands"))));
+                        continue
+                    }
+                    let guid=text(&message,"guid")?;
+                    if let Some(&engine)=engines.get(guid){
+                        if active.len()+children.senders.len()>=16 {
+                            out.push(response(id,Err(anyhow::anyhow!("close a driver browser first"))));
+                            continue
+                        }
+                        let (stop,cancel)=AbortHandle::new_pair();
+                        active.insert(id.clone(),stop);
+                        pending.push(Box::pin(async move {
+                            let result=Abortable::new(Box::pin(launch(engine,message)),cancel).await
+                                .unwrap_or_else(|_|Err(anyhow::anyhow!("operation aborted")));
+                            (id,result)
+                        }));
+                    } else if let Err(error)=children.deliver(message) {
+                        out.push(response(id,Err(error)));
+                    }
+                }
+            }
+        }
+    }.await;
+    // Stop dispatch first. Dropping both queues unblocks children even
+    // if the parent exited while a large frame was waiting to be written.
+    drop(pending);
+    drop(messages);
+    children.senders.clear();
+    let _ = timeout(Duration::from_secs(16), async {
+        while children.tasks.join_next().await.is_some() {}
+    })
+    .await;
+    stream.close().await;
+    result
+}

@@ -6,6 +6,7 @@ use super::{
     ServerOptions,
     channel::{Channel, reference, response, types},
     operations,
+    relay::{Children, Relay, event, publish},
     transport::Socket,
 };
 use crate::browser::{
@@ -31,10 +32,9 @@ use std::{
 };
 use tokio::{
     sync::{mpsc, watch},
-    task::{JoinHandle, JoinSet},
+    task::JoinHandle,
     time::{sleep, timeout},
 };
-use uuid::Uuid;
 
 /// A single-client loopback WebSocket. Dropping the owner revokes the
 /// listener and the device. Disconnecting a remote client permits a
@@ -110,19 +110,6 @@ pub(super) struct ContextOwner {
     pub guid: String,
     pub id: Value,
     pub options: Value,
-}
-
-fn event(guid: &str, method: &str, params: Value) -> Value {
-    json!({"guid":guid,"method":method,"params":params})
-}
-fn publish(queue: &mut Vec<Value>, owner: &str, kind: &str, init: Value) -> String {
-    let guid = format!("{kind}@{}", Uuid::new_v4().simple());
-    queue.push(event(
-        owner,
-        "__create__",
-        json!({"guid":guid,"type":kind,"initializer":init}),
-    ));
-    guid
 }
 
 type Views = BTreeMap<String, AndroidWebView>;
@@ -314,31 +301,6 @@ async fn operate(
     Ok(Outcome::Data(Value::Null))
 }
 
-// The parent is the sole writer to the WebSocket. Child channels send
-// their normal create/dispose messages through this bounded queue, so
-// an object can only route requests back to its originating channel.
-type Output = mpsc::Sender<(Uuid, Value)>;
-struct Relay {
-    key: Uuid,
-    output: Output,
-    input: mpsc::Receiver<Value>,
-}
-impl Transport for Relay {
-    async fn receive(&mut self) -> Result<Option<Value>> {
-        Ok(self.input.recv().await)
-    }
-    async fn send(&mut self, value: Value) -> Result<()> {
-        self.output
-            .send((self.key, value))
-            .await
-            .context("Android client closed")
-    }
-    async fn flush(&mut self) -> Result<()> {
-        Ok(())
-    }
-    async fn close(&mut self) {}
-}
-
 async fn browser_child(mut browser: Browser, owner: ContextOwner, relay: Relay) -> Result<()> {
     let native = browser.context_id(None)?;
     browser.contexts.insert(String::new(), native.clone());
@@ -383,106 +345,6 @@ async fn socket_child(mut socket: AndroidSocket, guid: String, mut relay: Relay)
         }
     }
     Ok(())
-}
-
-struct Children {
-    senders: HashMap<Uuid, mpsc::Sender<Value>>,
-    objects: HashMap<String, Uuid>,
-    inflight: HashMap<Value, Uuid>,
-    roots: HashMap<Uuid, String>,
-    tasks: JoinSet<()>,
-    output: Output,
-}
-
-impl Children {
-    fn new(output: Output) -> Self {
-        Self {
-            senders: Default::default(),
-            objects: Default::default(),
-            inflight: Default::default(),
-            roots: Default::default(),
-            tasks: JoinSet::new(),
-            output,
-        }
-    }
-    fn relay(&mut self) -> Relay {
-        let (tx, input) = mpsc::channel(32);
-        let key = Uuid::new_v4();
-        self.senders.insert(key, tx);
-        Relay {
-            key,
-            input,
-            output: self.output.clone(),
-        }
-    }
-    fn start(&mut self, key: Uuid, work: impl Future<Output = Result<()>> + Send + 'static) {
-        let output = self.output.clone();
-        self.tasks.spawn(async move {
-            let _ = work.await;
-            let _ = output.send((key, Value::Null)).await;
-        });
-    }
-    fn deliver(&mut self, message: Value) -> Result<()> {
-        let abort = message["method"] == "__abort__";
-        let key = if abort {
-            self.inflight.get(&message["params"]["id"])
-        } else {
-            self.objects.get(text(&message, "guid")?)
-        };
-        let key = *key.context("object is closed or belongs to another connection")?;
-        let id = message["id"].clone();
-        self.senders[&key]
-            .try_send(message)
-            .context("Android context unavailable or busy")?;
-        if !abort {
-            self.inflight.insert(id, key);
-        }
-        Ok(())
-    }
-    fn forward(&mut self, key: Uuid, message: Value, out: &mut Vec<Value>) -> Result<()> {
-        if message.is_null() {
-            if let Some(guid) = self.roots.remove(&key) {
-                out.push(event(&guid, "close", json!({})));
-                out.push(event(&guid, "__dispose__", json!({"reason":"scopeClosed"})));
-            }
-            self.senders.remove(&key);
-            self.objects.retain(|_, owner| *owner != key);
-            self.inflight.retain(|id, owner| {
-                if *owner != key {
-                    return true;
-                }
-                out.push(response(
-                    id.clone(),
-                    Err(anyhow::anyhow!("Android context closed")),
-                ));
-                false
-            });
-            return Ok(());
-        }
-        if let Some(id) = message.get("id") {
-            self.inflight.remove(id);
-        }
-        match message["method"].as_str() {
-            Some("__create__") => {
-                let guid = text(&message["params"], "guid")?.to_owned();
-                ensure!(self.objects.len() < 16384, "too many Android objects");
-                self.objects.insert(guid.clone(), key);
-                if message["params"]["type"] == "BrowserContext" {
-                    self.roots.insert(key, guid);
-                }
-            }
-            Some("__dispose__") => {
-                let guid = text(&message, "guid")?;
-                self.objects.remove(guid);
-                if self.roots.get(&key).is_some_and(|v| v == guid) {
-                    self.roots.remove(&key);
-                }
-            }
-            _ => {}
-        }
-        out.push(message);
-        Ok(())
-    }
 }
 
 async fn serve(device: Arc<AndroidDevice>, mut stream: impl Transport) -> Result<()> {

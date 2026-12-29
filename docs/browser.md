@@ -625,6 +625,12 @@ async fn inspect(endpoint: &str) -> anyhow::Result<String> {
 }
 ```
 
+### 供本地 SDK 启动
+
+语言绑定可以启动 `ch run-driver`，在标准输入输出上传递 Playwright 通道消息。每帧是四字节小端长度和对应字节数的 UTF-8 JSON，最多 64 MiB。第一条消息是根对象的 `initialize`，返回浏览器类型和设备目录。可从同一管道多次启动浏览器、创建持久上下文，或通过 `connectOverCDP` 接入 Chromium、WebKit。关闭输入时会释放所有连接并关闭驱动启动的浏览器。Rust 宿主可将自己的消息传输对象传给 `run_playwright_driver`。
+
+只允许可信的本机父进程访问这条管道。它具有选择程序、环境、资料目录、调试端点和文件的权限。请勿直接转发网页、模型或网络连接的输入。该接口按通道消息互通，绑定自带的驱动查找和版本选择仍由调用方配置。
+
 ### 供 Playwright 客户端连接
 
 需要让外部客户端创建独立页面时，启动一个本机服务器。将首次返回的 `result.endpoint` 交给受信任的 Playwright 客户端，使用同一浏览器类型的 `connect` 连接。地址本身授予控制权，请勿放入公开日志或网页。普通会话列表和 `server-status` 不返回地址。
