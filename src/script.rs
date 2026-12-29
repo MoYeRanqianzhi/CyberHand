@@ -391,22 +391,23 @@ impl Budget {
             // occupied. Each open handle reserves one control message.
             let control = name == "close";
             let phase = budget.phase();
-            if !control {
-                // A reporter's synchronous pull can only receive the next
-                // host-generated event. Large suites may emit far more
-                // events than an ordinary script can issue tool calls.
-                if name != "report" && budget.calls.fetch_add(1, Ordering::Relaxed) >= CALLS {
-                    return fail("4096 calls per script");
-                }
-                if budget.phases[phase].calls.load(Ordering::Relaxed) >= PENDING {
-                    return fail("at most 64 outstanding calls. Await earlier work first.");
-                }
+            if !control && budget.phases[phase].calls.load(Ordering::Relaxed) >= PENDING {
+                return fail("at most 64 outstanding calls. Await earlier work first.");
             }
             let mut args = match args.as_slice() {
                 [] => json!({}),
                 [value @ HostValue::Object(_)] => value.to_json().expect("plain object"),
                 _ => return fail("supply one argument object"),
             };
+            // A reporter pull and the two synchronous records around an
+            // action do not issue additional tools. The worker independently
+            // bounds the step journal and validates every event sequence.
+            let reporting = name == "report"
+                || name == "testRunner"
+                    && matches!(args["event"].as_str(), Some("step" | "stepEnd"));
+            if !control && !reporting && budget.calls.fetch_add(1, Ordering::Relaxed) >= CALLS {
+                return fail("4096 calls per script");
+            }
             // The synchronous snapshot matcher suspends this interpreter
             // until the host answers. Only one such payload can be in
             // flight, so larger image bytes cannot fill the tool queue.

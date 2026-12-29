@@ -221,6 +221,14 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             if(dialog._answer)await dialog._answer
         }
         function send(action,params={},overlays,signal,debuggerEvents){
+            // Page and context methods report before their first await,
+            // while the test's source location is still on the stack.
+            // Only direct session operations need a boundary here.
+            if(defaults.reportApi && ["open","close","connect","attach","detach","context-new","context-close","tab-new","bind","unbind"].includes(action))
+                return defaults.reportApi(action,params,()=>submitLogged(action,params,overlays,signal,debuggerEvents))
+            return submitLogged(action,params,overlays,signal,debuggerEvents)
+        }
+        function submitLogged(action,params,overlays,signal,debuggerEvents){
             const key=action==="context-close"?params.name:params.context || pages.get(params.tab)?.ctx
             const local=action==="context-close" || action==="tab-new" || params.contextWide || params.frames
                 ?contexts.get(key)?._options.logger??logger:logger
@@ -635,7 +643,10 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 const target=members()[0]
                 return (await send(action,{...params,contextWide:true,context:key??"",tab:target?.tab})).result
             }
-            const wide=(action,params)=>observe(()=>rawWide(action,params))
+            function wide(action,params={}){
+                const invoke=()=>observe(()=>rawWide(action,params))
+                return defaults.reportApi?defaults.reportApi(action,params,invoke):invoke()
+            }
             // Keep protocol receipts internal. Methods declared as
             // Promise<void> must resolve to undefined on both transports.
             async function configure(action,params){await wide(action,params)}
@@ -806,7 +817,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 async delete(id){await wide("credentials-delete",{id})}
             }
             ctx._services=__chServiceWorkers(ctx,wide,attachHandles)
-            ctx.request=__chRequestContext(wide,ctx)
+            ctx.request=__chRequestContext(wide,ctx,defaults)
             // Keep the tracing scope even when the last tab has closed
             // or when start() precedes the first page in this context.
             ctx.tracing=__chTracing(wide,(path,opts)=>startHar(path,opts),async()=>{if(manual)await manual.dispose()})
@@ -911,6 +922,11 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             }
             let internal=false
             function run(action,params={}) {
+                if(defaults.reportApi && !internal && !params._expect && action!=="assertion-value")
+                    return defaults.reportApi(action,params,()=>runAction(action,params),frames)
+                return runAction(action,params)
+            }
+            function runAction(action,params) {
                 const ctx=context(state.ctx)
                 if(ctx._channelDebug?.active()){
                     if(internal)params={...params,_debugInternal:true}
@@ -1574,7 +1590,8 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
             const name=options.session || autoName("server")
             const {logger,...settings}=options
             const start=()=>host({...settings,browser:launchChannel(settings),session:name,action:"launch-server"})
-            const row=sink(logger)?await logged(logger,"browserType.launchServer",start):await start()
+            const invoke=()=>sink(logger)?logged(logger,"browserType.launchServer",start):start()
+            const row=await (defaults.reportApi?defaults.reportApi("launch-server",{},invoke):invoke())
             const target={session:name,browserId:row.browserId}
             // A script can stop only its own server. Never expose a
             // native process, OS handles, Node or an arbitrary PID API.

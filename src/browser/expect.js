@@ -351,6 +351,16 @@ function __chExpect(delay,host) {
                         await checks(value,options,negated,mode)[name](...args)
                     }
                 }
+                if(test){
+                    const check=invoke
+                    // Record the failure before soft assertions consume
+                    // it. Retried probes stay within the same assertion.
+                    invoke=(...args)=>{
+                        const label=[mode,options.soft?"soft":"",negated?"not":"",name].filter(Boolean).join(" ")
+                        const title=options.message || "Expect "+JSON.stringify(label)
+                        return test._assert(title,()=>check(...args))
+                    }
+                }
                 result[name]=options.soft?(...args)=>{
                     try{
                         const value=invoke(...args)

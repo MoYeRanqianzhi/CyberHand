@@ -170,29 +170,41 @@ function __chSuite(api,browserDefaults) {
         const label=part?title+" "+part:title
         return timed(budget,label,()=>boxed==="self"?fn():step(title,fn,{location,subtitle:part},details))
     }
-    async function step(title,fn,options={},details){
+    async function step(title,fn,options,details){
+        return recordStep(title,fn,options,details)
+    }
+    // A matcher may throw before returning. Preserve that synchronous
+    // boundary, and keep asynchronous operations open until settlement.
+    function recordStep(title,fn,options={},details){
         const info=here()
         // A synchronous child can inherit the invocation directly.
         // After suspension use the enclosing step's source range, never
         // the last sibling started by Promise.all. Framework phases own
         // their whole callback even when it lives in a different module.
         const {offset,range,...location}=__chCallLocation(true)
+        // Only a user step owns a source range. An assertion and a
+        // page action inside it both resolve to that same range.
+        const owned=details?undefined:range
         const parent=invoking??Array.from(running).reverse().find(s=>s.phase ||
             (s.range && s.file===location.file && s.range[0]<=offset && offset<s.range[1] &&
-             (range?.[0]!==s.range[0] || range?.[1]!==s.range[1])))
+             (owned?.[0]!==s.range[0] || owned?.[1]!==s.range[1])))
         const path=[...(parent?.row.titlePath??[]),title]
         const id=String(info.steps.length)
-        const row={id,parentStepId:parent?.row.id,title,titlePath:path,location:options.location??location,
+        // Built-in fixture operations may originate entirely inside the
+        // runner. Never expose a generated library line as a test location.
+        const site=options.location??(offset===undefined?undefined:location)
+        const row={id,parentStepId:parent?.row.id,title,titlePath:path,location:site,
             annotations:[],attachments:[],...details}
         // Capture the metadata now so later edits to a parameter object
         // do not change the step between live reporting and blob replay.
         if(options.subtitle!==undefined)row.subtitle=String(options.subtitle)
         if(options.params!==undefined)row.params=JSON.parse(JSON.stringify(options.params))
         const box=parent?.box??(options.box?String(new Error().stack??"").split("\n").slice(1).join("\n"):undefined)
-        const frame={row,file:location.file,range,phase:!!details,box}
+        const phase=details?.category==="fixture" || details?.category==="hook"
+        const frame={row,file:location.file,range:owned,phase,box}
         const handle={
             titlePath:path,annotations:row.annotations,
-            async attach(name,data){row.attachments.push(await info.attach(name,data,id))},
+            async attach(name,data){row.attachments.push(publish(info,name,data,id))},
             skip(condition=true,description){
                 if(condition){row.annotations.push(annotation("skip",description));throw skipStep}
             }
@@ -204,29 +216,84 @@ function __chSuite(api,browserDefaults) {
         // can then finish the report even if the VM must be discarded.
         signal({event:"step",timeout:options.timeout??0,row})
         running.add(frame)
-        try{
-            const outer=invoking
-            let pending
-            invoking=frame
-            try{pending=fn(handle)}finally{invoking=outer}
-            const value=await pending
+        function finish(){
+            running.delete(frame)
+            row.duration=Date.now()-start
+            signal({event:"stepEnd",row})
+        }
+        function passed(value){
             row.status="passed"
+            finish()
             return value
-        }catch(e){
+        }
+        function failed(e){
             if(e===skipStep||e===skip)row.status="skipped"
             else {
                 if(box && e instanceof Error)boxes.set(e,box)
                 row.status="failed"
                 row.error=failure(e)
             }
+            finish()
             if(e!==skipStep)throw e
-        }finally{
-            running.delete(frame)
-            row.duration=Date.now()-start
-            signal({event:"stepEnd",row})
         }
+        const outer=invoking
+        let value
+        invoking=frame
+        try{
+            value=fn(handle)
+            if(typeof value?.then==="function")return Promise.resolve(value).then(passed,failed)
+        }catch(e){return failed(e)}
+        finally{invoking=outer}
+        return passed(value)
     }
     step.skip=(title,fn,options)=>step(title,s=>s.skip(),options)
+    // Describe the public action from a short allowlist. Never copy the
+    // transport object, entered values, bodies, scripts or URL credentials.
+    const apiTitles={goto:"Navigate",reload:"Reload",open:"Launch browser",attach:"Connect over CDP",
+        connect:"Connect to browser","context-new":"Create context","context-close":"Close context",
+        "tab-new":"Create page","tab-close":"Close page",close:"Close browser","handle-eval":"Evaluate",
+        "handle-wait":"Wait for function",dblclick:"Double click",upload:"Set input files",select:"Select option",
+        "go-back":"Go back","go-forward":"Go forward","wait-for-url":"Wait for URL","inner-html":"Get inner HTML",
+        "attribute":"Get attribute",drag:"Drag to",resize:"Set viewport size"}
+    const getters=new Set(["title","url","content","texts","count","attribute","visible","hidden","checked",
+        "editable","disabled","enabled","inner-html","inner-text","text-content","input-value","bounding-box"])
+    const setup=new Set(["open","connect","attach","close","context-new","context-close","tab-new","tab-close",
+        "launch-server","add-init-script","set-user-agent","set-extra-http-headers","resize"])
+    function displayUrl(url){
+        if(typeof url!=="string")return
+        const path=url.split(/[?#]/,1)[0]
+        if(/^(?:https?:)?\/\//i.test(path)){
+            try{
+                const parsed=new URL(path,"http://localhost")
+                return ((path.startsWith("//")?"":parsed.protocol)+"//"+parsed.host+parsed.pathname).slice(0,256)
+            }catch{return}
+        }
+        if(!/^[a-z][\w+.-]*:/i.test(path) && !path.includes("@"))return path.slice(0,256)
+    }
+    browserDefaults.reportApi=(action,p,invoke,frames)=>{
+        if(!current || action.startsWith("api-") || ["event-cursor","events","cdp-events","electron-events",
+            "request-metadata","route-answer","binding-answer","expect"].includes(action))return invoke()
+        const details={category:"pw:api"}
+        if(getters.has(action))details.group="getter"
+        else if(setup.has(action))details.group="configuration"
+        else if(action.startsWith("route"))details.group="route"
+        const options={}
+        if(Array.isArray(p.target) && p.target.length && p.target[0].by!=="handle"){
+            const locator=__chLocatorText(frames??[],p.target).slice(0,256)
+            options.params={locator}
+            options.subtitle=locator
+        }else if(["goto","tab-new","request","wait-for-url"].includes(action)){
+            const url=displayUrl(p.url)
+            if(url){
+                options.params={url}
+                options.subtitle=url.replace(/^https?:\/\//,"")
+            }
+        }
+        let title=apiTitles[action]??(action[0].toUpperCase()+action.slice(1).replace(/-/g," "))
+        if(action==="request" && /^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$/i.test(p.method??""))
+            title+=" "+p.method.toUpperCase()
+        return recordStep(title,invoke,options,details)
+    }
     function create(definitions){
         const test=(...args)=>addCase(definitions,null,...args)
         test._definitions=definitions
@@ -280,6 +347,14 @@ function __chSuite(api,browserDefaults) {
         for(const tag of row.tags)if(typeof tag!=="string"||!tag.startsWith("@"))throw new Error("Test tags must start with @")
         return row
     }
+    function publish(info,name,options,stepId){
+        const {body,path,contentType}=options??{}
+        const attachment=signal({event:"attach",name,path,contentType,stepId,
+            text:typeof body==="string"?body:undefined,
+            base64:body instanceof Uint8Array?__chBase64(body):undefined})
+        info.attachments.push(attachment)
+        return attachment
+    }
     function makeInfo(item,options){
         const config=__chFullConfig(options.config)
         const project=config.projects.find(p=>p.name===options.project)
@@ -292,14 +367,11 @@ function __chSuite(api,browserDefaults) {
             info.timeout=ms
         }
         for(const key of ["skip","fixme","slow","fail"])info[key]=(...v)=>modify(key,...v)
-        info.attach=async(name,options,stepId)=>{
-            const {body,path,contentType}=options??{}
-            const attachment=signal({event:"attach",name,path,contentType,stepId,
-                text:typeof body==="string"?body:undefined,
-                base64:body instanceof Uint8Array?__chBase64(body):undefined})
-            info.attachments.push(attachment)
-            return attachment
-        }
+        // An explicit step attachment belongs directly to its step.
+        // TestInfo.attach owns a separate, visible attachment operation.
+        info.attach=(name,options)=>step("Attach "+JSON.stringify(name),
+            handle=>handle.attach(name,options),{},{category:"test.attach"})
+        info._assert=(title,fn)=>recordStep(title,fn,{},{category:"expect"})
         info.outputPath=(...parts)=>signal({event:"outputPath",parts})
         info.snapshotPath=(...parts)=>{
             const options=typeof parts.at(-1)==="object"?parts.pop():{}

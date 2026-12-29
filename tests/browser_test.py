@@ -464,7 +464,8 @@ test('module',async({fruit})=>{
 })""")
     r = run("modules", "fruit.spec.js:5")
     assert r["expected"] == 1, r
-    place = r["tests"][0]["results"][0]["steps"][0]["location"]
+    steps = r["tests"][0]["results"][0]["steps"]
+    place = next(s["location"] for s in steps if s["title"] == "helper")
     assert Path(place["file"]).name == "index.ts" and place["line"] == 8, place
     write("modules/shared/fail.ts", "export default function(){\n    throw Error('in helper')\n}")
     write("modules/specs/error.spec.js", "import fail from '../shared/fail'; test('error',()=>fail())")
@@ -1640,6 +1641,12 @@ test('fresh',async({browser,context,page})=>{
     r = run("pages", "--timeout=60000")
     assert r["expected"] == 2 * len(presets), r
     for test in r["tests"]:
+        if test["title"] == "page":
+            steps = test["results"][0]["steps"]
+            assert any(s.get("category") == "expect" and "toHaveText" in s["title"] for s in steps)
+            assert any(s.get("category") == "pw:api" and s.get("params") == {"url": "/first"} for s in steps)
+            proof = next(s for s in steps if s.get("category") == "test.attach")
+            assert proof["attachments"][0]["name"] == "sample"
         files = {row["name"]: Path(row["path"]) for row in test["results"][0]["attachments"]}
         assert files["screenshot"].read_bytes().startswith(b"\x89PNG")
         with ZipFile(files["trace"]) as archive:

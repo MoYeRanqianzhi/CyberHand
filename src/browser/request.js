@@ -202,7 +202,7 @@ function __chTracing(command,startHar,stopHar) {
     }
 }
 
-function __chRequestContext(raw,shared) {
+function __chRequestContext(raw,shared,defaults) {
     let disposed=false,activeFetches=0
     async function cancel(){
         if(activeFetches)await raw("api-fetch",{cancelPending:true})
@@ -211,7 +211,14 @@ function __chRequestContext(raw,shared) {
         if(disposed)throw new Error("API context disposed")
         return raw(action,data)
     }
-    async function fetch(input,options={}) {
+    // A complete request has one public boundary, even when Rust
+    // yields multiple times to deliver progress or cancellation.
+    function fetch(input,options={}) {
+        if(!defaults.reportApi)return perform(input,options)
+        return defaults.reportApi("request",{url:typeof input==="string"?input:undefined,method:options.method},
+            ()=>perform(input,options))
+    }
+    async function perform(input,options) {
         const opts={...options}
         const signal=opts.signal
         delete opts.signal
@@ -328,6 +335,6 @@ function __chRequestFactory(host,open,defaults={}){
         options=__chClientOptions({...defaults.request,...options})
         const requestContext=(await (open?open(options):host({action:"api-new",options}))).result
         const command=async(action,data)=>(await host({action,...data,requestContext})).result
-        return __chRequestContext(command)
+        return __chRequestContext(command,undefined,defaults)
     }}
 }
