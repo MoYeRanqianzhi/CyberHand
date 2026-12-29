@@ -80,6 +80,21 @@ jobs:
       - name: Link the documented Rust host outside the workspace
         if: runner.os == 'Windows'
         run: python -B .github/scripts/embedding.py
+      - name: Provision the WebKit inspector test browser
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # Chrome cannot act as the WebKit page-socket peer. Resolve the
+          # same browser revision and distro dependencies as the CLI, but
+          # elevate only APT. Keep the browser outside the isolated CLI
+          # directory so the empty-PATH test remains independent of it.
+          export CYBERHAND_HOME="$RUNNER_TEMP/webkit-fixture"
+          target/debug/cyberhand install webkit --with-deps --dry-run |
+            jq -er '.result.systemPackages[] | select(test("^[a-z0-9][a-z0-9.+-]*$"))' |
+            xargs -r sudo apt-get install -y --no-install-recommends --no-remove --
+          webkit=$(target/debug/cyberhand install webkit --force | jq -er '.result.packages[0].installed')
+          test -x "$webkit"
+          echo "CH_TEST_WEBKIT=$webkit" >> "$GITHUB_ENV"
       - name: Exercise the CLI on an isolated X11 desktop
         if: runner.os == 'Linux'
         run: |
@@ -100,15 +115,16 @@ jobs:
           /usr/bin/python3 tests/resident.py "$CYBERHAND_TEST_BINARY"
           /usr/bin/python3 tests/desktop.py "$CYBERHAND_TEST_BINARY"
           /usr/bin/python3 tests/desktop.py "$CYBERHAND_TEST_BINARY" --daemon
-          # The hosted image supplies regular Chrome for the browser,
-          # server and Harness tests. The inspector builds, extension
-          # fixtures and official protocol peers need separate installs.
+          # The hosted image supplies regular Chrome. WebKit above
+          # handles both the pipe inspector and the page-socket test.
+          # Firefox, extension fixtures and official SDK peers still
+          # require separate installs.
           CH_TEST_BROWSER=$(command -v google-chrome)
           export CH_TEST_BROWSER
           "$CH_TEST_BROWSER" --version
           cargo test --locked --workspace -- --ignored --test-threads=1 \
             --skip reject_moved_or_replaced_monitor_without_resize --skip desktop::wayland:: \
-            --skip browser::pipe::tests:: --skip browser::extension::tests:: \
+            --skip browser::pipe::tests::firefox_inspector --skip browser::extension::tests:: \
             --skip official_server --skip channel_server
           TESTS
           # Keep the RandR layout created by the pixel fixture alive while
