@@ -21,7 +21,6 @@ struct Context {
     describe: Option<extern "C" fn(Object) -> Object>,
 }
 
-#[link(name = "CoreServices", kind = "framework")]
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFStringCreateWithFileSystemRepresentation(allocator: Object, text: *const c_char)
@@ -35,6 +34,12 @@ unsafe extern "C" {
     fn CFRelease(object: Object);
     fn dispatch_queue_create(label: *const c_char, attr: Object) -> Object;
     fn dispatch_release(object: Object);
+}
+
+// Keep each framework's declarations on its own extern block. The
+// FSEvents symbols are exported by CoreServices, not CoreFoundation.
+#[link(name = "CoreServices", kind = "framework")]
+unsafe extern "C" {
     fn FSEventStreamCreate(
         allocator: Object,
         callback: extern "C" fn(Object, Object, usize, Object, *const u32, *const u64),
