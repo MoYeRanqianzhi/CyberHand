@@ -221,6 +221,23 @@ impl Instance {
             "persistent":self.profile.launch.profile.is_some(),"configuration":self.profile.name,"bound":self.browser.is_bound(),
             "tabs":self.browser.tabs().len(),"selected":self.browser.selected(),"debug":self.debugger.status()})
     }
+    fn script_info(&self, action: &str, result: &mut Value) {
+        result["baseURL"] = json!(self.profile.base_url());
+        if matches!(action, "info" | "tab-list") {
+            result["serviceWorkers"] = self.browser.service_workers(&result["result"]["contexts"]);
+        } else {
+            let context = result["tab"]
+                .as_str()
+                .and_then(|tab| self.browser.context_name(tab));
+            result["browserInfo"] = json!({
+                "context":context,"selected":self.browser.selected(),
+                "transport":if matches!(self.browser,Session::Playwright(_)){"playwright"}else{"native"},
+                "product":self.browser.product(),"engine":self.browser.engine().family(),
+                "userAgent":self.browser.user_agent()
+            });
+        }
+    }
+
     fn expires(&self) -> Option<Instant> {
         (self.profile.idle_timeout != 0).then(|| {
             let last = self
@@ -1193,13 +1210,19 @@ impl Pool {
             return Ok(row);
         }
         entry.last = Instant::now();
+        // A plain run can start with a page operation in an existing
+        // session. Supply the binding on that same receipt so synchronous
+        // metadata does not need a second command or a selection race.
+        let script_info = p["_realms"] == true
+            && (matches!(action.as_str(), "info" | "tab-list") || p.get("browserId").is_none());
         // Page setup can issue its own browser commands. Release the
         // lock only for a configured direct session and pin the original
         // instance and tab before letting any of those commands run.
         let mut created = None;
         let new_tab = matches!(action.as_str(), "tab-new" | "tab-select");
-        if access == Access::Direct
-            && let Some(program) = &entry.profile.page_program
+        if let Some(program) = &entry.profile.page_program
+            && (access == Access::Direct
+                || p.get("_site").is_some_and(|site| site["pageHook"] != true))
             && (new_tab
                 || (mcp::Gateway::page_action(&action) && entry.page_hooks.needs(&tab, &action)?))
         {
@@ -1217,9 +1240,7 @@ impl Pool {
                     p.as_object_mut().unwrap().remove("filename");
                 }
                 drop(state);
-                if let Some(row) = Box::pin(hooks.initialize_page(owner, &p, &action)).await? {
-                    return Ok(row);
-                }
+                let wrapped = Box::pin(hooks.initialize_page(owner, &p, &action)).await?;
                 state = slot.state.lock().await;
                 let live = state.as_mut().context("browser closed during page setup")?;
                 ensure!(
@@ -1227,14 +1248,16 @@ impl Pool {
                     "browser replaced during page setup"
                 );
                 ensure!(!live.human_control(), "browser is under human control");
+                if let Some(mut row) = wrapped {
+                    if script_info {
+                        live.script_info(&action, &mut row);
+                    }
+                    live.last = Instant::now();
+                    return Ok(row);
+                }
             }
         }
         let entry = state.as_mut().context("browser closed")?;
-        // A plain run can start with a page operation in an existing
-        // session. Supply the binding on that same receipt so synchronous
-        // metadata does not need a second command or a selection race.
-        let script_info = p["_realms"] == true
-            && (matches!(action.as_str(), "info" | "tab-list") || p.get("browserId").is_none());
         let video_name = if action == "video-start" {
             let hint = p
                 .get("filename")
@@ -1336,21 +1359,7 @@ impl Pool {
             }
         }
         if script_info {
-            result["baseURL"] = json!(entry.profile.base_url());
-            if matches!(action.as_str(), "info" | "tab-list") {
-                result["serviceWorkers"] =
-                    entry.browser.service_workers(&result["result"]["contexts"]);
-            } else {
-                let context = result["tab"]
-                    .as_str()
-                    .and_then(|tab| entry.browser.context_name(tab));
-                result["browserInfo"] = json!({
-                    "context":context,"selected":entry.browser.selected(),
-                    "transport":if matches!(entry.browser,Session::Playwright(_)){"playwright"}else{"native"},
-                    "product":entry.browser.product(),"engine":entry.browser.engine().family(),
-                    "userAgent":entry.browser.user_agent()
-                });
-            }
+            entry.script_info(&action, &mut result);
         }
         result["session"] = json!(name);
         result["controller"] = json!(entry.label);

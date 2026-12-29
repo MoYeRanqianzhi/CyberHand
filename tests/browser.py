@@ -6938,7 +6938,8 @@ def check_direct_options(cli,start,root):
     try:
         assert cli("eval","window.seed")["result"] == 1
         assert cli("title")["result"].startswith("1:")
-        assert cli("title")["result"].startswith("2:")
+        assert cli("run-code","async page => page.title()")["result"].startswith("2:")
+        assert cli("return await page.title()",entry="run")["result"].startswith("3:")
         cli("tab-new","/first")
         assert cli("title")["result"].startswith("1:")
         assert cli("eval","window.seed")["result"] == 1

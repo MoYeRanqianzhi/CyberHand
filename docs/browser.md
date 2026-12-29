@@ -196,7 +196,7 @@ ch browser -s docs open https://example.org --init-script=seed.js --init-page=se
 ch browser -s docs tab-new https://example.org/help
 ```
 
-`seed.js` 在新文档的网页脚本前执行，不会重跑已加载的文档。`setup.ts` 的默认导出函数接收 `{ page }`，在每个标签首次使用时运行一次。新开标签时先在空白页执行它，再访问指定地址。同一标签内的后续 CLI 命令可以复用函数注册的回调和闭包。初始化模块不能借用 CLI 的文件权限。模块写法和限制见下文 MCP 的 `--init-page` 说明。
+`seed.js` 在新文档的网页脚本前执行，不会重跑已加载的文档。`setup.ts` 的默认导出函数接收 `{ page }`，在每个标签首次使用时运行一次。新开标签时先在空白页执行它，再访问指定地址。后续 CLI 命令、`browser run-code` 和 `run` 操作同一会话中的这个标签时，复用函数注册的回调和闭包。初始化模块不能借用 CLI 的文件权限。模块写法和限制见下文 MCP 的 `--init-page` 说明。
 
 打开会话时可用 `--timeout-action`、`--timeout-navigation`、`--idle-timeout`、`--test-id-attribute`、`--snapshot-boxes` 和 `--console-level`。对应的 `PLAYWRIGHT_MCP_` 环境变量后缀为 `TIMEOUT_ACTION`、`TIMEOUT_NAVIGATION`、`IDLE_TIMEOUT`、`TEST_ID_ATTRIBUTE`、`SNAPSHOT_BOXES` 和 `CONSOLE_LEVEL`。命令行优先于环境变量，环境变量优先于文件。文件使用 `timeouts.action`、`timeouts.navigation`、`timeouts.idle`、`testIdAttribute`、`snapshot.boxes` 和 `console.level`。未设导航时限时沿用操作时限，单次命令的 `--timeout` 优先，单位为毫秒。
 

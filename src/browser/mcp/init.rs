@@ -195,6 +195,10 @@ impl Target<'_> {
             let bytes = command::return_contents(p);
             p["session"] = json!(self.session);
             p["browserId"] = json!(self.instance);
+            // The interpreter replaces _site on every outbound call.
+            // A wrapper invoking the original method must reach the
+            // browser directly, never dispatch back to its own hook.
+            p["_site"]["pageHook"] = Value::Bool(true);
             let result = Box::pin(worker.command(self.owner, call.args))
                 .await
                 .and_then(|out| {
