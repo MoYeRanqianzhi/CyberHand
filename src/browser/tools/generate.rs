@@ -62,20 +62,28 @@ impl Export {
 
     fn render(&self, engine: &str, actions: &[String]) -> String {
         let attr = json!(self.test_id_attribute).to_string();
-        let js_inputs =
-            "const inputs = { secret: process.env.TEST_SECRET, files: process.env.TEST_FILE };";
+        // Recordings without private placeholders also work in an
+        // interpreter that does not expose the host environment.
+        let js_inputs = if actions
+            .iter()
+            .any(|action| action.contains("(inputs.secret)") || action.contains("(inputs.files)"))
+        {
+            "const inputs = { secret: process.env.TEST_SECRET, files: process.env.TEST_FILE };\n"
+        } else {
+            ""
+        };
         let target = self.target.as_str();
         match target {
             "cyberhand" => format!(
-                "const inputs = args;\nselectors.setTestIdAttribute({attr});\nconst instance = await {engine}.launch({{ preset: args.preset }});\ntry {{\n  const page = await instance.newPage();\n{}  return await page.title();\n}} finally {{\n  await instance.close();\n}}\n",
+                "const inputs = args ?? {{}};\nselectors.setTestIdAttribute({attr});\nconst instance = await {engine}.launch(inputs.preset ? {{ preset: inputs.preset }} : {{}});\ntry {{\n  const page = await instance.newPage();\n{}  return await page.title();\n}} finally {{\n  await instance.close();\n}}\n",
                 indent(actions, 2)
             ),
             "javascript" => format!(
-                "const {{ {engine}, selectors }} = require('playwright');\n{js_inputs}\n\n(async () => {{\n  selectors.setTestIdAttribute({attr});\n  const browser = await {engine}.launch({{ headless: false }});\n  try {{\n    const page = await browser.newPage();\n{}  }} finally {{\n    await browser.close();\n  }}\n}})();\n",
+                "const {{ {engine}, selectors }} = require('playwright');\n{js_inputs}\n(async () => {{\n  selectors.setTestIdAttribute({attr});\n  const browser = await {engine}.launch({{ headless: false }});\n  try {{\n    const page = await browser.newPage();\n{}  }} finally {{\n    await browser.close();\n  }}\n}})();\n",
                 indent(actions, 4)
             ),
             "playwright-test" => format!(
-                "import {{ test }} from '@playwright/test';\n{js_inputs}\ntest.use({{ browserName: '{engine}', testIdAttribute: {attr} }});\n\ntest('recorded flow', async ({{ page }}) => {{\n{}}});\n",
+                "import {{ test }} from '@playwright/test';\n{js_inputs}test.use({{ browserName: '{engine}', testIdAttribute: {attr} }});\n\ntest('recorded flow', async ({{ page }}) => {{\n{}}});\n",
                 indent(actions, 2)
             ),
             "python" | "python-async" | "python-pytest" => {
