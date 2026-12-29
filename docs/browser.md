@@ -1169,6 +1169,8 @@ return size
 
 `page.keyboard.press("Shift+1")` 指定字符 `1`，`page.keyboard.press("Shift+Digit1")` 按美式键盘的物理键，输入 `!`。左右修饰键可以分开按住，`Shift` 与 `ShiftLeft` 对应同一个键。小键盘默认用于导航，例如 `Numpad1` 是 End，`Shift+Numpad1` 才输入数字。
 
+定位点击、悬停或轻触时，省略 `modifiers` 会保留已经按住的键。`await button.click({modifiers: ["ControlOrMeta"]})` 只在操作期间使用指定的修饰键，macOS 用 Command，其他平台用 Control。传 `modifiers: []` 可以临时松开所有修饰键。页面能收到按下和松开事件，`trial: true` 也会切换修饰键。
+
 如果需要逐字触发按键事件，用 `locator.pressSequentially(text)`。键盘布局以外的字符会作为文本插入。只需要插入文字时，用 `page.keyboard.insertText(text)`，不会逐个模拟按键。
 
 ### 关闭前确认

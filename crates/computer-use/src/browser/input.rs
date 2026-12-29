@@ -124,6 +124,7 @@ impl InputNavigation {
 fn modifier(key: &str) -> u8 {
     match key {
         "Alt" | "AltLeft" | "AltRight" => 1,
+        "ControlOrMeta" if cfg!(target_os = "macos") => 4,
         "Control" | "Ctrl" | "ControlLeft" | "ControlRight" | "ControlOrMeta" => 2,
         "Meta" | "MetaLeft" | "MetaRight" => 4,
         "Shift" | "ShiftLeft" | "ShiftRight" => 8,
@@ -154,7 +155,7 @@ struct Key {
 
 fn describe_key(input: &str, modifiers: u8) -> Result<Key> {
     let input = match input {
-        "ControlOrMeta" | "Ctrl" => "Control",
+        "Ctrl" => "Control",
         "Esc" => "Escape",
         "Space" => " ",
         "Return" | "\r" | "\n" => "Enter",
@@ -420,9 +421,82 @@ impl Input {
     }
 }
 
+impl Release<'_, '_> {
+    // Pointer modifiers form an exact temporary set. Keep the explicit
+    // down records intact so that a held right key (or both sides) can
+    // be restored with its original physical code.
+    async fn pointer_modifiers(&mut self, keys: &Value) -> Result<u8> {
+        let mut active = self.page.input(|i| i.modifiers)?;
+        if keys.is_null() {
+            return Ok(active);
+        }
+        let mut wanted = 0;
+        for key in keys.as_array().context("expected a modifier list")? {
+            let bit = modifier(key.as_str().context("expected keyboard modifier")?);
+            ensure!(bit != 0, "invalid keyboard modifier");
+            wanted |= bit;
+        }
+        if active & !wanted != 0 {
+            let mut suspended = self.page.input(|i| {
+                i.keys
+                    .iter()
+                    .filter(|(code, _)| modifier(code) & !wanted != 0)
+                    .map(|(code, _)| code.clone())
+                    .collect::<Vec<_>>()
+            })?;
+            while let Some(code) = suspended.pop() {
+                self.actions
+                    .push(("Input.dispatchKeyEvent", key_data(&code, true, active)?));
+                let bit = modifier(&code);
+                if !suspended.iter().any(|other| modifier(other) == bit) {
+                    active &= !bit;
+                }
+                self.page
+                    .inject("Input.dispatchKeyEvent", key_data(&code, false, active)?)
+                    .await?;
+            }
+        }
+        for key in ["Alt", "Control", "Meta", "Shift"] {
+            let bit = modifier(key);
+            if wanted & !active & bit != 0 {
+                self.actions
+                    .push(("Input.dispatchKeyEvent", key_data(key, false, active)?));
+                active |= bit;
+                self.page
+                    .inject("Input.dispatchKeyEvent", key_data(key, true, active)?)
+                    .await?;
+            }
+        }
+        Ok(active)
+    }
+
+    // A handoff or run cancellation may have retired an explicit down
+    // while the pointer was held. Never press that key again afterwards.
+    fn needed(&self, params: &Value) -> bool {
+        params["type"] != "rawKeyDown"
+            || self
+                .page
+                .input(|i| i.keys.iter().any(|(code, _)| params["code"] == *code))
+                .unwrap_or(false)
+    }
+
+    async fn finish(&mut self) -> Result<()> {
+        while let Some((method, params)) = self.actions.last() {
+            if self.needed(params) {
+                self.page.inject(method, params.clone()).await?;
+            }
+            self.actions.pop();
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Release<'_, '_> {
     fn drop(&mut self) {
-        for (method, params) in self.actions.drain(..).rev() {
+        while let Some((method, params)) = self.actions.pop() {
+            if !self.needed(&params) {
+                continue;
+            }
             self.page
                 .browser
                 .wire
@@ -846,11 +920,7 @@ impl Page<'_> {
         if delay > 0 {
             sleep(Duration::from_millis(delay)).await;
         }
-        while let Some((method, params)) = held.actions.last() {
-            self.inject(method, params.clone()).await?;
-            held.actions.pop();
-        }
-        Ok(())
+        held.finish().await
     }
 
     pub async fn type_text(&self, text: &str, delay: u64) -> Result<()> {
@@ -872,11 +942,16 @@ impl Page<'_> {
 
     pub async fn move_to(&self, x: f64, y: f64, steps: usize) -> Result<()> {
         let _input = self.sequence()?;
+        self.move_with(x, y, steps, self.input(|i| i.modifiers)?)
+            .await
+    }
+
+    async fn move_with(&self, x: f64, y: f64, steps: usize, modifiers: u8) -> Result<()> {
         ensure!(
             (1..=2048).contains(&steps) && x.is_finite() && y.is_finite(),
             "invalid mouse path"
         );
-        let (sx, sy, buttons, modifiers) = self.input(|i| (i.x, i.y, i.buttons, i.modifiers))?;
+        let (sx, sy, buttons) = self.input(|i| (i.x, i.y, i.buttons))?;
         for k in 1..=steps {
             let t = k as f64 / steps as f64;
             let (x, y) = (sx + (x - sx) * t, sy + (y - sy) * t);
@@ -1056,6 +1131,32 @@ impl Page<'_> {
         } else {
             0
         };
+        let _input = self.sequence()?;
+        let mut held = Release {
+            page: self,
+            actions: vec![],
+        };
+        let modifiers = held.pointer_modifiers(&options["modifiers"]).await?;
+        let result = self
+            .pointer_action(target, action, options, trace, steps, modifiers)
+            .await;
+        // Restore the keyboard before waiting for navigation, including
+        // when a trial, an early return or a failed lookup sent no clicks.
+        let restored = held.finish().await;
+        let after = result?;
+        restored?;
+        self.after_input(after, options).await
+    }
+
+    async fn pointer_action(
+        &self,
+        target: Option<&Locator>,
+        action: &str,
+        options: &Value,
+        trace: Option<&super::trace::Action>,
+        steps: u64,
+        modifiers: u8,
+    ) -> Result<Option<u64>> {
         let mut start = match target {
             Some(l) => self.query(l, action, options.clone()).await?,
             None => options.clone(),
@@ -1066,7 +1167,7 @@ impl Page<'_> {
             _ => None,
         };
         if check.is_some_and(|v| start["checked"] == v) {
-            return Ok(());
+            return Ok(None);
         }
         if options["trial"] == true {
             if target.is_some() && options["force"] != true {
@@ -1075,7 +1176,7 @@ impl Page<'_> {
             if action == "drag" {
                 self.drag_point(options).await?;
             }
-            return Ok(());
+            return Ok(None);
         }
         if let Some(debug) = &self.browser.debug_input {
             let point = self.point(&start)?;
@@ -1086,7 +1187,7 @@ impl Page<'_> {
                 // is held, and a resumed gesture starts with a fresh hit test.
                 start = self.query(locator, action, options.clone()).await?;
                 if check.is_some_and(|v| start["checked"] == v) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let current = self.point(&start)?;
                 if point != current {
@@ -1107,7 +1208,7 @@ impl Page<'_> {
             // or overlay. Revalidate before any trusted pointer input.
             let current = self.query(locator, action, options.clone()).await?;
             if check.is_some_and(|v| current["checked"] == v) {
-                return Ok(());
+                return Ok(None);
             }
             let (cx, cy) = self.point(&current)?;
             ensure!(
@@ -1115,15 +1216,10 @@ impl Page<'_> {
                 "target moved during input preparation"
             );
         }
-        let _input = self.sequence()?;
-        let (buttons, mut modifiers) = self.input(|i| (i.buttons, i.modifiers))?;
-        for key in options["modifiers"].as_array().into_iter().flatten() {
-            let bit = modifier(key.as_str().context("expected keyboard modifier")?);
-            ensure!(bit != 0, "invalid keyboard modifier");
-            modifiers |= bit;
-        }
+        let buttons = self.input(|i| i.buttons)?;
         if action == "tap" {
-            return self.tap_with(x, y, modifiers).await;
+            self.tap_with(x, y, modifiers).await?;
+            return Ok(None);
         }
         let button = options["button"].as_str().unwrap_or("left");
         let count = if action == "dblclick" {
@@ -1138,7 +1234,7 @@ impl Page<'_> {
         let limit = super::actions::duration(options);
         let deadline = (!limit.is_zero()).then(|| tokio::time::Instant::now() + limit);
         loop {
-            self.move_to(x, y, 1).await?;
+            self.move_with(x, y, 1, modifiers).await?;
             let Some(l) = target.filter(|_| options["force"] != true) else {
                 break;
             };
@@ -1147,7 +1243,7 @@ impl Page<'_> {
             // A frame must also receive hover through every ancestor.
             let now = self.resolve(l, action, options).await?;
             if check.is_some_and(|v| now["checked"] == v) {
-                return Ok(());
+                return Ok(None);
             }
             if now.get("retry").is_none()
                 && self.point(&now)? == (x, y)
@@ -1163,12 +1259,12 @@ impl Page<'_> {
             self.browser.check_locators().await;
             let current = self.query(l, action, options.clone()).await?;
             if check.is_some_and(|v| current["checked"] == v) {
-                return Ok(());
+                return Ok(None);
             }
             (x, y) = self.point(&current)?;
         }
         if action == "hover" {
-            return Ok(());
+            return Ok(None);
         }
         let after = if action == "click" && target.is_some() {
             self.navigation_start(options)
@@ -1205,14 +1301,13 @@ impl Page<'_> {
                 .await?;
             held.actions.clear();
         }
-        self.after_input(after, options).await?;
         if let (Some(expected), Some(target)) = (check, target) {
             ensure!(
                 self.query(target, "checked", json!({})).await? == expected,
                 "control did not reach the requested checked state"
             );
         }
-        Ok(())
+        Ok(after)
     }
 
     /// Clear any individually held buttons and keys left by a sequence of
