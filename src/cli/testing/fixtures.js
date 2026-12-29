@@ -40,7 +40,7 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
             try{await stack.pop()()}catch(error){info._record(error)}
         }
     }
-    function scope(item,info){
+    function scope(item,info,hook){
         const tests=new Map(),teardown=[]
         const {config,project,parallelIndex,workerIndex}=info??{project:{use:{}}}
         const workerInfo={config,project,parallelIndex,workerIndex}
@@ -166,7 +166,7 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
         // a fixture. Resolve a self-reference against its previous layer
         // and follow other references through the final registration.
         if(!info){
-            function validate(map,fn,title,worker){
+            function validate(map,fn,title){
                 const complete=new Set(),path=[]
                 function visit(record){
                     if(complete.has(record))return
@@ -185,13 +185,13 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
                     }
                 }
                 for(const record of map.values())visit(record)
-                check(fn,title,worker)
+                check(fn,title,false)
             }
-            validate(primary,item.fn,item.title,false)
+            validate(primary,item.fn,item.title)
             for(const group of item.groups){
                 for(const key of ["beforeEach","beforeAll","afterEach","afterAll"])for(const hook of group[key])
-                    validate(hook.definitions===item.definitions?primary:registrations(hook.definitions),hook.fn,hook.title,key.endsWith("All"))
-                for(const m of group.modifiers)if(typeof m.condition==="function")validate(primary,m.condition,m.name,false)
+                    validate(hook.definitions===item.definitions?primary:registrations(hook.definitions),hook.fn,hook.title)
+                for(const m of group.modifiers)if(typeof m.condition==="function")validate(primary,m.condition,m.name)
             }
             return
         }
@@ -274,6 +274,11 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
                     }))
                     return value
                 }
+                // A suite hook has its own disposable fixture scope.
+                // A built-in page or context must live with the test
+                // that owns its trace, video and recovery settings.
+                if(hook && (name==="page" || name==="context"))
+                    throw new Error("The "+name+" fixture is unavailable in "+hook+". Use browser.newContext() or a per-test hook.")
                 if(name==="playwright")return api
                 if(name==="browser"){
                     const launch=await resolve(workerOptions)
@@ -392,21 +397,26 @@ function __chFixtures(api,signal,browserDefaults,phase,locations){
                 const get=name=>build(primary.get(name),primary,workerOnly,[])
                 if(workerOnly){
                     browserDefaults.launch={...await get("launchOptions"),headless:await get("headless"),channel:await get("channel")}
-                }else{
+                }else if(!hook){
                     install(await combined(primary,get,optionNames),{
                         actionTimeout:await get("actionTimeout"),navigationTimeout:await get("navigationTimeout"),
                         testIdAttribute:await get("testIdAttribute")
                     })
                 }
-                for(const record of primary.values())if(record.settings.auto && (!workerOnly||record.worker))
+                for(const record of primary.values()){
+                    const {auto}=record.settings
+                    if(!auto || (workerOnly && !record.worker))continue
+                    if(hook && !record.worker && auto!=="all-hooks-included")continue
                     await build(record,primary,workerOnly,[])
+                }
             },
-            async invoke(fn,workerOnly=false,definitions=item.definitions){
+            workerOnly:fn=>dependencies(fn).every(name=>primary.get(name)?.worker),
+            async invoke(fn,definitions=item.definitions){
                 const map=definitions===item.definitions?primary:registrations(definitions)
                 const values=Object.create(null)
                 for(const key of dependencies(fn)){
                     if(!map.has(key))throw new Error("Unknown fixture "+key)
-                    values[key]=await build(map.get(key),map,workerOnly,[])
+                    values[key]=await build(map.get(key),map,false,[])
                 }
                 return fn(values,info)
             },

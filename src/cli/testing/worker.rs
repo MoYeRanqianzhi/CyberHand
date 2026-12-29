@@ -115,6 +115,9 @@ struct Worker<'a> {
     retry: usize,
     current: Option<Active>,
     rows: Vec<Value>,
+    // Selected siblings covered by a failed suite initializer. They
+    // share its next attempt, never an independent first attempt.
+    blocked: usize,
 }
 
 pub(super) fn unexpected(row: &Value) -> bool {
@@ -227,6 +230,16 @@ impl Worker<'_> {
                 self.group.code.map_error(error);
             }
         }
+        self.blocked = row
+            .as_object_mut()
+            .unwrap()
+            .remove("_blocked")
+            .and_then(|count| count.as_u64())
+            .unwrap_or(0) as usize;
+        ensure!(
+            self.blocked < self.cases.len() - self.rows.len(),
+            "invalid suite boundary"
+        );
         let snapshot = row.as_object_mut().unwrap().remove("_pageSnapshot");
         if let Some(errors) = row["errors"].as_array().filter(|items| !items.is_empty()) {
             let case = &self.cases[self.rows.len()];
@@ -614,7 +627,7 @@ impl Worker<'_> {
             }
         }
     }
-    async fn execute(mut self, host: &Host) -> Result<Vec<Value>> {
+    async fn execute(mut self, host: &Host) -> Result<(Vec<Value>, usize)> {
         let pool = &host.pool;
         let owner = &host.owner;
         let ids = self.cases.iter().map(Case::id).collect::<Vec<_>>();
@@ -658,7 +671,7 @@ impl Worker<'_> {
             }
         }
         ensure!(!self.rows.is_empty(), "worker returned no results");
-        Ok(self.rows)
+        Ok((self.rows, self.blocked))
     }
 }
 
@@ -803,8 +816,9 @@ async fn execute(run: &Run<'_>, group: &Group, slot: usize, job: Job) -> Result<
             retry,
             current: None,
             rows: vec![],
+            blocked: 0,
         };
-        let rows = Box::pin(worker.execute(&host)).await?;
+        let (rows, blocked) = Box::pin(worker.execute(&host)).await?;
         let failed = rows.last().is_some_and(unexpected);
         for row in rows {
             attempts[offset].push(row);
@@ -830,6 +844,9 @@ async fn execute(run: &Run<'_>, group: &Group, slot: usize, job: Job) -> Result<
                 offset += 1
             }
         }
+        // Nested serial groups and setup failures may overlap. Both
+        // bounds refer to the original selection, before retry filtering.
+        offset = offset.max(failure + 1 + blocked);
         if retry >= case.retries.limit(row) || row["snapshotReview"] == true {
             run.failure();
         } else if strategy == RetryStrategy::Immediate {

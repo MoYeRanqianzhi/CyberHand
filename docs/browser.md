@@ -988,7 +988,7 @@ export default defineConfig({
 })
 ```
 
-首个参数解构声明所需的夹具。收集用例时会检查未定义的依赖、循环依赖和 Worker 对测试级夹具的依赖，`--list` 不执行夹具。多个 `test.extend()` 分支用 `mergeTests()` 合并时，公共基类只注册一次。只用 `request` 的测试无需安装浏览器。浏览器由 Worker 共享，`context`、`page` 和独立的 `request` 随用例释放。用 `test.extend()` 定义夹具，`await use(value)` 前面准备资源，后面释放资源。依赖按逆序释放。可在 `beforeAll` 和 `afterAll` 中使用 Worker 夹具。项目可以用 `dependencies` 指定前置项目，用 `teardown` 指定清理项目。
+首个参数解构声明所需的夹具。收集用例时会检查未定义的依赖、循环依赖和 Worker 对测试级夹具的依赖，`--list` 不执行夹具。多个 `test.extend()` 分支用 `mergeTests()` 合并时，公共基类只注册一次。只用 `request` 的测试无需安装浏览器。浏览器由 Worker 共享，`context`、`page` 和独立的 `request` 随用例释放。用 `test.extend()` 定义夹具，`await use(value)` 前面准备资源，后面释放资源。依赖按逆序释放。`beforeAll` 和 `afterAll` 共享 Worker 夹具。每个钩子单独创建并释放用到的测试级夹具，内置 `page` 和 `context` 只能在用例或逐例钩子中使用。需要跨用例保留页面时，用 `browser.newContext()` 手动创建上下文。在夹具选项中设 `auto: "all-hooks-included"` 可让它也在每个套件钩子里自动运行。只依赖 Worker 夹具的条件修饰函数在套件内执行一次，依赖测试夹具的条件逐例运行。项目可以用 `dependencies` 指定前置项目，用 `teardown` 指定清理项目。
 
 自定义夹具可写为 `[async ({}, use) => { await use(value) }, {title: "准备订单", timeout: 10000}]`。准备和清理合用这 10 秒，用例使用夹具的时间单独计算。Worker 夹具默认使用项目时限。单独为每个 `beforeAll` 和 `afterAll` 计时，`afterEach` 与普通夹具清理共享新的清理时限。报告显示钩子名、夹具名和准备或清理阶段。设置 `box: true` 在 HTML 报告里折叠夹具，`box: "self"` 只显示里面的步骤。
 

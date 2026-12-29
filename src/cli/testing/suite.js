@@ -59,8 +59,10 @@ function __chSuite(api,browserDefaults) {
     }
     function modify(name,condition=true,description){
         if(!condition)return
-        const options={name,condition,description}
-        if(!current){collecting().modifiers.push(options);return}
+        if(!current){
+            collecting().modifiers.push({name,condition,description,location:__chCallLocation()})
+            return
+        }
         const info=here()
         info.annotations.push(annotation(name,description))
         if(name==="slow")info.setTimeout(info.timeout*3)
@@ -334,17 +336,37 @@ function __chSuite(api,browserDefaults) {
             aborted=undefined
             const scope=worker.scope(item,info)
             const entered=[]
+            let blocked
             async function hooks(suite,name,cleanup){
-                for(const hook of suite[name]){
-                    const all=name.endsWith("All")
+                const all=name.endsWith("All")
+                let first
+                // A condition that needs only worker fixtures runs once
+                // in this suite. Conditions that read a per-test value
+                // run in the same scope as the test's beforeEach hooks.
+                const queued=name.startsWith("before")?suite.modifiers
+                    .filter(m=>typeof m.condition==="function" && scope.workerOnly(m.condition)===all)
+                    .map(m=>({fn:m.condition,title:m.name+" modifier",modifier:m,location:m.location})):[]
+                queued.push(...suite[name])
+                for(const hook of queued){
                     const budget={timeout:all?info.project.timeout:undefined}
-                    try{await phase(hook.title,"hook",hook.location,false,budget,undefined,
-                        ()=>scope.invoke(hook.fn,all,hook.definitions))}
+                    const invoke=async()=>{
+                        const local=all?worker.scope(item,info,name):scope
+                        try{
+                            if(all)await local.auto()
+                            const result=await local.invoke(hook.fn,hook.definitions)
+                            if(hook.modifier)modify(hook.modifier.name,!!result,hook.modifier.description)
+                        }finally{
+                            if(all)await local.close()
+                        }
+                    }
+                    try{await phase(hook.title,"hook",hook.location,false,budget,undefined,invoke)}
                     catch(e){
-                        if(!cleanup)throw e
-                        info._record(e)
+                        if(cleanup)info._record(e)
+                        else first??={error:e}
+                        if(e===skip)break
                     }
                 }
+                if(first)throw first.error
             }
             try{
                 // The worker may have started on an earlier runnable
@@ -355,16 +377,36 @@ function __chSuite(api,browserDefaults) {
                 for(const suite of item.groups)if(["skip","fixme"].includes(suite.kind))modify(suite.kind)
                 if(item.kind && item.kind!=="only")modify(item.kind)
                 for(const suite of item.groups){
-                    for(const m of suite.modifiers){
-                        const yes=typeof m.condition==="function"?await scope.invoke(m.condition):m.condition
-                        modify(m.name,yes,m.description)
+                    for(const m of suite.modifiers)if(typeof m.condition!=="function")
+                        modify(m.name,m.condition,m.description)
+                    // Carry beforeAll annotations forward only while this
+                    // worker owns the suite. Never repeat user callbacks
+                    // merely to recover the modifier on the next test.
+                    if(stages.includes(suite))for(const mark of suite.extra){
+                        info.annotations.push(mark)
+                        if(mark.type==="slow")info.setTimeout(info.timeout*3)
+                        if(mark.type==="fail")info.expectedStatus="failed"
+                        if(mark.type==="skip" || mark.type==="fixme"){info.expectedStatus="skipped";throw skip}
                     }
                 }
                 await scope.auto(true)
                 for(const suite of item.groups){
                     if(stages.includes(suite))continue
                     stages.push(suite)
-                    await hooks(suite,"beforeAll",false)
+                    const previous=new Set(info.annotations)
+                    try{await hooks(suite,"beforeAll",false)}
+                    catch(error){
+                        if(error!==skip){
+                            // Only the remaining selected cases in this
+                            // suite depend on the failed initialization.
+                            let end=index+1
+                            while(end<selected.length && selected[end].groups.includes(suite))end++
+                            blocked=end-index-1
+                        }
+                        throw error
+                    }finally{
+                        suite.extra=info.annotations.filter(a=>!previous.has(a))
+                    }
                 }
                 await scope.auto()
                 for(const suite of item.groups){
@@ -422,7 +464,7 @@ function __chSuite(api,browserDefaults) {
             info._elapsed()
             const {status,expectedStatus,errors,steps,attachments,annotations}=info
             current=undefined
-            signal({event:"end",status,expectedStatus,errors:reportErrors(errors),steps,attachments,annotations,_pageSnapshot:pageSnapshot})
+            signal({event:"end",status,expectedStatus,errors:reportErrors(errors),steps,attachments,annotations,_pageSnapshot:pageSnapshot,_blocked:blocked})
             if(unexpected())break
         }
         return null
