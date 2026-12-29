@@ -102,8 +102,8 @@ pub use realm::Frame;
 pub use request::{ApiRequestContext, ApiResponse, PreparedFetch};
 use serde_json::{Value, json};
 pub use server::{
-    BrowserServer, PlaywrightServer, PlaywrightServerOptions, RecorderMode, RecorderOptions,
-    ServerOptions,
+    BrowserServer, PlaywrightServer, PlaywrightServerMode, PlaywrightServerOptions, RecorderMode,
+    RecorderOptions, ServerOptions,
 };
 pub use session::{CdpEvent, CdpSession, ChromiumTrace, ChromiumTracingOptions};
 pub use settings::{

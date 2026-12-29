@@ -2,6 +2,7 @@
 //! Only the local host supplies process settings. A WebSocket handshake
 //! selects a browser and may narrow the host's startup budget.
 use super::{Channel, Incoming, MAX_CLIENTS, Request, Socket, handshake};
+use crate::browser::server::{channel::Access, room::Room};
 use crate::browser::{Browser, Engine, Launch, RemoteLaunchOptions, ServerOptions};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -11,12 +12,24 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+/// Sharing is a property of the listening endpoint, never a client grant.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PlaywrightServerMode {
+    /// Each connection owns a fresh process and disposable profile.
+    #[default]
+    Default,
+    /// Reuse the process for sequential workers. Anyone with this endpoint
+    /// can also request inspection of its active contexts via connect=first.
+    Extension,
+}
+
 /// Local settings for a Playwright service. Provide one launch template
 /// per allowed engine family. An omitted family cannot be requested.
 /// Each template must use a disposable browser profile.
 #[derive(Clone)]
 pub struct PlaywrightServerOptions {
     pub endpoint: ServerOptions,
+    pub mode: PlaywrightServerMode,
     /// Exact Host header values. Empty requires the advertised authority.
     pub allowed_hosts: Vec<String>,
     pub max_clients: usize,
@@ -28,6 +41,7 @@ impl Default for PlaywrightServerOptions {
     fn default() -> Self {
         Self {
             endpoint: ServerOptions::default(),
+            mode: PlaywrightServerMode::Default,
             allowed_hosts: vec![],
             max_clients: MAX_CLIENTS,
             browsers: [Engine::Chromium, Engine::Firefox, Engine::WebKit]
@@ -104,6 +118,8 @@ async fn serve(
     mut shutdown: watch::Receiver<()>,
 ) -> Result<()> {
     let mut peers = JoinSet::new();
+    let extension =
+        (options.mode == PlaywrightServerMode::Extension).then(|| Arc::new(Extension::default()));
     let (stop, closing) = watch::channel(());
     // Leave excess connections in the OS listen queue. There is no
     // unbounded collection of waiting tasks or partially read handshakes.
@@ -114,17 +130,78 @@ async fn serve(
             _ = peers.join_next(), if !peers.is_empty() => {},
             incoming = socket.accept(), if peers.len() < options.max_clients => {
                 let incoming = match incoming { Ok(i) => i, Err(e) => break Err(e) };
-                peers.spawn(connect(incoming, options.clone(), closing.clone()));
+                peers.spawn(connect(incoming, options.clone(), closing.clone(), extension.clone()));
             }
         }
     };
     drop(socket);
     drop(stop);
     while peers.join_next().await.is_some() {}
+    if let Some(pool) = extension {
+        pool.close().await;
+    }
     result
 }
 
+// Extension workers serialize their checkouts, while an explicit
+// inspector may join during a running test. Browser ownership never
+// passes to a worker, and each endpoint has its own registry.
+#[derive(Default)]
+struct Extension {
+    worker: tokio::sync::Mutex<()>,
+    entries: tokio::sync::Mutex<Vec<Entry>>,
+}
+
+struct Entry {
+    browser: Browser,
+    room: Room,
+}
+
+impl Extension {
+    async fn checkout(&self, start: Start) -> Result<(Browser, Access)> {
+        let mut entries = self.entries.lock().await;
+        entries.retain(|e| e.browser.connected());
+        let index = entries.iter().position(|e| {
+            let engine = e.browser.engine();
+            if start.inspect {
+                engine.family() == start.launch.browser.family()
+            } else {
+                engine == start.launch.browser
+            }
+        });
+        let entry = if let Some(index) = index {
+            &entries[index]
+        } else {
+            let browser = Box::pin(Browser::launch_for_server(start.launch)).await?;
+            entries.push(Entry {
+                browser,
+                room: Room::new(),
+            });
+            entries.last().unwrap()
+        };
+        if !start.inspect {
+            entry.browser.set_slow_mo(start.slow_mo);
+        }
+        let access = Access {
+            member: Some(entry.room.member(start.inspect)),
+            ..Default::default()
+        };
+        Ok((entry.browser.guest_view(false), access))
+    }
+
+    async fn close(&self) {
+        let entries = std::mem::take(&mut *self.entries.lock().await);
+        futures_util::future::join_all(
+            entries
+                .into_iter()
+                .map(|entry| Box::pin(entry.browser.close())),
+        )
+        .await;
+    }
+}
+
 struct Start {
+    inspect: bool,
     launch: Launch,
     slow_mo: Duration,
 }
@@ -152,6 +229,17 @@ impl Start {
             field("proxy", "x-playwright-proxy")?.is_none(),
             "network forwarding unavailable"
         );
+        let mut inspect = false;
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if key == "connect" {
+                ensure!(
+                    !inspect && options.mode == PlaywrightServerMode::Extension && value == "first",
+                    "connect=first requires an extension server"
+                );
+                inspect = true;
+            }
+            ensure!(key != "debug-controller", "debug controller unavailable");
+        }
         let name = field("browser", "x-playwright-browser")?;
         let mut launch = options
             .browsers
@@ -196,13 +284,21 @@ impl Start {
             launch.timeout = Some(if budget == 0 { ms } else { ms.min(budget) });
         }
         if launch.proxy.is_none() {
+            ensure!(
+                settings.proxy.is_none() || options.mode == PlaywrightServerMode::Default,
+                "a reused browser requires a host-configured proxy"
+            );
             launch.proxy = settings.proxy;
         }
         let slow_mo = settings
             .slow_mo
             .map(|v| Duration::from_secs_f64(v / 1000.0))
             .unwrap_or(options.slow_mo);
-        Ok(Self { launch, slow_mo })
+        Ok(Self {
+            inspect,
+            launch,
+            slow_mo,
+        })
     }
 }
 
@@ -210,6 +306,7 @@ async fn connect(
     incoming: Incoming,
     options: Arc<PlaywrightServerOptions>,
     mut shutdown: watch::Receiver<()>,
+    extension: Option<Arc<Extension>>,
 ) -> Result<()> {
     let Incoming::Web(stream, authority, path) = incoming else {
         unreachable!("run-server accepts only WebSocket connections")
@@ -218,18 +315,33 @@ async fn connect(
         _ = shutdown.changed() => return Ok(()),
         result = handshake(stream, &authority, &options.allowed_hosts, |req| Start::parse(req, &path, &options)) => result?,
     };
+    let (_published, visible) = watch::channel(HashSet::new());
+    if let Some(pool) = extension {
+        let _worker = if start.inspect {
+            None
+        } else {
+            Some(tokio::select! {
+                _ = shutdown.changed() => return Ok(()),
+                guard = pool.worker.lock()=>guard,
+            })
+        };
+        let (guest, access) = tokio::select! {
+            _ = shutdown.changed() => return Ok(()),
+            result = Box::pin(pool.checkout(start)) => result?,
+        };
+        return Box::pin(Channel::serve(guest, socket, shutdown, visible, access)).await;
+    }
     let browser = tokio::select! {
         _ = shutdown.changed() => return Ok(()),
         result = Box::pin(Browser::launch_for_server(start.launch)) => result?,
     };
     browser.set_slow_mo(start.slow_mo);
-    let (_published, visible) = watch::channel(HashSet::new());
     let result = Box::pin(Channel::serve(
         browser.guest_view(false),
         socket,
         shutdown,
         visible,
-        None,
+        Default::default(),
     ))
     .await;
     // Keep process ownership entirely outside the channel. A transport

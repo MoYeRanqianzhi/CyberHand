@@ -648,6 +648,10 @@ ch launch-server --browser=chromium --config=browser.json
 - `launch-server` 先启动一个浏览器，直接输出 WebSocket 地址。连接共享进程，各自创建私有上下文。配置文件也接受平铺的启动参数和 `host`、`port`、`wsPath`。
 - 两者都只监听回环地址，默认使用随机路径。自定义路径后同机知道地址的程序就能连接。`run-server` 从请求头或查询参数 `browser` 和 `launch-options` 读取引擎和启动设置，只接受通道、无头模式、较短的启动超时、操作延迟和宿主未指定的代理。客户端不能选择服务端可执行文件、参数、环境、资料或产物目录。
 
+需要在多个测试工作进程间复用同一个浏览器时，用 `ch run-server --mode=extension`。普通连接排队使用同一通道的浏览器，每次从空的上下文列表开始，断开时关闭自己的上下文。调试客户端用 `chromium.connect(endpoint + "?connect=first")` 可以同时接入同一引擎的第一个浏览器，查看并操作正在测试的页面。调试连接自行创建的上下文有打开的页面时会保留到显式关闭或服务器退出。空上下文、带录像或客户端证书的上下文在创建者断开后回收。复用时在宿主设置启动代理。
+
+此模式会把检查所有页面的权限交给持有端点的人。需要隔离的 Harness 请分别启动服务，或使用默认模式。Rust 用 `PlaywrightServerMode::Extension` 选择复用模式。
+
 Rust 宿主可用 `PlaywrightServer::listen(PlaywrightServerOptions::default())` 按需启动进程，或用 `BrowserServer::launch` 预先启动一个进程。用 `ws_endpoint()` 取得地址并在结束时等待 `close()`。
 
 已有会话可以用 `ch browser bind "审阅页面"` 共享当前资料和已经打开的上下文。默认使用本地管道，指定 `--port=0` 时使用随机回环端口。绑定后创建的上下文保持私有，关闭已共享的上下文后复用同名也不会自动共享。用 `--isolated` 仅允许客户端创建独立上下文。`ch browser unbind` 断开访客并保留原浏览器。审阅窗口接管输入时也会断开访客。

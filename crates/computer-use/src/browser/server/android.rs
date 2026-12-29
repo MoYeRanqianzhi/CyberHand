@@ -350,7 +350,10 @@ async fn browser_child(mut browser: Browser, owner: ContextOwner, relay: Relay) 
         relay,
         closing,
         visible,
-        Some(owner),
+        super::channel::Access {
+            device: Some(owner),
+            ..Default::default()
+        },
     ))
     .await
 }

@@ -3,7 +3,9 @@
 //! browser diagnostics nor a normal CLI receipt belong on this stream.
 use crate::browser::{CHANNELS, server_template};
 use anyhow::Result;
-use cyberhand_computer_use::browser::{BrowserServer, PlaywrightServer, PlaywrightServerOptions};
+use cyberhand_computer_use::browser::{
+    BrowserServer, PlaywrightServer, PlaywrightServerMode, PlaywrightServerOptions,
+};
 use std::{io::Write, path::PathBuf};
 
 #[derive(clap::Args)]
@@ -19,7 +21,10 @@ pub(super) struct Run {
     /// Comma-separated permitted Host values in the upgrade request.
     #[arg(long, value_delimiter = ',')]
     allowed_hosts: Vec<String>,
-    /// Maximum concurrent browsers. Excess clients wait in the listen queue.
+    /// Extension mode reuses processes and permits explicit page inspection.
+    #[arg(long, value_parser=["default","extension"], default_value="default")]
+    mode: String,
+    /// Maximum concurrent clients. Excess clients wait in the listen queue.
     #[arg(long, default_value_t = 16)]
     max_clients: usize,
     #[arg(long)]
@@ -59,6 +64,11 @@ async fn finished(line: &str, closed: impl Future<Output = ()>) -> Result<()> {
 impl Run {
     pub async fn execute(self, home: PathBuf) -> Result<()> {
         let mut options = PlaywrightServerOptions {
+            mode: if self.mode == "extension" {
+                PlaywrightServerMode::Extension
+            } else {
+                PlaywrightServerMode::Default
+            },
             max_clients: self.max_clients,
             allowed_hosts: self
                 .allowed_hosts

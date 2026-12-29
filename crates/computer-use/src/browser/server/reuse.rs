@@ -30,6 +30,9 @@ impl Channel {
         self.reusable.as_mut().unwrap().name = None;
         Box::pin(self.browser.close_context(name)).await?;
         self.private.remove(name);
+        if let Some(member) = &self.member {
+            member.retire(name);
+        }
         Ok(())
     }
 

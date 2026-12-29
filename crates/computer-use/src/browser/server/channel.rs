@@ -39,6 +39,14 @@ pub(super) struct Object {
     pub data: Value,
 }
 
+// Extra capabilities come from the listener that accepted the transport.
+// A client cannot opt into them through an initialize request.
+#[derive(Default)]
+pub(super) struct Access {
+    pub device: Option<super::android::ContextOwner>,
+    pub member: Option<super::room::Member>,
+}
+
 pub(super) struct Channel {
     pub browser: Browser,
     pub run: Uuid,
@@ -62,6 +70,7 @@ pub(super) struct Channel {
     outgoing: Vec<Value>,
     closing: bool,
     device_child: bool,
+    pub(super) member: Option<super::room::Member>,
 }
 
 pub(super) fn reference(guid: &str) -> Value {
@@ -128,7 +137,7 @@ impl Channel {
         mut stream: impl Transport,
         mut shutdown: watch::Receiver<()>,
         visible: super::Published,
-        device: Option<super::android::ContextOwner>,
+        access: Access,
     ) -> Result<()> {
         let cursor = browser.event_cursor();
         let mut peer = Self {
@@ -153,10 +162,11 @@ impl Channel {
             cursor,
             outgoing: Vec::new(),
             closing: false,
-            device_child: device.is_some(),
+            device_child: access.device.is_some(),
+            member: access.member,
         };
         peer.browser.wire.state(|s| s.sessions.connect(peer.run));
-        if let Some(owner) = device {
+        if let Some(owner) = access.device {
             // An Android context is owned directly by the remote
             // device. Publish only its pages, never a Browser object
             // through which the peer could create other contexts.
@@ -178,6 +188,9 @@ impl Channel {
         peer.browser.release_input();
         ScriptCommands::default().release(&peer.browser, Some(peer.run));
         let _ = timeout(Duration::from_millis(300), stream.close()).await;
+        if let Some(member) = &peer.member {
+            member.disconnect(&peer.browser, &mut peer.private);
+        }
         // All private contexts have independent native IDs. Limit the
         // entire disconnect to one close budget, even for a full peer.
         futures_util::future::join_all(std::mem::take(&mut peer.private).into_iter().map(|name| {
@@ -203,7 +216,7 @@ impl Channel {
         result
     }
 
-    fn revoke(&mut self, visible: &HashSet<String>) {
+    pub(super) fn revoke(&mut self, visible: &HashSet<String>) {
         let mut closed = vec![];
         self.browser.contexts.retain(|name, id| {
             if self.private.contains(name) || visible.contains(id) {
@@ -266,6 +279,10 @@ impl Channel {
     ) -> Result<()> {
         let wire = self.browser.wire.clone();
         self.revoke(&visible.borrow_and_update());
+        let mut updates = self.member.as_ref().and_then(|m| m.updates());
+        if let Some(sub) = &mut updates {
+            sub.apply(self)?;
+        }
         let mut active: HashMap<Value, Active> = HashMap::new();
         let mut pending = Pending::new();
         loop {
@@ -281,6 +298,9 @@ impl Channel {
             let cursor = self.cursor;
             let resumed = self.debug.resumed.is_some();
             tokio::select! {
+                _=async { updates.as_mut().unwrap().changed().await }, if updates.is_some() => {
+                    updates.as_mut().unwrap().apply(self)?;
+                },
                 result=visible.changed()=>{
                     if result.is_err(){return Ok(())}
                     self.revoke(&visible.borrow_and_update());
@@ -402,7 +422,13 @@ impl Channel {
         initializer: Value,
         data: Value,
     ) -> String {
-        let guid = format!("{kind}@{}", Uuid::new_v4().simple());
+        // Reused browser identity survives a worker handoff. Every other
+        // identifier, including each new page handle, stays channel-local.
+        let guid = if kind == "Browser" && self.member.is_some() {
+            format!("Browser@{}", self.browser.id())
+        } else {
+            format!("{kind}@{}", Uuid::new_v4().simple())
+        };
         self.emit(
             parent,
             "__create__",
@@ -555,7 +581,7 @@ impl Channel {
         Ok(json!({"playwright":reference(&playwright)}))
     }
 
-    fn publish_context(&mut self, parent: &str, name: &str, options: Value) -> String {
+    pub(super) fn publish_context(&mut self, parent: &str, name: &str, options: Value) -> String {
         if !self.private.contains(name) {
             self.browser.wire.state(|s| {
                 s.sessions
@@ -727,6 +753,14 @@ impl Channel {
         });
         let configured = async {
             Box::pin(self.browser.configure_context(Some(&name), &settings, true)).await?;
+            if let Some(member) = &self.member {
+                member.publish(
+                    &self.browser,
+                    &name,
+                    params.get("clientCertificates").is_none()
+                        && params.get("recordVideo").is_none(),
+                )?;
+            }
             if restore_tab {
                 let id = Box::pin(self.browser.new_page(Some(&name))).await?;
                 Ok::<_, anyhow::Error>(Some(
@@ -755,6 +789,9 @@ impl Channel {
                 }
                 if Box::pin(self.browser.close_context(&name)).await.is_ok() {
                     self.private.remove(&name);
+                    if let Some(member) = &self.member {
+                        member.retire(&name);
+                    }
                 }
                 return Err(e);
             }
@@ -882,7 +919,11 @@ impl Channel {
             }
             ("BrowserContext", "close") => {
                 ensure!(
-                    self.private.contains(&scope.context),
+                    self.private.contains(&scope.context)
+                        || self
+                            .member
+                            .as_ref()
+                            .is_some_and(|m| m.can_close(&scope.context)),
                     "only the owner can close a published context"
                 );
                 Box::pin(self.browser.close_context(&scope.context)).await?;
@@ -890,6 +931,9 @@ impl Channel {
                     self.reusable = None;
                 }
                 self.private.remove(&scope.context);
+                if let Some(member) = &self.member {
+                    member.retire(&scope.context);
+                }
                 self.close_targets(&scope.context);
                 self.emit(guid, "close", json!({}));
                 self.dispose(guid);

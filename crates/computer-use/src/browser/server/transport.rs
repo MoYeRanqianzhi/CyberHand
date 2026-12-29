@@ -336,7 +336,14 @@ impl Incoming {
         match self {
             Self::Local(stream) => {
                 let _visit = activity.enter();
-                Channel::serve(browser, Pipe::new(stream), shutdown, visible, None).await
+                Channel::serve(
+                    browser,
+                    Pipe::new(stream),
+                    shutdown,
+                    visible,
+                    Default::default(),
+                )
+                .await
             }
             Self::Web(stream, authority, path) => {
                 let socket = tokio::select! {
@@ -344,7 +351,7 @@ impl Incoming {
                     result=upgrade(stream,authority,path,browser.engine().family())=>result?,
                 };
                 let _visit = activity.enter();
-                Channel::serve(browser, socket, shutdown, visible, None).await
+                Channel::serve(browser, socket, shutdown, visible, Default::default()).await
             }
         }
     }

@@ -20,6 +20,7 @@ pub(super) use recorder::Inspector;
 pub use recorder::{RecorderMode, RecorderOptions};
 mod recording;
 mod reuse;
+mod room;
 mod route;
 mod screencast;
 mod selector;
@@ -31,7 +32,7 @@ mod tests;
 mod transport;
 mod upload;
 pub(super) use transport::Pipe;
-pub use transport::demand::{PlaywrightServer, PlaywrightServerOptions};
+pub use transport::demand::{PlaywrightServer, PlaywrightServerMode, PlaywrightServerOptions};
 
 use super::{Browser, Launch};
 use anyhow::{Context, Result, ensure};
