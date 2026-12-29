@@ -17,6 +17,7 @@ pub(crate) fn server_template(
     config: Option<String>,
 ) -> Result<(
     super::Launch,
+    Option<cyberhand_computer_use::browser::SeleniumGrid>,
     ServerOptions,
     std::time::Duration,
     LaunchSignals,
@@ -27,7 +28,14 @@ pub(crate) fn server_template(
         .transpose()?
         .unwrap_or_else(|| json!({}));
     let mut endpoint = json!({});
-    for key in ["host", "port", "wsPath", "workspaceDir", "metadata"] {
+    for key in [
+        "host",
+        "port",
+        "wsPath",
+        "allowedHosts",
+        "workspaceDir",
+        "metadata",
+    ] {
         if let Some(value) = settings.get(key) {
             endpoint[key] = value.clone();
         }
@@ -56,6 +64,7 @@ pub(crate) fn server_template(
     )?;
     Ok((
         profile.launch,
+        profile.grid,
         serde_json::from_value(endpoint)?,
         profile.slow_mo,
         serde_json::from_value(signals)?,
@@ -126,7 +135,23 @@ impl Binding {
             "publishing existing pages requires allowBrowserBinding in the host preset"
         );
         let mut input = json!({});
-        for key in ["host", "port", "wsPath", "workspaceDir", "metadata"] {
+        if let Some(hosts) = &profile.allowed_hosts {
+            // A script may repeat the proxy list supplied by the host,
+            // but cannot widen it for an existing shared session.
+            ensure!(
+                access == Access::Direct || p.get("allowedHosts").is_none_or(|v| v == hosts),
+                "allowedHosts must match the host preset"
+            );
+            input["allowedHosts"] = hosts.clone();
+        }
+        for key in [
+            "host",
+            "port",
+            "wsPath",
+            "allowedHosts",
+            "workspaceDir",
+            "metadata",
+        ] {
             if let Some(v) = p.get(key) {
                 input[key] = v.clone()
             }

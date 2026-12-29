@@ -66,6 +66,9 @@ pub struct ServerOptions {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub ws_path: Option<String>,
+    /// Exact Host values accepted by a reverse proxy. When omitted
+    /// clients must address the advertised loopback authority.
+    pub allowed_hosts: Vec<String>,
     /// Descriptive labels held by the owner. No directory is opened and
     /// no endpoint is written to a system-wide discovery registry.
     pub workspace_dir: Option<String>,
@@ -82,8 +85,29 @@ pub struct BrowserServer {
 impl BrowserServer {
     /// Launch a separate process. Each client starts with no contexts.
     pub async fn launch(options: Launch, server: ServerOptions) -> Result<Self> {
-        let mut browser = Box::pin(Browser::launch_for_server(options)).await?;
-        let endpoint = browser.listen(String::new(), server, false, None).await?;
+        let browser = Box::pin(Browser::launch_for_server(options)).await?;
+        Self::publish(browser, server).await
+    }
+
+    /// Publish an isolated endpoint backed by an owned Grid allocation.
+    /// Each connection can only create and control its own contexts.
+    pub async fn launch_grid(
+        grid: super::SeleniumGrid,
+        options: Launch,
+        server: ServerOptions,
+    ) -> Result<Self> {
+        let browser = Box::pin(Browser::launch_grid(grid, options)).await?;
+        Self::publish(browser, server).await
+    }
+
+    async fn publish(mut browser: Browser, server: ServerOptions) -> Result<Self> {
+        let endpoint = match browser.bind_isolated(server).await {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                let _ = Box::pin(browser.close()).await;
+                return Err(error);
+            }
+        };
         Ok(Self { browser, endpoint })
     }
     pub fn ws_endpoint(&self) -> &str {

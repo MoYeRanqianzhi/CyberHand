@@ -38,6 +38,9 @@ pub struct PlaywrightServerOptions {
     pub allowed_hosts: Vec<String>,
     pub max_clients: usize,
     pub browsers: Vec<Launch>,
+    /// Optional host-managed Chrome or Edge pool. The WebSocket client
+    /// cannot specify a hub URL, capabilities or authorization headers.
+    pub grid: Option<crate::browser::SeleniumGrid>,
     pub slow_mo: Duration,
 }
 
@@ -47,6 +50,7 @@ impl Default for PlaywrightServerOptions {
             endpoint: ServerOptions::default(),
             mode: PlaywrightServerMode::Default,
             allowed_hosts: vec![],
+            grid: None,
             max_clients: MAX_CLIENTS,
             browsers: [Engine::Chromium, Engine::Firefox, Engine::WebKit]
                 .into_iter()
@@ -70,7 +74,10 @@ pub struct PlaywrightServer {
 }
 
 impl PlaywrightServer {
-    pub async fn listen(options: PlaywrightServerOptions) -> Result<Self> {
+    pub async fn listen(mut options: PlaywrightServerOptions) -> Result<Self> {
+        if !options.allowed_hosts.is_empty() {
+            options.endpoint.allowed_hosts = std::mem::take(&mut options.allowed_hosts);
+        }
         ensure!(
             (1..=256).contains(&options.max_clients),
             "expected 1 to 256 browser clients"
@@ -84,6 +91,10 @@ impl PlaywrightServer {
             ensure!(
                 families.insert(launch.browser.family()),
                 "duplicate browser family"
+            );
+            ensure!(
+                options.grid.is_none() || launch.browser.family() == "chromium",
+                "Grid requires a Chromium launch template"
             );
             ensure!(
                 launch.profile.is_none(),
@@ -164,7 +175,11 @@ struct Entry {
 }
 
 impl Extension {
-    async fn checkout(&self, start: Start) -> Result<(Browser, Access)> {
+    async fn checkout(
+        &self,
+        start: Start,
+        options: &PlaywrightServerOptions,
+    ) -> Result<(Browser, Access)> {
         let mut entries = self.entries.lock().await;
         entries.retain(|e| e.browser.connected());
         let index = entries.iter().position(|e| {
@@ -178,7 +193,7 @@ impl Extension {
         let entry = if let Some(index) = index {
             &entries[index]
         } else {
-            let browser = Box::pin(Browser::launch_for_server(start.launch)).await?;
+            let browser = Box::pin(options.launch(start.launch)).await?;
             entries.push(Entry {
                 browser,
                 room: Room::new(self.hub.clone()),
@@ -204,6 +219,16 @@ impl Extension {
                 .map(|entry| Box::pin(entry.browser.close())),
         )
         .await;
+    }
+}
+
+impl PlaywrightServerOptions {
+    async fn launch(&self, template: Launch) -> Result<Browser> {
+        if let Some(grid) = &self.grid {
+            Box::pin(Browser::launch_grid(grid.clone(), template)).await
+        } else {
+            Box::pin(Browser::launch_for_server(template)).await
+        }
     }
 }
 
@@ -314,8 +339,10 @@ impl Start {
         }
         ensure!(
             network.is_none()
-                || (options.mode == PlaywrightServerMode::Default && launch.proxy.is_none()),
-            "exposeNetwork requires a dedicated browser without a launch proxy"
+                || (options.mode == PlaywrightServerMode::Default
+                    && options.grid.is_none()
+                    && launch.proxy.is_none()),
+            "exposeNetwork requires a dedicated local browser without a launch proxy"
         );
         let slow_mo = settings
             .slow_mo
@@ -336,12 +363,12 @@ async fn connect(
     mut shutdown: watch::Receiver<()>,
     extension: Option<Arc<Extension>>,
 ) -> Result<()> {
-    let Incoming::Web(stream, authority, path) = incoming else {
+    let Incoming::Web(stream, authority, path, allowed) = incoming else {
         unreachable!("run-server accepts only WebSocket connections")
     };
     let (socket, start) = tokio::select! {
         _ = shutdown.changed() => return Ok(()),
-        result = handshake(stream, &authority, &options.allowed_hosts, |req| Start::parse(req, &path, &options)) => result?,
+        result = handshake(stream, &authority, &allowed, |req| Start::parse(req, &path, &options)) => result?,
     };
     let Some(mut start) = start else {
         let pool = extension.context("extension endpoint closed")?;
@@ -362,7 +389,7 @@ async fn connect(
         };
         let (guest, access) = tokio::select! {
             _ = shutdown.changed() => return Ok(()),
-            result = Box::pin(pool.checkout(start)) => result?,
+            result = Box::pin(pool.checkout(start, &options)) => result?,
         };
         return Box::pin(Channel::serve(guest, socket, shutdown, visible, access)).await;
     }
@@ -374,7 +401,7 @@ async fn connect(
     }
     let browser = tokio::select! {
         _ = shutdown.changed() => return Ok(()),
-        result = Box::pin(Browser::launch_for_server(start.launch)) => result?,
+        result = Box::pin(options.launch(start.launch)) => result?,
     };
     browser.set_slow_mo(start.slow_mo);
     let result = Box::pin(Channel::serve(

@@ -38,6 +38,7 @@ pub(super) struct Profile {
     managed: bool,
     pub connection: super::connection::Connection,
     pub allow_binding: bool,
+    pub allowed_hosts: Option<Value>,
     pub no_defaults: bool,
     pub is_local: Option<bool>,
     pub slow_mo: std::time::Duration,
@@ -881,6 +882,7 @@ impl Profile {
             managed: configured_dir.is_none(),
             // An inline parameter or nested context option cannot grant
             // a tool the right to share a profile with another client.
+            allowed_hosts: defaults.get("allowedHosts").cloned(),
             allow_binding: defaults
                 .get("allowBrowserBinding")
                 .map(|v| v.as_bool().context("allowBrowserBinding must be boolean"))

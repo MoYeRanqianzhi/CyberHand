@@ -86,12 +86,16 @@ impl Run {
                 .collect(),
             ..Default::default()
         };
-        if self.config.is_some() || self.browser.is_some() {
-            let (launch, endpoint, delay, signals) =
+        if self.config.is_some()
+            || self.browser.is_some()
+            || std::env::var_os("SELENIUM_REMOTE_URL").is_some_and(|v| !v.is_empty())
+        {
+            let (launch, grid, endpoint, delay, signals) =
                 server_template(&home, self.browser, self.config)?;
             policy = signals;
             options.endpoint = endpoint;
             options.browsers = vec![launch];
+            options.grid = grid;
             options.slow_mo = delay;
         }
         options.endpoint.host = self.host.or(options.endpoint.host);
@@ -112,9 +116,13 @@ impl Run {
 
 impl Launch {
     pub async fn execute(self, home: PathBuf) -> Result<()> {
-        let (launch, endpoint, delay, policy) =
+        let (launch, grid, endpoint, delay, policy) =
             server_template(&home, Some(self.browser), self.config)?;
-        let server = Box::pin(BrowserServer::launch(launch, endpoint)).await?;
+        let server = if let Some(grid) = grid {
+            Box::pin(BrowserServer::launch_grid(grid, launch, endpoint)).await?
+        } else {
+            Box::pin(BrowserServer::launch(launch, endpoint)).await?
+        };
         server.set_slow_mo(delay);
         let result = finished(server.ws_endpoint(), policy, server.wait_closed()).await;
         result.and(Box::pin(server.close()).await)

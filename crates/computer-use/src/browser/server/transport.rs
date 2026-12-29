@@ -91,6 +91,7 @@ where
 pub(super) enum Socket {
     Web {
         listener: TcpListener,
+        allowed: std::sync::Arc<[String]>,
         authority: String,
         path: String,
     },
@@ -101,7 +102,7 @@ pub(super) enum Socket {
 }
 
 enum Incoming {
-    Web(TcpStream, String, String),
+    Web(TcpStream, String, String, std::sync::Arc<[String]>),
     #[cfg(windows)]
     Local(tokio::net::windows::named_pipe::NamedPipeServer),
     #[cfg(target_os = "linux")]
@@ -118,7 +119,23 @@ impl Socket {
         shared: bool,
         allow_root: bool,
     ) -> Result<(Self, String)> {
-        if shared && o.host.is_none() && o.port.is_none() && o.ws_path.is_none() {
+        // Host selection affects only the HTTP upgrade. Loopback,
+        // Origin, engine and path checks remain independent.
+        ensure!(
+            o.allowed_hosts.len() <= 256
+                && o.allowed_hosts.iter().all(|host| !host.is_empty()
+                    && host.len() <= 512
+                    && (host == "*"
+                        || host.parse::<hyper::http::uri::Authority>().is_ok()
+                            && !host.contains(['@', '*']))),
+            "invalid WebSocket allowedHosts"
+        );
+        if shared
+            && o.host.is_none()
+            && o.port.is_none()
+            && o.ws_path.is_none()
+            && o.allowed_hosts.is_empty()
+        {
             #[cfg(windows)]
             {
                 let listener = crate::ipc::LocalListener::bind(
@@ -178,6 +195,7 @@ impl Socket {
         Ok((
             Self::Web {
                 listener,
+                allowed: o.allowed_hosts.clone().into(),
                 authority,
                 path,
             },
@@ -186,10 +204,10 @@ impl Socket {
     }
     pub(super) async fn android(&mut self) -> Result<impl Transport> {
         loop {
-            let Incoming::Web(stream, authority, path) = self.accept().await? else {
+            let Incoming::Web(stream, authority, path, allowed) = self.accept().await? else {
                 unreachable!("Android uses WebSocket transport")
             };
-            if let Ok(socket) = upgrade(stream, authority, path, "android").await {
+            if let Ok(socket) = upgrade(stream, authority, path, &allowed, "android").await {
                 return Ok(socket);
             }
         }
@@ -198,13 +216,19 @@ impl Socket {
         match self {
             Self::Web {
                 listener,
+                allowed,
                 authority,
                 path,
             } => {
                 let (stream, addr) = listener.accept().await?;
                 ensure!(addr.ip().is_loopback(), "expected a local browser client");
                 stream.set_nodelay(true)?;
-                Ok(Incoming::Web(stream, authority.clone(), path.clone()))
+                Ok(Incoming::Web(
+                    stream,
+                    authority.clone(),
+                    path.clone(),
+                    allowed.clone(),
+                ))
             }
             #[cfg(windows)]
             Self::Local(listener) => Ok(Incoming::Local(listener.accept_pipe().await?)),
@@ -262,9 +286,10 @@ async fn upgrade(
     stream: TcpStream,
     authority: String,
     path: String,
+    allowed: &[String],
     engine: &'static str,
 ) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>> {
-    let (socket, ()) = handshake(stream, &authority, &[], |req| {
+    let (socket, ()) = handshake(stream, &authority, allowed, |req| {
         ensure!(
             req.uri().path_and_query().map(|s| s.as_str()) == Some(&path)
                 && req
@@ -345,10 +370,10 @@ impl Incoming {
                 )
                 .await
             }
-            Self::Web(stream, authority, path) => {
+            Self::Web(stream, authority, path, allowed) => {
                 let socket = tokio::select! {
                     _=shutdown.changed()=>return Ok(()),
-                    result=upgrade(stream,authority,path,browser.engine().family())=>result?,
+                    result=upgrade(stream,authority,path,&allowed,browser.engine().family())=>result?,
                 };
                 let _visit = activity.enter();
                 Channel::serve(browser, socket, shutdown, visible, Default::default()).await

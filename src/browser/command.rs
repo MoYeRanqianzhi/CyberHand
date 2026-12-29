@@ -49,7 +49,7 @@ Setup        install [--skills[=agents|claude]] [--global]
              [--only-shell|--no-shell] [--with-deps] [--archive=FILE.zip] [--sha256=HEX]
 Session      open [URL]  attach [TITLE]  connect [ENDPOINT]  list [--all]  info  get-config  close
              detach [--close-tabs]  close-all  kill-all [--dry-run]  delete-data [--dry-run]
-Server       launch-server [--port=0]  server-status  server-close  server-kill
+Server       launch-server [--port=0] [--allowed-hosts=HOST,...]  server-status  server-close  server-kill
              bind TITLE [--isolated] [--port=0]  unbind  (keep endpoints private)
 Review       show [--no-open] [--port=PORT]  show --annotate [--filename=PNG]  show --kill
              --headed  --persistent  --profile=DIR  --config=FILE  --idle-timeout=MS
@@ -299,6 +299,7 @@ fn argument(key: &str, raw: &str) -> Result<Value> {
         | "offset" => {
             json!(raw.parse::<u64>()?)
         }
+        "allowedHosts" => json!(raw.split(',').map(str::trim).collect::<Vec<_>>()),
         "params" | "stateJson" | "headers" | "modifiers" | "arg" | "fields" | "init"
         | "credentials" | "permissions" | "clip" | "mask" | "margin" | "position" | "viewport"
         | "sourcePosition" | "targetPosition" | "screen" | "geolocation" | "options"

@@ -110,12 +110,15 @@ impl Controller {
     async fn preview(&mut self, pool: &Extension, options: &PlaywrightServerOptions) -> Result<()> {
         if self.views.is_empty() {
             let launch = options.browsers.first().unwrap().clone();
-            Box::pin(pool.checkout(Start {
-                launch,
-                inspect: true,
-                network: None,
-                slow_mo: options.slow_mo,
-            }))
+            Box::pin(pool.checkout(
+                Start {
+                    launch,
+                    inspect: true,
+                    network: None,
+                    slow_mo: options.slow_mo,
+                },
+                options,
+            ))
             .await?;
             Box::pin(self.update(pool, false)).await?;
         }

@@ -739,10 +739,14 @@ ch launch-server --browser=chromium --config=browser.json
 ```
 
 - `run-server` 启动后输出 `Listening on ws://...`。每个连接使用独立进程和临时资料，断开后关闭。默认按客户端选择 Chromium、Firefox 或 WebKit。用 `--browser` 或 `--config` 限定一个引擎，配置文件用本机浏览器配置格式。可用 `--host`、`--port`、`--path`、`--allowed-hosts`、`--max-clients` 和 `--artifacts-dir`。默认最多 16 条并发连接，超出时在系统监听队列中等待。
-- `launch-server` 先启动一个浏览器，直接输出 WebSocket 地址。连接共享进程，各自创建私有上下文。配置文件也接受平铺的启动参数和 `host`、`port`、`wsPath`。
+- `launch-server` 先启动一个浏览器，直接输出 WebSocket 地址。连接共享进程，各自创建私有上下文。配置文件也接受平铺的启动参数和 `host`、`port`、`wsPath`、`allowedHosts`。
 - 两者都只监听回环地址，默认使用随机路径。自定义路径后同机知道地址的程序就能连接。`run-server` 从请求头或查询参数 `browser` 和 `launch-options` 读取引擎和启动设置，只接受通道、无头模式、较短的启动超时、操作延迟和宿主未指定的代理。客户端不能选择服务端可执行文件、参数、环境、资料或产物目录。
 
 需要在多个测试工作进程间复用同一个浏览器时，用 `ch run-server --mode=extension`。普通连接排队使用同一通道的浏览器，每次从空的上下文列表开始，断开时关闭自己的上下文。调试客户端用 `chromium.connect(endpoint + "?connect=first")` 可以同时接入同一引擎的第一个浏览器，查看并操作正在测试的页面。调试连接自行创建的上下文有打开的页面时会保留到显式关闭或服务器退出。空上下文、带录像或客户端证书的上下文在创建者断开后回收。复用时在宿主设置启动代理。
+
+通过反向代理连接时可在服务器配置或 `chromium.launchServer({allowedHosts:["proxy.example:3000"]})` 指定允许的 HTTP Host 值。使用 `ch browser launch-server` 时传 `--allowed-hosts=proxy.example:3000`。名单替换默认的监听地址，端口必须匹配，`*` 接受任意 Host。服务器仍只监听回环地址，保留 WebSocket 路径和 Origin 检查。
+
+`launch-server` 和 `run-server` 的配置也接受 `seleniumGrid`。`run-server` 默认每次连接单独分配，扩展模式复用已有会话。Grid 节点无法使用宿主的回环转发，因此不支持 `exposeNetwork`。
 
 编辑器可以连接同一端点的 `?debug-controller`，使用 `DebugController` 通道查看页面数量、选取元素、录制测试、高亮定位器或 ARIA 模板、恢复暂停。每个服务只允许一个调试控制者。录制支持自定义测试 ID 属性和 `generateAutoExpect`，在两次输入之间发现新增的可见控件时生成断言。没有页面时会创建临时预览页，普通工作者复用时取得新的空白页。断开调试连接会释放它触发的暂停。`kill` 会关闭整个服务和其托管的浏览器，只有可信客户端才能获得此地址。
 
