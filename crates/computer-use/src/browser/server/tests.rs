@@ -146,6 +146,37 @@ async fn private_inspector_records_picks_and_releases_its_pause() -> Result<()> 
     let source = source.as_str().unwrap();
     assert!(source.contains("2.625") && source.contains("getByTestId"));
     assert!(!source.contains("private-"));
+    page.evaluate("document.body.insertAdjacentHTML('beforeend','<input type=checkbox><input type=password value=private-password>')").await?;
+    for (mode, selector, expected) in [
+        ("assertingVisibility", "button", "toBeVisible()"),
+        ("assertingText", "button", "toHaveText('Go')"),
+        ("assertingSnapshot", "button", "toMatchAriaSnapshot("),
+        ("assertingValue", "[type=checkbox]", "not.toBeChecked()"),
+    ] {
+        ui.click(&Locator::css(&format!("#{mode}"))).await?;
+        wait(&format!(
+            "document.getElementById('{mode}').getAttribute('aria-pressed')==='true'"
+        ))
+        .await?;
+        page.click(&Locator::css(selector)).await?;
+        wait(&format!(
+            "document.querySelector('#code').textContent.includes({})",
+            json!(expected)
+        ))
+        .await?;
+    }
+    assert_eq!(
+        page.evaluate("document.querySelector('input').checked")
+            .await?,
+        false
+    );
+    page.click(&Locator::css("[type=password]")).await?;
+    wait("document.querySelector('[role=alert]').textContent.includes('non-sensitive')").await?;
+    assert_eq!(
+        ui.evaluate("document.querySelector('#code').textContent.includes('private-password')")
+            .await?,
+        false
+    );
     ui.click(&Locator::css("#inspecting")).await?;
     wait("document.querySelector('#inspecting').getAttribute('aria-pressed')==='true'").await?;
     page.click(&Locator::css("button")).await?;

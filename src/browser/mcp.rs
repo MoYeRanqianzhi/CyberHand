@@ -743,7 +743,8 @@ fn properties(spec: &Spec) -> serde_json::Map<String, Value> {
                         json!({"type":"string","enum":["js","css"]})
                     }
                     ("show_recorder","options") => json!({"type":"object","additionalProperties":false,
-                        "properties":{"mode":{"type":"string","enum":["recording","inspecting"]},
+                        "properties":{"mode":{"type":"string","enum":["recording","inspecting","idle",
+                            "assertingVisibility","assertingText","assertingValue","assertingSnapshot"]},
                         "language":{"type":"string"},"testIdAttributeName":{"type":"string"},
                         "device":{"type":"string"},"launchOptions":{"type":"object"},
                         "contextOptions":{"type":"object"},

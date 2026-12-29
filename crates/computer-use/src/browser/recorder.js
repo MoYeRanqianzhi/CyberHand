@@ -1,6 +1,7 @@
 // This runs in an isolated world. Do not expose recorder state to the
 // document or consume synthetic events dispatched by application scripts.
-(key,{sensitive,query:matchSelector,...query},attribute,inspect=false,autoExpect=false)=>{
+(key,semanticsSource,attribute,inspect=null,autoExpect=false,collectAria=null)=>{
+    const {sensitive,query:matchSelector,...query}=semanticsSource
     // The plain recorder only needs input classification. A channel
     // feed additionally requests semantic node metadata for each event.
     const semantics=attribute===undefined?null:query
@@ -96,6 +97,49 @@
         }
         return found
     }
+    // Browsers toggle native checkboxes before dispatching click and
+    // undo that toggle when we preventDefault. Read the pre-click state
+    // on pointer-down, including when the user clicks an associated label.
+    const checkedBefore=new WeakMap()
+    function field(el){
+        return el.closest("label")?.control||el
+    }
+    function unavailable(){
+        report(JSON.stringify({target:["css",""],action:"unavailable"}))
+    }
+    function pick(el){
+        if(inspect==="pick" || inspect==="assertVisible")return emit(el,inspect)
+        const target=inspect==="assertValue"?field(el):el
+        if(sensitive(target) || target.type==="file" || target.type==="hidden")return unavailable()
+        let value
+        if(inspect==="assertValue"){
+            if(target.type==="checkbox" || target.type==="radio"){
+                if(!checkedBefore.has(target))return unavailable()
+                value=checkedBefore.get(target)
+                checkedBefore.delete(target)
+            }else if(["input","select","textarea"].includes(target.localName)){
+                value=target.value
+            }else if(["true","false"].includes(target.getAttribute("aria-checked"))){
+                value=target.getAttribute("aria-checked")==="true"
+            }else return unavailable()
+        }else if(inspect==="assertText"){
+            if(target.matches("input,textarea,select") || target.querySelector("input,textarea,select,script,style"))return unavailable()
+            value=query.tidy(target.textContent)
+            if(!value)return unavailable()
+        }else if(inspect==="assertSnapshot"){
+            try{
+                // Omit transient focus and link destinations. The latter
+                // can contain query parameters or session-specific values.
+                value=collectAria(target,{depth:24,onNode(item){
+                    delete item.active
+                    delete item.url
+                }},semanticsSource).tree
+                if(!value.length || JSON.stringify(value).length>24576)return unavailable()
+            }catch{return unavailable()}
+        }else return unavailable()
+        if(typeof value==="string" && value.length>8192)return unavailable()
+        emit(target,inspect,value)
+    }
     function handle(e){
         if(!e.isTrusted)return
         const source=e.composedPath().find(n=>n instanceof Element)
@@ -118,7 +162,11 @@
             }else{
                 e.preventDefault()
                 e.stopImmediatePropagation()
-                if(e.type==="click" && e.button===0)emit(el,"pick")
+                if(e.type==="pointerdown" && inspect==="assertValue"){
+                    const target=field(el)
+                    if(target.type==="checkbox" || target.type==="radio")checkedBefore.set(target,target.checked)
+                }
+                if(e.type==="click" && e.button===0)pick(el)
             }
             return
         }

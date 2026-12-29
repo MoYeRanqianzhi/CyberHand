@@ -1455,6 +1455,10 @@ Harness 的浏览器在浮窗里管理。用 `/tasks` 选择「审阅」，或�
 
 传入 `mode: 'inspecting'` 可从拾取模式开始。`testIdAttributeName` 指定测试属性，`language` 选择生成代码的语言，`pauseOnNextStatement` 在下一步暂停。面板只保留最近 1024 条、合计 512 KiB 以内的操作。用 **Copy** 复制代码，远程调用不能通过 `outputFile` 或 `saveStorage` 写入宿主文件。面板与同一连接、同一上下文的程序化录制互斥，关闭面板或断开连接会清理监听。
 
+在 **Assert** 区选择 **Visible**、**Text**、**Value or checked** 或 **ARIA snapshot** 后，点击页面上的目标即可添加断言。拾取不会激活目标。可连续选取，用 **Record** 恢复普通录制。值断言会读取输入框、文本区或下拉框的当前值，复选框和单选框则记录点击前的勾选状态。密码、文件和标记为敏感的字段不提供值断言。选择无障碍快照时会略去链接地址和临时焦点，仍需检查页面中可见的文字和表单数据。
+
+本机面板可以用 `assertingVisibility`、`assertingText`、`assertingValue` 或 `assertingSnapshot` 作为初始模式。连接官方服务时请用 `recording` 或 `inspecting` 打开面板，再在面板里选断言。独立 JavaScript 程序包含断言时还需 `@playwright/test` 提供 `expect`，CyberHand 脚本可以直接用内置断言。
+
 用 `device`、`launchOptions` 和 `contextOptions` 调整生成程序的环境。这三个选项只影响回放代码。例如 `await context.showRecorder({mode:"recording", language:"playwright-test", device:"Pixel 7", contextOptions:{locale:"fr-FR"}})` 会生成法语设备测试。启动选项限 `headless`、`channel` 和 `slowMo`。上下文选项限屏幕与视口、设备像素比、移动和触摸模式、语言和时区、配色、用户代理、定位和权限、离线、JavaScript、下载及服务工作线程策略。测试框架管理的启动参数由运行器决定。
 
 连接 CyberHand 服务端的 Playwright 客户端可通过 `BrowserContext` 的 `startRecording` 和 `stopRecording` 通道订阅整个上下文。`recorderEvent` 区分新增动作、更新动作和弹窗、下载、对话框信号。每次订阅单独合并连续输入和双击，包含随后新开的页面，停止或断开一个订阅不影响其他订阅。敏感输入和本地文件用 `inputs` 占位，录制事件不会附带这些值。

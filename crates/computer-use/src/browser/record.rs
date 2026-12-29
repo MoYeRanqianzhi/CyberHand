@@ -45,7 +45,9 @@ pub(super) struct Feed {
     pub ready: Arc<Notify>,
     pub batch: Mutex<Batch>,
     pub attribute: String,
-    pub inspect: bool,
+    // A picker suppresses normal activation and emits just the chosen
+    // locator or assertion. Regular recordings leave this unset.
+    pub picker: Option<&'static str>,
     pub auto_expect: bool,
 }
 
@@ -112,7 +114,19 @@ impl Recording {
         let options = self
             .feed
             .as_ref()
-            .map(|f| format!(",{},{},{}", json!(f.attribute), f.inspect, f.auto_expect))
+            .map(|f| {
+                let collect = if f.picker == Some("assertSnapshot") {
+                    include_str!("aria.js")
+                } else {
+                    "null"
+                };
+                format!(
+                    ",{},{},{},({collect}\n)",
+                    json!(f.attribute),
+                    json!(f.picker),
+                    f.auto_expect
+                )
+            })
             .unwrap_or_default();
         format!(
             "({})({},({})([], 'semantics', {{}}){options})",

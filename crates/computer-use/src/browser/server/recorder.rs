@@ -241,6 +241,49 @@ impl Language {
         }
     }
 
+    // Assertions are picked inside a private panel. The renderer supplies
+    // only the observed value, never method names or executable source.
+    fn assertion(self, target: &str, kind: &str, value: &Value) -> Option<String> {
+        let mut negative = false;
+        let (method, java, args) = match kind {
+            "assertVisible" => ("toBeVisible", "isVisible", String::new()),
+            "assertText" => ("toHaveText", "hasText", self.quote(value.as_str()?)),
+            "assertValue" if value.is_boolean() => {
+                negative = value == false;
+                ("toBeChecked", "isChecked", String::new())
+            }
+            "assertValue" => ("toHaveValue", "hasValue", self.quote(value.as_str()?)),
+            "assertSnapshot" if value.is_array() => (
+                "toMatchAriaSnapshot",
+                "matchesAriaSnapshot",
+                self.quote(&aria::render(value)),
+            ),
+            _ => return None,
+        };
+        let call = match self {
+            Self::JavaScript => format!(
+                "await expect({target}).{neg}{method}({args});",
+                neg = if negative { "not." } else { "" }
+            ),
+            Self::Python(wait) => format!(
+                "{prefix}expect({target}).{neg}{method}({args})",
+                prefix = if wait { "await " } else { "" },
+                neg = if negative { "not_" } else { "" },
+                method = self.method(method)
+            ),
+            Self::Java => format!(
+                "assertThat({target}).{neg}{java}({args});",
+                neg = if negative { "not()." } else { "" }
+            ),
+            Self::CSharp => format!(
+                "await Expect({target}).{neg}{method}Async({args});",
+                neg = if negative { "Not." } else { "" },
+                method = self.method(method)
+            ),
+        };
+        Some(call)
+    }
+
     fn statement(self, target: &str, method: &str, args: &str) -> String {
         let action = self.method(method);
         match self {
@@ -299,13 +342,23 @@ impl Listener {
 
     fn action(&mut self, observation: Observation) -> Option<Value> {
         let Observation { tab, frames, input } = observation;
+        if self.feed.picker.is_some() && input.action == "unavailable" {
+            return Some(json!({"event":"unavailable"}));
+        }
         let page = self.page(&tab);
         let wire = selector(&input, &frames, &self.feed.attribute)?;
         let lang = self.language;
         let (by, name) = &input.target;
         let target = lang.locator(&page, &frames, by, name);
-        if self.feed.inspect {
-            return (input.action == "pick").then(|| {
+        if let Some(pick) = self.feed.picker {
+            if input.action != pick {
+                return None;
+            }
+            if pick != "pick" {
+                let code = lang.assertion(&target, pick, &input.value)?;
+                return Some(json!({"event":"actionAdded","code":code}));
+            }
+            return Some({
                 let mut node = input.node;
                 if let Some(item) = node.as_object_mut() {
                     item.remove("ref");
@@ -497,6 +550,22 @@ impl Listener {
     }
 }
 
+// A picker is selected by the host's panel, never by a page action.
+fn picker(mode: &str) -> Option<&'static str> {
+    match mode {
+        "inspecting" => Some("pick"),
+        "assertingVisibility" => Some("assertVisible"),
+        "assertingText" => Some("assertText"),
+        "assertingValue" => Some("assertValue"),
+        "assertingSnapshot" => Some("assertSnapshot"),
+        _ => None,
+    }
+}
+
+fn panel_mode(mode: &str) -> bool {
+    matches!(mode, "idle" | "recording") || picker(mode).is_some()
+}
+
 impl Store {
     pub(super) fn has_panel(&self, name: &str) -> bool {
         self.active.get(name).is_some_and(|l| l.panel.is_some())
@@ -574,12 +643,10 @@ impl Store {
         let source = Box::pin(self.recorder_source(browser, run, name, &attribute, mode)).await?;
         let listener = self.active.get_mut(name).unwrap();
         (listener.feed, listener.key, listener.registration) = source;
-        listener
-            .panel
-            .as_ref()
-            .unwrap()
-            .view
-            .send_modify(|v| mode.clone_into(&mut v.mode));
+        listener.panel.as_ref().unwrap().view.send_modify(|v| {
+            v.hint.clear();
+            mode.clone_into(&mut v.mode)
+        });
         Ok(())
     }
 
@@ -597,7 +664,7 @@ impl Store {
             ready: self.ready.clone(),
             batch: Default::default(),
             attribute: attribute.into(),
-            inspect: mode == "inspecting",
+            picker: picker(mode),
             auto_expect: mode == "recording-expect",
         });
         if mode == "idle" {
@@ -640,8 +707,14 @@ impl Store {
             .as_str()
             .unwrap_or(if show { "idle" } else { "recording" });
         ensure!(
-            matches!(mode, "idle" | "recording" | "inspecting")
-                || (!show && mode == "recording-expect"),
+            if show {
+                panel_mode(mode)
+            } else {
+                matches!(
+                    mode,
+                    "idle" | "recording" | "inspecting" | "recording-expect"
+                )
+            },
             "invalid inspector mode"
         );
         let panel = if show {
@@ -799,7 +872,7 @@ impl Channel {
                     .send_modify(panel::View::clear);
                 Ok(())
             }
-            "recording" | "inspecting" | "idle" => {
+            mode if panel_mode(mode) => {
                 Box::pin(
                     self.recorder
                         .change_mode(&self.browser, self.run, &name, action),
@@ -868,7 +941,7 @@ impl Channel {
         let Some(listener) = self.recorder.active.get_mut(name) else {
             return;
         };
-        if listener.registration.is_none() || listener.feed.inspect {
+        if listener.registration.is_none() || listener.feed.picker.is_some() {
             return;
         }
         if listener.panel.is_some() {

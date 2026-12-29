@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 /// Initial input capture mode of a private recorder window.
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "camelCase")]
 pub enum RecorderMode {
     /// Show controls without installing an input listener.
     #[default]
@@ -20,6 +20,14 @@ pub enum RecorderMode {
     Inspecting,
     /// Record input without suppressing the page's normal behavior.
     Recording,
+    /// Pick visible elements without triggering them.
+    AssertingVisibility,
+    /// Capture a non-sensitive element's normalized text.
+    AssertingText,
+    /// Capture a form field's value or checked state.
+    AssertingValue,
+    /// Capture the chosen element's portable accessibility tree.
+    AssertingSnapshot,
 }
 
 /// Presentation and stepping options for [Browser::show_recorder].
@@ -239,7 +247,7 @@ impl super::Listener {
     // top-level navigation before the first action is useful for replay.
     // Credentials, query strings, fragments and local paths stay private.
     fn panel_events(&mut self, events: Vec<crate::browser::BrowserEvent>) {
-        if self.registration.is_none() || self.feed.inspect {
+        if self.registration.is_none() || self.feed.picker.is_some() {
             return;
         }
         self.drain(|_, _| {});
@@ -347,7 +355,7 @@ impl Store {
                             listener.last=None;
                             panel.view.send_modify(panel::View::clear);
                         }
-                        "idle"|"inspecting"|"recording"=>{
+                        mode if super::panel_mode(mode)=>{
                             if let Err(e)=Box::pin(self.change_mode(browser,run,"",action)).await{
                                 let listener=&self.active[""];
                                 listener.panel.as_ref().unwrap().view.send_modify(|v|{

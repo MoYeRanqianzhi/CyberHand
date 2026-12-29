@@ -290,6 +290,7 @@ impl Program {
             ""
         };
         let target = self.target.as_str();
+        let assertions = actions.iter().any(|a| a.starts_with("await expect("));
         match target {
             "cyberhand" => format!(
                 "const inputs = args ?? {{}};\nselectors.setTestIdAttribute({attr});\nconst instance = await {engine}.launch({{ ...{launch}, ...(inputs.preset ? {{ preset: inputs.preset }} : {{}}) }});\ntry {{\n  const page = await instance.newPage({context});\n{}  return await page.title();\n}} finally {{\n  await instance.close();\n}}\n",
@@ -297,7 +298,7 @@ impl Program {
             ),
 
             "playwright-test" => format!(
-                "import {{ test }} from '@playwright/test';\n{js_inputs}test.use({{ browserName: '{engine}', testIdAttribute: {attr}, launchOptions: {launch}, contextOptions: {context} }});\n\ntest('recorded flow', async ({{ page }}) => {{\n{}}});\n",
+                "import {{ test, expect }} from '@playwright/test';\n{js_inputs}test.use({{ browserName: '{engine}', testIdAttribute: {attr}, launchOptions: {launch}, contextOptions: {context} }});\n\ntest('recorded flow', async ({{ page }}) => {{\n{}}});\n",
                 indent(actions, 2)
             ),
             "python" | "python-async" | "python-pytest" => {
@@ -315,20 +316,20 @@ impl Program {
                         }
                     }
                     return format!(
-                        "import pytest\n{inputs}\n{fixtures}\n\ndef test_recorded_flow(page, playwright):\n    playwright.selectors.set_test_id_attribute({attr})\n{}",
+                        "import pytest\nfrom playwright.sync_api import expect\n{inputs}\n{fixtures}\n\ndef test_recorded_flow(page, playwright):\n    playwright.selectors.set_test_id_attribute({attr})\n{}",
                         indent(actions, 4)
                     );
                 }
                 let (imports, main, wait, run) = if target == "python-async" {
                     (
-                        "import asyncio\nfrom playwright.async_api import async_playwright",
+                        "import asyncio\nfrom playwright.async_api import async_playwright, expect",
                         "async def main():\n    async with async_playwright() as pw:",
                         "await ",
                         "asyncio.run(main())",
                     )
                 } else {
                     (
-                        "from playwright.sync_api import sync_playwright",
+                        "from playwright.sync_api import sync_playwright, expect",
                         "def main():\n    with sync_playwright() as pw:",
                         "",
                         "main()",
@@ -348,7 +349,7 @@ impl Program {
                     "@org.junit.jupiter.api.Test\n  void recordedFlow()"
                 };
                 format!(
-                    "import com.microsoft.playwright.*;\nimport com.microsoft.playwright.options.*;\nimport java.nio.file.Path;\n\nclass RecordedFlow {{\n  static class Inputs {{\n    String secret = System.getenv(\"TEST_SECRET\");\n    Path files = System.getenv(\"TEST_FILE\") == null ? null : Path.of(System.getenv(\"TEST_FILE\"));\n  }}\n  {start} {{\n    Inputs inputs = new Inputs();\n    try (Playwright pw = Playwright.create()) {{\n      pw.selectors().setTestIdAttribute({attr});\n      Browser browser = pw.{engine}().launch(new BrowserType.LaunchOptions(){settings});\n      Page page = browser.newPage(new Browser.NewPageOptions(){options});\n{}      browser.close();\n    }}\n  }}\n}}\n",
+                    "import com.microsoft.playwright.*;\nimport com.microsoft.playwright.options.*;\nimport java.nio.file.Path;\nimport static com.microsoft.playwright.assertions.PlaywrightAssertions.assertThat;\n\nclass RecordedFlow {{\n  static class Inputs {{\n    String secret = System.getenv(\"TEST_SECRET\");\n    Path files = System.getenv(\"TEST_FILE\") == null ? null : Path.of(System.getenv(\"TEST_FILE\"));\n  }}\n  {start} {{\n    Inputs inputs = new Inputs();\n    try (Playwright pw = Playwright.create()) {{\n      pw.selectors().setTestIdAttribute({attr});\n      Browser browser = pw.{engine}().launch(new BrowserType.LaunchOptions(){settings});\n      Page page = browser.newPage(new Browser.NewPageOptions(){options});\n{}      browser.close();\n    }}\n  }}\n}}\n",
                     indent(actions, 6)
                 )
             }
@@ -374,7 +375,7 @@ impl Program {
                             _ => "Webkit",
                         };
                         return format!(
-                            "{imports}\n\n{inputs}\nusing var pw = await Playwright.CreateAsync();\npw.Selectors.SetTestIdAttribute({attr});\nawait using var browser = await pw.{browser}.LaunchAsync({settings});\nvar page = await browser.NewPageAsync({options});\n{}",
+                            "{imports}\nusing static Microsoft.Playwright.Assertions;\n\n{inputs}\nusing var pw = await Playwright.CreateAsync();\npw.Selectors.SetTestIdAttribute({attr});\nawait using var browser = await pw.{browser}.LaunchAsync({settings});\nvar page = await browser.NewPageAsync({options});\n{}",
                             indent(actions, 0)
                         );
                     }
@@ -385,8 +386,13 @@ impl Program {
                 )
             }
             _ => format!(
-                "const {{ {engine}, selectors }} = require('playwright');\n{js_inputs}\n(async () => {{\n  selectors.setTestIdAttribute({attr});\n  const browser = await {engine}.launch({launch});\n  try {{\n    const page = await browser.newPage({context});\n{}  }} finally {{\n    await browser.close();\n  }}\n}})();\n",
-                indent(actions, 4)
+                "const {{ {engine}, selectors }} = require('playwright');\n{matcher}{js_inputs}\n(async () => {{\n  selectors.setTestIdAttribute({attr});\n  const browser = await {engine}.launch({launch});\n  try {{\n    const page = await browser.newPage({context});\n{}  }} finally {{\n    await browser.close();\n  }}\n}})();\n",
+                indent(actions, 4),
+                matcher = if assertions {
+                    "const { expect } = require('@playwright/test');\n"
+                } else {
+                    ""
+                }
             ),
         }
     }

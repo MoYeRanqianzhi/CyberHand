@@ -158,7 +158,7 @@ impl Capture {
                     "framenavigated"
                         if listener.last.is_none()
                             && item.data.get("parentId").is_none()
-                            && !listener.feed.inspect =>
+                            && listener.feed.picker.is_none() =>
                     {
                         // URLs with user information, query parameters or
                         // fragments must not be copied into generated code.

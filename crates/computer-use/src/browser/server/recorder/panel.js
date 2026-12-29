@@ -55,6 +55,11 @@
     const modes=node("nav",body)
     modes.setAttribute("aria-label","Input mode")
     const buttons=[button(modes,"recording","Record"),button(modes,"inspecting","Pick locator"),button(modes,"idle","Stop")]
+    const checks=node("nav",body)
+    checks.setAttribute("aria-label","Record an assertion")
+    node("strong",checks,"Assert")
+    for(const [mode,label] of [["assertingVisibility","Visible"],["assertingText","Text"],["assertingValue","Value or checked"],["assertingSnapshot","ARIA snapshot"]])
+        buttons.push(button(checks,mode,label))
     const help=node("p",body)
     function pane(id,title,empty){
         const section=node("section",body)
@@ -101,7 +106,7 @@
         for(const b of buttons)b.setAttribute("aria-pressed",String(b.id===view.mode))
         help.textContent={recording:"Recording input across tabs in this context. Passwords use placeholders.",
             inspecting:"Click an element in the page to inspect it. The click will be intercepted.",
-            idle:"Input recording stopped."}[view.mode]
+            idle:"Input recording stopped."}[view.mode]??"Click a target to add an assertion without activating it. Choose Record to resume normal input."
         locator.pre.textContent=view.locator
         locator.copy.disabled=!view.locator
         current=view
@@ -112,7 +117,7 @@
             if(atEnd)code.pre.scrollTop=code.pre.scrollHeight
         }
         code.copy.disabled=!source
-        error.textContent=view.error
+        error.textContent=view.error||view.hint
         status.textContent=view.paused?"Paused · "+view.paused:view.armed?"Waiting for the next action":view.call||"Running"
         pause.disabled=Boolean(view.armed||view.paused)
         step.disabled=resume.disabled=!view.paused

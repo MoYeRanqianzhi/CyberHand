@@ -23,6 +23,9 @@ pub(super) struct View {
     pub locator: String,
     pub lines: VecDeque<String>,
     pub error: String,
+    // A refused pick makes no change to the program. Keep its message
+    // separate from data loss, which must also block program export.
+    pub hint: String,
     pub paused: Option<String>,
     pub armed: bool,
     pub call: String,
@@ -46,11 +49,17 @@ impl View {
     pub fn clear(&mut self) {
         self.lines.clear();
         self.bytes = 0;
+        self.hint.clear();
         self.error.clear();
         self.locator.clear();
     }
 
     pub fn record(&mut self, event: &Value) {
+        self.hint.clear();
+        if event["event"] == "unavailable" {
+            self.hint = "Cannot capture this assertion. Pick a smaller, non-sensitive target of the requested type.".into();
+            return;
+        }
         let Some(code) = event["code"].as_str().filter(|code| !code.is_empty()) else {
             return;
         };
@@ -147,6 +156,7 @@ impl Panel {
             locator: String::new(),
             lines: VecDeque::new(),
             error: String::new(),
+            hint: String::new(),
             paused: None,
             armed: false,
             call: String::new(),
