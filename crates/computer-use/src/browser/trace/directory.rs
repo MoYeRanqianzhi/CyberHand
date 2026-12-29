@@ -70,6 +70,11 @@ impl Directory {
         let mut temp = None;
         let path = if let Some(path) = path {
             let absolute = std::path::absolute(path)?;
+            // macOS returns /var/folders/... for a normal temporary
+            // directory. Expand the OS alias before the namespace check
+            // and before walking any missing components from their parent.
+            #[cfg(target_os = "macos")]
+            let absolute = crate::session::macos_system_path(&absolute)?.into_owned();
             // Create missing parents from an already verified handle.
             // A new link in an ancestor must not receive even an empty
             // subdirectory as a side effect of a rejected recording.

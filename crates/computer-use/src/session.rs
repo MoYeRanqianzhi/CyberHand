@@ -554,16 +554,17 @@ fn paged_logs(root: &Path) -> Result<Option<Vec<LogFile>>> {
     }
 }
 
+// Darwin has no Linux getdents ABI. std::fs::read_dir already uses
+// Darwin's buffered readdir. Return the owned list once so resume uses
+// the same path and timestamp rules even on a directory with time ties.
+#[cfg(target_os = "macos")]
+fn paged_logs(root: &Path) -> Result<Option<Vec<LogFile>>> {
+    listed_logs(root).map(Some)
+}
+
 // Directory entries borrow this page until the next read. Skip locks
 // and cursor markers before copying names or fetching timestamps. Ask
 // for metadata relative to the same directory, without following links.
-// Darwin has no Linux getdents ABI. The portable iterator still applies
-// the common filename, ownership and no-follow checks before opening a log.
-#[cfg(target_os = "macos")]
-fn paged_logs(_root: &Path) -> Result<Option<Vec<LogFile>>> {
-    Ok(None)
-}
-
 #[cfg(target_os = "linux")]
 fn paged_logs(root: &Path) -> Result<Option<Vec<LogFile>>> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, open, statat};
@@ -642,6 +643,25 @@ fn latest(root: &Path, caller: &str, dir: &str) -> Result<String> {
         }
     }
     anyhow::bail!("no matching task to continue; specify --session or start a new task")
+}
+
+/// Expand only the sealed macOS aliases used by the system temporary
+/// directory. SQLite NOFOLLOW and trace directory ownership checks must
+/// still see and reject links *inside* a caller's path. Canonicalizing
+/// the entire input here would turn such links into trusted filenames.
+#[cfg(target_os = "macos")]
+pub fn macos_system_path(path: &Path) -> Result<Cow<'_, Path>> {
+    for (alias, physical) in [("/var", "/private/var"), ("/tmp", "/private/tmp")] {
+        if let Ok(rest) = path.strip_prefix(alias) {
+            let real = fs::canonicalize(alias)?;
+            ensure!(
+                real == Path::new(physical),
+                "unexpected macOS system directory"
+            );
+            return Ok(Cow::Owned(real.join(rest)));
+        }
+    }
+    Ok(Cow::Borrowed(path))
 }
 
 pub fn directory() -> Result<String> {
