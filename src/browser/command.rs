@@ -93,7 +93,8 @@ Actions      click [--no-wait-after] [--scroll=auto|none]  dblclick  tap  check 
              dialog  dialog-accept [TEXT]  dialog-dismiss  highlight  hide-highlight
              press KEY [--target=SELECTOR] [--no-wait-after]  keydown KEY  keyup KEY  type TEXT  insert-text TEXT
              mousemove X Y  mousedown [BUTTON]  mouseup [BUTTON]  mousewheel DX DY
-Scripting    eval EXPRESSION  eval FUNCTION TARGET  wait-for TEXT  wait-for-url URL
+Scripting    eval EXPRESSION  eval FUNCTION TARGET  [--format=default|json|string]
+             wait-for TEXT  wait-for-url URL
              wait-for-load-state STATE  wait-for-network-idle [--idle-time=MS]
              run-code 'async page => await page.title()' or run-code --filename=task.js [--arg-file=inputs.json]
              --browser-root=DIR permits script file operations within this directory
@@ -384,19 +385,57 @@ fn positionals(action: &str) -> &'static [&'static str] {
     }
 }
 
-// CLI eval accepts a function or a plain expression. Detect only a
-// top-level function literal without evaluating a side effect twice or
-// mistaking a nested callback in an expression for the function to run.
-fn function_literal(code: &str) -> bool {
+// Keep CLI statement lists on the native evaluation path. Formatting
+// applies to one expression or function, and the page must execute it
+// exactly once, even if the result cannot be serialized.
+pub(super) fn evaluation(p: &mut Value) -> Result<()> {
     use oxc_ast::ast::{Expression, Statement};
-    if !code.contains("=>") && !code.contains("function") {
-        return false;
-    }
+    let code = p["code"].as_str().context("expected an expression")?;
     let arena = oxc_allocator::Allocator::default();
     let wrapped = format!("({code}\n)");
     let parsed = oxc_parser::Parser::new(&arena, &wrapped, oxc_span::SourceType::mjs()).parse();
-    parsed.diagnostics.errors().next().is_none()
-        && matches!(parsed.program.body.as_slice(), [Statement::ExpressionStatement(expr)] if matches!(expr.expression.get_inner_expression(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)))
+    let expression = match parsed.program.body.as_slice() {
+        [Statement::ExpressionStatement(expr)] if parsed.diagnostics.errors().next().is_none() => {
+            expr.expression.get_inner_expression()
+        }
+        _ => {
+            ensure!(
+                p.get("format").is_none(),
+                "eval --format requires one expression or function"
+            );
+            return Ok(());
+        }
+    };
+    let targeted = p.get("target").is_some();
+    let argument = p.get("arg").is_some();
+    let call = p["asFunction"].as_bool().unwrap_or_else(|| {
+        targeted
+            || argument
+            || p["function"] == true
+            || matches!(
+                expression,
+                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+            )
+    });
+    let invoke = match (call, targeted, argument) {
+        (false, _, _) => "",
+        (true, true, true) => "(__chArgs[0],__chArgs[1])",
+        (true, false, false) => "()",
+        _ => "(__chArgs[0])",
+    };
+    let output = match p["format"].as_str().unwrap_or("default") {
+        "string" => "return String(__chValue)",
+        "json" => {
+            "const data=JSON.stringify(__chValue);if(data===undefined)throw Error('Evaluation result cannot be represented as JSON');return data"
+        }
+        "default" => concat!("return (", include_str!("inspect.js"), "\n)(__chValue)"),
+        _ => anyhow::bail!("expected json, string or default"),
+    };
+    p["code"] = Value::String(format!(
+        "async (...__chArgs)=>{{const __chValue=await {wrapped}{invoke};{output}}}"
+    ));
+    p["function"] = json!(true);
+    Ok(())
 }
 
 pub(crate) fn parse(words: &[String]) -> Result<Value> {
@@ -654,11 +693,9 @@ pub(crate) fn parse(words: &[String]) -> Result<Value> {
     if p["hide"] == true && action == "highlight" {
         p["action"] = json!("hide-highlight");
     }
-    if p["asFunction"] == true
-        || (action == "eval"
-            && p.get("asFunction").is_none()
-            && p["code"].as_str().is_some_and(function_literal))
-    {
+    if action == "eval" {
+        evaluation(&mut p)?;
+    } else if p["asFunction"] == true {
         p["function"] = json!(true);
     }
     if action == "attach" {
@@ -947,7 +984,7 @@ pub(crate) fn deliver(
     action: &str,
     base64: bool,
 ) -> Result<()> {
-    publish_result(out, path, action, base64, false)
+    publish_result(out, path, action, base64, false, false)
 }
 
 fn publish_result(
@@ -956,6 +993,7 @@ fn publish_result(
     action: &str,
     base64: bool,
     auto: bool,
+    json_text: bool,
 ) -> Result<()> {
     let original = if action == "har-stop" {
         out["result"]
@@ -1004,7 +1042,7 @@ fn publish_result(
         .to_owned()
     } else if action == "aria-snapshot" {
         "application/yaml".to_owned()
-    } else if !artifact && out["result"].is_string() {
+    } else if !artifact && !json_text && out["result"].is_string() {
         "text/plain".to_owned()
     } else if !artifact {
         "application/json".to_owned()
@@ -1234,6 +1272,7 @@ impl Args {
         };
         let owner = Controller::cli(self.controller.as_deref())?;
         let base64 = p["base64"] == true;
+        let json_text = action == "eval" && p["format"] == "json";
         let raw = self.raw || p["raw"] == true;
         ensure!(!raw || !self.json, "choose --raw or --json");
         let mut out = if action == "install" {
@@ -1299,7 +1338,7 @@ impl Args {
         {
             attachments(&mut out, path, resources.as_deref())?;
         }
-        publish_result(&mut out, path.as_deref(), &action, base64, auto)?;
+        publish_result(&mut out, path.as_deref(), &action, base64, auto, json_text)?;
         if action.starts_with("credentials-") {
             super::redact_fixtures(&mut out["result"]);
         }

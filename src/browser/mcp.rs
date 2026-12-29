@@ -1078,27 +1078,8 @@ fn parse(name: &str, mut p: Value) -> Result<Value> {
         "press_key" => action = "press".into(),
         "evaluate" => {
             action = "eval".into();
-            let function = take(&mut p, "function");
-            // Formatting must happen in the page before protocol JSON
-            // serialization loses type information (e.g. Map and BigInt).
-            let format = match p["format"].as_str().unwrap_or("default") {
-                "string" => "return String(result)",
-                "json" => "return JSON.stringify(result)",
-                "default" => {
-                    "try { const data = JSON.stringify(result); if (data !== undefined) return JSON.parse(data) } catch {} return String(result)"
-                }
-                _ => anyhow::bail!("expected json, string or default"),
-            };
-            let code = function.as_str().unwrap();
-            let arg = if p.get("target").is_some() {
-                "element"
-            } else {
-                ""
-            };
-            p["code"] = json!(format!(
-                "async (element)=>{{const result=await ({code}\n)({arg}); {format}}}"
-            ));
-            p["function"] = json!(true);
+            p["code"] = take(&mut p, "function");
+            super::command::evaluation(&mut p)?;
         }
         "select_option" => action = "select".into(),
         "take_screenshot" => {

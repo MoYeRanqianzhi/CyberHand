@@ -59,6 +59,8 @@ ch test flow.spec.ts
 
 默认输出包含会话和实例信息的 JSON。用 `ch browser --raw eval "document.title"` 只输出命令结果。`find Save --max-results=3` 最多选三个命中项，并保留附近的节点和上级结构。需要限制包括上下文在内的总行数时另加 `--limit=N`。快照、查找和求值可以用 `--filename="<auto>"` 将结果写入临时文件，回执包含路径、字节数和内容类型。组合键既能传 JSON 数组，也能重复指定，如 `click button --modifiers=Shift --modifiers=Alt`。
 
+`eval` 可以接收表达式、零参数函数或以目标元素为参数的函数。`--format=string` 在页面内执行 `String` 转换，`--format=json` 返回 JSON 文本，例如字符串会保留双引号。两者同样适用于 `--filename`。默认模式保留普通 JSON 值，遇到 `Map`、`Set`、大整数或循环引用时返回有大小限制的可读描述。多条语句请放进函数中再指定格式。MCP 的 `browser_evaluate` 使用相同的 `format` 值。
+
 ## 准备浏览器和技能
 
 已有浏览器时直接启动即可。以下管理命令只在本地 CLI 提供。查看安装情况和安装计划都不会下载文件。

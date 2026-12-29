@@ -6930,6 +6930,10 @@ def check_direct_options(cli,start,root):
         process = start("--raw","eval","document.title")
         stdout,stderr = process.communicate(timeout=15)
         assert process.returncode == 0 and not stderr and stdout.strip() == b"Names", (stdout, stderr)
+        assert cli("eval","document.title","--format=json")["result"] == '"Names"'
+        assert cli("eval","async el=>el.textContent","#b0","--format=string")["result"] == "first hit"
+        result = cli("eval","new Map([['count',3n]])")["result"]
+        assert "Map(1)" in result and "3n" in result, result
         cli("eval","document.querySelector('#b0').onclick=e=>window.keys=[e.altKey,e.shiftKey];true")
         cli("click","#b0","--modifiers=Alt","--modifiers=Shift")
         assert cli("--json","eval","window.keys")["result"] == [True, True]
