@@ -391,20 +391,31 @@ async fn commands(browser: &mut cyberhand_computer_use::browser::PlaywrightBrows
     let snapshot = frozen.snapshot.unwrap();
     assert!(snapshot.nodes.iter().any(|n| n.name == "Send"));
     assert!(snapshot.nodes.iter().all(|n| n.reference.is_none()));
-    page.evaluate("window.released=[];onkeyup=e=>released.push(e.key);onmouseup=e=>released.push(e.button);true").await?;
+    let observe = "window.released=[];onkeyup=e=>released.push(e.key);onmouseup=e=>released.push(e.button);true";
+    page.evaluate(observe).await?;
     let other = uuid::Uuid::new_v4();
     browser
         .execute(json!({"action":"keydown","key":"Shift","_script":owner}))
         .await?;
-    browser
-        .execute(json!({"action":"mousedown","button":"left","_script":other.to_string()}))
-        .await?;
-    assert!(
-        browser
-            .execute(json!({"action":"keyup","key":"Shift","_script":other.to_string()}))
-            .await
-            .is_err()
-    );
+    // Shift changes the meaning of a click. A second script must
+    // neither borrow the modifier nor lift it on the owner's page.
+    let down = json!({"action":"mousedown","button":"left","_script":other.to_string()});
+    for input in [
+        down.clone(),
+        json!({"action":"keyup","key":"Shift","_script":other.to_string()}),
+    ] {
+        let error = browser.execute(input).await.unwrap_err();
+        assert!(
+            error.to_string().contains("active input sequence"),
+            "{error}"
+        );
+    }
+    // Separate tabs may still hold independent input. Observe the
+    // delivered up events on each page, not just the client's bookkeeping.
+    let original = browser.selected().to_owned();
+    let sibling = browser.new_page(Some("test")).await?;
+    browser.page(None)?.evaluate(observe).await?;
+    browser.execute(down).await?;
     browser.release(Some(other)).await;
     let check = |length| {
         format!(
@@ -419,6 +430,14 @@ async fn commands(browser: &mut cyberhand_computer_use::browser::PlaywrightBrows
         .await??,
         json!([0])
     );
+    browser.close_page(&sibling).await?;
+    browser
+        .execute(json!({"action":"tab-select","tab":original}))
+        .await?;
+    assert_eq!(browser.page(None)?.evaluate("released").await?, json!([]));
+    browser
+        .execute(json!({"action":"mousedown","button":"left","_script":owner}))
+        .await?;
     browser.release(None).await;
     assert_eq!(
         timeout(
