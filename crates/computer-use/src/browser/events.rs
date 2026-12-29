@@ -678,6 +678,7 @@ impl State {
                         t.record_worlds.clear();
                         t.overlay_worlds.clear();
                         t.handles.clear(None);
+                        self.traffic.forget_console(session, None);
                         return effects;
                     }
                     "Runtime.executionContextDestroyed" => {
@@ -691,6 +692,8 @@ impl State {
                         t.overlay_worlds
                             .retain(|_, world| p["executionContextId"] != *world);
                         t.handles.clear(p["executionContextId"].as_i64());
+                        self.traffic
+                            .forget_console(session, p["executionContextId"].as_i64());
                         return effects;
                     }
                     "Debugger.scriptParsed"

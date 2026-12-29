@@ -18,6 +18,10 @@ pub(super) struct Remote {
     world: i64,
     pub argument: Value,
     pub backend: Option<u64>,
+    // Console objects belong to the renderer's console group. Separate
+    // script capabilities can borrow the same object without one
+    // observer's dispose invalidating another observer's reference.
+    borrowed: bool,
 }
 
 #[derive(Default)]
@@ -30,6 +34,25 @@ pub(super) struct Handles {
 }
 
 impl Handles {
+    pub(super) fn console(
+        &mut self,
+        run: Uuid,
+        world: i64,
+        frame: Option<&str>,
+        args: &[Value],
+    ) -> Vec<Value> {
+        if self.objects.len() + args.len() > 4096 {
+            return vec![];
+        }
+        args.iter().map(|data|{
+            let id=Uuid::new_v4();
+            self.objects.insert(id,Remote{run,world,argument:argument(data),backend:None,borrowed:true});
+            let preview=data.get("unserializableValue").or_else(||data.get("value"))
+                .filter(|v|v.to_string().len()<=256);
+            json!({"id":id.to_string(),"frameId":frame,"type":data.get("subtype").unwrap_or(&data["type"]),"preview":preview})
+        }).collect()
+    }
+
     pub fn clear(&mut self, world: Option<i64>) {
         self.engines
             .retain(|(_, w, _), _| world.is_some_and(|id| *w != id));
@@ -173,6 +196,7 @@ impl Page<'_> {
                     world,
                     backend,
                     argument,
+                    borrowed: false,
                 },
             );
             Ok(())
@@ -258,6 +282,7 @@ impl Page<'_> {
                 handles.objects.remove(&id)
             });
             if let Some(r) = entry
+                && !r.borrowed
                 && let Some(object) = r.argument.get("objectId")
             {
                 self.call("Runtime.releaseObject", json!({"objectId":object}))

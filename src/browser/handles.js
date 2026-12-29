@@ -195,6 +195,9 @@ function __chHandles() {
     }
     // The inverse direction of evaluate uses the same value graph.
     // Opaque remote references remain local to their owning execution world.
+    // Reuse the same handle identity map as evaluateHandle, including
+    // the frame or worker that owns the original console argument.
+    attach.console=(owner,rows)=>rows.map(binders.get(owner))
     attach.pack=pack
     attach.decode=decode
     return attach

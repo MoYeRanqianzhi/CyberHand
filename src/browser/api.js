@@ -232,7 +232,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                 options._debugger=true
             }
             if(["handle-eval","handle-wait","handle-property","handle-json","pick-locator"].includes(action) || signal)options._cooperative=true
-            if(action.startsWith("handle-"))usedHandles=true
+            if(action.startsWith("handle-") || options._console)usedHandles=true
             if(usedHandles)options._handles=true
             if(handlers.size || options._dialogs || action==="cdp-send" || action==="pick-locator" || signal)options._callbacks=true
             if(cdp.active() && !action.startsWith("cdp-"))options._cdp=true
@@ -1032,7 +1032,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                         return (await run("webmcp-call",{name,params,timeout:opts.timeout,signal:opts.signal,frameOnly:true})).output
                     }
                 },
-                consoleMessages:async opts=>(await run("console",{...opts,onlyMessages:true,limit:200,level:"debug"})).map(data=>decode({event:"console",data})),
+                consoleMessages:async opts=>(await run("console",{...opts,onlyMessages:true,limit:200,level:"debug",_console:true})).map(data=>decode({event:"console",data})),
                 pageErrors:async opts=>(await run("page-errors",{...opts,limit:200})).map(pageError),
                 async clearConsoleMessages(){await run("console",{onlyMessages:true,clear:true})},
                 async clearPageErrors(){await run("page-errors",{clear:true})},
@@ -1138,7 +1138,7 @@ function __browserAPI(host,delay=__chDelay,defaults={}) {
                             (await send(action,{...params,tab})).result)
                     }
                     case "console":return data.workerUrl===undefined
-                        ?__chConsole(data,page,state.tree.byWorker(data.workerId))
+                        ?__chConsole(data,state.page,state.tree.byWorker(data.workerId),attachHandles)
                         :context(state.ctx)._services.decode(row)
                     case "pageerror":return pageError(data)
                     case "weberror":{

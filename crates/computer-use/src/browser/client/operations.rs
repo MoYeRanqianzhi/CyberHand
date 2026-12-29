@@ -11,12 +11,14 @@ use uuid::Uuid;
 
 impl State {
     fn handle(&self, id: &str, owner: Uuid, page: &str) -> Result<String> {
+        let borrowed = self.console_args.get(id);
+        let id = borrowed.map_or(id, |(_, target)| target.as_str());
         let key = self
             .guid(id, "ElementHandle")
             .or_else(|_| self.guid(id, "JSHandle"))?;
         let object = &self.objects[key];
         ensure!(
-            object.owner == Some(owner),
+            borrowed.map_or(object.owner, |(run, _)| Some(*run)) == Some(owner),
             "expired handle or handle belongs to another script"
         );
         let parent = &object.parent;
@@ -41,11 +43,13 @@ impl State {
             "unexpected Playwright handle"
         );
         object.owner = Some(owner);
+        Ok(Self::descriptor(object, &object.id))
+    }
+
+    pub(super) fn descriptor(object: &super::state::Object, id: &str) -> Value {
         let preview = object.init["preview"].as_str().unwrap_or_default();
         let kind = preview.strip_prefix("JSHandle@").unwrap_or("object");
-        Ok(
-            json!({"id":object.id,"element":object.kind=="ElementHandle","type":kind,"preview":preview.strip_prefix("JSHandle:")}),
-        )
+        json!({"id":id,"element":object.kind=="ElementHandle","type":kind,"preview":preview.strip_prefix("JSHandle:")})
     }
 }
 
@@ -60,6 +64,8 @@ impl PlaywrightBrowser {
         self.release_recordings(run).await;
         use futures_util::{StreamExt, stream};
         let ids = self.rpc.state(|s| {
+            s.console_args
+                .retain(|_, (owner, _)| run.is_some_and(|id| id != *owner));
             s.objects
                 .iter_mut()
                 .filter_map(|(guid, o)| {
@@ -330,7 +336,17 @@ impl PlaywrightBrowser {
         });
         if let Some(id) = handle {
             let owner = run_id(p)?;
-            receiver = self.rpc.state(|s| s.handle(id, owner, page))?;
+            let target = self.rpc.state(|s| -> Result<_> {
+                let target = s.handle(id, owner, page)?;
+                if action == "handle-dispose" && s.console_args.remove(id).is_some() {
+                    return Ok(None);
+                }
+                Ok(Some(target))
+            })?;
+            let Some(target) = target else {
+                return Ok(Value::Null);
+            };
+            receiver = target;
             if let Some(steps) = p["target"].as_array().filter(|steps| steps.len() > 1) {
                 path = Some(selector::path(&json!(&steps[1..]), 0, &|key| {
                     self.resolve(frame, p, key)
@@ -842,25 +858,37 @@ impl PlaywrightBrowser {
                     self.call(page, clear, json!({}), limit).await?;
                 }
                 let min = crate::browser::network::level(p["level"].as_str().unwrap_or("info"));
-                Value::Array(
-                    items
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|row| {
-                            !console
-                                || crate::browser::network::level(
-                                    row["type"].as_str().unwrap_or_default(),
-                                ) >= min
+                let owner = (p["_console"] == true).then(|| run_id(p)).transpose()?;
+                let rows = items
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|row| {
+                        !console
+                            || crate::browser::network::level(
+                                row["type"].as_str().unwrap_or_default(),
+                            ) >= min
+                    })
+                    .map(|row| {
+                        self.rpc.state(|s| {
+                            let mut data =
+                                s.notice(if console { "console" } else { "pageError" }, row);
+                            let tab = s
+                                .objects
+                                .get(page)
+                                .map(|o| o.id.clone())
+                                .unwrap_or_default();
+                            if let Ok(worker) = s.target(row, "worker", "Worker")
+                                && worker.parent == page
+                            {
+                                data["workerId"] = json!(worker.id)
+                            }
+                            s.console_handles(&mut data, &tab, owner);
+                            data
                         })
-                        .map(|row| {
-                            super::network::notice(
-                                if console { "console" } else { "pageError" },
-                                row,
-                            )
-                        })
-                        .collect(),
-                )
+                    })
+                    .collect();
+                Value::Array(rows)
             }
             _ if method == "webStorageItems" => result["items"].take(),
             _ => result.get_mut("value").map(Value::take).unwrap_or_default(),

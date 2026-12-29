@@ -152,6 +152,30 @@ impl Channel {
         Some(worker)
     }
 
+    // Each peer receives its own capabilities. Never attach native
+    // renderer IDs or a handle from a different connection to a message.
+    pub(super) fn console_message(&mut self, page: &str, scope: &Scope, data: &Value) -> Value {
+        let mut message = console(page, data);
+        let mut scope = scope.clone();
+        if let Some(worker) = data["workerId"].as_str() {
+            scope.worker = Some(worker.to_owned());
+        }
+        if let Some(rows) = self
+            .browser
+            .wire
+            .state(|s| s.console_handles(self.run, data))
+        {
+            // A frame or worker can retire before delivery. The text is
+            // still useful and a late log should never close the channel.
+            message["args"] = Value::Array(
+                rows.iter()
+                    .filter_map(|row| self.handle(&scope, row).ok())
+                    .collect(),
+            );
+        }
+        message
+    }
+
     fn event(&mut self, event: BrowserEvent) -> Result<()> {
         let tab = &event.tab;
         if event.event == "page" {
@@ -193,7 +217,7 @@ impl Channel {
                     if self.subscribed(&scope, "console")
                         || self.worker_subscription(&scope, d, "console").is_some() =>
                 {
-                    let mut msg = console("", d);
+                    let mut msg = self.console_message("", &scope, d);
                     msg["worker"] = reference(&worker);
                     self.emit(&context, "console", msg);
                 }
@@ -316,13 +340,14 @@ impl Channel {
                 }) && (self.subscribed(&scope, "console")
                     || self.worker_subscription(&scope, d, "console").is_some())
                 {
-                    let mut args = console(&page, d);
+                    let mut args = self.console_message(&page, &scope, d);
                     args["worker"] = reference(&worker);
                     self.emit(&context, "console", args)
                 }
             }
             "console" if self.subscribed(&scope, "console") => {
-                self.emit(&context, "console", console(&page, d))
+                let message = self.console_message(&page, &scope, d);
+                self.emit(&context, "console", message)
             }
             "pageerror" => self.emit(&context, "pageError", error(&page, d)),
             "worker" => {
@@ -353,7 +378,7 @@ impl Channel {
     }
 }
 
-pub(super) fn console(page: &str, d: &Value) -> Value {
+fn console(page: &str, d: &Value) -> Value {
     let mut message = json!({"args":[],"type":d["type"].as_str().unwrap_or("log"),
         "text":d["text"].as_str().unwrap_or_default(),"timestamp":d["timestamp"].as_f64().unwrap_or_default(),
         "location":{"url":d["url"].as_str().unwrap_or_default(),"lineNumber":d["lineNumber"].as_u64().unwrap_or_default(),"columnNumber":d["columnNumber"].as_u64().unwrap_or_default()}});

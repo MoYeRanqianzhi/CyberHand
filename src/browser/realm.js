@@ -50,9 +50,11 @@ function __chWorkerSocket(data,parent,closed,worker){
     return api
 }
 
-function __chConsole(data,page,worker){
+function __chConsole(data,page,worker,attach){
+    const args=data.handles?.length?attach.console(worker??page,data.handles)
+        :(data.args||[]).map(value=>({jsonValue:async()=>value,toString:()=>String(value)}))
     return {worker:()=>worker,type:()=>data.type,text:()=>data.text,page:()=>page,timestamp:()=>data.timestamp,
-        args:()=>(data.args||[]).map(value=>({jsonValue:async()=>value,toString:()=>String(value)})),
+        args:()=>args.slice(),
         location:()=>({url:data.url||"",lineNumber:data.lineNumber??0,columnNumber:data.columnNumber??0})}
 }
 
@@ -118,7 +120,7 @@ function __chServiceWorkers(ctx,wide,attachHandles){
             }
             if(!item)return d
             switch(row.event){
-                case "console":return __chConsole(d,null,item.view)
+                case "console":return __chConsole(d,null,item.view,attachHandles)
                 case "request":case "requestfinished":case "requestfailed":return item.traffic(d)?.request
                 case "response":return item.traffic(d)?.response
                 case "websocket":{

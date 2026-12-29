@@ -453,7 +453,17 @@ impl Browser {
         } else {
             Duration::from_millis(p["waitMs"].as_u64().unwrap_or(0).min(300_000))
         };
-        let batch = self.events_since(tab, query, wait).await?;
+        let mut batch = self.events_since(tab, query, wait).await?;
+        if p["_console"] == true {
+            let run = super::callbacks::run_id(p)?;
+            self.wire.state(|s| {
+                for row in batch.events.iter_mut().filter(|row| row.event == "console") {
+                    if let Some(args) = s.console_handles(run, &row.data) {
+                        row.data["handles"] = Value::Array(args)
+                    }
+                }
+            });
+        }
         if one {
             Ok(json!(
                 batch.events.first().context("browser event timed out")?

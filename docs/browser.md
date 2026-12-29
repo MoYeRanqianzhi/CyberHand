@@ -1122,6 +1122,8 @@ return {title: await preview.title(), tab: preview.id()}
 
 `page.evaluate(fn, arg)` 在网页中执行函数。把参数作为 `arg` 传入，函数不能捕获解释器的外层变量。网页可以发起网络请求。脚本可以用 `tools.browser({action:"snapshot"})` 等方式调用 Rust 操作，也可用 `browser.session("另一个名称")` 管理另一个浏览器。
 
+通过 `page.on("console", fn)`、`page.waitForEvent("console")` 或 `await page.consoleMessages()` 取得日志。用 `message.text()` 读取文本，`message.args()` 返回脚本可操作的 `JSHandle` 数组。例如，页面输出 `console.log("order", {id: 42})` 后，`await message.args()[1].getProperty("id")` 返回属性句柄，可调用 `jsonValue()` 读取值。实时事件和历史记录分别持有句柄，可以独立释放。对象依赖原执行环境，导航后请重新获取。参数超过日志或句柄容量时只保留文本。
+
 在多次 CLI 调用之间，可先用 `event-cursor` 记录位置，再执行点击，用 `wait-for-event download --after=位置` 或 `events --after=位置` 查询。事件记录有上限，过期时重新观察。`downloads` 返回当前标签的下载条目，`download-save ID 新文件` 导出，`download-cancel ID` 取消，`download-delete ID` 丢弃内部副本。下载建议文件名不决定保存路径。文件导出拒绝覆盖已有文件。
 
 在 Harness 的动态工作流中，使用 `w.browser`、`w.page` 或 `w.tools.browser`。工作流结束后会清理它创建的浏览器。使用外层 `browser` 会操作外层会话。

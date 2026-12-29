@@ -129,7 +129,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
             if(initial && active() && await predicate(initial()))return null
             while(active()){
                 const waitMs=Math.max(0,Math.min(200,end-Date.now()))
-                const batch=await command("events",{event:name,after,waitMs,contextWide:wide})
+                const batch=await command("events",{event:name,after,waitMs,contextWide:wide,_console:name==="console"})
                 after=batch.cursor
                 for(const row of batch.events){
                     if(!active())return
@@ -181,7 +181,7 @@ function __chEmitter(owner, command, decode, wide, timeout, delay) {
             dispatching=true
             try{
                 for(;;){
-                    const batch=await command("events",{after:cursor,contextWide:wide})
+                    const batch=await command("events",{after:cursor,contextWide:wide,_console:listeners.has("console")})
                     cursor=batch.cursor
                     for(const row of batch.events){
                         if(!wide && row.event==="close")ended=true

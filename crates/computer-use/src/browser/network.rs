@@ -136,11 +136,41 @@ impl Request {
 }
 
 struct Entry {
+    // Only public data is copied to journals, CLI receipts and traces.
+    // The protocol arguments share this entry's eviction budget.
+    arguments: Option<(i64, Value)>,
     session: String,
     kind: &'static str,
     sequence: u64,
     data: Value,
     bytes: usize,
+}
+
+impl State {
+    // The sequence comes only from the already authorized native journal.
+    // Never accept object identifiers or a sequence supplied by a script.
+    pub(super) fn console_handles(&mut self, run: uuid::Uuid, data: &Value) -> Option<Vec<Value>> {
+        let seq = data["sequence"].as_u64()?;
+        let entry = self
+            .traffic
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.sequence == seq)?;
+        let (world, values) = entry.arguments.as_ref()?;
+        let target = self
+            .targets
+            .iter_mut()
+            .find(|t| t.session == entry.session)?;
+        let frame = target.worlds.iter().find(|(_, id)| *id == world)?.0;
+        let frame = (!frame.is_empty() && (target.info.kind != "page" || frame != &target.native))
+            .then_some(frame.as_str());
+        Some(
+            target
+                .handles
+                .console(run, *world, frame, values.as_array()?),
+        )
+    }
 }
 
 pub(super) fn level(kind: &str) -> u8 {
@@ -366,14 +396,41 @@ impl Traffic {
         events
     }
 
-    fn log(&mut self, session: &str, sequence: u64, kind: &'static str, mut data: Value) {
+    pub(super) fn forget_console(&mut self, session: &str, world: Option<i64>) {
+        for entry in self.entries.iter_mut().filter(|e| e.session == session) {
+            if entry
+                .arguments
+                .as_ref()
+                .is_some_and(|(id, _)| world.is_none_or(|world| world == *id))
+            {
+                entry.arguments = None;
+            }
+        }
+    }
+    fn log(
+        &mut self,
+        session: &str,
+        sequence: u64,
+        kind: &'static str,
+        mut data: Value,
+        mut arguments: Option<(i64, Value)>,
+    ) {
         data["sequence"] = json!(sequence);
-        let bytes = data.to_string().len();
+        let mut bytes = data.to_string().len();
+        if let Some((_, refs)) = &arguments {
+            let size = refs.to_string().len();
+            if size + bytes <= 256 << 10 {
+                bytes += size
+            } else {
+                arguments = None
+            }
+        }
         if bytes > 256 << 10 {
             return;
         }
         self.entry_bytes += bytes;
         self.entries.push_back(Entry {
+            arguments,
             session: session.into(),
             kind,
             sequence,
@@ -481,11 +538,38 @@ impl Traffic {
                 self.attach_headers(session, native);
             }
             "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => {
+                let arguments = p["args"]
+                    .as_array()
+                    .filter(|args| !args.is_empty() && args.len() <= 128)
+                    .and_then(|args| {
+                        let world = p["executionContextId"].as_i64().or_else(|| {
+                            // Some WebKit events omit the world. A unique
+                            // default world is the only unambiguous owner.
+                            if target.worlds.len() == 1 {
+                                target.worlds.values().next().copied()
+                            } else {
+                                None
+                            }
+                        })?;
+                        if !target.worlds.values().any(|id| *id == world) {
+                            return None;
+                        }
+                        let refs = args
+                            .iter()
+                            .map(|arg| {
+                                let mut desc = super::handles::argument(arg);
+                                desc["type"] = arg.get("subtype").unwrap_or(&arg["type"]).clone();
+                                desc
+                            })
+                            .collect();
+                        Some((world, Value::Array(refs)))
+                    });
                 self.log(
                     session,
                     sequence,
                     "console",
                     console(p, method == "Runtime.exceptionThrown"),
+                    arguments,
                 );
                 return;
             }
@@ -500,6 +584,7 @@ impl Traffic {
                         "console",
                         json!({"type":e["level"],"source":e["source"],"text":e["text"],
                         "url":e["url"],"lineNumber":e["lineNumber"],"timestamp":e["timestamp"]}),
+                        None,
                     );
                 }
                 return;
@@ -526,6 +611,7 @@ impl Traffic {
                     json!({"event":method.trim_start_matches("Network.webSocket"),
                     "id":id,"url":p["url"],"timestamp":p["timestamp"],"opcode":p["response"]["opcode"],
                     "data":p["response"]["payloadData"],"error":p["errorMessage"],"status":p["response"]["status"]}),
+                    None,
                 );
                 return;
             }
@@ -1245,6 +1331,15 @@ impl Page<'_> {
                         .map(|e| e.data.clone())
                         .collect::<Vec<_>>();
                     out.reverse();
+                    if p["_console"] == true
+                        && let Some(run) = self.run
+                    {
+                        for row in &mut out {
+                            if let Some(args) = s.console_handles(run, row) {
+                                row["handles"] = Value::Array(args)
+                            }
+                        }
+                    }
                     if p["clear"] == true {
                         s.traffic.entries.retain(|e| !matches(e));
                         s.traffic.recount();

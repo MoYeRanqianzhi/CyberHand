@@ -1349,7 +1349,7 @@ impl Channel {
             "credentialsCreate" => json!({"credential":result}),
             "credentialsGet" => json!({"credentials":result}),
             "consoleMessages" => {
-                json!({"messages":result.as_array().context("expected messages")?.iter().map(|d|super::events::console(guid,d)).collect::<Vec<_>>()})
+                json!({"messages":result.as_array().context("expected messages")?.iter().map(|d|self.console_message(guid,scope,d)).collect::<Vec<_>>()})
             }
             "pageErrors" => {
                 json!({"errors":result.as_array().context("expected errors")?.iter().map(|d|super::events::error(guid,d)["error"].take()).collect::<Vec<_>>()})

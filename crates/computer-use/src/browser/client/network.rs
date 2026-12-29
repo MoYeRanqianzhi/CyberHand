@@ -20,17 +20,97 @@ pub(super) struct Transfer {
     end: Option<f64>,
 }
 
-pub(super) fn notice(method: &str, p: &Value) -> Value {
-    if method == "console" {
-        let mut row = fields(p, "type text location timestamp");
-        row["level"] = p["type"].clone();
+impl State {
+    // Store connection-local identities at receipt, never peer GUIDs
+    // that the server could reuse before a listener drains the journal.
+    pub(super) fn notice(&self, method: &str, p: &Value) -> Value {
+        let mut row = if method == "console" {
+            let mut row = fields(p, "type text location timestamp");
+            row["level"] = p["type"].clone();
+            if let Some(args) = p["args"]
+                .as_array()
+                .filter(|args| !args.is_empty() && args.len() <= 128)
+            {
+                let ids = args
+                    .iter()
+                    .filter_map(|reference| {
+                        let key = reference["guid"].as_str()?;
+                        self.object(key, "JSHandle")
+                            .or_else(|_| self.object(key, "ElementHandle"))
+                            .ok()
+                            .map(|o| json!(o.id))
+                    })
+                    .collect();
+                row["_arguments"] = Value::Array(ids);
+            }
+            row
+        } else {
+            let e = p
+                .pointer("/error/error")
+                .or_else(|| p.get("error"))
+                .unwrap_or(p);
+            json!({"text":e.get("stack").or_else(||e.get("message")).cloned().unwrap_or_default(),"location":p["location"]})
+        };
+        for field in ["url", "lineNumber", "columnNumber"] {
+            if let Some(value) = p["location"].get(field) {
+                row[field] = value.clone()
+            }
+        }
         row
-    } else {
-        let e = p
-            .pointer("/error/error")
-            .or_else(|| p.get("error"))
-            .unwrap_or(p);
-        json!({"text":e.get("stack").or_else(||e.get("message")).cloned().unwrap_or_default(),"location":p["location"]})
+    }
+
+    // Publish only when an actual interpreter requested console arguments.
+    // A peer cannot lend a handle from another page to a console listener.
+    pub(super) fn console_handles(&mut self, row: &mut Value, tab: &str, run: Option<uuid::Uuid>) {
+        let Some(Value::Array(ids)) = row.as_object_mut().and_then(|obj| obj.remove("_arguments"))
+        else {
+            return;
+        };
+        let Some(owner) = run else { return };
+        if self.console_args.len() + ids.len() > 4096 {
+            return;
+        }
+        let worker = row["workerId"].as_str();
+        let args = ids
+            .iter()
+            .filter_map(|id| {
+                let id = id.as_str()?;
+                let guid = self
+                    .guid(id, "JSHandle")
+                    .or_else(|_| self.guid(id, "ElementHandle"))
+                    .ok()?;
+                let parent = self.objects.get(&self.objects[guid].parent)?;
+                let frame = match parent.kind.as_str() {
+                    "Page" if parent.id == tab && worker.is_none() => None,
+                    "Frame"
+                        if worker.is_none()
+                            && self
+                                .object(&parent.parent, "Page")
+                                .is_ok_and(|page| page.id == tab) =>
+                    {
+                        Some(parent.id.clone())
+                    }
+                    "Worker"
+                        if worker == Some(parent.id.as_str())
+                            && (parent.id == tab
+                                || self
+                                    .object(&parent.parent, "Page")
+                                    .is_ok_and(|page| page.id == tab)) =>
+                    {
+                        None
+                    }
+                    _ => return None,
+                };
+                let alias = uuid::Uuid::new_v4().to_string();
+                let mut handle = Self::descriptor(&self.objects[guid], &alias);
+                self.console_args.insert(alias, (owner, id.to_owned()));
+                if let Some(frame) = frame {
+                    handle["frameId"] = json!(frame)
+                }
+                Some(handle)
+            })
+            .collect();
+        row["handles"] = Value::Array(args);
     }
 }
 

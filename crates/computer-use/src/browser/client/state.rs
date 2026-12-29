@@ -53,6 +53,10 @@ pub(super) struct State {
     // them before consuming the next message or any reused wire GUID.
     pub effects: Vec<(String, &'static str, Value)>,
     pub objects: HashMap<String, Object>,
+    // A console event and its history can refer to the same peer object.
+    // Each reader owns only a local alias, tied to the original creation
+    // ID so a later reuse of the wire GUID cannot revive a stale value.
+    pub console_args: HashMap<String, (Uuid, String)>,
     pub views: HashMap<String, super::snapshot::View>,
     pub transfers: std::collections::BTreeMap<u64, super::network::Transfer>,
     remote: HashMap<String, String>,
@@ -469,7 +473,7 @@ impl State {
                     && self.object(key, "Worker").is_ok_and(|o| o.parent == guid)
                     && let Ok(worker) = self.worker(key)
                 {
-                    let mut data = super::network::notice(method, &p);
+                    let mut data = self.notice(method, &p);
                     data["workerId"] = json!(worker.id);
                     self.journal.push(&worker, "console", data);
                 }
@@ -478,7 +482,7 @@ impl State {
                 if let Some(page) = reference(&p, "page")
                     && let Ok(tab) = self.tab(page)
                 {
-                    let mut data = super::network::notice(method, &p);
+                    let mut data = self.notice(method, &p);
                     // A dedicated worker's message can arrive via the
                     // context with references to both page and worker.
                     if let Ok(worker) = self.target(&p, "worker", "Worker")
@@ -566,7 +570,7 @@ impl State {
             }
             ("Worker", "console") => {
                 if let Ok(tab) = self.worker_source(guid) {
-                    let mut data = super::network::notice(method, &p);
+                    let mut data = self.notice(method, &p);
                     data["workerId"] = json!(source.id);
                     self.journal.push(&tab, "console", data);
                 }

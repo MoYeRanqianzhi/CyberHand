@@ -356,7 +356,14 @@ impl PlaywrightBrowser {
         };
         let batch = |s: &mut State| {
             let current = s.guid(tab, "Page").and_then(|guid| s.tab(guid)).ok();
-            s.journal.batch(tab, &query, current.as_ref(), |_| true)
+            let mut rows = s.journal.batch(tab, &query, current.as_ref(), |_| true)?;
+            let run = (p["_console"] == true)
+                .then(|| crate::browser::callbacks::run_id(p))
+                .transpose()?;
+            for row in rows.events.iter_mut().filter(|e| e.event == "console") {
+                s.console_handles(&mut row.data, &row.tab, run);
+            }
+            Ok::<_, anyhow::Error>(rows)
         };
         let wait = if one {
             duration(p)
