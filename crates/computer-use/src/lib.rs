@@ -387,7 +387,7 @@ impl Computer {
                 );
                 #[cfg(target_os = "linux")]
                 let outputs = self.observer.borrow_mut().displays()?;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let outputs = desktop::displays()?;
                 info["data"] = json!({"displays": outputs});
                 info["status"] = json!("ok");
@@ -409,7 +409,7 @@ impl Computer {
                 } else {
                     self.observer.borrow_mut().pointer()?
                 };
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let (mut at, output) = desktop::pointer()?;
                 if let Some(id) = options.display.as_deref() {
                     let selected = output

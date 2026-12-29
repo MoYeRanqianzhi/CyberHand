@@ -562,6 +562,15 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
 /// Run the CLI from the process arguments. Both Cargo installation options
 /// use this entry point, including when the executable starts a helper.
 pub fn run_cli() {
+    // AppKit only draws panels on the main thread. Keep the asynchronous
+    // CLI and blocking cursor acknowledgements off that thread on Darwin.
+    #[cfg(target_os = "macos")]
+    cyberhand_computer_use::desktop::run_with_appkit(dispatch_cli);
+    #[cfg(not(target_os = "macos"))]
+    dispatch_cli();
+}
+
+fn dispatch_cli() {
     let mut args = env::args().skip(1);
     let entry = args.next();
     #[cfg(windows)]
