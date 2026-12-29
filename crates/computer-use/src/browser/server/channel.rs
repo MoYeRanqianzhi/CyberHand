@@ -176,17 +176,22 @@ impl Channel {
             // The driver has already initialized Playwright and the three
             // BrowserTypes. Publish only this launch under its issuing type.
             peer.recordings.files = Some(owner.files);
-            let guid = peer.publish_browser(&owner.parent);
-            peer.publish_existing(&guid, &owner.options)?;
-            let mut result = json!({"browser":reference(&guid)});
-            if let Ok(context) = peer.context("") {
-                result[if owner.persistent {
-                    "context"
-                } else {
-                    "defaultContext"
-                }] = reference(&context);
+            if peer.browser.electron.is_some() {
+                let result = peer.publish_electron(&owner.parent, owner.options)?;
+                peer.reply(owner.id, Ok(result));
+            } else {
+                let guid = peer.publish_browser(&owner.parent);
+                peer.publish_existing(&guid, &owner.options)?;
+                let mut result = json!({"browser":reference(&guid)});
+                if let Ok(context) = peer.context("") {
+                    result[if owner.persistent {
+                        "context"
+                    } else {
+                        "defaultContext"
+                    }] = reference(&context);
+                }
+                peer.reply(owner.id, Ok(result));
             }
-            peer.reply(owner.id, Ok(result));
         }
         if let Some(owner) = access.device {
             // An Android context is owned directly by the remote
@@ -309,6 +314,13 @@ impl Channel {
         }
         let mut active: HashMap<Value, Active> = HashMap::new();
         let mut pending = Pending::new();
+        let main = self.browser.electron.as_ref().and_then(|app| {
+            let guid = self.find("ElectronApplication", |_| true)?;
+            Some((app.node.clone(), guid))
+        });
+        let mut main_cursor = main
+            .as_ref()
+            .map_or(0, |(node, _)| node.state(|s| s.sequence));
         loop {
             self.events().await?;
             self.bindings().await?;
@@ -325,6 +337,14 @@ impl Channel {
             let cursor = self.cursor;
             let resumed = !self.debug.resumed.is_empty();
             tokio::select! {
+                event=async {
+                    main.as_ref().unwrap().0.wait(|s|(s.sequence>main_cursor).then_some(())).await
+                }, if main.is_some()=>{
+                    if event.is_err(){return Ok(())}
+                    let app=&main.as_ref().unwrap().1;
+                    let capture=self.subscriptions.contains(&(app.clone(),"console".into()));
+                    main_cursor=self.electron_console(app,main_cursor,capture)?;
+                },
                 _=async { resumes.as_mut().unwrap().changed().await }, if resumes.is_some()=>{
                     let all=*resumes.as_mut().unwrap().borrow_and_update();
                     self.resume_all(all);
@@ -678,7 +698,7 @@ impl Channel {
         for child in [trace, debug, api] {
             self.adopt(&guid, &child)
         }
-        if !self.device_child {
+        if !self.device_child && self.browser.electron.is_none() {
             self.emit(parent, "context", json!({"context":reference(&guid)}));
         }
         guid
@@ -902,6 +922,13 @@ impl Channel {
         }
         let object = self.objects.get(guid).context(CLOSED_OBJECT)?.clone();
         let scope = &object.scope;
+        if self.browser.electron.is_some()
+            && method != "updateSubscription"
+            && (object.kind == "ElectronApplication"
+                || (object.kind == "JSHandle" && scope.tab.is_empty() && scope.worker.is_none()))
+        {
+            return self.electron_request(&object, method, params);
+        }
         let result = match (object.kind, method) {
             ("Debugger", _) => self.debug_control(&object.scope.context, method, params)?,
             ("BrowserContext", "pause") => Value::Null,
@@ -1017,7 +1044,10 @@ impl Channel {
                 self.dispose(guid);
                 json!({})
             }
-            ("BrowserContext" | "Page" | "Worker", "updateSubscription") => {
+            (
+                "BrowserContext" | "Page" | "Worker" | "ElectronApplication",
+                "updateSubscription",
+            ) => {
                 let event = text(params, "event")?;
                 ensure!(
                     event.len() <= 64 && self.subscriptions.len() < 8192,
@@ -1092,12 +1122,16 @@ impl Channel {
                 format!("JSHandle@{}", row["type"].as_str().unwrap_or("object")),
             )
         };
-        let parent = if let Some(worker) = &scope.worker {
-            self.find("Worker", |o| o.scope.worker.as_ref() == Some(worker))
-                .context("worker closed")?
-        } else {
-            self.frame(scope)?
-        };
+        let parent =
+            if scope.tab.is_empty() && scope.worker.is_none() && self.browser.electron.is_some() {
+                self.find("ElectronApplication", |_| true)
+                    .context("application closed")?
+            } else if let Some(worker) = &scope.worker {
+                self.find("Worker", |o| o.scope.worker.as_ref() == Some(worker))
+                    .context("worker closed")?
+            } else {
+                self.frame(scope)?
+            };
         Ok(reference(&self.create(
             &parent,
             kind,
@@ -1181,7 +1215,7 @@ impl Channel {
                 json!({"value":serialized::encode(&result)?})
             }
             "waitForFunction" if result.is_null() => json!({}),
-            "evaluateExpressionHandle" | "getProperty" | "waitForFunction" => {
+            "evaluateExpressionHandle" | "getProperty" | "waitForFunction" | "browserWindow" => {
                 json!({"handle":self.handle(scope,&result)?})
             }
             "frameElement" | "addScriptTag" | "addStyleTag" | "querySelector"

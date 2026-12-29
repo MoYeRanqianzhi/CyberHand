@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, process::ChildStderr, time::timeout};
@@ -70,13 +71,16 @@ impl<T: Transport> Transport for Inspector<T> {
     }
 }
 
+// Only the trusted local driver may share this inspector with its
+// own application channel. A regular browser view never inherits it.
+#[derive(Clone)]
 pub(super) struct Main {
-    node: Wire,
+    pub(super) node: Wire,
     module: String,
     granted: bool,
     // Never export native IDs to an interpreter. The owner is scoped to
     // this launch and the renderer has a separate handle store.
-    handles: HashMap<Uuid, Value>,
+    handles: Arc<Mutex<HashMap<Uuid, Value>>>,
 }
 
 // Inspect only the two startup announcements from this child's stderr.
@@ -193,7 +197,7 @@ impl Browser {
                 node,
                 module,
                 granted: options.allow_main_process,
-                handles: HashMap::new(),
+                handles: Default::default(),
             }));
             browser.init_downloads("").await?;
             Ok::<_, anyhow::Error>(browser)
@@ -357,7 +361,11 @@ impl Main {
 
     // Snapshot a bounded number of messages first. Converting arguments
     // to real handles outside the inspector lock keeps its reader free.
-    fn console(&mut self, after: Option<u64>, capture: bool) -> Result<(u64, Vec<Value>)> {
+    pub(super) fn console(
+        &mut self,
+        after: Option<u64>,
+        capture: bool,
+    ) -> Result<(u64, Vec<Value>)> {
         let (cursor, events) = self.node.state(|s| {
             let Some(after) = after.filter(|_| self.granted && capture) else {
                 return (s.sequence, vec![]);
@@ -407,31 +415,33 @@ impl Main {
 
     fn remember(&mut self, object: &Value) -> Result<Value> {
         ensure!(object.is_object(), "missing Electron evaluation result");
-        ensure!(self.handles.len() < 1024, "dispose unused Electron handles");
+        let mut handles = self.handles.lock().unwrap();
+        ensure!(handles.len() < 1024, "dispose unused Electron handles");
         let key = Uuid::new_v4();
-        self.handles.insert(key, argument(object));
+        handles.insert(key, argument(object));
         Ok(
             json!({"id":key.to_string(),"type":object.get("subtype").unwrap_or(&object["type"]),
             "preview":object.get("unserializableValue").or_else(||object.get("value")).filter(|v|v.to_string().len()<=256)}),
         )
     }
 
-    fn handle(&self, id: &Value) -> Result<&Value> {
+    fn handle(&self, id: &Value) -> Result<Value> {
         let id = Uuid::parse_str(id.as_str().context("expected Electron handle")?)?;
         self.handles
+            .lock()
+            .unwrap()
             .get(&id)
+            .cloned()
             .context("unknown, disposed or foreign Electron handle")
     }
 
     async fn evaluate(&mut self, action: &str, p: &Value) -> Result<Value> {
-        let owner = p
-            .get("handle")
-            .map(|id| self.handle(id).cloned())
-            .transpose()?;
+        let owner = p.get("handle").map(|id| self.handle(id)).transpose()?;
         let (source, args, remote) = match action {
             "electron-handle-dispose" => {
                 let id = Uuid::parse_str(text(p, "handle")?)?;
-                if let Some(arg) = self.handles.remove(&id)
+                let entry = self.handles.lock().unwrap().remove(&id);
+                if let Some(arg) = entry
                     && let Some(object) = arg.get("objectId")
                 {
                     self.node
@@ -488,7 +498,7 @@ impl Main {
                     json!({"value":p["arg"]}),
                 ];
                 for id in p["handles"].as_array().into_iter().flatten() {
-                    args.push(self.handle(id)?.clone())
+                    args.push(self.handle(id)?)
                 }
                 // A string evaluates as a script. A function receives the
                 // Electron module (or receiver) followed by one argument.

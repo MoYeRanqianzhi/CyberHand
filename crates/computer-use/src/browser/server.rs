@@ -11,6 +11,7 @@ mod cdp;
 mod channel;
 pub(super) mod debugger;
 mod driver;
+mod electron;
 pub use driver::run_playwright_driver;
 mod events;
 pub(super) mod expect;

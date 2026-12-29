@@ -633,6 +633,8 @@ async fn inspect(endpoint: &str) -> anyhow::Result<String> {
 
 SDK 可使用 `tracing.start()`、`tracing.stop({path})`、`tracing.startHar()` 和 `routeFromHAR()`。浏览器上下文和独立请求都可以保存 HAR。单个归档的解包内容上限为 64 MiB，单独的 HAR 附件目录放在清单所在目录内。驱动保留调用栈中的文件名，只读取调用方显式列入 `additionalSources` 的源码。
 
+本地 SDK 的 `_electron.launch({executablePath, args, cwd, env})` 需要提供 Electron 可执行文件，应用使用临时资料目录。可通过 `firstWindow()`、`windows()` 和 `browserWindow(page)` 操作窗口，用 `evaluate()`、`evaluateHandle()` 和 `console` 事件访问主进程。主进程代码具有应用的系统权限，不能使用不可信的脚本。标准管道不会把操作系统的子进程对象传给 SDK。
+
 只允许可信的本机父进程访问这条管道。它具有选择程序、环境、资料目录、调试端点和文件的权限。请勿直接转发网页、模型或网络连接的输入。该接口按通道消息互通，绑定自带的驱动查找和版本选择仍由调用方配置。
 
 ### 供 Playwright 客户端连接

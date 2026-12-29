@@ -140,7 +140,10 @@ impl Children {
                 let guid = text(&message["params"], "guid")?.to_owned();
                 ensure!(self.objects.len() < 16384, "too many channel objects");
                 self.objects.insert(guid.clone(), key);
-                if matches!(
+                if message["params"]["type"] == "ElectronApplication" {
+                    // The application adopts its pre-published context.
+                    self.roots.insert(key, guid);
+                } else if matches!(
                     message["params"]["type"].as_str(),
                     Some("Browser" | "BrowserContext")
                 ) {

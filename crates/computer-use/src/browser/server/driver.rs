@@ -41,9 +41,10 @@ struct Started {
 
 impl Started {
     async fn serve(self, relay: Relay) -> Result<()> {
-        let guest = self
+        let mut guest = self
             .browser
             .guest_view(self.attached || self.reply.persistent);
+        guest.electron = self.browser.electron.clone();
         let (_shutdown, closing) = watch::channel(());
         let (_published, visible) = watch::channel(guest.contexts.values().cloned().collect());
         let access = Access {
@@ -58,6 +59,16 @@ impl Started {
 // SDKs serialize environment overrides as ordered name/value entries.
 // Only the trusted driver accepts local path and process overrides.
 // They are never read by the WebSocket browser service.
+fn environment(p: &Value) -> Result<Value> {
+    let mut env = json!({});
+    if let Some(values) = p.get("env") {
+        for pair in values.as_array().context("expected environment entries")? {
+            env[text(pair, "name")?] = json!(text(pair, "value")?);
+        }
+    }
+    Ok(env)
+}
+
 fn launch_options(engine: Engine, p: &Value) -> Result<Launch> {
     let mut args = json!({"browser":engine});
     operations::copy(
@@ -82,13 +93,7 @@ fn launch_options(engine: Engine, p: &Value) -> Result<Launch> {
     if p["ignoreAllDefaultArgs"] == true {
         args["ignoreDefaultArgs"] = json!(true);
     }
-    if let Some(values) = p.get("env") {
-        let mut env = json!({});
-        for pair in values.as_array().context("expected environment entries")? {
-            env[text(pair, "name")?] = Value::String(text(pair, "value")?.to_owned());
-        }
-        args["env"] = env;
-    }
+    args["env"] = environment(p)?;
     let mut options: Launch = serde_json::from_value(args)?;
     options.artifacts.root = path(p, "artifactsDir")?;
     options.artifacts.downloads = path(p, "downloadsPath")?;
@@ -108,7 +113,7 @@ fn path(p: &Value, key: &str) -> Result<Option<PathBuf>> {
         .transpose()
 }
 
-async fn launch(engine: Engine, message: Value, files: files::Files) -> Result<Started> {
+async fn launch(engine: Option<Engine>, message: Value, files: files::Files) -> Result<Started> {
     let method = text(&message, "method")?;
     let p = &message["params"];
     let ms = message["metadata"]["timeout"]
@@ -125,63 +130,106 @@ async fn launch(engine: Engine, message: Value, files: files::Files) -> Result<S
         })
         .transpose()?
         .unwrap_or_default();
-    let persistent = method == "launchPersistentContext";
+    let persistent = method == "launchPersistentContext" || engine.is_none();
     let attached = method == "connectOverCDP";
     let mut options = json!({});
-    let browser = if attached {
-        let mut cdp = CdpOptions::default();
-        if let Some(headers) = p.get("headers") {
-            cdp.headers = serde_json::from_value(operations::headers(headers)?)?;
-        }
-        cdp.timeout = Duration::from_millis(if ms == 0 { 300000 } else { ms });
-        cdp.is_local = p["isLocal"] == true;
-        cdp.no_defaults = p["noDefaults"] == true;
-        cdp.artifacts.root = path(p, "artifactsDir")?;
-        let endpoint = text(p, "endpointURL")?;
-        match engine {
-            Engine::Firefox => bail!("Firefox requires a Juggler transport"),
-            Engine::WebKit => Box::pin(Browser::connect_webkit(endpoint, cdp)).await?,
-            _ => Box::pin(Browser::connect_over_cdp(endpoint, cdp)).await?,
+    let browser = if let Some(engine) = engine {
+        if attached {
+            let mut cdp = CdpOptions::default();
+            if let Some(headers) = p.get("headers") {
+                cdp.headers = serde_json::from_value(operations::headers(headers)?)?;
+            }
+            cdp.timeout = Duration::from_millis(if ms == 0 { 300000 } else { ms });
+            cdp.is_local = p["isLocal"] == true;
+            cdp.no_defaults = p["noDefaults"] == true;
+            cdp.artifacts.root = path(p, "artifactsDir")?;
+            let endpoint = text(p, "endpointURL")?;
+            match engine {
+                Engine::Firefox => bail!("Firefox requires a Juggler transport"),
+                Engine::WebKit => Box::pin(Browser::connect_webkit(endpoint, cdp)).await?,
+                _ => Box::pin(Browser::connect_over_cdp(endpoint, cdp)).await?,
+            }
+        } else {
+            ensure!(
+                matches!(method, "launch" | "launchPersistentContext"),
+                "unsupported browser type method {method}"
+            );
+            let mut settings = launch_options(engine, p)?;
+            settings.timeout = Some(ms);
+            if persistent {
+                let dir = text(p, "userDataDir")?;
+                if !dir.is_empty() {
+                    settings.profile = Some(std::path::absolute(dir)?);
+                }
+                let mut browser = Box::pin(Browser::launch(settings)).await?;
+                // Do not echo process options, secrets or storage to observers.
+                operations::copy(
+                    p,
+                    &mut options,
+                    "acceptDownloads baseURL bypassCSP colorScheme contrast deviceScaleFactor forcedColors geolocation hasTouch isMobile javaScriptEnabled locale noDefaultViewport offline permissions reducedMotion screen serviceWorkers strictSelectors timezoneId userAgent viewport",
+                );
+                if options.get("viewport").is_none() && options["noDefaultViewport"] != true {
+                    options["viewport"] = json!({"width":1280,"height":720});
+                }
+                let mut ctx = options.clone();
+                operations::copy(
+                    p,
+                    &mut ctx,
+                    "storageState httpCredentials clientCertificates ignoreHTTPSErrors recordVideo",
+                );
+                if let Some(headers) = p.get("extraHTTPHeaders") {
+                    ctx["extraHTTPHeaders"] = operations::headers(headers)?;
+                }
+                if let Err(error) = Box::pin(browser.configure_context(None, &ctx, true)).await {
+                    let _ = Box::pin(browser.close()).await;
+                    return Err(error);
+                }
+                browser
+            } else {
+                Box::pin(Browser::launch_for_server(settings)).await?
+            }
         }
     } else {
-        ensure!(
-            matches!(method, "launch" | "launchPersistentContext"),
-            "unsupported browser type method {method}"
+        ensure!(method == "launch", "unknown Electron operation");
+        // The local parent already has authority to select an executable.
+        // The renderer WebSocket service has no path to this branch.
+        let launch = crate::browser::ElectronLaunch {
+            executable_path: path(p, "executablePath")?
+                .context("supply an Electron executablePath")?,
+            cwd: path(p, "cwd")?.or(Some(std::env::current_dir()?)),
+            args: p
+                .get("args")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default(),
+            env: serde_json::from_value(environment(p)?)?,
+            allow_main_process: true,
+            timeout: Some(ms),
+        };
+        let mut app = Box::pin(Browser::launch_electron(launch)).await?;
+        app.artifacts.root = path(p, "artifactsDir")?;
+        app.artifacts.traces = path(p, "tracesDir")?;
+        operations::copy(
+            p,
+            &mut options,
+            "acceptDownloads bypassCSP colorScheme geolocation locale offline strictSelectors timezoneId selectorEngines testIdAttributeName",
         );
-        let mut settings = launch_options(engine, p)?;
-        settings.timeout = Some(ms);
-        if persistent {
-            let dir = text(p, "userDataDir")?;
-            if !dir.is_empty() {
-                settings.profile = Some(std::path::absolute(dir)?);
-            }
-            let mut browser = Box::pin(Browser::launch(settings)).await?;
-            // Do not echo process options, secrets or storage to observers.
-            operations::copy(
-                p,
-                &mut options,
-                "acceptDownloads baseURL bypassCSP colorScheme contrast deviceScaleFactor forcedColors geolocation hasTouch isMobile javaScriptEnabled locale noDefaultViewport offline permissions reducedMotion screen serviceWorkers strictSelectors timezoneId userAgent viewport",
-            );
-            if options.get("viewport").is_none() && options["noDefaultViewport"] != true {
-                options["viewport"] = json!({"width":1280,"height":720});
-            }
-            let mut ctx = options.clone();
-            operations::copy(
-                p,
-                &mut ctx,
-                "storageState httpCredentials clientCertificates ignoreHTTPSErrors recordVideo",
-            );
-            if let Some(headers) = p.get("extraHTTPHeaders") {
-                ctx["extraHTTPHeaders"] = operations::headers(headers)?;
-            }
-            if let Err(error) = Box::pin(browser.configure_context(None, &ctx, true)).await {
-                let _ = Box::pin(browser.close()).await;
-                return Err(error);
-            }
-            browser
-        } else {
-            Box::pin(Browser::launch_for_server(settings)).await?
+        options["noDefaultViewport"] = json!(true);
+        let mut settings = options.clone();
+        operations::copy(
+            p,
+            &mut settings,
+            "httpCredentials ignoreHTTPSErrors recordVideo",
+        );
+        if let Some(headers) = p.get("extraHTTPHeaders") {
+            settings["extraHTTPHeaders"] = operations::headers(headers)?;
         }
+        if let Err(error) = Box::pin(app.configure_context(None, &settings, true)).await {
+            let _ = Box::pin(app.close()).await;
+            return Err(error);
+        }
+        app
     };
     browser.set_slow_mo(Duration::from_secs_f64(delay / 1000.));
     Ok(Started {
@@ -201,6 +249,7 @@ async fn launch(engine: Engine, message: Value, files: files::Files) -> Result<S
 // HTTP operation creates a hidden browser process or attaches to a page.
 struct Root {
     engines: HashMap<String, Engine>,
+    electron: String,
     tools: String,
     sdk: String,
     requests: api::Store,
@@ -363,9 +412,11 @@ fn initialize(out: &mut Vec<Value>, id: Value) -> Root {
         json!({"deviceDescriptors":descriptors}),
     );
     init["utils"] = reference(&tools);
+    let init_electron = init["electron"]["guid"].as_str().unwrap().to_owned();
     let sdk = publish(out, "", "Playwright", init);
     out.push(response(id, Ok(json!({"playwright":reference(&sdk)}))));
     Root {
+        electron: init_electron,
         engines,
         tools,
         sdk,
@@ -441,7 +492,8 @@ pub async fn run_playwright_driver(mut stream: impl Transport) -> Result<()> {
                         continue
                     }
                     let guid=text(&message,"guid")?;
-                    let task:Result<Task>=if let Some(&engine)=root.engines.get(guid){
+                    let task:Result<Task>=if guid==root.electron || root.engines.contains_key(guid){
+                        let engine=root.engines.get(guid).copied();
                         if active.len()+children.senders.len()>=16 {
                             out.push(response(id,Err(anyhow::anyhow!("close a driver browser first"))));
                             continue
