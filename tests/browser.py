@@ -1351,6 +1351,8 @@ def check_network_idle(cli):
         const second=await elapsed()
         // document.open() can reuse the previous loader. Its readyState
         // may already say complete while this image still blocks load.
+        // Page-world overrides must not intercept the automation write.
+        await page.evaluate(()=>{document.open=()=>{throw Error("main world")}})
         await page.setContent('<img src="/api-slow">',{waitUntil:"domcontentloaded"})
         await page.waitForLoadState("load")
         if(!await page.evaluate(()=>document.images[0].complete))throw Error("load returned before image")

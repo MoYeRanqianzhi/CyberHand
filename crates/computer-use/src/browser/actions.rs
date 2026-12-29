@@ -1379,28 +1379,70 @@ impl Page<'_> {
     async fn replace_content(&self, html: &str, until: &str) -> Result<()> {
         validate_load_state(until)?;
         let frame = self.frame_id().await?;
+        // Resolve the utility world before changing load state. Page code
+        // can replace document methods in the main world. An unavailable
+        // renderer must not turn the current document back into a pending one.
+        let world = self.world(false).await?;
         let wire = &self.browser.wire;
         // Firefox and WebKit can reuse the loader without an explicit
         // documentOpened event. Arm the new generation before writing
         // since an inline document can also finish synchronously.
-        wire.state(|s| -> Result<()> {
+        let (previous, generation) = wire.state(|s| -> Result<_> {
             let t = s
                 .targets
                 .iter_mut()
                 .find(|t| t.session == self.session && t.info.id == self.id)
                 .context("page closed before opening document")?;
+            let previous = t.load_state(&frame).unwrap_or_default();
             s.sequence += 1;
             s.lifecycle_sequence = s.sequence;
             t.begin_document(&frame, s.sequence);
-            Ok(())
+            Ok((previous, s.sequence))
         })?;
         wire.wake();
-        self.evaluate_on(
-            None,
-            "html => {document.open();document.write(html);document.close()}",
-            json!(html),
-        )
-        .await?;
+        // A write failure after open still belongs to the new document.
+        // Keep the sequence synchronous so another navigation cannot
+        // redirect the write between two protocol commands.
+        const WRITE: &str = r#"function(html) {
+            document.open();
+            try { document.write(html); }
+            catch (error) { return String(error); }
+            finally { document.close(); }
+        }"#;
+        let written = self
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "executionContextId":world,"functionDeclaration":WRITE,
+                    "arguments":[{"value":html}],"returnByValue":true
+                }),
+            )
+            .await
+            .and_then(super::value);
+        match written {
+            Ok(Value::String(error)) => bail!("document.write failed: {error}"),
+            Ok(_) => {}
+            Err(error) => {
+                // Never restore an obsolete generation over a real
+                // documentOpened event, a commit or another setContent.
+                wire.state(|s| {
+                    if let Some(load) = s
+                        .targets
+                        .iter_mut()
+                        .find(|t| t.session == self.session && t.info.id == self.id)
+                        .and_then(|t| t.load_mut(&frame))
+                        && load.generation == generation
+                        && !load.ready
+                    {
+                        *load = previous;
+                        s.sequence += 1;
+                        s.lifecycle_sequence = s.sequence;
+                    }
+                });
+                wire.wake();
+                return Err(error);
+            }
+        }
         self.wait_ready(until).await
     }
 
