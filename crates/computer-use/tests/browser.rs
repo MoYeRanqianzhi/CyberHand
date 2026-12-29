@@ -336,8 +336,15 @@ async fn tabs_and_contexts() -> Result<()> {
     let mut b = Browser::launch(launch()).await?;
     let first = b.selected().to_owned();
     let page = b.page(None)?;
+    // Immediately navigating a new process used to see the late replay
+    // of about:blank as a competing navigation. The initial document
+    // must already have its own identity when launch returns.
+    let blank = page.document_id()?;
+    assert_eq!(page.evaluate("location.href").await?, "about:blank");
+    assert_eq!(page.document_id()?, blank);
     page.goto("data:text/html,<title>One</title><input>")
         .await?;
+    assert_ne!(page.document_id()?, blank);
     assert_eq!(page.title().await?, "One");
     let other = b.new_page(Some("second")).await?;
     b.page(None)?

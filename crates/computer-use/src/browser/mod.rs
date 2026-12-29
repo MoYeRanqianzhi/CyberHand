@@ -454,7 +454,11 @@ impl Browser {
 
     async fn launch_ready(options: &Launch) -> Result<Self> {
         let mut browser = Box::pin(Self::start(options, true)).await?;
-        if !browser.inspector() {
+        // Auto-attach can select Chromium's startup tab before it
+        // replays the initial blank document. Use the same initialization
+        // barrier as new_page so the caller sees a stable document ID.
+        // A deliberately empty Chromium profile must remain empty.
+        if !browser.inspector() && browser.selected.is_empty() {
             return Ok(browser);
         }
         // A cold Juggler process can accept browser commands yet publish
@@ -1242,10 +1246,18 @@ impl Page<'_> {
         }
         let mut params = json!({"url":parsed.as_str()});
         let wire = &self.browser.wire;
+        // An externally attached tab or popup may also be used before
+        // Page.setLifecycleEventsEnabled has replied. Its replayed commit
+        // belongs to the outgoing document. Sample the loader and sequence
+        // together after that replay, before issuing the one navigation.
         let (before, previous, header) = wire
-            .state(|s| {
-                let t = s.find(&self.top)?;
-                let (loader, _) = s.frame_load(&self.top, self.frame.as_deref())?;
+            .wait(|s| {
+                let Some(t) = s.find(&self.top) else {
+                    return Some(None);
+                };
+                if !s.engine.inspector() && t.initializing != 0 {
+                    return None;
+                }
                 let header = t.settings.headers.as_object().and_then(|headers| {
                     headers
                         .iter()
@@ -1253,8 +1265,12 @@ impl Page<'_> {
                         .and_then(|(_, value)| value.as_str())
                         .map(str::to_owned)
                 });
-                Some((s.sequence, loader.map(str::to_owned), header))
+                Some(
+                    s.frame_load(&self.top, self.frame.as_deref())
+                        .map(|(loader, _)| (s.sequence, loader.map(str::to_owned), header)),
+                )
             })
+            .await?
             .context("page or frame closed before navigation")?;
         if let Some(value) = referer.or(header.as_deref()) {
             ensure!(
