@@ -1,6 +1,6 @@
 # 创意与决定
 
-记录于 2026-12-30。此页保存创作方向与理由。[分镜](storyboard.md)是供讨论的导演方案，[功能表](features.md)负责约束产品表述，[续作计划](../.agents/plan/launch-film.md)记录实际完成度。片名、台词、时长和画面做法仍可改。
+记录于 2026-12-30。此页保存创作方向与理由。先看[第二轮导演提案](direction-review.md)，再看[长版时间预算](storyboard.md)、[功能依据](features.md)和[续作计划](../.agents/plan/launch-film.md)。片名、台词、时长和画面做法仍可改。
 
 ## 用户明确提出的方向
 

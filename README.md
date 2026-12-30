@@ -1,6 +1,8 @@
 # CyberHand 第三支宣传片
 
-暂名《周五，准时开场》。发布会临时改到晚上八点。观众看着 CyberHand 查资料、更新演示稿与网页、剪好开场片、找出漏改的时间。镜头转向开发窗口，揭晓它也参与开发自己。GitHub 发布页渐渐退远，无数块正在工作的屏幕组成一枚流光溢彩的光标。
+**目前在重新设计。** [第二轮导演提案](docs/direction-review.md)把整场发布会和产品自身连在一起。观众跟随一项任务，从原生输入、多光标协作、剪开场片、核对手机页面，一直看到 CyberHand 参与开发自己。发布页退远，工作屏汇成流光溢彩的光标。中文、英文分别出片。
+
+首轮 71.25 秒试片已撤回。它的输入框、海报、网页、背景和版本标注都不能沿用。旧版编码仅用于查问题。新片分镜和研究图不代表已交付成片。
 
 ## 从这里继续
 
@@ -8,7 +10,7 @@
 | --- | --- |
 | 哪些是用户明确要求，哪些只是提案，哪些方向已经放弃 | [创意与决定](docs/creative-direction.md) |
 | 每一幕干什么、观众怎么看懂、声音怎么配、超时先剪哪里 | [分镜与声音](docs/storyboard.md) |
-| 这轮 71.25 秒试片实际包含什么 | [试片镜头表](docs/concept-cut.md) |
+| 首轮试片哪里有问题，打算怎么重做 | [第二轮导演提案](docs/direction-review.md) · [首轮试片存档](docs/concept-cut.md) |
 | 每个功能如何入镜、实现依据与版本限制 | [功能与镜头对照](docs/features.md) |
 | 如何复查 12 项网页检查和光标绘制测试 | [镜头排练与实测结果](docs/rehearsal.md) |
 | 上次做到哪一步、如何复现、还缺什么 | [续作计划](.agents/plan/launch-film.md) · [待办](.agents/TODO.md) |
@@ -19,7 +21,9 @@
 
 成片留在本地 `release/`，不写入 Git。
 
-## 复现万屏结尾
+## 复现首轮万屏实验
+
+以下命令只用于回查首轮几何、运镜与实测数据。旧图集中有红船和过期的版本号，请勿用作正式版本的素材。
 
 开发环境为 Windows、Python 3.12、OpenGL 4.3、Noto Sans SC 可变字体和 Consolas。按 `requirements.txt` 准备依赖。旧工程路径默认是同级 `promo-video`、`promo-film`，也可分别通过 `CYBERHAND_INK`、`CYBERHAND_HAND` 指定。使用前者的 `release/CyberHand-4K.mp4`、`release/CyberHand.mp4` 和 `assets/Manrope.ttf`，后者的 `release/CyberHand-zh-1080p60.mp4` 和 `assets/fonts/Inter.ttf`。片源只解码视频轨。字体许可保留在各自的工程中。
 
