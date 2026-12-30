@@ -20,7 +20,7 @@ import optics
 from optics import kit
 
 CACHE = ROOT / ".cache" / "launch" / "optical"
-LENGTH = {"code": 225, "glass": 225, "eight": 338}
+LENGTH = {"code": 225, "glass": 225, "eight": 338, "duet": 450}
 
 
 def ease(t):
@@ -70,6 +70,9 @@ def on_set(name, t):
     elif name == "eight":
         import loop
         x,y,z,span,elev,yaw,roll,aperture,target = loop.track(t,move)
+    elif name == "duet":
+        import duet
+        x,y,z,span,elev,yaw,roll,aperture,target = duet.track(t,move)
     else:
         raise KeyError(name)
     # Local roll is independent of the azimuth of the orbit. This avoids
@@ -96,10 +99,10 @@ def take(name, width, samples):
     s.cycles.use_animated_seed = False
     s.cycles.adaptive_min_samples = min(20, max(6, samples//6))
     s.cycles.adaptive_threshold = .013
-    if name == "eight":
+    if name in {"eight","duet"}:
         sys.path.insert(0, str(ROOT / "launch"))
-        import loop
-        loop.stage(LENGTH[name])
+        import loop, duet
+        (loop if name=="eight" else duet).stage(LENGTH[name])
     else:
         optics.ground(True)
         optics.macro()

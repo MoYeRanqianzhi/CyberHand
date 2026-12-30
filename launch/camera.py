@@ -342,6 +342,9 @@ class Camera:
             if not self.proof:
                 raise FileNotFoundError(path)
             self.uncut.add(shot)
+            if shot=="duet":
+                j=min([0,57,144,228,310,389,449],key=lambda i:abs(n-i))
+                return picture(OPTICS.parent/"color"/shot/f"{j:04}.png")
             if shot=="eight":
                 j=min([0,33,62,96,111,143,165,192,220,261,285,313,337],key=lambda i:abs(n-i))
                 return picture(OPTICS/shot/f"{j:04}.png")
