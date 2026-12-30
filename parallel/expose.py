@@ -100,7 +100,7 @@ def fingerprint(lang,part):
         else:
             sources+=["reschedule","event","growth"]
             index=[CACHE/"iris/master"/f"{j:03}.png" for j in range(150)]
-            index+=[OPTICS/"eight"/f"{j:04}.png" for j in (62,337)]
+            index+=[OPTICS/"eight"/f"{j:04}.png" for j in range(62,88)]
     elif part in ("read","guide","desk","burst","stage"):
         sources+=["stagecraft","event","pavilion","growth","schedule"]
         docs+=[ROOT/"launch"/(k+".py") for k in ("arrival","sheets","relay","build")]
