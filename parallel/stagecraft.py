@@ -17,7 +17,8 @@ from paint import (BLACK,BLUE,TEAL,RED,PURPLE,GOLD,HAIR,MUTED,SUB,Page)
 from event import (take,still,art,canvas,complete,recording,envelope,guide,
                    script,lightplot,titles,BRIEF,SCREEN,TOTAL)
 from arrival import requests,asset,SPECTRUM,OCEAN
-from relay import plot,book,spreadsheet,STUDIO
+from relay import book,spreadsheet,STUDIO
+from growth import trace
 
 
 def iris(c,i):
@@ -135,44 +136,46 @@ def protocols(c,t):
 
 
 def relay(c,t):
-    # The same selected A1:C13 range generates the axis labels, line and
-    # final artwork. A stable crop at the hand-off lets a viewer see why
-    # one application is handing content to another.
+    # Keep the cursor and chart in the same coordinate system across the
+    # two windows. The plot is the finished slide, including its counters.
+    # It has exactly the same pixel positions the moment the mouse lets go.
     c.start(still=.53,soft=4.2,scale=1.21)
     x,y,k,u,v,r=path(t,(0,379,368,2.14,-.221,-.075,.055),
-                 (36,552,549,1.23,-.05,.065,.023),(73,712,482,1.275,.119,-.014,-.039),
-                 (109,857,493,1.416,.095,.062,-.018),(133,1517,441,.944,-.136,-.052,.058),
-                 (158,2170,492,1.095,-.073,.042,.03),(186,2184,486,1.067,.038,.031,-.011),
-                 (225,2150,476,1.021,.069,-.031,-.02))
-    c.camera(x,y,k,u,v,r,.007)
-    # Arclength changes gradually, including during the handoff from
-    # selection to drag and while the graph seats in the blank well.
-    f=path(t,(0,4),(47,154),(92,267),(108,309),(157,431),(191,505),(225,552))[0]
-    if t<166:
+                 (40,502,550,1.236,-.064,.057,.022),(64,570,445,1.208,.034,.033,-.012),
+                 (94,719,512,1.368,.089,-.02,-.039),(147,772,508,1.546,.061,.014,-.016),
+                 (193,822,496,1.38,.076,.042,-.011),(230,1457,465,.90,-.11,-.037,.052),
+                 (262,2118,479,1.073,-.082,.043,.025),(289,2127,463,1.135,.023,.018,-.009),
+                 (325,2115,484,1.42,.019,-.018,-.006),(339,2110,483,1.41,-.008,.007,.003),
+                 (375,2148,476,1.021,.069,-.031,-.02))
+    c.camera(x,y,k,u,v,r,.0057)
+    # Retain the actual A1:C13 selection and chart menu press. The first
+    # hand leaves the data before the second picks up the finished plot.
+    f=path(t,(0,4),(44,103),(70,159),(91,229),(129,309),(261,431))[0]
+    if t<291:
         with c.place(0,0,alpha=ramp(t,-6,5)):book(c,f)
-    if t>65:
-        with c.place(1334,-30,alpha=ramp(t,65,91)):
+    if t>46:
+        with c.place(1334,-30,alpha=ramp(t,46,83)):
             c.layer(asset(c,canvas),816,506,1632,1012,r=23,shadow=55,gloss=.03)
             c.layer(asset(c,art,2,False),781,518,1104,621,shadow=12)
-            if f>=431:c.layer(asset(c,art,2),110.5,502,157,88,r=3)
-    if f>=152:
-        a=ramp(f,159,181)
-        pos=arc(f,305,431,(794,512),(2267,488),128)
-        move=window(f,290,322,403,440)
-        s=(.81+.19*a)*mix(1.,.911,ease(f,334,431))*(1.+.026*move)
-        plot(c,*pos,s,ease(f,175,254),window(f,173,182,448,469),
-             1-ramp(f,412,438),42*move,.062*move,a)
-        with c.place(*pos,s,.062*move,lift=42*move):
-            u,v=arc(f,195,290,(403,221),(208,-82),123)
-            c.pointer(u,v,2.56,"slides",hit=(f-292)/153,a=window(f,200,239,465,505))
-    # Keep the final frame inside the presentation window. A match cut
-    # takes this same window out onto the main working floor.
-    if t>142:
+            if t>=262:c.layer(asset(c,art,2),110.5,502,157,88,r=3)
+    if t>=66:
+        a=ramp(t,68,84)
+        pos=arc(t,196,262,(763,506),(2115,488),102)
+        travel=window(t,186,210,238,262)
+        scale=(.731+.077*a)*mix(1.,1/.808,ease(t,206,262))*(1.+.026*travel)
+        with c.place(*pos,scale,.046*travel,lift=49*travel,alpha=a):
+            c.box(0,0,1104,621,"#f8fbff",shadow=(32+17*travel)*(1.-ramp(t,246,262)))
+            trace(c,t)
+            u,v=arc(t,141,192,(494,215),(-26,-194),134)
+            # Grip the gap between the two numbers, leaving both of them
+            # unobstructed throughout both the drag and the final reveal.
+            c.pointer(u,v,2.56,"slides",hit=(t-194)/60,a=window(t,138,161,265,281))
+    if 168<t<295:
         c.camera()
-        a=window(t,143,162,203,225)
-        with c.place(960,929+61*(1.-a),alpha=a):
-            c.glass(0,0,1004,117,r=57,thickness=13,dye=.81,shadow=38)
-            c.text(0,0,c.L("报名表，变成台上的图表。","From spreadsheet to slide."),51,BLACK,662)
+        a=window(t,169,188,273,294)
+        with c.place(960,968+49*(1.-a),alpha=a):
+            c.glass(0,0,966,111,r=55,thickness=13,dye=.84,shadow=38)
+            c.text(0,0,c.L("把 Excel 图表放进 PPT。","From Excel to PowerPoint."),51,BLACK,662)
 
 
 def roster():
@@ -219,7 +222,7 @@ def work(c,t,role,ph):
         return
     if role=="slides":
         c.layer(asset(c,complete),0,0,930,r=14,shadow=57)
-        c.box(74,7,395,213,BLUE,stroke=2,a=.74*ramp(t,0,26))
+        c.box(-20,7,629,354,BLUE,stroke=1.8,a=.72*window(t,0,16,37,56))
         return
     defs={"plot":(art,2),"data":(spreadsheet,),"cover":(art,0),
           "notes":(script,),"grade":(art,3),"light":(lightplot,),"guide":(guide,)}
@@ -234,7 +237,7 @@ def work(c,t,role,ph):
     if role=="notes":
         c.box(0,-172+81*int((t*.025+ph)%6),871,74,PURPLE,a=.105,r=8)
     if role=="plot":
-        c.box(132,5,562,298,BLUE,r=17,stroke=3)
+        c.dot(346,65-183,18,PURPLE,stroke=2,a=.59+.4*sin(.063*t+ph))
     if role=="data":
         x=-272+114*((int(t*.017+ph))%3)
         c.box(x,12,105,399,TEAL,a=.135)
@@ -246,7 +249,7 @@ def play(c):
     # Settle for the operator's cue before playing the last half of the
     # recording at its native cadence. Use the same integer negative
     # throughout the entire shutter, even at the cut to the physical rig.
-    return 65+max(0,min(38,c.index-2586))
+    return 65+max(0,min(38,c.index-(REEL["stage"]-39)))
 
 
 def flight_plan():
@@ -308,13 +311,13 @@ def stage(c,t):
     if "stage" not in c.instructions:
         c.instructions["stage"]=c.full((HERE/"theatre.frag").read_text(encoding="utf-8"))
     p,mesh=c.instructions["stage"]
-    p["clock"]=t/90,.38+.62*ramp(t,0,18)
+    p["clock"]=t/122,.38+.62*ramp(t,0,18)
     p["programme"]=0
     p["lettering"]=1
     p["signups"]=2
     p["showGraph"]=ramp(t,67,86)
     p["titles"]=ramp(t,4,16)
-    iris(c,104+c.index-2625).use(0)
+    iris(c,104+c.index-REEL["stage"]).use(0)
     asset(c,titles).use(1)
     asset(c,art,2).use(2)
     c.ctx.enable_only(gl.NOTHING)
@@ -322,7 +325,7 @@ def stage(c,t):
     c.again()
     # Only the metal-foil projector and the auditorium supply the light.
     if t<13:c.box(960,540,1920,1080,"#e3f6ff",a=.88*(1-ramp(t,-1,13)))
-    if t>111:c.box(960,540,1920,1080,"#ffead9",a=.48*ease(t,111,126))
+    if t>161:c.box(960,540,1920,1080,"#ffead9",a=.48*ease(t,161,176))
 
 
 def show(c,name):

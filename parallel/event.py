@@ -20,7 +20,9 @@ from timeline import CACHE,HERE,ROOT,OUT,choose,read
 from paint import (Page,BLACK,BLUE,SUB,TEAL,MUTED,HAIR,PURPLE,RED,
                    gradient,ImageDraw)
 from arrival import window_controls
-from sheets import (SIGNUPS,SCREEN,DECK,TOTAL,plot_paper,tube,KNOTS_X,KNOTS_Y)
+from sheets import SIGNUPS,SCREEN,DECK,TOTAL
+from growth import chart
+from schedule import AFTER
 
 BRIEF=read(HERE/"launch-kit.json")
 assert BRIEF["signups"]==SIGNUPS
@@ -68,6 +70,7 @@ def titles(lang):
     p=Page(1920,1080,d=2)
     p.text(129,473,"CyberHand",124,BLACK,691,"l","brand",track=-6.4)
     p.text(134,617,L("新品发布会","Product launch"),94,BLUE,623,"l",track=-2.83)
+    p.text(139,748,L("今晚  ","Tonight   ")+AFTER.display(lang,"start"),52,BLACK,562,"l",track=-.86)
     return p
 
 
@@ -95,20 +98,7 @@ def art(lang,which,filled=True):
         p.icon("play",558,310,57,BLUE)
         p.text(58,555,"3840 × 2160     /     60 fps",26,"white",570,"l","mono")
     elif which==2:
-        p.im=gradient(*p.im.size,[(0,"#d3eff5"),(.32,"#e4f0ff"),(.84,"#e2eafe"),(1,"#e9e4ff")])
-        p.draw=ImageDraw.Draw(p.im)
-        p.text(59,62,"CyberHand",25,BLACK,683,"l","brand",track=-1.1)
-        p.text(1049,62,"03    /    04",19,BLUE,580,"r")
-        p.text(54,227,L("报名人数","Signups"),40,BLACK,630)
-        p.text(49,324,TOTAL,96,BLUE,660,track=-4)
-        p.text(55,411,L("截至 17:00","As of 5 PM"),25,SUB,550)
-        p.text(56,554,L("新品发布会","Product launch"),25,BLACK,630)
-        p.box(357,133,694,369,"#fafdff",22,"#fff",3)
-        if filled:
-            p.fit(plot_paper(lang),367,145,674,346)
-            p.fit(tube(),367,145,674,346)
-            for i,(x,y) in enumerate(zip(KNOTS_X,KNOTS_Y)):
-                p.dot(367+x*.911,145+y*.911,6.5,"white",BLUE,2.1)
+        return chart(lang,filled)
     elif which==3:
         p.fit(still(99),0,0,*SCREEN)
         p.text(58,70,"CyberHand",29,BLACK,684,"l","brand",track=-1.15)
