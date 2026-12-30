@@ -4,9 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
-  # A release must pass the same checks on the tagged commit, even if the
-  # tag points to a commit that has never been pushed to main.
+  # Each release run tests its own targets at the tag. Pushes and PRs keep
+  # the full matrix, including both Mac architectures.
   workflow_call:
+    inputs:
+      platforms:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -26,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26, macos-26-intel]
+        os: ${{ fromJSON(inputs.platforms || '["ubuntu-24.04","windows-2025","macos-26","macos-26-intel"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -174,6 +178,8 @@ jobs:
 
   msrv:
     name: Minimum Rust version
+    # The primary release already checked the locked workspace on Linux.
+    if: ${{ !inputs.platforms || contains(inputs.platforms, 'ubuntu-24.04') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

@@ -1,8 +1,23 @@
 name: Release
+run-name: ${{ inputs.macos && format('macOS {0} for {1}', inputs.macos, github.ref_name) || format('Release {0}', github.ref_name) }}
 
 on:
   push:
     tags: ['v*']
+  # Keep the same workflow identity and tag for npm trusted publishing.
+  # Each architecture is a separate run so a queued or failed Mac never
+  # delays the main release or its sibling. Dispatch only published tags.
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Mac architecture to add to an existing release
+        required: true
+        type: choice
+        options: [arm64, x64]
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.macos || 'primary' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -10,11 +25,14 @@ permissions:
 jobs:
   version:
     name: Validate version
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       commit: ${{ steps.source.outputs.commit }}
+      checks: ${{ steps.targets.outputs.checks }}
+      builders: ${{ steps.targets.outputs.builders }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: source
@@ -45,14 +63,39 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Select release targets and verify the original release before a backfill
+        id: targets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          COMMIT: ${{ steps.source.outputs.commit }}
+          ARCH: ${{ inputs.macos }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            echo 'checks=["ubuntu-24.04","windows-2025"]' >> "$GITHUB_OUTPUT"
+            echo 'builders=["ubuntu-22.04","windows-2025"]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$ARCH" in
+            arm64) os=macos-26 ;;
+            x64) os=macos-26-intel ;;
+            *) echo "::error::Select arm64 or x64"; exit 1 ;;
+          esac
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$COMMIT"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" |
+            jq -e --arg tag "$TAG" '.tag_name == $tag and (.draft | not) and (.immutable | not)'
+          printf 'checks=["%s"]\nbuilders=["%s"]\n' "$os" "$os" >> "$GITHUB_OUTPUT"
 
   checks:
     # A tag can point to a commit that never ran the main branch checks.
     needs: version
     uses: ./.github/workflows/ci.yml
+    with:
+      platforms: ${{ needs.version.outputs.checks }}
 
   crates:
     name: Build and checksum source packages
+    if: github.event_name == 'push'
     needs: version
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -79,6 +122,7 @@ jobs:
 
   icon:
     name: Build Windows shortcut icon
+    if: github.event_name == 'push'
     needs: version
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -102,9 +146,9 @@ jobs:
     name: Package (${{ matrix.os }}, ${{ matrix.cpu }})
     needs: version
     runs-on: ${{ matrix.os }}
-    # The Intel Mac performs three cold full-LTO installs on a slower
-    # runner. Allow all three without changing the shipped optimization.
-    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 120 || 60 }}
+    # Reuse the Mac runner for installer tests after the three cold LTO
+    # installs. A fresh allocation can take longer than those tests.
+    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 150 || inputs.macos && 90 || 60 }}
     env:
       CPU_LEVEL: ${{ matrix.cpu }}
     strategy:
@@ -112,15 +156,8 @@ jobs:
       matrix:
         # Keep the Linux build on glibc 2.35. Linking on 24.04 adds weak
         # GLIBC_2.39 imports that print loader warnings on Debian 12.
-        os: [ubuntu-22.04, windows-2025]
-        cpu: [v1, v2, v3, v4]
-        # Macs select by architecture. Build each on its own native
-        # runner so the installer, empty PATH and alias checks run there.
-        include:
-          - os: macos-26
-            cpu: v1
-          - os: macos-26-intel
-            cpu: v1
+        os: ${{ fromJSON(needs.version.outputs.builders) }}
+        cpu: ${{ fromJSON(inputs.macos && '["v1"]' || '["v1","v2","v3","v4"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -226,14 +263,72 @@ jobs:
         shell: bash
         run: ${{ runner.os == 'macOS' && 'python3' || 'python' }} .github/scripts/package.py "$TAG" target/installed/bin
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
         with:
           name: native-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cpu }}
           path: target/dist/*
           if-no-files-found: error
           compression-level: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: runner.os == 'macOS'
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - name: Test the Mac installers with the already published npm entries
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          ARCH: ${{ inputs.macos }}
+        run: |
+          set -euo pipefail
+          cp install.sh target/dist/
+          (
+            cd target/dist
+            # Keep a fixed file order and text separator for the npm
+            # parser and the Linux publisher's byte-for-byte comparison.
+            for file in cyberhand{,-harness}-macos-"$ARCH"; do
+              digest=$(shasum -a 256 < "$file")
+              printf '%s  %s\n' "${digest%% *}" "$file"
+            done > "SHA256SUMS-macos-$ARCH"
+            shasum -a 256 -c "SHA256SUMS-macos-$ARCH"
+          )
+          bash .github/scripts/pack-npm.sh "$TAG" "darwin-$ARCH"
+          (
+            cd target/dist
+            files=(*.tgz)
+            test "${#files[@]}" -eq 2
+            shasum -a 512 "${files[@]}" > npm.sha512
+            shasum -a 512 -c npm.sha512
+            # The three immutable entry packages went out with Windows
+            # and Linux. Use those exact packages in the local registry.
+            for entry in cyberhand-cli cyberhand-harness cyberhand; do
+              npm pack --ignore-scripts "$entry@${TAG#v}"
+            done
+          )
+          node .github/scripts/test-registry.cjs "$TAG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          name: release-assets
+          path: |
+            target/dist/cyberhand*-macos-*
+            target/dist/SHA256SUMS-macos-*
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          name: release-npm
+          path: |
+            target/dist/*-darwin-*.tgz
+            target/dist/npm.sha512
+          if-no-files-found: error
+          compression-level: 0
 
   distribution:
     name: Assemble installers and npm packages
+    if: github.event_name == 'push'
     needs: [version, build, icon]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -266,7 +361,6 @@ jobs:
             cd target/dist
             sha256sum cyberhand{,-harness}-linux-x64{,-v2,-v3,-v4} \
                       cyberhand{,-harness}-windows-x64{,-v2,-v3,-v4}.exe \
-                      cyberhand{,-harness}-macos-{arm64,x64} \
                       cyberhand-cpu-{linux-x64,windows-x64.exe} \
                       CyberHand.ico install.sh install.ps1 LICENSE.txt > SHA256SUMS
             sha256sum --check --strict SHA256SUMS
@@ -274,7 +368,7 @@ jobs:
           bash .github/scripts/pack-npm.sh "$TAG"
           cd target/dist
           files=(*.tgz)
-          test "${#files[@]}" -eq 25
+          test "${#files[@]}" -eq 21
           sha512sum -- "${files[@]}" > npm.sha512
       - name: Write changes and verify the binary download guide
         env:
@@ -299,7 +393,6 @@ jobs:
             target/dist/cyberhand*-linux-x64
             target/dist/cyberhand*-linux-x64-v?
             target/dist/cyberhand*-windows-x64*.exe
-            target/dist/cyberhand*-macos-*
             target/dist/CyberHand.ico
             target/dist/install.sh
             target/dist/install.ps1
@@ -324,7 +417,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-2025, macos-26, macos-26-intel]
+        os: [ubuntu-22.04, windows-2025]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -343,11 +436,7 @@ jobs:
         env:
           TAG: ${{ needs.version.outputs.tag }}
         run: |
-          if [[ $RUNNER_OS == macOS ]]; then
-            (cd target/dist && shasum -a 256 -c SHA256SUMS && shasum -a 512 -c npm.sha512)
-          else
-            (cd target/dist && sha256sum --check --strict SHA256SUMS && sha512sum --check --strict npm.sha512)
-          fi
+          (cd target/dist && sha256sum --check --strict SHA256SUMS && sha512sum --check --strict npm.sha512)
           node .github/scripts/test-registry.cjs "$TAG"
 
   # Only tag pushes can enter the release environment. Neither publisher
@@ -417,7 +506,9 @@ jobs:
       id-token: write
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    steps:
+    # The Mac publisher below has a separate dependency chain. Share the
+    # exact verification and OIDC steps, never a token or a writable checkout.
+    steps: &npm-publish
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24.22.1'
@@ -430,28 +521,40 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
           COMMIT: ${{ needs.version.outputs.commit }}
+          ARCH: ${{ inputs.macos }}
         run: |
           set -euo pipefail
           sha512sum --check --strict npm.sha512
-          # Each entry pins its detector and application builds. Publish
-          # both individual entries and the combined entry only after them.
-          for name in cyberhand-cpu-{linux-x64-gnu,win32-x64-msvc} \
-                      cyberhand-cli-{linux-x64-gnu,win32-x64-msvc}{,-v2,-v3,-v4} \
-                      cyberhand-harness-{linux-x64-gnu,win32-x64}{,-v2,-v3,-v4} \
-                      cyberhand-{cli,harness}-darwin-{arm64,x64} \
-                      cyberhand-cli cyberhand-harness cyberhand; do
+          # Only the primary run owns the entry packages. A late Mac build
+          # must never attempt to replace an immutable entry or its sibling.
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            packages=(cyberhand-cpu-{linux-x64-gnu,win32-x64-msvc}
+                      cyberhand-cli-{linux-x64-gnu,win32-x64-msvc}{,-v2,-v3,-v4}
+                      cyberhand-harness-{linux-x64-gnu,win32-x64}{,-v2,-v3,-v4}
+                      cyberhand-cli cyberhand-harness cyberhand)
+          else
+            [[ $ARCH == arm64 || $ARCH == x64 ]]
+            packages=(cyberhand-{cli,harness}-darwin-"$ARCH")
+          fi
+          for name in "${packages[@]}"; do
             test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$COMMIT"
             file="$name-${TAG#v}.tgz"
             # Never republish an immutable version after a partial success.
-            existing=$(curl -fsSL --retry 3 "https://registry.npmjs.org/$name" |
-              jq -r --arg v "${TAG#v}" '.versions[$v].dist.integrity // empty')
+            curl -fsSL --retry 3 "https://registry.npmjs.org/$name" -o registry.json
+            existing=$(jq -r --arg v "${TAG#v}" '.versions[$v].dist.integrity // empty' registry.json)
             if [[ -n "$existing" ]]; then
               test "$existing" = "sha512-$(openssl dgst -sha512 -binary "$file" | openssl base64 -A)"
               continue
             fi
-            # Alpha builds go to latest as well, matching the GitHub release,
-            # so installing a package without a version gets this build.
-            npm publish "./$file" --ignore-scripts --access public --provenance --tag latest
+            # A slow Intel build can finish after a newer tag. Compare the
+            # published version for this package, not the latest Windows
+            # release. The ordering covers all allowed CyberHand tag forms.
+            dist_tag=$(jq -er --arg v "${TAG#v}" '
+              def key: split("-") as $s | ($s[0] | split(".") | map(tonumber)) +
+                (if ($s|length) == 1 then [1] else [0] + ($s[1] | split(".") | [.[0], (.[1]|tonumber)]) end);
+              if (."dist-tags".latest // "0.0.0" | key) > ($v | key) then "backfill" else "latest" end
+            ' registry.json)
+            npm publish "./$file" --ignore-scripts --access public --provenance --tag "$dist_tag"
           done
 
   publish:
@@ -489,6 +592,110 @@ jobs:
             --title "CyberHand $TAG" --notes-file notes/notes.md \
             cyberhand{,-harness}-linux-x64{,-v2,-v3,-v4} \
             cyberhand{,-harness}-windows-x64{,-v2,-v3,-v4}.exe \
-            cyberhand{,-harness}-macos-{arm64,x64} \
             cyberhand-cpu-{linux-x64,windows-x64.exe} \
             CyberHand.ico install.sh install.ps1 LICENSE.txt SHA256SUMS
+
+  dispatch-macos:
+    name: Request independent Mac builds
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      # Dispatch after publication so the Mac installer tests can consume
+      # the public entry tarballs. Do not wait for either run to get a host.
+      - name: Queue both architectures at the original tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          for arch in arm64 x64; do
+            # A transient API failure for either request must not suppress
+            # the second one. Retrying an accepted dispatch is safe because
+            # the two workflows are serialized per tag and architecture.
+            for attempt in 1 2 3; do
+              if gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f "macos=$arch"; then
+                continue 2
+              fi
+              if [[ $attempt != 3 ]]; then sleep "$((attempt * 3))"; fi
+            done
+            echo "::warning::Retry with gh workflow run release.yml --repo $GITHUB_REPOSITORY --ref $TAG -f macos=$arch"
+          done
+
+  publish-macos:
+    name: Add verified macOS binaries and checksums
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'
+    needs: [version, checks, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Serialize just the read-modify-write of this release. Each build has
+    # its own manifest so a failed upload never removes a published checksum.
+    concurrency:
+      group: macos-assets-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+      - name: Append assets and enable just this architecture in the download table
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          COMMIT: ${{ needs.version.outputs.commit }}
+          ARCH: ${{ inputs.macos }}
+        run: |
+          set -euo pipefail
+          [[ $ARCH == arm64 || $ARCH == x64 ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/commits/$TAG" --jq .sha)" = "$COMMIT"
+          target="macos-$ARCH"
+          sums="SHA256SUMS-$target"
+          files=(cyberhand{,-harness}-"$target")
+          sha256sum "${files[@]}" | cmp - "$sums"
+          gh api "$repo/releases/tags/$TAG" > release.json
+          id=$(jq -er --arg tag "$TAG" 'select(.tag_name==$tag and (.draft|not) and (.immutable|not)) | .id' release.json)
+          # Publish the manifest last. A retry may find one or both files
+          # already present. Never overwrite a different build at this tag.
+          for file in "${files[@]}" "$sums"; do
+            existing=$(jq -r --arg f "$file" '.assets[] | select(.name==$f) | .digest' release.json)
+            if [[ -n "$existing" ]]; then
+              test "$existing" = "sha256:$(sha256sum < "$file" | cut -d' ' -f1)"
+            else
+              gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"
+            fi
+          done
+          # Leave hand-written notes, the other architecture and the
+          # repository's latest-release selection untouched.
+          gh api "$repo/releases/$id" > release.json
+          marker="<!-- cyberhand-$target -->"
+          if jq -e --arg marker "$marker" '.body | contains($marker)' release.json >/dev/null; then
+            label=Intel
+            if [[ $ARCH == arm64 ]]; then label='Apple Silicon'; fi
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+            row="| $label | [CLI]($url/${files[0]}) | [Harness]($url/${files[1]}) | [SHA-256]($url/$sums) |"
+            jq --arg marker "$marker" --arg row "$row" '
+              {body: (.body | split("\n") | map(if contains($marker) then $row else . end) | join("\n"))}
+            ' release.json | gh api --method PATCH "$repo/releases/$id" --input - --silent
+          fi
+
+  publish-macos-npm:
+    name: Publish this Mac architecture to npm
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'
+    needs: [version, publish-macos]
+    # Serialize updates to this pair of dist-tags across software versions.
+    concurrency:
+      group: npm-darwin-${{ inputs.macos }}
+      cancel-in-progress: false
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps: *npm-publish

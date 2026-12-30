@@ -111,7 +111,7 @@ On macOS and Linux the short commands are relative symlinks. On Windows they are
 
 </details>
 
-**macOS 14 or later** supports Apple Silicon and Intel. Harness requires [Screen Recording permission](docs/install.md#macos-权限) at startup. After granting access, reopen Harness and press **Option+X** to show the input bar. Accessibility, input monitoring and microphone access depend on the features you use.
+**macOS 14 or later**　Apple Silicon and Intel builds appear on the [release page](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest) as each passes its checks. If your build is pending, choose an earlier release with `--version TAG` or `PACKAGE@VERSION` on npm. Harness requires [Screen Recording permission](docs/install.md#macos-权限) at startup. After granting access, reopen Harness and press **Option+X** to show the input bar. Accessibility, input monitoring and microphone access depend on the features you use.
 
 ### Try it in thirty seconds
 

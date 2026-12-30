@@ -18,6 +18,45 @@ const target = process.platform + '-' + process.arch + (linux ? '-gnu' : '')
 // packages use the original platform name on both systems.
 const cliTarget = windows ? target + '-msvc' : target
 
+// npm entries are immutable before either Mac is built. Bind each Mac
+// download to the checksum published independently on the same GitHub
+// tag, never to a digest supplied by the native npm package itself.
+function macChecksums() {
+  const arch = process.arch
+  if (arch !== 'arm64' && arch !== 'x64') throw new Error('Unsupported CyberHand target: ' + target)
+  const asset = 'SHA256SUMS-macos-' + arch
+  const url = `https://github.com/MoYeRanqianzhi/CyberHand/releases/download/v${version}/${asset}`
+  // Keep the verified manifest next to the installed programs. A rebuild
+  // without network access must still check the actual files on disk.
+  const cache = path.join(__dirname, `.${asset}-${version}`)
+  let manifest
+  if (fs.lstatSync(cache, { throwIfNoEntry: false })?.isFile()) {
+    manifest = fs.readFileSync(cache, 'utf8')
+  } else {
+    try {
+      // The system curl is needed only while installing on macOS. Ignore
+      // user curl settings and refuse redirects to non-HTTPS protocols.
+      manifest = execFileSync('curl', ['-q', '--proto', '=https', '--proto-redir', '=https',
+        '-fsSL', '--retry', '2', '--max-time', '30', url], { encoding: 'utf8', maxBuffer: 4096 })
+    } catch (cause) {
+      throw new Error(`Cannot get ${asset} for v${version}. Check the Mac download on GitHub or pin an earlier release.`, { cause })
+    }
+  }
+  const hashes = {}
+  for (const line of manifest.trimEnd().split('\n')) {
+    const match = /^([a-f0-9]{64})  (cyberhand(?:-harness)?)-macos-(arm64|x64)$/.exec(line)
+    if (!match || match[3] !== arch) throw new Error('Invalid ' + asset)
+    const pkg = (match[2] === 'cyberhand' ? 'cyberhand-cli' : match[2]) + '-' + target
+    if (Object.hasOwn(hashes, pkg)) throw new Error('Duplicate entry in ' + asset)
+    hashes[pkg] = match[1]
+  }
+  if (Object.keys(hashes).length !== 2) throw new Error('Incomplete ' + asset)
+  if (!fs.existsSync(cache)) fs.writeFileSync(cache, manifest, { flag: 'wx' })
+  return hashes
+}
+
+const checksums = mac ? macChecksums() : cyberhandSha256
+
 function matches(file, pkg) {
   // Pin bytes independently of registry metadata, including when a project
   // has hoisted a detector that would otherwise resolve to another version.
@@ -30,7 +69,7 @@ function matches(file, pkg) {
   try {
     for (;;) {
       const size = fs.readSync(fd, buffer)
-      if (size === 0) return hash.digest('hex') === cyberhandSha256[pkg]
+      if (size === 0) return hash.digest('hex') === checksums[pkg]
       hash.update(buffer.subarray(0, size))
     }
   } finally {
@@ -70,7 +109,7 @@ for (const program of ['cyberhand', 'cyberhand-harness']) {
   if (!bin[program]) continue
   const base = program === 'cyberhand' ? 'cyberhand-cli-' + cliTarget : program + '-' + target
   const native = base + (tier === 'v1' ? '' : '-' + tier)
-  if (!Object.hasOwn(cyberhandSha256, native)) throw new Error('Unsupported CyberHand target: ' + target)
+  if (!Object.hasOwn(checksums, native)) throw new Error('Unsupported CyberHand target: ' + target)
   const file = program + (windows ? '.exe' : '')
   const installed = path.join(__dirname, windows ? 'bin/' + file : bin[program])
   if (!matches(installed, native)) pending.push({ native, file, installed })

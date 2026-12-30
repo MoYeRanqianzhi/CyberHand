@@ -89,6 +89,9 @@ def downloads(repo, tag, manifest):
                      for level, suffix in (("v1", ""), ("v2", "-v2"), ("v3", "-v3"), ("v4", "-v4"))]
             rows.append("| " + " | ".join([system, component, *links]) + " |")
 
+    # The publisher replaces one marked row only after that architecture's
+    # two binaries and checksum file are uploaded. A pending build must not
+    # advertise broken links, even when the other Mac is already available.
     return f"""## 下载与安装
 
 - **桌面浮窗 Harness**　下载 `cyberhand-harness`，用文字、语音和附件向 Agent 下达任务。
@@ -108,12 +111,12 @@ def downloads(repo, tag, manifest):
 
 ### 手动下载二进制文件
 
-macOS 按处理器选择，无需运行 CPU 检测器。
+macOS 按处理器分别补发，无需运行 CPU 检测器。对应行出现下载链接后即可使用本版安装脚本。手动下载时请核对同一行的校验清单。
 
-| macOS 14+ | CLI | Harness |
-| --- | --- | --- |
-| Apple Silicon | {asset("cyberhand-macos-arm64")} | {asset("cyberhand-harness-macos-arm64")} |
-| Intel | {asset("cyberhand-macos-x64")} | {asset("cyberhand-harness-macos-x64")} |
+| macOS 14+ | CLI | Harness | 校验清单 |
+| --- | --- | --- | --- |
+| Apple Silicon | 待补发 <!-- cyberhand-macos-arm64 --> | — | — |
+| Intel | 待补发 <!-- cyberhand-macos-x64 --> | — | — |
 
 Windows 和 Linux 不确定选哪档时下载 **v1**，文件名没有档位后缀。也可运行 CPU 检测器（{asset("cyberhand-cpu-windows-x64.exe", "Windows")} / {asset("cyberhand-cpu-linux-x64", "Linux")}），按输出选择对应列。检测器只用于选档，运行程序时无需保留。
 
@@ -121,7 +124,7 @@ Windows 和 Linux 不确定选哪档时下载 **v1**，文件名没有档位后�
 | --- | --- | --- | --- | --- | --- |
 {chr(10).join(rows)}
 
-运行前请核对 {asset("SHA256SUMS")}。手动安装时将程序改名为 `cyberhand` 或 `cyberhand-harness`，Windows 保留 `.exe`，macOS 和 Linux 用 `chmod +x` 添加执行权限。{asset("CyberHand.ico")} 供 Windows 快捷方式使用。
+Windows 和 Linux 下载后请核对 {asset("SHA256SUMS")}。手动安装时将程序改名为 `cyberhand` 或 `cyberhand-harness`，Windows 保留 `.exe`，macOS 和 Linux 用 `chmod +x` 添加执行权限。{asset("CyberHand.ico")} 供 Windows 快捷方式使用。
 
 [安装与升级]({repo}/blob/{tag}/README.md#安装与试用)　[CPU 档位说明]({repo}/blob/{tag}/README.md#x86-64-指令集)　{asset("LICENSE.txt", "许可与第三方声明")}"""
 

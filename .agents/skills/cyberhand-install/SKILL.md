@@ -23,12 +23,13 @@ Scripts install the latest release, verify SHA-256, select a matching native bui
 
 Links point to the latest release. For another [published tag](https://github.com/MoYeRanqianzhi/CyberHand/releases), replace `latest/download` with `download/TAG` in the URLs and pass `-Version TAG` or `--version TAG` to the script. On Windows or Linux, pin a lower level with `-Cpu v1` or `--cpu v1` if needed.
 
-For macOS choose the architecture that matches the host. No CPU detector is required.
+Mac builds arrive independently after the main release. Check the [release page](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest) for the requested architecture before installing. If it is pending, keep the existing installation or select an available version explicitly. Never mix tags or architectures. No CPU detector is required.
 
 | macOS 14+ | Apple Silicon | Intel |
 | --- | --- | --- |
 | CLI | [arm64](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-macos-arm64) | [x64](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-macos-x64) |
 | Harness | [arm64](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-macos-arm64) | [x64](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-macos-x64) |
+| Checksums | [SHA256SUMS-macos-arm64](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/SHA256SUMS-macos-arm64) | [SHA256SUMS-macos-x64](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/SHA256SUMS-macos-x64) |
 
 For Windows or Linux select the supported level.
 
@@ -39,7 +40,7 @@ For Windows or Linux select the supported level.
 | Linux CLI | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-linux-x64) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-linux-x64-v2) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-linux-x64-v3) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-linux-x64-v4) |
 | Linux Harness | [v1](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-linux-x64) | [v2](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-linux-x64-v2) | [v3](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-linux-x64-v3) | [v4](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-harness-linux-x64-v4) |
 
-Offline, put [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/SHA256SUMS), the selected binaries and, for CPU tier detection only, the [Windows](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-cpu-windows-x64.exe) or [Linux](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-cpu-linux-x64) CPU detector from one release together. Supply that release's tag and `-From DIR` or `--from DIR`. Windows and Linux use v1 without a detector. For manual installs, verify hashes before running anything, use the reported CPU level where applicable, restore the command names (keep `.exe` on Windows), set execute permission on Linux or macOS and create aliases as for Cargo. [Licenses](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/LICENSE.txt)
+Offline, put the selected binaries and their checksum manifest in one directory. Use the architecture-specific manifest above on Mac, or [SHA256SUMS](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/SHA256SUMS) for Windows, Linux and older releases that list Mac binaries there. For CPU tier detection include the [Windows](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-cpu-windows-x64.exe) or [Linux](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/cyberhand-cpu-linux-x64) detector. Supply that release's tag and `-From DIR` or `--from DIR`. Windows and Linux use v1 without a detector. For manual installs, verify hashes before running anything, use the reported CPU level where applicable, restore the command names (keep `.exe` on Windows), set execute permission on Linux or macOS and create aliases as for Cargo. [Licenses](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/download/LICENSE.txt)
 
 ### Windows shortcut icon
 
@@ -51,7 +52,7 @@ Keep the verified file at a stable path such as `%LOCALAPPDATA%\CyberHand\CyberH
 
 Replace `PACKAGE` with one name from the table. Use `cyberhand` for both programs. Version `0.0.0-alpha.0` contains only documentation.
 
-- npm — `npm i -g --include=optional --allow-scripts=PACKAGE PACKAGE` selects the native build for the running Node.js architecture.
+- npm — `npm i -g --include=optional --allow-scripts=PACKAGE PACKAGE` selects the native build for the running Node.js architecture. On Mac the entry package fetches the matching checksum from GitHub with curl. For an earlier release use `PACKAGE@VERSION` without the leading `v`.
 - For a script-free npm install on Apple Silicon, run `npm i -g --ignore-scripts cyberhand-cli-darwin-arm64 cyberhand-harness-darwin-arm64`. On Intel, use `cyberhand-cli-darwin-x64` and `cyberhand-harness-darwin-x64`. Omit any unwanted component.
 - Cargo — `cargo install --locked --version VERSION PACKAGE`, where `VERSION` is the [latest release](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest) without the leading `v`. Cargo skips pre-releases unless `--version` names one. For static linking set `$env:RUSTFLAGS = '-C target-feature=+crt-static'` on Windows or prefix the Linux command with `CXXSTDLIB_x86_64_unknown_linux_gnu='' RUSTFLAGS='-C link-arg=-l:libstdc++.a'`.
 - On macOS, use Xcode Command Line Tools, CMake and Perl, plus NASM for Intel. Set `export MACOSX_DEPLOYMENT_TARGET=14.0` before installing from Cargo. Use Option+X to open Harness and grant desktop permissions only when needed.

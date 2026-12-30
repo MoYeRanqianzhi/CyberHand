@@ -36,6 +36,8 @@ Invoke-WebRequest https://github.com/MoYeRanqianzhi/CyberHand/releases/latest/do
 
 脚本默认安装最新发布的版本；要安装其他版本，用 `--version` 或 `-Version` 指定已发布的标签。升级已有程序时加 `--force` 或 `-Force`，但遇到其他程序的同名短命令，脚本仍会停止。
 
+**macOS 补发**　Apple Silicon 和 Intel 分别构建。发布页的下载表会在每种架构通过检查后显示链接。如果你的架构仍显示“待补发”，可以保留现有安装，或选择已有该架构下载的版本，用 `sh install.sh both --version TAG` 安装。npm 入口包用 `cyberhand@VERSION` 指定版本，版本号省略开头的 `v`。安装器不会自行换用旧版本或另一种架构。
+
 macOS 和 Linux 的短命令是相对符号链接，Windows 使用小型转发文件，PowerShell、cmd 与 Git Bash 都能调用，无需 Python。把安装目录加入 `PATH` 后，运行 `ch --version` 或 `chh --version` 验证。
 
 ### x86-64 指令集
@@ -55,7 +57,7 @@ Windows 和 Linux 的安装脚本与 npm 入口包会检测处理器指令，以
 
 ### 离线与手动安装
 
-**离线安装**　把同一版本的 `SHA256SUMS` 与所选程序放进一个目录，指定版本并加上 `--from 目录` 或 `-From 目录`。Windows 和 Linux 要自动选档，目录中还需有同版本的 `cyberhand-cpu-linux-x64` 或 `cyberhand-cpu-windows-x64.exe`；没有检测器时默认选 v1。
+**离线安装**　把同一版本的校验清单与所选程序放进一个目录，指定版本并加上 `--from 目录` 或 `-From 目录`。Windows 和 Linux 使用 `SHA256SUMS`，要自动选档还需同版本的 `cyberhand-cpu-linux-x64` 或 `cyberhand-cpu-windows-x64.exe`。Apple Silicon 使用 `SHA256SUMS-macos-arm64`，Intel Mac 使用 `SHA256SUMS-macos-x64`。较早版本的 Mac 程序列在 `SHA256SUMS` 中，仍可从该清单安装。
 
 **手动安装**　Windows 用 `Get-FileHash .\cyberhand*-windows-x64*.exe -Algorithm SHA256` 与清单逐项比对；macOS 用 `shasum -a 256 cyberhand*-macos-*` 逐项比对，Linux 用 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选文件都显示 `OK`，再用 `chmod +x` 赋予执行权限。校验后，把程序改名为 `cyberhand` 或 `cyberhand-harness`（Windows 保留 `.exe`），放进 `PATH` 中的同一目录，然后运行 `cyberhand install-aliases` 建立短命令。
 
@@ -86,7 +88,7 @@ Linux 预编译程序在 Ubuntu 22.04 上构建。旧系统若缺少对应版本
 npm i -g --include=optional --allow-scripts=cyberhand cyberhand
 ```
 
-`--allow-scripts` 允许入口包在安装时通过 npm 获取对应版本的程序并校验 SHA-256。macOS 按运行 Node.js 的架构选择 Apple Silicon 或 Intel 构建。在 Windows 和 Linux 上，`--include=optional` 保留本机的 CPU 检测包，合装包只检测一次，两个程序使用同一档位。检测器没有公开的命令，程序运行时也不需要 Node.js。命令默认安装最新发布的版本，要固定版本，在入口包名后加 `@` 和版本号。
+`--allow-scripts` 允许入口包在安装时通过 npm 获取对应版本的程序并校验 SHA-256。macOS 按运行 Node.js 的架构选择 Apple Silicon 或 Intel 构建。首次安装时，入口包通过系统 curl 从 GitHub 下载该版本、该架构的校验清单，并在包内缓存，方便离线重建。只能访问 npm 时，可直接安装下面的原生包。在 Windows 和 Linux 上，`--include=optional` 保留本机的 CPU 检测包，合装包只检测一次，两个程序使用同一档位。检测器没有公开的命令，程序运行时也不需要 Node.js。命令默认安装最新发布的版本，要固定版本，在入口包名后加 `@` 和版本号。
 
 确认目标机器支持相应档位后，也可以直接安装[对应的程序包](#持续集成与发布)。这种方式不运行安装脚本，也就跳过了 CPU 检测。入口包与程序包提供相同的长短命令，每个组件任选一种即可。
 
@@ -271,13 +273,15 @@ CI 还用项目声明的最低 Rust 版本检查 Linux 编译，并在 Xvfb 中�
 
 ### 发布流程
 
-推送版本标签会自动触发 [Release 工作流](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/release.yml)。工作流对标签指向的提交运行完整 CI，并从七个 crate 的源码包构建项目。Windows、macOS 与 Linux 上的安装测试覆盖 Cargo、npm 和安装脚本，分别验证只装 CLI、只装 Harness 与同时安装两者。检查通过后，工作流先向两个注册表发布，再创建 GitHub Release。
+推送版本标签会触发 [Release 工作流](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/release.yml)。主发布检查 Windows、Linux、最低 Rust 版本和七个 crate 的源码包。安装测试覆盖 Cargo、npm 和安装脚本，分别验证只装 CLI、只装 Harness 与同时安装两者。通过后发布 crates.io、npm 和 GitHub Release。
+
+**Mac 构建**　主发布完成后，工作流用原标签分别启动 Apple Silicon 和 Intel 两次独立运行。两者各自运行对应平台的 CI、原生构建和安装测试，使用主发布已上架的三个 npm 入口包。每种架构通过后，先向原 Release 追加两个程序和独立清单，更新下载表中的对应行，再发布该架构的两个 npm 原生包。排队、超时和失败只影响对应架构。主发布和另一架构均无需等待。
 
 **可信发布**　两个注册表都需要**逐包**配置可信发布，包括各自的 `cyberhand` 合装包。发布者填写 GitHub Actions 仓库 `MoYeRanqianzhi/CyberHand`、工作流文件名 `release.yml` 和环境 `release`，该环境只允许 `v*` 标签。CI 通过 OIDC 换取临时权限，无需保存注册表令牌。新增包在首次自动发布前需要完成注册和绑定：为每个 npm 包勾选允许 `npm publish`，并按 [npm 可信发布说明](https://docs.npmjs.com/trusted-publishers/#trusted-publisher-configuration-expiry)，在配置创建后两天内通过该配置成功发布一次。
 
 **crates.io**　按依赖顺序发布七个源码包：四个库 `cyberhand-config`、`cyberhand-computer-use`、`cyberhand-model-api` 与 `cyberhand-agent-core`，两个独立包 `cyberhand-cli` 与 `cyberhand-harness`，以及依赖它们同一精确版本的合装包 `cyberhand`。
 
-**npm**　一次发布 25 个独立包，版本号相同。先发布两个检测包 `cyberhand-cpu-win32-x64-msvc`、`cyberhand-cpu-linux-x64-gnu` 和 20 个程序包，再发布两个独立入口和合装入口 `cyberhand`。合装入口复用下表两行的程序包。在 Windows 或 Linux 基线包名末尾加上 `-v2`、`-v3` 或 `-v4`，即为其余三个[指令集档位](#x86-64-指令集)。
+**npm**　主发布包含 21 个包。先发布两个检测包 `cyberhand-cpu-win32-x64-msvc`、`cyberhand-cpu-linux-x64-gnu` 和 16 个程序包，再发布两个独立入口和合装入口 `cyberhand`。补齐 Mac 后共 25 个包，版本号相同。合装入口复用下表两行的程序包。在 Windows 或 Linux 基线包名末尾加上 `-v2`、`-v3` 或 `-v4`，即为其余三个[指令集档位](#x86-64-指令集)。
 
 | npm 入口包 | Windows x64 基线 | Linux x64 基线（glibc） | macOS Apple Silicon | macOS Intel |
 | --- | --- | --- | --- | --- |
@@ -286,7 +290,7 @@ CI 还用项目声明的最低 Rust 版本检查 Linux 编译，并在 Xvfb 中�
 
 工作流使用显式编译目标，把构建脚本和过程宏保留在宿主指令集。每个档位都会检查可执行文件架构、动态依赖和 JPEG 编译选项。构建机只运行它支持的档位，日志会注明哪些更高档位只做了静态检查。安装测试验证自动选档、手动指定和拒绝不兼容的档位。
 
-**GitHub Release**　两个注册表都发布成功后，GitHub Release 提供 27 个独立文件。macOS 提供两种架构各一对程序，与 Linux 共用安装脚本。Windows 与 Linux 各有四档 CLI、四档 Harness、一个 CPU 检测器和一份安装脚本，另附 `CyberHand.ico`、`LICENSE.txt` 与 `SHA256SUMS`。各档共用一份可选的 [Windows 快捷方式图标](../.agents/skills/cyberhand-install/SKILL.md#windows-shortcut-icon)，全部下载链接见[安装 Skill](../.agents/skills/cyberhand-install/SKILL.md#downloads)。
+**GitHub Release**　主发布提供 23 个文件。Windows 与 Linux 各有四档 CLI、四档 Harness、一个 CPU 检测器和一份安装脚本，另附 [Windows 快捷方式图标](../.agents/skills/cyberhand-install/SKILL.md#windows-shortcut-icon) `CyberHand.ico`、`LICENSE.txt` 与 `SHA256SUMS`。macOS 与 Linux 共用安装脚本，每种架构追加三个文件，全部补齐后共 29 个文件。主清单始终保持原样，下载链接见[安装 Skill](../.agents/skills/cyberhand-install/SKILL.md#downloads)。
 
 ### 发布新版本
 
@@ -300,6 +304,8 @@ git tag -a v0.1.0 -m "CyberHand v0.1.0"
 git push origin refs/tags/v0.1.0
 ```
 
-标签格式为 `vMAJOR.MINOR.PATCH`，可以加 `-alpha.N`、`-beta.N` 或 `-rc.N`，例如 `v0.2.0-rc.1` 对应版本 `0.2.0-rc.1`。工作流按依赖顺序发布 crate，把 npm 包发布到 `latest`，并把 GitHub Release 设为最新发布。预发布版本同样如此，因此 `releases/latest` 链接、省略版本参数的安装脚本和不带标签的 npm 命令总能取得最近一次发布。部分发布后重试时，只有校验值与本次构建一致的已发布包才会被跳过。
+标签格式为 `vMAJOR.MINOR.PATCH`，可以加 `-alpha.N`、`-beta.N` 或 `-rc.N`，例如 `v0.2.0-rc.1` 对应版本 `0.2.0-rc.1`。预发布版本同样设为 GitHub 和 npm 的 `latest`。如果较旧的 Mac 版本晚于新版完成，补发时保留该原生包的新版 `latest`。
+
+**重试 Mac 补发**　优先在对应运行中选择“重新运行失败的作业”，以复用已验证的构建产物。若派发失败，用 `gh workflow run release.yml --ref TAG -f macos=arm64` 或 `gh workflow run release.yml --ref TAG -f macos=x64` 单独启动。将 `TAG` 换成原发布标签。已有附件或 npm 包的校验值必须一致，补发不会覆盖不同内容、重新发布其他平台或移动标签。
 
 **发布说明**　Release 从当前提交可追溯的上一个已发布版本开始汇总改动，包括直接推送和合并分支里的提交。`feat`、`fix` 与 `perf` 分别归入新增功能、问题修复和性能改进；工作流跳过版本号提交，并用本版校验清单核对下载链接。需要突出用户可见的变化或升级事项时，在 `git tag -a` 的标题之后再加一个 `-m` 写入 Markdown 正文。正文显示在最前面，自动生成的提交明细可以展开查看。

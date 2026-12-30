@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # All three entry packages share a small, host-specific CPU detector. npm can
 # select OS/CPU/libc dependencies, but all four x86-64 levels have cpu=x64.
-# Pin the exact bytes of each possible selection in the entry package.
+# Pin those builds in the entry package. Macs ship independently and use
+# a per-architecture release manifest once their native packages are ready.
 set -euo pipefail
 version=${1#v}
 out=$PWD/target/dist
 work=$(mktemp -d "$PWD/target/npm.XXXXXXXX")
+case "${2:-primary}" in
+    primary) targets=(linux-x64-gnu win32-x64) ;;
+    darwin-arm64|darwin-x64) targets=("$2") ;;
+    *) echo "Unknown package target: $2" >&2; exit 1 ;;
+esac
 
 pack() {
     (cd "$work/$1" && npm pack --ignore-scripts --pack-destination "$out")
@@ -24,7 +30,7 @@ for component in cpu cli harness; do
         template=npm/cli/package.json
         tiers=("")
     fi
-    for target in linux-x64-gnu win32-x64 darwin-x64 darwin-arm64; do
+    for target in "${targets[@]}"; do
         platform=linux-x64
         extension=
         if [[ $target == win32-x64 ]]; then platform=windows-x64; extension=.exe; fi
@@ -73,7 +79,9 @@ for component in cpu cli harness; do
                 if $parts[0] == "linux" then .libc = ["glibc"] else . end |
                 if $component == "cpu" then . else .bin = ($bin | map_values($command)) end
             ' < "$template" > "$stage/package.json"
-            printf '%s %s\n' "$package" "$(sha256sum < "$asset" | cut -d' ' -f1)" >> "$work/$component.sha256"
+            if [[ $target != darwin-* ]]; then
+                printf '%s %s\n' "$package" "$(sha256sum < "$asset" | cut -d' ' -f1)" >> "$work/$component.sha256"
+            fi
             pack "$package"
             # Verify even the levels above the runner's CPU without ever
             # executing those builds on an incompatible host.
@@ -81,6 +89,10 @@ for component in cpu cli harness; do
         done
     done
 done
+
+# These packages already exist by the time either Mac job runs. Never
+# regenerate them with a partial set of detector or application hashes.
+if [[ ${targets[0]} == darwin-* ]]; then exit 0; fi
 
 # npm links only the top-level package's commands on a global install.
 # Compose the combined entry from the same manifests, guides and digests

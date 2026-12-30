@@ -111,7 +111,7 @@ macOS 和 Linux 的短命令是相对符号链接，Windows 使用小型转发�
 
 </details>
 
-**macOS 14 及以上**　支持 Apple Silicon 和 Intel。Harness 启动需要[录屏权限](docs/install.md#macos-权限)。授权后重新打开，按 **Option+X** 唤出输入框。辅助功能、输入监控和麦克风权限按需开启。
+**macOS 14 及以上**　Apple Silicon 和 Intel 构建会分别补发到[同一版本](https://github.com/MoYeRanqianzhi/CyberHand/releases/latest)。对应架构尚未提供下载时，可[指定已有版本](docs/install.md#直接安装)。Harness 启动需要[录屏权限](docs/install.md#macos-权限)。授权后重新打开，按 **Option+X** 唤出输入框。辅助功能、输入监控和麦克风权限按需开启。
 
 ### 三十秒上手
 

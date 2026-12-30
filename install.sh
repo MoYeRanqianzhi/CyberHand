@@ -60,7 +60,7 @@ trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 
 # Resolve the latest release once, then pin every download to that tag.
-# A local directory with SHA256SUMS and the selected programs works offline.
+# A local directory with the matching manifest and programs works offline.
 releases=https://github.com/MoYeRanqianzhi/CyberHand/releases
 download() {
     curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$1" -o "$2"
@@ -82,11 +82,31 @@ fetch() {
     fi
 }
 
+# A release can be complete on one Mac architecture while the other is
+# waiting for a runner. The two manifests are written last, independently,
+# without replacing SHA256SUMS for Windows and Linux. Older tags include
+# Mac binaries in the main manifest, including in offline installations.
+manifest=SHA256SUMS
+case "$platform" in
+    macos-*)
+        if [ -n "$from" ] && [ -f "$from/SHA256SUMS-$platform" ]; then
+            manifest=SHA256SUMS-$platform
+            fetch "$manifest"
+        else
+            fetch "$manifest"
+            if ! awk -v file="cyberhand-$platform" '$2 == file { found=1 } END { exit !found }' "$stage/$manifest"; then
+                manifest=SHA256SUMS-$platform
+                fetch "$manifest" || fail "Cannot get $manifest for $tag. Check that the $platform build is available or select an earlier release with --version."
+            fi
+        fi ;;
+    *) fetch "$manifest" ;;
+esac
+
 # Use the same verification for the temporary CPU detector and the programs.
 # No downloaded code runs before its exact release filename and hash match.
 verified() {
     fetch "$1"
-    expected=$(awk -v name="$1" '$2 == name { print $1 }' "$stage/SHA256SUMS")
+    expected=$(awk -v name="$1" '$2 == name { print $1 }' "$stage/$manifest")
     case "$platform" in
         macos-*) actual=$(shasum -a 256 < "$stage/$1") ;;
         *) actual=$(sha256sum < "$stage/$1") ;;
@@ -94,7 +114,6 @@ verified() {
     [ "$expected" = "${actual%% *}" ] || fail "SHA256 mismatch for $1"
     chmod 755 "$stage/$1"
 }
-fetch SHA256SUMS
 probe=cyberhand-cpu-linux-x64
 # A baseline-only offline copy needs no detector. For higher levels even an
 # explicit selection must be supported by the processor and the OS.

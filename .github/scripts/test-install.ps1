@@ -92,7 +92,8 @@ function Test-CyberHandCommands($Bin, $Components, $NpmRoot, $Tier = $level, [sw
 # must also leave even the valid first command uninstalled.
 $broken = (New-Item -ItemType Directory -Path "$root/broken").FullName
 $rejected = "$root/rejected"
-Copy-Item -LiteralPath "$dist/SHA256SUMS", "$dist/cyberhand-$Platform$extension" -Destination $broken
+$manifest = if ($IsMacOS) { "SHA256SUMS-$Platform" } else { 'SHA256SUMS' }
+Copy-Item -LiteralPath "$dist/$manifest", "$dist/cyberhand-$Platform$extension" -Destination $broken
 $damaged = @("cyberhand-harness-$Platform$extension")
 if (-not $IsMacOS) { $damaged += $probe }
 foreach ($file in $damaged) {

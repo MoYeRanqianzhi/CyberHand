@@ -3,8 +3,9 @@
 const assert = require('node:assert/strict')
 const { execFileSync, spawn } = require('node:child_process')
 const { createHash } = require('node:crypto')
-const { chmodSync, createReadStream, readFileSync } = require('node:fs')
+const { chmodSync, createReadStream, readFileSync, writeFileSync } = require('node:fs')
 const { createServer } = require('node:http')
+const path = require('node:path')
 
 const [tag] = process.argv.slice(2)
 const version = tag.slice(1)
@@ -26,16 +27,18 @@ function nativePackage(name, target) {
   return name + '-' + target + abi
 }
 
-// Every selectable native package must be tied to exactly the corresponding
-// release asset. This also checks packages above the runner's own CPU level.
+// The primary run verifies every tier. Each Mac run tests just its two
+// native archives with the three entries that users can already install.
 const assets = new Map()
 const probes = {}
 for (const [target, platform] of Object.entries(targets)) {
   const ext = target === 'win32-x64' ? '.exe' : ''
   const apple = target.startsWith('darwin-')
+  if (apple && target !== host) continue
   if (!apple) {
     const probe = nativePackage('cyberhand-cpu', target)
     probes[probe] = version
+    if (mac) continue
     assets.set(probe, 'cyberhand-cpu-' + platform + ext)
   }
   for (const name of components) {
@@ -91,15 +94,20 @@ server.listen(0, '127.0.0.1', () => {
     }
     if (entries.includes(name)) {
       assert.deepEqual(manifest.optionalDependencies, probes)
-      const hashes = {}
-      for (const [pkg, asset] of assets) {
-        if (pkg.startsWith(name + '-') || pkg in probes) hashes[pkg] = hash('sha256', asset, 'hex')
+      if (mac) {
+        // Pinning placeholder digests here would make later uploads unusable.
+        assert.ok(!Object.keys(manifest.cyberhandSha256).some(pkg => pkg.includes('-darwin-')))
+      } else {
+        const hashes = {}
+        for (const [pkg, asset] of assets) {
+          if (pkg.startsWith(name + '-') || pkg in probes) hashes[pkg] = hash('sha256', asset, 'hex')
+        }
+        assert.deepEqual(manifest.cyberhandSha256, hashes)
+        // A reused build directory could silently ship one binary under
+        // several CPU labels while all per-file checksums still matched.
+        assert.equal(new Set(Object.values(hashes)).size, Object.keys(hashes).length,
+          'Duplicate CPU builds for ' + name)
       }
-      assert.deepEqual(manifest.cyberhandSha256, hashes)
-      // A reused build directory could silently ship one binary under
-      // several CPU labels while all per-file checksums still matched.
-      assert.equal(new Set(Object.values(hashes)).size, Object.keys(hashes).length,
-        'Duplicate CPU builds for ' + name)
     } else {
       const linux = name.includes('-linux-x64-gnu')
       const apple = name.includes('-darwin-')
@@ -115,8 +123,22 @@ server.listen(0, '127.0.0.1', () => {
       name, versions: { [version]: manifest }, 'dist-tags': { latest: version },
     }))
   }
+  const env = { ...process.env }
+  if (mac) {
+    // The checksum is staged but intentionally not public before these
+    // tests. Serve only the expected tag/architecture to the unmodified
+    // entry installer. No test URL or verification bypass ships to users.
+    const file = 'SHA256SUMS-' + targets[host]
+    const url = `https://github.com/MoYeRanqianzhi/CyberHand/releases/download/${tag}/${file}`
+    writeFileSync(dist + 'curl', `#!/bin/sh
+for last do :; done
+[ "$last" = "${url}" ] || exit 22
+cat "$(dirname "$0")/${file}"
+`, { mode: 0o755 })
+    env.PATH = path.resolve(dist) + path.delimiter + env.PATH
+  }
   const test = spawn('pwsh', ['-NoProfile', '-File', '.github/scripts/test-install.ps1', tag, registry, cpu, targets[host]],
-    { stdio: 'inherit' })
+    { stdio: 'inherit', env })
   test.on('exit', code => {
     server.close()
     process.exitCode = code ?? 1
