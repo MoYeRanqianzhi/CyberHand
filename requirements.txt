@@ -1,4 +1,7 @@
-# Python 3.12. System ffmpeg and ffprobe are used for the film master only.
+# Python 3.12. The studio uses ffmpeg and ffprobe for the audio codec
+# preview, film master and independent inspection. Blender has its own
+# bundled Python. None of these tools are required by the local viewer.
+OpenEXR==3.5.5
 av==19.1.0
 moderngl==5.13.0
 numpy==2.5.5

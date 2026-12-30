@@ -38,7 +38,10 @@
 
 准备工作沿用[静帧依赖](lighting-study.md)，保留产生的光子图和 `desk-print.png`。两版旧工程只读。在 `promo-launch` 根目录运行下列命令。光学片段按帧写入 `.cache/launch/optical/main/`，续拍会跳过已有帧，改机位或材质后改用新的目录。所有中间数据和发布文件留在本地。
 
+需要本地支持 `run` 的产品 CLI 与 Rust 构建环境。网页脚本默认读取 `.cache/cargo/release/cyberhand.exe`。这里将单张绘画取样与早期工程的片源池分开，只调用取图函数。后续的音频波形需要 Windows 的 Huihui 和 Zira 语音。预览和编码使用含 zscale、libx264 与 AAC 的 FFmpeg，验片还需 ffprobe。
+
 ```powershell
+python -c "import sys; sys.path.insert(0, 'film'); import reels; reels.boat()"
 blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- code --samples 128
 blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- glass --samples 128
 blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- eight --samples 128
