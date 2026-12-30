@@ -161,7 +161,7 @@ def rust():
     words=[f"https://{URL}/blob/{EDITOR_REV}/{SOURCE}#L124",
            f"https://{URL}/blob/{EDITOR_REV}/{SOURCE}#L184-L187",
            "SHA-256  "+result["sha256"],"",TEST,"",*result["lines"],""]
-    assert not re.search(r"[A-Za-z]:[\\/]", "\n".join(words))
+    assert not re.search(r"\b[A-Za-z]:[\\/]", "\n".join(words))
     return {"rust/test.txt":"\n".join(words).encode()}
 
 
