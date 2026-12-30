@@ -10,7 +10,7 @@ import numpy as np
 from timeline import (CACHE, ROOT, HERE, REEL, read, master_frame,
                       mix,ease,ramp,window,clamp)
 from camera import picture, shader, linear
-from editdesk import LAND,suite
+from editdesk import LAND,suite,ruler
 from conductor import (CUES,carry,crew,assistants,lens,monitor,timecode,
                        controls,spindle,editpoints)
 
@@ -127,7 +127,7 @@ class Suite:
         for i,ch in enumerate(stamp):
             c.text(499+i*9.6,620,ch,14.8,ACCENT,551,"c","mono",d=6)
         f=round(timecode(t))
-        x=160+15.75*timecode(t)/60
+        x=ruler(timecode(t))
         c.line(x,704,x,1056,RED,1.38,z=.9)
         c.box(x,706,10,12,RED,r=1.2,z=1)
         c.box(x,711,7.4,7.4,RED,rot=.785,z=1)

@@ -23,6 +23,18 @@ from timeline import (CACHE, ROOT, INK, OPTICS, HERE, NATIVE, REEL, RATE,
 from paint import fitted
 
 S = 5
+
+
+def ruler(frame):
+    """One picture at one point on the full-duration 1680-unit ruler."""
+    return 160.+1680.*frame/FRAMES
+
+
+def lengthcode(frames):
+    seconds,f=divmod(frames,60)
+    return f"{seconds//60:02d}:{seconds%60:02d}:{f:02d}"
+
+
 IVORY = "e7eaf1"
 TEXT = "bcc4cf"
 DIM = "8c97a6"
@@ -109,7 +121,10 @@ class Deck:
 
     def image_at(self, idx, x, y, w, h, r=3):
         original=self.photo(idx)
-        pic=fitted(original,*v(w,h))
+        # Keep the full signup figure legible even in narrow filmstrip
+        # cells. Cropping off the first digit changes the claimed total.
+        center=(.12,.5) if idx in (3500,3901) else (.75,.5) if idx==3016 else (.5,.5)
+        pic=fitted(original,*v(w,h),at=center)
         mask=Image.new("L",pic.size,0)
         ImageDraw.Draw(mask).rounded_rectangle((0,0,pic.width-1,pic.height-1),round(r*S),255)
         self.image.paste(pic,v(x,y),mask)
@@ -268,8 +283,10 @@ class Deck:
             self.line([(419, 124 + j), (432, 124 + j)], DIM, 1.55)
         takes = [
             (34, "光标群", "00:01:40"), (877, "双鲤", "00:10:50"), (466,"画室","00:03:00"),
-            (180, "桌面浮窗","00:02:30"), (696, "点睛","00:01:40"), (2266,"演示稿","00:07:05"),
-            (2668,"发布会","00:03:45"), (3360,"比价","00:15:00"), (4905,"源代码","00:12:30"),
+            (180, "桌面浮窗","00:02:30"), (696, "点睛","00:01:40"), (3500,"演示稿",lengthcode(REEL["burst"]-REEL["desk"])),
+            (3840,"发布会",lengthcode(REEL["buy"]-REEL["burst"])),
+            (4560,"比价",lengthcode(REEL["two"]-REEL["buy"])),
+            (6105,"源代码",lengthcode(REEL["made"]-REEL["build"])),
         ]
         for j, (idx, title, duration) in enumerate(takes):
             x, y = 18 + 146 * (j % 3), 149 + 99 * (j // 3)
@@ -285,7 +302,7 @@ class Deck:
             self.rect(15, y - 23, 431, 46, "222a35", 5)
             self.glyph("note", 37, y, c)
             self.text(58, y - 9, name, 13.8, IVORY, weight=530)
-            self.code(58, y + 10, ["48 kHz   01:47", "48 kHz   01:47", "48 kHz   01:47"][i], 12.35, DIM)
+            self.code(58, y + 10, "48 kHz   "+lengthcode(60*round(FRAMES/60))[:5], 12.35, DIM)
             self.waveform(180, y, 226, 33, c, i + 1)
             self.text(427, y - 1, "+", 19, IVORY, "mm")
 
@@ -295,7 +312,7 @@ class Deck:
         self.chevron(560, 70)
         self.code(1433, 71, "3840 × 2160   /   60 fps", 13.4, DIM, "rm")
         self.rect(504, 86, 912, 513, BLACK)
-        self.code(611, 620, "/  00:01:46:40", 14.5, DIM)
+        self.code(611, 620, "/  00:"+lengthcode(FRAMES), 14.5, DIM)
         x, y = 960, 620
         for a in [-1, 1]:
             self.poly([(x + 43 * a, y - 6), (x + 43 * a, y + 6), (x + 52 * a, y)], TEXT)
@@ -386,8 +403,8 @@ class Deck:
         self.glyph("more", 1887, 670)
         self.glyph("film", 33, 712, TEXT, 0.88)
         self.code(54, 712, "60 FPS", 13.5, DIM)
-        for j in range(214):
-            x = 160 + j * 7.875
+        for j in range(FRAMES//30+1):
+            x = ruler(30*j)
             if j % 10 == 0:
                 self.code(x, 703, f"{j//120:02d}:{(j//2)%60:02d}", 12.8, TEXT, "mm")
             self.line([(x, 727), (x, 727 - (13 if j % 10 == 0 else 8 if j % 2 == 0 else 4))], DIM, 0.84)
@@ -415,21 +432,23 @@ class Deck:
         for i, value in enumerate(["0", "-6", "-12", "-18", "-24", "-36", "-48"]):
             self.code(1905, 744 + 45 * i, value, 10.1, DIM, "mm")
 
-# Match every splice to the 60 Hz film clock, using the width of
-        # the actual ruler, including the half-open interval at the end.
-        for x,w,name in [(164,78,"CyberHand"), (271,94,"一笔一画"), (620,116,"发布会"),
-                         (755,89,"项目资料"), (912,102,"批量比价"), (1038,132,"cyberhand run"),
-                         (1169+15,71,"CLI"), (1287,99,"持续模式"), (1490,67,"GitHub"),
-                         (1725,107,"CyberHand")]:
+        # Derive each cut and both docking slots from the same source
+        # clock. The audio strips below use these bounds in sample space.
+        for x,w,name in [(164,78,"CyberHand"), (257,94,"一笔一画"), (566,62,"发布会"),
+                         (661,108,"语音改期"), (851,86,"演示稿"), (1035,85,"批量比价"),
+                         (1127,98,"cyberhand run"),(1238,67,"CLI"), (1363,96,"持续模式"),
+                         (1538,69,"GitHub"), (1725,107,"CyberHand")]:
             self.rect(x,732,w,26,"594277",4)
             self.text(x+7,744,name,11.7,"efdaff")
-        for x,w,name,i,count in [
-            (160,65,"片头",0,1),(397,208,"剪辑台",2,4),
-            (607,274,"发布会",3,5),(883,234,"批量比价",4,5),
-            (1119,149,"模型",5,3),(1270,169,"开发",6,3),
-            (1441,135,"GitHub",7,2)]:
+        for start,end,name,i,count in [
+            ("open","water","片头",0,1),("cut","show","剪辑台",2,4),
+            ("show","buy","发布会",3,9),("buy","two","批量比价",4,5),
+            ("two","build","模型",5,3),("build","made","开发",6,3),
+            ("made","wall","GitHub",7,2)]:
+            x=round(ruler(REEL[start]))+1
+            w=round(ruler(REEL[end]))-x-1
             self.clip(x,823,w,73,"29548a" if i%2==0 else "335c99",name,i,count)
-        for x,w in [(227,168),(1578,262)]:
+        for x,_,w,_ in (LAND["reel"],LAND["tail"]):
             self.rect(x,823,w,73,"131d29",4,"384354",.93)
         for x,w,name,i,count in [(162,171,"柔光",0,4),(889,193,"产品特写",4,5),
                                   (1147,209,"反射",5,5),(1591,242,"光晕",0,6)]:
@@ -458,7 +477,7 @@ class Deck:
             return self.recursion[-1-n]
         file=master_frame(self.lang,n)
         if self.study and not file.exists():
-            file=master_frame(self.lang,180 if n<100 else [1784,2834,4309][min(2,max(0,(n-1700)//1000))])
+            file=master_frame(self.lang,180 if n<100 else [1784,4034,5509][int(n>=REEL["buy"])+int(n>=REEL["build"])])
         with Image.open(file) as im:
             im.thumbnail((930,524),Image.Resampling.LANCZOS)
             return im.convert("RGB")
@@ -479,7 +498,7 @@ class Deck:
             d.text(10,12.6,"T    同时剪辑、配乐、调色",12.4,"fff2ff",weight=590)
         if tag=="fx":d.audio(0,0,w,h,"笔触 · 水面",(3,x,x+w),"463b68","d0b9ff")
         if tag=="tail":d.clip(0,0,w,h,"236386","片尾",8,5)
-        if tag=="sync":d.audio(0,0,w,h,"开场",(3,x,x+w),"463b68","d0b9ff")
+        if tag=="sync":d.audio(0,0,w,h,"改期",(3,x,x+w),"463b68","d0b9ff")
         return d.image
 
 
@@ -488,7 +507,7 @@ WORDS={
     "CyberHand 宣传片   /   一起动手    ·    主序列":"CyberHand   /   All Hands    ·    Main sequence",
     "工作区":"Layout","导出":"Export","项目媒体":"Project","音频":"Audio","转场":"Fades","字幕":"Titles",
     "原始素材":"Footage","光标群":"Cursors","双鲤":"Twin Koi","画室":"Studio","桌面浮窗":"Prompt",
-    "点睛":"Detail","演示稿":"Keynote","发布会":"Launch","比价":"Quotes","源代码":"Source",
+    "点睛":"Detail","演示稿":"Slides","语音改期":"Voice update","改期":"New time","发布会":"Launch","比价":"Quotes","源代码":"Source",
     "一起动手":"All Hands","打击 · 律动":"Percussion","笔触 · 水面":"Water","节目":"Program",
     "适合":"Fit","视频":"Video","变速":"Speed","动画":"Motion","曲线":"Curves",
     "基础调整":"Basic correction","色温":"Temp","对比度":"Contrast","饱和度":"Saturation",
@@ -502,15 +521,22 @@ WORDS={
 }
 SCENES=[
     [4,18,30,40,56,68,82,93], [368,469,532,696,878], [-1,-2,-3,-4],
-    [1784,1944,2090,2266,2668],[2834,2990,3133,3333,3547],
-    [3730,3880,4040,4115,4195],[4309,4438,4596,4798,4905],
-    [5035,5198,5359],[12,33,54,76,98]
+    [1784,1944,2187,2426,2631,3016,3500,3644,3901],[4034,4190,4333,4533,4747],
+    [4930,5080,5240,5315,5395],[5509,5638,5796,5998,6105],
+    [6235,6398,6559],[12,33,54,76,98]
 ]
+
+
+def landing(start,end):
+    x=round(ruler(REEL[start]))+1
+    return (x,823,round(ruler(REEL[end]))-x-1,73)
+
+
 # The staging gap, the dropped clip and the cursor use the same coordinates.
 LAND={
-    "reel":(227,823,168,73),"score":(162,944,956,50),
-    "dissolve":(393,766,344,51),"title":(388,732,218,26),
-    "fx":(271,1006,132,45),"tail":(1578,823,262,73),
+    "reel":landing("water","cut"),"score":(162,944,956,50),
+    "dissolve":(393,766,344,51),"title":(362,732,198,26),
+    "fx":(271,1006,132,45),"tail":landing("wall","end"),
     "sync":(749,1006,151,45)
 }
 
@@ -552,17 +578,25 @@ def develop(lang,study):
     desk.inspector()
     # Photograph a reduced desk with a real program image for the clip
     # thumbnails. This avoids any dependence cycle in the final render.
+    # Seed only the tiny inset within the proxy with the earlier painting.
+    # Its parent must already have all six tracks, otherwise the bottom
+    # half of the recursive clip in the main strip would still be empty.
+    desk.recursion=[desk.photo(877)]*4
+    desk.timeline()
     proxy=desk.image.resize((1920,1080),Image.Resampling.LANCZOS)
     proxy.paste(desk.photo(877).resize((912,513)),(504,86))
     desk.recursion=[proxy.crop(r) for r in [(504,86,1416,599),(60,4,1560,848),
                                              (1320,103,1902,430),(0,0,1920,1080)]]
+    # Discard the seed reads with negative keys. Sources with positive
+    # keys are cheap to re-read here and are counted in the ledger below.
+    desk.photo.cache_clear()
     desk.timeline()
     for r,(u,y,w,h) in LAND.items():
         store(r,desk.ticket(r))
     store("desk",desk.image)
     if not study:
         for i in sorted(set(n for shot in SCENES for n in shot if n>=0)|
-                        {34,877,466,180,696,2266,2668,3360,4905}):
+                        {34,877,466,180,696,3500,3840,4560,6105}):
             ledger["media"][i]=sha256(master_frame(lang,i).read_bytes()).hexdigest()
     (target/"suite.json").write_text(json.dumps(ledger,separators=(",",":")),encoding="utf-8")
     print(lang,target,len(ledger["media"]),"negatives",len(ledger["files"]),"plates",flush=True)

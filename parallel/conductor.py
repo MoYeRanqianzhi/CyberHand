@@ -7,7 +7,7 @@ cursor off the waveform. Frame 0 is the last full-bleed painting.
 """
 from functools import lru_cache
 from math import sin,cos,pi
-from editdesk import LAND
+from editdesk import LAND,ruler
 from paintroom import path
 from timeline import mix,ease,ramp,clamp,arc,window
 
@@ -129,9 +129,9 @@ def carry(t,tag):
         # hid the subtitle operator precisely at the title's landing.
         # Come down the left lane first, then slide across on V2. Change
         # both the hand and the strip without moving either edit point.
-        u-=169*window(t,165,211,222,stop)
+        u-=197*window(t,165,211,222,stop)
         # Clear the lower edge of T1 before extending the leader on V2.
-        v+=12.5*window(t,172,224,230,239)
+        v+=18.*window(t,172,224,230,239)
     k=window(t,start,start+15,stop-18,stop)
     z=34*k
     return u-a+w*.5,v+.126*h,w,h,u,v,z
@@ -145,8 +145,7 @@ def crew(t):
     """
     p,q,temp,contrast,sat=controls(t)
     trim,split,level,fade=editpoints(t)
-    seconds=timecode(t)/60
-    spine=160+15.75*seconds
+    spine=ruler(timecode(t))
     # Positions after the drop are the next jobs, never a random walk.
     tails={
         "reel":[(193,341,951),(225,498,927),(273,271,746),(363,75,379),

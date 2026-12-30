@@ -46,7 +46,7 @@ def audit(lang):
             for i,expected in enumerate(strip):
                 n=round((a*(len(strip)-1-i)+b*i)/(len(strip)-1))
                 jobs[n].append(expected)
-    assert len(jobs)==2922 and sum(map(len,jobs.values()))==64*48+8*60
+    assert len(jobs)==3060 and sum(map(len,jobs.values()))==64*48+8*60
 
     def match(n):
         frame=picture(master_frame(lang,n))
