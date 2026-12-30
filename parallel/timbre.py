@@ -25,7 +25,7 @@ D=BAR/FPS
 LENGTH=SAMPLES
 AUDIO=CACHE/"sound"
 METER=Meter(R)
-assert B*R==20000 and D*R==80000 and LENGTH==5120000
+assert B*R==20000 and D*R==80000 and LENGTH==6_080_000
 SINGLES=HAND/"assets"/"instruments"
 
 

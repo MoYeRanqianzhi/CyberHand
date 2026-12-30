@@ -212,7 +212,7 @@ class Foley(Desk):
             if i in (0,2,3,8):
                 self.light(f,[74,69,81,77,65,72][i%6],.068,p*.58,.78)
         self.glide(62,119,.196,(.52,-.88),.83,near=.22)
-        for i,n in enumerate((100,1700,2750,4225)):
+        for i,n in enumerate(REEL[k] for k in EDITOR):
             self.glide(n-6,n+19,.106,(-.73,.07),1.13,True)
             self.land(n+14,HARM[n//100][0]+12,.128,-.13,.74)
             self.click(n+17,.078,.27,1.53)
@@ -224,18 +224,18 @@ class Foley(Desk):
             self.light(n+133,b,.056,.28,.71,.306,.092)
         self.glide(208,255,.123,(.44,-.64),.682)
         self.glide(1814,1869,.154,(.61,-.45),1.37)
-        self.glide(2716,2772,.146,(-.45,.76),.92)
-        self.glide(4199,4243,.137,(.77,-.48),.79)
+        self.glide(3916,3972,.146,(-.45,.76),.92)
+        self.glide(5399,5443,.137,(.77,-.48),.79)
 
     def accents(self):
         # Isolate the four deep impacts and the three broken sweeps so
         # an added high-frequency cue cannot reseed other performances.
         from soundstage import Materials
         room=Materials(33261)
-        for f,n,d,g in [(0,38,1.13,.188),(900,38,1.96,.224),(2625,36,2.1,.253),
-                        (4950,38,1.609,.192),(6000,38,3.362,.359)]:
+        for f,n,d,g in [(0,38,1.13,.188),(900,38,1.96,.224),(REEL['stage'],36,2.1,.253),
+                        (REEL['made'],38,1.609,.192),(REEL['wall']+600,38,3.362,.359)]:
             self.cue("touch",f,aperture(room,n,d,.96),g,wet=0.)
-        for n,k in [(900,69),(2400,65),(3050,60),(5400,71)]:
+        for n,k in [(900,69),(REEL['burst'],65),(REEL['crawl'],60),(REEL['wall'],71)]:
             # Small discontinuous fragments of a glass contact switch
             # sides, then resolve in a single clean downbeat.
             x=room.glint(k,.32,.52)
@@ -356,90 +356,145 @@ class Foley(Desk):
             else:
                 for j in range(15):
                     self.click(n+2.23*j,.059,.74-j*.037,.69+.29*cos(j*.65))
-        self.glide(1989,2073,.169,(.74,-.57),.67)
-        for i,p in enumerate((-.36,.51)):
-            n=2050+(55 if not i else 91)
-            self.click(n,.203,p,.84)
-            self.light(n,74+i*3,.113,p,.71)
-            self.land(n+2,38,.118,p,.73)
-        self.glide(2134,2227,.159,(.79,-.59),.74)
+        self.glide(1989,2067,.144,(.74,-.57),.67)
+        # A soft, dry button and the lateral contraction are the only
+        # sounds of recording. No synthesized speech or timer ticks.
+        from speaking import BEGIN,SEND
+        from reschedule import UPDATE,RELATIVE,VENUE
+        from growth import X,LEFT,RIGHT
+        from timeline import ease
+        start=REEL["voice"]
+        self.spring(start+BEGIN-3,.53,.191,.76)
+        self.glide(start+BEGIN-1,start+42,.108,(.58,-.37),1.52)
+        self.light(start+42,71,.059,-.35,.71,.361,.066)
+        self.light(start+103,76,.055,.41,.94,.401,.121)
+        self.spring(start+SEND-4,.04,.182,1.)
+        self.cue("touch",start+SEND,bubble(self.rack,57,1.27),.116,-.059,.296)
+        self.glide(start+186,start+241,.158,(.58,-.77),.737,near=.215)
+
+        doc=REEL["sync"]
+        self.land(doc,45,.13,-.17,.781)
+        self.glide(doc+29,doc+119,.153,(-.52,.77),.75,near=.218)
         for j in range(12):
-            self.click(2186+2.64*j,.094-.003*j,-.61+.051*j,.83+.03*j)
-        self.spring(2223,-.41,.176)
-        for i,n in enumerate((60,64,67,74,76,79)):
-            self.light(2225+i*6.72,n,.076,-.66+i*.19,.52,.24,.047)
-        self.spring(2276,-.17,.181)
-        self.glide(2277,2333,.165,(-.44,.78),1.111,True)
-        self.glide(2281,2356,.177,(-.54,.53),.624,near=.207)
-        self.land(2332,38,.183,.33)
-        self.light(2332,74,.095,.33,.86)
+            # Match the four leads and two assistants per document.
+            i,k=j//3,j%3
+            p=(-.63,.68,-.55,.51)[i]+k*.051
+            onset=doc+126+10*i+19*k
+            self.click(onset,.083 if k else .147,p,.61+.22*k+.16*i)
+            if not k:
+                self.key(doc+UPDATE[i],.146,p,1,.87+i*.128)
+                self.light(doc+UPDATE[i]+1,[67,72,76,79][i],.075,p,.47,.207)
+        self.glide(doc+184,doc+249,.153,(-.62,.58),.91,True)
+        for j,key in enumerate(("reminder","demo")):
+            n=doc+RELATIVE[key]
+            self.spring(n-10,.31,.151,.83+.27*j)
+            self.land(n+3,[43,46][j],.119,.17,.52)
+            self.light(n+3,[74,77][j],.076,.26,.77,.254,.12)
+        self.click(doc+VENUE-10,.15,.093,.68)
+        self.glide(doc+364,doc+418,.159,(.64,-.53),.774,near=.219)
+        for j,n in enumerate((69,73,76,81)):
+            self.light(doc+408+j*6,n,.073,.438*(-1)**(j+1),.39,.24,.054)
+        self.glide(doc+446,doc+534,.184,(.477,-.65),.53,near=.21)
+        self.cue("moving",doc+463,self.rack.reverse_air(62/FPS,.794),.124,.273)
+        eight=REEL["eight"]
+        self.land(eight,38,.192,mass=1.29)
+        self.cue("edge",eight,self.rack.bowed(62,2.51,.744),.129,-.28,.468)
+        self.cue("edge",eight+37,self.rack.bowed(69,2.44,.629),.109,.41,.401)
+        self.glide(eight+51,eight+147,.123,(-.76,.658),.65,near=.22)
+        self.light(eight+119,83,.095,.45,1.36,.437,.134)
+        self.glide(eight+205,eight+269,.136,(-.27,.63),.784)
+        for i,p in enumerate((-.36,.51)):
+            n=REEL["guide"]+(55 if not i else 91)
+            self.click(n,.203,p,.84)
+            self.light(n,[76,71][i],.113,p,.71)
+            self.land(n+2,38,.118,p,.73)
+
+        # Play the workbook selection, the twelve actual joins of the
+        # monotone interpolant, and the one mechanical release on the slide.
+        desk=REEL["desk"]
+        self.glide(desk-41,desk+28,.159,(.79,-.59),.74)
+        for j in range(12):
+            self.click(desk+12+2.64*j,.094-.003*j,-.61+.051*j,.83+.03*j)
+        self.spring(desk+70,-.41,.176)
+        grid=np.linspace(81,172,1025)
+        pos=[LEFT+(RIGHT-LEFT)*ease(t,81,172) for t in grid]
+        for i,(sample,n) in enumerate(zip(X,[55,59,62,64,67,69,70,74,77,79,81,84],strict=True)):
+            t=np.interp(sample,pos,grid)
+            self.light(desk+t,n,.097 if i in (0,11) else .059,-.61+i*.113,
+                       .85 if i==11 else .41,.26,.059)
+        self.spring(desk+194,-.17,.181)
+        self.glide(desk+196,desk+262,.165,(-.44,.78),1.111,True)
+        self.glide(desk+194,desk+279,.166,(-.54,.53),.624,near=.207)
+        self.land(desk+262,36,.183,.33)
+        self.light(desk+262,79,.095,.33,.86)
         # A granular spray. Arrival time, pan and intensity are computed
         # for each photographed cursor. Attenuate with distance so the
         # clusters do not become one wall of unmodulated broadband noise.
-        self.cue("moving",2381,self.rack.reverse_air(47/FPS,.89),.175,-.16)
-        self.glide(2389,2508,.189,(-.65,.89),.659,near=.166)
+        burst=REEL["burst"]
+        self.cue("moving",burst-19,self.rack.reverse_air(47/FPS,.89),.175,-.16)
+        self.glide(burst-11,burst+108,.189,(-.65,.89),.659,near=.166)
         for a,b,i,ph,d,x,y,z,role in HANDS:
             p=max(-.94,min(.94,x/4371.))
             g=(.036 if i==0 else .021)*3917/(3917.+d)
-            self.click(2400+a,g,-.37+.08*sin(ph),.63+.081*i)
-            self.click(2400+b,1.53*g,p,.761+.142*i+.31*cos(ph))
+            self.click(burst+a,g,-.37+.08*sin(ph),.63+.081*i)
+            self.click(burst+b,1.53*g,p,.761+.142*i+.31*cos(ph))
             if i==0:
-                key=HARM[int((2400+b)//BAR)][int(ph)%4+1]+12
-                self.light(2400+b,key,g,p,.284,.22,.021)
-        self.glide(2519,2636,.226,(.84,-.19),.591,near=.204)
-        self.spring(2587,.04,.191)
-        self.cue("edge",2576,self.rack.bowed(67,2.36,.78),.103,-.22,.517)
-        self.land(2625,36,.24,0.,1.39)
+                key=HARM[int((burst+b)//BAR)][int(ph)%4+1]+12
+                self.light(burst+b,key,g,p,.284,.22,.021)
+        stage=REEL["stage"]
+        self.glide(stage-106,stage+11,.226,(.84,-.19),.591,near=.204)
+        self.spring(stage-38,.04,.191)
+        self.cue("edge",stage-49,self.rack.bowed(67,2.36,.78),.103,-.22,.517)
+        self.land(stage,36,.24,0.,1.39)
         for i in range(18):
-            n=2625+i*2.19
-            self.click(n,.041,.76*cos(.5*i),.83+.4*sin(i*.38))
-        self.glide(2662,2728,.154,(-.74,.39),1.09,True)
-        self.light(2708,77,.082,.27,1.18)
+            self.click(stage+i*2.19,.041,.76*cos(.5*i),.83+.4*sin(i*.38))
+        self.glide(stage+37,stage+103,.154,(-.74,.39),1.09,True)
+        self.light(stage+83,79,.082,.27,1.18)
 
     def shop(self):
         from shopping import COMMAND,RANK
-        self.glide(2858,2927,.162,(-.37,.71),.791)
-        self.land(2914,44,.139,.24)
+        self.glide(4058,4127,.162,(-.37,.71),.791)
+        self.land(4114,44,.139,.24)
         self.typed([round(len(COMMAND)*curve(n,3,58)) for n in range(59)],
                    REEL["run"],.153,-.16,.44)
-        self.key(2977,.235,.34,2,.672)
-        self.spring(2977,.54,.166)
-        self.light(2977,75,.082,.48,.88)
-        self.glide(3011,3094,.185,(.81,-.72),.628,near=.235)
+        self.key(4177,.235,.34,2,.672)
+        self.spring(4177,.54,.166)
+        self.light(4177,75,.082,.48,.88)
+        self.glide(4211,4294,.185,(.81,-.72),.628,near=.235)
         for i in range(96):
             rank=RANK[i]
             p=.86*((rank%12)/5.5-1.)
-            self.click(3050+47+rank*.446,.036+.01*sin(i*1.72),p,.81+rank*.0079)
+            self.click(4250+47+rank*.446,.036+.01*sin(i*1.72),p,.81+rank*.0079)
         # A ratchet leaves only three results. Each set of twelve blades
         # slides past in shorter strokes. The per-phone latches below use
         # the exact same 9-frame offsets as the browser state changes.
         for j,(t,n) in enumerate(zip([37,76,112,151],[60,67,70,74])):
-            at=3050+t
+            at=4250+t
             p=-.64+.414*j
             self.glide(at-23,at+13,.124,(-p,p),.94+.21*j,True)
             self.land(at,HARM[at//BAR][0]+12,.11,p,.73)
             self.light(at,n+12,.11,p,.67,.237,.111)
-        self.glide(3187,3282,.157,(.72,-.49),.738)
+        self.glide(4387,4482,.157,(.72,-.49),.738)
         for j in range(3):
             p=.653*(j-1)
-            self.land(3269+7*j,46+3*j,.114,p,.748)
-            n=3374+9*j
+            self.land(4469+7*j,46+3*j,.114,p,.748)
+            n=4574+9*j
             self.spring(n,p,.186,.93)
             self.light(n,(74,77,81)[j],.089,p,.559)
-        self.glide(3402,3488,.167,(-.78,.67),.869)
-        self.land(3487,44,.151,-.27)
-        for j in range(3):self.click(3494+11*j,.124,-.26+.23*j,.688+.196*j)
-        self.spring(3551,.318,.188,1.)
+        self.glide(4602,4688,.167,(-.78,.67),.869)
+        self.land(4687,44,.151,-.27)
+        for j in range(3):self.click(4694+11*j,.124,-.26+.23*j,.688+.196*j)
+        self.spring(4751,.318,.188,1.)
         for j,n in enumerate((65,70,74)):
-            self.light(3551+5.5*j,n,.118,-.03+.14*j,.993,.392,.159)
-        self.glide(3607,3683,.163,(.42,-.68),.79)
-        self.land(3669,48,.144,-.44)
-        self.land(3686,55,.156,.49)
+            self.light(4751+5.5*j,n,.118,-.03+.14*j,.993,.392,.159)
+        self.glide(4807,4883,.163,(.42,-.68),.79)
+        self.land(4869,48,.144,-.44)
+        self.land(4886,55,.156,.49)
 
     def models(self):
         from developer import on_film
         f=lambda n:on_film("models",n)
-        self.glide(3761,3836,.166,(-.591,.84),.925)
+        self.glide(4961,5036,.166,(-.591,.84),.925)
         # Three arcing racks of glass with alternating contact pitches.
         for j,(a,n,count) in enumerate([(21,62,16),(151,67,17),(293,65,20)]):
             self.cue("edge",f(a),self.rack.bowed(n,2.04,.69),.092,.44,.464)
@@ -455,12 +510,12 @@ class Foley(Desk):
         from build import WRITING,write_count,LINES,proof
         from developer import on_film,local,SOURCES
         f=lambda n:on_film("rust",n)
-        self.cue("edge",4354,self.rack.bowed(62,2.58),.105,-.28,.43,.122)
-        self.cue("edge",4368,self.rack.bowed(69,2.05),.089,.61,.421)
-        self.glide(4351,4484,.174,(.615,-.793),.477,near=.149)
-        self.light(4455,76,.128,-.07,1.31,.477,.142)
-        self.spring(4500,.08,.151)
-        self.glide(4493,4564,.134,(.47,-.51),1.46,True)
+        self.cue("edge",5554,self.rack.bowed(62,2.58),.105,-.28,.43,.122)
+        self.cue("edge",5568,self.rack.bowed(69,2.05),.089,.61,.421)
+        self.glide(5551,5684,.174,(.615,-.793),.477,near=.149)
+        self.light(5655,76,.128,-.07,1.31,.477,.142)
+        self.spring(5700,.08,.151)
+        self.glide(5693,5764,.134,(.47,-.51),1.46,True)
         self.click(f(78),.186,-.224)
         self.key(f(119),.146,.31,2)
         # Character counts are sampled through the very same retime as
@@ -487,13 +542,13 @@ class Foley(Desk):
         self.click(f(578),.166,-.24)
         self.light(f(582),76,.14,.32,.951,.42,.185)
         self.light(f(588),81,.097,.21,.941,.42,.185)
-        self.cue("edge",4937,self.rack.bowed(69,2.17,.55),.11,.39,.451)
-        self.cue("edge",4960,self.rack.bowed(62,2.66,.655),.097,-.57,.41)
-        self.glide(4912,5034,.177,(-.62,.83),.685,near=.196)
-        self.glide(5084,5149,.174,(.64,-.48),1.04)
-        self.land(5137,36,.149,mass=.87)
-        self.glide(5208,5290,.121,(-.48,.28),.77,True)
-        self.glide(5292,5371,.099,(.11,-.56),.91)
+        self.cue("edge",6137,self.rack.bowed(69,2.17,.55),.11,.39,.451)
+        self.cue("edge",6160,self.rack.bowed(62,2.66,.655),.097,-.57,.41)
+        self.glide(6112,6234,.177,(-.62,.83),.685,near=.196)
+        self.glide(6284,6349,.174,(.64,-.48),1.04)
+        self.land(6337,36,.149,mass=.87)
+        self.glide(6408,6490,.121,(-.48,.28),.77,True)
+        self.glide(6492,6571,.099,(.11,-.56),.91)
         # There is intentionally no contact on either GitHub button.
 
     def wall(self):
@@ -520,18 +575,18 @@ class Foley(Desk):
                      .139+.033*i,(-1)**i*.47,.134)
         self.cue("edge",start+269,self.rack.bowed(62,4.64),.072,-.46,.48)
         self.cue("edge",start+394,self.rack.bowed(69,2.86),.079,.41,.48)
-        self.land(6000,38,.317,mass=1.72)
-        self.cue("touch",5997.37,self.rack.split(.639),.214,.139,.312)
-        self.cue("touch",6001,bubble(self.rack,57,2.67),.153,-.29,.42)
-        self.cue("edge",6003,self.rack.bowed(74,2.31,.58),.124,.47,.52,.19)
-        self.glide(6044,6158,.211,(-.79,.74),.77,near=.228)
+        self.land(7200,38,.317,mass=1.72)
+        self.cue("touch",7197.37,self.rack.split(.639),.214,.139,.312)
+        self.cue("touch",7201,bubble(self.rack,57,2.67),.153,-.29,.42)
+        self.cue("edge",7203,self.rack.bowed(74,2.31,.58),.124,.47,.52,.19)
+        self.glide(7244,7358,.211,(-.79,.74),.77,near=.228)
         for j,n in enumerate((74,81,78,69,76)):
-            self.light(6052+17*j,n,.112-j*.015,-.41+.221*j,1.18,.556,.148)
-        self.cue("edge",6082,self.rack.bowed(66,2.36,.45),.094,-.574,.628)
-        self.glide(6161,6278,.127,(.39,-.27),.57,near=.33)
-        self.land(6274,43,.117,0.,.796)
-        self.light(6276,76,.074,-.15,1.91,.432,.051)
-        self.light(6300,74,.066,.21,1.532,.49,.054)
+            self.light(7252+17*j,n,.112-j*.015,-.41+.221*j,1.18,.556,.148)
+        self.cue("edge",7282,self.rack.bowed(66,2.36,.45),.094,-.574,.628)
+        self.glide(7361,7478,.127,(.39,-.27),.57,near=.33)
+        self.land(7474,43,.117,0.,.796)
+        self.light(7476,76,.074,-.15,1.91,.432,.051)
+        self.light(7500,74,.066,.21,1.532,.49,.054)
 
     def finish(self,name):
         track=bus()
@@ -571,28 +626,29 @@ def mix(lang):
     space=np.clip(.46*(envelope-.028),0.,.163)
     music*=(1.-space)[:,None]
     beat*=(1.-space*.59)[:,None]
-    fx*=(1.-.988*window(n,5958,5976,5997,6000))[:,None]
+    fx*=(1.-.988*window(n,7158,7176,7197,7200))[:,None]
     raw=music+beat+fx+keys
     # Keep the near-field spaces distinctly quieter than the floor.
-    # The four input passes, waveform, price result and two samples of
+    # The input passes, waveform, price result and two samples of
     # the tip each get a small fader ride. Breathing room here preserves
     # the impact of a cut without pushing a limiter on every kick.
     for a,b,c,d,db in [(74,104,213,251,2.7),(290,345,553,601,1.51),
-                      (1651,1703,1807,1889,2.9),(1890,1938,2114,2175,1.87),
-                      (2731,2768,2950,2996,2.36),(3466,3537,3784,3904,1.74),
-                      (4092,4171,4350,4386,2.31),(4462,4531,4782,4834,1.99),
-                      (5189,5249,5352,5402,2.72)]:
+                      (1651,1703,1807,1889,2.9),(1890,1938,2114,2258,1.87),
+                      (2507,2538,2642,2688,1.31),(3022,3092,3206,3275,1.32),
+                      (3931,3968,4150,4196,2.36),(4666,4737,4984,5104,1.74),
+                      (5292,5371,5550,5586,2.31),(5662,5731,5982,6034,1.99),
+                      (6389,6449,6552,6602,2.72)]:
         i,j=a*800,d*800
         raw[i:j]*=(1.-(1.-10**(-db/20))*window(n[i:j],a,b,c,d))[:,None]
-    raw*=(1.-.91*window(n,5967,5979,5999,6000))[:,None]
+    raw*=(1.-.91*window(n,7167,7179,7199,7200))[:,None]
     # Leave a solid mono-compatible foundation and move the sides out
     # slightly during the two largest moves. Guard the cut at both ends.
     side=band((raw[:,0]-raw[:,1])*.5,161,15800)
-    width=.094+.11*window(n,2354,2474,2600,2653)+.174*window(n,5456,5734,6003,6173)
+    width=.094+.11*window(n,3504,3624,3750,3803)+.174*window(n,6656,6934,7203,7373)
     raw[:,0]+=width*side
     raw[:,1]-=width*side
     raw=band(raw,21,20300)
-    raw*=window(n,0,.136,6359,6399.93)[:,None]
+    raw*=window(n,0,.136,7559,7599.93)[:,None]
     # Preview through the AAC encoder without ever using a lossy
     # generation as the parent of a second encode.
     record("master-"+lang,seat_transients(trim(raw,target=-14.05),linked_peak))
