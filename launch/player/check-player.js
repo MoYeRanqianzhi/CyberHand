@@ -5,7 +5,9 @@ const trials = []
 await browser.open({url:"about:blank"})
 try {
     for (const [width,height] of [[1440,1050],[820,1140],[390,844],[320,665]]) {
-        const ctx = await browser.newContext({viewport:{width,height},deviceScaleFactor:1})
+        const ctx = await browser.newContext({
+            viewport:{width,height},deviceScaleFactor:width===390?3:1
+        })
         const tab = await ctx.newPage()
         await tab.goto(args.origin+"/index.html"+(width===390?"#en":""))
         const poster = await tab.evaluate(async () => {
@@ -62,9 +64,11 @@ try {
                 check($("srt").href.endsWith("/CyberHand-"+lang+".srt"),"caption download")
                 check($("poster").href.endsWith("/CyberHand-"+lang+"-cover.png"),"poster download")
                 check($("detail").href.endsWith("/CyberHand-"+lang+"-details.png"),"UHD detail")
-                const active=[...movie.textTracks].filter(t=>t.mode==="showing")
+                const active=[...movie.textTracks].filter(t=>t.mode!=="disabled")
                 check(active.length===(subtitles?1:0),"captions")
                 if(subtitles) {
+                    check(active[0].mode===(innerWidth<=630?"hidden":"showing"),"caption placement")
+                    check($("reading").hidden===(innerWidth>630),"caption strip")
                     check(active[0].language===lang,"caption language")
                     check(active[0].cues.length===options.cues,"cue count")
                 }
@@ -86,8 +90,9 @@ try {
             await record(second,3840,true)
             await until(painted,"language")
             check(movie.paused&&Math.abs(movie.currentTime-1.45)<.04,"language position")
-            const track=[...movie.textTracks].find(t=>t.mode==="showing")
+            const track=[...movie.textTracks].find(t=>t.mode!=="disabled")
             check(track.activeCues?.length===1,"subtitle on picture")
+            if(innerWidth<=630) check($("reading").textContent===track.activeCues[0].text,"phone cue")
             movie.playbackRate=1.25
             movie.volume=.44
             await movie.play()
@@ -125,6 +130,39 @@ try {
         },{duration:args.duration,times:args.times,cues:args.cues})
         trials.push({width,height,states})
         if(width>=390)await tab.screenshot({path:"picture-"+width+".png"})
+        // Inspect the first two-line cue as actually typeset over the
+        // image. The editor can spot native-control or safe-area issues
+        // that a count of active cues alone would miss.
+        if(width===1440||width===390) {
+            await tab.evaluate(async ()=>{
+                const movie=document.getElementById("movie")
+                movie.currentTime=1.55
+                document.getElementById("subtitles").click()
+                const until=performance.now()+10000
+                while(movie.seeking||movie.readyState<2) {
+                    if(performance.now()>until)throw Error("caption seek")
+                    await new Promise(r=>setTimeout(r,35))
+                }
+                await new Promise(r=>setTimeout(r,550))
+            })
+            await tab.screenshot({path:"captions-"+width+".png"})
+            // Compare the same presentation time after the browser
+            // has resampled both distributions to the inline viewport.
+            await tab.evaluate(async ()=>{
+                document.getElementById("hd").click()
+                const movie=document.getElementById("movie")
+                const until=performance.now()+10000
+                while(movie.seeking||movie.readyState<2||movie.videoWidth!==1920) {
+                    if(performance.now()>until)throw Error("HD comparison")
+                    await new Promise(r=>setTimeout(r,35))
+                }
+                if(Math.abs(movie.currentTime-1.55)>.01)throw Error("HD frame drift")
+                // The native media controls finish their buffering
+                // animation a little after the decoded image is ready.
+                await new Promise(r=>setTimeout(r,1850))
+            })
+            await tab.screenshot({path:"captions-hd-"+width+".png"})
+        }
         await ctx.close()
     }
     return trials

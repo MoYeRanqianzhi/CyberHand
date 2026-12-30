@@ -69,7 +69,11 @@ def tracks(dest):
 
 def viewer(dest):
     template=(SOURCE/"watch.html").read_text(encoding="utf-8")
-    data=json.dumps(STORY,ensure_ascii=False,separators=(",",":"))
+    # The same semantic line breaks apply on the web and in standalone
+    # files. A narrow display can still wrap a long line a second time.
+    movie={**STORY,"descriptions":[[a,b,wrap(z,"zh"),wrap(e,"en")]
+                                  for a,b,z,e in STORY["descriptions"]]}
+    data=json.dumps(movie,ensure_ascii=False,separators=(",",":"))
     assert "</script" not in data and template.count("/*STORY*/null")==1
     (dest/"index.html").write_text(template.replace("/*STORY*/null",data),encoding="utf-8")
     print(len(STORY["chapters"]),"chapters",dest/"index.html",flush=True)

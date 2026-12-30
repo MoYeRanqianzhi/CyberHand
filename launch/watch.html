@@ -42,6 +42,10 @@ video{display:block;width:100%;height:100%;border:0}
 #firstPlay:hover span{box-shadow:0 1px 0 #ffffff98 inset,0 6px 18px #194f965c}
 #firstPlay:focus-visible{outline-offset:-5px}
 video::cue{background:#09172fd9;color:#fff;line-height:1.38;font-size:80%}
+#reading{margin:10px auto 0;min-height:3.16em;padding:.12em .36em;display:flex;align-items:center;
+ justify-content:center;text-align:center;color:#132c51;font-size:16px;font-weight:525;line-height:1.46;white-space:pre-line;text-wrap:balance}
+#reading[hidden]{display:none}
+@media(max-width:375px){#reading{font-size:15px;min-height:4.56em}}
 #problem{position:absolute;bottom:15%;left:50%;transform:translateX(-50%);width:max-content;max-width:80%;border-radius:14px;background:#fff;padding:12px 21px;box-shadow:0 2px 19px #3d517b24}
 .tools{justify-content:space-between;gap:17px;flex-wrap:wrap;margin:23px 0 26px}
 h1{margin:0;font-size:clamp(20px,2.25vw,30px);letter-spacing:-.04em;line-height:1.35;font-weight:680}
@@ -91,6 +95,7 @@ footer a:hover{text-decoration:underline}
   <button id="firstPlay"><img alt=""><span></span></button>
   <div id="problem" role="alert" hidden></div>
 </div>
+<div id="reading" hidden></div>
 <div class="tools">
   <div>
     <h1 id="headline"></h1>
@@ -163,17 +168,34 @@ function chapters(){
   chapter=-1;
   current();
 }
+// At a phone's inline width the native two-line overlay can cover the
+// whole input box. Use the same timed cues just below the image. Restore
+// native captions for fullscreen playback or a wider viewing surface.
+const compact=matchMedia("(max-width:630px)");
+function below(){
+  return compact.matches&&!document.fullscreenElement&&!document.webkitFullscreenElement&&!movie.webkitDisplayingFullscreen;
+}
+function readCue(){
+  const target=$("reading");
+  const current=captions.find(t=>t.mode==="hidden");
+  target.hidden=!showing||!current||!below()||captions.some(t=>t.mode==="showing");
+  const text=target.hidden?"":(current.activeCues?.[0]?.text||"");
+  if(target.textContent!==text)target.textContent=text;
+}
 function tracks(){
   if(!window.VTTCue){$("subtitles").hidden=true;return;}
   if(!captions.length){
     for(const [lang,title,index] of [["zh","中文",2],["en","English",3]]){
       const track=movie.addTextTrack("captions",title,lang);
       for (const row of story.descriptions) track.addCue(new VTTCue(row[0]/60,row[1]/60,row[index]));
+      track.addEventListener("cuechange",readCue);
       captions.push(track);
     }
   }
-  captions.forEach((track,i)=>{track.mode=showing&&i===Number(en)?"showing":"disabled"});
+  const mode=below()?"hidden":"showing";
+  captions.forEach((track,i)=>{track.mode=showing&&i===Number(en)?mode:"disabled"});
   press("subtitles",showing);
+  readCue();
 }
 function report(e){
   if(e?.name==="AbortError" || e?.name==="NotAllowedError")return;
@@ -239,15 +261,24 @@ movie.addEventListener("playing",()=>{
   if(start.hidden)return;
   const focus=document.activeElement===start;
   start.hidden=true;
+  // Once the viewer has chosen to start, allow the decoder to refill
+  // its buffer after a language or resolution change, even on pause.
+  movie.preload="auto";
   movie.controls=true;
   if(focus)movie.focus({preventScroll:true});
 });
 movie.onerror=report;
 movie.addEventListener("timeupdate",current);
 movie.addEventListener("seeked",current);
+compact.addEventListener("change",tracks);
+document.addEventListener("fullscreenchange",tracks);
+movie.addEventListener("webkitbeginfullscreen",tracks);
+movie.addEventListener("webkitendfullscreen",tracks);
+movie.addEventListener("seeked",readCue);
 movie.textTracks.addEventListener("change",()=>{
-  showing=captions.some(track=>track.mode==="showing");
+  showing=captions.some(track=>track.mode!=="disabled");
   press("subtitles",showing);
+  readCue();
 });
 show();
 </script>
