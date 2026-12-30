@@ -127,18 +127,53 @@ def shoot(cli, folder, server, lang, before):
     return receipt
 
 
+def closeups(cli,take,server,lang,edit):
+    """Prove that the high-density insert is still the very same layout."""
+    folder=take/lang/edit
+    server.lang=lang
+    server.mobile=json.loads((folder/"mobile-copy.json").read_text(encoding="utf-8"))["signup"]["time"]
+    bounds=json.loads((folder/"bounds.json").read_text(encoding="utf-8"))
+    out=Path(mkdtemp(prefix="details-",dir=folder))
+    opts=json.dumps({"origin":f"http://127.0.0.1:{server.server_port}"})
+    proc=subprocess.run([cli,"run","--file","closeups.js","--args",opts,"--browser-session",
+                         out.name,"--browser-root",str(out)],cwd=SITE,capture_output=True,
+                        encoding="utf-8",timeout=240,env=dict(os.environ,CYBERHAND_HOME=str(take/"home")))
+    if proc.returncode:
+        raise RuntimeError(proc.stderr+" "+proc.stdout)
+    receipt=json.loads(proc.stdout)
+    write(out/"negative.json",receipt)
+    assert receipt["status"]=="ok" and len(receipt["result"])==2
+    for shot in receipt["result"]:
+        ratio=shot["time"]["ratio"]
+        mobile=shot["width"]==390
+        assert ratio==(8 if mobile else 5)
+        assert shot["time"]["text"]==(server.mobile if mobile else WORDS[lang]["correct"])
+        [expected]=bounds["signup-"+str(shot["width"])]
+        assert max(abs(a-b) for a,b in zip(expected,shot["time"]["bounds"]))<1.2
+        with Image.open(out/(shot["name"]+".png")) as frame:
+            assert frame.size==(shot["clip"]["width"]*ratio,shot["clip"]["height"]*ratio)
+            frame.verify()
+            print(lang,edit,shot["name"],frame.size,shot["time"],flush=True)
+    (folder/"details.txt").write_text(out.name,encoding="utf-8")
+
+
 def main():
     parser=ArgumentParser()
     parser.add_argument("--cli",type=Path,default=ROOT/".cache"/"cargo"/"release"/"cyberhand.exe")
     parser.add_argument("--negative",type=Path,default=CACHE/"optical"/"main"/"eight"/"0337.png")
+    parser.add_argument("--details-only",action="store_true")
     args=parser.parse_args()
     cli=str(args.cli.resolve())
-    take=Path(mkdtemp(prefix="site-",dir=CACHE))
+    take=(CACHE/(CACHE/"site.txt").read_text(encoding="utf-8") if args.details_only
+          else Path(mkdtemp(prefix="site-",dir=CACHE)))
     version=subprocess.check_output([cli,"--version"],encoding="utf-8").strip()
     detail=args.negative.with_name("0062.png")
     digest=lambda: {file.name:sha256(file.read_bytes()).hexdigest() for file in
                     [JS,SITE/"event.html",args.negative,detail]}
     proof=dict(version=version,sources=digest())
+    if args.details_only:
+        proof=json.loads((take/"proof.json").read_text(encoding="utf-8"))
+        assert proof["sources"]==digest() and proof["version"]==version
     print(version,take,flush=True)
     with ThreadingHTTPServer(("127.0.0.1",0),Local) as server:
         server.art={}
@@ -154,7 +189,9 @@ def main():
         try:
             for lang in ["zh","en"]:
                 for edit in ["before","after"]:
-                    proof[lang+"-"+edit]=shoot(cli,take/lang/edit,server,lang,edit=="before")
+                    if not args.details_only:
+                        proof[lang+"-"+edit]=shoot(cli,take/lang/edit,server,lang,edit=="before")
+                    closeups(cli,take,server,lang,edit)
         finally:
             server.shutdown()
             thread.join()
