@@ -1,0 +1,20 @@
+{
+  "zh": {
+    "prompt": "发布会改到晚上八点，更新资料，剪好开场片。",
+    "change": "只改手机底栏，再查一次。",
+    "attachments": [
+      "舞台.png",
+      "会议.wav",
+      "开场.mp4"
+    ]
+  },
+  "en": {
+    "prompt": "The launch moved to 8 PM. Update the deck and film.",
+    "change": "Fix the mobile footer and check again.",
+    "attachments": [
+      "Stage.png",
+      "Brief.wav",
+      "Intro.mp4"
+    ]
+  }
+}
