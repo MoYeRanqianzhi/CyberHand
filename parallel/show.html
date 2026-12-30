@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="{{lang}}">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CyberHand · {{launch}}</title>
+<style>
+  *{box-sizing:border-box}
+  :root{font-family:Inter,system-ui,"Microsoft Yahei",sans-serif;color:#0b1c41;background:#f0f6ff}
+  body{margin:0;display:grid;place-content:center;min-height:100vh;min-height:100dvh;
+       background:radial-gradient(ellipse at 80% 15%,#fbfaff 0%,#eff6ff 52%,#d9eaff 100%)}
+  main{width:min(96vw,calc(161dvh - 94px),1900px);margin:2vh 0}
+  section,button{border:0;position:relative;border-radius:20px;background:#fff;
+    box-shadow:0 12px 42px #1f56bc14,0 2px 7px #25408512;overflow:hidden}
+  section{width:100%;aspect-ratio:16/9}
+  button{font:inherit;color:inherit;cursor:pointer;padding:.68em 1.1em;letter-spacing:-.02em;
+    border-radius:24px;font-weight:600;background:#ffffffed}
+  section button,section video,section img{width:100%;height:100%;padding:0;
+    border-radius:0;object-fit:contain;display:block}
+  section button:focus-visible{outline:4px solid #1154ec;outline-offset:-6px}
+  section:fullscreen{display:grid;place-content:center;border-radius:0;background:#060f22}
+  section:fullscreen button,section:fullscreen video{width:100vw;height:100vh}
+  button:hover:enabled{background:#dae9ff}
+  button:disabled{cursor:initial;opacity:.48}
+  [hidden]{display:none!important}
+  nav{margin-top:20px;display:flex;align-items:center;gap:10px;font-size:clamp(13px,1.1vw,19px)}
+  output{flex:auto;letter-spacing:.03em;font-variant-numeric:tabular-nums}
+  @media(max-width:550px){
+    nav{gap:6px}nav button{padding:.7em .81em}
+    section{border-radius:10px}
+  }
+</style>
+<main>
+  <section id="display" aria-label="{{launch}}">
+    <button id="advance" type="button"><img src="01.png" alt="{{launch}}"></button>
+    <video id="opener" hidden muted playsinline controls preload="metadata" src="opener.mp4" aria-label="{{opener}}"></video>
+  </section>
+  <nav>
+    <output aria-live="polite">01 / 04</output>
+    <button type="button" id="back">{{back}}</button>
+    <button type="button" id="next">{{next}}</button>
+    <button type="button" id="full">{{full}}</button>
+  </nav>
+</main>
+<script>
+  const $ = (id)=>document.getElementById(id)
+  const movie=$("opener"), frame=$("advance"), photo=frame.querySelector("img")
+  const names=["{{launch}}","{{opener}}","{{signups}}","{{questions}}"]
+  let page=0
+  // Never trigger a movie just by opening a folder. A click on slide two
+  // starts its real 4K clip. The end cue then lands on the chart on page 3.
+  function show(n){
+    page=Math.max(0,Math.min(3,n))
+    movie.pause()
+    movie.hidden=true
+    frame.hidden=false
+    photo.src="0"+(page+1)+".png"
+    photo.alt=names[page]
+    frame.setAttribute("aria-label",names[page]+" · "+(page===1?"{{play}}":page===3?"{{reset}}":"{{next}}"))
+    document.querySelector("output").textContent="0"+(page+1)+" / 04"
+    $("back").disabled=page===0&&!document.fullscreenElement
+    $("next").textContent=page===1?"{{play}}":page===3?"{{reset}}":"{{next}}"
+  }
+  async function go(){
+    if(page!==1||!movie.hidden){show((page+1)%4);return}
+    movie.currentTime=0
+    movie.hidden=false
+    frame.hidden=true
+    $("next").textContent="{{next}}"
+    try{await movie.play()}catch(e){/* Leave real media controls available. */}
+  }
+  frame.onclick=$("next").onclick=go
+  $("back").onclick=()=>show(page-1)
+  movie.onended=()=>show(2)
+  const surface=$("display")
+  $("full").hidden=!document.fullscreenEnabled
+  $("full").onclick=()=>surface.requestFullscreen()
+  document.onkeydown=(e)=>{
+    if(e.altKey||e.metaKey||e.ctrlKey||e.target===movie) return
+    if(e.key==="ArrowRight") {e.preventDefault();go()}
+    if(e.key==="ArrowLeft") {e.preventDefault();show(page-1)}
+  }
+  show(0)
+</script>
+</html>
