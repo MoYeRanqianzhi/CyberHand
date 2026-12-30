@@ -42,7 +42,7 @@ def check(root,mapping):
     for name,h in mapping.items():
         if digest(root/name)!=h:raise ValueError("Checksum mismatch "+name)
     info=read(root/"Proof/inspection.json")
-    assert info["player"]["chapters"]==12
+    assert info["player"]["chapters"]==13
     for lang in ("zh","en"):
         reports=info["films"][lang]
         for record,w in zip(reports,NAMES,strict=True):
@@ -51,6 +51,8 @@ def check(root,mapping):
             assert record["video"]["frames"]==FRAMES and record["sha256"]==mapping[name]
         assert mapping[f"Publish/CyberHand-0.1.0-{lang}.zip"]
         assert mapping[f"Proof/All-Hands-{lang}.zip"]
+        for name in ("signups.png","signups.xlsx","launch.pptx",f"CyberHand-{lang}-chart-15s.mp4"):
+            assert mapping[f"Proof/Launch/{lang}/{name}"]
     print("Verified",len(mapping),"files in",root,flush=True)
 
 
@@ -60,7 +62,7 @@ def validate_root():
     author=ROOT.resolve()
     expected=author/".cache"/"hands"
     for root,dest in ((CACHE,expected),(RELEASE,author/"release"),
-                      (CANDIDATE,expected/"extended-delivery")):
+                      (CANDIDATE,expected/"final-delivery")):
         if root.resolve()!=dest or root.is_symlink() or root.is_junction():
             raise ValueError(root)
     if not (author/"parallel/timeline.py").is_file():raise ValueError(author)

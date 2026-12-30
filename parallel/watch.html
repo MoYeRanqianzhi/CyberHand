@@ -51,8 +51,11 @@ video::cue{background:#09172fd9;color:#fff;line-height:1.38;font-size:80%}
 #problem{position:absolute;bottom:15%;left:50%;transform:translateX(-50%);width:max-content;max-width:80%;border-radius:14px;background:#fff;padding:12px 21px;box-shadow:0 2px 19px #3d517b24}
 .tools{justify-content:space-between;gap:17px;flex-wrap:wrap;margin:23px 0 26px}
 h1{margin:0;font-size:clamp(20px,2.25vw,30px);letter-spacing:-.04em;line-height:1.35;font-weight:680}
-.meta{font-size:13px;line-height:1.38;color:#4a607e;gap:10px;font-variant-numeric:tabular-nums;margin-top:5px}
+.meta{font-size:13px;line-height:1.38;color:#4a607e;gap:10px;font-variant-numeric:tabular-nums;margin-top:5px;flex-wrap:wrap}
 .meta span+span:before{content:"";display:inline-block;vertical-align:middle;width:3px;height:3px;background:#7391b6;margin-right:10px;border-radius:50%}
+#clean{padding:4px 6px;color:#134e9f;font-weight:600;line-height:1.4;border-radius:6px}
+#clean:hover,#clean[aria-pressed=true]{background:#ffffffbd}
+@media(max-width:390px){.meta:has(#clean:not([hidden])) #sound{display:none}}
 .actions{gap:11px;font-size:14px;flex-wrap:wrap}
 .link{font-weight:575;color:#183a72;border-radius:22px;min-height:39px;display:inline-flex;align-items:center;gap:7px;justify-content:center;padding:0 15px;
  background:#ffffff9e;border:1px solid #fff;box-shadow:0 2px 6px #2848790a}
@@ -67,6 +70,16 @@ nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
 .jump[aria-current=true]{background:#fff;box-shadow:0 3px 11px #2d5eaa13;border-color:#aac9ed;color:#124dba}
 .jump[aria-current=true] time{color:#1555b7}
 .jump:hover{background:#fff}
+.slide{display:flex;gap:20px;align-items:center;flex-wrap:wrap;margin-top:24px;padding:15px;
+ border-radius:17px;background:#ffffff7a;border:1px solid #ffffffba}
+.slide h2{margin:0}
+.slide img{display:block;width:100%;height:auto;border-radius:8px;box-shadow:0 2px 7px #24386317}
+.slide>a{flex:0 1 242px}
+.slide>div{flex:1 1 280px}
+.slide p{font-size:13px;color:#445c80;line-height:1.6;margin:5px 0 12px;max-width:76ch}
+.slide .actions{gap:6px;flex-wrap:wrap}
+.slide .link{padding:0 12px;min-height:34px;font-size:13px}
+@media(max-width:650px){.slide{gap:11px}.slide>a{flex-basis:100%}.slide .link{padding:0 9px}}
 footer{display:flex;gap:17px;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;margin-top:28px;padding-top:18px;border-top:1px solid #314c7019;color:#536786;font-size:13px}
 footer p{flex:1 1 100%;margin:0;line-height:1.65}
 footer a{font-weight:590;color:#1656aa;white-space:nowrap}
@@ -101,7 +114,9 @@ footer a:hover{text-decoration:underline}
 <div class="tools">
   <div>
     <h1 id="headline"></h1>
-    <div class="meta"><span>01:47</span><span id="size"></span><span id="sound"></span></div>
+    <div class="meta"><span>02:06.67</span><span id="size"></span><span id="sound"></span>
+       <button id="clean" aria-controls="movie" hidden></button>
+    </div>
   </div>
   <div class="actions">
     <div class="pair" id="definition" role="group" aria-label="Resolution">
@@ -118,6 +133,21 @@ footer a:hover{text-decoration:underline}
 </div>
 <h2 id="chapterHeading"></h2>
 <nav id="chapters" aria-labelledby="chapterHeading"></nav>
+<!-- The original plate and the two editable companions serve different
+     purposes. Keep them together and local to the selected edition. -->
+<section class="slide" aria-labelledby="slideHeading">
+  <a id="plate" target="_blank" rel="noopener"><img id="chartArt" alt="" width="4416" height="2484" loading="lazy"></a>
+  <div>
+    <h2 id="slideHeading"></h2>
+    <p id="slideNote"></p>
+    <div class="actions">
+      <a class="link" id="excerpt" target="_blank" rel="noopener"></a>
+      <a class="link" id="chartCopy" download>PNG</a>
+      <a class="link" id="dataCopy" download>Excel</a>
+      <a class="link" id="deckCopy" download>PowerPoint</a>
+    </div>
+  </div>
+</section>
 <footer>
   <p id="about"></p>
   <a id="detail" target="_blank" rel="noopener"></a>
@@ -133,11 +163,37 @@ footer a:hover{text-decoration:underline}
 const story=/*STORY*/null;
 const $=id=>document.getElementById(id);
 const movie=$("movie");
-let en=location.hash==="#en", uhd=true, showing=false;
-let chapter=-1, pendingTime=0, generation=0;
+// A review link can cue an insert, but opening it must never start
+// playback. Only known names map to a frame, including when loaded via file:.
+const focusLink=/^#(zh|en)(?:-(voice|chart))?$/.exec(location.hash);
+const pickup=focusLink?.[2];
+let en=focusLink?.[1]==="en", uhd=true, showing=false;
+let chapter=-1, pendingTime=pickup?story.pickups[pickup]/60:0, generation=0;
+if(pickup){
+  $("firstPlay").hidden=true;
+  movie.controls=true;
+  movie.preload="auto";
+}
 let captions=[];
 function label(zh,english){return en?english:zh}
 function press(id,selected){$(id).setAttribute("aria-pressed",String(selected))}
+// A mobile browser's paused transport darkens nearly half of a 16:9
+// picture. Allow inspection of the graph's time axis and of the timeline
+// without that gradient. Never hide the controls until requested. A tap
+// on the clear picture, a language change or playback restores them.
+function still(clean=false){
+  const launched=$("firstPlay").hidden;
+  const button=$("clean");
+  button.hidden=!launched||!movie.paused;
+  const clear=clean&&!button.hidden;
+  movie.controls=launched&&!clear;
+  button.textContent=clear?label("显示控件","Show controls"):label("隐藏控件","Hide controls");
+  press("clean",clear);
+}
+$("clean").onclick=()=>still(movie.controls);
+movie.addEventListener("click",()=>{if(!movie.controls&&movie.paused)still()});
+movie.addEventListener("pause",()=>still());
+movie.addEventListener("play",()=>still());
 function clock(n){
   const sec=Math.floor(n/60);
   return String(Math.floor(sec/60)).padStart(2,"0")+":"+String(sec%60).padStart(2,"0");
@@ -166,6 +222,11 @@ function chapters(){
       movie.currentTime=pendingTime;
       movie.play().catch(report);
       current();
+      // On a phone the last chapter sits well below the picture. Keep
+      // the full frame visible after a jump without moving the page when
+      // the viewer can already see it.
+      const area=movie.getBoundingClientRect();
+      if(area.top<0||area.bottom>innerHeight)movie.scrollIntoView({block:"center"});
     };
     $("chapters").append(btn);
   }
@@ -259,9 +320,21 @@ function show(){
   $("drawing").href="Proof/Koi/Twin-koi-"+lang+".html";
   $("ingredients").textContent=label("工作样例 · ZIP","Work samples · ZIP");
   $("ingredients").href="Proof/All-Hands-"+lang+".zip";
+  const launch="Proof/Launch/"+lang+"/";
+  $("slideHeading").textContent=label("片中的报名图表","The signup chart from the film");
+  $("slideNote").textContent=label(
+    "点开原图看细节。Excel 可改报名人数和开场时间。PPT 第三页的图表和两个大数字可单独编辑。",
+    "Open the original artwork for a closer look. Edit signups and start time in Excel. Slide 3 has its own chart and two editable figures."
+  );
+  $("chartArt").alt=label("原图，累计报名 2,480 人，最后一小时新增 410 人","Original artwork. 2,480 signups, 410 in the last hour.");
+  $("plate").href=$("chartArt").src=$("chartCopy").href=launch+"signups.png";
+  $("excerpt").href=launch+"CyberHand-"+lang+"-chart-15s.mp4";
+  $("excerpt").textContent=label("看 15 秒片段","Watch 15s");
+  $("dataCopy").href=launch+"signups.xlsx";
+  $("deckCopy").href=launch+"launch.pptx";
   $("about").textContent=label(
-    "原创器乐与拟音，无旁白。输入框由产品原生绘制。样例站的 96 页比价和 Rust 测试均已实跑。绘画、剪辑、发布会、多光标协作和 GitHub 草稿为演绎。未下单或对外发布。",
-    "Original score and sound effects. The native editor, local 96-page comparison and Rust test use real output. The painting, edit, launch, cursor choreography and GitHub draft are staged. No purchase or release was made."
+    "原创配乐与拟音，无人声。输入框和语音条由产品绘制，波形来自离线提示语，旁边的文字由影片添加。样例站的 96 页比价和 Rust 测试均已实跑。绘画、剪辑、发布会、光标协作和 GitHub 草稿为演绎。未下单或对外发布。",
+    "Original score and effects, with no audible speech. CyberHand rendered the editor and voice meter. An offline guide drove the bars. The film adds the adjacent text. We ran the local 96-page comparison and Rust test. The painting, edit, launch, cursor choreography and GitHub draft are staged. No purchase or release was made."
   );
   $("problem").hidden=true;
   movie.setAttribute("aria-label",document.title);
@@ -278,6 +351,7 @@ function show(){
   $("firstPlay").querySelector("span").textContent=label("播放影片","Watch film");
   movie.src=name;
   movie.load();
+  still();
   chapters();
 }
 $("use-zh").onclick=()=>{if(en){en=false;show()}};
@@ -286,6 +360,9 @@ $("hd").onclick=()=>{if(uhd){uhd=false;show()}};
 $("uhd").onclick=()=>{if(!uhd){uhd=true;show()}};
 $("subtitles").onclick=()=>{showing=!showing;tracks()};
 $("firstPlay").onclick=()=>movie.play().catch(report);
+// A review clip has its own music. Stop the long film at the current
+// frame before sending the viewer to the short version in another tab.
+$("excerpt").onclick=()=>movie.pause();
 movie.addEventListener("playing",()=>{
   const start=$("firstPlay");
   if(start.hidden)return;
@@ -294,7 +371,7 @@ movie.addEventListener("playing",()=>{
   // Once the viewer has chosen to start, allow the decoder to refill
   // its buffer after a language or resolution change, even on pause.
   movie.preload="auto";
-  movie.controls=true;
+  still();
   if(focus)movie.focus({preventScroll:true});
 });
 movie.onerror=report;

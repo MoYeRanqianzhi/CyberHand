@@ -4,7 +4,7 @@ A private HTTP server with a strict inventory allows browser range seeks in
 multi-gigabyte files. No access to any checkout, credentials or external
 website is required by the page. Keep the short benchmark trials strictly
 separate from final inspection. They check the controls before long renders
-are ready but cannot certify the movie or the remaining eleven chapters.
+are ready but cannot certify the movie or the remaining twelve chapters.
 """
 from argparse import ArgumentParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +16,7 @@ import subprocess
 from tempfile import mkdtemp
 from threading import Thread
 
-from timeline import ROOT,CACHE,HERE,FRAMES,FPS
+from timeline import REEL,ROOT,CACHE,HERE,FRAMES,FPS
 from deliver_hands import OUT,NAMES,STAGE,TEST,path
 from companion import tracks,viewer,STORY
 from screening import Media
@@ -38,6 +38,16 @@ def inventory(dest,bench):
     if not bench:allow["/Proof/index.html"]=dest/"Proof"/"index.html"
     for lang in ("zh","en"):
         if not bench:
+            # The final packer rechecks these same bytes against the ZIP.
+            # Serve only the artwork during playback. The test never needs
+            # to open the editable files or run a desktop Office program.
+            from publish import extracts,confirmed_clip
+            assets=extracts(lang)
+            chart=dest/"Proof"/"Launch"/lang/"signups.png"
+            assert chart in assets
+            allow["/"+chart.relative_to(dest).as_posix()]=chart
+            excerpt,_=confirmed_clip(lang)
+            allow["/"+excerpt.relative_to(dest).as_posix()]=excerpt
             name=f"Proof/CyberHand-{lang}-details.png"
             allow["/"+name]=dest/name
             allow[f"/Proof/Koi/Twin-koi-{lang}.html"]=dest/"Proof"/"Koi"/f"Twin-koi-{lang}.html"
@@ -71,6 +81,7 @@ def screen(cli,bench):
         thread.start()
         args=dict(origin=f"http://127.0.0.1:{server.server_port}",
                   times=[t for t,_,_ in STORY["chapters"]],cues=len(STORY["descriptions"]),
+                  pickups=dict(voice=REEL["voice"],chart=REEL["desk"]),
                   duration=len(TEST)/FPS if bench else FRAMES/FPS)
         try:
             cmd=[str(cli.resolve()),"run","--file",SCRIPT.name,"--args",json.dumps(args),
