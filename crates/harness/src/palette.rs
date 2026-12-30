@@ -117,6 +117,22 @@ pub fn match_rank(name: &str, needle: &str) -> Option<u8> {
     needle.chars().all(|c| chars.any(|x| x == c)).then_some(3)
 }
 
+// Localized labels are searchable, but pasted commands must work across
+// languages. Keep "default" as a prefix shortcut for resetting the override.
+fn effort_rank(item: &Item, needle: &str) -> Option<u8> {
+    let label = match_rank(&item.label.to_lowercase(), needle);
+    let key = match &item.command {
+        Some(Command::Apply(Setting::Effort(_, Some(id)), _)) if id != &item.label => {
+            match_rank(&id.to_lowercase(), needle)
+        }
+        Some(Command::Apply(Setting::Effort(_, None), _)) if "default".starts_with(needle) => {
+            Some(u8::from(needle != "default"))
+        }
+        _ => None,
+    };
+    label.into_iter().chain(key).min()
+}
+
 // A single query can examine thousands of model IDs and display names.
 // Reuse a scratch string for mixed-case ASCII. Preserve Unicode case
 // mappings, including contextual and multi-code-point conversions.
@@ -566,28 +582,23 @@ impl Panel {
         if !arg.is_empty() && !panel.rows.is_empty() {
             if name == "effort" {
                 let lower = arg.to_lowercase();
-                panel.rows.retain(|item| {
-                    match_rank(&item.label.to_lowercase(), &lower).is_some()
-                        || (item.checked.is_some()
-                            && matches!(
-                                item.command,
-                                Some(Command::Apply(Setting::Effort(_, None), _))
-                            )
-                            && "default".starts_with(&lower))
-                });
-                panel.rows.sort_by_cached_key(|item| {
-                    match_rank(&item.label.trim_start_matches('/').to_lowercase(), &lower)
-                        .unwrap_or(4)
-                });
+                panel
+                    .rows
+                    .retain(|item| effort_rank(item, &lower).is_some());
+                panel
+                    .rows
+                    .sort_by_cached_key(|item| effort_rank(item, &lower));
             }
+            // A provider may also have a custom ID such as "Off". Prefer
+            // the exact, case-sensitive ID over another row's display name.
             panel.selected = panel
                 .rows
                 .iter()
                 .position(|i| {
                     matches!(
-                        i.command,
-                        Some(Command::Apply(Setting::Effort(_, Some(_)), _))
-                    ) && i.label == arg
+                        &i.command,
+                        Some(Command::Apply(Setting::Effort(_, Some(id)), _)) if id == arg
+                    )
                 })
                 .or_else(|| {
                     panel

@@ -103,7 +103,7 @@ Wayland 下窗口的位置和焦点由合成器决定，半透明底色不采样
 | 指令 | 作用 |
 | --- | --- |
 | `/providers` | 在[配置页](#渠道与模型)管理渠道、模型和凭据 |
-| `/model`、`/effort` | 选择主模型和思考强度，Enter 保存，S 仅本次生效。也可以直接输入 `/model 提供商/模型`、`/effort high` 或 `/effort default` |
+| `/model`、`/effort` | 选择主模型和思考强度，Enter 保存，S 仅本次生效。可直接输入 `/model 提供商/模型`、`/effort high`、`/effort none` 或 `/effort default` |
 | `/ultrahand` | 切换 Ultrahand 并行协作，也可用 `/ultrahand on` 或 `/ultrahand off`。Enter 保存，S 仅本次生效 |
 | `/persistent` | 在支持的模型上切换持续模式，也可指定 `on` 或 `off`。Enter 保存，S 仅本次生效 |
 | `/new` | 新建并固定主会话 |
@@ -128,6 +128,8 @@ Wayland 下窗口的位置和焦点由合成器决定，半透明底色不采样
 | `/help`、`/hide`、`/quit` | 查看指令、收起输入框、退出程序。有草稿或任务时，退出需要确认 |
 
 ### 模型与思考强度
+
+**关闭思考**　在 `/providers` 的“思考强度”中勾选“关闭”，表示该模型支持关闭思考。要实际使用，在 `/effort` 里选择“关闭”，或执行 `/effort none`、`chh effort none`。保存的值为 `"none"`。`/effort default` 则恢复模型默认值。持续模式开启时，主任务优先使用持续推理，执行 `/persistent off` 后恢复所选等级。
 
 `/settings` 中的 Ultrahand 开关独立于思考强度。启用后鼓励主代理按需并行分派工作，工作流可用时也会提示使用。保留现有的子代理并发上限，全双工通话没有分派工具。省略 `app.json` 顶层的 `ultrahand` 时继承 `config.json` 的 `agent.ultrahand`，默认关闭。修改从下一次请求起生效。
 

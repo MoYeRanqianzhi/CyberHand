@@ -8,7 +8,7 @@ use crate::{
     wake::{Chord, Shortcut, Wake},
 };
 use anyhow::{Context, Result, ensure};
-use cyberhand_config::{Config, Exec, Modality, Model};
+use cyberhand_config::{Config, EFFORT_NONE, Exec, Modality, Model};
 use serde::Deserialize;
 use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
 
@@ -898,8 +898,13 @@ impl Controls {
         if self.persistent() {
             return self.tr("持续模式", "Persistent");
         }
-        self.effective_effort()
-            .unwrap_or(self.tr("服务商默认", "Provider default"))
+        self.describe_effort(self.effective_effort())
+    }
+
+    pub(super) fn describe_effort<'a>(&self, level: Option<&'a str>) -> &'a str {
+        level.map_or(self.tr("服务商默认", "Provider default"), |id| {
+            effort_label(id, self.chinese)
+        })
     }
 
     fn task(&self, task: Task) -> &str {
@@ -950,13 +955,16 @@ impl Controls {
                 self.tr("服务商默认", "Provider default")
             }
             .into(),
-            m.default.clone().unwrap_or_default(),
+            m.default
+                .as_deref()
+                .map(|id| clean(effort_label(id, self.chinese)))
+                .unwrap_or_default(),
             Command::Apply(Setting::Effort(self.selected.clone(), None), true),
             self.level.is_none(),
         )];
         items.extend(m.levels.iter().map(|level| {
             Item::choice(
-                clean(level),
+                clean(effort_label(level, self.chinese)),
                 String::new(),
                 Command::Apply(
                     Setting::Effort(self.selected.clone(), Some(level.clone())),
@@ -1375,6 +1383,16 @@ impl Controls {
             task,
             waiting: false,
         }
+    }
+}
+
+// Only the display name is localized. Keep the case-sensitive ID in the
+// action so slash completion, saved settings and IPC work in either locale.
+pub(super) fn effort_label(id: &str, chinese: bool) -> &str {
+    match (id, chinese) {
+        (EFFORT_NONE, true) => "关闭",
+        (EFFORT_NONE, false) => "Off",
+        _ => id,
     }
 }
 
@@ -1846,6 +1864,68 @@ mod tests {
         assert_eq!(c.voice(), Voice::Unavailable);
         fs::write(home.join("app.json"), "{}").unwrap();
         assert!(c.load(home).is_err());
+    }
+
+    #[test]
+    fn reasoning_off_keeps_its_id_across_locales_completion_and_reload() -> Result<()> {
+        use crate::palette::Panel;
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        fs::write(
+            home.join("models.json"),
+            r#"{"providers":{"lab":{"base_url":"http://127.0.0.1:9/v1","models":[
+                {"id":"a","efforts":["none","high","Off"],"default_effort":"high"},
+                {"id":"b","efforts":["none"],"default_effort":"none"}
+            ]}}}"#,
+        )?;
+        fs::write(home.join("app.json"), r#"{"model":"lab/a"}"#)?;
+        let mut c = Controls::default();
+        c.load(home)?;
+        let off = Setting::Effort("lab/a".into(), Some("none".into()));
+        for (chinese, label) in [(true, "关闭"), (false, "Off")] {
+            c.chinese = chinese;
+            let query = |arg| Panel::query(&c, Task::Idle, arg);
+            let partial = query("effort non");
+            assert_eq!(partial.selected_item().unwrap().label, label);
+            assert_eq!(partial.completion().as_deref(), Some("/effort none"));
+            assert_eq!(partial.accept(), None);
+            assert_eq!(
+                query("effort none").accept(),
+                Some(Command::Apply(off.clone(), true))
+            );
+            assert_eq!(
+                query("effort Off").accept(),
+                Some(Command::Apply(
+                    Setting::Effort("lab/a".into(), Some("Off".into())),
+                    true
+                ))
+            );
+            if chinese {
+                assert_eq!(
+                    query("effort 关闭").completion().as_deref(),
+                    Some("/effort none")
+                );
+            }
+            c.select(&off, Some(home))?;
+            c.load(home)?;
+            assert_eq!(c.app.efforts["lab/a"].as_deref(), Some("none"));
+            assert_eq!(c.effective_effort(), Some("none"));
+            assert_eq!(c.level(), label);
+            let reset = Setting::Effort("lab/a".into(), None);
+            assert_eq!(
+                Panel::query(&c, Task::Idle, "effort default").accept(),
+                Some(Command::Apply(reset.clone(), true))
+            );
+            c.select(&reset, Some(home))?;
+            c.load(home)?;
+            assert_eq!(c.app.efforts["lab/a"], None);
+            assert_eq!(c.effective_effort(), Some("high"));
+            c.select(&Setting::Model("lab/b".into()), None)?;
+            assert_eq!(c.efforts()[0].hint, label);
+            assert_eq!(c.level(), label);
+            c.select(&Setting::Model("lab/a".into()), None)?;
+        }
+        Ok(())
     }
 
     #[test]

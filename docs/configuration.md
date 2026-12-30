@@ -199,7 +199,7 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 | --- | --- | --- | --- |
 | `openai-completions`（默认） | `chat`、`omni` | Chat Completions，`/chat/completions` | 强度字段 `reasoning_effort`。听写用 `input_audio`，播报用 `modalities` 和 `audio` |
 | `openai-responses` | `chat`、`omni` | Responses，`/responses` | 强度字段 `reasoning.effort`。支持 `input_audio.audio_url` 的部署可听写，暂不支持播报 |
-| `anthropic-messages` | `chat`、`omni` | Messages，`/v1/messages` | 强度字段 `output_config.effort`，同时启用自适应思考 |
+| `anthropic-messages` | `chat`、`omni` | Messages，`/v1/messages` | 选 `none` 时只发送 `thinking.type = "disabled"`。其他指定等级用 `output_config.effort`，同时启用自适应思考 |
 | `qwen-realtime` | `chat`、`omni` | 完整 WSS 地址，追加 `model` 查询参数 | 不支持推理强度和托管搜索。`audio` 接收完整录音，`live_audio` 的输入和输出分别启用实时麦克风和流式播报，见[千问实时](harness.md#千问实时通话与屏幕共享) |
 | `openai-asr` | `asr` | `/audio/transcriptions` | 上传 `file` 和 `model` |
 | `deepseek-asr` | `asr` | 官方根地址追加 `/v1/tools/asr`，兼容网关追加 `/tools/asr` | 只上传 `file` |
@@ -228,7 +228,7 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 | `api` | 服务商的 `api`，再缺省则为 `openai-completions` | 见[接口协议](#接口协议) |
 | `input`、`output` | `["text"]` | 分别声明支持的模态：`text`、`image`、`audio`、`video`、`live_audio`、`live_video`。列表不能为空，也不能重复 |
 | `tools` | `chat`、`omni` 为 `true`，其余为 `false` | 是否支持原生工具调用 |
-| `efforts` | `[]` | 部署接受的推理强度级别 |
+| `efforts` | `[]` | 部署支持的推理强度。支持关闭思考时加入 `"none"` |
 | `supports_persistent` | `false` | 仅当部署支持 Responses 持续推理、托管时钟、文字输入输出和工具调用时设为 `true`。请勿将 `persistent` 写进 `efforts` |
 | `default_effort` | 见[选择模型与推理强度](#选择模型与推理强度) | 必须是 `efforts` 中的一项。设为 `null` 表示交给服务决定 |
 | `context_window` | 无 | 上下文窗口，单位 token。未声明时，压缩按 65,536 估算 |
@@ -349,6 +349,8 @@ cyberhand exec --model local/vision --vision single --effort low "查看当前�
 | `cyberhand agent` | `--model`，否则 `agent.model`，不借用 `exec.model` | `--effort`，再到 `agent.effort`（仅当模型正是 `agent.model`），最后是模型的 `default_effort` |
 | Harness | `app.json` 的 `model`，否则 `agent.model` | `app.json` 中该模型的 `efforts` 条目；没有条目时，只有与 CLI 主模型相同的模型继承 `agent.effort`；最后是模型的 `default_effort` |
 
-切换到其他模型时，沿用新模型自己的默认值。指定的强度必须出现在该模型的 `efforts` 中，否则会报错并列出可选级别，以免拼写错误悄悄换成更贵的档位。Skydive 与实时 JPEG 暂不接收推理强度。
+切换到其他模型时，沿用新模型自己的默认值。指定的强度必须出现在该模型的 `efforts` 中，否则会报错，以免拼写错误悄悄换成更贵的档位。Skydive 与实时 JPEG 暂不接收推理强度。
+
+**关闭思考**　如果部署支持关闭思考，在模型中声明 `"efforts":["none","low","high"]`，只保留实际支持的等级。单次执行用 `--effort none`，固定使用可设 `"effort":"none"`，要让该模型默认关闭则设 `"default_effort":"none"`。Chat Completions 和 Responses 分别在 `reasoning_effort` 和 `reasoning.effort` 中发送 `"none"`。Messages 发送 `{"thinking":{"type":"disabled"}}`，省略 `output_config.effort`。
 
 `default_effort` 可以指定 `efforts` 中的一级，也可以写 `null` 交给服务决定。省略时，部分 OpenAI 兼容模型会采用 Codex 模型目录中的默认级别，例如 `gpt-6.3-astra` 用 `low`，`gpt-6-sol` 用 `medium`；只有完整 ID 匹配、且该部署在 `efforts` 中声明了这一级时才会生效。其他自定义模型省略时由服务决定。用 `cyberhand models` 查看解析后的默认值，`chh effort` 还会显示 Harness 当前生效的级别。

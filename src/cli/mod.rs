@@ -131,7 +131,7 @@ A user_stop handoff ends desktop control before any text-only closing report."#)
         /// Select a model profile from the configuration file.
         #[arg(long)]
         model: Option<String>,
-        /// Choose a reasoning effort declared by this model (see cyberhand models).
+        /// Choose a level from cyberhand models. Use none to disable reasoning when supported.
         #[arg(long)]
         effort: Option<String>,
         /// Observation frequency for coordinate input (default continuous).
@@ -213,6 +213,7 @@ struct AgentArgs {
     /// Main model profile (provider/model). Independent of exec.model.
     #[arg(long)]
     model: Option<String>,
+    /// Choose a declared reasoning level. Use none to disable reasoning outside persistent mode.
     #[arg(long)]
     effort: Option<String>,
     /// Encourage parallel work without changing effort. Use --ultrahand=false to opt out.

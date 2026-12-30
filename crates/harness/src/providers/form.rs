@@ -3,7 +3,7 @@
 //! restores inheritance without copying a provider URL into every model.
 use super::{Language, store::Catalog};
 use anyhow::{Context, Result, ensure};
-use cyberhand_config::Model;
+use cyberhand_config::{EFFORT_NONE, Model};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
@@ -32,7 +32,15 @@ pub const MODES: [&str; 6] = [
 pub const AUTO: &str = "";
 // Suggestions speed up editing, but never enable a capability or choose
 // a default. A gateway may expose a subset or use its own case-sensitive IDs.
-pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const EFFORTS: [&str; 7] = [
+    EFFORT_NONE,
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+];
 // The service choosing its own effort is an explicit JSON null. The
 // automatic choice omits the field and uses the catalog recommendation.
 pub const SERVICE: &str = "\0";

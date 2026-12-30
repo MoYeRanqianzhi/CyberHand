@@ -221,7 +221,7 @@ impl Peer {
              "context_window":65536,"max_tokens":8192,"cost":{"input":2,"output":4,"cache_read":1}},
             {"id":"limited","input":["text","image"]},
             {"id":"hosted","web_search":true},
-            {"id":"response","api":"openai-responses","web_search":true,"input":["text","image","audio","video"],"efforts":["medium","high"]},
+            {"id":"response","api":"openai-responses","web_search":true,"input":["text","image","audio","video"],"efforts":["none","medium","high"]},
             {"id":"messages","api":"anthropic-messages","web_search":true,"input":["text","image","audio","video"]}
         ]}}}))?;
         this.configure(json!({"model":"local/main"}))?;
@@ -1434,6 +1434,7 @@ async fn responses_effort_on_every_round_and_no_cross_profile_override() -> Resu
     for (args, level) in [
         (vec!["configured"], "high"),
         (vec!["--effort", "medium", "explicit"], "medium"),
+        (vec!["--effort", "none", "disable reasoning"], "none"),
     ] {
         let proc = peer.start(&args, None).await?;
         let initial = peer.request().await?;

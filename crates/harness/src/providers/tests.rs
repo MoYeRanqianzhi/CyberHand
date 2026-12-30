@@ -530,18 +530,17 @@ fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
         let geo = paint(&page);
         reachable(&geo, Action::Select("efforts"));
         page.choose(Action::Select("efforts"), &geo);
-        let low = page
-            .menu
-            .as_ref()
-            .unwrap()
-            .items
-            .iter()
-            .position(|(id, _)| id == "low")
-            .unwrap();
+        let menu = page.menu.as_ref().unwrap();
+        let off = lang.tr("关闭", "Off");
+        let disabled = menu.items.iter().position(|(id, _)| id == "none").unwrap();
+        assert_eq!(menu.items[disabled].1, off);
+        let low = menu.items.iter().position(|(id, _)| id == "low").unwrap();
         let pick = paint(&page);
         reachable(&pick, Action::Pick(low));
         page.choose(Action::Pick(low), &pick);
         assert!(page.form.as_ref().unwrap().has_effort("low"));
+        page.choose(Action::Pick(disabled), &pick);
+        assert!(page.form.as_ref().unwrap().has_effort("none"));
         assert_eq!(page.menu.as_ref().unwrap().first, 0);
         let custom = page.menu.as_ref().unwrap().items.len() - 1;
         reachable(&pick, Action::Pick(custom));
@@ -556,8 +555,13 @@ fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
         page.choose(Action::Select("default_effort"), &geo);
         let menu = page.menu.as_ref().unwrap();
         assert_eq!(menu.items[2].0, "low");
-        assert_eq!(menu.items[3].0, "Other");
+        assert_eq!(menu.items[3].0, "none");
+        assert_eq!(menu.items[3].1, off);
+        assert_eq!(menu.items[4].0, "Other");
         page.choose(Action::Pick(3), &pick);
+        assert_eq!(page.form.as_ref().unwrap().get("default_effort"), "none");
+        page.choose(Action::Select("default_effort"), &geo);
+        page.choose(Action::Pick(4), &pick);
         assert_eq!(page.form.as_ref().unwrap().get("default_effort"), "Other");
         page.choose(Action::Select("efforts"), &geo);
         page.choose(Action::Pick(custom), &pick);

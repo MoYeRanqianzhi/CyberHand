@@ -340,7 +340,7 @@ fn independent_modalities_and_effort_precedence() -> Result<()> {
         r#"{"providers":{"lab":{
         "api":"openai-completions", "base_url":"https://private.invalid/v1",
         "models":[
-            {"id":"vision","input":["text","image"],"efforts":["medium","fast","thorough"],"default_effort":"fast"},
+            {"id":"vision","input":["text","image"],"efforts":["none","medium","fast","thorough"],"default_effort":"fast"},
             {"id":"tts","type":"tts","api":"openai-tts","output":["audio"]},
             {"id":"film","type":"video","input":["text","image","audio"],"output":["video","audio"]},
             {"id":"paint","type":"image","output":["image"]},
@@ -353,8 +353,14 @@ fn independent_modalities_and_effort_precedence() -> Result<()> {
     assert_eq!(cfg.exec.vision, Vision::Single);
     assert!(Cursor::read(home)?.visible(true).is_err());
     assert_eq!(cfg.select(None, None)?.1, Some("medium"));
+    assert_eq!(cfg.select(None, Some("none"))?.1, Some("none"));
     assert_eq!(cfg.select(None, Some("thorough"))?.1, Some("thorough"));
     assert!(cfg.select(None, Some("low")).is_err());
+    let err = cfg
+        .select(Some("lab/omni"), Some("none"))
+        .err()
+        .expect("undeclared level");
+    assert!(err.to_string().contains("no levels declared"));
     let model = &cfg.models["lab/vision"];
     assert_eq!(model.route(Input::Coordinate, None)?, Route::Jpeg);
     assert_eq!(model.language_api()?, LanguageApi::OpenaiCompletions);

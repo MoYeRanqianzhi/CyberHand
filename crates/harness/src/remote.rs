@@ -127,7 +127,7 @@ pub enum Operation {
         #[arg(long, requires = "profile")]
         temporary: bool,
     },
-    /// List reasoning levels or choose one. Use default to clear the override.
+    /// List or set reasoning levels. Use none to turn reasoning off, default to restore the model default.
     Effort {
         level: Option<String>,
         /// Apply until reload or exit without saving.

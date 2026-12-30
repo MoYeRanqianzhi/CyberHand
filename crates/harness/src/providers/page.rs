@@ -370,7 +370,7 @@ impl Page {
             "efforts" => {
                 // Keep custom choices in this menu until it closes, even
                 // when unchecked, so a second click can undo the change.
-                items.extend(EFFORTS.map(|v| (v.into(), v.into())));
+                items.extend(EFFORTS.map(|v| (v.into(), self.lang.effort(v).into())));
                 for id in &f.efforts {
                     if !EFFORTS.contains(&id.as_str()) {
                         items.push((id.clone(), crate::controls::clean(id)));
@@ -389,7 +389,7 @@ impl Page {
                 items.extend(
                     f.efforts
                         .iter()
-                        .map(|s| (s.clone(), crate::controls::clean(s))),
+                        .map(|s| (s.clone(), crate::controls::clean(self.lang.effort(s)))),
                 );
             }
             _ => return,

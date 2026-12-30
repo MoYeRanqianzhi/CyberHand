@@ -21,6 +21,10 @@ impl Language {
     fn tr(self, zh: &'static str, en: &'static str) -> &'static str {
         if self.0 { zh } else { en }
     }
+
+    fn effort(self, id: &str) -> &str {
+        crate::controls::effort_label(id, self.0)
+    }
 }
 
 #[cfg(test)]

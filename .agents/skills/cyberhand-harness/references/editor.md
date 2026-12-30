@@ -23,7 +23,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `send --live-screen "Request"` | Share the entire primary screen for one new task. Requires a Qwen Realtime deployment with `live_video` input. Use only when requested. The editor equivalent is `/live Request`. Check `live_screen` in status. Sharing pauses for questions and ends on stop or completion |
 | `result REQUEST_ID` | Use the ID from send. While active the result is null. On completion check `result.status`, `message`, `files` and `sources`. The next accepted request, pin change or exit invalidates the ID |
 | `question`, `answer ID "Reply"` | Inspect a pending question, then deliver the user's answer. Alternatives include `--choice 2` for the second row, `-` for stdin and `--cancel` |
-| `model`, `effort` | List profiles or reasoning levels. Append a value to save it, optionally with `--temporary` to skip saving. Use `effort default` to clear the level |
+| `model`, `effort` | List profiles or reasoning levels. Append a value to save it, optionally with `--temporary` to skip saving. Use `effort none` to disable reasoning when supported, or `effort default` to restore the model default |
 | `mic [DEVICE_ID]` | List device IDs, select one or use `mic default` to follow the system |
 | `user-voice record` | Open the [user voice recorder](voice.md#user-voice) without starting capture. Check `user_voice_recorder` and `recording` in `status` |
 | `user-voice status`, `user-voice set FILE`, `user-voice on`, `user-voice off`, `user-voice clear` | Inspect, import and enable, enable, disable or remove the local sample. These work offline. Use `set -` for Base64 on stdin |
@@ -56,7 +56,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 | Command | Action |
 | --- | --- |
 | `/help`, `/status` | List commands or check the task, model and pin |
-| `/model`, `/effort` | Choose with Enter to save or S for this process. Also accepts `/model provider/id`, `/effort high` or `/effort default` |
+| `/model`, `/effort` | Choose with Enter to save or S for this process. Also accepts `/model provider/id`, `/effort high`, `/effort none` or `/effort default` |
 | `/new` | Create and pin a conversation |
 | `/resume`, `/pin` | Select and pin a recent conversation or append its full main-session UUID |
 | `/settings`, `/shortcuts`, `/mic` | Open [settings](settings.md), jump to **Keyboard shortcuts** or choose a microphone |

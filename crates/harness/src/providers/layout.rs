@@ -286,7 +286,7 @@ impl Ui<'_, '_> {
             .icon(Icon::Down, b.x + b.w - 19., b.y + b.h / 2., 16., Ink::Hint);
     }
 
-    /// Show the selected IDs on separate lenses. The summary has the
+    /// Show the selected levels on separate lenses. The summary has the
     /// same bounds for every selection, including on a narrow window
     /// where only the first level and a count fit. The whole row opens
     /// the picker, never a series of tiny delete targets.
@@ -331,7 +331,7 @@ impl Ui<'_, '_> {
         let mut left = b.x + 7.;
         let end = b.x + b.w - 33.;
         for (i, id) in f.efforts.iter().enumerate() {
-            let label = clean(id);
+            let label = clean(self.page.lang.effort(id));
             let remaining = f.efforts.len() - i;
             let count = format!("+{remaining}");
             let keep = if remaining > 1 {
@@ -1127,7 +1127,7 @@ impl Ui<'_, '_> {
             match f.get("default_effort") {
                 "" => tr("自动", "Automatic"),
                 SERVICE => tr("由服务商决定", "Provider default"),
-                s => s,
+                s => self.page.lang.effort(s),
             },
         );
         let third = (w - 32.) / 3.;

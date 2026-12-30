@@ -57,7 +57,7 @@ Drag empty space in the glass header to move the window, double-click it to maxi
 
 1. Choose **Add provider** and enter an ID, protocol and base URL. Use a key variable or store a local key in `auth.json`. Leaving a saved key blank keeps it. Clear it before changing the provider URL.
 2. Add a model with its service ID, input and output modalities, tool support and effort levels. **Advanced settings** includes per-model endpoints, live screen routes and prices. Saving updates the shared `models.json` or `models.jsonc` locally.
-   Check each supported effort level or choose **Custom level** for a provider-specific ID. Use the arrow keys and Space or Enter to toggle rows, then Esc to close the list. The separate default selector returns to **Automatic** if you uncheck its selected level.
+   Check each supported effort level or choose **Custom level** for a provider-specific ID. Check **Off** to declare that the deployment supports disabling reasoning (`"none"` in `efforts`). Use the arrow keys and Space or Enter to toggle rows, then Esc to close the list. The separate default selector returns to **Automatic** if you uncheck its selected level.
 3. Choose **Use model** for a tool-capable language model with text input and output. This saves the Harness selection in `app.json`. CLI defaults stay unchanged.
 
 Open a provider's model card to edit, duplicate or delete it. A duplicate needs a new ID. Switch active selections before removing a model. Ctrl+F searches, Ctrl+Shift+N adds a provider, Ctrl+N adds a model, Ctrl+S saves, Esc goes back and F5 reloads a catalog changed on disk.
@@ -112,7 +112,7 @@ For a custom profile, set the API root, supported inputs, outputs and effort lev
 
 Set each model's `api` to override the provider default. Use the [voice guide](voice.md) to choose a dedicated ASR or TTS service or reuse an Omni deployment for speech. Input and output capabilities are independent.
 
-Run `chh effort` to compare the active `effort` with `default_effort`. Use `/effort default` to follow that model's default. In `models.json`, choose a listed level, omit the field to allow a known recommendation, or set `default_effort` to `null` for the provider default.
+Run `chh effort` to compare the selected `effort` with `default_effort`. Choose **Off** or run `/effort none` to disable reasoning. Turn off persistent mode with `/persistent off` if active. Use `/effort default` to follow the model default. In `models.json`, set `default_effort` to a listed level such as `"none"`, omit it to allow a known recommendation, or set it to `null` for the provider default.
 
 ## Idle compaction
 

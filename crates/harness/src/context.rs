@@ -308,8 +308,7 @@ impl App {
         add(
             "思考强度",
             "Effort",
-            m.effort
-                .unwrap_or_else(|| c.tr("服务商默认", "Provider default").into()),
+            crate::controls::clean(c.describe_effort(m.effort.as_deref())),
         );
         if usage {
             let u = m.usage;

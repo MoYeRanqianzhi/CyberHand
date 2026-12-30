@@ -51,6 +51,8 @@ Messages requests use `x-api-key`. ElevenLabs speech uses `xi-api-key`. Other mo
 
 List the levels the deployment accepts in `efforts`. Choose one with `default_effort` or set it to `null` to defer to the provider. If omitted, supported OpenAI-compatible profiles can use the Codex catalog default, such as `low` for `gpt-6.3-astra`. Check the resolved value with `cyberhand models`.
 
+Include `"none"` in `efforts` only if the deployment supports turning reasoning off. Use `--effort none` for one task or set `"default_effort":"none"` on the model. If the agent uses persistent reasoning, also pass `--persistent=false` for that task. CyberHand translates `none` for each protocol.
+
 Set `type` (default `chat`) and declare supported modalities independently in `input` and `output`. Use `text`, `image`, `audio` or `video` for messages and files. Set `context_window` and `max_tokens` to the deployment limits. The catalog can describe generators. The CLI agent requires text and tools.
 
 Each model can override its provider's `api`. Use `openai-asr`, `deepseek-asr` or `elevenlabs-asr` for dedicated `asr` profiles, and the corresponding `-tts` protocols for `tts`. Set `base_url` to `https://api.elevenlabs.io` for ElevenLabs or `https://api.deepseek.com` for DeepSeek speech. A `chat` or `omni` profile keeps its language protocol even when it can speak. Harness selects services in `app.json`. The CLI sends supported audio directly and never transcribes it.

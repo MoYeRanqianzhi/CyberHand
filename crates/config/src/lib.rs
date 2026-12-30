@@ -16,6 +16,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// An explicit request to turn reasoning off. Keep this ID in settings and
+/// session records so it survives default resolution. Only the API adapter
+/// translates it into the deployment's wire format.
+pub const EFFORT_NONE: &str = "none";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Vision {
@@ -299,14 +304,16 @@ impl Config {
                 .filter(|_| name == self.exec.model))
             .or(model.default_effort.as_deref());
         if let Some(level) = selected {
+            // "none" is a selectable level on some deployments. Never
+            // advertise it as the placeholder for an empty capability list.
+            ensure!(
+                !model.efforts.is_empty(),
+                "unsupported effort for {name} (no levels declared)"
+            );
             ensure!(
                 model.efforts.iter().any(|s| s == level),
                 "unsupported effort for {name} (available: {})",
-                if model.efforts.is_empty() {
-                    "none".into()
-                } else {
-                    model.efforts.join(", ")
-                }
+                model.efforts.join(", ")
             );
         }
         Ok((model, selected))

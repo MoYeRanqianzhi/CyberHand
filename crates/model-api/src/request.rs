@@ -4,6 +4,7 @@
 use super::{Api, Client, Observation, Part, Prompt};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use cyberhand_config::EFFORT_NONE;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -212,7 +213,11 @@ impl Client {
                     body["include"] = json!(["reasoning.encrypted_content"]);
                 } else if let Some(level) = self.effort() {
                     body["reasoning"] = json!({"effort":level});
-                    body["include"] = json!(["reasoning.encrypted_content"]);
+                    // There is no reasoning to carry into the next tool
+                    // call when it is off. Search can still add its sources.
+                    if level != EFFORT_NONE {
+                        body["include"] = json!(["reasoning.encrypted_content"]);
+                    }
                 }
                 if let Some(limit) = limit {
                     body["max_output_tokens"] = json!(limit);
@@ -222,9 +227,16 @@ impl Client {
                 body["system"] = json!(p.instructions);
                 body["messages"] = Value::Array(items);
                 body["max_tokens"] = json!(limit.unwrap_or(8192));
-                if let Some(level) = self.effort() {
-                    body["thinking"] = json!({"type":"adaptive"});
-                    body["output_config"] = json!({"effort":level});
+                // Messages has a separate switch. Sending "adaptive" with
+                // effort "none" can succeed and still produce thinking blocks.
+                // Omit both fields only when the provider should decide.
+                match self.effort() {
+                    Some(EFFORT_NONE) => body["thinking"] = json!({"type":"disabled"}),
+                    Some(level) => {
+                        body["thinking"] = json!({"type":"adaptive"});
+                        body["output_config"] = json!({"effort":level});
+                    }
+                    None => {}
                 }
             }
         }
@@ -264,5 +276,77 @@ impl Client {
         }
         ensure!(!p.user.trim().is_empty(), "empty user message");
         Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Tool;
+    use cyberhand_config::Model;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn reasoning_off_is_explicit_and_distinct_from_the_provider_default() -> Result<()> {
+        let prompt = Prompt {
+            instructions: "Test",
+            user: "Inspect",
+            history: &[],
+            exchanges: &VecDeque::new(),
+            observation: None,
+            tools: &[Tool {
+                name: "read".into(),
+                description: "Read note".into(),
+                parameters: json!({"type":"object"}),
+            }],
+        };
+        for (api, off, high) in [
+            (
+                "openai-completions",
+                json!({"reasoning_effort":"none"}),
+                json!({"reasoning_effort":"high"}),
+            ),
+            (
+                "openai-responses",
+                json!({"reasoning":{"effort":"none"}}),
+                json!({"reasoning":{"effort":"high"},"include":["reasoning.encrypted_content"]}),
+            ),
+            (
+                "anthropic-messages",
+                json!({"thinking":{"type":"disabled"}}),
+                json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}),
+            ),
+        ] {
+            let model: Model = serde_json::from_value(json!({
+                "id":"test", "api":api, "base_url":"https://example.test",
+                "type":"chat", "tools":true, "input":["text"], "output":["text"],
+                "efforts":["none","high"]
+            }))?;
+            let mut client = Client::new(&model, Some("none"), None)?;
+            let default = Client::new(&model, None, None)?.payload(&prompt, None)?;
+            let disabled = client.payload(&prompt, None)?;
+            let enabled = Client::new(&model, Some("high"), None)?.payload(&prompt, None)?;
+            // Compare presence as well as values. JSON null can be rejected
+            // by a server that accepts an omitted optional field.
+            for key in [
+                "reasoning_effort",
+                "reasoning",
+                "include",
+                "thinking",
+                "output_config",
+            ] {
+                assert!(default.get(key).is_none(), "{api} default {key}");
+                assert_eq!(disabled.get(key), off.get(key), "{api} off {key}");
+                assert_eq!(enabled.get(key), high.get(key), "{api} high {key}");
+            }
+            if api == "openai-responses" {
+                client.search = true;
+                assert_eq!(
+                    client.payload(&prompt, None)?["include"],
+                    json!(["web_search_call.action.sources"])
+                );
+            }
+        }
+        Ok(())
     }
 }

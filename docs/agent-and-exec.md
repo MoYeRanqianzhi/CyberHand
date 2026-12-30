@@ -23,7 +23,7 @@
 | 可用工具 | 桌面动作、任务笔记与交接；支持原生工具调用的图像模式还能批注屏幕 | 文件、Shell、桌面、批注、子代理、网页搜索与抓取、MCP 和 Skill |
 | 状态保存 | `sessions/<UUID>.jsonl` 记录操作，`sessions/<UUID>.sqlite` 保存任务笔记 | 主会话在 `agent/sessions/`，子任务在 `agent/children/sessions/`，每个主会话另有持久工作目录 |
 
-两者都用 `--effort` 选择推理强度，省略时依次取同一模型的 `exec.effort` 或 `agent.effort`，再取模型的 `default_effort`，完整规则见[选择模型与推理强度](configuration.md#选择模型与推理强度)。`agent` 与 HTTP 模式的 `exec` 复用同一套模型与工具循环，各自定义工具和上下文，也共用同一套[暂时性故障重试](#暂时性故障重试)策略。
+两者都用 `--effort` 选择推理强度。模型声明支持 `none` 时，可用 `--effort none` 关闭思考。若主代理已开启持续模式，同时传入 `--persistent=false`。省略强度时依次取同一模型的 `exec.effort` 或 `agent.effort`，再取模型的 `default_effort`，完整规则见[选择模型与推理强度](configuration.md#选择模型与推理强度)。`agent` 与 HTTP 模式的 `exec` 复用同一套模型与工具循环，各自定义工具和上下文，也共用同一套[暂时性故障重试](#暂时性故障重试)策略。
 
 ## 委托与交接
 
