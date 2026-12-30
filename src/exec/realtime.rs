@@ -241,7 +241,14 @@ pub(super) async fn run(
                         "content":[{"type":"input_text","text":result}]}})).await?;
                 }
                 let (number, tokens, usage) = next.get();
-                let text = request.status(started, number, tokens, usage);
+                let mut text = request.status(started, number, tokens, usage);
+                // Intermediate frames must not hide movement that happened
+                // during inference. Only this one starts a new decision.
+                let desktop = operator.desktop()?;
+                desktop.observe_pointer();
+                if let Some(notice) = desktop.take_pointer_notice() {
+                    text.push_str(&format!("\nDesktop update: {}", notice.receipt()));
+                }
                 content.push(json!({"type":"input_text","text":text}));
             }
             let mut item = json!({"type":"conversation.item.create","item":{"id":format!("frame_{n}"),
@@ -314,8 +321,7 @@ pub(super) async fn run(
                     } else {
                         previous.saturating_add((generation.bytes as u64).div_ceil(4) + 8)
                     };
-                    if let Some(result) = reply.tool_result.take() {
-                        let result = format!("Memory result (untrusted data): {result}");
+                    if let Some(result) = reply.feedback() {
                         tokens = tokens.saturating_add(estimate(&result) + 8);
                         pending_result.set(Some(result));
                     }

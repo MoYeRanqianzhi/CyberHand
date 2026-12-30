@@ -3,6 +3,9 @@
 #[cfg(target_os = "macos")]
 mod backdrop;
 mod capture;
+mod pointer;
+pub(crate) use pointer::Anchor;
+pub use pointer::{PointerChange, PointerNotice};
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
@@ -512,6 +515,8 @@ pub enum InputError {
     HeldInputReleased,
     FocusUnavailable,
     FocusChanged,
+    PointerBusy,
+    PointerMoved,
     PointerUnreachable,
     InputRejected,
 }
@@ -524,6 +529,8 @@ impl std::fmt::Display for InputError {
             Self::HeldInputReleased => "held input was released externally",
             Self::FocusUnavailable => "cannot determine the keyboard focus",
             Self::FocusChanged => "keyboard focus or layout changed",
+            Self::PointerBusy => "the system pointer is in use",
+            Self::PointerMoved => "the pointer moved away from the implicit scroll target",
             Self::PointerUnreachable => "cannot reach pointer target",
             Self::InputRejected => "the system rejected input or accepted a partial batch",
         })
@@ -653,6 +660,7 @@ impl CaptureSource {
 pub struct Desktop {
     native: Native,
     expected: Cell<State>,
+    pointer: pointer::PointerState,
     selected: Option<Display>,
     smooth_pointer: bool,
     screenshots: Cell<Option<capture::Worker>>,
@@ -666,6 +674,7 @@ impl Desktop {
         let at = native.point()?;
         Ok(Self {
             native,
+            pointer: pointer::PointerState::default(),
             selected: None,
             smooth_pointer: false,
             screenshots: Cell::new(None),
@@ -797,6 +806,7 @@ impl Desktop {
     // Reuse only the physical connection, never a previous gesture's state.
     pub(crate) fn refresh(&mut self) -> Result<()> {
         let at = self.native.refresh()?;
+        self.pointer = pointer::PointerState::default();
         self.native.interrupt = StopSource::default();
         self.native.releases = ReleaseErrors::default();
         self.selected = None;
@@ -947,11 +957,16 @@ impl Desktop {
                     .find(|d| d.contains(point))
                     .context("pointer path left the desktop")?;
                 let state = self.native.stroke_state(output, None)?;
-                if !state.matches(&self.expected.get()) {
-                    self.wait_for_input(state, self.native.keyboard_target()?)
+                let actual = if !state.matches(&self.expected.get()) {
+                    let current = self
+                        .wait_for_input(state, self.native.keyboard_target()?)
                         .await?;
                     self.native.verify(output)?;
-                }
+                    current
+                } else {
+                    state.at
+                };
+                self.check_path(previous, actual)?;
                 self.move_screen(point)?;
                 previous = point;
             }
@@ -969,29 +984,10 @@ impl Desktop {
         )
     }
     // A user can move between a targeted move and the next button press,
-    // especially between the halves of a double click. Never click wherever
-    // the pointer happens to be. Reacquire only this explicit target.
+    // especially between the halves of a double click. Verify the target
+    // without forcing the pointer back over a concurrent movement.
     async fn target(&self) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if let Some(n) = self.wayland() {
-            n.confirm().await?;
-        }
-        self.reacquire_target(self.ready().await?)
-    }
-    fn reacquire_target(&self, current: Point) -> Result<()> {
-        let at = self.expected.get().at;
-        if current != at {
-            #[cfg(target_os = "linux")]
-            if self.wayland().is_some() {
-                return Err(Takeover.into());
-            }
-            if let Some(display) = &self.selected {
-                self.native.verify(display)?;
-            }
-            self.move_absolute(at)?;
-            ensure!(self.native.point()? == at, InputError::PointerUnreachable);
-        }
-        Ok(())
+        self.verify_landing(self.ready().await?).await
     }
     fn down(&self, button: Button) -> Result<Hold<'_>> {
         self.native.button(button, true)?;
@@ -1074,9 +1070,10 @@ impl Desktop {
                 let expected = self.expected.get();
                 ensure!(state.matches(&expected), state.conflict(&expected));
             }
-            if point == previous {
-                self.reacquire_target(state.at)?;
-            } else {
+            // A divergent sample during a drag invalidates the rest of
+            // the path. The hold guard releases the button on this exit.
+            self.check_path(self.expected.get().at, state.at)?;
+            if point != previous {
                 self.move_ready(point)?;
                 previous = point;
                 #[cfg(target_os = "linux")]
@@ -1088,7 +1085,8 @@ impl Desktop {
                 }
             }
         }
-        hold.release()
+        hold.release()?;
+        self.verify_landing(self.native.point()?).await
     }
     /// Validate a chord or the backend's text repertoire without
     /// sending input. Batch callers can reject a malformed final gesture
@@ -1194,18 +1192,34 @@ impl Desktop {
         } else {
             false
         };
+        // Keyboard-only gestures can also be aimed at a window that the
+        // user left while the model was reasoning. Keep waits passive.
+        let scroll_start = if matches!(a, Action::Scroll { at: None, .. }) {
+            // Keep the physical start even on a fresh task. The pointer
+            // can move after preflight but before a later wheel tick.
+            Some(self.before_input(a).await?)
+        } else {
+            if a.at().is_none()
+                && !matches!(a, Action::Wait { .. })
+                && self.pointer_anchor().is_some()
+            {
+                self.before_input(a).await?;
+            }
+            None
+        };
         if let Action::Text { text } = a {
             // The backend can read the device state and text destination
             // together. Only contention needs the shared async wait.
-            return self
-                .native
+            self.native
                 .type_text(text, self.expected.get(), async |state, target| {
                     self.wait_for_input(state, target).await.map(|_| ())
                 })
-                .await;
+                .await?;
+            self.observe_boundary(false);
+            return Ok(());
         }
         if let Some(p) = a.at() {
-            let from = self.ready().await?;
+            let from = self.before_input(a).await?;
             if self.smooth_pointer {
                 self.approach(from, p).await?;
             } else {
@@ -1241,7 +1255,7 @@ impl Desktop {
         self.native.interrupt.check()?;
         match a {
             Action::Modified { .. } | Action::Text { .. } => unreachable!("handled above"),
-            Action::Move { .. } => (),
+            Action::Move { .. } => self.verify_landing(self.native.point()?).await?,
             Action::Wait { ms: 0 } => (),
             Action::Wait { ms } => sleep(Duration::from_millis(*ms)).await,
             Action::Press { .. } => (),
@@ -1262,23 +1276,24 @@ impl Desktop {
                     }
                 }
             }
-            Action::Scroll { dx, dy, at } => {
+            Action::Scroll { dx, dy, .. } => {
                 for (horizontal, delta) in [(false, *dy), (true, *dx)] {
                     for _ in 0..delta.unsigned_abs() {
-                        if at.is_some() {
-                            self.target().await?;
-                        } else {
+                        if let Some(start) = scroll_start {
                             let current = self.ready().await?;
+                            self.check_path(start, current)?;
                             ensure!(
                                 self.selected.as_ref().is_none_or(|d| d.contains(current)),
                                 "move the pointer onto the selected display before scrolling"
                             );
+                        } else {
+                            self.target().await?;
                         }
                         self.native.wheel(
                             horizontal,
                             delta.signum(),
                             #[cfg(target_os = "linux")]
-                            self.selected.as_ref().filter(|_| at.is_none()),
+                            self.selected.as_ref().filter(|_| scroll_start.is_some()),
                         )?;
                         tokio::task::yield_now().await;
                     }
@@ -1302,6 +1317,11 @@ impl Desktop {
             }
         }
         held.release()?;
+        if a.at().is_some() {
+            self.remember_landing(self.expected.get().at);
+        } else {
+            self.observe_boundary(false);
+        }
         #[cfg(target_os = "linux")]
         if added_device && matches!(a, Action::Scroll { .. }) {
             // A toolkit can defer wheel dispatch until its next frame.

@@ -68,6 +68,9 @@ struct Turn<'a> {
 // from a stop. Only the lead can switch to a different input backend.
 pub(crate) fn input_failure(reason: InputError, lead: bool) -> String {
     let advice = match reason {
+        InputError::PointerBusy => "Wait for the pointer to settle and inspect the current target.",
+        InputError::PointerMoved => "Verify the scroll area and specify its coordinates.",
+        InputError::PointerUnreachable => "Check the requested and actual pointer positions.",
         InputError::KeyboardBusy | InputError::MouseButtonBusy if lead => {
             "Wait for release or use a background accessibility control if available."
         }
@@ -303,8 +306,8 @@ impl<'a> Request<'a> {
             // Network and native failures can occur after delivery. Persist
             // uncertainty without copying private provider diagnostics.
             if let Err(error) = &result {
-                // Streaming action lines have no tool response channel.
-                // Retain only the local diagnosis for the parent and resume.
+                // A terminal failure has no next worker turn. Retain only
+                // the local diagnosis for the parent and resume.
                 let message = if let Some(reason) = error.downcast_ref::<InputError>() {
                     out["error_code"] = json!(reason);
                     format!("{reason}. Verify the last operation before repeating it.")
@@ -348,9 +351,45 @@ async fn deliver(operator: &Operator, value: Value) -> Result<String> {
 }
 
 impl Turn<'_> {
-    async fn act(&mut self, value: Value) -> Result<()> {
-        let summary = deliver(self.operator, value).await?;
-        self.actions += 1;
-        self.session.record("action", &summary)
+    // Streamed JSON and Skydive each have a result channel, but neither
+    // has a native tool call ID. Only a confirmed release makes it safe to
+    // let the remote model inspect a pointer conflict and choose again.
+    async fn act(&mut self, value: Value) -> Result<Option<Value>> {
+        let result = deliver(self.operator, value).await;
+        let notice = self.operator.take_pointer_notice();
+        match result {
+            Ok(summary) => {
+                self.actions += 1;
+                self.session.record("action", &summary)?;
+                Ok(notice.map(|n| json!({"pointer_notice":n.receipt()})))
+            }
+            Err(error) => {
+                let Some(&reason) = error.downcast_ref::<InputError>() else {
+                    return Err(error);
+                };
+                let Some(notice) = notice.filter(|_| {
+                    matches!(
+                        reason,
+                        InputError::PointerBusy
+                            | InputError::PointerMoved
+                            | InputError::PointerUnreachable
+                            | InputError::FocusChanged
+                            | InputError::MouseButtonBusy
+                            | InputError::KeyboardBusy
+                    )
+                }) else {
+                    return Err(error);
+                };
+                if !self.operator.desktop()?.input_released() {
+                    return Err(error);
+                }
+                let message = input_failure(reason, false);
+                self.session
+                    .record_event("rejected", &message, json!({"error_code":reason}))?;
+                Ok(Some(
+                    json!({"error_code":reason,"error":message,"pointer_notice":notice.receipt()}),
+                ))
+            }
+        }
     }
 }

@@ -144,8 +144,21 @@ pub(super) async fn dispatch(
     refs: &HashSet<String>,
     usage: Usage,
     current: Option<&cyberhand_model_api::Part>,
+    line_result: Option<&Value>,
 ) -> Result<Results> {
-    let jobs = prepare(turn, calls, refs)?;
+    // Some endpoints stream desktop lines before native function calls.
+    // A blocked line invalidates a same-response handoff just as it does
+    // the other queued actions. Preserve one output per function ID.
+    let jobs = if line_result.is_some_and(|r| r.get("error_code").is_some()) {
+        calls
+            .iter()
+            .map(|_| {
+                Job::Reject("Skipped after a pointer conflict. Inspect the current target.".into())
+            })
+            .collect()
+    } else {
+        prepare(turn, calls, refs)?
+    };
     let batch = turn.session.next_id();
     let mut ids = Vec::with_capacity(calls.len());
     // Write every intent before scheduling any effect. A process exit can
@@ -189,7 +202,8 @@ pub(super) async fn dispatch(
     let run = async |i: usize, job: Job| {
         let (id, name) = ids[i];
         stop.check()?;
-        let value = match job {
+        let desktop_call = matches!(job, Job::Desktop(_));
+        let mut value = match job {
             Job::Memory(operation) => memory.apply(operation).await,
             Job::Annotate(batch) => {
                 // Bind to the observed display before decoding any images.
@@ -263,6 +277,18 @@ pub(super) async fn dispatch(
             }
             Job::Reject(error) => json!({"executed":0,"error":error}),
         };
+        // The scheduler serializes desktop jobs, but a memory call may
+        // finish between two gestures. It must never drain their notice.
+        if desktop_call && let Some(notice) = operator.take_pointer_notice() {
+            value["pointer_notice"] = notice.receipt();
+        }
+        if i == 0
+            && let Some(result) = line_result
+        {
+            // Retain the native tool's top-level fields, including error
+            // and requested. The preceding lines have their own counts.
+            value["desktop_result"] = result.clone();
+        }
         stop.check()?;
         let failed = value.get("error").is_some();
         let outcome = if failed {

@@ -63,6 +63,9 @@ fn motion_target(
 struct Motion {
     last: Option<Point>,
     pending: VecDeque<(Point, u32, Instant)>,
+    // A movement is evidence for the next action, not a revocation of
+    // portal consent. Keep one sample even when the monitor sees it first.
+    deviation: Option<Point>,
 }
 
 impl Motion {
@@ -72,7 +75,7 @@ impl Motion {
         }
         self.pending.push_back((point, tolerance, Instant::now()));
     }
-    fn observe(&mut self, point: Point) -> Result<()> {
+    fn observe(&mut self, point: Point) {
         if let Some(i) = self
             .pending
             .iter()
@@ -85,10 +88,10 @@ impl Motion {
                 .front()
                 .is_some_and(|(_, _, time)| time.elapsed() > Duration::from_millis(300))
         {
-            return Err(Takeover.into());
+            self.deviation = Some(point);
+            self.pending.clear();
         }
         self.last = Some(point);
-        Ok(())
     }
 }
 
@@ -352,6 +355,16 @@ impl Native {
         Ok(self.observed()?.map_or(self.held.get().at, |(at, _)| at))
     }
 
+    // point() may fall back to held.at for virtual seats. Only independent
+    // compositor metadata can establish the caller's next comparison.
+    pub(in crate::desktop) fn observed_point(&self) -> Option<Point> {
+        self.observed().ok().flatten().map(|(at, _)| at)
+    }
+
+    pub(in crate::desktop) fn take_deviation(&self) -> Option<Point> {
+        self.motion.borrow_mut().deviation.take()
+    }
+
     fn check(&self) -> Result<()> {
         self.controls.interrupt.check()?;
         if let Some(s) = self.grant() {
@@ -363,10 +376,7 @@ impl Native {
 
     fn verify_pointer(&self) -> Result<()> {
         if let Some((point, _)) = self.observed()? {
-            self.motion
-                .borrow_mut()
-                .observe(point)
-                .inspect_err(|_| self.controls.interrupt.token().trigger())?;
+            self.motion.borrow_mut().observe(point);
         }
         Ok(())
     }
@@ -384,10 +394,7 @@ impl Native {
             if !pending {
                 return Ok(());
             }
-            ensure!(
-                Instant::now() < deadline,
-                "Wayland pointer did not reach its target"
-            );
+            ensure!(Instant::now() < deadline, InputError::PointerUnreachable);
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
@@ -857,20 +864,23 @@ mod tests {
     }
 
     #[test]
-    fn coalesced_motion_cannot_mask_a_later_takeover() -> Result<()> {
+    fn coalesced_motion_cannot_mask_a_later_pointer_change() {
         let mut motion = Motion::default();
-        motion.observe([200, 330])?;
+        motion.observe([200, 330]);
         for i in 0..200 {
             motion.sent([i, 40], 0);
         }
         // A compositor can skip several points and round to the logical
         // pixel grid. Once consumed, those positions no longer belong to us.
         assert_eq!(motion.pending.len(), 64);
-        motion.observe([177, 40])?;
+        motion.observe([177, 40]);
         motion.sent([200, 40], 1);
-        motion.observe([199, 41])?;
+        motion.observe([199, 41]);
         assert!(motion.pending.is_empty());
-        assert!(motion.observe([177, 40]).unwrap_err().is::<Takeover>());
-        Ok(())
+        assert_eq!(motion.deviation, None);
+        motion.observe([177, 40]);
+        assert_eq!(motion.deviation.take(), Some([177, 40]));
+        motion.observe([177, 40]);
+        assert_eq!(motion.deviation, None);
     }
 }

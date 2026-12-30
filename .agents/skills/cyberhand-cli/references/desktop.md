@@ -72,7 +72,11 @@ To glide before a coordinate gesture use `cyberhand use --smooth click 120 80`. 
 
 Use `left` (default), `right` or `middle` after click, double or drag. For stroke use `--button` before the points. Append `--duration-ms 400` to hold a press or click. Append `--modifiers ctrl+shift` to click, double, drag, stroke or scroll.
 
-On `keyboard_busy` or `mouse_button_busy`, wait for release or use a background control. On `focus_changed`, check the active window and field. Inspect the result before retrying a gesture. In a batch, `failed_index` starts at zero and `executed` counts complete operations. Even a count of zero can mean partial input. If only the screenshot failed, request a new screenshot.
+Reuse the desktop session to detect movement between calls. Check `pointer_notice` even on success. Its `previous`, `actual` and `target` fields use physical desktop pixels, including with `--display`. A stable move can be followed by a successful action. Read the result before repeating it. Pointer movement alone does not stop the task.
+
+On `pointer_busy`, wait for movement to settle. On `pointer_moved`, check the scroll area and supply `--at X Y`. On `pointer_unreachable`, compare the target and actual positions. On `focus_changed`, check the active window and field. On `keyboard_busy` or `mouse_button_busy`, wait for release or use a background control.
+
+Inspect the result before retrying a gesture. In a batch, `failed_index` starts at zero and `executed` counts complete operations. Even a count of zero can mean partial input. If only the screenshot failed, request a new screenshot.
 
 ## Address controls
 

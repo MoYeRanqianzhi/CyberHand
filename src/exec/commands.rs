@@ -259,6 +259,7 @@ impl Commands {
         let mut results = vec![];
         let mut finish = None;
         let mut sent_status = false;
+        let mut blocked = false;
         for Update {
             id,
             op,
@@ -283,6 +284,12 @@ impl Commands {
             }
             let mut receipt = json!({"status":"succeeded"});
             match kind {
+                // Every ID still receives a durable receipt. Otherwise a
+                // repeated update could execute the stale tail on retry.
+                _ if blocked && kind != "inspect" => {
+                    receipt = json!({"status":"failed","code":"skipped_after_input_failure",
+                        "output":{"error":"Skipped after a pointer conflict. Inspect the current target."}});
+                }
                 "inspect" => {
                     if self.inspection.is_none() {
                         receipt["output"] =
@@ -326,7 +333,16 @@ impl Commands {
                     });
                 }
                 _ => match action(kind, c, size) {
-                    Ok(a) => turn.act(serde_json::to_value(a)?).await?,
+                    Ok(a) => {
+                        if let Some(feedback) = turn.act(serde_json::to_value(a)?).await? {
+                            if let Some(code) = feedback.get("error_code") {
+                                receipt["status"] = json!("failed");
+                                receipt["code"] = code.clone();
+                                blocked = true;
+                            }
+                            receipt["output"] = feedback;
+                        }
+                    }
                     Err(reason) => {
                         // action() only exposes fixed field diagnostics and
                         // display bounds. The command and parser sources can

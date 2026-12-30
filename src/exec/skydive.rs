@@ -214,6 +214,9 @@ async fn events(
     .await
     .context("Skydive session did not become ready")??;
     let source = turn.operator.desktop()?.capture_source().await?;
+    // Start the comparison once. The video encoder keeps running while
+    // the peer reasons and must not advance the pointer independently.
+    turn.operator.desktop()?.observe_pointer();
     let frames = turn.frames;
     let commands = async {
         send(

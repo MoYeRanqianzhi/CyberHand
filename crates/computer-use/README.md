@@ -200,6 +200,10 @@ let extend = Action::Coordinate(desktop::Action::Hold {
 
 `desktop::pointer()?` 返回系统指针的全桌面坐标和所在的 `Option<Display>`。Wayland 可能需要屏幕共享授权。如果合成器没有提供可见指针的位置，查询会报错。X11 根窗口的空隙可能没有对应屏幕。通过 `Action::Pointer` 可在其他任务操作鼠标时读取 `info["data"]["at"]`，不会启动任务。指定 `Options.display` 后返回该屏的局部坐标，指针在其他屏幕时会报错。
 
+处理坐标请求时，在消费 `Response` 前检查 `response.user_stopped()` 和 `response.pointer_notice()`。后者返回 `Option<desktop::PointerNotice>`，成功和出错时都可能出现。复用同一桌面会话时，`previous`、`actual`、`target` 均用全桌面物理像素，`actual` 指检测到变化时的读数。指针移动不触发停止。遇到 `InputError::PointerBusy`、`PointerMoved`、`PointerUnreachable` 或 `FocusChanged`，请检查已发送的输入和当前目标，再决定如何继续。
+
+直接使用 `Desktop` 时，在向决策方交付新画面时调用 `observe_pointer()`，不要为后台丢弃的帧更新基准。每批动作后用 `Desktop::take_pointer_notice()` 或 `Operator::take_pointer_notice()` 取出合并后的提示。`PointerNotice::receipt()` 生成与 CLI 一致的 JSON。无障碍操作不采样系统指针。
+
 默认截主屏，指针使用可跨屏的全桌面物理坐标。截图结果的 `display`、`origin`、`width` 和 `height` 描述图片在桌面中的位置。主屏原点也可能偏离 `[0, 0]`。传入 `Options { display: Some(output.id.clone()), ..Options::default() }` 可将截图和指针动作绑定到同一块屏幕，坐标从该屏左上角开始。每个请求独立选屏，恢复任务不会恢复屏幕选择。选屏不改变键盘焦点。
 
 `Display::contains` 接受全桌面坐标，`Display::desktop_point` 将屏内坐标转换为全桌面坐标，`Display::local_point` 执行逆向转换。两种转换均拒绝超出该屏的点。已经通过 `Options.display` 指定屏幕时，直接传入图像坐标即可。X11 缺少 RandR 1.5 时只提供根窗口这一块逻辑屏幕。
