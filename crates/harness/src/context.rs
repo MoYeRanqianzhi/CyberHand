@@ -498,6 +498,8 @@ impl App {
                 config.agent.model.clone_from(&model);
                 config.agent.effort = effort;
                 config.agent.ultrahand = ultrahand;
+                // An out-of-band summary has no user task or hosted clock.
+                config.agent.persistent = false;
                 // Manual and idle compaction may precede the next user
                 // message. Carry only the activation into the checkpoint.
                 let user_voice = match config.models.get(&model) {

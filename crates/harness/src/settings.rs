@@ -18,6 +18,9 @@ pub enum Setting {
     Model(String),
     Effort(String, Option<String>),
     Ultrahand(bool),
+    // A popup may outlive a remote model change. Carry the profile
+    // the user actually saw so a stale click cannot affect another one.
+    Persistent(String, bool),
     Glass(bool),
     GlassAnnotations(bool),
     TrafficLights(bool),
@@ -187,6 +190,21 @@ impl Controls {
                 }
                 .into(),
                 ..Item::new(label, Command::Apply(setting, true))
+            });
+        }
+        if self.supports_persistent() {
+            let enabled = self.persistent();
+            rows.push(Item {
+                hint: if enabled {
+                    tr("开启", "On")
+                } else {
+                    tr("关闭", "Off")
+                }
+                .into(),
+                ..Item::new(
+                    tr("持续模式", "Persistent reasoning"),
+                    Command::Apply(Setting::Persistent(self.selected.clone(), !enabled), true),
+                )
             });
         }
         rows.push(Item {
@@ -431,6 +449,7 @@ impl Setting {
             Self::FrostedGlass(value) => ("frosted_glass", value.to_string()),
             Self::SmoothPointer(value) => ("smooth_pointer", value.to_string()),
             Self::Ultrahand(value) => ("ultrahand", value.to_string()),
+            Self::Persistent(_, value) => ("persistent", value.to_string()),
             Self::KeepOpenAfterSend(value) => ("keep_open_after_send", value.to_string()),
             Self::AutoRecordNextTurn(value) => ("auto_record_next_turn", value.to_string()),
             Self::VoiceWake(enabled) => {

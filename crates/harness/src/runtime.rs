@@ -224,6 +224,9 @@ impl Engine {
             );
             let effort = controls.level.clone();
             let ultrahand = controls.ultrahand();
+            // Freeze both independent modes at admission. Toggling a
+            // setting while a tool runs affects the next user request.
+            let persistent = controls.persistent();
             let smooth = controls.app.smooth_pointer;
             let session = controls.app.pinned_session.clone();
             self.sequence += 1;
@@ -277,6 +280,7 @@ impl Engine {
                         config.agent.model = model;
                         config.agent.effort = effort;
                         config.agent.ultrahand = ultrahand;
+                        config.agent.persistent = persistent;
                         let options = agent::Options {
                             session,
                             ..Default::default()

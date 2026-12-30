@@ -196,6 +196,12 @@ Without a pin the current Harness instance keeps a separate temporary drawing."
         #[arg(long, requires = "value")]
         temporary: bool,
     },
+    /// Inspect or change persistent reasoning on a supported Responses model.
+    Persistent {
+        value: Option<Switch>,
+        #[arg(long, requires = "value")]
+        temporary: bool,
+    },
     /// Ease physical pointer movement on the next desktop task.
     SmoothPointer {
         value: Switch,
@@ -339,6 +345,7 @@ pub(super) fn public_result(mut report: Value) -> Value {
                     | "sources"
                     | "model"
                     | "effort"
+                    | "persistent"
                     | "usage"
             )
         });
@@ -991,6 +998,8 @@ impl App {
         status["frosted_glass"] = json!(c.app.frosted_glass);
         status["smooth_pointer"] = json!(c.app.smooth_pointer);
         status["ultrahand"] = json!(c.ultrahand());
+        status["supports_persistent"] = json!(c.supports_persistent());
+        status["persistent"] = json!(c.persistent());
         status["keep_open_after_send"] = json!(c.app.keep_open_after_send);
         status["auto_record_next_turn"] = json!(c.app.auto_record_next_turn);
         status["next_recording_pending"] = json!(input.next_take_pending());
@@ -1387,6 +1396,17 @@ impl App {
                 };
                 return self.control_setting(Setting::Ultrahand(value == Switch::On), temporary);
             }
+            Persistent { value, temporary } => {
+                if !self.controls.supports_persistent() {
+                    return error("persistent_unavailable");
+                }
+                let Some(value) = value else {
+                    return self.remote_status();
+                };
+                let setting =
+                    Setting::Persistent(self.controls.selected.clone(), value == Switch::On);
+                return self.control_setting(setting, temporary);
+            }
             SmoothPointer { value, temporary } => {
                 return self
                     .control_setting(Setting::SmoothPointer(value == Switch::On), temporary);
@@ -1550,6 +1570,7 @@ impl App {
         match result {
             Ok(()) => self.remote_status(),
             Err(SettingsError::Register(_)) => error("shortcut_conflict"),
+            Err(SettingsError::PersistentUnavailable) => error("persistent_unavailable"),
             Err(SettingsError::Annotations(_)) => error("annotation_unavailable"),
             Err(SettingsError::Save(_)) => error("save_failed"),
         }
@@ -1566,6 +1587,13 @@ mod tests {
     fn typed_control_commands_do_not_launch_a_second_editor() {
         let cases = [
             (vec!["status"], Operation::Status),
+            (
+                vec!["persistent", "on", "--temporary"],
+                Operation::Persistent {
+                    value: Some(Switch::On),
+                    temporary: true,
+                },
+            ),
             (
                 vec!["uniform-text", "on", "--temporary"],
                 Operation::UniformText {

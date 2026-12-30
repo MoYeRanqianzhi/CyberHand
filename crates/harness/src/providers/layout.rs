@@ -1082,18 +1082,42 @@ impl Ui<'_, '_> {
             }
         }
 
+        // Capability and activation live in different places. This form
+        // declares support only. The active profile owns the runtime switch.
+        // Wrap the last control before an English label could hit its knob.
+        let eligible = f.can_offer_persistent();
+        let wrap = eligible && w < 510.;
+        let column = if eligible && !wrap {
+            (w - 32.) / 3.
+        } else {
+            half
+        };
         self.switch(
-            r(x, y + 226., half, 32.),
+            r(x, y + 226., column, 32.),
             "tools",
             tr("工具调用", "Tool calling"),
             f.enabled("tools"),
         );
         self.switch(
-            r(second, y + 226., half, 32.),
+            r(x + column + 16., y + 226., column, 32.),
             "web_search",
             tr("服务端搜索", "Hosted search"),
             f.enabled("web_search"),
         );
+        if eligible {
+            let (left, top) = if wrap {
+                (x, y + 268.)
+            } else {
+                (x + 2. * (column + 16.), y + 226.)
+            };
+            self.switch(
+                r(left, top, column, 32.),
+                "supports_persistent",
+                tr("支持持续模式", "Persistent"),
+                f.enabled("supports_persistent"),
+            );
+        }
+        let y = y + if wrap { 42. } else { 0. };
         self.p.rule(r(x, y + 276., w, 1.));
         self.efforts(r(x, y + 315., half, 37.), f);
         self.select(

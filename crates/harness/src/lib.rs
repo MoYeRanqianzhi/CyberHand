@@ -1316,6 +1316,7 @@ impl Preview {
 #[derive(Debug)]
 enum SettingsError {
     Register(anyhow::Error),
+    PersistentUnavailable,
     Annotations(anyhow::Error),
     Save(anyhow::Error),
 }
@@ -1815,6 +1816,11 @@ impl App {
     }
 
     fn apply(&mut self, setting: Setting, save: bool) -> Result<(), SettingsError> {
+        if let Setting::Persistent(id, _) = &setting
+            && (id != &self.controls.selected || !self.controls.supports_persistent())
+        {
+            return Err(SettingsError::PersistentUnavailable);
+        }
         // Withdrawing microphone consent takes effect before any disk I/O.
         // A failed write must never keep the current listener running.
         match setting {
@@ -1887,6 +1893,7 @@ impl App {
             }
             Setting::SmoothPointer(enabled) => self.controls.app.smooth_pointer = enabled,
             Setting::Ultrahand(enabled) => self.controls.app.ultrahand = Some(enabled),
+            Setting::Persistent(_, enabled) => self.controls.app.persistent = Some(enabled),
             Setting::KeepOpenAfterSend(enabled) => self.controls.app.keep_open_after_send = enabled,
             Setting::AutoRecordNextTurn(true) => self.set_auto_record(true),
             Setting::VoiceWake(true) => self.set_voice_wake(true),
@@ -2240,6 +2247,10 @@ impl App {
                 let message = match result {
                     Ok(()) if save => c.tr("已保存设置", "Settings saved"),
                     Ok(()) => c.tr("仅本次运行生效", "Applied for this session"),
+                    Err(SettingsError::PersistentUnavailable) => c.tr(
+                        "模型已切换或不支持持续模式",
+                        "Model changed or persistent reasoning unavailable",
+                    ),
                     Err(SettingsError::Save(e)) => {
                         eprintln!("Cannot save settings: {e:#}");
                         if disabling_mic {
@@ -3147,7 +3158,8 @@ impl ApplicationHandler<Event> for App {
         let now = Instant::now();
         // Share the editor's normal animation tick. Changing a setting
         // from the command picker, /reload or IPC follows the same path.
-        let modes = u8::from(self.controls.ultrahand()) * render::activation::ULTRAHAND;
+        let modes = (u8::from(self.controls.ultrahand()) * render::activation::ULTRAHAND)
+            | (u8::from(self.controls.persistent()) * render::activation::PERSISTENT);
         let visible = self.preview.as_ref().is_some_and(|v| !v.occluded) && self.snip.is_none();
         let pulse = self.activation.sample(modes, visible, now);
         if let Some(view) = &mut self.preview {

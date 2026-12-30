@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 pub(crate) const ULTRAHAND: u8 = 1;
+pub(crate) const PERSISTENT: u8 = 2;
 const DURATION: Duration = Duration::from_millis(1150);
 
 #[derive(Default)]
@@ -62,4 +63,19 @@ fn activation_waits_for_the_editor_and_never_replays_on_refocus() {
     assert_eq!(light.sample(0, true, end), 0.);
     assert_eq!(light.sample(ULTRAHAND, false, end), 0.);
     assert_eq!(light.sample(0, true, end), 0.);
+}
+
+#[test]
+fn activation_joins_pending_modes_and_only_lights_newly_enabled_bits() {
+    let now = Instant::now();
+    let mut light = ActivationLight::default();
+    let both = ULTRAHAND | PERSISTENT;
+    assert_eq!(light.sample(PERSISTENT, false, now), 0.);
+    assert_eq!(light.sample(both, false, now), 0.);
+    assert_eq!(light.sample(both, true, now), 3.);
+    assert_eq!(light.sample(PERSISTENT, true, now + DURATION / 2), 2.5);
+    assert_eq!(light.sample(PERSISTENT, true, now + DURATION), 0.);
+    assert_eq!(light.sample(both, true, now + DURATION), 1.);
+    assert_eq!(light.sample(ULTRAHAND, true, now + DURATION * 2), 0.);
+    assert_eq!(light.sample(both, true, now + DURATION * 2), 2.);
 }
