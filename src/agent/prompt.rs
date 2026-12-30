@@ -147,6 +147,17 @@ impl Setup<'_> {
         } else {
             prompt.push_str(CLI_HANDOFF);
         }
+        // Only the lead agent coordinates the work. In particular, do
+        // not amplify the preference recursively, advertise workflows
+        // to CLI runs, or suggest delegation on the duplex voice path
+        // (which builds its instructions separately via describe).
+        let agent = &self.config.agent;
+        if !self.child && agent.ultrahand && agent.max_subagents > 0 {
+            prompt.push_str("\n\nUltrahand mode is on. Proactively delegate independent work to subagents when parallelism helps. Keep the critical path moving locally and integrate their results.");
+            if self.skill_scope().workflows {
+                prompt.push_str(" Consider workflows for repeated or structured parallel tasks.");
+            }
+        }
         self.describe(&mut prompt, client, root, log, user_instructions, skills);
         prompt
     }

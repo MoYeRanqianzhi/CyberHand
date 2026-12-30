@@ -1876,6 +1876,7 @@ impl App {
                 self.sync_appearance();
             }
             Setting::SmoothPointer(enabled) => self.controls.app.smooth_pointer = enabled,
+            Setting::Ultrahand(enabled) => self.controls.app.ultrahand = Some(enabled),
             Setting::KeepOpenAfterSend(enabled) => self.controls.app.keep_open_after_send = enabled,
             Setting::AutoRecordNextTurn(true) => self.set_auto_record(true),
             Setting::VoiceWake(true) => self.set_voice_wake(true),

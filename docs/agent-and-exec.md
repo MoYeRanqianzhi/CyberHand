@@ -165,6 +165,8 @@ HTTP 模式按模型的 `context_window` 自动压缩，建议填入实际部署
 
 在 [models.json](configuration.md#modelsjson) 配置渠道和模型后，用 `cyberhand models` 找到支持文字输入、文字输出和工具调用的模型。用 `--model` 或 `config.json` 中的 `agent.model` 指定主模型，省略时不会借用 `exec.model`。推理强度依次取 `--effort`、同一模型的 `agent.effort` 和模型的 `default_effort`。
 
+可用 `cyberhand agent --ultrahand "检查实现并独立复核测试覆盖"` 鼓励主代理并行分派适合独立完成的工作。是否分派由主代理判断。开启后仍可单独指定 `--effort`，`max_subagents` 为零时不提示分派。Harness 提供工作流工具时也会提示主代理按需使用，子代理自身不会重复收到这项提示。
+
 ```sh
 cyberhand agent --model local/vision --no-shell "核对订单金额" "@订单 明细.csv"
 cyberhand agent --model local/vision --no-shell --continue --output report.md "把差异整理成 Markdown 报告"

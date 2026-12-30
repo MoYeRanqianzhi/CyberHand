@@ -21,6 +21,9 @@ pub struct AppSettings {
     // Absence inherits the shared setting for this profile. An explicit
     // null requests the model default even if the CLI sets an override.
     pub efforts: BTreeMap<String, Option<String>>,
+    // An omitted override follows the CLI. A temporary choice only
+    // changes this in-memory copy, never another profile's effort.
+    pub ultrahand: Option<bool>,
     pub idle_compact: Option<crate::context::IdleCompact>,
     pub wake: Option<Wake>,
     pub attach: Option<Wake>,
@@ -64,6 +67,7 @@ impl Default for AppSettings {
         Self {
             model: None,
             efforts: BTreeMap::new(),
+            ultrahand: None,
             idle_compact: None,
             wake: Some(Wake::default()),
             attach: Some(Shortcut::Attach.preset()),
@@ -322,6 +326,7 @@ pub(super) struct LoadedModels {
     models: BTreeMap<String, Arc<Model>>,
     agent_model: String,
     agent_effort: Option<String>,
+    ultrahand: bool,
     exec: Exec,
 }
 
@@ -343,6 +348,7 @@ impl LoadedModels {
     pub(super) fn matches_catalog(&self, config: &Config) -> bool {
         self.agent_model == config.agent.model
             && self.agent_effort == config.agent.effort
+            && self.ultrahand == config.agent.ultrahand
             && self.exec == config.exec
             && self.models.len() == config.models.len()
             && self.models.keys().all(|id| self.check(config, id).is_ok())
@@ -531,6 +537,7 @@ impl Controls {
                 .collect(),
             agent_model: config.agent.model.clone(),
             agent_effort: config.agent.effort.clone(),
+            ultrahand: config.agent.ultrahand,
             exec: config.exec.clone(),
         });
         let profiles = config
@@ -559,6 +566,7 @@ impl Controls {
                                 model: loaded.models[id].clone(),
                                 profile: id.clone(),
                                 speech,
+                                ultrahand: app.ultrahand.unwrap_or(config.agent.ultrahand),
                                 session: None,
                             }
                         }),
@@ -732,6 +740,7 @@ impl Controls {
             return None;
         }
         let mut route = self.profiles.get(&self.selected)?.live_audio.clone()?;
+        route.ultrahand = self.ultrahand();
         route.session.clone_from(&self.app.pinned_session);
         Some(route)
     }
@@ -818,6 +827,10 @@ impl Controls {
         } else {
             &self.selected
         }
+    }
+
+    pub fn ultrahand(&self) -> bool {
+        self.app.ultrahand.unwrap_or(self.loaded.ultrahand)
     }
 
     pub fn effective_effort(&self) -> Option<&str> {
@@ -963,6 +976,18 @@ impl Controls {
         items.extend([
             ("model", self.tr("切换主模型", "Main model"), Models),
             ("effort", self.tr("思考强度", "Reasoning effort"), Efforts),
+            (
+                "ultrahand",
+                if self.ultrahand() {
+                    self.tr("关闭 Ultrahand 模式", "Turn off Ultrahand")
+                } else {
+                    self.tr(
+                        "开启 Ultrahand 并行协作",
+                        "Turn on Ultrahand for parallel work",
+                    )
+                },
+                Apply(Setting::Ultrahand(!self.ultrahand()), true),
+            ),
             (
                 "providers",
                 self.tr("配置渠道与模型", "Manage providers and models"),

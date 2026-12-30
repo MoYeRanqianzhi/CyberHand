@@ -72,6 +72,8 @@ Saving in the editor or pressing F5 keeps valid temporary levels across models. 
 
 Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves the choice, S keeps it until reload or exit. Harness stores its own overrides in `app.json`, for example `{"model":"example/main","efforts":{"example/main":"high"}}`. A null level selects the model default. Shared defaults live in `config.json`. Shell defaults to enabled. Add `exec.model` to allow desktop delegation.
 
+Use `/ultrahand` to toggle proactive parallel work, or choose it in `/settings`. Run `chh ultrahand` to inspect and `chh ultrahand on --temporary` to enable for this session. The optional `app.json` boolean `ultrahand` overrides `agent.ultrahand`. It guides the lead agent when delegation is available, preserves effort and keeps the shared subagent limit.
+
 ```json
 {
   "agent": {"model": "example/main", "effort": "low", "shell": false},

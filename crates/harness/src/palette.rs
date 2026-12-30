@@ -391,6 +391,41 @@ impl Panel {
         let (name, arg) = query
             .split_once(char::is_whitespace)
             .map_or((query, ""), |(name, arg)| (name, arg.trim()));
+        // A bare mode command toggles the current choice. Explicit on/off
+        // is idempotent for pasted commands. An incomplete argument must
+        // never fall through to a fuzzy match for an unrelated action.
+        if name == "ultrahand" {
+            let current = c.ultrahand();
+            let mut rows = Vec::new();
+            for enabled in [!current, current] {
+                let label = if enabled { "on" } else { "off" };
+                if label.starts_with(arg) {
+                    rows.push(Item::choice(
+                        format!("/{name} {label}"),
+                        if enabled {
+                            c.tr("开启", "Enable")
+                        } else {
+                            c.tr("关闭", "Disable")
+                        }
+                        .into(),
+                        Command::Apply(Setting::Ultrahand(enabled), true),
+                        current == enabled,
+                    ));
+                }
+            }
+            let mut panel = Self::choices(
+                c.tr(
+                    "Ultrahand    Enter 保存    S 仅本次",
+                    "Ultrahand    Enter Save    S This session",
+                ),
+                rows,
+            );
+            // Keep the check on the current state but preselect the
+            // opposite action, matching the bare command in the list.
+            panel.selected = 0;
+            panel.source = Some(query.into());
+            return panel;
+        }
         // Only a fully typed command with a nonempty instruction can
         // authorize sharing. Fuzzy selection only completes the prefix.
         if name == LIVE_COMMAND && !arg.is_empty() {
@@ -573,6 +608,16 @@ impl Panel {
     /// While typing `/model s…`, S is part of the filter. It only becomes
     /// a shortcut once the list owns navigation or the picker is standalone.
     pub fn temporary_choice(&self) -> bool {
+        if matches!(
+            self.selected_item().and_then(|i| i.command.as_ref()),
+            Some(Command::Apply(Setting::Ultrahand(_), _))
+        ) {
+            return self.navigated
+                || self
+                    .source
+                    .as_ref()
+                    .is_none_or(|s| s.split_whitespace().next() == Some("ultrahand"));
+        }
         (self.navigated || self.source.is_none())
             && matches!(
                 self.selected_item().and_then(|i| i.command.as_ref()),
@@ -997,6 +1042,9 @@ impl Panel {
             let (name, arg) = s
                 .split_once(char::is_whitespace)
                 .map_or((s.as_str(), ""), |(n, a)| (n, a.trim()));
+            if arg.is_empty() && name == "ultrahand" {
+                return Some(command);
+            }
             if arg.is_empty() && matches!(name, "model" | "effort") {
                 return Some(if command == Command::Providers {
                     command
@@ -1848,10 +1896,47 @@ mod tests {
     }
 
     #[test]
+    fn ultrahand_switch_inherits_and_only_saves_the_requested_preference() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        std::fs::write(home.join("config.json"), r#"{"agent":{"ultrahand":true}}"#)?;
+        let app = home.join("app.jsonc");
+        std::fs::write(&app, "{ // retain\n \"efforts\":{\"lab/a\":\"max\"}\n}")?;
+        let mut c = Controls::default();
+        c.load(home)?;
+        assert!(c.ultrahand());
+        let panel = Panel::query(&c, Task::Idle, "ultrahand");
+        assert_eq!(
+            panel.accept(),
+            Some(Command::Apply(Setting::Ultrahand(false), true))
+        );
+        assert!(panel.temporary_choice());
+        assert_eq!(
+            Panel::query(&c, Task::Idle, "ultrahand on").accept(),
+            Some(Command::Apply(Setting::Ultrahand(true), true))
+        );
+        assert!(
+            Panel::query(&c, Task::Idle, "ultrahand invalid")
+                .accept()
+                .is_none()
+        );
+        Setting::Ultrahand(false).save(home)?;
+        c.load(home)?;
+        assert!(!c.ultrahand());
+        assert_eq!(c.app.efforts["lab/a"].as_deref(), Some("max"));
+        assert!(std::fs::read_to_string(app)?.contains("// retain"));
+        Ok(())
+    }
+
+    #[test]
     fn wayland_settings_only_offer_available_actions() {
         let panel = Controls::default().settings(true);
-        assert_eq!(panel.rows.len(), 10);
-        assert_eq!(panel.rows[9].command, Some(Command::Providers));
+        assert_eq!(panel.rows.len(), 11);
+        assert_eq!(
+            panel.rows[9].command,
+            Some(Command::Apply(Setting::Ultrahand(true), true))
+        );
+        assert_eq!(panel.rows[10].command, Some(Command::Providers));
         for (row, setting) in panel.rows[6..9].iter().zip([
             Setting::TrafficLights(!cfg!(target_os = "macos")),
             Setting::UniformText(true),

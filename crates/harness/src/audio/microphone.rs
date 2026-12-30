@@ -40,6 +40,10 @@ pub struct Route {
     pub model: Arc<Model>,
     pub session: Option<String>,
     pub speech: bool,
+    // The socket may be opened before a message is submitted. Carry
+    // temporary prompt choices in its identity so a stale prefix cannot
+    // be reused on a later turn with a different collaboration mode.
+    pub ultrahand: bool,
 }
 
 pub(super) struct Upload {
@@ -114,7 +118,8 @@ impl Route {
         sent: &AtomicBool,
     ) -> Result<LiveAudio> {
         let mut frame = packets.recv().await.context("no microphone packets")?;
-        let config = Config::read(&self.home)?;
+        let mut config = Config::read(&self.home)?;
+        config.agent.ultrahand = self.ultrahand;
         let app: AppSettings = cyberhand_config::read_jsonc(&self.home, "app")?;
         ensure!(
             self.session == app.pinned_session

@@ -223,6 +223,7 @@ impl Engine {
                 "model does not support live screen sharing"
             );
             let effort = controls.level.clone();
+            let ultrahand = controls.ultrahand();
             let smooth = controls.app.smooth_pointer;
             let session = controls.app.pinned_session.clone();
             self.sequence += 1;
@@ -275,6 +276,7 @@ impl Engine {
                         config.cursor.smooth = smooth;
                         config.agent.model = model;
                         config.agent.effort = effort;
+                        config.agent.ultrahand = ultrahand;
                         let options = agent::Options {
                             session,
                             ..Default::default()
