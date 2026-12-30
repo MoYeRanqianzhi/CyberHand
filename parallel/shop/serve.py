@@ -36,8 +36,14 @@ class Catalog(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy",
                          "default-src 'self'; script-src 'unsafe-inline'; "
                          "style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            # Opening the first product cancels outstanding thumbnails from
+            # the index. The browser has already left, so there is no socket
+            # for a retry. Let real read errors and bad routes surface above.
+            self.close_connection = True
 
     def log_message(self, *_):
         pass
