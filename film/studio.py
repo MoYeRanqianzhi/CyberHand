@@ -130,18 +130,3 @@ class Studio:
         self.sprite(None, x, y, 96*k, 96*k, color=color or "#ffffff",
                     alpha=alpha, depth=depth, roll=roll, kind=2,
                     arrow=(self.time+x*.0008, 1. if color else 0., 1.-(1.-phase)**2))
-
-    def finish(self):
-        # Keep the same linear-light to display transform as the wall.
-        # Bind the lenses even when idle so the last GitHub pixel can
-        # cut exactly into the first screen in the following 3-D shot.
-        self.ctx.disable(gl.BLEND)
-        st = self.stage
-        st.final.use()
-        st.raw.filter = (gl.LINEAR, gl.LINEAR)
-        st.raw.use(0)
-        st.name.use(1)
-        st.finish["mode"] = 0
-        st.finish["t"] = self.time
-        st.finish["unit"] = .01
-        st.quad.render(gl.TRIANGLES, vertices=3)

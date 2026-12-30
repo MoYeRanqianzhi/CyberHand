@@ -11,7 +11,7 @@ from PIL import Image
 import desks
 import geometry as geo
 from lettering import release, wordmark
-from reels import CACHE, WALL, FPS, END
+from reels import CACHE, CREW, EDIT, AUDIT, DEVELOP, RELEASE, WALL, FPS
 
 GL = Path(__file__).parent / "gl"
 
@@ -32,6 +32,47 @@ def texture(ctx, a, mip=True):
     return mat
 
 
+def shutter(t):
+    """Integrate only within a shot. The high-speed camera move over
+    thousands of physical black seams needs a longer exposure than a
+    hovering pointer. Reduce it smoothly as the silhouette settles.
+    """
+    if t >= WALL:
+        local = t-WALL
+        amplitude = geo.ramp(local, .17, 1.3)*(1.-geo.ramp(local, 9.95, 11.48))
+        fast = geo.ramp(local, 4.1, 7.53)
+        fraction = (.44+.38*fast)*amplitude
+        count = 19 if fast > .42 else 11
+    else:
+        fraction, count = 0., 5
+        for start,end,exposure in ((.30,1.84,.40),(6.34,CREW,.51),(CREW,EDIT,.49),
+                                  (EDIT+1.,AUDIT-.16,.47),(AUDIT+1.54,AUDIT+2.67,.31),
+                                  (DEVELOP+1.64,DEVELOP+2.93,.38),(RELEASE+.41,WALL,.35)):
+            if start < t < end:
+                fraction=exposure*geo.ramp(t,start,start+.12)*(1.-geo.ramp(t,end-.12,end))
+                break
+        # At UHD a rapid desk-to-desk pan can cross 120 physical
+        # pixels per frame. Five spaced copies of the typography would
+        # look like a set of echoes. Raise the density only while the
+        # camera or the indexed panels actually cover that distance.
+        if CREW<t<EDIT:
+            local=t-CREW
+            count=9
+            for a,b,samples in ((1.20,2.00,65),(2.51,3.42,61),
+                                (3.94,5.19,51),(6.34,7.50,47)):
+                if a<local<b:
+                    count=samples
+        elif EDIT<t<AUDIT:
+            count=19 if EDIT+1.20<t<EDIT+6.3 else 7
+        elif 6.39<t<CREW:
+            count=23
+        elif 1.60<t-AUDIT<2.64 or .80<t<1.72:
+            count=25
+    if fraction < .008:
+        return (t,)
+    return tuple(t+fraction*((j+.5)/count-.5)/FPS for j in range(count))
+
+
 class Stage:
     def __init__(self,width, crowd=True):
         self.w, self.h=width, width*9//16
@@ -41,6 +82,12 @@ class Stage:
         self.raw=ctx.texture(self.size,4,dtype="f2")
         self.raw.repeat_x=self.raw.repeat_y=False
         self.raw_frame=ctx.framebuffer(self.raw,ctx.depth_renderbuffer(self.size))
+        self.shutter=ctx.program(vertex_shader=source("full.vert"),fragment_shader=source("shutter.frag"))
+        self.contact=ctx.vertex_array(self.shutter,[])
+        self.shutter["instant"]=0
+        self.exposure=ctx.texture(self.size,4,dtype="f2")
+        self.exposure.repeat_x=self.exposure.repeat_y=False
+        self.accum=ctx.framebuffer(self.exposure)
         self.rgb=ctx.texture(self.size,3)
         self.final=ctx.framebuffer(self.rgb)
         self.finish=ctx.program(vertex_shader=source("full.vert"),fragment_shader=source("finish.frag"))
@@ -85,7 +132,7 @@ class Stage:
         self.raw_frame.use()
         self.raw_frame.clear(0.,0.,0.,1.,depth=1.)
         ctx.enable_only(gl.DEPTH_TEST)
-        span,rot,aim,unit=geo.optics(t)
+        span,rot,aim,_=geo.optics(t)
         self.lamps["span"]=span
         self.lamps["angles"]=rot
         self.lamps["aim"]=aim
@@ -95,17 +142,8 @@ class Stage:
             a.use(i)
         self.wall.render(gl.TRIANGLE_STRIP,instances=self.count)
         ctx.disable(gl.DEPTH_TEST)
-        self.raw.build_mipmaps(0,min(9, self.w.bit_length()-1))
-        self.raw.filter=(gl.LINEAR_MIPMAP_LINEAR,gl.LINEAR)
-        self.final.use()
-        self.raw.use(0)
-        self.name.use(1)
-        self.finish["mode"]=1
-        self.finish["unit"]=unit
-        self.finish["t"]=t
-        self.quad.render(gl.TRIANGLES,vertices=3)
 
-    def image(self, t):
+    def draw(self,t):
         if t>=WALL:
             self.project(t-WALL)
         else:
@@ -115,6 +153,38 @@ class Stage:
                 from front import Front
                 self.front=Front(self)
             self.front.draw(t)
+
+    def image(self, t, integrate=False):
+        ctx=self.ctx
+        instants=shutter(t) if integrate else (t,)
+        if len(instants)==1:
+            self.draw(t)
+            image=self.raw
+        else:
+            self.accum.use()
+            self.accum.clear(0.,0.,0.,0.)
+            self.shutter["weight"]=1./len(instants)
+            for moment in instants:
+                self.draw(moment)
+                self.accum.use()
+                ctx.enable_only(gl.BLEND)
+                ctx.blend_func=gl.ONE,gl.ONE
+                self.raw.use(0)
+                self.contact.render(gl.TRIANGLES,vertices=3)
+            image=self.exposure
+        ctx.enable_only(gl.NOTHING)
+        if t>=WALL:
+            image.build_mipmaps(0,min(9,self.w.bit_length()-1))
+            image.filter=(gl.LINEAR_MIPMAP_LINEAR,gl.LINEAR)
+        else:
+            image.filter=(gl.LINEAR,gl.LINEAR)
+        self.final.use()
+        image.use(0)
+        self.name.use(1)
+        self.finish["mode"]=int(t>=WALL)
+        self.finish["unit"]=geo.optics(t-WALL)[3] if t>=WALL else .01
+        self.finish["t"]=t-WALL if t>=WALL else t
+        self.quad.render(gl.TRIANGLES,vertices=3)
         return np.frombuffer(self.final.read(components=3,alignment=1),np.uint8).reshape(self.h,self.w,3)
 
 

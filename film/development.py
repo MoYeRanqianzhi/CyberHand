@@ -57,10 +57,11 @@ def inspect(s,t):
     # Twelve visual results are derived from the first and second JSON
     # receipts. Keep the desktop page visible beside its mobile variant.
     ok = t>=REPLAY[-1]
-    failed = t>=CHECKS[-1] and not repeat
+    failed = CHECKS[-1]<=t<FIX
     summary = after if ok else before
     total=summary["checked"]
-    tally=sum(time<=t for time in (REPLAY if repeat else CHECKS))
+    # Remove the previous pass's total before replaying from zero.
+    tally=sum(time<=t for time in (REPLAY if t>=FIX else CHECKS))
     status=(str(summary["passed"]) if ok or failed else str(tally))+" / "+str(total)
     stamp=GOOD if ok else (WARN if failed else LIGHT)
     header=ramp(arrive,.76,1.)*visible

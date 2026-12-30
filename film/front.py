@@ -57,7 +57,6 @@ class Front(Studio):
             if t < end:
                 self.prepare(i)
                 draw(t-start)
-                self.finish()
                 return
         raise ValueError(t)
 
