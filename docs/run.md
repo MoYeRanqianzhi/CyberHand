@@ -15,6 +15,7 @@
 - [从命令行运行](#从命令行运行)
 - [浏览器脚本](#浏览器脚本)
 - [观察与操作桌面](#观察与操作桌面)
+  - [在画图里画一幅风景](#在画图里画一幅风景)
 - [在 Harness 里组合工具](#在-harness-里组合工具)
 - [单独管理子代理](#单独管理子代理)
 - [动态工作流](#动态工作流)
@@ -134,6 +135,22 @@ return {ref, verified: read.data[0].node.value === args.text}
 `ch run` 直接在当前进程操作桌面。第一次需要会话时，它会新建或选定一个桌面任务，后续调用沿用这个 UUID。可以用 `--session UUID`、`--continue` 或 `CYBERHAND_SESSION` [续接任务](desktop-control.md#结果与任务)，也可以把返回的 `session` 交给 `ch use` 或 `ch exec`。继续使用引用时保持相同的窗口选择器。`--no-cursor`、`--smooth` 和 `--smooth=false` 遵守[光标设置](configuration.md#cursor)。
 
 `tools.annotate({edits:[...]})` 使用[屏幕批注](desktop-control.md#屏幕批注)的编辑格式。CLI 中的笔迹只保留到脚本退出。要贴出本次脚本最近截取的图，使用 `{type:"image",screenshot:true,points:[[100,100]]}`。CLI 脚本不接受图片文件路径。
+
+### 在画图里画一幅风景
+
+在 Windows 11 上，从仓库根目录运行 [paint.js](../examples/run/paint.js)。脚本只用 `tools.computer_use`，无需配置模型。它会占用系统指针，在画图中实际绘制并留下未保存的作品。运行期间可用[停止快捷键](desktop-control.md#安全停止与人工接管)中断，默认为双击 Esc。
+
+```powershell
+ch run --file examples/run/paint.js
+```
+
+脚本优先复用前台空画布，也会检查后台的画图窗口。画完后标题仍可能是“无标题”，所以只有未命名、能找到画布且撤销和重做均不可用的文档才算空白。找不到时，脚本通过 Win+R 打开新的画图窗口并核对窗口 ID。已有文档和可重做的笔迹都会保留。
+
+脚本使用简体中文和英文控件名定位，先让画布适应窗口，必要时最大化窗口。每笔前重读画布位置，将图案坐标换算到所在显示器。若画图失焦、画布尺寸在绘制中变化，或检测到其他窗口遮挡画布，脚本会停下。
+
+结果里的 `reused` 表示是否复用旧窗口，`strokes` 和 `fills` 是笔画与填色次数，`path` 指向画布截图。下图是一次实际运行的结果。
+
+![Windows 画图中用铅笔和填充工具绘制的雪山、湖面与帆船](run-paint.jpg)
 
 ### 把一个步骤交给执行模型
 
