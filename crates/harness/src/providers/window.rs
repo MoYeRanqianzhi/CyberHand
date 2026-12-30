@@ -430,7 +430,8 @@ impl Editor {
     fn navigate_menu(&mut self, forward: bool) {
         if let Some(menu) = &mut self.page.menu {
             let n = menu.items.len();
-            menu.index = (menu.index + if forward { 1 } else { n - 1 }) % n;
+            menu.highlight((menu.index + if forward { 1 } else { n - 1 }) % n);
+            self.page.keyboard = true;
             self.page.hover = None;
         }
     }
@@ -453,6 +454,10 @@ impl Editor {
         }
         if let Some(menu) = &self.page.menu {
             match k {
+                Key::Character("s" | "S") if ctrl && menu.key == "efforts" => {
+                    self.page.menu = None;
+                    return self.choose(Action::Save);
+                }
                 Key::Named(NamedKey::Escape) => self.page.menu = None,
                 Key::Named(NamedKey::Enter | NamedKey::Space) => {
                     return self.choose(Action::Pick(menu.index));
@@ -513,6 +518,12 @@ impl Editor {
         }
         let field = self.page.field();
         match k {
+            Key::Named(NamedKey::Escape) if field == Some("custom_effort") => {
+                return self.choose(Action::CancelEffort);
+            }
+            Key::Named(NamedKey::Enter) if field == Some("custom_effort") => {
+                return self.choose(Action::AddEffort);
+            }
             Key::Named(NamedKey::Escape)
                 if field == Some("search") && !self.page.filter.is_empty() =>
             {
@@ -775,9 +786,13 @@ impl Editor {
                     MouseScrollDelta::LineDelta(_, y) => -y * 52.,
                     MouseScrollDelta::PixelDelta(p) => -p.y as f32 / self.scale,
                 };
-                if self.page.menu.is_some() {
-                    self.navigate_menu(d > 0.);
-                    self.window.request_redraw();
+                if let Some(menu) = &mut self.page.menu {
+                    if d != 0. {
+                        menu.scroll(d > 0.);
+                        self.page.hover = None;
+                        self.page.keyboard = false;
+                        self.window.request_redraw();
+                    }
                 } else {
                     let side = self.geo.scroll[0].view;
                     let i = usize::from(self.mouse[0] >= side.x + side.w);

@@ -30,6 +30,9 @@ pub const MODES: [&str; 6] = [
     "live_video",
 ];
 pub const AUTO: &str = "";
+// Suggestions speed up editing, but never enable a capability or choose
+// a default. A gateway may expose a subset or use its own case-sensitive IDs.
+pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 // The service choosing its own effort is an explicit JSON null. The
 // automatic choice omits the field and uses the catalog recommendation.
 pub const SERVICE: &str = "\0";
@@ -43,6 +46,12 @@ pub struct Form {
     pub secret: Zeroizing<String>,
     pub clear_key: bool,
     pub inherited: String,
+    // Keep IDs as separate values all the way from the catalog to the
+    // picker. In particular a custom ID containing punctuation must not
+    // silently turn into several levels when another field is edited.
+    pub efforts: Vec<String>,
+    initial_efforts: Vec<String>,
+    pub custom_effort: Option<String>,
     data: Fields,
     initial: Fields,
 }
@@ -93,6 +102,9 @@ impl Form {
             secret: Zeroizing::new(String::new()),
             clear_key: false,
             inherited: String::new(),
+            efforts: Vec::new(),
+            initial_efforts: Vec::new(),
+            custom_effort: None,
             data: Fields::new(),
             initial: Fields::new(),
         }
@@ -118,6 +130,8 @@ impl Form {
         form.inherited = catalog.api(provider).to_owned();
         let data = &mut form.data;
         if let Some(m) = model {
+            form.efforts.clone_from(&m.efforts);
+            form.initial_efforts.clone_from(&m.efforts);
             let display = json!(m);
             let raw = catalog.definition(provider, &m.id);
             data.insert("id", m.id.clone());
@@ -139,7 +153,6 @@ impl Form {
                 "supports_skydive",
                 "input",
                 "output",
-                "efforts",
                 "context_window",
                 "cache_ttl_minutes",
                 "max_tokens",
@@ -164,6 +177,7 @@ impl Form {
             );
         } else {
             let kind = family(&form.inherited);
+            data.insert("default_effort", AUTO.into());
             data.insert("type", kind.into());
             data.insert("input", modes(kind).0.into());
             data.insert("output", modes(kind).1.into());
@@ -177,6 +191,7 @@ impl Form {
         // Copy capabilities and limits for another deployment at this
         // provider. An explicit key variable or URL needs fresh consent.
         self.existing = None;
+        self.initial_efforts.clone_from(&self.efforts);
         for key in [
             "id",
             "name",
@@ -192,7 +207,11 @@ impl Form {
     }
 
     pub fn dirty(&self) -> bool {
-        self.data != self.initial || self.clear_key || !self.secret.is_empty()
+        self.data != self.initial
+            || self.efforts != self.initial_efforts
+            || self.custom_effort.as_ref().is_some_and(|s| !s.is_empty())
+            || self.clear_key
+            || !self.secret.is_empty()
     }
 
     pub fn destination_changed(&self) -> bool {
@@ -265,6 +284,53 @@ impl Form {
         self.get(key) == "true"
     }
 
+    pub fn has_effort(&self, level: &str) -> bool {
+        self.efforts.iter().any(|e| e == level)
+    }
+
+    pub fn toggle_effort(&mut self, level: &str) {
+        if let Some(i) = self.efforts.iter().position(|e| e == level) {
+            self.efforts.remove(i);
+            // An explicit default must remain a member. Do not promote a
+            // different (potentially more expensive) level on removal.
+            if self.get("default_effort") == level {
+                self.set("default_effort", AUTO.into());
+            }
+        } else {
+            // Preserve the order chosen in models.json when re-checking
+            // an existing level. Undoing a stray click should not reorder
+            // the runtime picker or dirty an otherwise untouched file.
+            let at = self.initial_efforts.iter().position(|v| v == level).map_or(
+                self.efforts.len(),
+                |i| {
+                    self.efforts
+                        .iter()
+                        .take_while(|v| self.initial_efforts[..i].contains(v))
+                        .count()
+                },
+            );
+            self.efforts.insert(at, level.into());
+        }
+    }
+
+    // Adding an existing label is idempotent. The same path handles
+    // clicking Add, pressing Enter and saving while this field is open.
+    pub fn add_custom_effort(&mut self, lang: Language) -> Result<()> {
+        if let Some(draft) = &self.custom_effort {
+            let level = draft.trim().to_owned();
+            ensure!(
+                !level.is_empty() && !level.chars().any(char::is_control),
+                "{}",
+                lang.tr("请输入一个有效的等级名称", "Enter a valid level name.")
+            );
+            if !self.has_effort(&level) {
+                self.toggle_effort(&level);
+            }
+            self.custom_effort = None;
+        }
+        Ok(())
+    }
+
     pub fn has_mode(&self, key: &str, mode: &str) -> bool {
         self.get(key).split(',').any(|m| m.trim() == mode)
     }
@@ -304,6 +370,11 @@ impl Form {
         }
         if self.model {
             raw["id"] = json!(id);
+            if self.efforts != self.initial_efforts
+                || (self.existing.is_none() && !self.efforts.is_empty())
+            {
+                raw["efforts"] = json!(self.efforts);
+            }
         }
         let mut cost = raw.get("cost").cloned().unwrap_or(Value::Null);
         let mut changed_price = false;
@@ -332,12 +403,12 @@ impl Form {
                 }
                 continue;
             }
-            if s.is_empty() && key != "efforts" {
+            if s.is_empty() {
                 raw.as_object_mut().unwrap().remove(key);
                 continue;
             }
             raw[key] = match key {
-                "input" | "output" | "efforts" => json!(
+                "input" | "output" => json!(
                     s.split([',', '，'])
                         .map(str::trim)
                         .filter(|s| !s.is_empty())

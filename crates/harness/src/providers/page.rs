@@ -3,7 +3,7 @@
 use super::{
     Language,
     draw::Rect,
-    form::{APIS, Form, KINDS, SERVICE},
+    form::{APIS, EFFORTS, Form, KINDS, SERVICE},
     store::Catalog,
 };
 use crate::input::Input;
@@ -22,6 +22,8 @@ pub enum Action {
     Field(&'static str),
     Select(&'static str),
     Pick(usize),
+    AddEffort,
+    CancelEffort,
     Toggle(&'static str, &'static str),
     ClearKey,
     ClearSearch,
@@ -86,6 +88,32 @@ pub struct Menu {
     pub items: Vec<(String, String)>,
     pub index: usize,
     pub anchor: Rect,
+    // A click toggles a checkmark in place. Centering on the most recent
+    // click would make a long custom list jump away from the pointer.
+    pub first: usize,
+}
+
+impl Menu {
+    pub const ROWS: usize = 11;
+
+    pub fn highlight(&mut self, index: usize) {
+        self.index = index;
+        self.first = self
+            .first
+            .min(index)
+            .max((index + 1).saturating_sub(Self::ROWS));
+    }
+
+    // Unlike the arrow keys a wheel scrolls the viewport. Don't cycle a
+    // short list, and keep Enter on a visible row after a long scroll.
+    pub fn scroll(&mut self, down: bool) {
+        self.first = if down {
+            (self.first + 1).min(self.items.len().saturating_sub(Self::ROWS))
+        } else {
+            self.first.saturating_sub(1)
+        };
+        self.index = self.index.clamp(self.first, self.first + Self::ROWS - 1);
+    }
 }
 
 pub struct Page {
@@ -191,6 +219,9 @@ impl Page {
         if key == "secret" {
             return "•".repeat(f.secret.len());
         }
+        if key == "custom_effort" {
+            return f.custom_effort.clone().unwrap_or_default();
+        }
         f.get(key).to_string()
     }
 
@@ -226,7 +257,11 @@ impl Page {
         } else if field != "secret"
             && let Some(f) = &mut self.form
         {
-            f.set(field, self.edit.value().to_owned());
+            if field == "custom_effort" {
+                f.custom_effort = Some(self.edit.value().to_owned());
+            } else {
+                f.set(field, self.edit.value().to_owned());
+            }
         }
     }
 
@@ -332,6 +367,19 @@ impl Page {
                 items.extend(APIS.map(|v| (v.into(), v.into())));
             }
             "type" => items.extend(KINDS.map(|v| (v.into(), v.into()))),
+            "efforts" => {
+                // Keep custom choices in this menu until it closes, even
+                // when unchecked, so a second click can undo the change.
+                items.extend(EFFORTS.map(|v| (v.into(), v.into())));
+                for id in &f.efforts {
+                    if !EFFORTS.contains(&id.as_str()) {
+                        items.push((id.clone(), crate::controls::clean(id)));
+                    }
+                }
+                // Empty is not a legal level. This row opens an inline
+                // single-ID editor without overloading any provider ID.
+                items.push((String::new(), tr("自定义等级", "Custom level").into()));
+            }
             "default_effort" => {
                 items.push((String::new(), tr("自动", "Automatic").into()));
                 items.push((
@@ -339,21 +387,28 @@ impl Page {
                     tr("由服务商决定", "Provider default").into(),
                 ));
                 items.extend(
-                    f.get("efforts")
-                        .split([',', '，'])
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| (s.to_owned(), s.to_owned())),
+                    f.efforts
+                        .iter()
+                        .map(|s| (s.clone(), crate::controls::clean(s))),
                 );
             }
             _ => return,
         }
         let index = items
             .iter()
-            .position(|(v, _)| v == f.get(k))
+            .position(|(v, _)| {
+                if k == "efforts" {
+                    f.has_effort(v)
+                } else {
+                    v == f.get(k)
+                }
+            })
             .unwrap_or_default();
         self.menu = Some(Menu {
             key: k,
+            first: index
+                .saturating_sub(Menu::ROWS / 2)
+                .min(items.len().saturating_sub(Menu::ROWS)),
             items,
             index,
             anchor: h.rect,
@@ -373,6 +428,21 @@ impl Page {
             self.menu = None;
             self.focus(None, false);
             return Effect::None;
+        }
+        // A partially typed level must not disappear on Ctrl+S. Resolve
+        // it before the normal validation and confirmation path.
+        if matches!(action, Save | AddEffort | CancelEffort)
+            && let Some(f) = self.form.as_mut()
+            && let Some(draft) = &f.custom_effort
+        {
+            if action == CancelEffort || (action == Save && draft.is_empty()) {
+                f.custom_effort = None;
+            } else if let Err(error) = f.add_custom_effort(self.lang) {
+                self.notice = Some((error.to_string(), true));
+                self.focus(Some(Field("custom_effort")), true);
+                return Effect::None;
+            }
+            self.focus(Some(Select("efforts")), self.keyboard);
         }
         if !approved
             && (matches!(action, Remove | Details)
@@ -423,12 +493,24 @@ impl Page {
             Use(id) => return Effect::Use(id),
             Select(key) => self.select(key, geo),
             Pick(i) => {
-                if let Some(menu) = self.menu.take()
+                if let Some(mut menu) = self.menu.take()
                     && let Some(f) = &mut self.form
                     && let Some((value, _)) = menu.items.get(i)
                 {
-                    f.set(menu.key, value.clone());
-                    self.focus(Some(Select(menu.key)), self.keyboard);
+                    if menu.key == "efforts" && value.is_empty() {
+                        f.custom_effort = Some(String::new());
+                        self.focus(Some(Field("custom_effort")), true);
+                    } else {
+                        let key = menu.key;
+                        if key == "efforts" {
+                            f.toggle_effort(value);
+                            menu.highlight(i);
+                            self.menu = Some(menu);
+                        } else {
+                            f.set(key, value.clone());
+                        }
+                        self.focus(Some(Select(key)), self.keyboard);
+                    }
                 }
             }
             ClearKey => {
