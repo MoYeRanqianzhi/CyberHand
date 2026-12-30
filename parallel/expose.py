@@ -77,6 +77,7 @@ def fingerprint(lang,part):
     elif part=="cut":
         sources+=["rushes","editdesk","conductor"]
         docs+=[HERE/"grading.frag",CACHE/"suite"/lang/"suite.json"]
+        index+=list((CACHE/"suite"/lang).glob("*.png"))
         docs+=[receipt(lang,k) for k in ("open","paint","water","show")]
     elif part in ("read","guide","desk","burst","stage"):
         sources+=["stagecraft"]
@@ -157,6 +158,13 @@ def expose(c,part,workers,replace):
                 print(lang,part,n,i,"of",len(todo),round(i/dt,2),"fps",
                       round(c.lib.resident/2**20),"MiB",round(dt,1),"s",flush=True)
         for i,n in enumerate(todo,1):
+            # On a sparse repair, the previous unfinished picture may
+            # still be in the asynchronous writer even with a one-beat
+            # monitor delay. Drain through that frame before playing it.
+            if part=="cut":
+                from conductor import monitor
+                ref=monitor(n-lo)
+                while active and active[0][1]<=ref:commit()
             rgb=render(c,n,samples(n))
             active.append((i,n,pool.submit(write_frame,master_frame(lang,n),rgb)))
             if len(active)>workers+2:commit()
