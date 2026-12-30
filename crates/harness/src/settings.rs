@@ -17,6 +17,7 @@ pub(super) mod document;
 pub enum Setting {
     Model(String),
     Effort(String, Option<String>),
+    Ultrahand(bool),
     Glass(bool),
     GlassAnnotations(bool),
     TrafficLights(bool),
@@ -172,6 +173,11 @@ impl Controls {
                 tr("磨砂背板", "Frosted glass"),
                 self.app.frosted_glass,
                 Setting::FrostedGlass(!self.app.frosted_glass),
+            ),
+            (
+                tr("Ultrahand 并行协作", "Ultrahand parallel work"),
+                self.ultrahand(),
+                Setting::Ultrahand(!self.ultrahand()),
             ),
         ] {
             rows.push(Item {
@@ -424,6 +430,7 @@ impl Setting {
             Self::UniformText(value) => ("uniform_text", value.to_string()),
             Self::FrostedGlass(value) => ("frosted_glass", value.to_string()),
             Self::SmoothPointer(value) => ("smooth_pointer", value.to_string()),
+            Self::Ultrahand(value) => ("ultrahand", value.to_string()),
             Self::KeepOpenAfterSend(value) => ("keep_open_after_send", value.to_string()),
             Self::AutoRecordNextTurn(value) => ("auto_record_next_turn", value.to_string()),
             Self::VoiceWake(enabled) => {

@@ -82,6 +82,7 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
 | --- | --- | --- |
 | `model` | 空 | 主模型，写作 `服务商/模型 ID`。省略时不会借用 `exec.model` |
 | `effort` | 无 | 主模型的推理强度，只在所用模型正是 `agent.model` 时生效 |
+| `ultrahand` | `false` | 鼓励主代理主动把独立工作交给子代理并行处理。沿用当前思考强度和 `max_subagents` 上限。CLI 用 `--ultrahand` 或 `--ultrahand=false` 单次覆盖 |
 | `shell` | `true` | 是否提供 `shell` 工具。**开启时具有当前系统用户的全部权限。** `--no-shell` 可按次关闭 |
 | `shell_program` | `"auto"` | 可选 `auto`、`git-bash`、`pwsh`、`powershell`、`cmd`、`bash`、`sh`，或解释器的绝对路径（不附参数） |
 | `file_access` | `"full"` | `full` 允许文件工具访问当前用户有权操作的普通文件；`workspace` 把文件工具、Show 文件和普通交付限制在会话工作目录内 |

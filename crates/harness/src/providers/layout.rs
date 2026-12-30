@@ -3,7 +3,7 @@
 use super::{
     draw::{Icon, Ink, Lens, Painter, Rect, r},
     form::{Form, MODES, SERVICE, api_name},
-    page::{Action, Geometry, Hit, Page, Scroll},
+    page::{Action, Geometry, Hit, Menu, Page, Scroll},
 };
 use crate::controls::{Controls, clean};
 use cyberhand_config::{Modality, Model};
@@ -284,6 +284,90 @@ impl Ui<'_, '_> {
             .text(r(b.x + 12., b.y, b.w - 42., b.h), value, 14., Ink::Strong);
         self.p
             .icon(Icon::Down, b.x + b.w - 19., b.y + b.h / 2., 16., Ink::Hint);
+    }
+
+    /// Show the selected IDs on separate lenses. The summary has the
+    /// same bounds for every selection, including on a narrow window
+    /// where only the first level and a count fit. The whole row opens
+    /// the picker, never a series of tiny delete targets.
+    fn efforts(&mut self, b: Rect, f: &Form) {
+        let tr = |z, e| self.page.lang.tr(z, e);
+        if f.custom_effort.is_some() {
+            self.field(
+                r(b.x, b.y, b.w - 83., b.h),
+                "custom_effort",
+                tr("自定义等级", "Custom level"),
+                tr("等级名称", "Level ID"),
+            );
+            for (offset, icon, style, action) in [
+                (76., Icon::Check, Style::Primary, Action::AddEffort),
+                (36., Icon::Close, Style::Plain, Action::CancelEffort),
+            ] {
+                self.button(
+                    r(b.x + b.w - offset, b.y + 1., 35., 35.),
+                    "",
+                    Some(icon),
+                    style,
+                    action,
+                );
+            }
+            return;
+        }
+        self.select(
+            b,
+            "efforts",
+            tr("思考强度（多选）", "Effort levels (multi-select)"),
+            "",
+        );
+        if f.efforts.is_empty() {
+            self.p.text(
+                r(b.x + 12., b.y, b.w - 42., b.h),
+                tr("选择支持的等级", "Select supported levels"),
+                13.,
+                Ink::Hint,
+            );
+            return;
+        }
+        let mut left = b.x + 7.;
+        let end = b.x + b.w - 33.;
+        for (i, id) in f.efforts.iter().enumerate() {
+            let label = clean(id);
+            let remaining = f.efforts.len() - i;
+            let count = format!("+{remaining}");
+            let keep = if remaining > 1 {
+                self.p.width(&count, 12.) + 21.
+            } else {
+                0.
+            };
+            let width = self.p.width(&label, 12.) + 18.;
+            let overflow = i > 0 && left + width + keep > end;
+            let (text, w) = if overflow {
+                (
+                    count.clone(),
+                    (self.p.width(&count, 12.) + 17.).min(end - left),
+                )
+            } else {
+                (label, width.min(end - left - keep))
+            };
+            if w < 12. {
+                break;
+            }
+            let chip = r(left, b.y + (b.h - 24.) / 2., w, 24.);
+            self.p.lens(
+                chip,
+                12.,
+                if overflow {
+                    Lens::Hover
+                } else {
+                    Lens::Selected
+                },
+            );
+            self.p.center(chip.inset(3.), &text, 12., Ink::Strong);
+            if overflow {
+                break;
+            }
+            left += w + 4.;
+        }
     }
 
     fn sidebar(&mut self) {
@@ -1011,12 +1095,7 @@ impl Ui<'_, '_> {
             f.enabled("web_search"),
         );
         self.p.rule(r(x, y + 276., w, 1.));
-        self.field(
-            r(x, y + 315., half, 37.),
-            "efforts",
-            tr("思考强度（逗号分隔）", "Effort levels (comma-separated)"),
-            "low, medium, high",
-        );
+        self.efforts(r(x, y + 315., half, 37.), f);
         self.select(
             r(second, y + 315., half, 37.),
             "default_effort",
@@ -1268,7 +1347,7 @@ impl Ui<'_, '_> {
         // the field and keep it stationary while the selection changes.
         let top = 66.;
         let bottom = self.height - 74.;
-        let rows = menu.items.len().min(11);
+        let rows = menu.items.len().min(Menu::ROWS);
         let pitch = ((bottom - top - 12.) / rows as f32).min(33.);
         let w = a.w.max(232.).min(self.width - 36.);
         let h = rows as f32 * pitch + 12.;
@@ -1285,28 +1364,53 @@ impl Ui<'_, '_> {
         // rows appended after this boundary can receive pointer clicks.
         self.geo.menu_start = Some(self.geo.hits.len());
         self.p.popover(b, 19.);
-        let skip = menu
-            .index
-            .saturating_sub(rows / 2)
-            .min(menu.items.len() - rows);
+        let skip = menu.first;
+        let multi = menu.key == "efforts";
         for (i, (val, label)) in menu.items.iter().enumerate().skip(skip).take(rows) {
             let b = r(x + 6., y + 6. + (i - skip) as f32 * pitch, w - 12., pitch);
             let (hot, _) = self.hit(b, Action::Pick(i));
-            if i == menu.index || hot {
+            let checked = self.page.form.as_ref().is_some_and(|f| {
+                if multi {
+                    f.has_effort(val)
+                } else {
+                    f.get(menu.key) == val
+                }
+            });
+            if hot || (i == menu.index && (!multi || self.page.keyboard)) {
                 self.p
                     .lens(b, 14., if hot { Lens::Hover } else { Lens::Selected });
             }
-            if self
-                .page
-                .form
-                .as_ref()
-                .is_some_and(|f| f.get(menu.key) == val)
-            {
+            if multi && val.is_empty() {
+                self.p.rule(r(b.x + 9., b.y, b.w - 18., 1.));
+                self.p
+                    .icon(Icon::Plus, b.x + 15., b.y + pitch * 0.5, 15., Ink::Strong);
+            } else if checked {
+                if multi {
+                    self.p.lens(
+                        r(b.x + 5., b.y + pitch * 0.5 - 10., 20., 20.),
+                        10.,
+                        Lens::Primary,
+                    );
+                }
                 self.p
                     .icon(Icon::Check, b.x + 15., b.y + pitch * 0.5, 15., Ink::Strong);
             }
             self.p
                 .text(r(b.x + 32., b.y, b.w - 43., b.h), label, 13.5, Ink::Strong);
+        }
+        if menu.items.len() > rows {
+            let scale = (h - 24.) / menu.items.len() as f32;
+            self.p.wash(
+                r(
+                    x + w - 8.,
+                    y + 12. + skip as f32 * scale,
+                    3.,
+                    rows as f32 * scale,
+                ),
+                1.5,
+                0x5974ae,
+                133,
+            );
         }
     }
 

@@ -1279,6 +1279,33 @@ async fn ordinary_agent_cannot_invoke_a_hidden_harness_script() -> Result<()> {
 }
 
 #[tokio::test]
+async fn ultrahand_only_guides_the_lead_when_delegation_is_available() -> Result<()> {
+    let peer = Peer::new().await?;
+    for (enabled, slots, flag, expected) in [
+        (false, 2, None, false),
+        (true, 2, None, true),
+        (true, 2, Some("--ultrahand=false"), false),
+        (false, 2, Some("--ultrahand"), true),
+        (true, 0, None, false),
+    ] {
+        peer.configure(json!({"model":"local/response","effort":"high","ultrahand":enabled,"max_subagents":slots}))?;
+        let args = flag
+            .into_iter()
+            .chain(["parallel work"])
+            .collect::<Vec<_>>();
+        let proc = peer.start(&args, None).await?;
+        let request = peer.request().await?;
+        let body = request.body.to_string();
+        assert_eq!(body.contains("Ultrahand mode is on"), expected);
+        assert!(!body.contains("Consider workflows"));
+        assert_eq!(request.body["reasoning"]["effort"], "high");
+        request.handoff("done").await?;
+        end(proc, true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn responses_effort_on_every_round_and_no_cross_profile_override() -> Result<()> {
     let peer = Peer::new().await?;
     peer.configure(json!({"model":"local/response","effort":"high"}))?;

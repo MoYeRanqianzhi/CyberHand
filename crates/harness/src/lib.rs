@@ -586,7 +586,16 @@ impl Preview {
         // Keep the material moving when focus belongs to another app.
         // Slow reflections need fewer frames without the text caret.
         // Editing and pointer feedback still request an immediate redraw.
-        self.next = now + Duration::from_millis(if self.window.has_focus() { 33 } else { 50 });
+        // A short sweep traverses the entire capsule, so give only this
+        // transition a faster cadence. Idle reflections keep their budget.
+        self.next = now
+            + Duration::from_millis(if self.frame.activation > 0. {
+                16
+            } else if self.window.has_focus() {
+                33
+            } else {
+                50
+            });
         Ok(())
     }
 
@@ -1339,6 +1348,7 @@ impl Activation {
 #[derive(Default)]
 struct App {
     preview: Option<Preview>,
+    activation: render::activation::ActivationLight,
     user_voice: Option<user_voice::Editor>,
     providers: Option<providers::Editor>,
     providers_only: bool,
@@ -1876,6 +1886,7 @@ impl App {
                 self.sync_appearance();
             }
             Setting::SmoothPointer(enabled) => self.controls.app.smooth_pointer = enabled,
+            Setting::Ultrahand(enabled) => self.controls.app.ultrahand = Some(enabled),
             Setting::KeepOpenAfterSend(enabled) => self.controls.app.keep_open_after_send = enabled,
             Setting::AutoRecordNextTurn(true) => self.set_auto_record(true),
             Setting::VoiceWake(true) => self.set_voice_wake(true),
@@ -3134,6 +3145,14 @@ impl ApplicationHandler<Event> for App {
             self.check(events, result);
         }
         let now = Instant::now();
+        // Share the editor's normal animation tick. Changing a setting
+        // from the command picker, /reload or IPC follows the same path.
+        let modes = u8::from(self.controls.ultrahand()) * render::activation::ULTRAHAND;
+        let visible = self.preview.as_ref().is_some_and(|v| !v.occluded) && self.snip.is_none();
+        let pulse = self.activation.sample(modes, visible, now);
+        if let Some(view) = &mut self.preview {
+            view.frame.activation = pulse;
+        }
         // The tray can scroll with the editor hidden. Once scrolling
         // settles neither popup needs a timer or a background redraw.
         let next = [

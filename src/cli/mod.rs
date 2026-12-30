@@ -215,6 +215,9 @@ struct AgentArgs {
     model: Option<String>,
     #[arg(long)]
     effort: Option<String>,
+    /// Encourage parallel work without changing effort. Use --ultrahand=false to opt out.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    ultrahand: Option<bool>,
     /// Resume a main conversation UUID.
     #[arg(long, conflicts_with = "resume")]
     session: Option<String>,
@@ -264,6 +267,9 @@ impl AgentArgs {
             output: self.output,
         };
         let mut cfg = Config::read(&home)?;
+        if let Some(enabled) = self.ultrahand {
+            cfg.agent.ultrahand = enabled;
+        }
         if let Some(smooth) = self.smooth_pointer {
             cfg.cursor.smooth = smooth;
         }

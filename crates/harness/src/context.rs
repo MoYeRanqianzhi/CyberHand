@@ -478,6 +478,7 @@ impl App {
         let effort = self.controls.level.clone();
         let loaded = self.controls.loaded.clone();
         let policy = self.controls.app.idle_compact;
+        let ultrahand = self.controls.ultrahand();
         // Compare saved choices with the saved snapshot, never with a
         // temporary model or effort chosen for just this desktop session.
         let saved_model = self.controls.app.model.clone();
@@ -496,6 +497,7 @@ impl App {
                 let mut config = loaded.for_turn(&home, &model)?;
                 config.agent.model.clone_from(&model);
                 config.agent.effort = effort;
+                config.agent.ultrahand = ultrahand;
                 // Manual and idle compaction may precede the next user
                 // message. Carry only the activation into the checkpoint.
                 let user_voice = match config.models.get(&model) {

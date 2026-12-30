@@ -130,6 +130,9 @@ impl TryFrom<String> for ShellProgram {
 pub struct Agent {
     pub model: String,
     pub effort: Option<String>,
+    /// Encourage parallel work in the main agent. This affects its
+    /// instructions only, never model selection, cost settings or limits.
+    pub ultrahand: bool,
     pub shell: bool,
     pub shell_program: ShellProgram,
     pub file_access: FileAccess,
@@ -152,6 +155,7 @@ impl Default for Agent {
         Self {
             model: String::new(),
             effort: None,
+            ultrahand: false,
             shell: true,
             shell_program: ShellProgram::Auto,
             file_access: FileAccess::Full,

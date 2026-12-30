@@ -52,6 +52,7 @@ Wayland 下窗口的位置和焦点由合成器决定，半透明底色不采样
 
 1. **添加渠道**　初次使用时列表为空。填写渠道 ID、协议和服务地址。可以填写密钥环境变量名，或把密钥存到本机的 [`auth.json`](configuration.md#authjson)。环境变量优先。已有密钥不会回显，留空可保留原值。
 2. **添加模型**　选中渠道，填写服务端使用的模型 ID，按部署实际能力选择输入、输出、工具调用和思考强度。可单独指定协议，在“高级设置”中配置独立地址、流式桌面端点和价格。保存后，CLI 与 Harness 共用这份[模型目录](configuration.md#modelsjson)。
+   在“思考强度”里逐项勾选支持的等级，或选择“自定义等级”添加服务商使用的名称。方向键移动，空格或 Enter 切换勾选，Esc 收起列表。右侧可单独选择默认等级，取消勾选指定的默认等级后回到“自动”。
 3. **设为主模型**　点击模型卡片上的“设为主模型”，或在浮窗用 `/model` 切换。可选的语言模型要有有效的服务地址，并支持工具调用、文字输入和文字输出。地址检查在本地完成，实际连接和密钥在请求时验证。此操作只更改 Harness 的选择，CLI 的 `agent.model` 和 `exec.model` 保持不变。
 
 点击渠道中的模型卡片可以编辑、复制为新模型或删除。已有 ID 固定，复制时需填写新 ID。更改渠道地址前先清除旧的本地密钥。删除渠道也会移除其模型与本地密钥，仍被引用的模型需先在对应设置中切换。编辑和保存都不会向模型服务发请求。
@@ -103,6 +104,7 @@ Wayland 下窗口的位置和焦点由合成器决定，半透明底色不采样
 | --- | --- |
 | `/providers` | 在[配置页](#渠道与模型)管理渠道、模型和凭据 |
 | `/model`、`/effort` | 选择主模型和思考强度，Enter 保存，S 仅本次生效。也可以直接输入 `/model 提供商/模型`、`/effort high` 或 `/effort default` |
+| `/ultrahand` | 切换 Ultrahand 并行协作，也可用 `/ultrahand on` 或 `/ultrahand off`。Enter 保存，S 仅本次生效 |
 | `/new` | 新建并固定主会话 |
 | `/resume`、`/pin` | 从最近 64 个主会话中选择，也可以在指令后直接加完整 UUID。切换会话后自动固定 |
 | `/tasks`、`/stop` | 查看任务和浏览器。选中后按 Enter 继续或单步执行暂停的浏览器脚本，或选择停止。`/stop ID` 取消单项，省略 ID 则停止整组任务 |
@@ -125,6 +127,8 @@ Wayland 下窗口的位置和焦点由合成器决定，半透明底色不采样
 | `/help`、`/hide`、`/quit` | 查看指令、收起输入框、退出程序。有草稿或任务时，退出需要确认 |
 
 ### 模型与思考强度
+
+`/settings` 中的 Ultrahand 开关独立于思考强度。启用后鼓励主代理按需并行分派工作，工作流可用时也会提示使用。保留现有的子代理并发上限，全双工通话没有分派工具。省略 `app.json` 顶层的 `ultrahand` 时继承 `config.json` 的 `agent.ultrahand`，默认关闭。修改从下一次请求起生效。
 
 Harness 在 `app.json` 中单独保存主模型和各模型的思考强度，例如 `{"model":"example/main","efforts":{"example/main":"high"}}`。未设置 `model` 时，沿用 `config.json` 的 `agent.model`。`efforts` 中没有当前模型时，只有当它与 CLI 的主模型相同时才继承 `agent.effort`。`/effort default` 会在 `efforts` 中为该模型写入 `null`，改用[模型的默认思考强度](configuration.md#选择模型与推理强度)。
 
@@ -236,6 +240,7 @@ chh tasks
 | 子命令 | 作用 |
 | --- | --- |
 | `status`、`reload` | 检查实际生效的模型、思考强度、快捷键冲突、录音与唤醒状态，或重读配置 |
+| `ultrahand [on\|off] [--temporary]` | 查询或切换 Ultrahand。指定 `--temporary` 时只影响本次运行 |
 | `providers` | 打开或恢复模型配置页，`status` 中的 `providers_visible` 表示页面是否已展开。没有常驻实例时[单独打开](#渠道与模型) |
 | `focus`、`hide` | 聚焦当前问题、成果或输入框，或保留草稿收起输入框 |
 | `shows [页码]` | 恢复未关闭的卡片。省略页码时回到上次查看的位置，`shows 1` 打开最早的一张。用 `status` 查看 `show_count`、`show_index` 和 `show_hidden` |

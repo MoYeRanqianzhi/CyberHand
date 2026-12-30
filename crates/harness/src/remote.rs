@@ -190,6 +190,12 @@ Without a pin the current Harness instance keeps a separate temporary drawing."
         #[arg(required = true, trailing_var_arg = true)]
         action: Vec<String>,
     },
+    /// Inspect or change proactive parallel work for subsequent requests.
+    Ultrahand {
+        value: Option<Switch>,
+        #[arg(long, requires = "value")]
+        temporary: bool,
+    },
     /// Ease physical pointer movement on the next desktop task.
     SmoothPointer {
         value: Switch,
@@ -984,6 +990,7 @@ impl App {
         status["uniform_text"] = json!(c.app.uniform_text);
         status["frosted_glass"] = json!(c.app.frosted_glass);
         status["smooth_pointer"] = json!(c.app.smooth_pointer);
+        status["ultrahand"] = json!(c.ultrahand());
         status["keep_open_after_send"] = json!(c.app.keep_open_after_send);
         status["auto_record_next_turn"] = json!(c.app.auto_record_next_turn);
         status["next_recording_pending"] = json!(input.next_take_pending());
@@ -1373,6 +1380,12 @@ impl App {
             }
             FrostedGlass { value, temporary } => {
                 return self.control_setting(Setting::FrostedGlass(value == Switch::On), temporary);
+            }
+            Ultrahand { value, temporary } => {
+                let Some(value) = value else {
+                    return self.remote_status();
+                };
+                return self.control_setting(Setting::Ultrahand(value == Switch::On), temporary);
             }
             SmoothPointer { value, temporary } => {
                 return self

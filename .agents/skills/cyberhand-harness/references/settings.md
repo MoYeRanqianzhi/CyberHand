@@ -57,6 +57,7 @@ Drag empty space in the glass header to move the window, double-click it to maxi
 
 1. Choose **Add provider** and enter an ID, protocol and base URL. Use a key variable or store a local key in `auth.json`. Leaving a saved key blank keeps it. Clear it before changing the provider URL.
 2. Add a model with its service ID, input and output modalities, tool support and effort levels. **Advanced settings** includes per-model endpoints, live screen routes and prices. Saving updates the shared `models.json` or `models.jsonc` locally.
+   Check each supported effort level or choose **Custom level** for a provider-specific ID. Use the arrow keys and Space or Enter to toggle rows, then Esc to close the list. The separate default selector returns to **Automatic** if you uncheck its selected level.
 3. Choose **Use model** for a tool-capable language model with text input and output. This saves the Harness selection in `app.json`. CLI defaults stay unchanged.
 
 Open a provider's model card to edit, duplicate or delete it. A duplicate needs a new ID. Switch active selections before removing a model. Ctrl+F searches, Ctrl+Shift+N adds a provider, Ctrl+N adds a model, Ctrl+S saves, Esc goes back and F5 reloads a catalog changed on disk.
@@ -70,6 +71,8 @@ Saving in the editor or pressing F5 keeps valid temporary levels across models. 
 ## Shared model defaults
 
 Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves the choice, S keeps it until reload or exit. Harness stores its own overrides in `app.json`, for example `{"model":"example/main","efforts":{"example/main":"high"}}`. A null level selects the model default. Shared defaults live in `config.json`. Shell defaults to enabled. Add `exec.model` to allow desktop delegation.
+
+Use `/ultrahand` to toggle proactive parallel work, or choose it in `/settings`. Run `chh ultrahand` to inspect and `chh ultrahand on --temporary` to enable for this session. The optional `app.json` boolean `ultrahand` overrides `agent.ultrahand`. It guides the lead agent when delegation is available, preserves effort and keeps the shared subagent limit.
 
 ```json
 {

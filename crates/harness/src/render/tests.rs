@@ -667,6 +667,87 @@ fn refraction_moves_only_the_desktop_and_tracks_the_round_ends() -> Result<()> {
 
 #[test]
 #[ignore = "requires a GPU adapter"]
+fn activation_sweeps_stay_inside_the_editor_and_settle() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = instance();
+    let adapter = pollster::block_on(adapter(&instance, None))?;
+    let format = TextureFormat::Rgba8Unorm;
+    let gpu = pollster::block_on(Graphics::get(instance, adapter, format, None))?;
+    let (w, h) = (WIDTH as u32, HEIGHT as u32);
+    let mut line = Line::new(w, 1.);
+    let mut frame = Frame {
+        scale: 1.,
+        ..Frame::default()
+    };
+    let mut input = Input::default();
+    input.replace("CyberHand");
+    line.layout(&input, &mut frame);
+    let color = [24u8, 34, 63, 255];
+    let bg = Backdrop {
+        width: 2,
+        height: 2,
+        rgba: color.repeat(4),
+    };
+    let renderer = Renderer::new(gpu, &line, &bg, &frame)?;
+    let mut target = offscreen::Offscreen::new(&renderer.gpu.device, w, h, format);
+    let baseline = target.draw(&renderer, &frame)?.to_vec();
+    let now = std::time::Instant::now();
+    let mut light = activation::ActivationLight::default();
+    let mode = activation::ULTRAHAND;
+    light.sample(mode, true, now);
+    frame.activation = light.sample(mode, true, now + std::time::Duration::from_millis(515));
+    let lit = target.draw(&renderer, &frame)?;
+    let changed = lit
+        .iter()
+        .zip(&baseline)
+        .filter(|(a, b)| a.abs_diff(**b) > 12)
+        .count();
+    assert!(changed > 350);
+    for (i, pixel) in baseline.as_chunks::<4>().0.iter().enumerate() {
+        if pixel[3] == 0 {
+            assert_eq!(lit.as_chunks::<4>().0[i], *pixel);
+        }
+    }
+    frame.activation = light.sample(mode, true, now + std::time::Duration::from_secs(2));
+    assert!(target.draw(&renderer, &frame)? == baseline);
+
+    // Optional review frames come from the production shader over a
+    // synthetic background. This never captures the contributor's screen.
+    if let Some(dir) = std::env::var_os("CYBERHAND_HARNESS_PREVIEW") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir)?;
+        let mut encoder =
+            png::Encoder::new(std::fs::File::create_new(dir.join("ultrahand.png"))?, w, h);
+        encoder.set_animated(45, 0)?;
+        encoder.set_frame_delay(1, 30)?;
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        let mut light = activation::ActivationLight::default();
+        for i in 0..45 {
+            frame.seconds = i as f32 / 30.;
+            frame.activation = light.sample(
+                mode,
+                true,
+                now + std::time::Duration::from_secs_f32(frame.seconds),
+            );
+            let pixels = target.draw(&renderer, &frame)?;
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                for c in 0..3 {
+                    pixel[c] = pixel[c]
+                        .saturating_add(((255 - pixel[3] as u32) * color[c] as u32 / 255) as u8);
+                }
+                pixel[3] = 255;
+            }
+            writer.write_image_data(pixels)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
 fn preview_glass_on_contrasting_desktops() -> Result<()> {
     #[cfg(target_os = "linux")]
     let _egl = EGL.lock().unwrap_or_else(|e| e.into_inner());

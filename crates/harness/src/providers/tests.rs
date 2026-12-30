@@ -26,7 +26,8 @@ fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Resu
     m.set("id", "vendor/fancy".into());
     m.set("name", "中文名称".into());
     m.toggle("input", "image");
-    m.set("efforts", "low, high".into());
+    m.toggle_effort("low");
+    m.toggle_effort("high");
     m.set("default_effort", "high".into());
     m.set("cost_input", "0.5".into());
     m.set("context_window", "40000".into());
@@ -62,6 +63,58 @@ fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Resu
     assert!(c.models("lab").next().is_none());
     c.save("lab", &Form::provider(&c, Some("lab")), true, &live, EN)?;
     assert!(!Catalog::open(home)?.names.contains("lab"));
+    Ok(())
+}
+
+#[test]
+fn levels_keep_custom_ids_order_and_explicit_defaults_on_edit_and_copy() -> Result<()> {
+    use super::form::{AUTO, SERVICE};
+
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("models.jsonc");
+    fs::write(
+        &path,
+        r#"{
+      // Preserve this deployment's order and punctuation.
+      "providers":{"lab":{"base_url":"https://example.com/v1","models":[
+        {"id":"one","efforts":["X,1","low","max"],"default_effort":"max"},
+        {"id":"two","efforts":["high"],"default_effort":null}
+      ]}}}"#,
+    )?;
+    let mut live = Controls::default();
+    live.load(home.path())?;
+    let c = Catalog::open(home.path())?;
+    let mut f = Form::model(&c, "lab", Some(&c.config.models["lab/one"]));
+    f.toggle_effort("X,1");
+    f.toggle_effort("X,1");
+    assert!(!f.dirty());
+    f.toggle_effort("max");
+    assert_eq!(f.get("default_effort"), AUTO);
+    for draft in ["  ", "invalid\nlevel"] {
+        f.custom_effort = Some(draft.into());
+        assert!(f.add_custom_effort(EN).is_err());
+    }
+    for draft in ["  X,1 ", "X，2", "X，2"] {
+        f.custom_effort = Some(draft.into());
+        f.add_custom_effort(EN)?;
+        assert!(f.custom_effort.is_none());
+    }
+    assert_eq!(f.efforts, ["X,1", "low", "X，2"]);
+    live.adopt_profiles(c.save("lab", &f, false, &live, EN)?.1.unwrap());
+    let c = Catalog::open(home.path())?;
+    assert!(fs::read_to_string(path)?.contains("// Preserve"));
+    assert!(c.definition("lab", "one").get("default_effort").is_none());
+    let mut f = Form::model(&c, "lab", Some(&c.config.models["lab/one"]));
+    f.duplicate();
+    f.set("id", "copy".into());
+    c.save("lab", &f, false, &live, EN)?;
+    assert_eq!(
+        Config::read(home.path())?.models["lab/copy"].efforts,
+        ["X,1", "low", "X，2"]
+    );
+    let mut g = Form::model(&c, "lab", Some(&c.config.models["lab/two"]));
+    g.toggle_effort("high");
+    assert_eq!(g.get("default_effort"), SERVICE);
     Ok(())
 }
 
@@ -459,6 +512,45 @@ fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
             .rect;
         assert_eq!(pick.hit([save.x + 2., save.y + 2.]), None);
         page.choose(Action::Pick(1), &pick);
+        // Use rendered hit rectangles, including at minimum window size.
+        // Re-checking a row must not move or dismiss the multi-select.
+        page.scroll[1] = geo.scroll[1].max;
+        let geo = paint(&page);
+        reachable(&geo, Action::Select("efforts"));
+        page.choose(Action::Select("efforts"), &geo);
+        let low = page
+            .menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|(id, _)| id == "low")
+            .unwrap();
+        let pick = paint(&page);
+        reachable(&pick, Action::Pick(low));
+        page.choose(Action::Pick(low), &pick);
+        assert!(page.form.as_ref().unwrap().has_effort("low"));
+        assert_eq!(page.menu.as_ref().unwrap().first, 0);
+        let custom = page.menu.as_ref().unwrap().items.len() - 1;
+        reachable(&pick, Action::Pick(custom));
+        page.choose(Action::Pick(custom), &pick);
+        assert_eq!(page.field(), Some("custom_effort"));
+        page.edit.fill_text("Other");
+        page.typed();
+        let edit = paint(&page);
+        reachable(&edit, Action::AddEffort);
+        reachable(&edit, Action::CancelEffort);
+        page.choose(Action::AddEffort, &edit);
+        page.choose(Action::Select("default_effort"), &geo);
+        let menu = page.menu.as_ref().unwrap();
+        assert_eq!(menu.items[2].0, "low");
+        assert_eq!(menu.items[3].0, "Other");
+        page.choose(Action::Pick(3), &pick);
+        assert_eq!(page.form.as_ref().unwrap().get("default_effort"), "Other");
+        page.choose(Action::Select("efforts"), &geo);
+        page.choose(Action::Pick(custom), &pick);
+        assert_eq!(page.form.as_ref().unwrap().get("default_effort"), "");
+        page.choose(Action::Cancel, &pick);
         page.choose(Action::Advanced, &geo);
         let geo = paint(&page);
         assert!(geo.scroll[1].max > 0.);

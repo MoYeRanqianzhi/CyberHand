@@ -430,6 +430,7 @@ impl Catalog {
                 && self.config.exec == config.exec
                 && self.config.agent.model == config.agent.model
                 && self.config.agent.effort == config.agent.effort
+                && self.config.agent.ultrahand == config.agent.ultrahand
                 && inline(&self.config).eq(inline(&config)),
             "{}",
             lang.tr(
