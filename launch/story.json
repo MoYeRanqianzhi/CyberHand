@@ -54,7 +54,7 @@
     [8282, 8433, "Skydive 登录预览需授权。", "Skydive sign-in preview requires access."],
     [8455, 8730, "在 GitHub 上起草 0.1.0 的发布说明。", "Draft the 0.1.0 release on GitHub."],
     [8831, 9215, "镜头拉远，剪辑台、表格和代码铺满视野。", "The camera pulls back. Screens fill the view."],
-    [9402, 9621, "屏幕汇成一枚流光溢彩的光标。", "One iridescent cursor comes into focus."],
+    [9463, 9621, "屏幕汇成一枚流光溢彩的光标。", "One iridescent cursor comes into focus."],
     [9747, 9892, "CyberHand，给 AI 一双手。", "CyberHand. Give AI a pair of hands."]
   ]
 }

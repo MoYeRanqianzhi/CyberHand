@@ -54,7 +54,11 @@ def tracks(dest):
     # the wall's actual shape for the first full view of its silhouette.
     for term,label in zip(("光标","cursor"),STORY["chapters"][-1][1:]):
         assert term not in label.lower()
-    assert STORY["descriptions"][-2][0]>=REEL["wall"]+10*FPS
+    # At 9402 the screen wall still touches both horizontal edges.
+    # Leave about a second after the silhouette clears them. At 9463
+    # there are 249 free pixels below it for a single line of text.
+    start,_,*reveal=STORY["descriptions"][-2]
+    assert start>=9463 and all("\n" not in wrap(s,l) for s,l in zip(reveal,("zh","en")))
     for index,lang in enumerate(["zh","en"]):
         for vtt in (False,True):
             result=["WEBVTT",""] if vtt else []

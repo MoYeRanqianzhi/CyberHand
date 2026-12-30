@@ -67,8 +67,9 @@ try {
                 const active=[...movie.textTracks].filter(t=>t.mode!=="disabled")
                 check(active.length===(subtitles?1:0),"captions")
                 if(subtitles) {
-                    check(active[0].mode===(innerWidth<=630?"hidden":"showing"),"caption placement")
-                    check($("reading").hidden===(innerWidth>630),"caption strip")
+                    check(active[0].mode==="hidden","caption placement")
+                    check(!$("reading").hidden&&$("reading").getBoundingClientRect().top>=
+                          movie.getBoundingClientRect().bottom,"caption strip")
                     check(active[0].language===lang,"caption language")
                     check(active[0].cues.length===options.cues,"cue count")
                 }
@@ -92,7 +93,7 @@ try {
             check(movie.paused&&Math.abs(movie.currentTime-1.45)<.04,"language position")
             const track=[...movie.textTracks].find(t=>t.mode!=="disabled")
             check(track.activeCues?.length===1,"subtitle on picture")
-            if(innerWidth<=630) check($("reading").textContent===track.activeCues[0].text,"phone cue")
+            check($("reading").textContent===track.activeCues[0].text,"inline cue")
             movie.playbackRate=1.25
             movie.volume=.44
             await movie.play()
@@ -130,7 +131,7 @@ try {
         },{duration:args.duration,times:args.times,cues:args.cues})
         trials.push({width,height,states})
         if(width>=390)await tab.screenshot({path:"picture-"+width+".png"})
-        // Inspect the first two-line cue as actually typeset over the
+        // Inspect the first two-line cue as actually typeset below the
         // image. The editor can spot native-control or safe-area issues
         // that a count of active cues alone would miss.
         if(width===1440||width===390) {
@@ -162,6 +163,70 @@ try {
                 await new Promise(r=>setTimeout(r,1850))
             })
             await tab.screenshot({path:"captions-hd-"+width+".png"})
+            if(args.duration>160) {
+                // Verify the optional text does not name the cursor
+                // before it is visible. Exercise the same transition
+                // in both the native overlay and the mobile strip.
+                for(const [frame,show] of [[9416,false],[9490,true],[9840,true]]){
+                    await tab.evaluate(async ({frame,show})=>{
+                        const movie=document.getElementById("movie")
+                        const active=[...movie.textTracks].find(t=>t.mode!=="disabled")
+                        const until=performance.now()+10000
+                        movie.currentTime=frame/60
+                        while(movie.seeking||movie.readyState<2||active.activeCues?.length!==Number(show)) {
+                            if(performance.now()>until)throw Error("Final cue "+frame)
+                            await new Promise(r=>setTimeout(r,35))
+                        }
+                        await new Promise(r=>setTimeout(r,300))
+                        const expected=active.activeCues[0]?.text||""
+                        if(document.getElementById("reading").textContent!==expected)throw Error("Final strip "+frame)
+                    },{frame,show})
+                    if(show)await tab.screenshot({path:"caption-"+frame+"-"+width+".png"})
+                    if(frame===9490) {
+                        // A real click on unlinked text gives the test
+                        // the activation the Fullscreen API needs. The
+                        // distributed player uses native media controls.
+                        await tab.evaluate(()=>{
+                            const movie=document.getElementById("movie")
+                            document.getElementById("headline").addEventListener("click",
+                                ()=>movie.requestFullscreen(),{once:true})
+                        })
+                        await tab.locator("#headline").click()
+                        await tab.evaluate(async ()=>{
+                            const video=document.getElementById("movie")
+                            const track=[...video.textTracks].find(t=>t.mode!=="disabled")
+                            const limit=performance.now()+5000
+                            while(document.fullscreenElement!==video||track.mode!=="showing"){
+                                if(performance.now()>limit)throw Error("Enter full screen")
+                                await new Promise(r=>setTimeout(r,40))
+                            }
+                            await new Promise(r=>setTimeout(r,450))
+                            const cue=track.activeCues[0]
+                            if(!document.getElementById("reading").hidden||!cue||cue.snapToLines)
+                                throw Error("Full-screen text")
+                            const {width:w,height:h}=video.getBoundingClientRect()
+                            const bottom=50+50*(w*9/16)/h
+                            // In portrait, keep the text close to the
+                            // picture. In landscape, leave an inset
+                            // inside the clear margin above the cursor.
+                            if(h>w ? !(cue.line>bottom&&cue.line<bottom+5) :
+                                      !(cue.line>1&&cue.line<6))
+                                throw Error("Caption edge "+cue.line+"% at "+w+" x "+h)
+                        })
+                        await tab.screenshot({path:"fullscreen-"+width+".png"})
+                        await tab.evaluate(async ()=>{
+                            const video=document.getElementById("movie")
+                            const track=[...video.textTracks].find(t=>t.mode!=="disabled")
+                            await document.exitFullscreen()
+                            const limit=performance.now()+5000
+                            while(track.mode!=="hidden"||document.getElementById("reading").hidden){
+                                if(performance.now()>limit)throw Error("Exit full screen")
+                                await new Promise(r=>setTimeout(r,40))
+                            }
+                        })
+                    }
+                }
+            }
         }
         await ctx.close()
     }
