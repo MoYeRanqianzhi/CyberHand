@@ -13,6 +13,7 @@ import time
 from continuity import CACHE, OUT, FRAMES, RATE, FPS
 from mosaic import REELS, master_frame
 from negative import REELS as PARTS, read_log, receipt, fingerprint, ready
+from codec_preview import AAC
 
 STAGE=CACHE/"encode"
 NAMES={3840:"4K60",1920:"1080p60"}
@@ -125,8 +126,7 @@ def encode(lang,width,encoder,trial):
              *compression(width,encoder),"-chroma_sample_location","left",
              "-colorspace","bt709","-color_trc","bt709","-color_primaries","bt709",
              "-color_range","tv","-video_track_timescale","60000",
-             "-c:a","aac","-aac_coder","twoloop","-b:a","320k","-ar",str(RATE),
-             "-ac","2","-cutoff","20000","-metadata:s:a:0","language="+LANGS[lang],
+             *AAC,"-metadata:s:a:0","language="+LANGS[lang],
              "-metadata:s:v:0","language="+LANGS[lang],"-metadata","title="+TITLES[lang],
              "-movflags","+faststart+write_colr",str(work)]
     start=time.monotonic()

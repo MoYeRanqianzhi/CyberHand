@@ -18,6 +18,7 @@ from continuity import FPS, REEL, EDITOR, NATIVE, BAR, read
 from music import Print, LENGTH, METER, R, AUDIO, HARM, save, stereo, mask, times
 from resonance import F, band
 from soundstage import Materials, traverse
+from codec_preview import seat_transients
 
 
 class Stage(Print):
@@ -532,7 +533,7 @@ def mix(lang):
     raw[:,1]-=field*side
     raw=band(raw,21,20400)
     raw*=mask(t,0,.004,164.31,164.999)[:,None]
-    save("master-"+lang,trim(raw))
+    save("master-"+lang,seat_transients(trim(raw),linked_peak))
 
 
 if __name__=="__main__":
