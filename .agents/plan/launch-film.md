@@ -9,8 +9,7 @@
 
 ## 可核验的素材
 
-- 检查 `cyberhand --version` 与 `cyberhand run --help`。本次准备使用基线源代码构建的程序跑自包含离线页面，记录漏改和修正两次结果，不连接实际报名系统。Harness 工作流另按文档校对。
-- 指针测试选用 `crates/harness/src/pointer.rs` 中的 `flowing_highlights_keep_a_fixed_opaque_contact_and_translucent_facets`。在主线运行 `cargo test -p cyberhand-harness --locked --offline --release --target-dir .worktrees/promo-launch/.cache/cargo --jobs 6 flowing_highlights_keep_a_fixed_opaque_contact_and_translucent_facets`。原生依赖编译需要 Perl。核对实际运行条数，避免把零测试当成通过。
+已验证命令行两轮网页检查和主线指针定向测试。版本、命令、限制与素材位置见[排练记录](../../docs/rehearsal.md)。Harness 动态工作流仍为分镜设计。使用前核对 `cyberhand --version` 与 `cyberhand run --help`，旧安装可能不含该命令。
 
 ## 试片
 
