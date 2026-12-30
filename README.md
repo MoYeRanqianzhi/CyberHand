@@ -2,11 +2,11 @@
 
 发布会从周五晚上七点改到八点。邀请函、演示稿和开场片都改好了，还有哪一处写着七点？
 
-[第三支宣传片](docs/production.md)跟着这次临时改期，先看 CyberHand 读素材、做图表、剪片，再看 `cyberhand run` 如何在十二次核对里发现手机底栏的漏项。复查后回到 CyberHand 自己的 Rust 源码。最后从 GitHub 发布草稿拉远，让上万块工作屏幕汇成光标。
+[第三支宣传片](docs/production.md)跟着这次临时改期，先看 CyberHand 读素材、做图表、剪片，再看 `cyberhand run` 如何从十二次核对里揪出一个漏项。发布会准时开场后，镜头回到 CyberHand 自己的 Rust 源码。
 
 ## 本机看片
 
-双语长片使用 `launch/` 工程。中文和英文画面分别制作，每条 2 分 45 秒，60 fps，原生 3840 × 2160，另有 1920 × 1080 分发版。两版使用原创器乐与拟音，无旁白。以下路径在本机完成渲染和验片后可用，媒体文件不提交到 Git。
+双击 `release/index.html` 打开离线播放器。中文和英文画面分别制作，每条 2 分 45 秒，60 fps，原生 3840 × 2160，另有 1920 × 1080 分发版。两版使用原创器乐与拟音，无旁白。以下路径在本机完成渲染和验片后可用，大文件不提交到 Git。
 
 | 用途 | 位置 |
 | --- | --- |
@@ -16,7 +16,25 @@
 | 分语言打包的影片、封面、字幕与可编辑简介 | `release/Publish/` |
 | 原画面与 4K 成片逐像素对照、缩略分镜、校验结果 | `release/Proof/index.html` · `release/Proof/` · `release/SHA256SUMS.txt` |
 
-发布会、演示稿、剪辑台操作、主模型复核和 GitHub 草稿为剧情演示。输入框和光标由产品绘制。脚本在本机真实运行，网页、代码与定向回归测试有各自的取材记录。屏幕数量属于视觉设计。片内用 `0.1.0` 标识系列版本，没有对外发版。
+直接跳到 **00:41** 看开场片退入剪辑台，**01:00** 看网页检查，**01:48** 看开发与回归测试，**02:26** 看最后一幕。要检查文字和光标边缘，打开原寸对照页，选 1:1 后拖动分界线。成片裁图来自解码后的 4K 视频，未放大或锐化。
+
+发布会、演示稿、剪辑台操作、代理复核和 GitHub 草稿为剧情演示。输入框和光标由产品绘制。脚本在本机真实运行，网页、代码与定向回归测试有各自的[取材记录](docs/production.md#与产品对齐)。屏幕数量属于视觉设计。片内用 `0.1.0` 标识系列版本，没有对外发版。
+
+<details>
+<summary>展开查看 12 张中文成片截图，含结尾</summary>
+
+![中文版从邀请函、剪辑台、手机报名页到 Rust 源码与片尾的十二个画面](docs/frames/showtime-zh.webp)
+
+</details>
+
+<details>
+<summary>Showtime on Friday · 12 stills from the English film, including the ending</summary>
+
+![Twelve shots from the invitation, editing suite, mobile sign-up page, Rust code and finale](docs/frames/showtime-en.webp)
+
+</details>
+
+以上缩略图由[分镜图生成器](launch/gallery.py)从通过检查的两条 4K 影片直接解码。运行 `python launch/gallery.py both` 可重新生成。拍摄、编码与复核使用 `launch/` 工程。
 
 ## 制作与复核
 
