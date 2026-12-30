@@ -40,7 +40,7 @@ def entry(c,t):
         c.text(0,-214,"Harness",99,BLUE,700,face="brand",stops=SPECTRUM)
         # A real editor take as a whole. No secondary painted buttons.
         with c.place(0,49,.663,origin=(960,561)):
-            c.native("go",frame=min(99,max(0,t-48)))
+            c.native("go",frame=min(99,max(0,c.index-REEL["connect"]-48)))
         c.text(0,293,c.L("按 Alt+X，直接交代任务。","Press Alt+X and ask."),39,BLACK,603)
 
 

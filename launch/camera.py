@@ -243,7 +243,7 @@ class Camera:
         a*=alpha
         if a<.00015 or wipe<=0 or k*w<.045:
             return
-        tex=self.lib.get(src) if mode in (1,3,4) else self.white
+        tex=self.lib.get(src) if mode==1 or mode>=3 else self.white
         if h is None:
             h=w*tex.height/tex.width*uv[3]/uv[2]
         if k*h<.045:
@@ -333,9 +333,17 @@ class Camera:
         # rounding as the product preview. During the hold, the texture
         # is addressed directly: one UI pixel for one UHD output sample.
         # Only the rack in/out (or a small proof camera) needs a filter.
-        self.desk.use(1)
-        direct=self.w==3840 and self.zoom==1. and alpha==1.
-        self.layer(tex,960,561,1560,320,mode=4 if direct else 3,a=alpha)
+        if frame is None:
+            self.desk.use(1)
+            direct=self.w==3840 and self.zoom==1. and alpha==1.
+            mode=4 if direct else 3
+        else:
+            # The reduced side-by-side shot lives over a different
+            # background. Preserve its linear-light plate outside the
+            # window, including the transparent margins of the shadow.
+            self.take_background()
+            mode=5
+        self.layer(tex,960,561,1560,320,mode=mode,a=alpha)
         self.ground.use(1)
 
     def negative_frame(self,shot,index):

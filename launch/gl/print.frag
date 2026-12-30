@@ -10,7 +10,7 @@ uniform vec4 tint;
 uniform vec4 crop;
 uniform vec4 optical;   // thickness, body dye, frost, rim stroke
 uniform vec4 paper;     // time, physical width, bevel boost, slope
-uniform int mode;       // 0 flat, 1 premul texture, 2 lens, 3/4 Harness
+uniform int mode;       // 0 flat, 1 premul texture, 2 lens, 3/4/5 Harness
 in vec2 pos;
 in vec2 uv;
 in float depth;
@@ -106,8 +106,10 @@ void main(){
         vec2 st=gl_FragCoord.xy/vec2(paper.y,paper.y*9./16.);
         ivec2 extent=textureSize(ink,0);
         vec4 nativeUI=mode==4?texelFetch(ink,min(ivec2(p*extent),extent-1),0):texture(ink,p);
+        if(mode==5 && nativeUI.a<.00001)discard;
         vec3 desktop=mode==4?texelFetch(background,ivec2(gl_FragCoord.xy),0).rgb:
                              textureLod(background,st,0.).rgb;
+        if(mode==5)desktop=pow(max(vec3(0),desktop),vec3(1./2.18));
         vec3 display=clamp(nativeUI.rgb+desktop*(1.-nativeUI.a),vec3(0),vec3(1));
         c=pow(round(255.*display)/255.,vec3(2.18));
     }
