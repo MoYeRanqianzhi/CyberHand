@@ -1,164 +1,168 @@
-# 周五，准时开场
+# 一起动手 · All Hands
 
-2026-12-30 制作记录。双语长版用 [continuity.py](../launch/continuity.py) 的整数帧表协调分镜、节拍、光学片段和编码。中文和英文各有 9,900 帧。两版都以 48 kHz、128 BPM、88 小节为基准，每格 800 个音频采样。片中发布会、邀请函、报名人数、线上会场、编辑操作和 GitHub 草稿是剧情。真实代码、产品控件、网页检查和测试回执分别记录。
+这是一支为第一次接触 CyberHand 的观众制作的产品片。四条请求分别交付作品、会场大屏、选品报价和一项代码回归测试。发布会占 17.5 秒。上一剪以改期贯穿的方案已撤回，见[历史记录](showtime-archive.md)。具体功能与模型边界见[功能核对](features.md)。原始诉求与取舍见[创意表](creative-direction.md)。
+
+影片取景始于 2026-12-30，正式制作延续至 2026-12-31。两版画面、输入、操作名牌、内嵌文字、键声、片末标题与可选字幕均分别制作。无旁白。每版 **6,400 帧**，以 60 fps 放映，时长 1 分 46 秒 40 帧。文件中的精确时长为 106 又 2/3 秒。4K 为 3840 × 2160，HD 为 1920 × 1080。片中版本固定写作 `0.1.0`。
 
 ## 剪辑表
 
-| 起始秒数 | 工作与镜头 |
-| --- | --- |
-| 0 | 待发邀请仍是七点。交代改到八点的任务。 |
-| 9.38 | 从图片、录音和参考视频确定发布资料。 |
-| 22.50 | 读取报名数字，选区成图，送进演示稿。多光标接手自己的工作。 |
-| 41.25 | 镜头越过玻璃带，直到两圈连成数字 8。 |
-| 46.88 | 从开场影片退到剪辑台。观众看见同一段素材在时间线上修改。 |
-| 60 | 终端查三页四种宽度，找到手机底栏漏改。 |
-| 76.88 | 把回执作为附件交给 Harness，指明只复核冲突。 |
-| 86.25 | 修改一项移动版资料，原脚本再跑一次。 |
-| 93.75 | 检查结果，复看交付物，人确认开场。 |
-| 110.63 | 光标尖端与源文件，接开发和回归测试。 |
-| 125.63 | 开发 CyberHand，也用 CyberHand。 |
-| 129.38 | 独立入口与模型扩展，接 GitHub 发布草稿。 |
-| 146.25 | 从 GitHub 页面退入屏幕群，最后由屏幕还原一枚光标。 |
+[时间表](../parallel/timeline.py)使用从 0 开始的整数帧。下表的时间码为分、秒、帧。每一项持续到下一项开始前。音乐为 144 BPM，每拍 25 帧，每小节 100 帧。
 
-## 取材记录
+| 首帧 | 时间码 | 动作与转场 |
+| ---: | --- | --- |
+| 0 | 00:00:00 | 镜头经过 173 枚玻璃光标，品牌出现。 |
+| 100 | 00:01:40 | 原生输入要求画两条锦鲤并剪进影片。 |
+| 250 | 00:04:10 | 朱、青两条鱼从色块到鳍、鳞、眼，带出涟漪和纸面。 |
+| 900 | 00:15:00 | 从完成的画退到剪辑台，贴着拖动中的片段横穿时间线，经过调色轮。 |
+| 约 1300 | 00:21:40 | 多组光标协作，预览播放刚才的剪辑画面。穿过四层预览。 |
+| 1700 | 00:28:20 | 新工作从发布会资料包开始，显示 Ultrahand 激活动效。 |
+| 1850 | 00:30:50 | `read` 查看灯光图、会议录音与开场参考视频。 |
+| 2050 | 00:34:10 | 按 Skill 里的要求做宽屏演示稿，经 MCP 获取示例报名数。 |
+| 2175 | 00:36:15 | 选取 A1:C13，累计人数生成折线图，拖入演示稿第三页。 |
+| 2400 | 00:40:00 | 光标从图表散开。讲稿、混音、剪辑、灯光等工作台同时亮起。 |
+| 2625 | 00:43:45 | 舞台先播放开场画面，再亮出 2,480 人的图表。 |
+| 2750 | 00:45:50 | 新店要 40 盏蓝色台灯，最晚周三到。 |
+| 2900 | 00:48:20 | `cyberhand run --file lamps.js` 和实际脚本中的连续代码行。 |
+| 3050 | 00:50:50 | 96 个页面筛出 12 款蓝灯、6 款足量、3 款能按时到。 |
+| 3250 | 00:54:10 | 查看三家商品页中的运费，加入对比。 |
+| 3475 | 00:57:55 | 云朵总计 6,440 元，优于单价最低的合格款褶影。 |
+| 3650 | 01:00:50 | 同一需求分开演示 CLI 与 Harness 两种入口。 |
+| 3800 | 01:03:20 | DeepSeek API、千问全双工语音和需授权的 Skydive 登录预览。 |
+| 4225 | 01:10:25 | 开启持续模式，检查光标、补回归测试。 |
+| 4375 | 01:12:55 | 从玻璃尖端找到 Rust 画落点的语句。 |
+| 4500 | 01:15:00 | 代码、断言、两个光标样本和运行输出。 |
+| 4950 | 01:22:30 | 在明亮玻璃背景上落字“开发 CyberHand，也用 CyberHand。” |
+| 5125 | 01:25:25 | 在 GitHub 草稿中露出仓库地址和 `0.1.0`。 |
+| 5400 | 01:30:00 | 从同一画面后退，周围的屏幕分别播放前面做过的工作。 |
+| 6000 | 01:40:00 | 重拍上看到整枚彩色光标，屏幕逐渐融成玻璃。 |
+| 6173 | 01:42:53 | 接入完整的玻璃实体彩光镜头，收至品牌与“给 AI 一双手”。 |
 
-- [开发镜头](../launch/lens.py)沿用[灯光研究](lighting-study.md)的实体、接光面、实际源文件纹理和焦散。新镜头在三维场景里改变视点、光圈和焦距。两条 225 帧插镜分别拍光标尖端和开发标题。拍摄对象不动时，投到纸面的光线与观察角度无关。
-- [开场影片](../launch/loop.py)用一根有厚度的闭合玻璃带。内层透光片、外壳和金属丝分开建模。镜头从侧面折光转到正面数字 8。活动网页使用该镜头的第 62 与 337 帧，按 0 起算。
-- [原生取景](../launch/native_take.py)只在 `.cache/` 内的固定产品快照里追加测试。已在 2026-12-30 运行 10 组 [编辑器输入](../launch/native_editor.rs)，每种语言 1,032 帧。最长文案的光标位置为 340 与 344.4 个逻辑像素。引导与发起任务不同，本片重开输入并附加 `run.json`，提交按钮为 Send。每条均以产品状态机转为 Stop。 [指针测试](../launch/native_pointer.rs)渲染 303 个玻璃指针时刻和 60 个原生标签与按压组合。离屏取景不占用操作者桌面，未登录或请求模型。
-- [双语活动站](../launch/site/event.html)用本地服务器生成日程、入场券与报名页。只有报名页在手机上采用独立时间。 [同一份脚本](../launch/site/check-launch.js)用 CyberHand 内置浏览器操作运行四次。各轮均读回 12 项，前后分别通过 11、12 项。英文读到 `7 PM`，中文读到 `19:00`。 [取图程序](../launch/site/rehearse.py)核对唯一错误、可见范围和像素尺寸。手机视口宽 390 CSS 像素，以五倍密度取图；其余三种视口以两倍密度取图。每次都保存原始运行回执。
-- 片内版本写 `0.1.0`。最早的灯光静帧与代码贴图来自 `9448ab8`。原生输入与指针第一次取景来自 `ec46893`，新加入的持续模式已在 `bc03fba` 补拍。网页检查二进制为 `0.1.0-alpha.18`。这些技术标记不进成片。 [定向回归测试](rehearsal.md)与[功能依据](features.md)单独记录。影片不代表该版本已经发布，也没有录下创作本段历史源码的过程。
+## 与产品对齐
 
-## 制作顺序
+### 输入与桌面
 
-### 矢量与取景密度
+[原生输入测例](../parallel/inputs.py)和[场景取景](../parallel/rooms.py)对 `bc03fba4c996c884cc58136eea52d50ffcfcab73` 的独立源码归档添加测试入口，调用 Harness 的排字、控件、光效、指针与状态机。未手绘输入框。使用正式镜头的背景重新采样玻璃。画画、发布会、买灯、开发各 150 帧，两种语言共 1,200 帧。通过产品动作回读确认从语音按钮、提交到停止的状态变化。发布会带附件并开启 Ultrahand，开发开启持续模式，激活动画均持续 69 帧。另有 38 种角色的 228 张名牌与按压状态。
 
-影片字形从字体轮廓按构图重新栅格化。产品输入和网站文字分别由产品、浏览器绘制，不能把取图当作可以无限放大的矢量。手机底栏用 [closeups.js](../launch/site/closeups.js) 按 390 CSS 像素宽重新取景，比例为 8，覆盖底部 294 个逻辑像素，输出 3120 × 2352。桌面版局部为 5000 × 4400。中英修复前后均核对网页文字及其 CSS 位置。该步骤单独执行，不重复计算 12 项结果。镜头在手机页面上需要更近时使用单独的取景文件。阅读时避免景深扫过关键信息和过早的运动模糊。
+[逐帧比对](../parallel/register.py)将预乘 RGBA 和背景独立合成，对照实际未压缩影片。8 条输入各取相对第 27–84 帧，按左上角 (360, 802) 和 3120 × 640 像素窗口检查，共 464 帧，最大通道差值为 0。这个结果限于上述区域和机位。屏幕上的操作是原生离屏绘制与动画结合，不能据此推断连上了模型或完成了真实桌面会话。
 
-### 生成素材
+### 作品与剪辑
 
-准备工作沿用[静帧依赖](lighting-study.md)，保留产生的光子图和 `desk-print.png`。两版旧工程只读。在 `promo-launch` 根目录运行下列命令。光学片段按帧写入 `.cache/launch/optical/main/`，续拍会跳过已有帧，改机位或材质后改用新的目录。所有中间数据和发布文件留在本地。
+[双鲤](../parallel/koi.py)使用 [7,340 条笔迹](../parallel/strokes.py)、534,237 个采样点、1,083,154 个顶点。画布、颜料与压力由着色器按进度重绘。微距时按正在看的部分重新取样。离线[互动页](../parallel/atelier.py)直接带着同一份几何数据，能拖动进度、切换图层、保存画面。CyberHand 的浏览器操作实际运行过回放和图层检查。红船没有进入这次正片、屏幕池和海报。
 
-需要本地支持 `run` 的产品 CLI 与 Rust 构建环境。网页脚本默认读取 `.cache/cargo/release/cyberhand.exe`。这里将单张绘画取样与早期工程的片源池分开，只调用取图函数。后续的音频波形需要 Windows 的 Huihui 和 Zira 语音。预览和编码使用含 zscale、libx264 与 AAC 的 FFmpeg，验片还需 ffprobe。
+[剪辑台](../parallel/editdesk.py)的 9600 × 5400 基础界面覆盖多次横移和推进。媒体条引用 46 张无损画面，波形来自配乐、打击和音效三条实际分轨。[编排](../parallel/conductor.py)为 20 枚主光标和 33 枚辅助光标安排轨道、控制柄和动作，完整协作状态持续 180 帧。交付前复查七次拖放和标题、叠化轨道在帧间的间距。预览读取已完成的较早底片。时间码引用链最深十次，穿出镜头时[投影四层预览](../parallel/rushes.py)并直接映射下一桌面的 4K 素材。两种语言在 899→900、1699→1700 的最大通道差值均为 1。
 
-```powershell
-python -c "import sys; sys.path.insert(0, 'film'); import reels; reels.boat()"
-blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- code --samples 128
-blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- glass --samples 128
-blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- eight --samples 128
-python launch/native_take.py
-python launch/native_take.py --verify
-python launch/site/rehearse.py --cli .cache/cargo/release/cyberhand.exe
-```
+### 发布会与本地目录
 
-### 对照版本和更新后的实测
+[资料包](../parallel/launch-kit.json)提供累计数、合成参考录音的文字和示例 Skill。图、音、视频的演示分别用了光学参考图、[合成朗读](../parallel/guide.ps1)的 22.05 kHz 真实波形和 150 帧开场动画。合成声音没有混入正片或样例的开场片。90 片玻璃组成的[灯光装置](../parallel/pavilion.py)在三维空间展开。 [舞台](../parallel/stagecraft.py)用 317 条路线表现合作，包含离开视野的光标。交付包额外提供可本地播放的 HTML 演示稿，用同一组四页画面和完整 2.5 秒 4K 开场片，附报名数据和规范。
 
-- 输入框与指针最终取景采用 `bc03fba4c996c884cc58136eea52d50ffcfcab73`，完整修订号不进正片。原静帧基线 `9448ab8` 保持可查。用[测试](../launch/native_editor.rs)在复核时触发一次 Ultrahand 开启后的三束扫光。修改请求上则用持续模式开启后的单圈光带。两条动效各 69 帧、1.15 秒，且每种语言分别运行。持续模式需支持的模型。Ultrahand 鼓励主代理分派工作，不保证工具、并发度或时长。参见产品的 `docs/harness.md`。拍摄期间没有接听通话、访问账号或联系模型。
-- 比对 `9448ab8`、`ec46893` 和 `bc03fba` 中的 `crates/harness/src/pointer.rs`，三份源码逐字节相同。实现微距的绘制贴图仍来自原版。用 [test_take.py](../launch/test_take.py) 启动一份没有任何摄影测例的归档，运行片中所见的 `cargo test -p cyberhand-harness --release --lib flowing_highlights`。2026-12-30 在 `bc03fba` 实测一项通过，零失败，过滤 249 项。旧镜头里 `ec46893` 的 247 项过滤数已经作废。拍摄的断言就是文件第 187 行，前两次取样在第 184、185 行。现有测试检查 6 个缩放比例。额外的 32 倍取景为 2048 × 2048。左侧显示初始样本，右侧从零到 0.65 秒逐帧运行。40 次取景的像素内容互不相同，接触点 RGBA 均为 `[245, 255, 255, 255]`，首尾之间有 256,805 个像素变化。不能据此反推历史作者或者商业性能。
-- 从 [live_check.py](../launch/site/live_check.py) 运行片中的短命令 `cyberhand run --file check-launch.js`。本地回环固定端口 49316，没有额外参数，四次结果和带取图参数的版本逐项相等。网页、底栏、时间文字和修复字段在 [inspect_site.py](../launch/inspect_site.py) 从同次取景读取。[review.js](../launch/site/review.js) 是按主模型 `workflow` 接口编写的分派示例，未提交给真实模型。画面把 `run.json` 明确交给 Harness。单独使用 CLI 的脚本没有工作流工具。
-- 下载地址只在 GitHub 发布草稿重演中自然露出，短版本字样由 `continuity.PRODUCT` 决定。Skydive 登录依据 `c5c80fd:README.md`，画面保留预览与授权标识。千问全双工和 DeepSeek 服务各自出现，避免把两种能力当成一个模型的默认配置。
+[灯具目录](../parallel/shop/catalog.py)在回环地址提供本片虚构的 96 个商品页。每语保存 96 张 1280 × 820 真网页画面。每个入围商品都按 390 × 844 CSS 像素、7 倍密度取加入对比前后的两张图。对实际执行的 [lamps.js](../parallel/shop/lamps.js) 返回值，另从商品清单独立复算。云朵 158 × 40 + 120 = 6,440。褶影 149 × 40 + 780 = 6,740。月环 171 × 40 + 60 = 6,900。表格由程序按实跑结果另存。商品与活动均不涉及真实交易。
 
-### 影片里的材料与音乐
+两种语言的[工作样例](../parallel/workshop.py)按 ZIP 交付。用 [check_workshop.py](../parallel/check_workshop.py) 分别解压，运行独立浏览器，验证演示稿 1→2→播放→3→4→1，再从 96 个页面读取商品数据。拍摄时曾带取图参数，复跑时也按片中原样在默认端口执行短命令。各次 `result` 一致。整个过程使用 CyberHand 自己的浏览器能力。演示稿和画室可以单独打开。重跑商品目录需要本地 Python 与 CyberHand CLI，详见包内说明。
 
-[邀请函和媒体资料](../launch/arrival.py)与[表格、演示稿](../launch/sheets.py)均为本片设计。[任务材料](../launch/briefing.json)提供两版文字与同一列报名数据，最终总数为 2,480。录音画面来自本机[合成计时参考](../launch/guide.ps1)的实际包络。它只用于排画面，不混进音轨。协作大厅为 245 条动态光标路径安排了不同的起飞时刻和落点，屏幕外的路径也计入设计数量。红船只在 [relay.py](../launch/relay.py) 的独立画板出现，允许区间是 `2130 < n < 2215`，不在其他素材池中。画作来源为 `promo-video` 正片约 24.68 秒的完成态，原图单独保存在本机 `.cache/sail.png`。
+### Rust 与模型
 
-[剪辑台](../launch/suite.py)的缩略图、字幕入点、播放头和监视器对齐同一组 Cycles 素材。先删掉 42 帧空白，再对齐音轨，改动时间并回放。[原始音乐](../launch/music.py)与[声源](../launch/resonance.py)没有引用现成曲目、录音和乐器样本。开场片的立体声波形每 200 个采样取一次峰值，每个视频帧对应四个波形像素。舞台和桌面各自采用不同的光照模型。模型互联一段使用 [29 根动态玻璃棱柱](../launch/duet.py)，独立光带沿着收拢的弧线传递。
+[开发镜头](../parallel/developer.py)和[原始定向测试](../launch/test_take.py)使用 `crates/harness/src/pointer.rs` 的实际代码。微距纹理从原始取景版本 `9448ab8` 读取第 117–131 行。第 124 行绘制落点，第 184、185 行分别取样，第 187 行比较最后一个样本。文件与 `bc03fba`、`33b0146` 的内容逐字节相同。源文件 SHA-256 为 `5ff3c8888178f0075bbdcab7ba8e2fc6ddcbfa1ae0a791204e030eef92c48d6b`。产品直接渲染了 40 帧 2048 × 2048 的指针样本，初始时刻与 0.65 秒的尖端位置相同。
 
-补充复现命令如下。短命令回放只访问本机端口。静帧校对器支持 `--lang both`、任意帧号和区间，正式取景必须加 `--master` 以拒绝替代帧。
+片中的命令 `cargo test -p cyberhand-harness --release --lib flowing_highlights` 在不含拍摄测例的 `bc03fba` 独立归档实跑。1 项通过，0 项失败，249 项被过滤。源码编辑过程和 GitHub 草稿为演绎，没有向远端写入。登录和通话均未连接外部账号或模型，需授权的预览明确标记。产品更新后的核对及限制见[功能表](features.md)。
 
-```powershell
-./launch/guide.ps1
-python launch/test_take.py
-python launch/site/live_check.py
-python launch/site/check_scripts.py
-blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- duet --width 3840 --samples 128
-python launch/proof.py 135 496 1606 3062 4501 4776 7301 7489 8530 --lang both --master
-```
+### 片尾与声音
 
-### 与产品对齐
+GitHub 草稿第 5399 帧原样进入中央屏。周围 8 屏分属不同工作。其余屏幕从[64 段工作](../parallel/bank.py)选取，在 13,411 个三维屏幕上错开时间和颜色。每种语言从 2,922 个不同源时刻提取 3,552 张纹理，分别为 64 × 48 和 8 × 60。[检查程序](../parallel/check_bank.py)从对应无损源逐张缩小并核对像素、语言和相机中心。该设计复用动态素材。第 6040 帧开始按 1:1 的时间关系接入玻璃尾片，镜头与着色器共用轮廓。片尾的 86 帧留给静止品牌字样。
 
-两种脚本的证据不同。2026-12-30 的[复跑](../launch/site/check_scripts.py)从 `bc03fba` 的未修改归档构建 `cyberhand 0.1.0-alpha.19`，用长片的原始活动页与移动文案再执行片中命令，四份结果与 `alpha.18` 拍摄时一致。中英版各检查修复前、修复后两次，每轮 12 个页面和尺寸组合。其余浏览器工具调用数可以不同，统计的是页面组合。正式播放器和原尺寸对照测试使用 `.cache/cli-audit/release/cyberhand.exe`。
+[配乐](../parallel/score.py)有 64 小节，使用[程序合成与本地 CC0 乐器单音](../parallel/timbre.py)。单音许可与原始文件名在 `promo-film/assets/instruments/README.md`。没有使用参考广告的音乐、旋律或视频。[拟音](../parallel/dubmix.py)按笔触压力、轨道落位、光标到达、浏览器点击、两语键入拍点和片尾回拉安排。每帧对应 800 个立体声采样，每版共 5,120,000 个，48 kHz 浮点母带，综合约 −14.1 LUFS。正式片另从 AAC 解码复测。
 
-第二步把原封不动的 [review.js](../launch/site/review.js) 交给同一修订的 `Script::with_workflows`。只在临时归档里加[测试宿主](../launch/site/verify_workflow.rs)，调用边界使用固定回执。用四份真实报告里的 `issues` 作输入。中英各查三条路径。唯一异常引起初核、复核各一次，空列表没有分派，初核失败时保留失败结果并跳过复核。共六种情况通过，实际启动模型和代理的次数为零。测试只验证脚本执行、参数、分流和汇总，无法证明真实模型会给出哪种回答。这一测例与片中的 Rust 光标测试在两个独立归档中编译，过滤项互不影响。
+## 查看 4K 压缩效果
 
-[输入区域校验](../launch/check_native.py)独立按产品的显示空间预乘和整数舍入规则，将每条原生读回帧叠在 3,120 × 640 的桌面区域上。取静止的第 451、4670、5075、6321 和 6547 帧。检查范围包含文本、插入点、边缘透明度、阴影和附件。到达和离开的移动镜头有摄影快门。两种入口并排出现时，窗口随版式缩小，透明边缘使用它下方那一刻的真实合成结果。
+离线看片入口为 `release/index.html`。需要检查线条时打开 `release/Proof/index.html`，选“1:1”，拖动分界线或平移。每种语言有 12 组同位置裁片。左右分别来自实际合成后的无损底片和 MP4 精确显示时间解码的画面。不会用新画的字体或独立素材代替压缩前的像素。
 
-### 拟音与音乐
+矢量路径和字体轮廓可以按相机密度重新绘制。视频里固定为有限像素。产品 UI、网页、三维光学素材、景深、按快门积分的运动模糊、4:2:0 色度采样以及观看时的缩放都会影响细节。1:1 只保证裁片与设备像素对应。360 像素宽的整片预览和原尺寸局部效果应分开看。
 
-[短弓、鼓膜和气柱](../launch/section.py)负责协作、排错与拉远的不同节奏。[拟音](../launch/soundstage.py)用机械接触、受力玻璃、摩擦和移动声源，[混录](../launch/dub.py)按手的路径和产品输入记录定位。共用音效轨有 1,038 个事件，另有两套本地化按键。剪辑台上的两条波形分别取自乐曲和共用音效。退到剪辑界面时先收窄配乐的声场，再让切点、移动和播放键留在近处。全片使用原创器乐与拟音，无旁白。
+| 帧号 | 对照位置 | 帧号 | 对照位置 |
+| ---: | --- | ---: | --- |
+| 184 | 产品输入 | 3006 | 实际脚本 |
+| 701 | 眼睛与纸纹 | 3349 | 商品页和运费 |
+| 1062 | 拖动素材和轨道 | 4309 | 持续模式 |
+| 1551 | 剪辑台里的预览 | 4705 | 回归测试语句 |
+| 2487 | 多光标分工 | 4801 | 两个点击尖端 |
+| 2721 | 舞台图表 | 6001 | 彩色屏幕边界 |
 
-### 万屏与落版
+[编码](../parallel/deliver_hands.py)对两种尺寸都直接读取无损原帧，用 zscale 转 BT.709、左侧色度位置、有限范围，H.264 High、YUV 4:2:0，逐行恒定 60 fps。音轨为 48 kHz 双声道 AAC，目标 320 kb/s。两种清晰度按同一语言的母带独立压制。
 
-从同一语言的 4K 无损帧选 [64 段工作镜头](../launch/mosaic.py)，另为紧邻中心的 8 块屏幕取较高分辨率。GitHub 草稿在第 8774 帧，直接成为第 8775 帧的中心屏。每块屏幕在独立的空间位置上播放，13,411 块屏幕复用这批素材。屏幕数是导演设定的视觉规模。它不表示同一时刻实际运行的代理数。屏幕的几何轮廓与最后的[三维光标](../launch/lockup.py)共享角尺寸。第 9495 帧起，一道光从尖端移向柄部，把仍可见的边界融进 Cycles 渲染的玻璃实体。最后才出现 CyberHand 与各版的副标。
+[成片检查](../parallel/screen_print.py)检查每帧时间戳、视频长度、静帧、黑场、异常跳变、首尾差异，再次解码并与同样缩放、色彩变换的底片逐帧计算亮度 SSIM 和 PSNR。分别把 AAC 与两种原始母带对齐，验证语言、同步和音频连续性。每个语言版本的 4K、HD 解码 PCM 应有相同的哈希。数值用于追查错帧和压缩，不能代替看画面。
 
-### 无损渲染顺序
+[原寸观察](../parallel/inspect_crops.py)单独统计高对比边缘。[实机浏览器检查](../parallel/test_loupe.py)在 1440、820、390、320 像素宽视口检查 1:1 显示和对照。另用[播放器试验](../parallel/test_player.py)操作播放、跳转、切换语言、切换清晰度、字幕和全屏。播放器的说明字幕默认关闭，内嵌在文件里，SRT、VTT 也各自提供。所有页面、影片和样例均存本机，验证时仅在回环地址提供内容。
 
-`launch/negative.py` 仅使用正式机位。原生 3840 × 2160、每秒 60 帧，单张输出为 PNG。三维光学摄影有自己的快门。外围镜头运动时以最多 15 次子采样积分，停稳的输入区在一比一位置按原生像素取样。每段记录来源与文件校验值。以命令行里的 Python 和 Blender 指向前述环境为例。
+## 复现顺序
+
+从本工作树根目录执行。`parallel/` 是本版，`launch/` 保留共用摄影机、图形和取景组件。不能把旧版的 `launch/negative.py`、`launch/deliver.py` 或 `launch/handoff.py` 当作本版入口。命令按素材依赖排序。中间文件在 `.cache/hands/`，候选交付目录为 `.cache/hands/delivery/`。使用较旧缓存时先查清素材和指纹变化。光学脚本会跳过已有文件，改过的镜头请另选新目录拍摄再核对。
+
+本次使用 Windows、RTX 5070 Ti、Blender 5.3.1 Cycles、Python 3.12、支持 OpenGL 4.3 的 ModernGL、Pillow、NumPy、SciPy、OpenCV、PyAV、SoundFile 和 pyloudnorm。FFmpeg 需要 libx264、zscale、ebur128、AAC，另需 ffprobe。独立产品用仓库锁文件及本地 Rust 构建环境，原生取景需要对应的系统字体和可用 GPU。参考语音需 Windows 的 Huihui、Zira。摄影机与工具读取 `promo-video` 和 `promo-film` 同级工作树，也可用 `CYBERHAND_INK` 和 `CYBERHAND_HAND` 指向它们。大文件只留本机。
+
+### 共用光学和产品取景
+
+按[灯光研究](lighting-study.md)先生成光子图、`desk-print.png` 及源码纹理。`code`、`glass`、`duet`、`closing` 复用取景。`eight` 只需第 31 帧的局部折光作输入背景。下列命令可重新生成这些底片。当前 CLI 取景文件是 `.cache/cli-audit/release/cyberhand.exe`，来自 `bc03fba` 未加拍摄测例的归档。要从头生成，可用旧[独立构建验证](../launch/site/check_scripts.py)的 Cargo 参数在 `.cache/production-<完整修订号>.zip` 的干净副本执行 `cargo build --release --locked --offline -p cyberhand-cli --bin cyberhand`，指定 `CARGO_TARGET_DIR` 为该工作树的绝对 `.cache/cli-audit` 路径。运行 `inputs.py` 后有这份归档。切勿从加入拍摄测例的工程读取测试过滤数。
 
 ```powershell
 python study/light.py --closing --pose-only --photons 192000000
-blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- closing --width 3840 --samples 128
-python launch/dub.py music
-python launch/dub.py
-python launch/negative.py both before-wall
-python launch/check_native.py --frames
-python launch/mosaic.py both
-python launch/check_mosaic.py
-python launch/negative.py both wall
-python launch/negative.py both all --verify
+foreach ($shot in "code","glass","eight","duet","closing") {
+    blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- $shot --width 3840 --samples 128
+}
+python parallel/inputs.py
+python parallel/inputs.py --verify
+python launch/test_take.py
+python parallel/developer.py main
+blender --background --factory-startup -noaudio --python-exit-code 1 --python parallel/shop/window.py -- window
+python parallel/rooms.py
 ```
 
-`launch/proof.py` 的低分辨率构图检查必须单独用 `launch/mosaic.py both --proof` 生成素材。正式出片时完全跳过这套构图素材。
+### 本轮光学、绘画、网页和音轨
 
-[万屏取材校验](../launch/check_mosaic.py)逐一读回小屏数组，按时间独立定位每一张 UHD 底片，再做同尺寸采样和逐像素比对。两版各用到 2,925 张底片，生成 64 × 48 格远屏和 8 × 60 格近屏。2026-12-30 的两次检查各有 3,552 格吻合，均未落在绘画窗口所在的区间。中心屏分别与本版第 8774 帧的全部 RGB 像素一致。每个屏幕的位置唯一，64 段拍摄内容都分配到了投影面。
-
-### 母带与压缩
-
-先将乐曲、拟音和两种键声分开保存。单独执行 `python launch/dub.py mix` 能重做两套浮点母带，保留剪辑台中已经对齐的源波形。第一次试压发现 147.58 和 155.05 秒两处瞬态经过 AAC 编解码后接近满幅，尽管原始母带的真峰值只有 −1.68 dBTP。[编码试听](../launch/codec_preview.py)每次都用发行参数试压完整的母带，补偿编码延时后按四倍过采样找峰，在局部用左右联动的平滑包络回调增益。每次回到浮点信号调整，最终编码也从浮点母带开始。2026-12-30 加入持续模式的环绕声效后，两版试压积分响度均为 −14.2 LUFS，中文真峰值 −1.3 dBTP，英文 −1.4 dBTP。交付时再从各 MP4 独立测量。
-
-用 [七秒测试条](../launch/deliver.py)的七种连续运动比较 H.264 编码。在 [quality.py](../launch/quality.py) 内先把负片转换成与输出一致的 BT.709、限幅、左侧色度取样的 4:2:0，再比对亮度。原版中文 4K 试压中，`print` 档的输入框一秒亮度 SSIM 为 0.999686。换用新版控件后重测，整条测试片的中文和英文 4K 平均码率各为 49.90 和 49.39 Mb/s，平均亮度 SSIM 各为 0.997581 和 0.997583。测试条只用于选择参数，剪接顺序及声音都与长片不同。
-
-两种语言各自从 UHD 负片用 `libx264` 的 `slower` 预设直出。4K60 用 CRF 8.75，1080p60 用 CRF 11.5。1080 版在颜色转换时用 Spline36 缩小。MP4 的元数据放在文件头，AAC 双声道目标 320 kb/s。
-
-### 封面和离线看片页
-
-[独立封面曝光](../launch/cover.py)以开发标题镜头第 56 帧的机位重拍。快门关闭，7680 × 4320，最高 384 采样，16 位色深。先在线性尺寸上将四个相邻像素合成一个，再排[双语标题](../launch/artwork.py)。两份封面各有 4K PNG 和 1080p JPEG。图标取自同次原生指针取景。保持万屏的揭晓留到片尾。
-
-[章节与说明字幕](../launch/story.json)按画面逐帧定时，共 12 章、42 条说明，两条影片都没有常驻双语字幕。[生成器](../launch/package.py)检查字速、断行、顺序、时长和文件名。[离线播放器](../launch/watch.html)把字幕和章节嵌在本地文件里，直接双击 `release/index.html` 即可。`#en` 可直接打开英文。切换语言、清晰度时沿用进度和字幕偏好。首次播放后交给浏览器原生控制条。
-
-### 编码、检查和交付顺序
-
-先完成无损渲染及全部 SHA-256 验证。以下命令仍在本分支根目录运行，`--cpu` 可按需要换成同一套 Cycles 的 GPU 设备。执行 `launch/handoff.py` 会重建简介草稿。在 `release/Publish/` 改过的文案请先另存。
+为蓝色款单拍 2560 像素方图，其他颜色至少 1664 像素。先渲染下列 12 个型号，第二次利用已存在的型号跳过逻辑。网页摄影保留 96 张实际使用的图片指纹。海报从独立的 5760 × 3240 光学原图分别排中英文，不使用故事里的画。
 
 ```powershell
-blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/cover.py -- --cpu
-python launch/artwork.py
-python launch/package.py
-python launch/deliver.py both
-python launch/inspect_print.py both
-python launch/detail.py both
-python launch/compare.py
-python launch/check_loupe.py --cli .cache/cli-audit/release/cyberhand.exe
-python launch/screening.py --cli .cache/cli-audit/release/cyberhand.exe
-python launch/handoff.py
+blender --background --factory-startup -noaudio --python-exit-code 1 --python parallel/shop/lighting.py -- catalog --models 0,8,16,24,32,40,48,56,64,72,80,88 --width 2560
+blender --background --factory-startup -noaudio --python-exit-code 1 --python parallel/shop/lighting.py -- catalog --width 1664
+python parallel/shop/catalog.py
+blender --background --factory-startup -noaudio --python-exit-code 1 --python parallel/prism.py -- open --samples 160
+blender --background --factory-startup -noaudio --python-exit-code 1 --python parallel/pavilion.py -- iris --samples 164
+blender --background --factory-startup -noaudio --python-exit-code 1 --python parallel/keylight.py -- orbit --samples 384
+python parallel/keyart.py
+python parallel/pigment.py --density 3 649
+python parallel/atelier.py
+./parallel/guide.ps1
+python parallel/score.py
+python parallel/dubmix.py
 ```
 
-1. [交付编码器](../launch/deliver.py)在覆盖同名影片前核对源帧记录、流信息、起始时刻、轨道时长、语言、码流配置和文件头。四条影片分别编码。
-2. [逐帧验片](../launch/inspect_print.py)核对每个显示时间戳、亮度、异常停顿和跳变，再将整个 MP4 解码与等密度的片源比对。音频测量来自文件本身，比较两种语言的母带，可发现音轨错用和时间偏移。运行记录留在 `.cache/launch/inspection/`。
-3. [原尺寸取样](../launch/detail.py)先从正式 UHD 影片按时间戳定位，整帧还原 BT.709，再从 RGB 裁出原生输入、手机底栏、光标、Rust 代码、持续模式和小屏。四格图中每一格的像素与独立裁片相同。只有另附的分镜图缩小到每格 640 × 360。`frames.json` 记录源片散列、坐标和 RGB 散列，帧号从 0 起。
-4. [本机浏览器验收](../launch/screening.py)为 CyberHand 启动一个只提供指定文件的回环服务器，按需读取字节。运行[检查脚本](../launch/player/check-player.js)，同时覆盖 1440、820、390、320 像素四种宽度。此步骤需要能运行 `cyberhand run` 的 CLI。可以用 `--cli` 指定路径。普通观看无需服务器、CLI、模型或网络。
-5. [分发包](../launch/handoff.py)限制使用明确列出的当期影片、字幕、封面和简介，分别写 ZIP，逐项读回校验。技术样片、缓存、真实工作目录、账号和屏幕检查图片都不进入 ZIP。校验清单见 `release/SHA256SUMS.txt`。工程不上传任何文件。
-6. 同步用[取材汇总程序](../launch/evidence.py)核对上述脚本、指针、干净归档回归测试、输入框和屏幕图集。结果在 `release/Proof/takes.json`，供本地剪辑与技术复核使用。单独运行 `python launch/evidence.py` 可以在影片编码前复核这些内容。
+### 从无损底片到发行文件
 
-### 查看 4K 压缩效果
+每一步检查成功再继续。`editdesk.py` 要等被剪的画面和三条分轨到齐。`bank.py` 要等所有主体镜头到齐。屏幕取景前先运行 `check_bank.py` 写入两语独立验证。不能用 `--layout`、`--proof` 或 `--bench` 生成发行素材。
 
-打开 `release/Proof/index.html`，从输入框、手机底栏、Rust 代码、光标、持续模式和屏幕群中选一处。默认按设备像素显示，白线左边为原始合成，右边为 MP4 解码结果。拖动白线可在同一处反复对照，拖动画面或点击小图可移动。分开看时可用方向键移动，Home 和 End 到两端。适应窗口会缩放整幅图。另有 2×、4× 两档，按整数复制像素。链接尾部可用 `#en/pointer` 或 `#zh/rust` 直接打开指定语言的细节。
+```powershell
+python parallel/expose.py both open paint water show buy build
+python parallel/expose.py both run crawl compare quote two models macro rust made release
+python parallel/expose.py both read guide desk burst stage --capacity 1450
+python parallel/register.py
+python parallel/editdesk.py both
+python parallel/expose.py both cut --capacity 1540
+python parallel/check_edit.py
+python parallel/bank.py both
+python parallel/check_bank.py
+python parallel/expose.py both wall --capacity 480
+python parallel/expose.py both all --verify
+python parallel/workshop.py
+python parallel/check_workshop.py
+python parallel/recheck_product.py 33b0146
+python parallel/deliver_hands.py both
+python parallel/screen_print.py both
+python parallel/details.py both
+python parallel/inspect_crops.py
+python parallel/test_loupe.py
+python parallel/companion.py
+python parallel/test_player.py
+python parallel/publish.py
+python parallel/install_print.py --install
+python parallel/install_print.py --verify
+```
 
-[对照生成器](../launch/compare.py)不重新绘制控件。它分别校验无损帧回执、成片 SHA-256 和解码 RGB 记录，从相同坐标取同样大小的图。[本地对照页](../launch/loupe.html)可离线使用。浏览器可能把画布两条边各自对齐到设备像素，因而与宽度单独取整差一像素，足以让整个画布变软。页面读取实际像素尺寸，并在没有该信息时用两端分别取整的差值。
-
-[实际显示检查](../launch/check_loupe.py)通过 [CyberHand 脚本](../launch/player/check-loupe.js) 在 1440、820、390 和 320 逻辑像素宽的视口中运行，设备像素比分别为 1、1.25、3 和 1。每种视口按两种语言分别比对所有原图和解码图的可见区域。另从浏览器输出的截图定位数字笔画，比较 144 × 144 的区域与解码图，检查网页显示时有没有重新插值。截图对解码裁片的检查仅限这些环境，不能替代对影片压缩失真的检查。
-
-### 检查笔画与边缘
-
-整帧有大片平滑背景，平均分数很容易掩盖细字损失。打包时[单独计算](../launch/compare.py)两条 4K 成片每处裁片的边缘变化。按 BT.709 系数把原画和解码后的 RGB 换算到 0 至 255 的亮度刻度。取原画上与右方或下方相邻像素相差至少 32 级的位置，在两张图上分别计算这些位置的平均绝对亮度差。只用原画决定位置，即使成片里某条笔画消失也会计入。误差统计保留原本的明暗方向，另列出反转或消失的次数。结果见 `release/Proof/inspection.json` 中的 `edge_comparison`。
-
-例如中文第 451 帧的输入框裁片有 38,445 对这样的相邻像素。平均亮度差由原画的 95.052 变为成片的 94.973。第 7165 帧有彩色语法高亮的 Rust 代码由 84.540 变为 83.701。这里只统计对应位置的对比度，不能据此给整支影片的清晰度打百分制分数。4:2:0 还降低了颜色信息的采样密度，彩色字边可在原寸对照页分别检查。
+[更新入口](../parallel/install_print.py)会先验候选文件，复制后核对哈希，再保留完整旧目录并切换本机 `release/`。双语发行包与样例包各自独立。`release/Studies/` 属于试验和历史归档，不参与发行校验。保留发布包内与交付目录两份 SHA-256 清单。这里的“发行”只指制作文件，脚本不会上传、发消息、写入仓库发布页或推送标签。
