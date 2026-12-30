@@ -12,8 +12,10 @@ import json
 import cv2
 import numpy as np
 
-from camera import picture
+# timeline adds the shared production camera directory when this script
+# is invoked directly, outside the studio's import context.
 from timeline import CACHE,REEL,read,current
+from camera import picture
 from dissolve import projectors
 from bank import folder, load, master_frame
 
