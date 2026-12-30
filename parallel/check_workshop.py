@@ -23,6 +23,9 @@ from timeline import ROOT,HERE,read
 from workshop import DEST,WORK,SHOP,catalog,BRIEF,digest
 from shopping import COMMAND
 from screening import Media
+from check_office import verify as verify_office
+from event import art
+from PIL import Image,ImageChops
 
 
 @contextmanager
@@ -94,6 +97,14 @@ def verify_show(cli,folder,lang):
     assert sum(int(row[1]) for row in rows)==2480
     assert rows[0][0]=="06:00" and rows[-1][0]=="17:00"
     assert (room/"brief.txt").read_text(encoding="utf-8").strip()==BRIEF[lang]["recording"]
+    # A working slide advance alone could show a stale chart. Check every
+    # pixel of the 4x slide against the current growth artwork in addition
+    # to exercising the browser, CSV and both editable files.
+    with Image.open(room/"03.png") as final:
+        reference=art(lang,2).im
+        assert reference.size==final.size==(4416,2484)
+        assert ImageChops.difference(final.convert("RGB"),reference.convert("RGB")).getbbox() is None
+    office=verify_office(room,lang,rows)
     media=ThreadingHTTPServer(("127.0.0.1",0),Media)
     media.allow={"/"+f.name:f for f in room.iterdir()
                  if f.suffix in (".png",".mp4",".html")}
@@ -102,6 +113,7 @@ def verify_show(cli,folder,lang):
         result=execute(cli,folder,HERE/"tests/check-show.js",origin,lang)
     assert result["sequence"]==[1,2,3,4,1] and result["frames"]>0
     print(lang,"show",result,flush=True)
+    result.update(office=office,artwork_sha256=digest(room/"03.png"))
     return result
 
 

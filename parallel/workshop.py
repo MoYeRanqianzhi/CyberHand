@@ -20,6 +20,8 @@ from timeline import (CACHE,HAND,HERE,ROOT,OUT as CURRENT,EDITOR_REV,URL,
                       FPS,choose,read)
 from deliver_hands import OUT,compression,video_filter
 from event import BRIEF,take,art,sample_skill
+from schedule import proof
+from office import selected
 from shop import catalog
 from test_take import CHECK,SOURCE,TEST
 from continuity import original
@@ -142,6 +144,12 @@ def show(lang):
         previous=n
     assert hour==17 and previous==2480
     files["signups.csv"]=table.getvalue().encode("utf-8-sig")
+    files["schedule.json"]=(json.dumps(proof(lang),ensure_ascii=False,indent=2)+"\n").encode()
+    # Keep only the finished pair. The JS builder also produces a local
+    # validation receipt, slide previews and metadata that must stay private.
+    office=selected()/lang
+    for name in ("signups.xlsx","launch.pptx"):
+        files[name]=(office/name).read_bytes()
     return {"launch/"+k:v for k,v in files.items()}
 
 
@@ -191,7 +199,7 @@ def pack(lang,photos,catalogue_only=False):
     with ZipFile(work,"w") as package:
         for name,b in sorted(data.items()):
             assert not name.startswith("/") and ".." not in name
-            method=ZIP_STORED if Path(name).suffix in (".jpg",".mp4",".png") else ZIP_DEFLATED
+            method=ZIP_STORED if Path(name).suffix in (".jpg",".mp4",".png",".xlsx",".pptx") else ZIP_DEFLATED
             package.writestr(name,b,compress_type=method)
     with ZipFile(work) as package:
         assert sorted(data)==sorted(package.namelist())

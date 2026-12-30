@@ -6,11 +6,18 @@ Extract the entire ZIP into a new folder. You can try these four examples in any
 
 Open `studio/Twin-koi-en.html` in a browser with WebGL 2 and DecompressionStream. Press Replay or drag through 7,340 strokes. Hide Wake and Pond to isolate the fish. Save PNG exports the canvas.
 
-The artwork is procedural. The workbook and the film share the same stroke data. Cursor choreography and the editing suite were animated for the film.
+The artwork is procedural. The drawing page and the film share the same stroke data. Cursor choreography and the editing suite were animated for the film.
 
 ## Present a launch
 
 Open `launch/index.html` in your browser. Advance to slide two and play the 2.5-second UHD opener. The next slide charts all 2,480 signups. Finish on audience questions. The left and right arrow keys work too.
+
+Try a change in `launch/signups.xlsx`.
+
+- Edit an hourly count in column B on Signups. Column C and the chart update. The sample reaches 2,480 at 5 PM, with 410 signups in the last hour.
+- Change D8 on Schedule to 9 PM. The doors still open at 6 PM. The reminder moves to 8:30 PM and the demo to 9:05 PM. `schedule.json` shows the change in the film. This example sends no notifications.
+
+Slide three in `launch/launch.pptx` has an embedded copy of the data. Use Edit Data on the chart and update the two headline figures separately. The deck, workbook and browser presentation are independent. Slide two is a still. Play the film in the browser presentation or open `opener.mp4`. The movie and browser presentation use the optical chart artwork. The Office examples use editable area charts.
 
 The four PNGs use the slide artwork from the film. `lights.png` is the lighting reference. `brief.txt` transcribes a synthetic guide recording. `signups.csv` contains the sample data. `launch/SKILL.md` describes the deliverables. The deck plays offline. The read, Skill, MCP and stage sequences illustrate a workflow with fictional event data.
 
