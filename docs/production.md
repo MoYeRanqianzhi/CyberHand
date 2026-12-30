@@ -107,3 +107,30 @@ python launch/negative.py both all --verify
 用 [七秒测试条](../launch/deliver.py)的七种连续运动比较 H.264 编码。在 [quality.py](../launch/quality.py) 内先把负片转换成与输出一致的 BT.709、限幅、左侧色度取样的 4:2:0，再比对亮度。原版中文 4K 试压中，`print` 档的输入框一秒亮度 SSIM 为 0.999686。换用新版控件后重测，整条测试片的中文和英文 4K 平均码率各为 49.90 和 49.39 Mb/s，平均亮度 SSIM 各为 0.997581 和 0.997583。测试条只用于选择参数，剪接顺序及声音都与长片不同。
 
 两种语言各自从 UHD 负片用 `libx264` 的 `slower` 预设直出。4K60 用 CRF 8.75，1080p60 用 CRF 11.5。1080 版在颜色转换时用 Spline36 缩小。MP4 的元数据放在文件头，AAC 双声道目标 320 kb/s。
+
+### 封面和离线看片页
+
+[独立封面曝光](../launch/cover.py)以开发标题镜头第 56 帧的机位重拍。快门关闭，7680 × 4320，最高 384 采样，16 位色深。先在线性尺寸上将四个相邻像素合成一个，再排[双语标题](../launch/artwork.py)。两份封面各有 4K PNG 和 1080p JPEG。图标取自同次原生指针取景。保持万屏的揭晓留到片尾。
+
+[章节与说明字幕](../launch/story.json)按画面逐帧定时，共 12 章、42 条说明，两条影片都没有常驻双语字幕。[生成器](../launch/package.py)检查字速、断行、顺序、时长和文件名。[离线播放器](../launch/watch.html)把字幕和章节嵌在本地文件里，直接双击 `release/index.html` 即可。`#en` 可直接打开英文。切换语言、清晰度时沿用进度和字幕偏好。首次播放后交给浏览器原生控制条。
+
+### 编码、检查和交付顺序
+
+先完成无损渲染及全部 SHA-256 验证。以下命令仍在本分支根目录运行，`--cpu` 可按需要换成同一套 Cycles 的 GPU 设备。执行 `launch/handoff.py` 会重建简介草稿。在 `release/Publish/` 改过的文案请先另存。
+
+```powershell
+blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/cover.py -- --cpu
+python launch/artwork.py
+python launch/package.py
+python launch/deliver.py both
+python launch/inspect_print.py both
+python launch/detail.py both
+python launch/screening.py
+python launch/handoff.py
+```
+
+1. [交付编码器](../launch/deliver.py)在覆盖同名影片前核对源帧记录、流信息、起始时刻、轨道时长、语言、码流配置和文件头。四条影片分别编码。
+2. [逐帧验片](../launch/inspect_print.py)核对每个显示时间戳、亮度、异常停顿和跳变，再将整个 MP4 解码与等密度的片源比对。音频测量来自文件本身，比较两种语言的母带，可发现音轨错用和时间偏移。运行记录留在 `.cache/launch/inspection/`。
+3. [原尺寸取样](../launch/detail.py)先从正式 UHD 影片按时间戳定位，整帧还原 BT.709，再从 RGB 裁出原生输入、手机底栏、光标、Rust 代码、持续模式和小屏。四格图中每一格的像素与独立裁片相同。只有另附的分镜图缩小到每格 640 × 360。`frames.json` 记录源片散列、坐标和 RGB 散列，帧号从 0 起。
+4. [本机浏览器验收](../launch/screening.py)为 CyberHand 启动一个只提供指定文件的回环服务器，按需读取字节。运行[检查脚本](../launch/player/check-player.js)，同时覆盖 1440、820、390、320 像素四种宽度。此步骤需要能运行 `cyberhand run` 的 CLI。可以用 `--cli` 指定路径。普通观看无需服务器、CLI、模型或网络。
+5. [分发包](../launch/handoff.py)限制使用明确列出的当期影片、字幕、封面和简介，分别写 ZIP，逐项读回校验。技术样片、缓存、真实工作目录、账号和屏幕检查图片都不进入 ZIP。校验清单见 `release/SHA256SUMS.txt`。工程不上传任何文件。
