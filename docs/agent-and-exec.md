@@ -338,7 +338,7 @@ CLI 和 Harness 把已提交的原声按顺序放进会话。语音回答紧跟�
     "search": {"base_url": "http://127.0.0.1:8001", "api_key_env": "SEARCH_KEY"},
     "fetch": {"base_url": "http://127.0.0.1:8001", "api_key_env": "FETCH_KEY"},
     "mcp": {"catalog": {"description": "Look up product details", "command": "/opt/catalog/bin/server", "args": ["--stdio"]}},
-    "skills": ["skills"]
+    "skills": ["~/.agents/skills"]
   }
 }
 ```
@@ -347,9 +347,11 @@ CLI 和 Harness 把已提交的原声按顺序放进会话。语音回答紧跟�
 
 工具返回的图片和音频按顺序送入下一次模型请求，与本轮其他工具的媒体合计最多 63 项、32 MiB；任一项不受支持时，整次工具回执的媒体都会被拒绝。音频按附件处理。服务标记的失败会记入工具回执。超时或断线后需要重新查询目录，并先核实外部操作是否已经生效，CyberHand 不会自动重放工具。
 
-**Skill**　`skills` 的相对路径从配置目录解析，可以直接指向包含 `SKILL.md` 的目录，也可以指向它的上一级目录。启动时只向模型列出路径以及文件头中的 `name` 和 `description`，正文按需读取。
+**Skill**　把文件放在 `~/.cyberhand/skills/notes/SKILL.md` 即可自动加载。上例还会读取 `~/.agents/skills`。如果只想使用自己指定的本地目录，在 `agent` 里加上 `"disable_default_skills_dir": true`。路径写法见[配置参考](configuration.md#agent)。
 
-Harness 按当前工具清单提供以下内置 Skill。使用 `read` 读取目录中列出的路径，例如 `{"path":"builtin://cyberhand-run/SKILL.md"}`。内置页面只读，无需配置目录。通过 `agent.skills` 配置的同名本地 Skill 优先，其他内置 Skill 仍然可用。
+每个目录若直接包含 `SKILL.md`，就加载这一份。否则只查找下一级子目录中的 `SKILL.md`。同一文件只列一次。任务开始时只向模型提供绝对路径和文件头中的 `name`、`description`，正文由模型按需用 `read` 读取。
+
+Harness 按当前工具清单提供以下内置 Skill。使用 `read` 读取目录中列出的路径，例如 `{"path":"builtin://cyberhand-run/SKILL.md"}`。内置页面只读，无需配置目录。同名本地 Skill 优先，其他内置 Skill 仍然可用。
 
 | Skill | 何时列出 | 内容 |
 | --- | --- | --- |

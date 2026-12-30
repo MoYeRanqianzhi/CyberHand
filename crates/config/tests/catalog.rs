@@ -140,16 +140,13 @@ fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
     let home = dir.path();
     let config = home.join("config.json");
     assert!(Config::read(home)?.agent.shell);
-    fs::write(
-        &config,
-        r#"{"exec":{"model":"lab/fast"},"agent":{"skills":["skills"]}}"#,
-    )?;
+    fs::write(&config, r#"{"exec":{"model":"lab/fast"}}"#)?;
     let settings = Config::read(home)?;
     assert!(settings.agent.shell && settings.agent.model.is_empty());
     assert_eq!(settings.agent.max_subagents, 4);
     assert_eq!(settings.agent.file_access, FileAccess::Full);
     assert_eq!(settings.agent.shell_program, ShellProgram::Auto);
-    assert_eq!(settings.agent.skills, [home.join("skills")]);
+    assert!(settings.agent.skills.is_empty() && !settings.agent.disable_default_skills_dir);
     fs::write(
         &config,
         r#"{"agent":{"model":"lab/main","shell":false,"max_subagents":0,
@@ -182,6 +179,7 @@ fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
         r#"{"shell_program":"./bin/sh"}"#,
         r#"{"shell_program":""}"#,
         r#"{"skills": [""]}"#,
+        r#"{"disable_default_skills_dir":"true"}"#,
     ] {
         fs::write(&config, format!(r#"{{"agent":{invalid}}}"#))?;
         assert!(Config::read(home).is_err());
@@ -196,6 +194,70 @@ fn agent_settings_are_independent_and_shell_defaults_on() -> Result<()> {
         Config::read(home)?.agent.shell_program,
         ShellProgram::Path(path)
     );
+    Ok(())
+}
+
+#[test]
+fn skill_paths_require_an_absolute_base_and_expand_the_user_home() -> Result<()> {
+    let dir = tempdir()?;
+    let config = dir.path().join("config.jsonc");
+    let profile = std::env::home_dir().unwrap();
+    let shared = dir.path().join("shared skills");
+    fs::write(
+        &config,
+        serde_json::json!({"agent":{
+            "disable_default_skills_dir":true,
+            "skills":[shared, "~/.agents/skills", "~"]
+        }})
+        .to_string(),
+    )?;
+    // Preview and normal loading must interpret ~ identically, even
+    // when the configuration store and the user profile are different.
+    for settings in [
+        Config::read(dir.path())?,
+        Config::with_catalog(dir.path(), serde_json::json!({}))?,
+    ] {
+        assert!(settings.agent.disable_default_skills_dir);
+        assert_eq!(
+            settings.agent.skills,
+            [
+                shared.clone(),
+                profile.join(".agents/skills"),
+                profile.clone()
+            ]
+        );
+    }
+    #[cfg(windows)]
+    {
+        fs::write(&config, r#"{"agent":{"skills":["~\\shared\\skills"]}}"#)?;
+        assert_eq!(
+            Config::read(dir.path())?.agent.skills,
+            [profile.join("shared/skills")]
+        );
+    }
+    for (path, reason) in [
+        ("skills", "absolute"),
+        ("./skills", "absolute"),
+        ("../skills", "absolute"),
+        ("~other/skills", "absolute"),
+        ("C:skills", "absolute"),
+        ("~/bad\npath", "line break"),
+        #[cfg(windows)]
+        ("~/D:/skills", "drive prefix"),
+        #[cfg(windows)]
+        (r"\skills", "absolute"),
+    ] {
+        fs::write(
+            &config,
+            serde_json::json!({"agent":{"skills":[shared, path]}}).to_string(),
+        )?;
+        let err = Config::read(dir.path()).err().expect("invalid skill path");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("agent.skills[1]") && message.contains(reason),
+            "{message}"
+        );
+    }
     Ok(())
 }
 

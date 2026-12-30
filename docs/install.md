@@ -138,6 +138,8 @@ Cargo 只安装正式命令。装好后运行一次 `cyberhand install-aliases`�
 ch skill install both
 ```
 
+CyberHand 自己默认从 `~/.cyberhand/skills/` 加载本地 Skill。要让它也读取 `~/.agents/skills`，请把该目录加入 [`agent.skills`](configuration.md#agent)。
+
 | Skill | 用途 | 单独安装 |
 | --- | --- | --- |
 | [`cyberhand-cli`](../.agents/skills/cyberhand-cli/SKILL.md) | 操作桌面和浏览器、编写脚本、运行测试、接入 MCP、委托任务与配置模型 | `ch skill install cli` |

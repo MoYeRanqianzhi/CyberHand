@@ -139,7 +139,12 @@ pub struct Agent {
     pub search: Option<Service>,
     pub fetch: Option<Service>,
     pub mcp: BTreeMap<String, McpServer>,
+    /// Explicit directories only. Keep the implicit directory separate so
+    /// opting out never removes a path the user chose to list here.
     pub skills: Vec<PathBuf>,
+    /// Skip discovery under the active CyberHand home's skills directory.
+    /// Harness tool guides are embedded and independent of this setting.
+    pub disable_default_skills_dir: bool,
 }
 
 impl Default for Agent {
@@ -155,6 +160,7 @@ impl Default for Agent {
             fetch: None,
             mcp: BTreeMap::new(),
             skills: Vec::new(),
+            disable_default_skills_dir: false,
         }
     }
 }
@@ -204,11 +210,33 @@ impl Config {
             models,
         } = jsonc::read(home, "config")?;
         stop.validate()?;
-        for root in &mut agent.skills {
-            ensure!(!root.as_os_str().is_empty(), "empty skill directory");
-            if root.is_relative() {
-                *root = home.join(&*root);
+        // Resolve only a whole leading ~ component. It names the user's
+        // profile even when CYBERHAND_HOME selects a different store. Never
+        // let the launch directory choose which instructions enter a prompt.
+        for (index, root) in agent.skills.iter_mut().enumerate() {
+            ensure!(
+                !root.to_string_lossy().contains(['\0', '\r', '\n']),
+                "agent.skills[{index}] cannot contain a NUL or a line break"
+            );
+            if let Ok(rest) = root.strip_prefix("~") {
+                // On Windows a drive prefix after ~/ would replace the
+                // profile in Path::join instead of appending to it.
+                ensure!(
+                    !matches!(
+                        rest.components().next(),
+                        Some(std::path::Component::Prefix(_))
+                    ),
+                    "agent.skills[{index}] cannot combine ~ with a drive prefix"
+                );
+                let profile = env::home_dir()
+                    .filter(|path| path.is_absolute())
+                    .with_context(|| format!("no absolute user home for agent.skills[{index}]"))?;
+                *root = profile.join(rest);
             }
+            ensure!(
+                root.is_absolute(),
+                "agent.skills[{index}] must be an absolute directory path or start with ~/"
+            );
         }
         for (name, server) in &agent.mcp {
             ensure!(

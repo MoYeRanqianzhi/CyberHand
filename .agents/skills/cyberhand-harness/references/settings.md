@@ -80,6 +80,8 @@ Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves 
 
 File tools and Show cards accept local paths by default (`agent.file_access` is `full`). Use `workspace` to restrict them to the session directory. Your journal, direct children's journals and listed skills remain readable. Shell, MCP and desktop permissions are independent.
 
+Place local skills in `~/.cyberhand/skills/<name>/SKILL.md` or under the active `CYBERHAND_HOME/skills/`. To add directories, set `agent.skills` in `config.json` to an array of absolute paths or paths starting with `~/`. Set `agent.disable_default_skills_dir` to `true` to skip only the default directory. Explicit directories and bundled guides remain available.
+
 Use `agent.shell_program` in `config.json` to select `auto`, `git-bash`, `pwsh`, `powershell`, `cmd`, `bash`, `sh` or an absolute executable path. The default `auto` tries Git Bash, PowerShell 7, Windows PowerShell and cmd on Windows, or Bash then sh on Linux and macOS. Reload when idle.
 
 Set `agent.max_subagents` in `config.json` to limit concurrent workers across all levels of a request. The default is 4, excluding the main agent. Set it to 0 to disable delegation. Stopping a worker also cancels its descendants.

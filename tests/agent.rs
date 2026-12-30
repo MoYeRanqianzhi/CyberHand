@@ -5485,6 +5485,66 @@ async fn background_timeout_and_automatic_delivery_are_single_use() -> Result<()
 }
 
 #[tokio::test]
+async fn default_skills_are_optional_and_independent_of_configured_directories() -> Result<()> {
+    let p = Peer::new().await?;
+    let root = p.root.path();
+    let default = root.join("skills/local/SKILL.md");
+    let extra = root.join("shared/extra/SKILL.md");
+    for (file, name) in [(&default, "profile-guide"), (&extra, "shared-guide")] {
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(
+            file,
+            format!("---\nname: {name}\ndescription: Test guide\n---\nBody of {name}"),
+        )?;
+    }
+    // A fresh configuration discovers only the profile's own directory.
+    let proc = p.start(&["default skills"], None).await?;
+    let r = p.request().await?;
+    assert!(r.system().contains("Name: profile-guide"));
+    assert!(!r.system().contains("shared-guide") && !r.system().contains("Body of"));
+    assert_eq!(r.location("Location: "), default.canonicalize()?);
+    r.handoff("listed").await?;
+    end(proc, true).await?;
+
+    for disabled in [false, true] {
+        p.configure(json!({
+            "model":"local/main", "file_access":"workspace",
+            "disable_default_skills_dir":disabled,
+            "skills":["~/shared", root.join("shared/extra")]
+        }))?;
+        let proc = p.start(&["configured skills"], None).await?;
+        let r = p.request().await?;
+        assert_eq!(r.system().contains("Name: profile-guide"), !disabled);
+        assert_eq!(r.system().matches("Name: shared-guide").count(), 1);
+        // Workspace reads use the same discovered paths as the catalog.
+        // Removing a default guide must also revoke its read exception.
+        r.calls(&[("read", json!({"path":default}))]).await?;
+        let r = p.request().await?;
+        if disabled {
+            assert!(r.last()?["error"].is_string());
+        } else {
+            assert!(
+                r.last()?["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Body of profile-guide")
+            );
+        }
+        r.calls(&[("read", json!({"path":extra}))]).await?;
+        let r = p.request().await?;
+        assert!(
+            r.last()?["text"]
+                .as_str()
+                .unwrap()
+                .contains("Body of shared-guide")
+        );
+        r.handoff("read").await?;
+        end(proc, true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn shell_skills_and_workspace_boundaries() -> Result<()> {
     let p = Peer::new().await?;
     let root = p.root.path();
@@ -5494,7 +5554,9 @@ async fn shell_skills_and_workspace_boundaries() -> Result<()> {
         "---\nname: example\ndescription: demo-skill\n---\nread-on-demand",
     )?;
     fs::write(root.join("original.txt"), "unchanged")?;
-    p.configure(json!({"model":"local/main","skills":["skill"],"file_access":"workspace"}))?;
+    p.configure(
+        json!({"model":"local/main","skills":[root.join("skill")],"file_access":"workspace"}),
+    )?;
     let proc = p.start(&["tools"], None).await?;
     let r = p.request().await?;
     let workspace = r.workspace();

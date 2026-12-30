@@ -96,13 +96,14 @@ pub async fn live_audio(
         scripts: true,
         browser: true,
     };
-    let agent = std::path::absolute(home)?.join("agent");
+    let home = std::path::absolute(home)?;
+    let agent = home.join("agent");
     let instructions = setup.instructions(
         &client,
         &agent.join("workspaces").join(task),
         &agent.join("sessions").join(format!("{task}.jsonl")),
         files::user_instructions()?.as_deref(),
-        &files::discover(&config.agent.skills, true)?,
+        &files::discover(&home, &config.agent, true)?,
     );
     client
         .live_audio(

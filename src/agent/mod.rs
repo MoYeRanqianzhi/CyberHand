@@ -1067,7 +1067,7 @@ async fn run_request(
     );
     let user_instructions = files::user_instructions()?;
     let harness = ui.as_ref().is_some_and(|ui| ui.harness);
-    let skills = Arc::new(files::discover(&config.agent.skills, harness)?);
+    let skills = Arc::new(files::discover(&home, &config.agent, harness)?);
     let output = options.output.map(files::destination).transpose()?;
     let (caller, dir) = if ui.is_some() {
         (String::new(), String::new())

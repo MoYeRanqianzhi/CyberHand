@@ -64,7 +64,8 @@ For continuous video set `"supports_skydive":true`, include `video` in `input` a
 ```json
 {
   "agent": {
-    "skills": ["skills"],
+    "skills": ["~/.agents/skills"],
+    "disable_default_skills_dir": false,
     "mcp": {"catalog": {"command": "/opt/catalog/server", "args": ["--stdio"]}},
     "search": {"base_url": "https://search.example.com/v1", "api_key_env": "SEARCH_KEY"},
     "fetch": {"base_url": "https://fetch.example.com/v1", "api_key_env": "FETCH_KEY"}
@@ -72,7 +73,9 @@ For continuous video set `"supports_skydive":true`, include `video` in `input` a
 }
 ```
 
-Point `skills` to a skill directory or its parent. Relative paths start at the configuration home. MCP uses stdio.
+CyberHand reads `~/.cyberhand/skills/` by default, or `skills/` under `CYBERHAND_HOME` when set. A missing default directory is fine. Add existing directories to `agent.skills` using absolute paths or `~/` for the user home. Each entry can contain `SKILL.md` directly or in its immediate subdirectories. Set `agent.disable_default_skills_dir` to `true` to skip only the default directory. Explicit paths and bundled Harness guides remain available.
+
+MCP uses stdio.
 
 Set `"web_search":true` on a capable model for hosted search. Direct DeepSeek Chat uses `deepseek_web_search`. Other Chat gateways must support `web_search_options`. With hosted search off, configure `agent.search` to expose `websearch`. Omit `fetch` for direct public web reads. The main model's optional usage counters exclude independent services and child agents.
 

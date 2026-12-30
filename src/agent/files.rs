@@ -3,12 +3,13 @@
 //! policy also treats it as a boundary.
 use super::{Output, Part, voice::Recording};
 use crate::{
-    config::{FileAccess, Modality},
+    config::{Agent, FileAccess, Modality},
     session,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs,
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -109,14 +110,40 @@ fn metadata(head: &str) -> Option<(&str, &str)> {
     Some((name?, description?))
 }
 
-/// Only metadata enters the stable prompt. An explicitly configured
-/// guide takes precedence over the bundled one with the same name.
-pub(super) fn discover(roots: &[PathBuf], harness: bool) -> Result<Vec<(PathBuf, String, String)>> {
+/// Only metadata enters the stable prompt. Local guides take precedence
+/// over bundled guides with the same name. Discover them at request time
+/// so editing the model catalog never needs access to skill directories.
+pub(super) fn discover(
+    home: &Path,
+    agent: &Agent,
+    harness: bool,
+) -> Result<Vec<(PathBuf, String, String)>> {
+    // The implicit directory is optional on a fresh profile. An explicit
+    // path is always required, even if it points at that same directory.
+    let default = (!agent.disable_default_skills_dir).then(|| home.join("skills"));
+    let roots = agent
+        .skills
+        .iter()
+        .map(|dir| (dir, false))
+        .chain(default.as_ref().map(|dir| (dir, true)));
+    let mut scanned = HashSet::new();
     let mut entries = Vec::new();
-    for dir in roots {
+    for (dir, optional) in roots {
+        ensure!(dir.is_absolute(), "skill directory must be absolute");
+        let dir = match dir.canonicalize() {
+            Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => {
+                result.with_context(|| format!("cannot open skill directory {}", dir.display()))?
+            }
+        };
+        if !scanned.insert(dir.clone()) {
+            continue;
+        }
         let mut candidates = vec![dir.join("SKILL.md")];
         if !candidates[0].is_file() {
-            for sub in fs::read_dir(dir)? {
+            for sub in fs::read_dir(&dir)
+                .with_context(|| format!("cannot list skill directory {}", dir.display()))?
+            {
                 let sub = sub?;
                 if sub.file_type()?.is_dir() {
                     candidates.push(sub.path().join("SKILL.md"));
@@ -128,10 +155,12 @@ pub(super) fn discover(roots: &[PathBuf], harness: bool) -> Result<Vec<(PathBuf,
                 continue;
             }
             let path = file.canonicalize()?;
-            ensure!(
-                path.starts_with(dir.canonicalize()?),
-                "skill outside its configured root"
-            );
+            ensure!(path.starts_with(&dir), "skill outside its configured root");
+            // Listing a pack and one of its children must not consume two
+            // catalog slots for the same file, even at the 128-skill limit.
+            if entries.iter().any(|(seen, _, _)| seen == &path) {
+                continue;
+            }
             let mut head = Vec::new();
             fs::File::open(&path)?.take(8192).read_to_end(&mut head)?;
             let head = String::from_utf8_lossy(&head);
@@ -159,7 +188,6 @@ pub(super) fn discover(roots: &[PathBuf], harness: bool) -> Result<Vec<(PathBuf,
         }
     }
     entries.sort_unstable();
-    entries.dedup();
     Ok(entries)
 }
 
@@ -1016,12 +1044,47 @@ mod tests {
     }
 
     #[test]
+    fn only_the_implicit_skills_directory_may_be_missing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let mut agent = Agent::default();
+        let default = home.join("skills");
+        assert!(discover(home, &agent, false)?.is_empty());
+        assert!(!default.exists());
+
+        // Explicitly selecting the default path makes it a required
+        // directory, even when implicit loading has been switched off.
+        agent.skills.push(default.clone());
+        for disabled in [false, true] {
+            agent.disable_default_skills_dir = disabled;
+            let err = discover(home, &agent, false).unwrap_err();
+            assert!(err.to_string().contains(&default.display().to_string()));
+        }
+        fs::create_dir(&default)?;
+        fs::write(
+            default.join("SKILL.md"),
+            "---\nname: explicit\ndescription: Local guide\n---\n",
+        )?;
+        for disabled in [false, true] {
+            agent.disable_default_skills_dir = disabled;
+            let entries = discover(home, &agent, false)?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].1, "explicit");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn embedded_skills_are_lazy_read_only_and_scoped_to_available_tools() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("workspace");
         let log = dir.path().join("log.jsonl");
-        let cli = discover(&[], false)?;
-        let harness = discover(&[], true)?;
+        let mut agent = Agent {
+            disable_default_skills_dir: true,
+            ..Agent::default()
+        };
+        let cli = discover(dir.path(), &agent, false)?;
+        let harness = discover(dir.path(), &agent, true)?;
         assert!(cli.is_empty());
         let main = SkillScope {
             browser: true,
@@ -1075,7 +1138,8 @@ mod tests {
             custom.join("SKILL.md"),
             "---\nname: cyberhand-run\ndescription: Custom guide\n---\n",
         )?;
-        let selected = discover(&[custom], true)?;
+        agent.skills.push(custom);
+        let selected = discover(dir.path(), &agent, true)?;
         assert!(selected.iter().any(|(path, name, desc)| path.is_absolute()
             && name == "cyberhand-run"
             && desc == "Custom guide"));

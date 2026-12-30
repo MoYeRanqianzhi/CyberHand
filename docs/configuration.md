@@ -28,6 +28,7 @@ CyberHand 的设置都是用户目录下的几份 JSON 文件，外加少量环�
 | `auth.json` | 可选。按服务商保存本机密钥 | 派发请求时读取，Harness 模型配置页也可管理 |
 | `app.json` | Harness 独有的固定会话、快捷键与外观、麦克风、转写、播报、唤醒和闲时压缩设置 | 只有 Harness。CLI 和内核不会创建、解析或修改它 |
 | `user-voice.json` | Harness 的认主声样，以 Base64 保存，**未加密** | Harness |
+| `skills/` | 可选。放置本地 Skill，例如 `skills/notes/SKILL.md` | 内置 Agent 和 Harness 默认读取 |
 | `sessions/` | `use` 与 `exec` 的任务日志 `<UUID>.jsonl`，以及 `exec` 的任务笔记 `<UUID>.sqlite` | CLI |
 | `agent/sessions/`、`agent/children/sessions/` | 内置 Agent 的主会话日志与子任务日志 | CLI、Harness |
 | `agent/workspaces/<主会话 UUID>/` | 每个主会话的持久工作目录，首次需要时创建 | CLI、Harness |
@@ -53,7 +54,8 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
     "search": {"base_url": "http://127.0.0.1:8001", "api_key_env": "SEARCH_KEY"},
     "fetch": {"base_url": "http://127.0.0.1:8001", "api_key_env": "FETCH_KEY"},
     "mcp": {"catalog": {"description": "Look up product details", "command": "/opt/catalog/bin/server", "args": ["--stdio"]}},
-    "skills": ["skills"]
+    "skills": [],
+    "disable_default_skills_dir": false
   },
   "exec": {
     "model": "local/vision",
@@ -87,7 +89,10 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
 | `search` | 无 | 外部搜索服务，`base_url` 与 `api_key_env` 都必填。所用模型未声明 `web_search` 时，才提供 `websearch` 工具 |
 | `fetch` | 无 | 外部网页读取服务，格式同 `search`。省略时 `webfetch` 直接读取公开网页 |
 | `mcp` | `{}` | 以服务名为键的 stdio MCP 服务，每项含 `command`（必填）、`args` 和可选的 `description` |
-| `skills` | `[]` | Skill 目录或其上一级目录。相对路径从配置目录解析 |
+| `skills` | `[]` | 额外加载的 Skill 目录或其上一级目录。只接受绝对路径或以 `~` 表示用户主目录的路径，例如 `~/.agents/skills`。显式指定的目录必须存在 |
+| `disable_default_skills_dir` | `false` | 设为 `true` 时跳过默认目录，仍加载 `skills` 中指定的目录和 Harness 内置 Skill |
+
+默认目录是 `~/.cyberhand/skills/`，不存在时自动跳过。设置 `CYBERHAND_HOME` 后，默认目录随之迁到 `CYBERHAND_HOME` 下的 `skills/`，显式路径中的 `~` 仍指向用户主目录。原来写成 `"skills": ["skills"]` 的配置，删除这一项即可使用默认目录。其他相对路径需要改成完整路径。
 
 `shell_program` 设为 `auto` 时，Windows 依次查找 Git Bash、PowerShell 7、Windows PowerShell 和 cmd，macOS 和 Linux 优先 Bash，找不到时用 sh。自定义解释器按文件名识别 PowerShell 和 cmd，其他程序须支持 `-c`。`file_access` 不限制 Shell、MCP 或桌面操作，工作目录也不能隔离这些进程的系统权限。各项行为详见[模型、工作目录与权限](agent-and-exec.md#模型工作目录与权限)和[搜索、MCP 与 Skill](agent-and-exec.md#搜索mcp-与-skill)。
 
