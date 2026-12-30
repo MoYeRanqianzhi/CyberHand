@@ -66,7 +66,9 @@ def compare(file,lang,width,bench,folder):
     print("Compression",values,flush=True)
     if not bench:
         values["reels"]=reel_stats(y)
-        values["readings"]={str(n):float(y[n]) for n in (184,604,704,1062,1199,1550,1784,2478,2713,3016,3349,3551,4309,4705,4801,5345,6001)}
+        values["readings"]={str(n):float(y[n]) for n in
+           (184,604,704,1062,1199,1550,1784,2182,2440,2647,2998,3500,3628,
+            3911,4216,4549,4751,5509,5905,6001,6545,7201)}
     # These are guards for the current negative and print presets. A
     # lower score requires investigation, especially a single outlier
     # from the wrong language or a one-frame shift in a moving passage.

@@ -26,19 +26,22 @@ CUTS={
     "brush":(701,962,531,1584,1116,"笔锋与点睛","Ink and paper"),
     "splice":(1062,894,403,2048,1300,"剪辑与轨道","Film and tracks"),
     "inside":(1551,1060,389,1980,1140,"预览里的剪辑台","The suite inside the monitor"),
-    "hands":(2487,1152,456,1648,1232,"协作中的光标","Cursors at work"),
-    "stage":(2721,724,332,2432,1256,"演示稿登台","The slide on stage"),
-    "command":(3006,507,676,2784,1032,"实际运行的脚本","The working script"),
-    "phone":(3349,690,727,1540,1136,"手机网页的运费与按钮","Shipping and mobile controls"),
-    "persistent":(4309,360,802,3120,640,"持续模式","Persistent mode"),
-    "rust":(4705,216,812,3120,466,"Rust 回归测试","Rust regression test"),
-    "pointer":(4801,316,533,1540,1136,"光标的点击位置","Pointer contact point"),
-    "screens":(6001,1104,590,1632,1008,"屏幕细节","Monitor detail"),
+    "voice":(2182,120,802,2080,640,"原生语音条","Native voice input"),
+    "schedule":(2647,460,239,2910,1820,"联动的提醒和演示","Reminder and live demo"),
+    "chart":(3500,342,210,3148,1772,"报名曲线与增量","Signup curve and last hour"),
+    "hands":(3637,1152,456,1648,1232,"协作中的光标","Cursors at work"),
+    "stage":(3911,478,260,2884,1540,"演示稿登台","The slide on stage"),
+    "command":(4206,507,676,2784,1032,"实际运行的脚本","The working script"),
+    "phone":(4549,690,727,1540,1136,"手机网页的运费与按钮","Shipping and mobile controls"),
+    "persistent":(5509,360,802,3120,640,"持续模式","Persistent mode"),
+    "rust":(5905,216,812,3120,466,"Rust 回归测试","Rust regression test"),
+    "pointer":(6001,316,533,1540,1136,"光标的点击位置","Pointer contact point"),
+    "screens":(7201,1104,590,1632,1008,"屏幕细节","Monitor detail"),
 }
 OVERVIEW=[37,184,351,481,607,701,861,945,1062,1199,1317,1488,1551,1602,1784,1944,
-          2122,2266,2361,2487,2639,2721,2834,3006,3120,3349,3551,3745,4014,
-          4453,4705,4801,4903,5040,5345,6330]
-assert len(OVERVIEW)==36 and sorted(OVERVIEW)==OVERVIEW
+          2182,2311,2440,2647,2708,2998,3122,3215,3326,3404,3500,3637,3837,3911,
+          4034,4206,4320,4549,4751,4945,5214,5653,5905,6001,6103,6240,6545,7530]
+assert len(OVERVIEW)==44 and sorted(OVERVIEW)==OVERVIEW
 assert all(0<=n<FRAMES for n in OVERVIEW+[c[0] for c in CUTS.values()])
 PROOF=OUT/"Proof"
 
@@ -90,7 +93,7 @@ def sheet_title(pic,lang,detail=True):
     if detail:
         info="3840 × 2160     /     60 fps     /     "+lang.upper()
     else:
-        info="01:46:40     /     60 fps     /     "+lang.upper()
+        info=stamp(FRAMES)+"     /     60 fps     /     "+lang.upper()
     draw.text((pic.width-x,87),info,BLUE,font("mono",36,550),"rm")
 
 
@@ -114,7 +117,7 @@ def detail_sheet(cuts,lang):
 
 def overview(frames,lang):
     w,h=640,360
-    sheet=Image.new("RGB",(2*72+4*w+3*22,225+9*(h+66)),"#f0f5fc")
+    sheet=Image.new("RGB",(2*72+4*w+3*22,225+((len(OVERVIEW)+3)//4)*(h+66)),"#f0f5fc")
     sheet_title(sheet,lang,False)
     draw=ImageDraw.Draw(sheet)
     for i,n in enumerate(OVERVIEW):

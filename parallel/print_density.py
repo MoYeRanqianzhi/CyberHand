@@ -22,8 +22,8 @@ OUT=CACHE/"density"
 REGIONS={k:row[:5] for k,row in CUTS.items()}
 # The printed grid straddles two very different densities on the way to
 # the brand. An average over sky and glass would miss a damaged grid.
-REGIONS.update(draft=(5351,90,44,2628,806), retreat=(5640,908,444,2048,1220),
-               halo=(5912,1156,600,1520,998), identity=(6360,1030,310,1780,1514))
+REGIONS.update(draft=(6551,90,44,2628,806), retreat=(6840,908,444,2048,1220),
+               halo=(7112,1156,600,1520,998), identity=(7560,1030,310,1780,1514))
 
 
 def source(lang,n,w):

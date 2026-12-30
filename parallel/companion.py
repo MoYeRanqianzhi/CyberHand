@@ -49,14 +49,14 @@ def tracks(dest):
     directory=dest/"Captions"
     directory.mkdir(exist_ok=True,parents=True)
     assert [n for n,_,_ in STORY["chapters"]]==[
-        REEL[name] for name in ["open","cut","show","guide","burst","buy",
+        REEL[name] for name in ["open","cut","show","voice","guide","burst","buy",
                                 "run","quote","two","build","release","wall"]]
     # The final shape is first visible only during the retreat, and needs
     # room to register. Do not reveal it in a chapter name or the cover.
     for term,label in zip(("光标","cursor"),STORY["chapters"][-1][1:]):
         assert term not in label.lower()
     start,_,*reveal=STORY["descriptions"][-2]
-    assert start>=6000 and all("\n" not in wrap(s,l) for s,l in zip(reveal,("zh","en")))
+    assert start>=REEL["wall"]+600 and all("\n" not in wrap(s,l) for s,l in zip(reveal,("zh","en")))
     for index,lang in enumerate(["zh","en"]):
         for vtt in (False,True):
             result=["WEBVTT",""] if vtt else []
@@ -78,7 +78,8 @@ def viewer(dest):
     template=(SOURCE/"watch.html").read_text(encoding="utf-8")
     # The same semantic line breaks apply on the web and in standalone
     # files. A narrow display can still wrap a long line a second time.
-    movie={**STORY,"descriptions":[[a,b,wrap(z,"zh"),wrap(e,"en")]
+    movie={**STORY,"pickups":{"voice":REEL["voice"],"chart":REEL["desk"]},
+           "descriptions":[[a,b,wrap(z,"zh"),wrap(e,"en")]
                                   for a,b,z,e in STORY["descriptions"]]}
     data=json.dumps(movie,ensure_ascii=False,separators=(",",":"))
     assert "</script" not in data and template.count("/*STORY*/null")==1

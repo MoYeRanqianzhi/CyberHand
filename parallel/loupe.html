@@ -151,12 +151,17 @@ const $=id=>document.getElementById(id);
 const scene=$("scene"), overview=$("map"), edge=$("edge");
 const modes=["before","split","after"], scales=["fit","one","two","four"];
 const anchors={input:[.174,.47],brush:[.585,.47],splice:[.434,.525],inside:[.49,.46],
+        voice:[.50,.47],schedule:[.71,.426],chart:[.78,.355],
         hands:[.52,.44],stage:[.533,.495],command:[.46,.325],phone:[.82,.611],
         rust:[.338,.62],pointer:[.31,.25],persistent:[.192,.38],screens:[.5,.5]};
 const restrict=(x,a,b)=>Math.min(b,Math.max(a,x));
 let lang=location.hash.startsWith("#en")?"en":"zh";
 let shot=shots.find(s=>location.hash.split("/")[1]===s.id)||shots[0];
-let [px,py]=anchors[shot.id];
+// A newly added crop already carries a bilingual long title. Without a
+// custom focus or a short label, open it centred and show its full title.
+// A missing optional label must never prevent the other crops loading.
+const focusOf=s=>anchors[s.id]??[.5,.5];
+let [px,py]=focusOf(shot);
 let zoom=1,mode="split",edgeAt=.5,images=[],ticket=0,last;
 const L=(z,e)=>lang==="zh"?z:e;
 const role=(id,z,e)=>$(id).setAttribute("aria-label",L(z,e));
@@ -186,17 +191,18 @@ function text(){
   role("scene","用方向键移动画面","Use arrow keys to pan");
   const names={
     input:["输入框","Input"],brush:["点睛","Ink"],splice:["轨道","Tracks"],inside:["递归预览","Recursion"],
+    voice:["语音条","Voice"],schedule:["日程","Schedule"],chart:["报名图表","Signups"],
     hands:["协作","Team"],stage:["舞台","Stage"],command:["脚本","Script"],phone:["手机网页","Mobile"],
     rust:["Rust 代码","Rust"],pointer:["光标尖端","Tip"],persistent:["持续模式","Persistent"],screens:["屏幕群","Screens"]
   };
   $("takes").replaceChildren(...shots.map((s,i)=>{
     const btn=document.createElement("button"), index=document.createElement("b");
     index.textContent=String(i+1).padStart(2,"0");
-    btn.append(index,L(...names[s.id]));
+    btn.append(index,L(...(names[s.id]??s.title)));
     btn.setAttribute("aria-pressed",String(s===shot));
     btn.onclick=()=>{
       if(shot===s)return;
-      shot=s;[px,py]=anchors[s.id];
+      shot=s;[px,py]=focusOf(s);
       edgeAt=.5;
       load();
       // Retain keyboard focus when refreshing the filmstrip.

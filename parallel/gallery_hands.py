@@ -16,8 +16,8 @@ from screen_print import certified
 
 # The finished picture and its reuse in the suite sit opposite each
 # other. Each subsequent pair shows a change in scale or a result.
-STILLS=(60,184,608,701,861,970,1062,1551,1944,2102,2370,2494,
-        2677,2721,3006,3551,4705,5040,5564,6001)
+STILLS=(60,184,608,701,861,970,1062,1551,1944,2182,2440,2647,2708,2998,
+        3122,3404,3500,3644,3829,3911,4206,4751,5905,6240,6764,7201)
 assert len(STILLS)%2==0 and tuple(sorted(set(STILLS)))==STILLS
 assert 0<=STILLS[0]<STILLS[-1]<FRAMES
 

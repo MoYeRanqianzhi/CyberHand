@@ -19,7 +19,7 @@ from screen_print import certified
 from expose import read_log,receipt,fingerprint,ready
 
 TEMPLATE=HERE/"loupe.html"
-ORDER=("input","brush","splice","inside","hands","stage","command","phone",
+ORDER=("input","brush","splice","inside","voice","schedule","chart","hands","stage","command","phone",
        "persistent","rust","pointer","screens")
 assert set(ORDER)==set(CUTS)
 
