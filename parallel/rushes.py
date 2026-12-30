@@ -179,7 +179,9 @@ class Suite:
                 # the viewer anticipate which clip goes into each track.
                 c.layer(self.base/(tag+".png"),u+b*.5,v+d*.5,b,d,r=4,a=activity*.22)
                 c.box(u+b*.5,v+d*.5,b,d,ACCENT,r=4,stroke=1.2,a=activity*.29)
-            uv=(0,0,w/LAND[tag][2],1) if tag=="score" else (0,0,1,1)
+            # Clip at the moving right-hand edge while laying out music
+            # or dissolves. This preserves the glyph and waveform scale.
+            uv=(0,0,w/LAND[tag][2],1) if tag in ("score","dissolve") else (0,0,1,1)
             c.layer(self.base/(tag+".png"),x,y,w,h,uv=uv,z=z,r=4,
                     a=a,gloss=activity*.46,shadow=activity*12)
             if reveal>.001:
@@ -220,13 +222,17 @@ class Suite:
         self.reference(c,t)
         self.grade(c,t)
         for role,x,y,a,h in assistants(t):
-            c.pointer(x,y,1.13,role,hit=h/60,badge=False,a=a,z=1.75)
+            # The first row now reads clearly over photographic clips
+            # on a small display. Preserve the tip and the low z-order
+            # so the principal hands still hold the nearest plane.
+            k=(1.98+.17*cos(x*.034+y*.009))*(.76+.24*a)
+            c.pointer(x,y,k,role,hit=h/60,badge=False,a=a,z=1.75)
             if h<14:
                 c.dot(x,y,5+1.25*h,ACCENT,stroke=1.11,a=a*(1.-h/14))
         for role,x,y,z,a,h,badge in sorted(crew(t),key=lambda p:p[3]):
             if a<.001:continue
             down=window(h,0,3,5,12)
-            k=1.78-.66*window(t,76,111,311,362)
+            k=1.96-.84*window(t,76,111,311,362)+.17*window(t,359,405,619,653)
             if not badge:k*=.85
             c.pointer(x,y,k*(1.-.1*down),role,hit=h/60,badge=badge,a=a,z=z)
             if h<16:c.dot(x,y,5+.84*h,BRIGHT,stroke=1.13,a=(1-h/16)*a*.88,z=z)

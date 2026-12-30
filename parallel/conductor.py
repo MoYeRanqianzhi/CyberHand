@@ -99,7 +99,7 @@ CUES={
     "reel":(71,164,(209,187),126,-56,.30),
     "score":(87,200,(138,479),223,-41,.135),
     "dissolve":(155,248,(256,75),139,-106,.29),
-    "title":(170,224,(635,771),162,60,.43),
+    "title":(170,224,(635,771),162,60,.86),
     "fx":(103,181,(268,588),145,-62,.38),
     "tail":(333,443,(1710,792),168,48,.37),
     "sync":(360,453,(241,533),209,-149,.29)
@@ -112,14 +112,24 @@ def carry(t,tag):
     size=ramp(t,start,start+25)
     if tag=="score":
         w=mix(small,width,ease(t,151,200))
+    elif tag=="dissolve":
+        # Unroll the transition only after the title has snapped in.
+        # Keep the lettering at its native scale on the exposed leader.
+        w=mix(small,width,ease(t,228,stop))
     else:
         w=mix(small,width,size)
     h=height*(.84+.16*size)
     dst=x+anchor*width,y+height*.374
     # The lengthening score reveals further samples on the right. Its grip
     # remains on the same sample instead of moving with the new right edge.
-    a=anchor*width if tag=="score" else anchor*w
+    a=anchor*width if tag in ("score","dissolve") else anchor*w
     u,v=arc(t,start,stop,src,dst,lift)
+    if tag=="dissolve":
+        # The dissolve is 344 units long. Flying it straight across T1
+        # hid the subtitle operator precisely at the title's landing.
+        # Come down the left lane first, then slide across on V2. Change
+        # both the hand and the strip without moving either edit point.
+        u-=169*window(t,165,211,222,stop)
     k=window(t,start,start+15,stop-18,stop)
     z=34*k
     return u-a+w*.5,v+.126*h,w,h,u,v,z
@@ -208,12 +218,25 @@ def assistants(t):
         row=i%3
         j=i//3
         x=[181,278,386,608,753,885,1035,1141,1289,1489,1725][j]
-        y=[744,859,969][row]
-        u=ramp(t,359+offset,413+offset)
-        w=ramp(t,447+offset,502+offset)
-        v=ramp(t,521+offset,584+offset)
-        x0=83+146*(j%3) if row!=2 else 105+(i*23)%308
-        y0=189+(i%3)*95 if row!=2 else 480+(j%3)*55
-        a=mix(x0,x,u)+w*(38 if row==1 else 63)-v*43
-        b=mix(y0,y,u)-136*u*(1.-u)+w*(40 if row==1 else -8)+v*(17 if row==1 else 10)
+        y=[739,846,956][row]
+        # Read the 33 hands as operators, even at phone size. Separate
+        # launch points by the bin, the time ruler and the scopes. Their
+        # three routes leave the middle of the live monitor unobstructed.
+        # Each row hits its own marks. At no time should this be a
+        # rigid lattice travelling in unison over the footage.
+        u=ramp(t,357+offset,411+offset+5*(j%3))
+        w=ramp(t,439+offset,487+offset+10*(i%4))
+        v=ramp(t,519+offset,569+offset+7*(j%4))
+        if j<4:
+            x0,y0=57+112*row,186+j*103
+        elif j<8:
+            x0,y0=515+(j-4)*173+row*57,644+22*row
+        else:
+            x0,y0=1497+(j-8)*136,168+157*row
+        x+=((j*7+row*11)%29)-12
+        y+=9*sin(1.83*i)
+        a=mix(x0,x,u)+(33+25*sin(i*3.79)+26*(j%2))*w-(45+19*cos(i*2.3))*v
+        b=mix(y0,y,u)-(237+43*row)*u*(1.-u)
+        b+=w*[38*(j%2),58-37*(j%2),30*(j%3)-14][row]
+        b+=v*[16-34*(j%2),-31+28*(j%3),20-39*(j%2)][row]
         yield roles[i%9],a,b,reveal,(t-offset)%77
