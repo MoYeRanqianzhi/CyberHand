@@ -211,6 +211,13 @@ class Score(Print):
         assert len(arr)==BARS
         for bar,pat in enumerate(arr):
             kicks,snares=cells[pat]
+            # The user can hear the move from desktop to script: let
+            # the small resonant shells carry these bars. Under the
+            # written test, keep room for the actual keyed cadence.
+            if bar in (26,27,28,33,34,35,36,37,38,61,62,63,64,65,66):
+                snares=[] if bar in (26,33,36,61,62,63,65) else [8]
+            if bar in (61,62,63):
+                kicks=[0,10] if bar!=62 else [6]
             loud=bar in range(18,25) or bar in range(49,58) or bar in range(78,86)
             soft=bar in (0,2,4,6,8,25,32,34,39,43,45,59,61,75,77)
             size=.68 if soft else (1.03 if loud else .89)
@@ -223,7 +230,7 @@ class Score(Print):
                 self.put("kit",at-.001,r.tap(2,.69),.086*v,0,.047)
             for j,step in enumerate(snares):
                 full=step in [4,8,12]
-                level=size*(.241 if full else .145)
+                level=size*(.218 if full else .138)
                 self.play("kit",bar,step+.041,claps[(bar//5)%3],level,.066,.137)
                 self.play("kit",bar,step-.027,claps[3],level*.43,-.24,.12)
                 if full and loud:self.play("kit",bar,step+.11,r.tap(1),.102,.28,.23)
@@ -232,7 +239,7 @@ class Score(Print):
             m=[2,6,10,14] if pat not in ("o","l") else [2,6]
             if pat in ["k","d","r","x","t"]:m+=[1,5,7,11,13,15]
             if soft:m=m[::2]
-            if bar in [0,25,39,57,59,67,85]:m=[]
+            if bar in [0,25,39,57,59,61,62,63,67,85]:m=[]
             for step in m:
                 heavy=step%4==2
                 open_=heavy and (step==14 or loud and step in [6,10])
@@ -262,8 +269,9 @@ class Score(Print):
                 k=HARM[bar][0]
                 if pos in (3,11,14) and (j+bar)%3==1:k+=12
                 glide=HARM[bar+1][0]-k if bar in (11,19,31,38,52,56,65,73,80,83) and j==len(line)-1 else 0
+                groove=.51 if bar in [61,62,63] else 1.
                 self.play("bass",bar,pos+.034,r.sub(k,dur,int(loud),glide),
-                          .266*size*amp,0,0)
+                          .266*size*amp*groove,0,0)
 
     def themes(self):
         """The glass melody is handed between registers like the slide."""
@@ -315,7 +323,7 @@ class Score(Print):
         for bar,amp,events in phrases:
             for n,(step,pitch,length) in enumerate(events):
                 pan=.32*sin(step*.83+bar)
-                soft=bar in (0,3,8,26,33,41,44,57,59,67,75,86)
+                soft=bar in (0,3,8,26,33,41,44,57,59,61,67,75,86)
                 if soft or n%3==0:
                     self.play("glass",bar,step,r.mallet(pitch,length*1.21,2 if soft else 1),
                               amp*(1 if soft else .88),pan,.44,.31)
@@ -333,7 +341,7 @@ class Score(Print):
                     61,62,63,64,65,69,70,71,72,73,74,76,77,78,79,80,81,82,83]:
             seq=([0,3,5,6,9,11,14,15] if bar%3==0 else
                  [1,2,4,7,9,10,13,15] if bar%3==1 else [0,2,5,8,9,11,13,14])
-            thin=bar in (1,4,7,23,26,28,32,35,43,59,60,76,77)
+            thin=bar in (1,4,7,23,26,28,32,35,43,59,60,61,62,63,76,77)
             if thin:seq=seq[1::2]
             if bar in [17,20,30,38,48,65,74,80,81]:seq=list(range(16))
             for j,offset in enumerate(seq):
@@ -351,6 +359,9 @@ class Score(Print):
             (46,1.26,.153),(50,2.23,.223),(57,2.75,.232),(59,.83,.139),
             (61,1.44,.111),(67,1.72,.183),(69,.67,.082),(75,1.55,.102),
             (78,3.31,.17),(82,2.1,.207),(84,2.87,.29),(86,1.05,.107)]:
+            # Give the custom trajectory-based flybys the front of the
+            # stereo image. Retain swells on only the widest transitions.
+            amt*=.86 if bar in (22,50,57,78,82,84) else .58
             self.sweep(seconds(bar)-.024,width,amt,(-.73,.62) if bar%2 else (.73,-.63))
             if amt>.145:
                 self.sweep(seconds(bar),min(2.37,width*1.2),amt*.73,(.4,-.83),False)
@@ -444,6 +455,7 @@ class Score(Print):
 
 
 def score():
+    from section import arrange
     start=time.monotonic()
     music=Score()
     music.rhythm()
@@ -451,6 +463,7 @@ def score():
     music.themes()
     music.arcs()
     music.gesture()
+    arrange(music,HARM)
     base=music.bounce()
     save("ensemble",base)
     print("Shared performance",round(time.monotonic()-start,2),"s",flush=True)

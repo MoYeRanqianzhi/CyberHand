@@ -6,10 +6,7 @@ with the actual Harness takes. The room, movements and inner film are
 independent of those alternate performances. No spoken guide enters a bus.
 """
 from argparse import ArgumentParser
-import gc
-from itertools import groupby
-from math import cos, sin, pi, sqrt
-from pathlib import Path
+from math import cos, sin, sqrt
 import time
 import json
 
@@ -17,9 +14,9 @@ import numpy as np
 from scipy import signal, ndimage
 import soundfile as sf
 
-from continuity import FPS, REEL, EDITOR, NATIVE, BAR, BEAT, read
+from continuity import FPS, REEL, EDITOR, NATIVE, BAR, read
 from music import Print, LENGTH, METER, R, AUDIO, HARM, save, stereo, mask, times
-from resonance import F, clock, ramp, band, hz, unit
+from resonance import F, band
 from soundstage import Materials, traverse
 
 
@@ -253,8 +250,11 @@ class Stage(Print):
             if count>last:
                 p=center+drift*(f/len(values)-.5)+self.random.uniform(-.12,.12)
                 k=int(self.random.choice([0,1,2,4,4]))
-                self.key(start+f,level*self.random.uniform(.73,1.15)*min(1.4,(count-last)**.4),
-                         p,k,self.random.uniform(.8,1.09))
+                gap=f-previous if last else 7
+                velocity=min(1.,.36+.171*gap)
+                previous=f
+                self.key(start+f,level*self.random.uniform(.73,1.15)*velocity,
+                         p,k,self.random.uniform(.76,1.09))
             last=count
 
     def checks(self):
@@ -337,7 +337,7 @@ class Stage(Print):
         for num,(first,end) in WRITING.items():
             indent=len(LINES[num-1])-len(LINES[num-1].lstrip())
             values=[write_count(t,num)-indent for t in range(first,end+1)]
-            self.typed(values,REEL["coding"]+first,.136,center=-.14,drift=.37)
+            self.typed(values,REEL["coding"]+first,.126,center=-.14,drift=.37)
             self.key(REEL["coding"]+end+2,.143,.18,2,.785)
         self.glide(7176,7217,.127,(-.12,.44),1.19)
         for i,(n,p) in enumerate([(7216,-.54),(7239,.54)]):
@@ -346,7 +346,7 @@ class Stage(Print):
         self.spring(7268,0.,.159)
         self.glide(7354,7391,.129,(.48,-.35),.88)
         self.typed([round(len(proof()["command"])*smooth(i,2,43)) for i in range(44)],
-                   REEL["coding"]+511,.119,-.03,.38)
+                   REEL["coding"]+511,.104,-.03,.38)
         self.key(7419,.219,.13,2,.73)
         self.key(7431,.151,-.29,4)
         self.click(7443,.159,-.24)
@@ -521,7 +521,7 @@ def mix(lang):
     # transport noises to be closer to the viewer than the speaker.
     emphasis=mask(t,46.83,48.25,53.74,55.17)
     fx*=1.-.076*emphasis[:,None]
-    # Preserve the deliberately short negative space at the pyramid of
+    # Preserve the deliberately short negative space in the formation of
     # monitors. The main musical impact still lands on the exact downbeat.
     breath=mask(t,156.74,157.11,157.485,157.501)
     fx*=(1.-.82*breath)[:,None]
