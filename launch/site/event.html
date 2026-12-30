@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="{{language}}">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{page}} | {{series}}</title>
+<style>
+@font-face{font-family:Display;src:url("/display.ttf");font-weight:100 900}
+*{box-sizing:border-box}
+:root{color:#0b1c39;font-family:Display,"Noto Sans SC","Microsoft YaHei",sans-serif;
+  font-weight:485;letter-spacing:-.018em;background:#e5eefb;
+  font-size:clamp(15px,min(1.56vw,2.72vh),34px);--accent:#164ab4;--pad:7.3vw}
+body{margin:0;height:100svh;isolation:isolate}
+body:before{content:"";position:absolute;inset:0;z-index:-2;
+  background:url(/loop.jpg) center center / cover no-repeat}
+body:after{content:"";position:absolute;inset:0;z-index:-1;
+  background:linear-gradient(90deg,#f9fcff7a,transparent 56%)}
+/* Hold a different part of the physical eight behind each step. */
+body[data-route=confirmation]:before{background-image:url(/detail.jpg);transform:scaleX(-1)}
+body[data-route=confirmation]:after{background:linear-gradient(90deg,#e8f5ffff,transparent 77%)}
+@media(min-aspect-ratio:3/2){
+  body[data-route=agenda]:before{background-size:auto 156svh;background-position:40% 21%}
+}
+header,nav,main,footer,.group,.button,.row,.timing{display:flex;align-items:center}
+header{height:12svh;justify-content:space-between;padding:0 var(--pad)}
+.group{gap:.5em;font-size:.93em;font-weight:690;letter-spacing:-.03em}
+.dial{width:1.38em;height:1.38em;position:relative;border-radius:50%;
+  background:repeating-conic-gradient(#1756c8 0deg 7deg,transparent 7deg 15deg);
+  mask:radial-gradient(circle,transparent 31%,black 34%)}
+nav{gap:1.9em;font-size:.68em}
+a{color:inherit;text-decoration:none}
+.ticket{border-radius:2em;padding:.66em 1.3em;border:1px solid #19376663}
+main{height:76svh;padding:0 var(--pad)}
+section{width:47vw}
+section:not([data-page="{{route}}"]){display:none}
+h1{font-size:4.18em;line-height:1.09;font-weight:645;letter-spacing:-.063em;margin:.2em 0 .28em}
+:lang(zh) h1{font-size:4.1em;font-weight:680;letter-spacing:-.048em;line-height:1.15;margin:.23em 0 .3em}
+h1 span{display:block;color:#2553ad}
+:lang(zh) h1 span{display:inline}
+.eyebrow{font-size:.71em;font-weight:640;color:var(--accent);letter-spacing:.06em;text-transform:uppercase}
+.timing{gap:.85em;color:#374b6c;font-size:1.06em;letter-spacing:-.025em}
+time{font-weight:660;font-size:1.62em;letter-spacing:-.049em;color:#0a1c36}
+.timing i{width:1px;height:1.22em;background:#7389a6}
+.button{background:#123b8f;color:white;width:fit-content;gap:1.2em;border-radius:99em;
+  font-weight:570;font-size:.84em;letter-spacing:-.009em;padding:.86em 1.6em;margin-top:2.03em;
+  box-shadow:0 .47em 1.33em -.5em #153c8e77,inset 0 2px 2px #ffffff29;
+  background:linear-gradient(118deg,#135bd3,#203dbb)}
+svg{width:1.14em;height:1.14em;flex:none}
+footer{position:absolute;inset:auto var(--pad) 0;height:12svh;justify-content:space-between;
+  color:#465f84;font-size:.62em;letter-spacing:.015em;border-top:1px solid #5e79a242}
+footer div{display:flex;align-items:center;gap:.64em}
+body:not([data-route=signup]) footer a,body[data-route=confirmation] footer div{
+  background:#faffffba;border-radius:2em;color:#182e4c;backdrop-filter:blur(14px);padding:.6em 1em}
+.dot{background:#1460dc;width:.49em;height:.49em;border-radius:50%}
+.table{margin-top:1.7em;width:75%}
+.row{height:2.93em;border-top:1px solid #7588a947;font-size:.91em;font-weight:565}
+.row small{width:2.86em;font-size:.71em;color:#245bc4;font-variant-numeric:tabular-nums}
+.row em{margin-left:auto;font-size:.77em;font-weight:440;font-style:normal;color:#39557e}
+.pass{width:86%;border:1px solid #fff;background:linear-gradient(110deg,#ffffffd9,#f7fbff7a);
+  box-shadow:0 .6em 2.3em -.7em #4772c651,inset 0 0 .19em #ffffffa8;
+  border-radius:1.08em;backdrop-filter:blur(22px);padding:1.45em 1.72em}
+.pass .group{font-size:.79em}
+.pass h1{font-size:2.76em;margin:.58em 0 .19em}
+.stub{display:flex;align-items:center;justify-content:space-between;border-top:1px dashed #2a4faf47;
+  padding-top:1.14em;margin-top:1.46em;color:#375999;font-size:.67em}
+.bars{width:7.6em;height:2.54em;background:repeating-linear-gradient(90deg,#153565 0 2px,transparent 2px 5px,#163c78 5px 6px,transparent 6px 10px,#1f3965 10px 14px,transparent 14px 15px,#234690 15px 17px,transparent 17px 20px)}
+.mobile{display:none}
+@media(max-aspect-ratio:1/1){
+  :root{font-size:3.09vw;--pad:7vw}
+  body:before{background-size:auto 63svh;background-position:80% 73%;mask:linear-gradient(transparent 27%,#000 41%,#000 82%, transparent 90%)}
+  body[data-route=confirmation]:before{background-size:cover;background-position:28% center;mask:none}
+  body[data-route=confirmation]:after{background:linear-gradient(#f4faff,transparent 83%)}
+  body:after{background:linear-gradient(180deg,#f7fbff,#eef6ffcc 20%,transparent 55%)}
+  header{height:9svh}main{height:79svh;align-items:start;padding-top:4svh}
+  footer{height:9svh}section{width:100%}
+  h1{font-size:3.24em}h1 span{display:inline}
+  :lang(zh) h1{font-size:3.4em}
+  .table{width:100%;background:#f7fbffee;border:1px solid white;
+     padding:.6em 1.35em;border-radius:1em;margin-top:7svh;box-shadow:0 1em 3em -.9em #33559c55}
+  .row:first-child{border:none}.row{height:3.7em}
+  .pass{width:100%;margin-top:9svh}.pass h1{font-size:2.56em}
+  .button{margin-top:1em}
+}
+@media(max-width:540px){
+  :root{font-size:4.45vw;--pad:6.4vw}
+  header{height:9.6svh}nav{gap:.95em}.ticket{padding:.6em .88em}
+  main{padding-top:3.7svh}h1{font-size:3.64em;line-height:1.02}h1 span{display:block}
+  :lang(zh) h1{font-size:3.08em;margin-top:.38em}
+  body:before{background-size:auto 56svh;background-position:81% 77%;mask:linear-gradient(transparent 34%,#000 43%,#000 76%,transparent 90%)}
+  .pass{margin-top:6svh;padding:1.7em 1.28em}.pass h1{font-size:2.5em}
+  .table{width:100%;margin-top:5svh}
+  .row{height:4em}
+  body[data-route=signup] .desktop,body[data-route=signup] footer{display:none}
+  body[data-route=signup] .mobile{position:absolute;inset:auto 0 0;display:flex;
+    align-items:center;justify-content:space-between;border-top:1px solid white;
+    background:linear-gradient(110deg,#ffffffef,#f6fbff9f);padding:1.28em 1.38em 1.57em;
+    backdrop-filter:blur(24px);box-shadow:0 -1em 2em -.73em #355e962b}
+  .mobile time{display:block;font-size:1.86em;line-height:1.05;margin-top:.14em}
+  .mobile small{font-size:.81em;color:#365177}
+  .mobile .button{margin:0;padding:1.06em 1.33em;font-size:.96em;gap:.79em}
+  footer{font-size:.66em}.timing{font-size:.98em}.eyebrow{font-size:.77em}
+}
+</style>
+<body data-route="{{route}}">
+<header>
+  <a href="/signup" class="group"><span class="dial"></span>{{series}}</a>
+  <nav><a href="/agenda">{{agenda}}</a><a href="/confirmation" class="ticket">{{ticket}}</a></nav>
+</header>
+<main>
+  <section data-page="signup">
+    <div class="eyebrow">{{event}}</div>
+    <h1>{{hello}}<span>{{friday}}</span></h1>
+    <div class="desktop">
+      <div class="timing">{{day}}<i></i><time>{{correct}}</time></div>
+      <a class="button" href="/confirmation">{{rsvp}} {{arrow}}</a>
+    </div>
+  </section>
+  <section data-page="agenda">
+    <div class="eyebrow">{{event}}</div>
+    <h1>{{agenda}}</h1>
+    <div class="timing">{{day}}<i></i><time>{{correct}}</time></div>
+    <div class="table">
+      <div class="row"><small>01</small>{{intro}}<em>05 {{minutes}}</em></div>
+      <div class="row"><small>02</small>{{demo}}<em>20 {{minutes}}</em></div>
+      <div class="row"><small>03</small>{{qa}}<em>15 {{minutes}}</em></div>
+    </div>
+  </section>
+  <section data-page="confirmation">
+    <div class="pass">
+      <div class="group"><span class="dial"></span>{{ticket}}</div>
+      <h1>{{saved}}</h1>
+      <div class="timing">{{day}}<i></i><time>{{correct}}</time></div>
+      <div class="stub"><div>{{access}}<br>FRI &nbsp; 0108 &nbsp; 0462</div><div class="bars"></div></div>
+    </div>
+  </section>
+</main>
+<footer><div><span class="dot"></span>{{online}}</div><a href="/agenda">{{agenda}} &nbsp; ↗</a></footer>
+<div class="mobile">
+  <div><small>{{day}}</small><time>{{mobile}}</time></div>
+  <a class="button" href="/confirmation">{{rsvp}} {{arrow}}</a>
+</div>
+</body>
+</html>
