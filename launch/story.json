@@ -11,7 +11,7 @@
     [6496, "用 CyberHand 开发 CyberHand", "Building CyberHand"],
     [7763, "入口与模型", "Tools and models"],
     [8438, "GitHub 发布草稿", "Release draft"],
-    [8775, "万屏汇成光标", "A world of screens"]
+    [8775, "最后一幕", "The last shot"]
   ],
   "descriptions": [
     [6, 198, "周五的发布会要推迟一小时。邀请函上还写着七点。", "Friday’s launch is an hour later. The invite says 7 PM."],
@@ -52,9 +52,9 @@
     [8001, 8132, "可接入 DeepSeek API。", "Connect to the DeepSeek API."],
     [8140, 8272, "全双工语音支持边听边说，随时插话。", "Cut in while the AI is speaking."],
     [8282, 8433, "Skydive 登录预览需授权。", "Skydive sign-in preview requires access."],
-    [8455, 8730, "在 GitHub 上，准备 0.1.0 的发布草稿。", "Draft the CyberHand 0.1.0 release on GitHub."],
-    [8831, 9215, "镜头从草稿拉远。每一块屏幕都在做不同的事。", "The draft recedes. Thousands of screens come into view."],
-    [9275, 9596, "屏幕汇成一枚流动着彩光的光标。", "One iridescent cursor comes into focus."],
+    [8455, 8730, "在 GitHub 上起草 0.1.0 的发布说明。", "Draft the 0.1.0 release on GitHub."],
+    [8831, 9215, "镜头拉远，剪辑台、表格和代码铺满视野。", "The camera pulls back. Screens fill the view."],
+    [9402, 9621, "屏幕汇成一枚流光溢彩的光标。", "One iridescent cursor comes into focus."],
     [9747, 9892, "CyberHand，给 AI 一双手。", "CyberHand. Give AI a pair of hands."]
   ]
 }

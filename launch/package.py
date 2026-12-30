@@ -50,6 +50,11 @@ def tracks(dest):
     assert [n for n,_,_ in STORY["chapters"]]==[
         REEL[name] for name in ["brief","files","data","team","intro","run","review",
                                 "deliver"]]+[6496,REEL["connect"],REEL["github"],REEL["wall"]]
+    # The chapter menu is visible before anyone presses Play. Reserve
+    # the wall's actual shape for the first full view of its silhouette.
+    for term,label in zip(("光标","cursor"),STORY["chapters"][-1][1:]):
+        assert term not in label.lower()
+    assert STORY["descriptions"][-2][0]>=REEL["wall"]+10*FPS
     for index,lang in enumerate(["zh","en"]):
         for vtt in (False,True):
             result=["WEBVTT",""] if vtt else []

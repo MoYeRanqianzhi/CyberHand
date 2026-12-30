@@ -71,7 +71,6 @@ def description(lang):
     for index in ID_LIST:
         n,z,e=STORY["chapters"][index]
         caption=z if lang=="zh" else e
-        if index==11:caption="最后一幕" if lang=="zh" else "The last shot"
         if index==0:caption="发布会改期与素材准备" if lang=="zh" else "A new time for the launch"
         sec=n//FPS
         entries.append(f"{sec//60:02}:{sec%60:02}  {caption}")
