@@ -85,8 +85,12 @@ def art(lang,which,filled=True):
         p.fit(cover(lang),0,0,*SCREEN)
     elif which==1:
         p.fit(still(30),0,0,*SCREEN)
-        p.box(0,0,1104,621,"#1d36886a")
-        p.text(58,73,L("开场片","Opening film"),31,"white",656)
+        # A translucent fill in ImageDraw on this RGB target replaces the
+        # pixels. Blend the tint over the actual iris before drawing
+        # the play control, so every small slide keeps the film visible.
+        p.im=Image.blend(p.im,Image.new("RGB",p.im.size,"#1d3688"),106/255)
+        p.draw=ImageDraw.Draw(p.im)
+        p.text(58,73,L("开场片","Opening film"),31,"white",656,"l")
         p.dot(552,310,67,"#f8fdff")
         p.icon("play",558,310,57,BLUE)
         p.text(58,555,"3840 × 2160     /     60 fps",26,"white",570,"l","mono")
