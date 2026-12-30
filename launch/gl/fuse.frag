@@ -53,6 +53,31 @@ void main(){
     vec3 room=vec3(.014,.030,.083);
     room+=vec3(.031,.075,.13)*bell(length((xy-vec2(.07,-.15))*vec2(1.34,1.25)))*
         (.62+.38*cos(7.*xy.x-6.2*xy.y-.4*t));
+    // Carry a little of each projection into the space around it. Two
+    // image scales collect a soft colour return even when only a few
+    // panels remain close to the camera. The graded field must never
+    // wash out type on the central monitor or pre-draw a silhouette.
+    float visible=textureLod(plates,uv,0.).a;
+    if(visible>0.){
+        vec2 wake=xy+vec2(.025,.05)*(1.-hero);
+        float air=textureLod(plates,uv,min(7.,4.87+size)).a;
+        float space=open*visible*(.44+.56*air);
+        float brighten=smoothstep(5.,10.45,t);
+        float sky=bell(dot(wake,vec2(.53,-.64))+.2-.08*sin(.83*t));
+        float fold=.12*sin(1.85*wake.x-2.75*wake.y-.26*t);
+        float aperture=.104+.145*brighten;
+        vec3 mirror=spread(.50+xy*vec2(.29,.57),min(7.,6.57+size));
+        vec3 bounce=spread(.50+xy*vec2(.17,.405),min(7.,6.76+size));
+        vec3 tint=mix(vec3(.018,.126,.31),vec3(.147,.074,.31),
+                      smoothstep(-.51,.55,xy.x+.31*xy.y+fold));
+        vec3 atmosphere=aperture*tint*(.31+1.26*sky)+
+                        vec3(.20,.26,.39)*(.18+.38*sky)*aperture;
+        atmosphere+=.137*brighten*sqrt(bounce)*bell(1.6*length(xy));
+        atmosphere+=.104*brighten*mirror;
+        atmosphere+=vec3(.005,.051,.098)*bell((xy.y-.84*xy.x+fold+.07)*4.2);
+        c+=space*.50*atmosphere;
+        c+=visible*hero*.127*vec3(.24,.41,.58)*bell((xy.y-xy.x*.58-.29+fold)*8.)*bell(2.*xy.x);
+    }
     vec3 glow=.083*local+.103*halo+.125*fog;
     c+=open*mix(.092,1.,hero)*glow;
     c+=open*room*(.35+.16*hero);

@@ -86,5 +86,9 @@ void main(){
     vec3 edgeLight=mix(vec3(.068,.096,.14),gel*.3,tint);
     vec3 rim=edgeLight*(metal+.14)*(1.08+sin(4.*q.x-.7*t+7.*grain))*(1.-aa)*activation;
     c=mix(rim,c,fine)*cover;
-    frag=vec4(c,1.);
+    // This pass has depth testing but no blending. The attachment was
+    // cleared to alpha one, so its fourth channel can store the fraction
+    // of the room still visible at this pixel. Use it only for the light
+    // falling behind the projectors, never to fade the actual exhibits.
+    frag=vec4(c,1.-cover);
 }
