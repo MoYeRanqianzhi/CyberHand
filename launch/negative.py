@@ -51,7 +51,12 @@ def samples(n):
     for name,(start,length) in EDITOR.items():
         if start<=n<start+length:
             t=n-start
-            if name=="review" or t<27 or t>=length-97:return 5
+            submit=dict(lead=302,review=192,fix=164,go=106,build=119)[name]
+            # The review's exterior heading stops moving on frame 36.
+            # A single sample preserves the direct RGBA readback, whereas
+            # accumulating five copies into FP16 can cost a quantization
+            # level even when every sample is exactly the same.
+            if t<(37 if name=="review" else 27) or t>=submit-64:return 5
             return 1
     if n<225:return 11 if n<101 or n>158 else 5
     if n<1350:return 7
