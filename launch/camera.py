@@ -345,6 +345,9 @@ class Camera:
             if shot=="duet":
                 j=min([0,57,144,228,310,389,449],key=lambda i:abs(n-i))
                 return picture(OPTICS.parent/"color"/shot/f"{j:04}.png")
+            if shot=="closing":
+                j=min([0,72,123,163,197,220,247,285,324,404],key=lambda i:abs(n-i))
+                return picture(OPTICS.parent/"bright"/shot/f"{j:04}.png")
             if shot=="eight":
                 j=min([0,33,62,96,111,143,165,192,220,261,285,313,337],key=lambda i:abs(n-i))
                 return picture(OPTICS/shot/f"{j:04}.png")

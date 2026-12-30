@@ -20,7 +20,7 @@ import optics
 from optics import kit
 
 CACHE = ROOT / ".cache" / "launch" / "optical"
-LENGTH = {"code": 225, "glass": 225, "eight": 338, "duet": 450}
+LENGTH = {"code": 225, "glass": 225, "eight": 338, "duet": 450, "closing": 405}
 
 
 def ease(t):
@@ -99,6 +99,10 @@ def take(name, width, samples):
     s.cycles.use_animated_seed = False
     s.cycles.adaptive_min_samples = min(20, max(6, samples//6))
     s.cycles.adaptive_threshold = .013
+    if name=="closing":
+        sys.path.insert(0,str(ROOT/"launch"))
+        import lockup
+        return lockup.shoot(s,optics)
     if name in {"eight","duet"}:
         sys.path.insert(0, str(ROOT / "launch"))
         import loop, duet

@@ -107,13 +107,18 @@ def source_ink():
     img.save(OUT/"contact.png")
 
 
-def caustic(count, code):
+def caustic(count, code, closing=False):
     # Reuse the earlier film's photon integration and the measured outline.
     # The old checkout stays read-only. Use new lights, position and scale.
     sys.path.insert(0, str(OTHER/"film"))
     from caustic import Tracer
     center = (2.73,-.01,.92) if not code else (2.73,-.01,.945)
     angles = [8., -6., 28.] if not code else [-21.,-4.,29.]
+    if closing:
+        # Front elevation of the actual model. The off-axis studioprop
+        # cast a shadow in the wrong place for the end of the wall pull.
+        center=(0.,0.,.56)
+        angles=[0.,0.,30.]
     size = .168
     matrix = np.eye(4)
     matrix[:3,:3] = Rotation.from_euler("xyz", angles, degrees=True).as_matrix()*size
@@ -129,6 +134,9 @@ def caustic(count, code):
     info = dict(matrix=matrix.tolist(), sun=sun.tolist(), energy=energy, aperture=aperture,
                 ior=1.468, abbe=18, receiving_half=4.6, receiver=[3,-.62,0])
     key = "code" if code else "pose"
+    if closing:
+        key="closing"
+        info["receiver"]=[.34,-.36,0]
     (OUT/(key+".json")).write_text(json.dumps(info,indent=2), encoding="utf-8")
     h = info["receiving_half"]
     tracer = Tracer(size=2048, ior=info["ior"], abbe=info["abbe"])
@@ -155,10 +163,11 @@ if __name__=="__main__":
     p.add_argument("--photons", type=int, default=48000000)
     p.add_argument("--pose-only", action="store_true")
     p.add_argument("--code", action="store_true")
+    p.add_argument("--closing", action="store_true")
     args=p.parse_args()
     OUT.mkdir(exist_ok=True, parents=True)
     if not args.pose_only:
         light_tent()
     if args.code:
         source_ink()
-    caustic(args.photons, args.code)
+    caustic(args.photons, args.code, args.closing)
