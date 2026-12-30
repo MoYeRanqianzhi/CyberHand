@@ -1,4 +1,8 @@
-# CyberHand ｜ 周五，准时开场
+# CyberHand ｜ 第三支宣传片重剪中
+
+请先看[重剪方案](.agents/plan/hands.md)和[用户反馈 U20、U21](docs/creative-direction.md)。下文为被退回的旧剪辑记录。旧版播放器归档于本机 `release/Studies/Showtime-v1/`。
+
+## 已撤回的《周五，准时开场》
 
 发布会从周五晚上七点改到八点。邀请函、演示稿和开场片都改好了，还有哪一处写着七点？
 

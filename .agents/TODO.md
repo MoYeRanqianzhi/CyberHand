@@ -2,4 +2,5 @@
 - [x] [首轮试片编码、解码与回看，已按用户反馈撤回](plan/launch-film.md#试片)
 - [x] [核对真实界面，复盘两版旧片与试片，完成双语光学静帧研究](plan/launch-film.md#静帧校对)
 - [x] [在新方向上试拍连续交接、剪辑台、原生输入与镜头声音](plan/launch-film.md#长版)
-- [ ] [制作并独立校验中文、英文两版](plan/launch-film.md#长版)
+- [x] [165 秒长版已被用户退回，不要交付](plan/launch-film.md#长版)
+- [ ] [按 U20、U21 重做多项任务的中英文宣传片及独立校验](plan/hands.md)
