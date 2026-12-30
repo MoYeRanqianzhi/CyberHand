@@ -1,6 +1,6 @@
 # 谁在筹备 CyberHand 的发布会？
 
-2026-12-30 · 第二轮导演提案。用于讨论故事和画面，不代表镜头已完成。中英分片。首轮 71.25 秒试片留作问题定位。原始反馈在[创意记录 U1–U17](creative-direction.md)。
+2026-12-30 · 第二轮导演提案。用于讨论故事和画面，不代表镜头已完成。中英分片。首轮 71.25 秒试片留作问题定位。原始反馈在[创意记录 U1–U17](creative-direction.md)。可同时打开[画面对照页](../review.html)或[校对记录](lighting-study.md)。
 
 **第一遍看的人应该能复述三件事。** 我交代了一场发布会。它把资料变成演示稿、网页和开场片，连手机上漏改的时间也查到了。等到开场，我才知道开发这个产品的人也在用它。
 
@@ -35,7 +35,7 @@
 
 | 动作 | 中文 | English |
 | --- | --- | --- |
-| 原生单行指令候选 | 发布会改到晚上八点，更新资料，剪好开场片。 | The launch moved to 8 PM. Update the deck and film. |
+| 原生单行指令候选 | 发布会改到晚上八点，更新资料，剪好开场片。 | We go live at 8 PM. Update the slides and video. |
 | 项目清单 | 演示稿 · 邀请函 · 报名页 · 开场片 | Slides · Invites · Sign-up page · Opening film |
 | 例外 | 只有手机报名页还写着七点。 | The mobile sign-up page still says 7 PM. |
 | 人的决定 | 只改手机底栏，再查一次。 | Fix the mobile footer and check again. |
