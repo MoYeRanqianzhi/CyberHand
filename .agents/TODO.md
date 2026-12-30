@@ -1,3 +1,4 @@
 - [x] [验证 run 的批量检查与指针测试](plan/launch-film.md#可核验的素材)
-- [ ] [检查万屏转场、文字与原创声音，导出可播放概念片](plan/launch-film.md#试片)
-- [ ] [按反馈更新长版方案和正式镜头](plan/launch-film.md#长版)
+- [x] [首轮试片编码、解码与回看，已按用户反馈撤回](plan/launch-film.md#试片)
+- [ ] [核对真实界面，复盘两版旧片与试片，重新设计关键镜头](plan/launch-film.md#长版)
+- [ ] [制作并独立校验中文、英文两版](plan/launch-film.md#长版)
