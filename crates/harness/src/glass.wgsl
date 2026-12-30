@@ -22,7 +22,7 @@ struct Frame {
     toolbar: vec4f, // inset, history navigation end, optional player center, action half-width
     lights: vec4f, // first center in card points, pitch and visible count
     lightState: vec4f, // hovered, keyboard-focused, pressed (one-based), zoomed
-    uniformText: f32, frosted: f32, darkTheme: f32, reserved: f32,
+    uniformText: f32, frosted: f32, darkTheme: f32, activation: f32,
     bars: array<vec4f, 8>,
     items: array<Item, 76>,
 }
@@ -230,6 +230,36 @@ fn polishedRim(surface: vec4f, p: vec2f, n: vec2f, d: f32, light: vec3f) -> vec4
     let arc = (.18 + .66 * flash) * bell((d + .64) / .65);
     let pool = (.08 + .17 * flash) * bell((d + 1.28) / 1.7);
     return coat(layer, glint, min(1., arc + pool));
+}
+
+// The launch glints travel in lens coordinates behind the controls and
+// text. Three staggered rays diverge at the pointer and reunite at Send.
+// The moving core is narrow enough to keep the center transparent, even
+// on the short voice capsule. Nothing outside the lens changes opacity.
+fn ultrahandLight(base: vec4f, p: vec2f, d: f32, span: f32, t: f32) -> vec4f {
+    let phase = smoothstep(0., 1., t);
+    let fade = smoothstep(0., .13, t) * (1. - smoothstep(.72, 1., t));
+    let along = clamp(.5 + p.x / (2. * span), 0., 1.);
+    let split = sin(3.141593 * along);
+    let rim = bell((d + 2.) / 3.8);
+    var result = base;
+    for (var i = 0; i < 3; i++) {
+        let k = f32(i) - 1.;
+        let head = mix(-.06, 1.19, phase) + k * .075 * split;
+        let delta = along - head;
+        let wave = k * 6. * sin(6.283185 * along + phase * 3.2);
+        let height = (k * 19. + wave) * split;
+        let dy = p.y - height;
+        let color = mix(mix(vec3f(.06, .82, .97), vec3f(.32, .34, 1.), 1. - abs(k)),
+                        vec3f(.92, .33, .93), max(k, 0.));
+        let wake = bell(delta / select(.19, .022, delta > 0.));
+        let tip = bell(delta * span / 3.5);
+        let ribbon = .19 * bell(dy / 6.) + .45 * bell(dy / 1.05);
+        result = coat(result, color, fade * wake * (ribbon + rim * .42));
+        let star = tip * bell(dy / 2.) + .55 * bell(delta * span / 1.05) * bell(dy / 5.);
+        result = coat(result, vec3f(.92, 1., 1.), fade * min(1., star));
+    }
+    return result;
 }
 
 // Fold the pointer around its shaft. The short return below the wing
@@ -1284,6 +1314,9 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     let uv = frag.xy / u.pixels;
     let lens = refractDesktop(p, uv, normal, d, radius);
     var body = polishedRim(lens, p, normal, d, u.light);
+    if u.activation >= 1. {
+        body = ultrahandLight(body, p, d, size.x * .5 - u.inset, fract(u.activation));
+    }
     // Liquid light flows in from both ends during a drag. On release
     // the wave travels left to right from the newly attached file.
     if u.fileHover > .001 || u.ripple > 0. {

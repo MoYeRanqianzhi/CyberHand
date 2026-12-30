@@ -18,6 +18,7 @@ use std::sync::{
 use wgpu::*;
 use winit::{dpi::PhysicalSize, monitor::MonitorHandle, window::Window};
 
+pub(crate) mod activation;
 #[cfg(windows)]
 mod composition;
 #[cfg(windows)]
@@ -762,6 +763,7 @@ pub struct Frame {
     pub hovered: Option<u64>,
     pub file_hover: f32,
     pub ripple: f32,
+    pub activation: f32,
     pub composition: [f32; 2],
     pub action: Action,
     pub blend: DesktopBlend,
@@ -1617,7 +1619,7 @@ impl Renderer {
             f32::from(f.appearance.uniform_text),
             f32::from(f.appearance.frosted_glass),
             f32::from(f.appearance.dark),
-            0.,
+            f.activation,
         ]);
         data[PARAMS..].copy_from_slice(&f.bars);
         self.gpu
