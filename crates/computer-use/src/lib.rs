@@ -56,6 +56,12 @@ fn describe_region(info: &mut Value, id: &str, region: desktop::Region) {
 }
 
 impl Response {
+    /// A change in pointer position can accompany success or a recoverable
+    /// input error. Check it before relying on a previous screen or focus.
+    pub fn pointer_notice(&self) -> Option<desktop::PointerNotice> {
+        serde_json::from_value(self.info.get("pointer_notice")?.clone()).ok()
+    }
+
     /// A user stop ends the current sequence of actions, even if cleanup
     /// also reported an error. A normal model handoff has no such effect.
     /// Discard queued actions and wait for new user instructions.
@@ -525,6 +531,7 @@ impl Computer {
             && (status.is_ok() || continuing)
             && let Some(link) = connection.filter(|link| link.active())
         {
+            task.finish_pointer(info);
             link.cursor.present(task, status)?;
         } else {
             task.finish(status, info).await?;
@@ -666,6 +673,9 @@ impl Computer {
             // A resident connection is reusable across clients with
             // different policies. Resolve the override for every request.
             device.set_smooth_pointer(options.smooth_pointer.unwrap_or(style.smooth));
+            // An idle backend may last longer than a desktop journal, and
+            // the next request need not belong to the preceding client.
+            device.restore_pointer(session.pointer_anchor());
             #[cfg(windows)]
             {
                 device.isolate_capture = self.isolate_capture;
@@ -761,6 +771,25 @@ pub struct Task<'a> {
 }
 
 impl Task<'_> {
+    fn finish_pointer(&self, info: &mut Value) {
+        if let Backend::Coordinate(device) = &self.operator.backend {
+            if let Some(notice) = device.final_pointer_notice() {
+                info["pointer_notice"] = notice.receipt();
+            }
+            // Input is already delivered. A cache write failure must never
+            // make the caller retry a completed click.
+            if device.pointer_changed()
+                && self
+                    .session
+                    .remember_pointer(device.pointer_anchor())
+                    .is_err()
+            {
+                info["cleanup_errors"]["pointer_cache"] =
+                    json!("Could not save the pointer observation.");
+            }
+        }
+    }
+
     /// Execute an ordered batch under one input lease and one continuous stop
     /// listener. Validate the whole batch before the first side effect. A
     /// caller must inspect the stop receipt and any partial delivery count.
@@ -897,6 +926,8 @@ impl Task<'_> {
         info["message"] = json!(message);
         if let Backend::Coordinate(device) = &self.operator.backend {
             device.report_releases(info);
+            // A new user instruction after a stop has no old target.
+            let _ = self.session.remember_pointer(None);
         }
         let cursor = self.operator.ui.get_mut();
         // An ordinary semantic badge can linger after a successful action.
@@ -927,6 +958,7 @@ impl Task<'_> {
             drop(self.interrupt(info));
             return Ok(());
         }
+        self.finish_pointer(info);
         if let Some(pointer) = self.continuation
             && self.operator.ui.get_mut().visible()
         {

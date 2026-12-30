@@ -345,6 +345,14 @@ fn failure(error: &anyhow::Error, info: &Value, delegated: bool) -> Output {
     if let Some(index) = info["failed_index"].as_u64() {
         failure["failed_index"] = json!(index);
     }
+    // Regenerate the message from the bounded native fields. In particular,
+    // a transport or window cannot supply extra text through this path.
+    if let Some(notice) = info.get("pointer_notice")
+        && let Ok(notice) =
+            serde_json::from_value::<cyberhand_computer_use::desktop::PointerNotice>(notice.clone())
+    {
+        failure["pointer_notice"] = notice.receipt();
+    }
     if let (Some(w), Some(h)) = (info["width"].as_u64(), info["height"].as_u64()) {
         failure["display_size"] = json!([w, h]);
     }
@@ -784,6 +792,17 @@ mod tests {
         assert_eq!(output["error_code"], "model_request_failed");
         assert_eq!(output["executed"], 1);
         assert!(output["error"].as_str().unwrap().contains("context window"));
+        assert!(!output.to_string().contains("private"));
+
+        let pointer = anyhow::Error::new(InputError::PointerUnreachable).context("private window");
+        let info = json!({"executed":2, "failed_index":2, "pointer_notice":{
+            "kind":"target_missed", "target":[2942,1408], "actual":[2606,193],
+            "message":"private input", "window":"private name"
+        }});
+        let output = failure(&pointer, &info, false).data;
+        assert_eq!(output["error_code"], "pointer_unreachable");
+        assert_eq!(output["pointer_notice"]["actual"], json!([2606, 193]));
+        assert_eq!(output["pointer_notice"]["target"], json!([2942, 1408]));
         assert!(!output.to_string().contains("private"));
         let info = json!({"error_code":"screenshot_failed","executed":2,"failed_index":2});
         let output = failure(&opaque, &info, false).data;

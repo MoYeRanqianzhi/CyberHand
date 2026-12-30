@@ -47,6 +47,12 @@ pub(crate) struct Captured {
 }
 
 impl Operator {
+    /// Drain the coalesced feedback for an action batch. An accessibility
+    /// backend neither samples nor depends on the system pointer.
+    pub fn take_pointer_notice(&self) -> Option<crate::desktop::PointerNotice> {
+        self.desktop().ok()?.take_pointer_notice()
+    }
+
     /// A worker may keep this token while a guarded operation is pending.
     /// Checking it does not poll the OS or install a listener.
     pub fn stop_token(&self) -> StopToken {
@@ -164,12 +170,16 @@ impl Operator {
                     jpeg: self.capture().await?,
                     crop: None,
                 };
+                // Only a delivered observation advances the model's view.
+                // capture() is also used by a continuous frame producer.
+                self.desktop()?.observe_pointer();
                 Ok(("screenshot".into(), Value::Null, Some(image)))
             }
             Op::ScreenshotRegion(area) => {
                 let d = self.desktop()?;
                 let (display, region) = d.resolve_region(area)?;
                 let jpeg = self.capture_on(d, &display, region).await?;
+                d.observe_pointer();
                 let image = Captured {
                     jpeg,
                     crop: Some((display.id, region)),

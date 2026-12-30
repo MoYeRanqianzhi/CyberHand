@@ -320,6 +320,11 @@ impl Desktop<'_> {
         if image.is_err() {
             out["failed_index"] = info["failed_index"].take();
             out["error_code"] = info["error_code"].take();
+            // A failed desktop call unwinds the script before it can read
+            // its own receipt. Keep the observed landing with that error.
+            if let Some(notice) = info.get_mut("pointer_notice") {
+                out["pointer_notice"] = notice.take();
+            }
         }
         self.token.check()?;
         if let Some(data) = image? {

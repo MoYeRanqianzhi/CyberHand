@@ -461,18 +461,34 @@ def exercise():
                 if "--output" in sys.argv:
                     with Path(sys.argv[sys.argv.index("--output") + 1]).open("xb") as f:
                         board.save(f, format="PNG")
-            # Human motion alone must not cancel even a held drag.
+            # Deflect a real drag after the button goes down. The gesture
+            # must yield at the new pixel without stopping the session or
+            # pulling the user's pointer back to the planned destination.
             releases = events.count("<ButtonRelease-1>")
+            takeover = (pad.winfo_rootx() + 310, pad.winfo_rooty() + 65)
 
             def interrupt(event):
                 pad.event_generate("<Motion>", warp=True, x=310, y=65)
 
             key = pad.bind("<ButtonPress-1>", interrupt, add=True)
             active()
-            moved = use_computer("--continue", "drag", x, y, x+140, y+35)
-            pad.unbind("<ButtonPress-1>", key)
-            assert moved["status"] == "ok", moved
+            try:
+                moved = use_computer("--continue", "drag", x, y, x+140, y+35, fail=True)
+            finally:
+                pad.unbind("<ButtonPress-1>", key)
+            assert moved["error_code"] == "pointer_busy" and moved["session"] == task, moved
+            assert moved["pointer_notice"]["kind"] == "moving", moved
+            assert moved["pointer_notice"]["actual"] == list(takeover), moved
             assert events.count("<ButtonRelease-1>") == releases + 1, events
+            assert_pointer(takeover)
+            # A new observation and an explicit retry in the same session
+            # should complete normally. Only the stop shortcut below may
+            # write an interruption or prevent the next gesture.
+            active()
+            assert use_computer("--continue", "screenshot")["session"] == task
+            resumed = use_computer("--continue", "drag", x, y, x+140, y+35)
+            assert resumed["status"] == "ok" and resumed["session"] == task, resumed
+            assert events.count("<ButtonRelease-1>") == releases + 2, events
             assert_pointer((x+140, y+35))
 
             # A different storage directory cannot bypass the physical lock.

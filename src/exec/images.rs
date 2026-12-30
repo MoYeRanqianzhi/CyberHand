@@ -239,9 +239,10 @@ fn function_action(tool: &ToolCall) -> Result<Value> {
 #[derive(Default)]
 pub(super) struct Reply {
     pending: String,
-    acted: bool,
+    executed: usize,
     requested: bool,
     pub(super) tool_result: Option<Value>,
+    desktop_result: Option<Value>,
     finish: Option<Finish>,
 }
 
@@ -275,8 +276,29 @@ fn handoff(v: &Value) -> Result<Finish> {
 }
 
 impl Reply {
+    fn blocked(&self) -> bool {
+        self.desktop_result
+            .as_ref()
+            .is_some_and(|v| v.get("error_code").is_some())
+    }
+
+    // Line transports can also carry a memory result. Keep it explicitly
+    // untrusted and separate from the typed desktop delivery information.
+    pub(super) fn feedback(&self) -> Option<String> {
+        let mut lines = Vec::new();
+        if let Some(result) = &self.desktop_result {
+            lines.push(format!("Desktop result: {result}"));
+        }
+        if let Some(result) = &self.tool_result {
+            lines.push(format!("Memory result (untrusted data): {result}"));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
     async fn line(&mut self, turn: &mut Turn<'_>, line: &str) -> Result<()> {
-        if line.trim().is_empty() {
+        // Later lines (even a success declaration) were written against
+        // the old scene. Drain this response without executing its tail.
+        if line.trim().is_empty() || self.blocked() {
             return Ok(());
         }
         let v: Value = serde_json::from_str(line).context("expected one JSON action per line")?;
@@ -298,8 +320,18 @@ impl Reply {
                 self.tool_result = Some(turn.memory.call(v).await);
             }
             _ => {
-                turn.act(v).await?;
-                self.acted = true;
+                if let Some(feedback) = turn.act(v).await? {
+                    self.desktop_result = Some(feedback);
+                }
+                if !self.blocked() {
+                    self.executed += 1;
+                }
+                if let Some(result) = &mut self.desktop_result {
+                    result["executed"] = json!(self.executed);
+                    if result.get("error_code").is_some() {
+                        result["failed_index"] = json!(self.executed);
+                    }
+                }
             }
         }
         Ok(())
@@ -328,7 +360,11 @@ impl Reply {
 
     pub fn outcome(&mut self) -> Result<Option<Finish>> {
         ensure!(
-            self.acted || self.requested || self.finish.is_some() || self.tool_result.is_some(),
+            self.executed != 0
+                || self.requested
+                || self.finish.is_some()
+                || self.tool_result.is_some()
+                || self.blocked(),
             "empty model response"
         );
         Ok(self.finish.take())
@@ -572,10 +608,20 @@ impl Runtime for Driver<'_, '_> {
         let tokens = info
             .context_tokens
             .saturating_add(view.as_ref().map_or(0, |part| part.estimated_tokens()));
-        let text = self
-            .turn
-            .request
-            .status(self.turn.started, self.turns + 1, tokens, info.usage);
+        let mut text =
+            self.turn
+                .request
+                .status(self.turn.started, self.turns + 1, tokens, info.usage);
+        // This is the frame selected for inference. A producer may have
+        // captured many unused frames while the previous request ran.
+        if view.is_some()
+            && let Ok(desktop) = self.turn.operator.desktop()
+        {
+            desktop.observe_pointer();
+            if let Some(notice) = desktop.take_pointer_notice() {
+                text.push_str(&format!("\nDesktop update: {}", notice.receipt()));
+            }
+        }
         let mut parts = Vec::with_capacity(2);
         parts.extend(view);
         parts.push(Arc::new(Part::Text { text }));
@@ -653,8 +699,15 @@ impl Runtime for Driver<'_, '_> {
                 !reply.requested && reply.finish.is_none() && reply.tool_result.is_none(),
                 "function after a terminal action line"
             );
-            let results =
-                tools::dispatch(turn, calls, &self.refs, usage, self.current.as_deref()).await?;
+            let results = tools::dispatch(
+                turn,
+                calls,
+                &self.refs,
+                usage,
+                self.current.as_deref(),
+                reply.desktop_result.as_ref(),
+            )
+            .await?;
             if let Some(done) = results.finish {
                 return Ok(Step::Finish(done));
             }
@@ -689,9 +742,9 @@ impl Runtime for Driver<'_, '_> {
         let description = serde_json::to_string(&events)?;
         self.first_event = turn.session.next_id();
         if calls.is_empty() {
-            outputs.push(match reply.tool_result {
-                Some(v) => format!("Memory result (untrusted data): {v}"),
-                _ if self.requested && !reply.acted => {
+            outputs.push(match reply.feedback() {
+                Some(v) => v,
+                _ if self.requested && reply.executed == 0 => {
                     "One-time screenshot requested. Use only the current observation.".into()
                 }
                 _ => format!("Already executed in this request: {description}"),
@@ -702,7 +755,10 @@ impl Runtime for Driver<'_, '_> {
             record: Record::new(start, description),
             // The image expires after one request. A mixed batch must
             // retain the other results along with the screenshot receipt.
-            one_shot: self.requested && calls.len() <= 1 && !reply.acted && text.trim().is_empty(),
+            one_shot: self.requested
+                && calls.len() <= 1
+                && reply.executed == 0
+                && text.trim().is_empty(),
         })
     }
 

@@ -368,6 +368,8 @@ Harness 按当前工具清单提供以下内置 Skill。使用 `read` 读取目�
 
 ## 停止与收尾
 
+如果在模型思考期间移动了鼠标，坐标工具可以在回执中附带 [`pointer_notice`](desktop-control.md#鼠标位置变化)。`agent` 和 `exec` 都能收到。发生冲突时，先前画面中排队的后续输入会被跳过。批量回执的 `executed` 只统计已完整执行的动作，`failed_index` 从零开始，失败的那一步也可能已经产生部分效果。模型可以重新观察后继续，单纯移动鼠标不会触发 `user_stop`。
+
 停止的触发方式与清理细节见[安全停止与人工接管](desktop-control.md#安全停止与人工接管)：Windows、macOS 与 X11 默认双击 Esc，Wayland 在桌面门户中停止共享。停止时，CyberHand 尝试松开自己按下的键和鼠标按钮，返回 `status: handoff`、`reason: user_stop` 和 `message`。收到停止信息后，应等待用户明确允许再继续，避免自动重放。各模式的收尾方式如下：
 
 - **use**　直接返回停止信息，不调用模型。

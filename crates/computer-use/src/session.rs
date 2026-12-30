@@ -242,7 +242,7 @@ impl Projection {
 /// Keeps a task's exclusive writer lock alive during a native commit.
 /// The file itself stays private so a worker cannot unlock the session.
 pub struct SessionWriter {
-    _lock: File,
+    lock: File,
 }
 
 #[cfg(unix)]
@@ -252,7 +252,7 @@ impl Drop for SessionWriter {
         // can keep a duplicate alive until exec even with CLOEXEC set.
         // Release it when the last real writer finishes so an immediate
         // reopen does not depend on the unrelated child's scheduling.
-        let _ = self._lock.unlock();
+        let _ = self.lock.unlock();
     }
 }
 
@@ -870,7 +870,7 @@ impl Session {
     ) -> Result<Self> {
         ensure!(valid(&id), "invalid CyberHand session ID");
         let writer = SessionWriter {
-            _lock: lock(&root.join(format!("{id}.lock")), "task is busy")?,
+            lock: lock(&root.join(format!("{id}.lock")), "task is busy")?,
         };
         let path = root.join(format!("{id}.jsonl"));
         let mut projection = Projection::default();
@@ -950,6 +950,28 @@ impl Session {
     /// Once the task is gone it cannot reacquire a newer writer's lock.
     pub fn writer_lease(&self) -> std::sync::Weak<SessionWriter> {
         Arc::downgrade(&self.writer)
+    }
+
+    // The exclusive writer already owns a private, per-session handle.
+    // Use it as a replaceable cache for one observation between CLI
+    // processes, never as a movement history. This keeps a direct call
+    // independent of the size of the JSONL (including media attachments).
+    // Missing or torn cache data is equivalent to a first observation.
+    pub(crate) fn pointer_anchor(&self) -> Option<crate::desktop::Anchor> {
+        let mut file = &self.writer.lock;
+        file.rewind().ok()?;
+        let mut bytes = [0; 128];
+        let size = file.read(&mut bytes).ok()?;
+        serde_json::from_slice(&bytes[..size]).ok()
+    }
+
+    pub(crate) fn remember_pointer(&self, anchor: Option<crate::desktop::Anchor>) -> Result<()> {
+        let mut file = &self.writer.lock;
+        file.rewind()?;
+        let bytes = serde_json::to_vec(&anchor)?;
+        file.write_all(&bytes)?;
+        file.set_len(bytes.len() as u64)?;
+        Ok(())
     }
 
     pub fn record(&mut self, role: &str, text: &str) -> Result<()> {
@@ -1395,7 +1417,7 @@ mod tests {
         let id = session.id.clone();
         // A child between fork and exec has the same open file description
         // as the parent. Duplicating it here makes that interval deterministic.
-        let inherited = session.writer._lock.try_clone()?;
+        let inherited = session.writer.lock.try_clone()?;
         let commit = session.writer_lease().upgrade().unwrap();
         drop(session);
         assert!(open(Some(id.clone())).is_err());

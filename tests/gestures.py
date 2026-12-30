@@ -8,6 +8,7 @@ import _tkinter
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import ctypes as c
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import math
@@ -171,6 +172,205 @@ def exercise(binary, env):
         response = result.result()
         assert response["status"] == "ok", response
         return response
+
+    def pointer_feedback(send, reject):
+        # Tk and CyberHand own separate X connections. Move the actual
+        # hotspot between two operations, independently of its overlay.
+        first = run(send, "--no-cursor", "move", 130, 770)
+        session = ("--session", first["session"], "--no-cursor")
+        assert "pointer_notice" not in first, first
+        canvas.event_generate("<Motion>", warp=True, x=226, y=777)
+        window.update()
+        assert window.winfo_pointerxy() == (226, 777)
+        # Neither a read-only query nor a different task may consume the
+        # original session's notice or inherit a cached device's history.
+        assert run(send, "pointer")["data"]["at"] == [226, 777]
+        assert "pointer_notice" not in run(send, "--no-cursor", "wait", 0)
+        moved = run(send, *session, "move", 234, 773)
+        update = moved["pointer_notice"]
+        assert update["kind"] == "moved" and update["space"] == "desktop", moved
+        assert update["previous"] == [130, 770] and update["actual"] == [226, 777], moved
+        assert window.winfo_pointerxy() == (234, 773)
+        assert "pointer_notice" not in run(send, *session, "--smooth", "move", 362, 752)
+        # A wait can report drift once, but cannot approve a new scroll
+        # destination on behalf of the caller. No wheel ticks may escape.
+        canvas.event_generate("<Motion>", warp=True, x=267, y=748)
+        window.update()
+        events.clear()
+        assert run(send, *session, "wait", 0)["pointer_notice"]["kind"] == "moved"
+        assert "pointer_notice" not in run(send, *session, "wait", 0)
+        failed = reject(*session, "scroll", "0", "2")
+        window.update()
+        assert failed["error_code"] == "pointer_moved", failed
+        assert failed["pointer_notice"]["actual"] == [267, 748] and not events, failed
+        assert "pointer_notice" not in run(send, *session, "move", 358, 748)
+
+    def pointer_conflict(send):
+        # A second window makes the model's previous target stale. Ensure
+        # the action was rejected before it could move or click anywhere.
+        other = tk.Toplevel(window)
+        other.overrideredirect(True)
+        other.geometry("84x66+1250+752")
+        window.update()
+        canvas.focus_force()
+        window.update()
+        first = run(send, "--no-cursor", "screenshot", "--base64")
+        session = ("--session", first["session"], "--no-cursor")
+        other.focus_force()
+        other.event_generate("<Motion>", warp=True, x=12, y=14)
+        window.update()
+        events.clear()
+        before = window.winfo_pointerxy()
+        assert run(send, *session, "wait", 0)["pointer_notice"]["kind"] == "moved"
+        failed = send(*session, "click", "510", "780")
+        window.update()
+        assert failed["error_code"] == "focus_changed", failed
+        assert failed["pointer_notice"]["actual"] == list(before), failed
+        assert window.winfo_pointerxy() == before and not events, events
+
+        # Confine the pointer to a real X window. XTEST accepts the motion
+        # request, yet the server cannot reach the requested pixel. Compare
+        # the failure to the application's independent physical readback.
+        x = c.CDLL("libX11.so.6")
+        grab = bind(x, "XGrabPointer", number, ptr, xid, number, c.c_uint,
+                    number, number, xid, xid, xid)
+        release = bind(x, "XUngrabPointer", number, ptr, xid)
+        assert grab(keyboard.display, keyboard.root, 0, 0, 1, 1, other.winfo_id(), 0, 0) == 0
+        try:
+            for op in ("move", "click"):
+                failed = send(*session, op, "510", "780")
+                assert failed["error_code"] == "pointer_unreachable", failed
+                notice = failed["pointer_notice"]
+                assert notice["kind"] == "target_missed" and notice["target"] == [510, 780], failed
+                assert notice["actual"] == list(window.winfo_pointerxy()) != notice["target"]
+                assert not keyboard.buttons() and not events
+            # run exits on the first failed tool. A script cannot forward
+            # that tool's return value, so the outer receipt must carry it.
+            result = subprocess.run([binary, "run", "--no-cursor",
+                'return await tools.computer_use({actions:[{type:"move",at:[510,780]}]})'],
+                env=env, capture_output=True, timeout=10)
+            failed = json.loads(result.stdout)
+            assert result.returncode and failed["error_code"] == "pointer_unreachable", failed
+            assert failed["pointer_notice"]["actual"] == list(window.winfo_pointerxy()), failed
+            assert failed["failed_index"] == 0 and failed["executed"] == 0
+        finally:
+            release(keyboard.display, 0)
+            keyboard.sync(keyboard.display, 0)
+            other.destroy()
+            canvas.focus_force()
+            window.update()
+        # A conflict is recoverable. No earlier action or stop is replayed.
+        run(send, *session, "screenshot", "--base64")
+        assert "pointer_notice" not in run(send, *session, "move", 510, 780)
+        assert window.winfo_pointerxy() == (510, 780)
+
+        # Deflect an actual held stroke. The release guard should let go
+        # at the new position without dragging back to its scheduled path.
+        events.clear()
+        pending = worker.submit(send, *session, "stroke", "--duration-ms", "1200",
+                                "510", "780", "510", "780", "870", "780")
+        pump(lambda: events and events[0][0] == "down")
+        canvas.event_generate("<Motion>", warp=True, x=530, y=812)
+        pump(pending.done)
+        failed = pending.result()
+        assert failed["error_code"] == "pointer_busy", failed
+        assert failed["pointer_notice"]["actual"] == [530, 812], failed
+        assert not keyboard.buttons() and window.winfo_pointerxy() == (530, 812)
+        assert sum(e[0] == "up" for e in events) == 1
+        assert run(send, *session, "wait", 0)["status"] == "ok"
+        print("pointer changes, focus switch, constrained motion and held release verified", flush=True)
+
+    def model_feedback(mode):
+        # A loopback model changes the real desktop *after* receiving an
+        # image. Check the next wire request, not just the CLI's final JSON.
+        # Serving on the Tk thread lets us switch windows deterministically.
+        events.clear()
+        requests = []
+        other = tk.Toplevel(window)
+        other.overrideredirect(True)
+        other.geometry("84x66+1250+752")
+        canvas.focus_force()
+        window.update()
+        direct = mode == "agent"
+        lines = mode == "lines"
+
+        class Model(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                step = len(requests) - int(direct)
+                tool = "computer_use" if direct else "computer"
+                if step == 0:
+                    args = {"observe": "screenshot"}
+                elif step == 1:
+                    canvas.event_generate("<Motion>", warp=True, x=249, y=742)
+                    window.update()
+                    args = {"actions": [{"type": "move", "at": [316, 773]}]}
+                elif step == 2:
+                    other.focus_force()
+                    other.event_generate("<Motion>", warp=True, x=10, y=12)
+                    window.update()
+                    args = {"actions": [{"type": "click", "at": [503, 777]},
+                                        {"type": "click", "at": [587, 782]}]}
+                    if lines:
+                        # The wait succeeds, but cannot authorize either
+                        # click or the stale completion line that follows.
+                        args["actions"].insert(0, {"type": "wait", "ms": 1})
+                        args["actions"].append({"type": "handoff", "completed": True, "text": "stale"})
+                else:
+                    tool = "handoff"
+                    args = {"completed": True, "text": "received"}
+                if lines:
+                    actions = args.get("actions", [{"type": tool, **args}])
+                    message = {"content": "\n".join(map(json.dumps, actions))}
+                    reason = "stop"
+                else:
+                    message = {"tool_calls": [{"id": f"step_{step}", "type": "function",
+                               "function": {"name": tool, "arguments": json.dumps(args)}}]}
+                    reason = "tool_calls"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"choices": [{"message": message, "finish_reason": reason}]}).encode())
+
+        with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Model) as peer:
+            peer.timeout = .02
+            url = f"http://127.0.0.1:{peer.server_port}/v1"
+            if lines:
+                config = {"default": "test", "models": {"test": {
+                    "model": "test", "image_url": url + "/chat/completions"}}}
+            else:
+                provider = {"base_url": url, "models": [{"id": "test", "input": ["text", "image"]}]}
+                Path(home, "models.json").write_text(json.dumps({"providers": {"local": provider}}))
+                config = {"agent": {"model": "local/test"}, "exec": {"model": "local/test"}}
+            Path(home, "config.json").write_text(json.dumps(config))
+            command = ["agent"] if direct else ["exec", "--vision", "single"]
+            pending = worker.submit(subprocess.run, [binary, *command, "check the pointer"],
+                                    env=environment(home), capture_output=True, timeout=20)
+            while not pending.done():
+                peer.handle_request()
+                window.update()
+            result = pending.result()
+            assert not result.returncode, (result.stdout[:700], result.stderr[:350])
+        assert len(requests) == 3 + int(direct), len(requests)
+        # The earlier desktop call was delivered. Both clicks from the old
+        # view must be skipped, with no automatic retries or user_stop.
+        def feedback(request):
+            return "\n".join(m["content"] for m in request["messages"]
+                             if isinstance(m.get("content"), str) and m["role"] != "system")
+        moved = feedback(requests[-2])
+        failed = feedback(requests[-1])
+        assert "pointer_notice" in moved and "moved" in moved and "249" in moved, moved[-800:]
+        count = int(lines)
+        assert "focus_changed" in failed and f'"executed":{count}' in failed, failed[-800:]
+        assert f'"failed_index":{count}' in failed, failed[-800:]
+        assert not events and window.winfo_pointerxy() == (1260, 764), events
+        other.destroy()
+        canvas.focus_force()
+        window.update()
+        print(mode, "received pointer notice and skipped stale clicks", flush=True)
 
     def check_chords(send):
         # Let Tk's own listbox bindings change the selection. Ctrl-click
@@ -647,6 +847,9 @@ def exercise(binary, env):
             keyboard.close(keyboard.display)
             window.destroy()
             return
+        pointer_feedback(launch, lambda *args: invoke(binary, env, *args, fail=True))
+        for mode in ("agent", "exec", "lines"):
+            model_feedback(mode)
         draw(launch, star, 720, "once")
         run(launch, "press", "shift", "--duration-ms", 70)
         assert not keyboard.held()
@@ -672,6 +875,8 @@ def exercise(binary, env):
             if "--output" in sys.argv:
                 with Path(sys.argv[sys.argv.index("--output")+1]).open("xb") as f:
                     f.write(raw)
+            pointer_feedback(send, send)
+            pointer_conflict(send)
             draw(send, corners, 480, "connect", pause=True)
             events.clear()
             previous = window.winfo_pointerxy()
