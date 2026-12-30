@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>CyberHand · 一起动手</title>
+<link rel="icon" href="Artwork/pointer.png">
+<style>
+*{box-sizing:border-box}
+html{scrollbar-gutter:stable}
+body{margin:0;background:#eef4ff;color:#122440;font:15px/1.5 "Inter","Segoe UI Variable","Microsoft YaHei UI",system-ui,sans-serif;
+ background-image:radial-gradient(ellipse 68vw 65vh at 92% 0,#dadcff75,transparent),radial-gradient(ellipse 58vw 35vh at 15% 6%,#fafdff,transparent),
+ linear-gradient(122deg,#f6faff,#e1eeff 57%,#f6f3ff);background-attachment:fixed}
+main{max-width:min(1240px,max(965px,calc(174vh - 310px)));margin:0 auto;padding:0 32px 44px}
+button,a{background:none;font:inherit;color:inherit;border:0;cursor:pointer;text-decoration:none;transition:background .18s,color .18s,box-shadow .18s}
+button:focus-visible,a:focus-visible,video:focus-visible{outline:3px solid #266bda;outline-offset:3px}
+button:disabled{opacity:.5;cursor:auto}
+header,.tools,.actions,.brand,.pair,.meta{display:flex;align-items:center}
+header{padding:17px 0 16px;justify-content:space-between}
+.brand{gap:6px;font-size:23px;letter-spacing:-1.15px;font-weight:708;line-height:1}
+.brand img{width:43px;height:43px;object-fit:contain;margin-left:-5px}
+.brand small{margin-left:6px;font:560 12px/1.3 Consolas,monospace;letter-spacing:0;padding:4px 8px;color:#486382;background:#eaf2fc;border:1px solid #bacfea77;border-radius:6px}
+.pair{padding:4px;border:1px solid #ffffffd6;background:#d0e0f452;box-shadow:inset 0 1px 3px #33507d17;border-radius:24px}
+.pair button{padding:6px 17px;min-height:33px;min-width:69px;color:#415674;border-radius:21px;font-size:14px;font-weight:560}
+.pair button:hover{background:#ffffff91}
+.pair button[aria-pressed=true]{color:#153e86;background:#fff;box-shadow:0 1px 4px #2a569133}
+.screen{position:relative;width:100%;border-radius:22px;background:#e2ecfb;overflow:hidden;aspect-ratio:16/9;
+ box-shadow:0 0 0 1px #ffffffdf,0 24px 62px -31px #203f8663,0 5px 13px -7px #21416e32}
+video{display:block;width:100%;height:100%;border:0}
+/* Keep browser buffering indicators and the dark transport gradient off
+   the title print. The first play transfers to native video controls. */
+#firstPlay{display:block;position:absolute;inset:0;width:100%;height:100%;padding:0;text-align:left}
+#firstPlay[hidden]{display:none}
+#firstPlay img{display:block;width:100%;height:100%;object-fit:cover}
+#firstPlay span{position:absolute;top:69%;left:7.1%;display:inline-flex;align-items:center;gap:.66em;
+ padding:.67em 1.16em;background:linear-gradient(115deg,#1552aa,#3648a8);color:white;border-radius:40px;
+ box-shadow:0 1px 0 #ffffff98 inset,0 4px 14px #1e43782b;font-size:clamp(12px,1.35vw,18px);
+ line-height:1.24;font-weight:560;letter-spacing:.01em;transition:box-shadow .2s,background .2s}
+#firstPlay span::before{content:"";width:0;height:0;border-top:.43em solid transparent;
+ border-bottom:.43em solid transparent;border-left:.7em solid currentColor}
+#firstPlay:hover span{box-shadow:0 1px 0 #ffffff98 inset,0 6px 18px #194f965c}
+#firstPlay:focus-visible{outline-offset:-5px}
+video::cue{background:#09172fd9;color:#fff;line-height:1.38;font-size:80%}
+#reading{margin:10px auto 0;min-height:3.16em;padding:.12em .36em;display:flex;align-items:center;
+ justify-content:center;text-align:center;color:#132c51;font-size:clamp(16px,1.35vw,20px);
+ font-weight:525;line-height:1.46;white-space:pre-line;text-wrap:balance}
+#reading[hidden]{display:none}
+#reading:not([hidden])+.tools{margin-top:12px}
+@media(max-width:375px){#reading{font-size:15px;min-height:4.56em}}
+#problem{position:absolute;bottom:15%;left:50%;transform:translateX(-50%);width:max-content;max-width:80%;border-radius:14px;background:#fff;padding:12px 21px;box-shadow:0 2px 19px #3d517b24}
+.tools{justify-content:space-between;gap:17px;flex-wrap:wrap;margin:23px 0 26px}
+h1{margin:0;font-size:clamp(20px,2.25vw,30px);letter-spacing:-.04em;line-height:1.35;font-weight:680}
+.meta{font-size:13px;line-height:1.38;color:#4a607e;gap:10px;font-variant-numeric:tabular-nums;margin-top:5px}
+.meta span+span:before{content:"";display:inline-block;vertical-align:middle;width:3px;height:3px;background:#7391b6;margin-right:10px;border-radius:50%}
+.actions{gap:11px;font-size:14px;flex-wrap:wrap}
+.link{font-weight:575;color:#183a72;border-radius:22px;min-height:39px;display:inline-flex;align-items:center;gap:7px;justify-content:center;padding:0 15px;
+ background:#ffffff9e;border:1px solid #fff;box-shadow:0 2px 6px #2848790a}
+.link:hover{background:#fff;box-shadow:0 3px 9px #28487919}
+.link svg{width:17px;height:17px;flex-shrink:0}
+#subtitles[aria-pressed=true]{background:#174b9f;color:white;border-color:#174b9f}
+h2{margin:0 0 13px;font-size:17px;font-weight:637;letter-spacing:-.02em}
+nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.jump{display:grid;align-items:center;text-align:left;grid-template-columns:54px 1fr;gap:7px;border:1px solid #ffffffa8;
+ border-radius:12px;background:#ffffff6e;padding:13px 16px;color:#223957;font-weight:535;line-height:1.35}
+.jump time{font:535 14px/1.4 Consolas,monospace;font-variant-numeric:tabular-nums;color:#557299}
+.jump[aria-current=true]{background:#fff;box-shadow:0 3px 11px #2d5eaa13;border-color:#aac9ed;color:#124dba}
+.jump[aria-current=true] time{color:#1555b7}
+.jump:hover{background:#fff}
+footer{display:flex;gap:17px;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;margin-top:28px;padding-top:18px;border-top:1px solid #314c7019;color:#536786;font-size:13px}
+footer p{flex:1 1 100%;margin:0;line-height:1.65}
+footer a{font-weight:590;color:#1656aa;white-space:nowrap}
+footer a:hover{text-decoration:underline}
+@media(max-width:980px){nav{grid-template-columns:repeat(2,minmax(0,1fr))}.tools{margin:20px 0}.actions{gap:7px}main{padding:0 21px 33px}}
+@media(max-width:630px){.screen{border-radius:13px}main{padding:0 13px 20px}header{padding:10px 1px}nav{grid-template-columns:100%}.brand{font-size:18px;gap:2px}.brand img{width:35px;height:35px}
+ .pair{padding:3px}.pair button{padding:5px 10px;min-height:30px;font-size:13px;min-width:54px}
+ .link{padding:0 11px;font-size:13px;gap:5px;min-height:36px}
+ .tools{margin:19px 2px;gap:12px}.meta{gap:7px;font-size:12px}.actions{gap:6px}.jump{padding:12px 14px}}
+@media(max-width:425px){.actions .link svg{display:none}.actions{gap:4px}.actions .link{padding:0 9px}}
+@media(max-width:375px){.brand small{display:none}.actions .link{padding:0 6px;font-size:12px}.pair button{min-width:44px;padding:4px 6px;font-size:12px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="brand"><img alt="" src="Artwork/pointer.png">CyberHand<small>0.1.0</small></div>
+  <div class="pair" id="languages" role="group" aria-label="Language">
+    <!-- Keep the #en deep link separate from focusable element IDs.
+         Fragment navigation must not scroll the header out of view. -->
+    <button id="use-zh" lang="zh-CN" aria-pressed="true">中文</button>
+    <button id="use-en" lang="en" aria-pressed="false">English</button>
+  </div>
+</header>
+<div class="screen">
+  <video id="movie" preload="metadata" playsinline poster="Artwork/CyberHand-zh-cover.jpg"></video>
+  <button id="firstPlay"><img alt=""><span></span></button>
+  <div id="problem" role="alert" hidden></div>
+</div>
+<div id="reading" hidden></div>
+<div class="tools">
+  <div>
+    <h1 id="headline"></h1>
+    <div class="meta"><span>01:47</span><span id="size"></span><span id="sound"></span></div>
+  </div>
+  <div class="actions">
+    <div class="pair" id="definition" role="group" aria-label="Resolution">
+      <button id="hd" aria-pressed="false">1080p</button>
+      <button id="uhd" aria-pressed="true">4K</button>
+    </div>
+    <button class="link" id="subtitles" aria-pressed="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 11h4m4 0h4M6 15h12"/></svg><span></span>
+    </button>
+    <a class="link" id="download" download>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></svg><span></span>
+    </a>
+  </div>
+</div>
+<h2 id="chapterHeading"></h2>
+<nav id="chapters" aria-labelledby="chapterHeading"></nav>
+<footer>
+  <p id="about"></p>
+  <a id="detail" target="_blank" rel="noopener"></a>
+  <a id="drawing" target="_blank" rel="noopener"></a>
+  <a id="ingredients" download></a>
+  <a id="srt" download></a>
+  <a id="poster" download></a>
+</footer>
+</main>
+<script>
+// Embed the descriptions. Native text tracks can then be toggled even
+// from a local file, with no server, fetch, remote font or model session.
+const story=/*STORY*/null;
+const $=id=>document.getElementById(id);
+const movie=$("movie");
+let en=location.hash==="#en", uhd=true, showing=false;
+let chapter=-1, pendingTime=0, generation=0;
+let captions=[];
+function label(zh,english){return en?english:zh}
+function press(id,selected){$(id).setAttribute("aria-pressed",String(selected))}
+function clock(n){
+  const sec=Math.floor(n/60);
+  return String(Math.floor(sec/60)).padStart(2,"0")+":"+String(sec%60).padStart(2,"0");
+}
+function current(){
+  const t=movie.currentTime;
+  let j=0;
+  for (let i=0;i<story.chapters.length;i++){
+    if (t+.001>=story.chapters[i][0]/60) j=i;
+  }
+  if(j===chapter)return;
+  chapter=j;
+  [...$("chapters").children].forEach((btn,i)=>btn.setAttribute("aria-current",String(i===j)));
+}
+function chapters(){
+  $("chapters").replaceChildren();
+  for(const [n,z,e] of story.chapters){
+    const btn=document.createElement("button");
+    const stamp=document.createElement("time");
+    btn.className="jump";
+    stamp.textContent=clock(n);
+    stamp.dateTime="PT"+(n/60).toFixed(3)+"S";
+    btn.append(stamp,document.createTextNode(label(z,e)));
+    btn.onclick=()=>{
+      pendingTime=n/60;
+      movie.currentTime=pendingTime;
+      movie.play().catch(report);
+      current();
+    };
+    $("chapters").append(btn);
+  }
+  chapter=-1;
+  current();
+}
+// Even on desktop, pausing the movie can raise the native captions
+// into the cursor's outline or a lower-third code label. Keep the same
+// timed cues just below the movie in every inline layout. Only the video
+// element survives native full screen, so hand it the live track there.
+function below(){
+  return !document.fullscreenElement&&!document.webkitFullscreenElement&&!movie.webkitDisplayingFullscreen;
+}
+function readCue(){
+  const target=$("reading");
+  const current=captions.find(t=>t.mode==="hidden");
+  target.hidden=!showing||!current||!below()||captions.some(t=>t.mode==="showing");
+  const text=target.hidden?"":(current.activeCues?.[0]?.text||"");
+  if(target.textContent!==text)target.textContent=text;
+}
+function positionCues(){
+  if(below())return;
+  const {width,height}=movie.getBoundingClientRect();
+  if(!width||!height)return;
+  // A portrait viewport can have several hundred pixels above and
+  // below the widescreen image. Set a percentage line just inside the
+  // lower matte instead of leaving the description at the screen edge.
+  // On a landscape screen protect the final cursor and wordmark with
+  // a top inset. Other cues there keep native, control-aware placement.
+  const bar=Math.max(0,(height-width*9/16)/(2*height));
+  const last=story.descriptions[story.descriptions.length-2][0]/60;
+  for(const track of captions){
+    if(track.mode!=="showing")continue;
+    for(const cue of Array.from(track.cues||[])){
+      const line=bar>=.22?100*(1-bar)+2.5:cue.startTime>=last?3:"auto";
+      if(cue.line===line)continue;
+      cue.snapToLines=line==="auto";
+      cue.line=line;
+    }
+  }
+}
+function tracks(){
+  if(!window.VTTCue){$("subtitles").hidden=true;return;}
+  if(!captions.length){
+    for(const [lang,title,index] of [["zh","中文",2],["en","English",3]]){
+      const track=movie.addTextTrack("captions",title,lang);
+      for (const row of story.descriptions) track.addCue(new VTTCue(row[0]/60,row[1]/60,row[index]));
+      track.addEventListener("cuechange",readCue);
+      captions.push(track);
+    }
+  }
+  const mode=below()?"hidden":"showing";
+  captions.forEach((track,i)=>{track.mode=showing&&i===Number(en)?mode:"disabled"});
+  positionCues();
+  press("subtitles",showing);
+  readCue();
+}
+function report(e){
+  if(e?.name==="AbortError" || e?.name==="NotAllowedError")return;
+  $("problem").textContent=label("无法播放。请检查本地影片，或切换到 1080p。","Check the local movie file or switch to 1080p.");
+  $("problem").hidden=false;
+}
+function show(){
+  // Language and quality changes are editorial match cuts. Keep the same
+  // media time, play state, volume and subtitle preference in both files.
+  const t=movie.readyState>0?movie.currentTime:pendingTime;
+  const resume=!movie.paused&&!movie.ended;
+  const rate=movie.playbackRate;
+  const token=++generation;
+  pendingTime=t;
+  const lang=en?"en":"zh";
+  const id="CyberHand-"+lang;
+  const name=id+(uhd?"-4K60":"-1080p60")+".mp4";
+  document.documentElement.lang=en?"en":"zh-CN";
+  press("use-zh",!en);press("use-en",en);press("hd",!uhd);press("uhd",uhd);
+  $("headline").textContent=label("一起动手","All Hands");
+  document.title="CyberHand · "+$("headline").textContent;
+  $("size").textContent=uhd?"3840 × 2160 · 60 fps":"1920 × 1080 · 60 fps";
+  $("sound").textContent=label("立体声","Stereo");
+  $("subtitles").querySelector("span").textContent=label("说明字幕","Captions");
+  $("download").querySelector("span").textContent=label("下载影片","Download");
+  $("download").href=name;
+  $("chapterHeading").textContent=label("章节","Chapters");
+  $("srt").textContent=label("说明字幕 · SRT","Captions · SRT");
+  $("srt").href="Captions/"+id+".srt";
+  $("poster").textContent=label("高清封面 · PNG","Cover · PNG");
+  $("poster").href="Artwork/"+id+"-cover.png";
+  $("detail").textContent=label("4K 原寸对照","Compare at 1:1");
+  $("detail").href="Proof/index.html#"+lang;
+  $("drawing").textContent=label("回放《双鲤》","Replay Twin Koi");
+  $("drawing").href="Proof/Koi/Twin-koi-"+lang+".html";
+  $("ingredients").textContent=label("工作样例 · ZIP","Work samples · ZIP");
+  $("ingredients").href="Proof/All-Hands-"+lang+".zip";
+  $("about").textContent=label(
+    "原创器乐与拟音，无旁白。输入框由产品原生绘制。样例站的 96 页比价和 Rust 测试均已实跑。绘画、剪辑、发布会、多光标协作和 GitHub 草稿为演绎。未下单或对外发布。",
+    "Original score and sound effects. The native editor, local 96-page comparison and Rust test use real output. The painting, edit, launch, cursor choreography and GitHub draft are staged. No purchase or release was made."
+  );
+  $("problem").hidden=true;
+  movie.setAttribute("aria-label",document.title);
+  movie.onloadedmetadata=()=>{
+    if(generation!==token)return;
+    movie.playbackRate=rate;
+    if(pendingTime>.001)movie.currentTime=Math.min(pendingTime,movie.duration);
+    tracks();
+    if(resume)movie.play().catch(report);
+    current();
+  };
+  movie.poster="Artwork/"+id+"-cover.jpg";
+  $("firstPlay").querySelector("img").src=movie.poster;
+  $("firstPlay").querySelector("span").textContent=label("播放影片","Watch film");
+  movie.src=name;
+  movie.load();
+  chapters();
+}
+$("use-zh").onclick=()=>{if(en){en=false;show()}};
+$("use-en").onclick=()=>{if(!en){en=true;show()}};
+$("hd").onclick=()=>{if(uhd){uhd=false;show()}};
+$("uhd").onclick=()=>{if(!uhd){uhd=true;show()}};
+$("subtitles").onclick=()=>{showing=!showing;tracks()};
+$("firstPlay").onclick=()=>movie.play().catch(report);
+movie.addEventListener("playing",()=>{
+  const start=$("firstPlay");
+  if(start.hidden)return;
+  const focus=document.activeElement===start;
+  start.hidden=true;
+  // Once the viewer has chosen to start, allow the decoder to refill
+  // its buffer after a language or resolution change, even on pause.
+  movie.preload="auto";
+  movie.controls=true;
+  if(focus)movie.focus({preventScroll:true});
+});
+movie.onerror=report;
+movie.addEventListener("timeupdate",current);
+movie.addEventListener("seeked",current);
+document.addEventListener("fullscreenchange",tracks);
+document.addEventListener("webkitfullscreenchange",tracks);
+window.addEventListener("resize",positionCues);
+movie.addEventListener("webkitbeginfullscreen",tracks);
+movie.addEventListener("webkitendfullscreen",tracks);
+movie.addEventListener("seeked",readCue);
+movie.textTracks.addEventListener("change",()=>{
+  showing=captions.some(track=>track.mode!=="disabled");
+  // A caption language can also be picked via the native context menu.
+  if(below())for(const track of captions)if(track.mode==="showing")track.mode="hidden";
+  positionCues();
+  press("subtitles",showing);
+  readCue();
+});
+show();
+</script>
+</body>
+</html>
