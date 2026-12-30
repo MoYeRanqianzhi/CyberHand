@@ -21,6 +21,7 @@ from zipfile import ZipFile
 
 from timeline import ROOT,HERE,read
 from workshop import DEST,WORK,SHOP,catalog,BRIEF,digest
+from shopping import COMMAND
 from screening import Media
 
 
@@ -58,6 +59,20 @@ def verify_shop(cli,folder,lang):
     spec.loader.exec_module(module)
     with running(module.server(0)) as origin:
         actual=execute(cli,folder,site/"lamps.js",origin,lang)
+    # Repeat exactly what the audience reads. Bind the matching default
+    # port ourselves before launching the CLI. An occupied port fails this
+    # test instead of sending the script to an unknown loopback server.
+    assert COMMAND=="cyberhand run --file lamps.js"
+    with running(module.server()) as origin:
+        assert origin=="http://127.0.0.1:49327"
+        env=dict(os.environ,CYBERHAND_HOME=str(folder/"short-home"))
+        env["PATH"]=str(cli.parent)+os.pathsep+env.get("PATH","")
+        run=subprocess.run(COMMAND.split(),executable=str(cli),cwd=site,
+             capture_output=True,encoding="utf-8",timeout=380,env=env)
+        if run.returncode:raise RuntimeError(run.stderr+run.stdout)
+        short=json.loads(run.stdout)
+        assert short["status"]=="ok" and short["result"]==actual
+        print(lang,COMMAND,"matched at the default origin",flush=True)
     old=read(site/"result/lamps.json")
     assert actual==old["result"]==catalog.expected(lang)
     with (site/"result/quotes.csv").open(encoding="utf-8-sig",newline="") as file:
@@ -102,7 +117,7 @@ def test(cli,lang,catalogue_only):
                 assert (folder/name).resolve().is_relative_to(folder)
                 assert not name.startswith("/") and ".." not in name
             package.extractall(folder)
-        evidence={"sha256":digest(path),"entries":len(members),
+        evidence={"sha256":digest(path),"entries":len(members),"command":COMMAND,
                   "shop":verify_shop(cli,folder,lang)}
         if not catalogue_only:
             evidence["slides"]=verify_show(cli,folder,lang)

@@ -152,7 +152,7 @@ def evidence(lang):
         matches[part]=dict(frames=len(a["frames"]),peak=a["peak"],rect=a["rect"])
     kit,replay=samples(lang)
     check=read(WORK/(kit.stem+".json"))
-    assert check["sha256"]==digest(kit)
+    assert check["sha256"]==digest(kit) and check["command"]=="cyberhand run --file lamps.js"
     assert check["shop"]==read(SHOP/lang/"lamps.json")["result"]
     assert check["slides"]["sequence"]==[1,2,3,4,1]
     pencil=read(CACHE/"drawing"/(CACHE/"drawing/selected.txt").read_text().strip()/"results.json")
@@ -175,6 +175,7 @@ def source_record():
     return dict(film=TITLE,series=PRODUCT,fps=FPS,frames=FRAMES,
                 native_source=EDITOR_REV,shop_cli=read(SHOP/"source.json")["cli"],
                 test=rust()["rust/test.txt"].decode().splitlines(),
+                choreography=read(CACHE/"assembly.json"),
                 scope=["Offscreen rendering of the product input and cursor.",
                        "Live local catalogue comparison. Fictional shop and event.",
                        "Procedural painting and animated editing, launch and GitHub sequences.",

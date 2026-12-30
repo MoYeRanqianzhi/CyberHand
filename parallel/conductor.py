@@ -130,6 +130,8 @@ def carry(t,tag):
         # Come down the left lane first, then slide across on V2. Change
         # both the hand and the strip without moving either edit point.
         u-=169*window(t,165,211,222,stop)
+        # Clear the lower edge of T1 before extending the leader on V2.
+        v+=12.5*window(t,172,224,230,239)
     k=window(t,start,start+15,stop-18,stop)
     z=34*k
     return u-a+w*.5,v+.126*h,w,h,u,v,z
