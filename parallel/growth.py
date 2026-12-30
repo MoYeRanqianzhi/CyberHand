@@ -174,6 +174,20 @@ def drawn_sheet(lang):
     return current()
 
 
+def observation(t):
+    """Hold one hourly reading throughout an exposure.
+
+    The arc is animated at subframe times. Its head can cross a data
+    point halfway through the shutter interval. Showing both values in
+    one exposure superimposes unrelated glyphs at frames 3290, 3313 and
+    3347. Sample the count at the centre of the frame and keep the camera
+    and luminous rim moving at full temporal resolution.
+    """
+    from timeline import ease
+    centre=LEFT+(RIGHT-LEFT)*ease(round(t),81,172)
+    return int(np.searchsorted(X,centre,side="right")-1)
+
+
 def trace(c,t):
     """Draw the paper in the current parent transform, in layout units.
 
@@ -191,11 +205,13 @@ def trace(c,t):
         x=LEFT+f*(RIGHT-LEFT)
         cursor=x-W*.5
         y=float(CURVE(x))-H*.5
-        k=np.searchsorted(X,x,side="right")-1
+        k=observation(t)
         c.layer(asset(c,drawn_sheet),0,0,W,H,wipe=min(1,(x+34*ramp(t,166,177))/W),
                 a=ramp(t,72,81))
         c.layer(asset(c,head,int(k)),263-W*.5,141-H*.5,526,282,a=ramp(t,72,82))
-        c.layer(asset(c,increase),0,95-H*.5,W,190,a=ramp(t,166,187))
+        # The counter reaches 2,480 at t=172. Give the hand its own path
+        # away from the annotation before the last-hour figure lights up.
+        c.layer(asset(c,increase),0,95-H*.5,W,190,a=ramp(t,176,190))
         strength=window(t,71,86,169,182)
         if strength:
             for radius,alpha in [(28,.061),(20,.124),(13,.59),(7.1,1.)]:

@@ -166,7 +166,9 @@ def relay(c,t):
         with c.place(*pos,scale,.046*travel,lift=49*travel,alpha=a):
             c.box(0,0,1104,621,"#f8fbff",shadow=(32+17*travel)*(1.-ramp(t,246,262)))
             trace(c,t)
-            u,v=arc(t,141,192,(494,215),(-26,-194),134)
+            # Park the label between the two numbers by the start of the
+            # +410 reveal. The click remains on the original music beat.
+            u,v=arc(t,141,176,(494,215),(-26,-194),134)
             # Grip the gap between the two numbers, leaving both of them
             # unobstructed throughout both the drag and the final reveal.
             c.pointer(u,v,2.56,"slides",hit=(t-194)/60,a=window(t,138,161,265,281))

@@ -15,6 +15,44 @@ from rushes import tunnel
 from camera import picture
 
 
+def discrete_labels():
+    """Catch double-exposed digits without reducing motion sampling.
+
+    Inspect the chart lookup and the actual text passed to the camera
+    when replacing the time. Even one subframe with a different reading
+    leaves visible ghost type. Geometry is checked on the final images.
+    """
+    from types import SimpleNamespace
+    from growth import observation,SIGNUPS
+    from reschedule import UPDATE,field,BEFORE,AFTER
+    from expose import samples
+
+    def exposures(part,t):
+        count=samples(REEL[part]+t)
+        return [t+.39*((i+.5)/count-.5) for i in range(count)]
+
+    observed=[]
+    for t in range(72,191):
+        indices={observation(u) for u in exposures("desk",t)}
+        assert len(indices)==1,("mixed signups",t,indices)
+        index=indices.pop()
+        if not observed or index!=observed[-1]:observed.append(index)
+    assert observed==list(range(len(SIGNUPS)))
+
+    def skip(*args,**kwargs):pass
+    for lang in ("zh","en"):
+        calls=[]
+        def record(x,y,text,*args,**kwargs):calls.append(text)
+        camera=SimpleNamespace(lang=lang,zh=lang=="zh",text=record,box=skip,line=skip)
+        for i,change in enumerate(UPDATE[:3]):
+            for t in range(change-1,change+2):
+                calls.clear()
+                for u in exposures("sync",t):field(camera,u,i)
+                expected=BEFORE if t<change else AFTER
+                assert set(calls)=={expected.display(lang,"start")},(lang,i,t,calls)
+    return dict(observations=len(observed),time_changes_per_language=3)
+
+
 def choreograph():
     depth=[]
     primary=[]
@@ -56,6 +94,7 @@ def choreograph():
     jobs=list(flight_plan())
     assert len(jobs)==317
     return dict(primary=max(primary),secondary=max(secondary),together_frames=full,
+                held_labels=discrete_labels(),
                 landings=len(CUES),min_title_clearance=round(float(min(clearance)),3),
                 longest_monitor_trace=max(depth),exit_apertures=4,stage_routes=len(jobs))
 

@@ -101,12 +101,15 @@ def field(c,t,i):
     local=t-UPDATE[i]
     prior=BEFORE.display(c.lang,"start")
     after=AFTER.display(c.lang,"start")
-    col=HUES[i] if local>=0 else BLACK
+    # Keep the same time string for every temporal sample at a cutover.
+    # The pointer and the selection animation still move during exposure.
+    changed=round(t)>=UPDATE[i]
+    col=HUES[i] if changed else BLACK
     b=window(local,-39,-23,1,15)
     point=ease(local,-46,-24)
     width=[279,221,165][i]+(0 if c.zh else [98,89,88][i])
     c.box(x+width*.5,y,width+21,size*1.12,HUES[i],r=9,a=.183*b)
-    c.text(x,y,after if local>=0 else prior,size,col,660,"l",maxw=mw,track=-size*.042,d=5)
+    c.text(x,y,after if changed else prior,size,col,660,"l",maxw=mw,track=-size*.042,d=5)
     if b:c.line(x-9+point*(width+20),y-size*.52,x-9+point*(width+20),y+size*.52,
                 HUES[i],3.1,a=b)
 
