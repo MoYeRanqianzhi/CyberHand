@@ -80,10 +80,11 @@ def fingerprint(lang,part):
         index+=list((CACHE/"suite"/lang).glob("*.png"))
         docs+=[receipt(lang,k) for k in ("open","paint","water","show")]
     elif part in ("read","guide","desk","burst","stage"):
-        sources+=["stagecraft"]
+        sources+=["stagecraft","event","pavilion"]
         docs+=[ROOT/"launch"/(k+".py") for k in ("arrival","sheets","relay","build")]
-        docs+=[ROOT/"launch/gl/stage.frag"]
-        index=[OPTICS/"eight"/f"{j:04}.png" for j in range(338)]
+        docs+=[HERE/"theatre.frag"]
+        docs+=[HERE/"launch-kit.json",CACHE/"guides"/(lang+".wav")]
+        index=[CACHE/"iris/master"/f"{j:03}.png" for j in range(150)]
     elif part in ("run","crawl","compare","quote","two"):
         sources+=["shopping"]
         site=CACHE/(CACHE/"compare.txt").read_text()
