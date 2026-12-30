@@ -46,7 +46,8 @@ h1{margin:0;font-size:clamp(26px,3vw,42px);line-height:1.25;font-weight:687;lett
 #compare{position:relative;overflow:hidden;isolation:isolate;background:#e7f0fc;
  border-radius:16px;margin:15px 0 12px;box-shadow:0 0 0 1px #fff,0 1px 3px #28426324,0 20px 54px -33px #31558a4a}
 canvas{display:block;outline-offset:-4px!important;touch-action:none}
-#scene{width:100%;height:clamp(280px,46vh,660px);image-rendering:pixelated}
+#compare{height:clamp(280px,46vh,660px)}
+#scene{position:absolute;image-rendering:pixelated}
 #scene[data-pan=true]{cursor:grab}
 #scene:active{cursor:grabbing}
 #edge{position:absolute;top:0;height:100%;width:40px;transform:translateX(-50%);
@@ -84,7 +85,7 @@ footer p{margin:0;max-width:74ch;text-wrap:pretty}
  .summary{gap:12px}
  #stamp{font-size:13px}
  #compare{border-radius:11px;margin:10px 0}
- #scene{height:clamp(208px,38svh,360px)}
+ #compare{height:clamp(208px,38svh,360px)}
  #edge svg{width:30px;height:30px}
  .legend{font-size:12px}
  #map{max-width:48%;max-height:54px}
@@ -95,15 +96,6 @@ footer p{margin:0;max-width:74ch;text-wrap:pretty}
  .buttons button{padding:4px 7px;font-size:12px}
  .summary a{font-size:12px}
  #takes button{font-size:12px}
-}
-/* Round the frame of the viewport, not any source pixels. This works
-   with integral and fractional browser scaling. Device-pixel alignment
-   in the ResizeObserver below remains the authority for the canvas. */
-@supports(height:round(nearest,10px,1px)){
- #scene{height:round(nearest,clamp(280px,46vh,660px),1px)}
- @media(max-width:640px){
-  #scene{height:round(nearest,clamp(208px,38svh,360px),1px)}
- }
 }
 </style>
 </head>
@@ -165,7 +157,7 @@ const restrict=(x,a,b)=>Math.min(b,Math.max(a,x));
 let lang=location.hash.startsWith("#en")?"en":"zh";
 let shot=shots.find(s=>location.hash.split("/")[1]===s.id)||shots[0];
 let [px,py]=anchors[shot.id];
-let zoom=1,mode="split",edgeAt=.5,images=[],ticket=0,last,physical;
+let zoom=1,mode="split",edgeAt=.5,images=[],ticket=0,last;
 const L=(z,e)=>lang==="zh"?z:e;
 const role=(id,z,e)=>$(id).setAttribute("aria-label",L(z,e));
 function toggle(id,state){$(id).setAttribute("aria-pressed",String(state))}
@@ -260,15 +252,23 @@ async function load(){
 // the separate navigator resample the images.
 function draw(){
   if(!images.length)return;
-  const r=scene.getBoundingClientRect(), dpr=window.devicePixelRatio||1;
-  // In fractional layout the browser snaps each edge separately. A
-  // bitmap sized from the rounded width alone can be off by one pixel,
-  // causing the entire image to be filtered again by the compositor.
-  const aligned=(size,lo,hi)=>Math.abs(size-(hi-lo)*dpr)<=1?size:
-    Math.round(hi*dpr)-Math.round(lo*dpr);
-  const W=aligned(physical?.inlineSize,r.left,r.right);
-  const H=aligned(physical?.blockSize,r.top,r.bottom);
-  if(W===0||H===0)return;
+  // The available space can start on a fractional pixel and can move
+  // vertically when another row of takes wraps or a caption loads. A
+  // 543px element at 125% can otherwise repeat one raster row. Snap both
+  // corners independently, including the positioning of the *CSS* box.
+  // Resize the wrapper by layout alone. The child never feeds back into it.
+  const r=$("compare").getBoundingClientRect(), dpr=window.devicePixelRatio||1;
+  // With an integral backing factor Chromium can snap at CSS resolution
+  // first. Keep an integer CSS footprint there (e.g. a 3x phone). When
+  // the ratio is fractional, snap in device space as on a 125% tablet.
+  const pixel=v=>Number.isInteger(dpr)?Math.round(v)*dpr:Math.round(v*dpr);
+  const left=pixel(r.left),top=pixel(r.top);
+  const W=pixel(r.right)-left,H=pixel(r.bottom)-top;
+  if(W<=0||H<=0)return;
+  Object.assign(scene.style,{
+    left:(left/dpr-r.left)+"px",top:(top/dpr-r.top)+"px",
+    width:(W/dpr)+"px",height:(H/dpr)+"px"
+  });
   const [w,h]=shot.size;
   const k=zoom||Math.min(W/w,H/h);
   if(scene.width!==W)scene.width=W;
@@ -370,12 +370,9 @@ scene.onkeydown=e=>{
 for(const l of ["zh","en"])$("lang-"+l).onclick=()=>{if(l!==lang){lang=l;load()}};
 for(const id of modes)$(id).onclick=()=>{mode=id;update()};
 scales.forEach((id,i)=>$(id).onclick=()=>{zoom=[0,1,2,4][i];update()});
-const viewport=new ResizeObserver(([entry])=>{
-  physical=entry.devicePixelContentBoxSize?.[0];
-  draw();
-});
-try{viewport.observe(scene,{box:"device-pixel-content-box"})}
-catch{viewport.observe(scene)}
+const viewport=new ResizeObserver(draw);
+for(const element of [$("compare"),$("takes"),$("stamp")])viewport.observe(element);
+document.fonts.ready.then(draw);
 window.addEventListener("resize",draw);
 load();
 </script>
