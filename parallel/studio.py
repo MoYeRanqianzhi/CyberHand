@@ -20,6 +20,9 @@ def shot(c):
     if name=="cut":
         from rushes import edit
         return edit(c)
+    if name in ("voice","sync","eight"):
+        from showtime import change
+        return change(c,name)
     if name in ("read","guide","desk","burst","stage"):
         from stagecraft import show
         return show(c,name)

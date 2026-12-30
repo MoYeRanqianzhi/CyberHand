@@ -31,10 +31,17 @@ def samples(n):
     if section=="water":
         return 11 if 319<=n<=453 or 505<n<802 else 5 if n<836 else 3
     if section=="cut":return 15 if n<1375 or n>=1555 else 9
+    if section=="voice":
+        # The bars and elapsed time were measured in the native renderer.
+        # Do not interpolate them, or quantize fixed pixels a second time.
+        return 1 if 40<=n-REEL[section]<184 else 7
+    if section=="sync":return 11
+    if section=="eight":return 3
     if section in ("read","desk","burst","crawl","compare"):return 11
     if section in ("stage","macro","made","models"):return 3
     if section=="wall":
-        return 13 if n<5860 else 9 if n<6050 else 5 if n<6240 else 1
+        t=n-REEL["wall"]
+        return 13 if t<460 else 9 if t<650 else 5 if t<840 else 1
     return 7
 
 
@@ -79,8 +86,23 @@ def fingerprint(lang,part):
         docs+=[HERE/"grading.frag",CACHE/"suite"/lang/"suite.json"]
         index+=list((CACHE/"suite"/lang).glob("*.png"))
         docs+=[receipt(lang,k) for k in ("open","paint","water","show")]
+    elif part in ("voice","sync","eight"):
+        sources+=["showtime","schedule","speaking","paintroom"]
+        docs+=[ROOT/"launch/arrival.py",HERE/"voice_meter.rs",HERE/"voice_editor.rs",
+               HERE/"speech-timing.ps1"]
+        if part=="voice":
+            base=CACHE/"voice"
+            docs+=[base/k for k in ("cue.json","actions.json","desktop.png","typing.bgra",
+                                     "speaking.bgra",lang+".s16le")]
+            index=[base/lang/f"{i:04}.rgba" for i in range(hi-lo)]
+        elif part=="eight":
+            index=[OPTICS/"eight"/f"{i:04}.png" for i in range(88,338)]
+        else:
+            sources+=["reschedule","event","growth"]
+            index=[CACHE/"iris/master"/f"{j:03}.png" for j in range(150)]
+            index+=[OPTICS/"eight"/f"{j:04}.png" for j in (62,337)]
     elif part in ("read","guide","desk","burst","stage"):
-        sources+=["stagecraft","event","pavilion"]
+        sources+=["stagecraft","event","pavilion","growth","schedule"]
         docs+=[ROOT/"launch"/(k+".py") for k in ("arrival","sheets","relay","build")]
         docs+=[HERE/"theatre.frag"]
         docs+=[HERE/"launch-kit.json",CACHE/"guides"/(lang+".wav")]
