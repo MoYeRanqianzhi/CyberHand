@@ -54,16 +54,20 @@ def connect(c,t):
     # Equal prominence, separate provider capabilities. Login belongs
     # only to the feature branch at the pinned release rehearsal.
     cards=[
-        (19,159,"DeepSeek API",c.L("接入对话与语音服务。","Chat and voice services."),
+        (19,146,"DeepSeek API",c.L("接入对话与语音服务。","Chat and voice services."),
          c.L("转写  ·  播报  ·  搜索","Transcription, speech and search")),
-        (147,301,c.L("全双工语音","Full-duplex voice"),
+        (148,287,c.L("全双工语音","Full-duplex voice"),
          c.L("边说，边听。随时插话。","Listen, speak and interrupt."),
          "Qwen Realtime    /duplex"),
-        (290,454,"OpenAI Skydive",c.L("浏览器或设备码登录。","Browser or device sign-in."),
+        (289,454,"OpenAI Skydive",c.L("浏览器或设备码登录。","Browser or device sign-in."),
          c.L("预览功能  ·  需服务授权","Preview  ·  Authorized access required")),
     ]
+    # Clear the previous type before laying in the new provider, even
+    # across shutter samples. The crystal continues moving on its own.
+    # The two title changes fall on the bowed attacks at 8134 and 8275.
+    assert all(left[1]+2<=right[0] for left,right in zip(cards,cards[1:]))
     for j,(start,stop,name,caption,small) in enumerate(cards):
-        vis=window(q,start,start+22,stop-21,stop)
+        vis=window(q,start,start+18,stop-18,stop)
         if vis<.002:continue
         with c.place(120,503+64*(1-vis)*(1 if q<start+27 else -1),alpha=vis):
             c.text(0,-73,name,91,BLACK,685,"l",face="zh" if j==1 and c.zh else "brand",maxw=776)

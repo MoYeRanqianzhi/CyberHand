@@ -312,8 +312,12 @@ def conflict(c,t,correct=False):
     col=OK if correct else MARK
     total,count=record["checked"],record["passed"]
     line=c.L("全部通过。","All checks passed.") if correct else c.L("手机底栏还是七点。","The mobile footer still says 7 PM.")
-    c.text(107,131,f"{count} / {total}",86,col,677,"l",a=show)
-    c.text(1812,131,line,63,BLACK,656,"r",a=show,maxw=1220)
+    # The moving phone's “390 px” label passes through the right side
+    # of the headline. Hold the conclusion until the label has descended
+    # below its baseline. Both columns then finish on the same beat.
+    headline=ramp(show,.408,.962)
+    c.text(107,131,f"{count} / {total}",86,col,677,"l",a=headline)
+    c.text(1812,131,line,63,BLACK,656,"r",a=headline,maxw=1220)
     if not correct:
         [issue]=record["issues"]
         summary=json.dumps(issue,ensure_ascii=False,separators=(", ",": "))
