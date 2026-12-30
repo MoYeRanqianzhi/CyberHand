@@ -3,6 +3,7 @@
 //! Transport adapters cannot choose another endpoint or a different input
 //! backend after a task has started.
 mod commands;
+pub(crate) mod delegation;
 mod images;
 mod memory;
 mod realtime;
@@ -52,6 +53,20 @@ struct Finish {
     message: String,
 }
 
+// A parent can stop the worker while it is waiting for the next reply.
+// Dropping that future skips the normal return path. Publish the confirmed
+// prefix before the host reads its receipt, even on cancellation.
+struct ActionCount<'a> {
+    confirmed: usize,
+    receipt: &'a mut Value,
+}
+
+impl Drop for ActionCount<'_> {
+    fn drop(&mut self) {
+        *self.receipt = json!(self.confirmed);
+    }
+}
+
 struct Turn<'a> {
     request: &'a Request<'a>,
     stop: &'a Stop,
@@ -60,7 +75,7 @@ struct Turn<'a> {
     session: &'a mut Session,
     prompt: String,
     memory: memory::Memory,
-    actions: usize,
+    actions: ActionCount<'a>,
     frames: &'a Cell<usize>,
 }
 
@@ -199,7 +214,10 @@ impl<'a> Request<'a> {
             session: &mut task.session,
             prompt,
             memory,
-            actions: 0,
+            actions: ActionCount {
+                confirmed: 0,
+                receipt: &mut out["actions"],
+            },
             frames: &frames,
         };
         let mut admitted = false;
@@ -234,7 +252,7 @@ impl<'a> Request<'a> {
                 }
             })
             .await;
-        out["actions"] = json!(turn.actions);
+        drop(turn);
         out["frames"] = json!(frames.get());
         let mut usage = stats.usage;
         if stats.compactions > 0 {
@@ -243,7 +261,6 @@ impl<'a> Request<'a> {
         if stats.retries > 0 {
             out["retries"] = json!(stats.retries);
         }
-        drop(turn);
         let result = if result.as_ref().is_err_and(|e| e.is::<Takeover>()) {
             let mut session = task.interrupt(out);
             if admitted && recipient == StopRecipient::ExecutionModel {
@@ -359,7 +376,7 @@ impl Turn<'_> {
         let notice = self.operator.take_pointer_notice();
         match result {
             Ok(summary) => {
-                self.actions += 1;
+                self.actions.confirmed += 1;
                 self.session.record("action", &summary)?;
                 Ok(notice.map(|n| json!({"pointer_notice":n.receipt()})))
             }

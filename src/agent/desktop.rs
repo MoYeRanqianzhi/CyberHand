@@ -15,7 +15,6 @@ use cyberhand_computer_use::{
     desktop::{Action as Gesture, InputError},
 };
 use cyberhand_model_api::REALTIME_FRAME_BYTES;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -23,25 +22,6 @@ use std::{
     rc::Rc,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
-
-/// The two inputs use different wire routes. A text-only worker can
-/// operate a control tree, and a live-only worker may have no HTTP
-/// endpoint. Expose each working mode without probing the credential store.
-pub(super) fn delegation_inputs(config: &crate::config::Config) -> Vec<Input> {
-    let Ok((model, effort)) = config.select(None, None) else {
-        return Vec::new();
-    };
-    [Input::Accessibility, Input::Coordinate]
-        .into_iter()
-        .filter(|&input| {
-            let vision = (input == Input::Coordinate).then_some(config.exec.vision);
-            model
-                .route(input, vision)
-                .and_then(|route| cyberhand_model_api::Client::validate_route(model, route, effort))
-                .is_ok()
-        })
-        .collect()
-}
 
 /// The capture reader is thread-affine. A slow connection never creates
 /// a backlog of old frames. Dropping the request closes the worker queue,
@@ -280,19 +260,6 @@ impl Drop for Reservation {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Delegate {
-    task: String,
-    pointer_id: Option<String>,
-    #[serde(default)]
-    background: bool,
-    input: Option<Input>,
-    display: Option<String>,
-    app: Option<String>,
-    window_id: Option<String>,
-}
-
 pub(super) fn rejected(error: &anyhow::Error) -> Value {
     let mut result = json!({"status":"rejected","error_code":"desktop_request_rejected",
         "error":super::tools::problem(error),"executed":0});
@@ -447,38 +414,24 @@ impl Host {
         );
         let delegate = call.name == "computer_exec";
         let (pointer, background);
-        let mut options = Options::default();
+        let mut options;
         let mut batch = vec![];
         let mut task = String::new();
         let mut live = None;
         if delegate {
-            let modes = delegation_inputs(&self.env.config);
+            let modes = exec::delegation::inputs(&self.env.config);
             ensure!(
                 !modes.is_empty(),
                 "Execution model unavailable. Use computer_use. No actions ran."
             );
-            let d: Delegate = super::tools::decode(
+            let d: exec::delegation::Delegate = super::tools::decode(
                 call,
                 "Invalid computer_exec fields. Provide task and use accessibility or coordinate for input. No actions ran.",
             )?;
+            options = d.options(&modes)?;
             pointer = d.pointer_id;
             background = d.background;
             task = d.task;
-            ensure!(!task.trim().is_empty(), "task cannot be empty");
-            options.input = d.input.unwrap_or(
-                if d.app.is_some() || d.window_id.is_some() || !modes.contains(&Input::Coordinate) {
-                    Input::Accessibility
-                } else {
-                    Input::Coordinate
-                },
-            );
-            ensure!(
-                modes.contains(&options.input),
-                "The execution model does not support this input. Check the computer_exec input choices or use computer_use. No actions ran."
-            );
-            options.display = d.display;
-            options.app = d.app;
-            options.window_id = d.window_id;
         } else {
             let direct: Direct = super::tools::decode(
                 call,
@@ -490,43 +443,15 @@ impl Host {
             }
             pointer = direct.pointer_id;
             background = direct.background;
-            options.input = batch[0].input();
-            options.display = direct.display;
-            options.app = direct.app;
-            options.window_id = direct.window_id;
+            options = Options {
+                input: batch[0].input(),
+                display: direct.display,
+                app: direct.app,
+                window_id: direct.window_id,
+                ..Default::default()
+            };
+            crate::direct::validate_target(&options)?;
         }
-        // Give model-facing field names and a concrete correction before
-        // starting a desktop journal or contacting an execution model. Never
-        // pick one of two conflicting targets on the model's behalf.
-        if options.input == Input::Accessibility {
-            ensure!(
-                options.app.is_none() || options.window_id.is_none(),
-                "Conflicting window selectors. For an exact window, keep window_id and omit app entirely. No actions ran."
-            );
-            ensure!(
-                options.display.is_none(),
-                "Omit display for accessibility. No actions ran."
-            );
-        } else {
-            ensure!(
-                options.app.is_none() && options.window_id.is_none(),
-                "Only accessibility accepts app or window_id. Use accessibility for a window or omit both for coordinates. No actions ran."
-            );
-        }
-        ensure!(
-            options
-                .app
-                .iter()
-                .chain(&options.window_id)
-                .all(|s| !s.trim().is_empty() && s.len() <= 4096 && !s.contains('\0')),
-            "Use a nonempty app or window_id from list-windows, or omit both. No actions ran."
-        );
-        ensure!(
-            options.display.as_ref().is_none_or(|s| !s.trim().is_empty()
-                && s.len() <= 256
-                && !s.chars().any(char::is_control)),
-            "Use a display ID from list-displays, or omit display. No actions ran."
-        );
         let kind = if delegate {
             "computer_exec"
         } else {
@@ -620,13 +545,9 @@ impl Host {
                 return Ok(Output::data(response.info));
             }
             let delegation = if delegate {
-                let (model, effort) = env.config.select(None, None)?;
-                let vision = (options.input == Input::Coordinate).then_some(env.config.exec.vision);
-                Some(exec::Request::new(
-                    model,
+                Some(exec::Request::delegated(
+                    &env.config,
                     options.input,
-                    vision,
-                    effort,
                     &env.home,
                     &task,
                 )?)

@@ -59,7 +59,7 @@ fn methods(setup: &Setup<'_>) -> Vec<&'static str> {
     if setup.external_search() {
         names.push("websearch");
     }
-    if !desktop::delegation_inputs(setup.config).is_empty() {
+    if !crate::exec::delegation::inputs(setup.config).is_empty() {
         names.push("computer_exec");
     }
     if let Some(speech) = setup.speech {

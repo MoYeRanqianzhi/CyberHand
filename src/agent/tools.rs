@@ -318,7 +318,7 @@ impl super::prompt::Setup<'_> {
                 ));
             }
         }
-        let modes = super::desktop::delegation_inputs(self.config);
+        let modes = crate::exec::delegation::inputs(self.config);
         if !modes.is_empty() {
             let mut delegate = target;
             delegate["task"] = s.clone();

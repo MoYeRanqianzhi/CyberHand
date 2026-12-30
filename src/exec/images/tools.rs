@@ -187,7 +187,7 @@ pub(super) async fn dispatch(
     let isolation = turn.session.id.clone();
     let policy = turn.stop;
     let session = RefCell::new(&mut *turn.session);
-    let actions = Cell::from_mut(&mut turn.actions);
+    let actions = Cell::from_mut(&mut turn.actions.confirmed);
     let operator = turn.operator;
     let memory = &turn.memory;
     let stop = operator.stop_token();

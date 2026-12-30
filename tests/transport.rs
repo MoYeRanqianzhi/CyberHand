@@ -38,6 +38,10 @@ async fn execute(home: &Path, args: &[&str]) -> Result<Value> {
 }
 
 async fn execute_task(home: &Path, args: &[&str], task: &str) -> Result<Value> {
+    desktop_cli(home, "exec", args, task).await
+}
+
+async fn desktop_cli(home: &Path, command: &str, args: &[&str], input: &str) -> Result<Value> {
     let exe = env::var_os("CYBERHAND_TEST_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_cyberhand").into());
     let mut cmd = Command::new(exe);
@@ -46,12 +50,12 @@ async fn execute_task(home: &Path, args: &[&str], task: &str) -> Result<Value> {
         .env("CYBERHAND_HOME", home)
         .env("NO_PROXY", "*")
         .env("no_proxy", "*")
-        .args(["exec", "--no-cursor"])
+        .args([command, "--no-cursor"])
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     cmd.args(args);
-    let out = cmd.arg(task).output().await?;
+    let out = cmd.arg(input).output().await?;
     let data: Value = serde_json::from_slice(&out.stdout).context("expected CLI JSON")?;
     ensure!(
         out.status.success() == (data["status"] != "error"),
@@ -385,6 +389,106 @@ fn model_batch(api: &str, text: &str, calls: &[(&str, &str, Value)], input: u64)
             "usage":{"prompt_tokens":input,"completion_tokens":10}})
         }
     }
+}
+
+/// Exercise the script host with a real desktop lease and a loopback
+/// worker. A wait confirms delivery without sending pixels or input.
+#[tokio::test]
+#[ignore = "requires an idle desktop, sends no images or physical input"]
+async fn run_delegates_in_the_same_session_and_preserves_delivery() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let models = json!({"providers":{"lab":{"base_url":format!("http://{}/v1",server.local_addr()?),
+        "models":[{"id":"worker","input":["text","image"],"efforts":["low","none"],"default_effort":"low"}]}}});
+    fs::write(home.path().join("models.json"), models.to_string())?;
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"exec":{"model":"lab/worker","effort":"none","vision":"on-demand"}}"#,
+    )?;
+    let script = r#"
+        const wait = () => tools.computer_use({actions:[{type:"wait",ms:1}]})
+        const before = await wait()
+        const worker = await tools.computer_exec({task:args.task})
+        const after = await wait()
+        return {before:before.session, worker, after:after.session}
+    "#;
+    let mut session = String::new();
+    for scenario in ["done", "handoff", "error"] {
+        let task = format!("verify {scenario} in the script");
+        let args = json!({"task":task}).to_string();
+        let mut flags = vec!["--args", &args];
+        if !session.is_empty() {
+            flags.extend(["--session", &session]);
+        }
+        let peer = async {
+            let (mut socket, first) = request(&server).await?;
+            ensure!(first["model"] == "worker" && first["reasoning_effort"] == "none");
+            ensure!(first["tools"][0]["function"]["name"] == "computer");
+            let history = first["messages"].to_string();
+            ensure!(history.contains(&task) && !history.contains("data:image"));
+            if scenario != "done" {
+                ensure!(
+                    history.contains("verify done in the script"),
+                    "lost worker history"
+                );
+            }
+            let wait = ("w", "computer", json!({"actions":[{"type":"wait","ms":1}]}));
+            respond(&mut socket, model_turn(COMPLETIONS, "", Some(wait), 10)).await?;
+            let (mut socket, second) = request(&server).await?;
+            let (messages, _) = worker_turn(&second, 2)?;
+            let receipt: Value =
+                serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap())?;
+            ensure!(receipt["executed"] == 1);
+            if scenario == "error" {
+                socket.write_all(b"HTTP/1.1 403 private-phrase\r\nContent-Length: 13\r\nConnection: close\r\n\r\nprivate-value").await?;
+                return Ok(());
+            }
+            let done = (
+                "f",
+                "handoff",
+                json!({"completed":scenario == "done","text":"verified"}),
+            );
+            respond(&mut socket, model_turn(COMPLETIONS, "", Some(done), 20)).await
+        };
+        let (out, ()) = timeout(Duration::from_secs(20), async {
+            tokio::try_join!(desktop_cli(home.path(), "run", &flags, script), peer)
+        })
+        .await??;
+        if session.is_empty() {
+            session = out["session"]
+                .as_str()
+                .context("missing session")?
+                .to_owned();
+        }
+        assert_eq!(out["session"], session, "{out}");
+        if scenario == "error" {
+            assert_eq!(out["status"], "error", "{out}");
+            assert_eq!(out["error_code"], "model_request_failed");
+            assert_eq!(out["calls"], 2);
+            assert_eq!(out["executed"], 2);
+            assert_eq!(out["partial"], true);
+            assert!(!out.to_string().contains("private-"));
+            continue;
+        }
+        assert_eq!(out["status"], "ok", "{out}");
+        assert_eq!(out["calls"], 3);
+        assert_eq!(out["executed"], 3);
+        assert!(out.get("partial").is_none());
+        let result = &out["result"];
+        assert_eq!(result["before"], session);
+        assert_eq!(result["after"], session);
+        let worker = &result["worker"];
+        assert_eq!(worker["session"], session);
+        assert_eq!(worker["status"], scenario);
+        assert_eq!(worker["message"], "verified");
+        assert_eq!(worker["input"], "coordinate");
+        assert_eq!(worker["transport"], "on-demand");
+        assert_eq!(worker["frames"], 0);
+        assert_eq!(worker["effort"], "none");
+        assert_eq!(worker["actions"], 1);
+    }
+    Ok(())
 }
 
 /// A completed text turn may contain plausible JSON, but only the native

@@ -2,7 +2,8 @@
 //! host and the model tool. Validate the whole request before any input.
 use anyhow::{Context, Result, bail, ensure};
 use cyberhand_computer_use::{
-    Action,
+    Action, Options,
+    config::Input,
     desktop::{Action as Gesture, Region},
 };
 use serde::Deserialize;
@@ -45,6 +46,42 @@ pub(crate) struct Direct {
     pub display: Option<String>,
     pub app: Option<String>,
     pub window_id: Option<String>,
+}
+
+pub(crate) fn validate_target(options: &Options) -> Result<()> {
+    // Give model-facing field names and a concrete correction before
+    // starting a desktop journal or contacting an execution model. Never
+    // pick one of two conflicting targets on the model's behalf.
+    if options.input == Input::Accessibility {
+        ensure!(
+            options.app.is_none() || options.window_id.is_none(),
+            "Conflicting window selectors. For an exact window, keep window_id and omit app entirely. No actions ran."
+        );
+        ensure!(
+            options.display.is_none(),
+            "Omit display for accessibility. No actions ran."
+        );
+    } else {
+        ensure!(
+            options.app.is_none() && options.window_id.is_none(),
+            "Only accessibility accepts app or window_id. Use accessibility for a window or omit both for coordinates. No actions ran."
+        );
+    }
+    ensure!(
+        options
+            .app
+            .iter()
+            .chain(&options.window_id)
+            .all(|s| !s.trim().is_empty() && s.len() <= 4096 && !s.contains('\0')),
+        "Use a nonempty app or window_id from list-windows, or omit both. No actions ran."
+    );
+    ensure!(
+        options.display.as_ref().is_none_or(|s| !s.trim().is_empty()
+            && s.len() <= 256
+            && !s.chars().any(char::is_control)),
+        "Use a display ID from list-displays, or omit display. No actions ran."
+    );
+    Ok(())
 }
 
 // A malformed gesture never reaches the core's batch validator. Keep

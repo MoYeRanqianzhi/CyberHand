@@ -3,9 +3,10 @@
 use crate::{
     annotations,
     browser::{Controller, ipc::ScriptClient},
-    config::{DesktopSettings, Input},
-    desktop::{StopToken, Takeover},
+    config::{Config, DesktopSettings, Input},
+    desktop::{InputError, StopToken, Takeover},
     direct::{self, Direct},
+    exec::{self, delegation},
     script::{self, Event, Script},
     session::{self, Session},
 };
@@ -38,8 +39,16 @@ Only operations returning data add an entry to the data array. Query pointer
 or list-displays alone for data.at or data.displays. Screenshots return a new
 JPEG path. Ink lasts until exit. Use screenshot:true for an image annotation.
 
+With exec.model configured, delegate a step to the execution model.
+  if (!tools.computer_exec) throw Error("Check exec.model and exec.effort")
+  return await tools.computer_exec({task:args.task, window_id:args.window})
+Only this call sends the task and desktop observations to the configured
+execution model. Use app or window_id for accessibility, display for
+coordinates. Both desktop tools share one foreground pointer and session.
+Check the worker's status (done or handoff) and message before continuing.
+
 Await every call. A desktop failure ends the script. Inspect status, calls
-and executed before retrying. executed counts confirmed batch operations.
+and executed before retrying. executed includes confirmed worker actions.
 With partial:true the last operation may also have affected the target.
 Import Playwright and the built-in path, url and buffer helpers, or use
 the browser globals. Await the work you start. A final async IIFE from
@@ -126,7 +135,17 @@ impl Args {
             }
         };
         let args = serde_json::from_str(&self.args).context("--args requires JSON")?;
-        let tools = vec!["computer_use", "annotate", "browser"];
+        // Discover optional delegation offline. A broken model catalog must
+        // not take away ordinary scripts, and a config edit mid-script must
+        // not silently redirect later tasks to a different deployment.
+        let mut tools = vec!["computer_use", "annotate", "browser"];
+        let worker = Config::read(&home).ok().and_then(|config| {
+            let modes = delegation::inputs(&config);
+            (!modes.is_empty()).then(|| (Box::new(config), modes))
+        });
+        if worker.is_some() {
+            tools.push("computer_exec");
+        }
         let mut script = if let Some(root) = self.module_root.take() {
             Script::modules(
                 code,
@@ -168,6 +187,7 @@ impl Args {
                 let mut host = Desktop {
                     computer: &computer,
                     settings: &settings,
+                    worker,
                     token: &token,
                     options: self,
                     home,
@@ -208,6 +228,7 @@ struct Desktop<'a> {
     browser: ScriptClient,
     computer: &'a Computer,
     settings: &'a DesktopSettings,
+    worker: Option<(Box<Config>, Vec<Input>)>,
     token: &'a StopToken,
     options: Args,
     home: PathBuf,
@@ -231,6 +252,7 @@ impl Desktop<'_> {
             out["calls"] = json!(calls);
             let result = match call.name {
                 "computer_use" => Ok(self.desktop(call.args, out).await?),
+                "computer_exec" => Ok(Box::pin(self.delegate(call.args, out)).await?),
                 "annotate" => Ok(self.annotate(call.args, out).await?),
                 "browser" => self
                     .browser
@@ -256,12 +278,86 @@ impl Desktop<'_> {
         self.options.resume = false;
     }
 
-    async fn desktop(&mut self, args: Value, out: &mut Value) -> Result<Value> {
-        let direct: Direct = serde_json::from_value(args)?;
+    // The script owns the foreground pointer across both kinds of work.
+    // A worker may select a target, but cannot switch the resumed journal
+    // or outlive the script's stop listener.
+    fn foreground(
+        &self,
+        options: &mut Options,
+        pointer_id: Option<&str>,
+        background: bool,
+    ) -> Result<()> {
         ensure!(
-            direct.pointer_id.is_none() && !direct.background,
+            pointer_id.is_none() && !background,
             "run owns one foreground pointer. Omit pointer_id and background."
         );
+        options.session = self.options.session.clone();
+        options.resume = self.options.resume;
+        options.no_cursor = self.options.no_cursor;
+        if options.input == Input::Coordinate {
+            options.smooth_pointer = self.options.smooth;
+        }
+        Ok(())
+    }
+
+    async fn delegate(&mut self, args: Value, out: &mut Value) -> Result<Value> {
+        let (config, modes) = self
+            .worker
+            .as_ref()
+            .context("configure exec.model to delegate")?;
+        let call: delegation::Delegate = serde_json::from_value(args).map_err(|_| {
+            anyhow::anyhow!("Invalid computer_exec fields. Use task, input, display, app or window_id. Configure the model and effort in config.json.")
+        })?;
+        let mut options = call.options(modes)?;
+        self.foreground(&mut options, call.pointer_id.as_deref(), call.background)?;
+        let request = exec::Request::delegated(config, options.input, &self.home, &call.task)?;
+        let origin = options.resolve()?;
+        let mut info = json!({});
+        // A batch needs only its cursor title. Delegation must also load
+        // previous turns, including those from an earlier exec invocation.
+        let task = self
+            .computer
+            .begin(
+                &options,
+                origin,
+                self.settings.cursor.clone(),
+                Some(&call.task),
+                &mut info,
+            )
+            .await?;
+        self.pin(task.session.id.clone(), out);
+        self.token.check()?;
+        let delivery = delivery(&mut info, out);
+        // The caller owns the stop receipt. Never ask for a closing report
+        // or let JavaScript resume after the user's stop shortcut.
+        let result = Box::pin(request.run(
+            task,
+            &self.settings.stop,
+            exec::StopRecipient::MainAgent,
+            delivery.info,
+        ))
+        .await;
+        drop(delivery);
+        self.token.check()?;
+        if info["reason"] == "user_stop" {
+            return Err(Takeover.into());
+        }
+        if let Err(error) = result {
+            // The worker may already have changed the desktop. Preserve the
+            // diagnosis and count without exposing an HTTP body or typed text.
+            if let Some(&reason) = error.downcast_ref::<InputError>() {
+                out["error_code"] = json!(reason);
+                bail!(exec::input_failure(reason, true));
+            }
+            let (code, message) = exec::execution_failure(&error);
+            out["error_code"] = json!(code);
+            bail!(message);
+        }
+        Ok(info)
+    }
+
+    async fn desktop(&mut self, args: Value, out: &mut Value) -> Result<Value> {
+        let direct: Direct = serde_json::from_value(args)?;
         // A malformed action fails before a native task exists. Keep its
         // exact index and avoid copying rejected argument values into JSON.
         let mut actions = direct::actions(&direct, true, false).map_err(|error| {
@@ -273,25 +369,25 @@ impl Desktop<'_> {
             error
         })?;
         let mut options = Options {
-            session: self.options.session.clone(),
-            resume: self.options.resume,
             input: actions[0].input(),
-            no_cursor: self.options.no_cursor,
             display: direct.display,
             app: direct.app,
             window_id: direct.window_id,
             ..Default::default()
         };
+        self.foreground(
+            &mut options,
+            direct.pointer_id.as_deref(),
+            direct.background,
+        )?;
         if matches!(actions.as_slice(), [Action::ListDisplays | Action::Pointer]) {
+            options.smooth_pointer = None;
             let request = Request::new(actions.pop().unwrap(), options)?;
             let response = self.computer.execute(request).await.into_result()?;
             if response.user_stopped() {
                 return Err(Takeover.into());
             }
             return Ok(response.info);
-        }
-        if options.input == Input::Coordinate {
-            options.smooth_pointer = self.options.smooth;
         }
         let origin = options.resolve()?;
         let mut info = json!({});
@@ -301,15 +397,7 @@ impl Desktop<'_> {
             .await?;
         self.pin(task.session.id.clone(), out);
         self.token.check()?;
-        let delivery = direct::Delivery {
-            info: &mut info,
-            report: |count, partial| {
-                out["executed"] = json!(out["executed"].as_u64().unwrap() + count);
-                if partial {
-                    out["partial"] = json!(true);
-                }
-            },
-        };
+        let delivery = delivery(&mut info, out);
         let image = task
             .perform_batch(actions, &self.settings.stop, delivery.info)
             .await;
@@ -382,5 +470,22 @@ impl Desktop<'_> {
             &self.settings.stop,
         )
         .await
+    }
+}
+
+// A stop can drop the pending call before it returns. Account for both
+// native batches and worker receipts while unwinding that same future.
+fn delivery<'a>(
+    info: &'a mut Value,
+    out: &'a mut Value,
+) -> direct::Delivery<'a, impl FnMut(u64, bool) + 'a> {
+    direct::Delivery {
+        info,
+        report: move |count, partial| {
+            out["executed"] = json!(out["executed"].as_u64().unwrap() + count);
+            if partial {
+                out["partial"] = json!(true);
+            }
+        },
     }
 }

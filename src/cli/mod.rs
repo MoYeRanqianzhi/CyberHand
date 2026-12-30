@@ -39,7 +39,7 @@ enum Cli {
     PageTools(crate::browser::tools::Command),
     /// List configured models, input/output capabilities and effort levels offline.
     Models,
-    /// Run an embedded JavaScript automation script without a model.
+    /// Run JavaScript with optional desktop delegation to the execution model.
     #[command(after_help = run::HELP)]
     Run(run::Args),
     /// Run JavaScript or TypeScript tests with isolated browser fixtures.

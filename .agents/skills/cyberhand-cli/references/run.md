@@ -47,7 +47,7 @@ return {tab: preview.id(), title: await preview.title()}
 
 ## Imports and file access
 
-- The embedded interpreter exposes `tools.browser`, `tools.computer_use` and `tools.annotate`. It has no general file API, shell, Node runtime, subagents or `workflow`. Rust performs tool operations. A web page can make network requests.
+- The embedded interpreter exposes `tools.browser`, `tools.computer_use`, `tools.annotate` and optionally `tools.computer_exec`. It has no general file API, shell, Node runtime, subagents or `workflow`. Rust performs tool operations. A web page can make network requests.
 - Use literal imports from `playwright` or `playwright-core` and `expect` from `@playwright/test`. Static imports, `require("playwright")` and `await import("playwright")` work. The built-in `path`, `url` and `buffer` helpers support the `node:` prefix. For a project requiring Node APIs or other packages, retain its runtime and use a compatible [SDK connection](browser.md#existing-browsers-and-servers).
 - `cyberhand run --module-root ./scripts --file ./scripts/main.ts` links reviewed local JS, TS and JSON imports under that directory. TypeScript is transformed without type checking. The entry and imports must fit the 128 KiB linked source limit.
 - `--browser-root ./artifacts` independently permits browser file operations such as uploads, screenshots and downloads inside an existing directory. Use relative paths and new output filenames. A script cannot grant itself a root.
@@ -70,3 +70,20 @@ return result.data[0].nodes.filter(n => n.role === "textfield" && n.ref_id)
 - A failed desktop call ends the script. Check `calls`, `executed`, `failed_index` and `partial` before retrying. Ctrl+C stops the script. On `reason=user_stop` wait for the user.
 
 On an error, check the affected application before replaying any action. `executed` counts confirmed desktop operations and can be zero even after a browser change.
+
+## Delegate a desktop step
+
+Check `typeof tools.computer_exec === "function"` before delegating. This check is offline. The call sends the task, relevant session history and observations to the [configured execution model](configuration.md#select-defaults-in-configjson) and may incur charges.
+
+```js
+if (!tools.computer_exec) throw new Error("Check exec.model and exec.effort")
+const window_id = args.window
+const report = await tools.computer_exec({task: args.task, window_id})
+if (report.status !== "done") return report
+const view = await tools.computer_use({window_id, observe: "snapshot"})
+return {message: report.message, controls: view.data[0].nodes.length}
+```
+
+- Supply a nonempty `task`. An `app` or `window_id` selects accessibility. Otherwise the worker prefers coordinates when supported. Use `input: "accessibility"` or `input: "coordinate"` to require a mode. Only coordinates accept `display`.
+- Both desktop tools share one foreground pointer and session. Omit `pointer_id` and `background`. The worker uses `exec.model`, `exec.effort` and, for coordinates, `exec.vision`. Scripts cannot override them.
+- Check the worker's `status` and `message`. A normal `handoff` returns control to the script. A user stop ends the entire script. One delegation counts as one call, and its confirmed `actions` contribute to the outer `executed` total.

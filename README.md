@@ -62,7 +62,7 @@ cyberhand use --continue annotate clear
 
 | 用法 | 入口 | 适合做什么 | 文档 |
 | --- | --- | --- | --- |
-| **CLI 与 MCP** | `ch use`、`ch browser`、`ch run`、`ch mcp` | 外部 Agent 可以操作桌面或浏览器，用内置 JavaScript 串起观察、操作和核验。MCP 把截图直接送回当前对话，浏览器操作需显式启用。无需配置模型 | [桌面控制与屏幕批注](docs/desktop-control.md)　[浏览器](docs/browser.md)　[脚本](docs/run.md) |
+| **CLI 与 MCP** | `ch use`、`ch browser`、`ch run`、`ch mcp` | 外部 Agent 无需配置模型即可操作桌面和浏览器。JavaScript 脚本还可用 `tools.computer_exec` 把某一步交给配置好的执行模型。MCP 把截图直接送回当前对话，浏览器操作需显式启用 | [桌面控制与屏幕批注](docs/desktop-control.md)　[浏览器](docs/browser.md)　[脚本](docs/run.md) |
 | **桌面浮窗 Harness** | `cyberhand-harness`（`chh`） | Alt+X 唤出，引用附件、选区与截屏，用卡片和时间线查看结果。主模型能用动态工作流调度子代理。支持语音唤醒与全双工通话 | [Harness 指南](docs/harness.md) |
 | **内置 Agent 与任务委托** | `ch agent`、`ch exec` | `agent` 自主规划、修改代码、运行测试并核验结果。`exec` 把屏幕任务交给执行模型，可按需截图、持续发送 JPEG，或用 Skydive 推送目标 15 FPS 的 H.264 视频 | [内置 Agent 与任务委托](docs/agent-and-exec.md) |
 | **进程内嵌入** | Rust crate、C ABI | 在宿主进程内直接调用桌面能力、借用 BGRA 原始帧，无需 CLI、常驻服务或模型 | [Rust 库](crates/computer-use/README.md)　[C 与 Python](crates/computer-use-ffi/README.md) |

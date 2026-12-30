@@ -100,7 +100,7 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
 
 ### exec
 
-`cyberhand exec` 的执行模型。配置了 `exec.model` 后，内置 Agent 还会获得 `computer_exec` 工具，可以把桌面目标交给执行模型。
+`cyberhand exec` 使用这里的执行模型。配置的模型至少支持一种桌面输入方式时，内置 Agent 和 [`cyberhand run` 脚本](run.md#把一个步骤交给执行模型)也可以通过 `computer_exec` 委托桌面任务。委托沿用下列配置，脚本不能单独覆盖。
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |

@@ -7,7 +7,7 @@
 
 | 入口 | 谁提供脚本 | 可以做什么 |
 | --- | --- | --- |
-| `ch run` | 你或调用 CLI 的程序 | 无需模型，观察和操作桌面或浏览器，在本次运行中批注 |
+| `ch run` | 你或调用 CLI 的程序 | 直接操作桌面和浏览器、绘制批注，也可以把某个步骤交给配置好的执行模型 |
 | Harness 的 `run` 工具 | 普通交互任务的主模型 | 调用已开放的前台工具，整理结果，调度子代理和动态工作流 |
 
 `ch agent`、子代理和全双工通话的模型工具列表里没有 `run`。Harness 中可以用自然语言提出需求，例如“逐份核对这些订单，只把有疑问的交给另一个子代理复查，最后给我一张差异表”。模型决定是否调用 `run`。浮窗没有 `/run` 指令。模型可通过[内置 Skill](agent-and-exec.md#搜索mcp-与-skill) 按需读取 `cyberhand-run` 的脚本示例和 `cyberhand-workflows` 的编排方法。
@@ -36,7 +36,7 @@ ch run --file inspect.js --args '{"window":"窗口 ID"}'
 {"status":"ok","calls":0,"executed":0,"result":16}
 ```
 
-`args` 在 CLI 中默认是 `null`，可传任意 JSON 值。`Object.keys(tools)` 可查看本次可用的方法。每个方法接收一个参数对象，请等待它的 Promise。CLI 提供 `tools.computer_use`、`tools.annotate` 和 `tools.browser`。解释器只能加载支持的内置模块和明确授权的项目模块，不能直接调用 Shell。网页可以运行脚本并发起网络请求。
+`args` 在 CLI 中默认是 `null`，可传任意 JSON 值。`Object.keys(tools)` 可查看本次可用的方法。每个方法接收一个参数对象，请等待它的 Promise。CLI 的 `tools.computer_use`、`tools.annotate` 和 `tools.browser` 无需模型，配置执行模型后还可用 [`tools.computer_exec`](#把一个步骤交给执行模型)。解释器只能加载支持的内置模块和明确授权的项目模块，不能直接调用 Shell。网页可以运行脚本并发起网络请求。
 
 ### 复用 Playwright 脚本
 
@@ -135,6 +135,28 @@ return {ref, verified: read.data[0].node.value === args.text}
 
 `tools.annotate({edits:[...]})` 使用[屏幕批注](desktop-control.md#屏幕批注)的编辑格式。CLI 中的笔迹只保留到脚本退出。要贴出本次脚本最近截取的图，使用 `{type:"image",screenshot:true,points:[[100,100]]}`。CLI 脚本不接受图片文件路径。
 
+### 把一个步骤交给执行模型
+
+在 [`config.json` 的 `exec`](configuration.md#exec) 中选择模型。运行 `ch run 'return Object.keys(tools)'` 可离线查看是否出现 `computer_exec`。CLI 会检查模型、推理强度和可用的输入方式，实际委托时才读取凭据。**委托会把任务、相关会话历史和桌面观察发给执行模型，可能产生费用。** 请先检查脚本和它导入的模块。
+
+例如，传入已选定的窗口 ID，让模型读出订单的预计送达日期。模型完成后，脚本再读取同一窗口的控件树。若模型需要用户判断，脚本直接返回它的说明。
+
+```js
+if (!tools.computer_exec) throw new Error("请检查 exec.model 和 exec.effort")
+const window_id = args.window
+const report = await tools.computer_exec({
+    task: "只读取当前订单的预计送达日期。无法确定时说明原因。",
+    window_id
+})
+if (report.status !== "done") return report
+const view = await tools.computer_use({window_id, observe: "snapshot"})
+return {date: report.message, controls: view.data[0].nodes.length}
+```
+
+- `task` 为必填的非空文本。`input: "accessibility"` 可用 `app` 或 `window_id` 选择窗口，二选一。`input: "coordinate"` 可用 `display` 选择屏幕。省略 `input` 时，提供窗口选择器就走无障碍，否则优先使用坐标。模型只支持无障碍时自动选用无障碍。指定的目标或模式不受支持时会报错。
+- 脚本沿用 `exec.model`、`exec.effort` 和坐标模式的 `exec.vision`。CLI 的两种桌面调用共用一个前台指针和桌面会话，省略 `pointer_id`、`background`，不能在调用参数里覆盖模型设置。
+- `report.status` 为 `done` 表示模型报告完成，`handoff` 表示交回判断。可读 `message`、`session`、`actions` 和 `frames`。外层的 `status: "ok"` 只表示脚本正常返回。桌面或模型请求失败会结束脚本。用户触发[停止快捷键](desktop-control.md#安全停止与人工接管)时，CLI 直接返回 `reason: "user_stop"`，跳过后续脚本和模型收尾请求。
+
 ## 在 Harness 里组合工具
 
 模型将脚本放在 `code` 中，另用可选的 `args` 对象传数据，默认为 `{}`。例如，统计一份小文件首个文本页里的非空行数。
@@ -203,7 +225,7 @@ return await review.wait()
 
 - **CLI**　按 Ctrl+C 中断脚本。首次尝试桌面调用后，Windows、macOS 与 X11 还会持续监听[停止快捷键](desktop-control.md#安全停止与人工接管)。桌面调用失败会结束整段 CLI 脚本。用户接管时，丢弃后续动作并等待新的指示。
 - **Harness**　在 `/tasks` 或 `chh tasks` 中查看 `run` 和它的子任务。用 `/stop ID` 或 `chh stop ID` 单独停止脚本，主模型可以继续处理当前请求。省略 ID 会停止整组任务。脚本子代理的任务与报告保留在子会话中，主日志只保留关联信息、状态和计数。恢复会话不会重放脚本或复活句柄。
-- **回执**　`calls` 统计已处理的工具调用，`executed` 统计脚本直接发起的桌面批次中已确认完成的操作，含批次末尾的观察和委托回报的动作数。独立的 `pointer`、`list-displays`、批注和子代理内部操作不计入 `executed`。`failed_index` 从 0 开始，指向出错批次中的动作。`partial:true` 提醒你检查未确认的影响。即使计数为 0，也应先检查目标再重试。
+- **回执**　`calls` 统计脚本发起并已处理的工具调用，每次委托算一次。`executed` 累计直接批次中已确认完成的操作、批次末尾的观察和执行模型已确认的动作。独立的 `pointer`、`list-displays`、批注和子代理内部操作不计入 `executed`。`failed_index` 从 0 开始，指向出错批次中的动作。`partial:true` 提醒你检查未确认的影响。即使计数为 0，也应先检查目标再重试。
 
 浏览器脚本提供 `AbortController`、`AbortSignal.abort()`、`AbortSignal.any()` 和 `AbortSignal.timeout(ms)`。用 `setTimeout(fn, ms, ...args)` 安排一次回调，用 `clearTimeout(id)` 撤销。每次最多有 64 个待触发的计时器，每个最长 300,000 毫秒。等待由 Rust 计时。脚本退出会丢弃剩余计时器，需要回调结果时请等待对应的 Promise。
 

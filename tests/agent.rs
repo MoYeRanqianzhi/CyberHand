@@ -676,6 +676,57 @@ async fn harness_run_retains_the_completed_prefix_of_an_interrupted_batch() -> R
 
 #[tokio::test]
 #[ignore = "requires an idle desktop for the stop listener and the input lease"]
+async fn stopping_run_while_the_worker_is_waiting_keeps_confirmed_actions() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.write(
+        "config.json",
+        json!({"agent":{"model":"local/main"},"cursor":{"enabled":false},
+            "exec":{"model":"local/limited","vision":"on-demand"}}),
+    )?;
+    let (control, run) = peer.harness()?;
+    let model = async {
+        let first = peer.request().await?;
+        let workspace = first.workspace();
+        first
+            .calls(&[(
+                "run",
+                json!({"code":r#"
+            await tools.computer_exec({task:"wait once"})
+            await tools.write({path:"late",content:"no"})
+        "#}),
+            )])
+            .await?;
+        let worker = peer.request().await?;
+        assert_eq!(worker.body["model"], "limited");
+        worker
+            .calls(&[("computer", json!({"actions":[{"type":"wait","ms":1}]}))])
+            .await?;
+        // Keep the second inference open so the parent drops the worker
+        // before it could publish an ordinary completion or stop report.
+        let pending = peer.request().await?;
+        assert_eq!(pending.body["model"], "limited");
+        let task = control
+            .tasks()
+            .into_iter()
+            .find(|t| t.tool == "run")
+            .unwrap();
+        control.stop_task(&task.id)?;
+        let next = peer.request().await?;
+        assert_eq!(next.body["model"], "main");
+        let receipt = next.last()?;
+        assert_eq!(receipt["status"], "cancelled", "{receipt}");
+        assert_eq!(receipt["executed"], 1);
+        assert_eq!(receipt["partial"], true);
+        assert!(!workspace.join("late").exists());
+        drop(pending);
+        next.handoff("ok").await
+    };
+    tokio::try_join!(run, model)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an idle desktop for the stop listener and the input lease"]
 async fn workflow_can_stop_a_sibling_mid_batch_then_reuse_the_pointer() -> Result<()> {
     let peer = Peer::new().await?;
     peer.write(
