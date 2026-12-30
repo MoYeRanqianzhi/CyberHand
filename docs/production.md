@@ -50,7 +50,7 @@ python launch/site/rehearse.py --cli .cache/cargo/release/cyberhand.exe
 ### 对照版本和更新后的实测
 
 - 输入框与指针最终取景采用 `bc03fba4c996c884cc58136eea52d50ffcfcab73`，完整修订号不进正片。原静帧基线 `9448ab8` 保持可查。用[测试](../launch/native_editor.rs)在复核时触发一次 Ultrahand 开启后的三束扫光。修改请求上则用持续模式开启后的单圈光带。两条动效各 69 帧、1.15 秒，且每种语言分别运行。持续模式需支持的模型。Ultrahand 鼓励主代理分派工作，不保证工具、并发度或时长。参见产品的 `docs/harness.md`。拍摄期间没有接听通话、访问账号或联系模型。
-- 比对 `9448ab8`、`ec46893` 和 `bc03fba` 中的 `crates/harness/src/pointer.rs`，三份源码逐字节相同。实现微距的绘制贴图仍来自原版。用 [test_take.py](../launch/test_take.py) 启动一份没有任何摄影测例的归档，运行片中所见的 `cargo test -p cyberhand-harness --release --lib flowing_highlights`。2026-12-30 在 `bc03fba` 实测一项通过，零失败，过滤 249 项。旧镜头里 `ec46893` 的 247 项过滤数已经作废。拍摄的断言就是文件第 187 行，前两次取样在第 184、185 行。现有测试检查 6 个缩放比例。测试对照画面为额外的 32 倍取景，2048 × 2048，0 和 0.65 秒的接触点 RGBA 均为 `[245, 255, 255, 255]`，有 256,805 个像素变化。不能据此反推历史作者或者商业性能。
+- 比对 `9448ab8`、`ec46893` 和 `bc03fba` 中的 `crates/harness/src/pointer.rs`，三份源码逐字节相同。实现微距的绘制贴图仍来自原版。用 [test_take.py](../launch/test_take.py) 启动一份没有任何摄影测例的归档，运行片中所见的 `cargo test -p cyberhand-harness --release --lib flowing_highlights`。2026-12-30 在 `bc03fba` 实测一项通过，零失败，过滤 249 项。旧镜头里 `ec46893` 的 247 项过滤数已经作废。拍摄的断言就是文件第 187 行，前两次取样在第 184、185 行。现有测试检查 6 个缩放比例。额外的 32 倍取景为 2048 × 2048。左侧显示初始样本，右侧从零到 0.65 秒逐帧运行。40 次取景的像素内容互不相同，接触点 RGBA 均为 `[245, 255, 255, 255]`，首尾之间有 256,805 个像素变化。不能据此反推历史作者或者商业性能。
 - 从 [live_check.py](../launch/site/live_check.py) 运行片中的短命令 `cyberhand run --file check-launch.js`。本地回环固定端口 49316，没有额外参数，四次结果和带取图参数的版本逐项相等。网页、底栏、时间文字和修复字段在 [inspect_site.py](../launch/inspect_site.py) 从同次取景读取。[review.js](../launch/site/review.js) 是按主模型 `workflow` 接口编写的分派示例，未提交给真实模型。画面把 `run.json` 明确交给 Harness。单独使用 CLI 的脚本没有工作流工具。
 - 下载地址只在 GitHub 发布草稿重演中自然露出，短版本字样由 `continuity.PRODUCT` 决定。Skydive 登录依据 `c5c80fd:README.md`，画面保留预览与授权标识。千问全双工和 DeepSeek 服务各自出现，避免把两种能力当成一个模型的默认配置。
 
@@ -104,6 +104,6 @@ python launch/negative.py both all --verify
 
 先将乐曲、拟音和两种键声分开保存。单独执行 `python launch/dub.py mix` 能重做两套浮点母带，保留剪辑台中已经对齐的源波形。第一次试压发现 147.58 和 155.05 秒两处瞬态经过 AAC 编解码后接近满幅，尽管原始母带的真峰值只有 −1.68 dBTP。[编码试听](../launch/codec_preview.py)每次都用发行参数试压完整的母带，补偿编码延时后按四倍过采样找峰，在局部用左右联动的平滑包络回调增益。每次回到浮点信号调整，最终编码也从浮点母带开始。2026-12-30 加入持续模式的环绕声效后，两版试压积分响度均为 −14.2 LUFS，中文真峰值 −1.3 dBTP，英文 −1.4 dBTP。交付时再从各 MP4 独立测量。
 
-用 [七秒测试条](../launch/deliver.py)的七种连续运动比较 H.264 编码。在 [quality.py](../launch/quality.py) 内先把负片转换成与输出一致的 BT.709、限幅、左侧色度取样的 4:2:0，再比对亮度。中文 4K 测试条在 `print` 档平均 49.82 Mb/s，平均亮度 SSIM 为 0.997586，输入框一秒为 0.999686。测试条只用于选择参数，剪接顺序及声音都与长片不同。
+用 [七秒测试条](../launch/deliver.py)的七种连续运动比较 H.264 编码。在 [quality.py](../launch/quality.py) 内先把负片转换成与输出一致的 BT.709、限幅、左侧色度取样的 4:2:0，再比对亮度。原版中文 4K 试压中，`print` 档的输入框一秒亮度 SSIM 为 0.999686。换用新版控件后重测，整条测试片的中文和英文 4K 平均码率各为 49.90 和 49.39 Mb/s，平均亮度 SSIM 各为 0.997581 和 0.997583。测试条只用于选择参数，剪接顺序及声音都与长片不同。
 
 两种语言各自从 UHD 负片用 `libx264` 的 `slower` 预设直出。4K60 用 CRF 8.75，1080p60 用 CRF 11.5。1080 版在颜色转换时用 Spline36 缩小。MP4 的元数据放在文件头，AAC 双声道目标 320 kb/s。

@@ -49,13 +49,14 @@ fn film_cursors() -> Result<()> {
         assert_eq!(pix.pixel(256,256).unwrap().alpha(), 255);
         std::fs::write(root.join(format!("tip-{i:03}.rgba")),pix.data())?;
     }
-    // Two larger offscreen prints for the test comparison. These are
-    // illustrative camera magnifications. The Rust test separately checks
-    // the actual six scale factors on which the release claim is based.
+    // Hold the reference and let the second view play the intervening
+    // 39 frames in real time. Read every highlight from the painter.
+    // The actual test checks six user scales separately. This enlarged
+    // capture is a demonstration, with a tip assertion on every frame.
     let scale = 32.;
     let (base, placement) = Renderer::new(scale, &view).render(&view, [0,0], [6400,3600])?;
     assert_eq!(placement.offset, [1024,1024]);
-    for i in [0,39] {
+    for i in 0..=39 {
         let mut pix = base.clone();
         film_painter::paint(&mut PointerFrame {
             scale, elapsed: Duration::from_secs_f32(i as f32 / 60.), press: None,

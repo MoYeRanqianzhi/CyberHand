@@ -217,9 +217,10 @@ def print_probe(c,i):
 
 
 def probe(c,t):
-    # A matched pair at the two instants tested by the real Rust function.
-    # No flipping or fake colour shift. Two registration marks stay behind
-    # the tips and the light changes as the second print is brought in.
+    # The left view is the reference sample. Let the right run in real
+    # time to the second sample, landing on the sound of the detent.
+    # Hold each product time throughout the shutter so the stopwatch and
+    # its corresponding RGBA frame are never blended between instants.
     c.start(still=.38,soft=4)
     c.camera(960,540,.917+.066*ramp(t,0,146),-.031+.061*ramp(t,0,154),.013,-.018,.009)
     a=window(t,-2,22,152,180)
@@ -234,8 +235,9 @@ def probe(c,t):
             c.line(px,-215,px,215,BLUE,1.6,a=.41)
             c.dot(px,py,13,BLUE,stroke=2.4)
             c.text(px-29,py-28,"[0, 0]",25,BLUE,600,"r","mono")
-            c.layer(print_probe(c,i*39),px,py,16*64,16*64)
-            c.text(293,212,["0.00 s","0.65 s"][i],28,SUB,570,"r","mono")
+            index=i*max(0,min(39,c.index-7229))
+            c.layer(print_probe(c,index),px,py,16*64,16*64)
+            c.text(293,212,f"{index/60:.2f} s",28,SUB,570,"r","mono")
     c.text(960,939,"assert_eq!(a.last(), b.last());",43,BLUE,600,face="mono",
            a=window(t,47,79,159,181))
 
