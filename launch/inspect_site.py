@@ -415,7 +415,16 @@ def checks(c):
     if c.index<REEL["run"]+711:return flyby(c,n-REEL["run"]-355,False)
     if c.index<REEL["review"]:return conflict(c,n-REEL["run"]-711)
     if c.index<EDITOR["fix"][0]:return review(c,n)
-    if c.index<REEL["fix"]:return type_take(c,"fix")
+    if c.index<REEL["fix"]:
+        type_take(c,"fix")
+        # The next request is a natural example of carrying an edit into
+        # a second check. Name the opt-in mode outside the editor. Its
+        # activation travels along the product's actual polished edge.
+        t=n-EDITOR["fix"][0]
+        a=window(t,6,27,151,187)
+        c.text(960,289,c.L("持续模式 · 多轮执行与检查","Persistent mode · Run, check, repeat"),
+               60,BLACK,649,a=a,maxw=1490)
+        return
     if c.index<REEL["deliver"]:return fix(c,n-REEL["fix"])
     return delivery(c,n-REEL["deliver"])
 

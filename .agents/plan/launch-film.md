@@ -41,3 +41,7 @@
 ## 长片合成进度
 
 万屏、落版与两版音轨已实现。2026-12-30 已完成每版 6,340 个 UHD 帧的第一次输出，包括 brief、files、data、team、run、review、fix、deliver、stage、source、coding、connect 和 github。光学底片在 `.cache/launch/optical/main/`，相机严禁使用替代帧。`launch/negative.py` 中的段名和命令顺序见[生产记录](../../docs/production.md)。脚本可按相同来源的回执续渲，改动输入后重跑相关段。时间线波形现在读取定稿后的两条独立音轨。补完 eight、glass、duet、closing 后还需渲染 intro、edit、handoff、brand、voice，再取每版正式的万屏素材和 wall。接下来测试编码，比较最终成片与源画面，逐帧解码，检查各版音画与片内表述，更新本机看片入口。
+
+## 更新到 bc03fba 后
+
+主线在 2026-12-30 补入持续模式。更新原生、指针、代码回执，覆盖前述 ec46893 基线。两版持续模式分别有 69 帧单圈光带，位于“只改手机底栏，再查一次”这句。Ultrahand 的三束扫光仍放在上一个复核请求里。十处无压缩对照最大色差 0。新定向测试的干净归档为 249 项过滤。两版键声与母带已更新。中英各 6,340 帧重新生成，镜头清单同前。另有 `launch/inspect_print.py`、`launch/detail.py` 和 `launch/screening.py`，需要在正式 MP4 出片后依次执行。`--bench` 和 `--mode layout` 仅用于早期验证，不能代替正式成片。每个文件是否通过以最新输出 SHA-256 对应的记录为准。

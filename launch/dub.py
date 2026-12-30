@@ -101,6 +101,13 @@ class Stage(Print):
                         x=self.rack.glint(note,.49,.81)
                         self.cue("edge",at+i+5+k*9,traverse(x,-.47,.59),.083-k*.011,wet=0.)
                     self.glide(at+i,at+i+65,.102,(-.81,.79),1.72)
+                if "persistent" in event:
+                    # One lap along the rim, as distinct from Ultrahand's
+                    # three straight passes. Turn at the right-hand button
+                    # and finish at the pointer without a second attack.
+                    self.glide(at+i,at+i+35,.072,(-.66,.66),1.45)
+                    self.light(at+i+32,80,.056,.62,.51,.2,.044,.84)
+                    self.glide(at+i+32,at+i+68,.068,(.66,-.66),1.58)
 
     def invitation(self):
         # Drift over the invitation, select the existing time and call up

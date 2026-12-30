@@ -36,7 +36,7 @@
     [4314, 4597, "只有一处漏改。手机报名页的底栏还是七点。", "One mismatch. The mobile sign-up footer still says 7 PM."],
     [4624, 4830, "把结果作为附件交给 Harness，只复核这一处。", "Attach the report in Harness. Review just the mismatch."],
     [4842, 4970, "第二位代理复核了冲突项。", "A second agent reviews the mismatch."],
-    [4990, 5164, "只改手机底栏，再查一次。", "Fix just the mobile footer and check again."],
+    [4989, 5167, "用支持持续模式的模型，改完底栏再查一次。", "A supported model can keep going. Fix and recheck."],
     [5178, 5372, "改一处时间，手机报名页随之更新。", "Edit one time field to update the mobile page."],
     [5385, 5617, "原样再跑同一个脚本。", "Run the same script again, unchanged."],
     [5636, 5770, "十二项全部通过。", "All twelve checks pass."],

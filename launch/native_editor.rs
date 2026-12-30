@@ -58,7 +58,13 @@ fn film_editor() -> Result<()> {
             // Supply the same one-shot activation that the production
             // tray can request. The renderer owns every light and colour.
             if cue["ultrahand"].as_bool() == Some(true) {
-                mode = activation::ULTRAHAND;
+                mode |= activation::ULTRAHAND;
+            }
+            // A later request can opt into sustained work with a model
+            // that advertises the capability. The real renderer samples
+            // its own single 1.15 s caustic, once, on the visible rim.
+            if cue["persistent"].as_bool() == Some(true) {
+                mode |= activation::PERSISTENT;
             }
             let now = start + std::time::Duration::from_secs_f64(i as f64 / 60.);
             frame.activation = light.sample(mode, true, now);

@@ -23,7 +23,7 @@ from continuity import EDITOR_REV, NATIVE
 
 OUT = NATIVE
 # Keep the source and outputs of the original stills intact. The later
-# update contains the Ultrahand animation in the production glass shader.
+# update contains both native activation effects in the glass shader.
 native.REV = EDITOR_REV
 native.SOURCE = native.CACHE / ("source-"+native.REV)
 CURSORS = "crates/computer-use/src/cursor/render.rs"
@@ -70,6 +70,11 @@ def cues():
                 # A mode selected through the tray/IPC can light up on the
                 # next visible frame. Do not replay it when reopening input.
                 frames[21]["ultrahand"] = True
+            if key=="fix":
+                # The second instruction has two steps. Follow the edit
+                # through the next check on a supported model. Use the
+                # actual one-shot rim, separately from the review sweeps.
+                frames[28]["persistent"] = True
             # The finger accelerates through each group of English letters.
             for i, part in enumerate(parts):
                 offset = start+(stop-start)*i/(len(parts)-1)
@@ -136,7 +141,8 @@ def check(cursor_only=False, editor_only=False):
             assert data["shot"] == take["name"]
             assert [act for _,act in data["actions"]]==["Voice","Send","Stop"]
             assert data["cards"] == take["cards"]
-            assert data["light_frames"]==(69 if take["cards"] else 0)
+            modes=[key for f in take["frames"] for key in ("ultrahand","persistent") if f.get(key)]
+            assert len(modes)<=1 and data["light_frames"]==69*len(modes)
             for frame in range(len(take["frames"])):
                 assert (OUT/take["name"]/f"{frame:04}.rgba").stat().st_size==3120*640*4
     if not editor_only:
