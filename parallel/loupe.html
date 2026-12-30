@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>CyberHand · 4K 原寸对照</title>
+<link rel="icon" href="../Artwork/pointer.png">
+<style>
+*{box-sizing:border-box}
+/* Preserve the measure while controls, fonts and the scroll gutter
+   settle. Otherwise a phone can reflow the timeline midway through a
+   comparison even though the underlying image has not changed. */
+html{scrollbar-gutter:stable}
+body{margin:0;min-height:100svh;color:#11233c;background:#eef5ff;
+ background-image:radial-gradient(ellipse 60% 70% at 87% 15%,#e4e3ff73,transparent),linear-gradient(138deg,#fbfdff,#e4efff 65%,#f3f2ff);
+ background-attachment:fixed;font:15px/1.5 "Segoe UI Variable","Microsoft YaHei UI",system-ui,sans-serif}
+main{max-width:1512px;margin:auto;padding:20px clamp(14px,4%,60px) 30px}
+button,a{font:inherit;background:none;color:inherit;border:none;margin:0;cursor:pointer;text-decoration:none}
+button:focus-visible,a:focus-visible,canvas:focus-visible{outline:3px solid #1168ce;outline-offset:2px}
+[hidden]{display:none!important}
+header,section,.buttons,.brand,.legend,footer,.summary{display:flex;align-items:center}
+header,section,footer{justify-content:space-between;gap:12px;flex-wrap:wrap}
+.brand{font-size:22px;font-weight:715;letter-spacing:-1px;gap:7px}
+.brand img{width:42px;height:42px;margin-left:-6px}
+header{margin-bottom:clamp(13px,3.6vh,40px)}
+a{font-weight:570;color:#174ea8}
+a:hover{text-decoration:underline}
+.brand{color:inherit}
+.brand:hover{text-decoration:none}
+.buttons{padding:4px;border-radius:25px;background:#dce8fa99;border:1px solid #fff;box-shadow:inset 0 1px 3px #29467515}
+.buttons button{color:#3a5476;font-weight:560;font-size:14px;white-space:nowrap;min-height:34px;
+ border-radius:21px;padding:6px 16px;font-variant-numeric:tabular-nums}
+.buttons button:hover{background:#ffffff70}
+.buttons button[aria-pressed=true]{background:white;color:#1349a5;box-shadow:0 2px 6px #30559326}
+h1{margin:0;font-size:clamp(26px,3vw,42px);line-height:1.25;font-weight:687;letter-spacing:-.043em}
+.summary{gap:20px;flex-wrap:wrap}
+.summary a{font-size:14px}
+#takes{display:flex;flex-wrap:wrap;gap:5px 25px;border-bottom:1px solid #bbcee5;margin:18px 0}
+#takes button{padding:10px 0 12px;font-weight:590;border-bottom:3px solid transparent;color:#445f80}
+#takes button:hover{color:#1d50af}
+#takes button[aria-pressed=true]{color:#1449a5;border-color:#235ec7}
+#takes b{font:500 13px Consolas,monospace;margin-right:7px;color:#547293}
+#stamp{color:#415875;font:550 14px/1.45 Consolas,monospace;letter-spacing:.01em}
+#current{margin-right:auto}
+#compare{position:relative;overflow:hidden;isolation:isolate;background:#e7f0fc;
+ border-radius:16px;margin:15px 0 12px;box-shadow:0 0 0 1px #fff,0 1px 3px #28426324,0 20px 54px -33px #31558a4a}
+canvas{display:block;outline-offset:-4px!important;touch-action:none}
+#scene{width:100%;height:clamp(280px,46vh,660px);image-rendering:pixelated}
+#scene[data-pan=true]{cursor:grab}
+#scene:active{cursor:grabbing}
+#edge{position:absolute;top:0;height:100%;width:40px;transform:translateX(-50%);
+ touch-action:none;cursor:ew-resize;display:grid;place-items:center;left:50%;padding:0}
+#edge:before{content:"";position:absolute;top:0;bottom:0;left:calc(50% - 1px);background:#fff;
+ box-shadow:0 0 0 1px #10386444,0 0 8px #19447f55;width:2px}
+#edge svg{width:37px;height:37px;border-radius:50%;background:#fff;z-index:1;
+ box-shadow:0 1px 2px #13345b4a,0 5px 13px #153b7740}
+#edge:focus-visible{outline:none}
+#edge:focus-visible svg{outline:3px solid #1763cc}
+#error{position:absolute;inset:0;display:grid;place-items:center;color:#9f1844;background:white}
+.legend{justify-content:space-between;font-weight:575;font-size:14px;padding:0 2px;gap:8px;color:#325374}
+.legend span:last-child{text-align:right}
+#map{width:auto;height:auto;max-width:60%;max-height:78px;box-shadow:0 0 0 1px #fff,0 2px 11px #24406317;
+ cursor:crosshair;border-radius:6px}
+#map[hidden]+span{margin-left:auto}
+#hint{color:#4a6383;font-size:14px;text-align:center;margin:14px 0 24px;text-wrap:balance}
+footer{border-top:1px solid #b8cfe6;padding-top:15px;font-size:14px;color:#486180}
+footer p{margin:0;max-width:74ch;text-wrap:pretty}
+@media(max-width:900px){
+ #stamp{width:100%}
+ #takes{gap:4px 18px}
+ .buttons button{padding:5px 12px}
+ #takes b{display:none}
+}
+@media(max-width:640px){
+ main{padding:10px 14px 30px}
+ .brand{font-size:19px;gap:3px}
+ .brand img{width:34px;height:34px;margin-left:-3px}
+ .buttons{padding:3px}
+ .buttons button{font-size:13px;min-height:30px;padding:5px 10px}
+ #takes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:16px 0 13px;gap:3px 8px}
+ #takes button{font-size:13px;line-height:1.3;padding:5px 0;border-width:2px}
+ header,section{gap:7px}
+ .summary{gap:12px}
+ #stamp{font-size:13px}
+ #compare{border-radius:11px;margin:10px 0}
+ #scene{height:clamp(208px,38svh,360px)}
+ #edge svg{width:30px;height:30px}
+ .legend{font-size:12px}
+ #map{max-width:48%;max-height:54px}
+ #hint{font-size:13px;margin:11px 0 17px}
+ footer{font-size:13px}
+}
+@media(max-width:385px){
+ .buttons button{padding:4px 7px;font-size:12px}
+ .summary a{font-size:12px}
+ #takes button{font-size:12px}
+}
+/* Round the frame of the viewport, not any source pixels. This works
+   with integral and fractional browser scaling. Device-pixel alignment
+   in the ResizeObserver below remains the authority for the canvas. */
+@supports(height:round(nearest,10px,1px)){
+ #scene{height:round(nearest,clamp(280px,46vh,660px),1px)}
+ @media(max-width:640px){
+  #scene{height:round(nearest,clamp(208px,38svh,360px),1px)}
+ }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <a class="brand" href="../index.html" id="brand"><img alt="" src="../Artwork/pointer.png">CyberHand</a>
+  <div class="buttons" role="group" aria-label="Language">
+    <button id="lang-zh" lang="zh-CN">中文</button><button id="lang-en" lang="en">English</button>
+  </div>
+</header>
+<section>
+  <h1 id="title"></h1>
+  <div class="summary"><a id="sheet" target="_blank" rel="noopener"></a><a id="movie"></a></div>
+</section>
+<nav id="takes"></nav>
+<section>
+  <span id="stamp" aria-live="polite"></span>
+  <div id="current" class="buttons" role="group">
+    <button id="before"></button><button id="split"></button><button id="after">MP4</button>
+  </div>
+  <div id="zoom" class="buttons" role="group">
+    <button id="fit"></button><button id="one">1:1</button><button id="two">2×</button><button id="four">4×</button>
+  </div>
+</section>
+<div id="compare">
+  <canvas id="scene" tabindex="0"></canvas>
+  <button id="edge" role="slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+    <svg aria-hidden="true" viewBox="0 0 40 40">
+      <path d="M15 15l-5 5 5 5m10-10 5 5-5 5" fill="none" stroke="#174c9f" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+  </button>
+  <div id="error" role="alert" hidden></div>
+</div>
+<div class="legend">
+  <span id="left"></span>
+  <canvas id="map" aria-hidden="true"></canvas>
+  <span id="right"></span>
+</div>
+<p id="hint"></p>
+<footer>
+  <p id="note"></p>
+  <a id="raw" download></a>
+  <a id="decoded" download></a>
+</footer>
+</main>
+<script>
+
+// Both images are local files. No web server, external script or pixel
+// readback is needed, including when the viewer opens this via file://.
+const shots=/*VIEWS*/null;
+const $=id=>document.getElementById(id);
+const scene=$("scene"), overview=$("map"), edge=$("edge");
+const modes=["before","split","after"], scales=["fit","one","two","four"];
+const anchors={input:[.174,.47],brush:[.585,.47],splice:[.434,.525],inside:[.49,.46],
+        hands:[.52,.44],stage:[.533,.495],command:[.46,.325],phone:[.82,.611],
+        rust:[.338,.62],pointer:[.31,.25],persistent:[.192,.38],screens:[.5,.5]};
+const restrict=(x,a,b)=>Math.min(b,Math.max(a,x));
+let lang=location.hash.startsWith("#en")?"en":"zh";
+let shot=shots.find(s=>location.hash.split("/")[1]===s.id)||shots[0];
+let [px,py]=anchors[shot.id];
+let zoom=1,mode="split",edgeAt=.5,images=[],ticket=0,last,physical;
+const L=(z,e)=>lang==="zh"?z:e;
+const role=(id,z,e)=>$(id).setAttribute("aria-label",L(z,e));
+function toggle(id,state){$(id).setAttribute("aria-pressed",String(state))}
+function label(id,z,e){$(id).textContent=L(z,e)}
+function text(){
+  document.documentElement.lang=L("zh-CN","en");
+  toggle("lang-en",lang==="en");
+  toggle("lang-zh",lang==="zh");
+  label("title","4K 原寸对照","4K print comparison");
+  document.title="CyberHand · "+$("title").textContent;
+  label("sheet","四格原图","Detail sheet");
+  label("movie","返回影片","Watch film");
+  $("movie").href=$("brand").href="../index.html#"+lang;
+  $("sheet").href="CyberHand-"+lang+"-details.png";
+  label("before","压缩前","Source");
+  label("split","对照","Split");
+  label("fit","适应","Fit");
+  label("raw","原画面 PNG","Source PNG");
+  label("decoded","成片 PNG","MP4 frame PNG");
+  label("note","每组图片取自同一帧、同一位置。成片先按 BT.709 还原整帧，再原尺寸裁切。两张图都没有额外锐化。",
+       "Each pair shows the same area of the same frame. The MP4 was decoded in BT.709 before cropping. Neither image has been sharpened.");
+  role("current","画面来源","Image source");
+  role("zoom","缩放比例","Magnification");
+  role("edge","拖动调整分界线","Move the divider");
+  role("takes","取景","Crops");
+  role("scene","用方向键移动画面","Use arrow keys to pan");
+  const names={
+    input:["输入框","Input"],brush:["点睛","Ink"],splice:["轨道","Tracks"],inside:["递归预览","Recursion"],
+    hands:["协作","Team"],stage:["舞台","Stage"],command:["脚本","Script"],phone:["手机网页","Mobile"],
+    rust:["Rust 代码","Rust"],pointer:["光标尖端","Tip"],persistent:["持续模式","Persistent"],screens:["屏幕群","Screens"]
+  };
+  $("takes").replaceChildren(...shots.map((s,i)=>{
+    const btn=document.createElement("button"), index=document.createElement("b");
+    index.textContent=String(i+1).padStart(2,"0");
+    btn.append(index,L(...names[s.id]));
+    btn.setAttribute("aria-pressed",String(s===shot));
+    btn.onclick=()=>{
+      if(shot===s)return;
+      shot=s;[px,py]=anchors[s.id];
+      edgeAt=.5;
+      load();
+      // Retain keyboard focus when refreshing the filmstrip.
+      $("takes").children[i].focus({preventScroll:true});
+    };
+    return btn;
+  }));
+  $("stamp").textContent=shot.time+"    /    #"+String(shot.n).padStart(4,"0")+"    /    "+shot.size.join(" × ");
+  scene.setAttribute("aria-label",L(...shot.title)+". "+scene.getAttribute("aria-label"));
+}
+function update(){
+  modes.forEach(id=>toggle(id,id===mode));
+  scales.forEach((id,i)=>toggle(id,[0,1,2,4][i]===zoom));
+  edge.hidden=mode!=="split";
+  $("left").textContent=mode==="after"?"":L("压缩前","Source");
+  $("right").textContent=mode==="before"?"":L("4K 成片","4K MP4");
+  draw();
+}
+async function load(){
+  const token=++ticket;
+  text();
+  images=[];last=undefined;
+  scene.dataset.loaded="false";
+  scene.getContext("2d").clearRect(0,0,scene.width,scene.height);
+  overview.hidden=true;
+  $("error").hidden=true;
+  const stem=lang+"/"+shot.name;
+  $("raw").href=stem+"-source.png";
+  $("decoded").href=stem+".png";
+  const pair=[$("raw"),$("decoded")].map(link=>{
+    const im=new Image();
+    im.src=link.href;
+    return im;
+  });
+  try{
+    await Promise.all(pair.map(im=>im.decode()));
+    if(token!==ticket)return;
+    for(const im of pair)if(im.naturalWidth!==shot.size[0]||im.naturalHeight!==shot.size[1])throw Error("Wrong size");
+    images=pair;
+    update();
+    scene.dataset.loaded="true";
+    // Updating the URL is optional. A file viewer may disallow history
+    // changes. The selected pictures are still fully usable offline.
+    try{history.replaceState(null,"","#"+lang+"/"+shot.id)}catch{}
+  }catch{
+    if(token!==ticket)return;
+    label("error","无法读取原尺寸裁片，请检查 Proof 目录。","Check the PNG files in the Proof folder.");
+    $("error").hidden=false;
+  }
+}
+// The canvas bitmap is in device pixels. Use integer source placement
+// and nearest-neighbour at all three inspection scales. Only Fit and
+// the separate navigator resample the images.
+function draw(){
+  if(!images.length)return;
+  const r=scene.getBoundingClientRect(), dpr=window.devicePixelRatio||1;
+  // In fractional layout the browser snaps each edge separately. A
+  // bitmap sized from the rounded width alone can be off by one pixel,
+  // causing the entire image to be filtered again by the compositor.
+  const aligned=(size,lo,hi)=>Math.abs(size-(hi-lo)*dpr)<=1?size:
+    Math.round(hi*dpr)-Math.round(lo*dpr);
+  const W=aligned(physical?.inlineSize,r.left,r.right);
+  const H=aligned(physical?.blockSize,r.top,r.bottom);
+  if(W===0||H===0)return;
+  const [w,h]=shot.size;
+  const k=zoom||Math.min(W/w,H/h);
+  if(scene.width!==W)scene.width=W;
+  if(scene.height!==H)scene.height=H;
+  const axis=(windowSize,imageSize,anchor)=>{
+    const span=Math.round(k*imageSize);
+    if(span<=windowSize)return Math.floor((windowSize-span)/2);
+    return restrict(Math.round(windowSize*.5-span*anchor),windowSize-span,0);
+  };
+  const x=axis(W,w,px),y=axis(H,h,py),dw=Math.round(w*k),dh=Math.round(h*k);
+  const centerX=(W*.5-x)/dw,centerY=(H*.5-y)/dh;
+  last={W,H,dw,dh,centerX,centerY};
+  const pan=dw>W||dh>H;
+  scene.dataset.pan=String(pan);
+  const help=mode==="split"?L("拖动白线对照。","Drag the divider to compare. "):"";
+  const hint=help+(pan?L("拖动画面或点击缩略图移动视野。","Drag the picture or use the thumbnail to pan."):
+    zoom===0?L("选 1:1 查看像素。","Select 1:1 for actual pixels."):L("选 2× 检查边缘。","Select 2× to inspect edges."));
+  if($("hint").textContent!==hint)$("hint").textContent=hint;
+  const g=scene.getContext("2d");
+  g.clearRect(0,0,W,H);
+  g.imageSmoothingEnabled=!zoom;
+  if(!zoom)g.imageSmoothingQuality="high";
+  const pos=Math.round(W*edgeAt);
+  if(mode!=="before")g.drawImage(images[1],x,y,dw,dh);
+  if(mode!=="after"){
+    g.save();
+    if(mode==="split"){
+      g.beginPath();g.rect(0,0,pos,H);g.clip();
+    }
+    g.drawImage(images[0],x,y,dw,dh);
+    g.restore();
+  }
+  edge.style.left=(100*edgeAt)+"%";
+  edge.setAttribute("aria-valuenow",String(Math.round(100*edgeAt)));
+  overview.hidden=!pan;
+  if(!pan)return;
+  // The navigation box shows the visible part of the *picture*. A blue
+  // stroke never touches the inspected pixels in the main canvas.
+  const scale=Math.min(420/w,78/h);
+  const nw=Math.round(w*scale),nh=Math.round(h*scale);
+  const W2=Math.round(nw*dpr),H2=Math.round(nh*dpr);
+  if(overview.width!==W2)overview.width=W2;
+  if(overview.height!==H2)overview.height=H2;
+  overview.style.width=nw+"px";
+  overview.style.maxHeight="none";
+  const m=overview.getContext("2d");
+  m.drawImage(images[mode==="before"?0:1],0,0,W2,H2);
+  const u=Math.max(0,-x/dw)*W2,v=Math.max(0,-y/dh)*H2;
+  const a=Math.min(1,W/dw)*W2,b=Math.min(1,H/dh)*H2;
+  m.beginPath();m.rect(0,0,W2,H2);m.rect(u,v,a,b);
+  m.fillStyle="#041b4273";m.fill("evenodd");
+  m.lineWidth=2*dpr;m.strokeStyle="#1364d9";
+  m.strokeRect(u+dpr,v+dpr,a-2*dpr,b-2*dpr);
+}
+function drag(element,begin){
+  element.addEventListener("pointerdown",e=>{
+    if(!last||!e.isPrimary||e.button!==0)return;
+    element.setPointerCapture(e.pointerId);
+    const move=begin(e);
+    move(e);
+    element.onpointermove=event=>{if(element.hasPointerCapture(event.pointerId))move(event)};
+    element.onlostpointercapture=()=>{element.onpointermove=null};
+  });
+}
+drag(edge,()=>{
+  const r=scene.getBoundingClientRect();
+  return e=>{edgeAt=restrict((e.clientX-r.x)/r.width,0,1);draw()};
+});
+drag(scene,start=>{
+  if(scene.dataset.pan!=="true")return ()=>{};
+  const {centerX,centerY,dw,dh}=last;
+  const dpr=window.devicePixelRatio||1;
+  return e=>{
+    px=restrict(centerX-(e.clientX-start.clientX)*dpr/dw,0,1);
+    py=restrict(centerY-(e.clientY-start.clientY)*dpr/dh,0,1);
+    draw();
+  };
+});
+drag(overview,()=>{
+  const r=overview.getBoundingClientRect();
+  return e=>{px=restrict((e.clientX-r.x)/r.width,0,1);py=restrict((e.clientY-r.y)/r.height,0,1);draw()};
+});
+edge.onkeydown=e=>{
+  const next={ArrowLeft:edgeAt-.02,ArrowRight:edgeAt+.02,ArrowDown:edgeAt-.02,ArrowUp:edgeAt+.02,Home:0,End:1}[e.key];
+  if(typeof next!=="number")return;
+  e.preventDefault();edgeAt=restrict(next,0,1);draw();
+};
+scene.onkeydown=e=>{
+  if(e.key==="Home"||e.key==="End"){
+    e.preventDefault();px=py=e.key==="Home"?0:1;draw();return;
+  }
+  const delta={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+  if(!last||!delta)return;
+  e.preventDefault();
+  px=restrict(last.centerX+delta[0]*last.W*.18/last.dw,0,1);
+  py=restrict(last.centerY+delta[1]*last.H*.18/last.dh,0,1);
+  draw();
+};
+for(const l of ["zh","en"])$("lang-"+l).onclick=()=>{if(l!==lang){lang=l;load()}};
+for(const id of modes)$(id).onclick=()=>{mode=id;update()};
+scales.forEach((id,i)=>$(id).onclick=()=>{zoom=[0,1,2,4][i];update()});
+const viewport=new ResizeObserver(([entry])=>{
+  physical=entry.devicePixelContentBoxSize?.[0];
+  draw();
+});
+try{viewport.observe(scene,{box:"device-pixel-content-box"})}
+catch{viewport.observe(scene)}
+window.addEventListener("resize",draw);
+load();
+</script>
+</body>
+</html>
