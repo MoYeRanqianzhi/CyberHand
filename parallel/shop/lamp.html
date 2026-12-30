@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="{{lang}}">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{model}} · Candeo</title>
+<style>
+@font-face{font-family:Display;src:url("/face.ttf");font-weight:100 900}
+*{box-sizing:border-box}
+:root{font-family:Display,"Noto Sans SC","Microsoft YaHei",sans-serif;color:#112038;
+  font-size:clamp(14px,1.57vw,24px);font-weight:490;
+  letter-spacing:-.02em;font-variant-numeric:tabular-nums;background:#fdfcfb}
+body{margin:0}
+header,footer,nav,.pair,.row,.specs,.brand,.dots,.swatch{display:flex;align-items:center}
+header,footer,.pair,.row,.specs{justify-content:space-between}
+header{margin:0 4.2vw;height:11vh;border-bottom:1px solid #ccd1d7}
+.brand{gap:.37em;font-size:1.38rem;font-weight:670;letter-spacing:-.048em}
+.mark{width:1.05em;height:1.05em;border-radius:100%;background:#173565;
+  clip-path:polygon(0 0,100% 0,100% 47%,50% 47%,50% 53%,100% 53%,100% 100%,0 100%)}
+nav{font-size:.86rem;gap:2.55em}
+nav b{font-weight:640}
+a{color:inherit;text-decoration:none}
+svg{width:1.4em;height:1.4em;vertical-align:middle;stroke-width:1.6;stroke:currentColor;fill:none}
+main{margin:4.6vh 4.2vw 3.8vh;display:grid;grid-template-columns:55% 1fr;align-items:center;gap:6.7%}
+figure{margin:0;position:relative;overflow:hidden;border-radius:.85rem}
+img{display:block;width:100%;height:73.3vh;object-fit:cover}
+figcaption{position:absolute;bottom:1.06rem;left:1.18rem;right:1.18rem;
+  display:flex;justify-content:space-between;align-items:center;font-size:.76em;color:#21374f}
+figure small{background:#ffffffa3;border:1px solid #ffffffb3;border-radius:3em;padding:.31em .91em}
+aside{padding:.3em 1.08em 0 0}
+.kicker,footer,dt{color:#536175;font-weight:470}
+.kicker{font-size:.88em}
+h1{font-weight:612;font-size:3.22em;letter-spacing:-.059em;margin:.18em 0 .26em;line-height:1.03}
+:lang(zh) h1{font-size:2.75em;letter-spacing:-.025em}
+.pair{margin-top:.51em}
+b{font-weight:605}
+.unit{font-size:1.35em;letter-spacing:-.035em}
+.item{font-size:.86em;color:#5a687d}
+.rule{height:1px;background:#d6dae2;margin:1.14em 0}
+.swatch{gap:.71em;line-height:1.3}
+.dots{gap:.60em;margin:.75em 0 .85em}
+.dot{display:block;border:1px solid #18233717;border-radius:100%;width:1.32em;height:1.32em}
+.dot.active{outline:.081em solid #132335;outline-offset:2.85px}
+.row{margin:.96em 0}
+dd,dt{margin:0}
+dl{margin:0}
+dd{font-weight:606}
+.delivery{color:#00684d}
+footer{font-size:.77em;border-top:1px solid #dbe1e9;margin:0 4.2vw;padding-top:1.34em}
+button{color:white;background:#152845;border:0;font:inherit;font-weight:573;
+  display:flex;align-items:center;justify-content:space-between;width:100%;
+  border-radius:3em;padding:.77em 1.45em;margin-top:1.3em}
+button[aria-pressed=true]{background:#036b54}
+@media(max-aspect-ratio:4/5){
+  :root{font-size:16.5px}
+  header{margin:0 5vw;height:7.6vh}
+  nav a,footer{display:none}
+  main{margin:1.8vh 5vw 0;display:block}
+  img{height:39.7vh}
+  aside{padding:1.21em .28em .5em}
+  h1,:lang(zh) h1{font-size:2.18em;margin:.28em 0 .12em}
+  .kicker{font-size:.81em}
+  .row{margin:.54em 0}
+  .rule{margin:.85em 0}
+  .pair{margin:.5em 0 .25em}
+  .dot{width:1.17em;height:1.17em}
+  .dots{margin:.6em 0}
+  button{margin-top:.96em}
+}
+</style>
+<header><span class="brand"><span class="mark"></span>Candeo</span>
+<nav><a href="/">{{shop}}</a><a href="/"><b>{{lamps}}</b></a><a href="/">{{studio}}</a>
+<svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg></nav></header>
+<main data-sku="{{id}}">
+  <figure><img src="/img/{{id}}.jpg" alt="{{model}}"><figcaption><small>{{id}} / 96</small><svg viewBox="0 0 24 24"><path d="M3 10V3h7M14 3h7v7M21 14v7h-7M10 21H3v-7"/></svg></figcaption></figure>
+  <aside>
+    <div class="kicker">{{category}}</div>
+    <h1>{{model}}</h1>
+    <div class="pair"><b class="unit" data-unit="{{unit}}">¥{{unit}}</b><span class="item">{{each}}</span></div>
+    <div class="rule"></div>
+    <div class="swatch">{{finish}} <b data-color="{{code}}">{{color}}</b></div>
+    <div class="dots">{{dots}}</div>
+    <div class="rule"></div>
+    <dl>
+      <div class="row"><dt>{{available}}</dt><dd data-stock="{{stock}}">{{stock}} {{units}}</dd></div>
+      <div class="row"><dt>{{date}}</dt><dd class="delivery" data-day="{{day}}">{{when}}</dd></div>
+      <div class="row"><dt>{{freight}}</dt><dd data-shipping="{{shipping}}">¥{{shipping}}</dd></div>
+    </dl>
+    <button type="button" aria-pressed="false"><span>{{save}}</span>
+      <svg viewBox="0 0 24 24"><path d="M12 3v18M3 12h18"/></svg></button>
+  </aside>
+</main>
+<footer><span>{{series}}</span><span>{{study}}</span></footer>
+<script>
+const save=document.querySelector("button")
+save.addEventListener("click",()=>{
+  const active=save.getAttribute("aria-pressed")!=="true"
+  save.setAttribute("aria-pressed",String(active))
+  save.firstElementChild.textContent=active?"{{added}}":"{{save}}"
+})
+</script>
+</html>
