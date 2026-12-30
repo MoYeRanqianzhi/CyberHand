@@ -7,6 +7,33 @@ use std::fs;
 use tempfile::tempdir;
 
 #[test]
+fn persistent_capability_is_explicit_and_independent_of_effort() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path();
+    fs::write(
+        path.join("config.json"),
+        r#"{"agent":{"persistent":true,"effort":"max","model":"lab/first"}}"#,
+    )?;
+    let model =
+        serde_json::json!({"id":"first","supports_persistent":true,"efforts":["low","max"]});
+    let catalog = |m| serde_json::json!({"providers":{"lab":{"api":"openai-responses","models":[m,{"id":"gpt-6.3-astra"}]}}});
+    let config = Config::with_catalog(path, catalog(model.clone()))?;
+    assert!(config.agent.persistent && config.models["lab/first"].supports_persistent);
+    assert_eq!(config.agent.effort.as_deref(), Some("max"));
+    assert!(!config.models["lab/gpt-6.3-astra"].supports_persistent);
+    for (key, value) in [
+        ("api", serde_json::json!("openai-completions")),
+        ("tools", serde_json::json!(false)),
+        ("efforts", serde_json::json!(["persistent"])),
+    ] {
+        let mut bad = model.clone();
+        bad[key] = value;
+        assert!(Config::with_catalog(path, catalog(bad)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn configuration_keys_are_unique_in_each_object_before_maps_are_built() -> Result<()> {
     let dir = tempdir()?;
     let models = dir.path().join("models.jsonc");

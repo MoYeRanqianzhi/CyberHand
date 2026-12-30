@@ -1,6 +1,8 @@
 //! Decode transport framing independently of the provider event vocabulary.
 //! In particular, TCP chunk boundaries need not coincide with UTF-8 or CRLF.
-use super::{Api, Event, MAX_RESPONSE, Transient, decode::Decoder, retry};
+#[cfg(test)]
+use super::Api;
+use super::{Event, MAX_RESPONSE, Transient, decode::Decoder, retry};
 use anyhow::{Context, Result, ensure};
 use reqwest::Response;
 use serde_json::Value;
@@ -97,10 +99,6 @@ impl Stream {
             sse: Sse::default(),
             received: 0,
         }
-    }
-
-    pub(super) async fn new(api: Api, response: Response) -> Result<Self> {
-        Self::with_decoder(Decoder::new(api), response).await
     }
 
     pub(super) async fn with_decoder(mut decoder: Decoder, response: Response) -> Result<Self> {

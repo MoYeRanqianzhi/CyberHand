@@ -133,6 +133,9 @@ pub struct Agent {
     /// Encourage parallel work in the main agent. This affects its
     /// instructions only, never model selection, cost settings or limits.
     pub ultrahand: bool,
+    /// Preference for the lead agent. Availability is always checked
+    /// against the selected deployment, even after a model switch.
+    pub persistent: bool,
     pub shell: bool,
     pub shell_program: ShellProgram,
     pub file_access: FileAccess,
@@ -156,6 +159,7 @@ impl Default for Agent {
             model: String::new(),
             effort: None,
             ultrahand: false,
+            persistent: false,
             shell: true,
             shell_program: ShellProgram::Auto,
             file_access: FileAccess::Full,

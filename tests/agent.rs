@@ -1279,6 +1279,128 @@ async fn ordinary_agent_cannot_invoke_a_hidden_harness_script() -> Result<()> {
 }
 
 #[tokio::test]
+async fn persistent_reuses_one_deadline_preserves_items_and_restores_effort() -> Result<()> {
+    let peer = Peer::new().await?;
+    peer.write(
+        "models.json",
+        json!({"providers":{"local":{"base_url":peer.url(),
+        "api":"openai-responses","models":[
+            {"id":"lead","supports_persistent":true,"efforts":["low","max"],"web_search":true},
+            {"id":"limited","efforts":["low"],"default_effort":"low"}
+        ]}}}),
+    )?;
+    peer.configure(
+        json!({"model":"local/lead","persistent":true,"ultrahand":true,"effort":"max"}),
+    )?;
+    let clock = |body: &Value| {
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["type"] == "clock")
+            .count()
+    };
+    let proc = peer.start(&["verify"], None).await?;
+    let first = peer.request().await?;
+    let reasoning = json!({"experimental":{"persistent":{"deadline":"24h"}}});
+    assert_eq!(first.body["reasoning"], reasoning);
+    assert_eq!(clock(&first.body), 1);
+    assert!(first.body.get("reasoning_deadline").is_none());
+    assert_eq!(first.body["store"], false);
+    assert_eq!(first.body["include"][0], "reasoning.encrypted_content");
+    assert!(
+        first.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["type"].as_str().unwrap().starts_with("web_search"))
+    );
+    let instructions = first.body["instructions"].clone();
+    assert!(instructions.to_string().contains("Persistent mode is on"));
+    assert!(instructions.to_string().contains("Ultrahand mode is on"));
+    let deadline = (time::OffsetDateTime::now_utc() + time::Duration::hours(24))
+        .format(&time::format_description::well_known::Rfc3339)?;
+    let items = json!([
+        {"type":"reasoning_deadline","id":"rd_test","deadline":deadline},
+        {"type":"reasoning","id":"rs_test","summary":[],"encrypted_content":"opaque-proof"},
+        {"type":"clock_call","id":"clock_test","status":"completed"},
+        {"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking."}]},
+        {"type":"function_call","name":"read","call_id":"test","arguments":"{\"path\":\".\"}"}
+    ]);
+    first
+        .answer(json!({"status":"completed","output":items}))
+        .await?;
+    let next = peer.request().await?;
+    assert_eq!(next.body["reasoning"], reasoning);
+    assert_eq!(next.body["instructions"], instructions);
+    assert_eq!(clock(&next.body), 1);
+    assert_eq!(
+        next.items()
+            .iter()
+            .filter(|v| v["type"] == "reasoning_deadline")
+            .count(),
+        1
+    );
+    let start = next
+        .items()
+        .iter()
+        .position(|v| v["id"] == "rd_test")
+        .unwrap();
+    assert_eq!(&next.items()[start..start + 5], items.as_array().unwrap());
+    assert_eq!(next.items()[start + 5]["type"], "function_call_output");
+    assert_eq!(next.items()[start + 5]["call_id"], "test");
+    assert_eq!(
+        next.items()
+            .iter()
+            .filter(|v| v["type"] == "function_call_output")
+            .count(),
+        1
+    );
+    next.answer(json!({"status":"completed","output":[
+        {"type":"function_call","name":"handoff","call_id":"done","arguments":json!({"completed":true,"text":"ok"}).to_string()}
+    ]})).await?;
+    let result = end(proc, true).await?;
+    assert_eq!(result["persistent"], true);
+    assert_eq!(result["effort"], "max");
+    assert!(!peer.history(&result)?.contains("opaque-proof"));
+    for (args, level) in [
+        (
+            vec![
+                "--persistent=false",
+                "--session",
+                result["session"].as_str().unwrap(),
+                "resume",
+            ],
+            "max",
+        ),
+        (vec!["--model", "local/limited", "other"], "low"),
+    ] {
+        let proc = peer.start(&args, None).await?;
+        let request = peer.request().await?;
+        assert_eq!(clock(&request.body), 0);
+        assert!(request.body.get("reasoning_deadline").is_none());
+        assert_eq!(request.body["reasoning"]["effort"], level);
+        assert!(!request.body.to_string().contains("Persistent mode is on"));
+        request.handoff("done").await?;
+        end(proc, true).await?;
+    }
+    let proc = peer
+        .start(
+            &["--model", "local/limited", "--persistent", "reject"],
+            None,
+        )
+        .await?;
+    let failure = end(proc, false).await?;
+    assert!(
+        failure
+            .to_string()
+            .contains("persistent mode is unavailable"),
+        "{failure}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn ultrahand_only_guides_the_lead_when_delegation_is_available() -> Result<()> {
     let peer = Peer::new().await?;
     for (enabled, slots, flag, expected) in [

@@ -147,6 +147,11 @@ impl Setup<'_> {
         } else {
             prompt.push_str(CLI_HANDOFF);
         }
+        if client.persistent() {
+            // Keep the prefix stable through tool continuations and
+            // compaction. The hosted clock and runtime tail supply time.
+            prompt.push_str("\n\nPersistent mode is on. Follow the user's goal through execution and verification. Work through recoverable setbacks and pursue useful next steps within scope. Respect the user's limits and stop requests. Use the clock to plan around the deadline. Finish as soon as the goal is met or further progress needs the user.");
+        }
         // Only the lead agent coordinates the work. In particular, do
         // not amplify the preference recursively, advertise workflows
         // to CLI runs, or suggest delegation on the duplex voice path
@@ -178,7 +183,9 @@ impl Setup<'_> {
             model.name, model.id, model.provider
         )
         .unwrap();
-        if let Some(level) = client.effort() {
+        if client.persistent() {
+            prompt.push_str("Reasoning: persistent (up to 24 hours for this request)\n");
+        } else if let Some(level) = client.effort() {
             writeln!(prompt, "Reasoning effort: {level}").unwrap();
         }
         writeln!(

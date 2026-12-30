@@ -263,6 +263,9 @@ struct Host {
     // next to the active profile so same-profile children use the same
     // reasoning budget, independently of the provider's default.
     effort: Option<String>,
+    // Only a lead request with its own deadline may use the long loop.
+    // A child sees the same configuration but owns a regular client.
+    persistent: bool,
     branch: Option<Rc<children::Branch>>,
     interaction: Option<interaction::Interaction>,
     prefix: Option<conversation::Prefix>,
@@ -315,6 +318,7 @@ impl Host {
             log,
             profile,
             effort: None,
+            persistent: false,
             images,
             voice: false,
             answers: vec![],
@@ -470,7 +474,11 @@ impl Host {
         self.resume_prefix(client, &instructions, &tools, &mut history)?;
         self.request_id = self.log.next_id();
         self.effort = client.effort().map(str::to_owned);
+        self.persistent = client.persistent();
         let mut meta = json!({"model":self.profile,"voice":self.voice,"effort":self.effort});
+        if self.persistent {
+            meta["persistent"] = json!(true);
+        }
         self.mark_user_voice(&mut meta);
         if let Some(branch) = &self.branch {
             meta["parent"] = json!(branch.parent_id);
@@ -528,6 +536,7 @@ impl Host {
         };
         let result = tokio::select! {
             biased;
+            _ = client.persistent_expired() => Err(anyhow::anyhow!("persistent reasoning deadline reached")),
             result = Box::pin(core::run(&client, &id, context, self, &mut stats)) => result,
             result = Box::pin(share) => result,
         };
@@ -555,6 +564,9 @@ impl Host {
         report["session"] = json!(id);
         report["model"] = json!(self.profile);
         report["effort"] = json!(self.effort);
+        if self.persistent {
+            report["persistent"] = json!(true);
+        }
         report["workspace"] = json!(self.env.root);
         report["usage"] = json!(stats.usage);
         report["context_tokens"] = json!(self.metrics.context_tokens);
@@ -768,7 +780,13 @@ impl Runtime for Host {
         Ok(records)
     }
     async fn observe(&mut self, turn: core::TurnInfo) -> Result<View> {
-        ensure!(self.turns < 256, "agent turn limit reached without handoff");
+        // The persistent client enforces one wall-clock budget across
+        // requests, tools and retries. Keep ordinary and child runs on
+        // the original guard even when the parent uses a long deadline.
+        ensure!(
+            self.persistent || self.turns < 256,
+            "agent turn limit reached without handoff"
+        );
         let text = self.runtime_status(turn);
         let mut parts = self.next_media.clone();
         parts.push(Arc::new(Part::Text { text }));
@@ -1061,6 +1079,12 @@ async fn run_request(
     } else {
         Environment::client(&config, &home, &profile, effort.as_deref(), message.content)?
     };
+    // Opt in here, outside Environment::client, which is also used by
+    // children. A saved preference can remain set across profile changes
+    // without broadening a gateway's declared capabilities.
+    if config.agent.persistent && config.models[&profile].supports_persistent {
+        client.enable_persistent()?;
+    }
     ensure!(
         ui.is_some() || message.voice || has_text,
         "attachments require a text instruction; for a spoken request use --voice or JSON voice=true"
