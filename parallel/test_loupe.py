@@ -69,6 +69,10 @@ def check(cli,bench):
     names=[f"{CUTS[k][0]:04}-{k}" for k in ORDER if not bench or CUTS[k][0] in TEST]
     page=folder/"index.html"
     if bench:
+        # The short strip omits entire chapters. Keep the new voice meter,
+        # schedule and both presentations of the chart under test even
+        # when the editor runs only this quick round before the print.
+        assert all(CUTS[k][0] in TEST for k in ("voice","schedule","chart","stage","phone"))
         import artwork
         artwork.ART=CACHE/"art"
         artwork.ART.mkdir(parents=True,exist_ok=True)

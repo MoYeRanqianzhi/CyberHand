@@ -24,10 +24,13 @@ STAGE=CACHE/"encode"
 NAMES={3840:"4K60",1920:"1080p60"}
 TITLES={lang:"CyberHand | "+s for lang,s in TITLE.items()}
 LANGS={"zh":"zho","en":"eng"}
-# Moving glass, fine product text, hundreds of hands, a browser closeup,
-# a practical macro, Rust glyphs, and the version draft. Never put this
-# short discontinuous technical test in the delivery directory.
-TEST=[n for lo in (8,151,432,668,2957,3324,4414,4660,4763,5211) for n in range(lo,lo+60)]
+# Keep the four new launch details inside the short test as well. The
+# master shot numbers used in the loupe are 2182, 2647, 3500 and 3911.
+# Each interval is one second. Stop before a second chapter would begin
+# in the trial player. This discontinuous test stays out of the delivery.
+TEST=[n for lo in (8,151,432,668,2124,2618,3454,3878,4157,4524,5614,5860,5963,6411)
+      for n in range(lo,lo+60)]
+assert TEST==sorted(set(TEST)) and len(TEST)<PARTS["cut"][0]
 
 
 def path(lang,width):
