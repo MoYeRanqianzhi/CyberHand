@@ -156,6 +156,13 @@ def brief(c):
     n=c.n
     if c.index>=EDITOR["lead"][0]:
         type_take(c,"lead",True)
+        # Viewers encountering the name for the first time should know
+        # what is about to happen before the individual tasks start.
+        # This is an editorial super above the glass, outside the captured
+        # product region. Clear it as the actual instruction completes.
+        a=window(n,226,253,389,428)
+        c.text(960,286+27*(1-a),c.L("让 AI 直接操作电脑。","Let AI use your computer."),
+               c.L(74,81),BLACK,c.L(649,654),a=a,maxw=1490)
         return
     # Start in the invitation. Pull back just far enough to discover that
     # it is still a draft. Move the hand over the old time before the hotkey.

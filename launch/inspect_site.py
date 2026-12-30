@@ -139,11 +139,19 @@ def script_page(lang):
     p.icon("code",46,38,27,BLUE)
     p.text(81,38,JS.name,26,BLACK,570,face="mono")
     p.icon("more",1415,36,28,SUB)
-    for i,line in enumerate(lines[5:22]):
-        num=i+6
+    # Fold the viewport plumbing by its actual line numbers so a reader
+    # can see the loop, the comparison and the failing case in one view.
+    # Every visible character still comes from the executed file.
+    rows=(6,7,8,9,None,13,None,20,21,22,None,42,43,44,45,46,47)
+    assert "const sizes" in lines[5] and "issues.push" in lines[45]
+    for i,num in enumerate(rows):
         y=107+i*38
+        if num is None:
+            p.line(25,y,75,y,"#adc4df")
+            p.icon("more",127,y,28,MUTED)
+            continue
         p.text(64,y,str(num),20,MUTED,510,"r","mono")
-        syntax(p,106,y,line,26)
+        assert syntax(p,106,y,lines[num-1],26)<p.w-30
     return p
 
 
@@ -153,26 +161,32 @@ def launch(c,t):
     v=ease(t,11,95)
     c.start(still=.91,soft=4)
     c.camera(960,540,1.,-.071*v,.041*v,-.027*v,.012)
-    with c.place(960,540+43*v,mix(1920/1720,.847,v),alpha=1-ramp(t,216,277)):
+    with c.place(960,540+43*v,mix(1920/1720,.847,v),alpha=1-ramp(t,187,235)):
         signup(c)
     if t<25:
         c.layer(c.negative_frame("eight",337),960,540,1920,1080,a=1-ramp(t,1,25))
     c.camera()
     shadow=ramp(t,49,103)
-    c.box(960,540,1920,1080,"#eaf2ff",a=.58*shadow*(1-ramp(t,216,277)))
-    alpha=window(t,49,102,220,262)
+    c.box(960,540,1920,1080,"#eaf2ff",a=.58*shadow*(1-ramp(t,187,235)))
+    alpha=window(t,49,102,184,210)
     c.text(960,263,c.L("发布之前，检查所有页面。","Check every page before launch."),
            76,BLACK,654,a=alpha,maxw=1630)
-    terminal(c,t-55)
-    if t>213:
-        a=window(t,213,250,330,363)
-        with c.place(960,573+458*(1-ramp(t,213,268)),.96+.07*ramp(t,224,340),
+    # The terminal leaves through the upper edge. Its type and the
+    # incoming fold must never cross-dissolve over one another.
+    lift=ease(t,204,242)
+    if lift<1.:
+        with c.place(0,-684*lift,alpha=1-ramp(t,208,240)):
+            terminal(c,t-55)
+    if t>220:
+        a=window(t,220,252,330,361)
+        with c.place(960,573+713*(1-ramp(t,220,263)),.96+.07*ramp(t,224,340),
                      angle=.027-.044*ramp(t,223,358),alpha=a):
             c.layer(asset(c,script_page),0,0,1470,r=27,shadow=64)
             c.box(0,-251,1434,77,"#5096ec",a=.11,r=7)
-            c.box(0,-5,1434,38,"#5096ec",a=.1*ramp(t,254,282),r=7)
-            c.pointer(*arc(t,260,319,(-78,-211),(222,287),88),2.21,"code",a=window(t,232,257,316,345))
-            c.text(0,-463,c.L("3 个页面，4 种尺寸。","3 pages. 4 screen sizes."),66,BLACK,669)
+            c.box(0,300,1434,77,"#5096ec",a=.117*ramp(t,264,301),r=7)
+            c.pointer(*arc(t,260,319,(-78,-211),(266,307),124),2.21,"code",a=window(t,242,267,316,345))
+            c.text(0,-463,c.L("3 个页面，4 种尺寸。","3 pages. 4 screen sizes."),66,
+                   BLACK,669,a=ramp(t,239,259))
 
 
 def plate(c,j,idx,correct,checked,passed,alpha=1.):
@@ -210,26 +224,28 @@ def flyby(c,t,fixed):
     c.start(base="#c8dfef",still=.41,shine=.3,soft=4)
     c.camera(960,540,1.,.073*sin(t*.015),.053*cos(t*.013),-.022*sin(t*.018),.014)
     a=ramp(t,-8,14)
-    mark=0
+    # Scroll successive sets in phase. Even at half travel the previous
+    # phone must remain one entire screen pitch clear of its successor.
+    c.p["paper"]=c.t,float(c.w),1.,1.
     for idx,(w,h) in enumerate(SIZES):
         local=t-idx*85
-        if local< -12 or (local>=108 and idx<3):continue
+        if local< -16 or (local>=109 and idx<3):continue
         for j in range(3):
-            start=ease(local,-10+j*3,12+j*3)
-            end=ease(local,71+j*3,104+j*3) if idx<3 else 0.
-            at=start*(1-end)*a
+            start=ease(local,-14+j*3,14+j*3)
+            end=ease(local,71+j*3,99+j*3) if idx<3 else 0.
+            at=ramp(start,.09,.91)*(1-ramp(end,.09,.91))*a
             x=960+(j-1)*[633,616,552,485][idx]
-            y=548+(1-start)*652-636*end
+            y=548+(1-start)*795-795*end
             if at<.003:continue
             good=fixed or idx!=3 or j!=2
             check=ramp(local,18+20*j,32+20*j)
             with c.place(x,y,(.84+.16*start)*(1-.12*end),angle=.046*(1-at),
                          lift=-83*(1-at),alpha=at):
                 plate(c,j,idx,fixed,check,good)
-            if check>.5:mark=3*idx+j+1
+    c.p["paper"]=c.t,float(c.w),1.,0.
     # A clean optical ground above the pages, independent of camera angle.
     c.camera()
-    iw=min(3,max(0,int((t+2)//85)))
+    iw=min(3,max(0,int((round(t)-3)//85)))
     w,h=SIZES[iw]
     c.text(960,107,f"{w} × {h}",64,BLACK,651,face="en",a=a)
     c.text(155,106,"cyberhand run",34,BLUE,620,"l","mono",a=a)
@@ -371,9 +387,10 @@ def fix(c,t):
     correct=c.index>=REEL["fix"]+121
     raw=read(site(c.lang,correct)/"mobile-copy.json")["signup"]["time"]
     assert raw==time_text(c.lang,correct)
-    a=window(t,-1,28,194,245)
+    a=window(t,-1,28,166,211)
+    away=ease(t,153,211)
     c.camera(960,540,.945+.043*ramp(t,0,220),-.061,.016,-.022,.01)
-    with c.place(88+171*(1-a),185,alpha=a):
+    with c.place(88+171*(1-a)-1008*away,185,alpha=a):
         c.layer(asset(c,fix_page),421,354.5,842,r=31,shadow=61)
         start=108+metrics('    "time": ',44,510,"mono")
         w=metrics('"'+raw+'"',44,510,"mono")
@@ -381,7 +398,7 @@ def fix(c,t):
         c.text(start,346,'"'+raw+'"',44,OK if correct else MARK,580,"l","mono",track=0)
         c.box(start+w+4,346,3,54,BLUE,a=window(t,119,122,159,173))
         c.pointer(*arc(t,20,74,(324,512),(start+w,358),62),2.48,"code",a=window(t,12,34,132,174))
-    with c.place(177*(1-a),0,alpha=a):
+    with c.place(177*(1-a)+626*away,0,alpha=a):
         crop(c,"footer",correct,1395,577,675,543,3.81,(.31,.61),.88)
         c.text(1388,939,c.L("只改这一处。","Just this field."),43,BLACK,614)
     c.camera()

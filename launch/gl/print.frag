@@ -9,7 +9,7 @@ uniform vec4 finish;    // corner, altitude shadow, polish, reveal
 uniform vec4 tint;
 uniform vec4 crop;
 uniform vec4 optical;   // thickness, body dye, frost, rim stroke
-uniform vec4 paper;     // time, physical width, bevel boost, slope
+uniform vec4 paper;     // time, physical width, bevel boost, page travel mask
 uniform int mode;       // 0 flat, 1 premul texture, 2 lens, 3/4/5 Harness
 in vec2 pos;
 in vec2 uv;
@@ -131,4 +131,10 @@ void main(){
               +.105*bell(max(0.,contact)/(.065*z+aa)))*(1.-a);
     }
     outColor=vec4(c*a+vec3(.019,.043,.104)*shade,a+shade)*tint.a;
+    if(paper.w>.5){
+        // Let passing pages go underneath the fixed viewport label.
+        // Use display coordinates, independent of the rotating lens.
+        float y=gl_FragCoord.y*1920./paper.y;
+        outColor*=smoothstep(157.,215.,y)*(1.-smoothstep(1005.,1080.,y));
+    }
 }
