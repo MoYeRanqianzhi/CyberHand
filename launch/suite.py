@@ -172,7 +172,8 @@ def edit(c):
     gap=42*(1-ease(t,143,196))
     q=round(mix(337,164,ease(c.index-REEL["edit"],493,532)))
     if t>=560:q=min(337,164+max(0,c.index-REEL["edit"]-560))
-    done=t>=394
+    # A replacement in the editor is atomic, even with a moving shutter.
+    done=c.index>=REEL["edit"]+394
     if t<707:
         c.layer(asset(c,console),W*.5,H*.5,W,H,r=7,shadow=56)
         timeline(c,t,q,gap,done)

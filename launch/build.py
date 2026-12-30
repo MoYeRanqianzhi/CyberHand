@@ -182,7 +182,7 @@ def write_count(t,num):
 
 def rust(c,t):
     c.layer(asset(c,workspace),1016,595,2032,r=19,shadow=53)
-    script=1 if t>=119 else 0
+    script=int(c.index>=REEL["coding"]+119)
     n0=BLOCKS[script][0]
     with c.place(355,175):
         c.layer(asset(c,code_page,script),755,436.5,1510,873)
@@ -286,14 +286,14 @@ def test(c,t):
 def coding(c,t):
     # A short pan over the exact implementation, followed by a match
     # cut to the existing assertion being entered at its real line number.
-    if t>=511:
+    if c.index>=REEL["coding"]+511:
         test(c,t-511)
         return
-    if t>=333:
+    if c.index>=REEL["coding"]+333:
         probe(c,t-333)
         return
     c.start(still=.54,soft=4)
-    inspect=t<119
+    inspect=c.index<REEL["coding"]+119
     if inspect:
         x,y,z,yaw,pitch,roll=key(t,(0,872,633,1.927,-.091,.07,-.056),
                             (58,976,607,1.447,-.132,-.07,.04),

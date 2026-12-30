@@ -365,10 +365,10 @@ def fix_page(lang):
 
 
 def fix(c,t):
-    if t>=344:
+    if c.index>=REEL["fix"]+344:
         return flyby(c,(t-344)*3.37,True)
     c.start(still=1.-.45*ramp(t,0,47),soft=4)
-    correct=t>=121
+    correct=c.index>=REEL["fix"]+121
     raw=read(site(c.lang,correct)/"mobile-copy.json")["signup"]["time"]
     assert raw==time_text(c.lang,correct)
     a=window(t,-1,28,194,245)
@@ -461,5 +461,5 @@ def handoff(c,t):
 
 def delivery(c,t):
     if c.index>=EDITOR["go"][0]:return type_take(c,"go")
-    if t<153:return conflict(c,t,True)
+    if c.index<REEL["deliver"]+153:return conflict(c,t,True)
     handoff(c,t-153)

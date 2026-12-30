@@ -186,17 +186,20 @@ def filmstrip(lang):
     return p
 
 
-@lru_cache(1)
-def sound_take():
-    data,rate=sf.read(CACHE/"sound"/"ensemble.wav",dtype="float32")
+@lru_cache(2)
+def sound_take(index):
+    # Show the actual two stems under the opening shot. Key presses in
+    # the localized input takes sit on their own, separate dubbing bus.
+    filename=("ensemble.wav","effects.wav")[index]
+    data,rate=sf.read(CACHE/"sound"/filename,dtype="float32")
     assert rate==RATE
     return data
 
 
 @lru_cache(2)
 def stereo_envelope(index):
-    data=sound_take()
-    start=(REEL["intro"] if index==0 else REEL["team"])*RATE//FPS
+    data=sound_take(index)
+    start=REEL["intro"]*RATE//FPS
     # Each horizontal sample covers 200 audio samples. A movie frame thus
     # owns four envelope pixels. This makes alignments movable by one frame.
     clip=data[start:start+525*(RATE//FPS)]

@@ -316,7 +316,7 @@ def team(c):
         with c.place(u,v,angle=s,lift=dz):
             if kind=="invite":
                 with c.place(0,0,.625,origin=(700,484)):
-                    invitation(c,t>=44,window(t,-27,-2,41,45),True)
+                    invitation(c,c.index>=REEL["team"]+44,window(t,-27,-2,41,45),True)
                     if t<102:
                         a,b=arc(t,55,98,(530,674),(1054,345),77)
                         c.pointer(a,b,3.77,"invite",hit=(t-44)/60,a=1-ramp(t,80,102))
