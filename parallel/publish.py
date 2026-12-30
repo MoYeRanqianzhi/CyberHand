@@ -21,6 +21,8 @@ from details import CUTS,PROOF
 from companion import STORY
 from inspect_crops import edge_report
 from screen_print import digest,certified
+from print_density import validated
+from recheck_product import confirmed
 from workshop import WORK,SHOP,rust
 from bank import folder,take_provenance
 
@@ -175,6 +177,7 @@ def source_record():
     return dict(film=TITLE,series=PRODUCT,fps=FPS,frames=FRAMES,
                 native_source=EDITOR_REV,shop_cli=read(SHOP/"source.json")["cli"],
                 test=rust()["rust/test.txt"].decode().splitlines(),
+                later_verification=confirmed(),
                 choreography=read(CACHE/"assembly.json"),
                 scope=["Offscreen rendering of the product input and cursor.",
                        "Live local catalogue comparison. Fictional shop and event.",
@@ -226,6 +229,7 @@ def certify(lang):
     for width in NAMES:
         record=certified(path(lang,width))
         result.append({k:record[k] for k in ("file","size","sha256","bit_rate","width")})
+        result[-1]["luma_detail"]=validated(record)
         for group,fields in {
             "audio":("samples","lufs","lra","dbtp","corr","pcm_sha256"),
             "video":("frames","keyframes","mean_range"),
