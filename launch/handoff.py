@@ -24,26 +24,26 @@ PUBLISH=OUT/"Publish"
 TEXT={
     "zh":"""CyberHand 0.1.0｜周五，准时开场
 
-周五的发布会推迟了一小时。邀请函改了，演示稿改了，开场片也剪好了。还有哪一处写着七点？
+周五的发布会从晚上七点改到八点。邀请函改了，演示稿改了，开场片也剪好了。还有哪一处写着七点？
 
-跟着 CyberHand 从表格走进剪辑台，再用 cyberhand run 检查三个页面、四种屏幕尺寸。最后，看看我们怎么用 CyberHand 给它自己的光标补上回归测试。
+先让 CyberHand 把报名数据做成图表，放进演示稿，再剪好开场片。上线前，用 cyberhand run 在四种屏幕尺寸下检查三个网页。片中还有一段开发故事，看看我们怎样用 CyberHand 测试它自己的光标。
 
 {chapters}
 
 {url}
 
-本片以发布会为例演示产品能力。网页检查与光标测试均在本地实际运行。片中的编辑动作和 GitHub 发布草稿为剧情重演。""",
+网页检查和光标测试均在本地实际运行。发布会、编辑操作、代理复核和 GitHub 草稿为剧情演示。""",
     "en":"""CyberHand 0.1.0 | Showtime on Friday
 
 Friday’s launch moves from 7 PM to 8 PM. The invite, slides and opening film are ready. Where does it still say 7 PM?
 
-Follow CyberHand from a spreadsheet into the video editor. Watch cyberhand run check three web pages at four screen sizes. Then see how we use CyberHand to add a regression test for its own pointer.
+Watch CyberHand chart sign-up data, add the chart to the slides and cut the opening film. Before we go live, we use cyberhand run to check three pages at four screen sizes. Then step inside the code to see how we use CyberHand to test its own pointer.
 
 {chapters}
 
 {url}
 
-A staged product demonstration with real local browser checks and a Rust test run. The editing gestures and GitHub release draft are reenactments.""",
+We ran the browser checks and the Rust test locally. The launch, editing gestures, agent review and GitHub release draft are staged.""",
 }
 
 # Group the shorter story beats into chapter links suitable for a short
