@@ -26,7 +26,7 @@
 - [开场影片](../launch/loop.py)用一根有厚度的闭合玻璃带。内层透光片、外壳和金属丝分开建模。镜头从侧面折光转到正面数字 8。活动网页使用该镜头的第 62 与 337 帧，按 0 起算。
 - [原生取景](../launch/native_take.py)只在 `.cache/` 内的固定产品快照里追加测试。已在 2026-12-30 运行 10 组 [编辑器输入](../launch/native_editor.rs)，每种语言 1,032 帧。最长文案的光标位置为 340 与 344.4 个逻辑像素。引导与发起任务不同，本片重开输入并附加 `run.json`，提交按钮为 Send。每条均以产品状态机转为 Stop。 [指针测试](../launch/native_pointer.rs)渲染 303 个玻璃指针时刻和 60 个原生标签与按压组合。离屏取景不占用操作者桌面，未登录或请求模型。
 - [双语活动站](../launch/site/event.html)用本地服务器生成日程、入场券与报名页。只有报名页在手机上采用独立时间。 [同一份脚本](../launch/site/check-launch.js)用 CyberHand 内置浏览器操作运行四次。各轮均读回 12 项，前后分别通过 11、12 项。英文读到 `7 PM`，中文读到 `19:00`。 [取图程序](../launch/site/rehearse.py)核对唯一错误、可见范围和像素尺寸。手机视口宽 390 CSS 像素，以五倍密度取图；其余三种视口以两倍密度取图。每次都保存原始运行回执。
-- 片内版本写 `0.1.0`。实际取景基线为 `9448ab8`，命令行测试二进制为 `0.1.0-alpha.18`，这些技术标记不进成片。 [定向回归测试](rehearsal.md)与[功能依据](features.md)单独记录。影片不代表该版本已经发布，也没有录下创作本段历史源码的过程。
+- 片内版本写 `0.1.0`。最早的灯光静帧与代码贴图来自 `9448ab8`。正式输入框、光标与回归测试采用 `ec46893`。命令行测试二进制为 `0.1.0-alpha.18`。这些技术标记不进成片。 [定向回归测试](rehearsal.md)与[功能依据](features.md)单独记录。影片不代表该版本已经发布，也没有录下创作本段历史源码的过程。
 
 ## 制作顺序
 
@@ -69,3 +69,33 @@ python launch/site/live_check.py
 blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- duet --width 3840 --samples 128
 python launch/proof.py 135 496 1606 3062 4501 4776 7301 7489 8530 --lang both --master
 ```
+
+### 与产品对齐
+
+[输入区域校验](../launch/check_native.py)独立按产品的显示空间预乘和整数舍入规则，将每条原生读回帧叠在 3,120 × 640 的桌面区域上。取静止的第 451、4670、5075、6321 和 6547 帧。检查范围包含文本、插入点、边缘透明度、阴影和附件。到达和离开的移动镜头有摄影快门。两种入口并排出现时，窗口随版式缩小，透明边缘使用它下方那一刻的真实合成结果。
+
+### 拟音与音乐
+
+[短弓、鼓膜和气柱](../launch/section.py)负责协作、排错与拉远的不同节奏。[拟音](../launch/soundstage.py)用机械接触、受力玻璃、摩擦和移动声源，[混录](../launch/dub.py)按手的路径和产品输入记录定位。共用音效轨有 1,038 个事件，另有两套本地化按键。剪辑台上的两条波形分别取自乐曲和共用音效。退到剪辑界面时先收窄配乐的声场，再让切点、移动和播放键留在近处。全片使用原创器乐与拟音，无旁白。
+
+### 万屏与落版
+
+从同一语言的 4K 无损帧选 [64 段工作镜头](../launch/mosaic.py)，另为紧邻中心的 8 块屏幕取较高分辨率。GitHub 草稿在第 8774 帧，直接成为第 8775 帧的中心屏。每块屏幕在独立的空间位置上播放，13,411 块屏幕复用这批素材。屏幕数是导演设定的视觉规模。它不表示同一时刻实际运行的代理数。屏幕的几何轮廓与最后的[三维光标](../launch/lockup.py)共享角尺寸。第 9495 帧起，一道光从尖端移向柄部，把仍可见的边界融进实拍玻璃渲染。最后才出现 CyberHand 与各版的副标。
+
+### 无损渲染顺序
+
+`launch/negative.py` 仅使用正式机位。原生 3840 × 2160、每秒 60 帧，单张输出为 PNG。三维光学摄影有自己的快门。外围镜头运动时以最多 15 次子采样积分，停稳的输入区在一比一位置按原生像素取样。每段记录来源与文件校验值。以命令行里的 Python 和 Blender 指向前述环境为例。
+
+```powershell
+python study/light.py --closing --pose-only --photons 192000000
+blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- closing --width 3840 --samples 128
+python launch/dub.py music
+python launch/dub.py
+python launch/negative.py both before-wall
+python launch/check_native.py --frames
+python launch/mosaic.py both
+python launch/negative.py both wall
+python launch/negative.py both all --verify
+```
+
+`launch/proof.py` 的低分辨率构图检查必须单独用 `launch/mosaic.py both --proof` 生成素材。正式出片时完全跳过这套构图素材。

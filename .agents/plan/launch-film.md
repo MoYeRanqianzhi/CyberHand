@@ -37,3 +37,7 @@
 [生产记录](../../docs/production.md)是当前复现入口。电影使用 `launch/cut.py` 而非 `film/` 的试片时钟。已完成两版开场至 GitHub 草稿的第一轮分镜实现，包含新主线 `ec46893` 的 Ultrahand 原生扫光、0 和 0.65 秒指针对照、独立干净归档的 247 filtered out 回执。`launch/music.py` 的共享音乐已合成，拟音和总混还需跟上定剪。三维底片按 `launch/lens.py` 生成，`code` 和 `glass` 各 225 帧、`eight` 338 帧、`duet` 450 帧、`closing` 405 帧。所有帧完整前可以做有占位帧的构图校对，不允许用其导出正式视频。
 
 下一个增量是从 GitHub 页连续后退的实拍内容屏幕群和结尾。红船只在中途绘画窗口出现，屏幕素材排除该片段。输出后逐帧检查四份成片，另从编码的 4K 原尺寸直接裁切代码、底栏、光标边缘和输入框。复查版本和主线，文档记录真实验证和剧情重演的区别。
+
+## 长片合成进度
+
+万屏、落版与两版音轨已实现。2026-12-30 已完成每版 6,340 个 UHD 帧的第一次输出，包括 brief、files、data、team、run、review、fix、deliver、stage、source、coding、connect 和 github。光学底片在 `.cache/launch/optical/main/`，相机严禁使用替代帧。`launch/negative.py` 中的段名和命令顺序见[生产记录](../../docs/production.md)。脚本可按相同来源的回执续渲，改动输入后重跑相关段。时间线波形现在读取定稿后的两条独立音轨。补完 eight、glass、duet、closing 后还需渲染 intro、edit、handoff、brand、voice，再取每版正式的万屏素材和 wall。接下来测试编码，比较最终成片与源画面，逐帧解码，检查各版音画与片内表述，更新本机看片入口。
