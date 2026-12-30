@@ -137,7 +137,9 @@ def type_take(c,name,keycaps=False):
     enter=ramp(t,0,19)
     end=1-ramp(t,count-16,count)
     alpha=enter*end
-    zoom=.952+.044*ramp(t,2,count*.65)
+    # Land at a 1:1 mapping before the first long phrase. Keep the
+    # entire hold registered with the backdrop used by Harness itself.
+    zoom=1.-.038*(1.-ease(t,0,25))
     c.start(still=1)
     c.camera(960,540+24*(1-enter)-30*(1-end),zoom)
     c.native(name,alpha=alpha)

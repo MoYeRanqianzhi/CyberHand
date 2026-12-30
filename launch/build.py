@@ -168,9 +168,11 @@ def writing(lang,num):
     return p
 
 
+WRITING={184:(135,166),185:(173,209),186:(216,256),187:(267,301)}
+
+
 def write_count(t,num):
-    spans={184:(135,166),185:(173,209),186:(216,256),187:(267,301)}
-    a,b=spans[num]
+    a,b=WRITING[num]
     # The indent belongs to the line and does not consume a separate key
     # press. Reveal no partial glyphs at a low-resolution frame boundary.
     line=LINES[num-1]
@@ -192,16 +194,16 @@ def rust(c,t):
             c.box(87,v0,4,39,BLUE,a=v)
             c.pointer(*arc(t,3,77,(972,721),(436,v0+13),49),2.21,"code",a=window(t,6,30,97,119))
         else:
-            for num in range(184,188):
-                if t<135+32*(num-184):continue
+            for num,(begin,end) in WRITING.items():
+                if t<begin:continue
                 y=41+GAP*(num-n0)
                 text=LINES[num-1]
                 i=write_count(t,num)
                 w=metrics(text[:i],POINT,510,"mono",d=4)
                 c.layer(asset(c,writing,num),START_X+735,y,1470,wipe=w/1470)
-                a=1. if i<len(text) else 0.
-                if i<len(text) or (num==187 and t<326):c.box(START_X+w+1,y,2.4,27,BLUE)
-                c.box(88,y,4,39,TEAL,a=ramp(t,151+29*(num-184),176+29*(num-184)))
+                # Keep a single caret through the pauses between lines.
+                if t<WRITING.get(num+1,(326,))[0]:c.box(START_X+w+1,y,2.4,27,BLUE)
+                c.box(88,y,4,39,TEAL,a=ramp(t,begin+9,end+4))
             c.box(596,509,514,39,TEAL,a=.11*ramp(t,295,318),r=4)
     c.box(1949,737 if not script else 948,148,90,BLUE,a=.09,r=3)
 

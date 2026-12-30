@@ -243,7 +243,7 @@ class Camera:
         a*=alpha
         if a<.00015 or wipe<=0 or k*w<.045:
             return
-        tex=self.lib.get(src) if mode==1 else self.white
+        tex=self.lib.get(src) if mode in (1,3,4) else self.white
         if h is None:
             h=w*tex.height/tex.width*uv[3]/uv[2]
         if k*h<.045:
@@ -323,15 +323,20 @@ class Camera:
 
     def native(self,name,*,alpha=1.,frame=None):
         idx,count=EDITOR[name]
-        index=min(count-1,max(0,round(self.n-idx if frame is None else frame)))
+        index=min(count-1,max(0,round(self.index-idx if frame is None else frame)))
         seq=(self.lang,name,index)
         def pixels():
             path=NATIVE/(self.lang+"-"+name)/f"{index:04}.rgba"
             return np.fromfile(path,np.uint8).reshape(640,3120,4)
         tex=self.lib.play("editor",seq,pixels)
-        # The full plate includes shadow. Its centre is four logical pixels
-        # below the optical centre chosen in the product backdrop test.
-        self.layer(tex,960,561,1560,320,a=alpha)
+        # Use the same desktop, premultiplied *display* blend and 8-bit
+        # rounding as the product preview. During the hold, the texture
+        # is addressed directly: one UI pixel for one UHD output sample.
+        # Only the rack in/out (or a small proof camera) needs a filter.
+        self.desk.use(1)
+        direct=self.w==3840 and self.zoom==1. and alpha==1.
+        self.layer(tex,960,561,1560,320,mode=4 if direct else 3,a=alpha)
+        self.ground.use(1)
 
     def negative_frame(self,shot,index):
         n=int(round(index))

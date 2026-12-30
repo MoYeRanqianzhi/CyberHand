@@ -10,7 +10,7 @@ uniform vec4 tint;
 uniform vec4 crop;
 uniform vec4 optical;   // thickness, body dye, frost, rim stroke
 uniform vec4 paper;     // time, physical width, bevel boost, slope
-uniform int mode;       // 0 flat, 1 premul texture, 2 lens
+uniform int mode;       // 0 flat, 1 premul texture, 2 lens, 3/4 Harness
 in vec2 pos;
 in vec2 uv;
 in float depth;
@@ -98,6 +98,19 @@ void main(){
         a*=tex.a;
     }
     if(mode==2)c=crystal(d,px,aa);
+    if(mode>=3){
+        // Windows composites this particular surface in display space.
+        // Match the product test, then convert its flattened result to
+        // linear light for any editorial fade, lens or shutter operation.
+        vec2 p=clamp(uv,vec2(0),vec2(1));
+        vec2 st=gl_FragCoord.xy/vec2(paper.y,paper.y*9./16.);
+        ivec2 extent=textureSize(ink,0);
+        vec4 nativeUI=mode==4?texelFetch(ink,min(ivec2(p*extent),extent-1),0):texture(ink,p);
+        vec3 desktop=mode==4?texelFetch(background,ivec2(gl_FragCoord.xy),0).rgb:
+                             textureLod(background,st,0.).rgb;
+        vec3 display=clamp(nativeUI.rgb+desktop*(1.-nativeUI.a),vec3(0),vec3(1));
+        c=pow(round(255.*display)/255.,vec3(2.18));
+    }
     if(finish.z>0.){
         float s=sin(.39*paper.x+1.9*uv.x-1.32*uv.y);
         float slope=uv.x+uv.y*.25+.072*s;

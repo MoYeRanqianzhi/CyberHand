@@ -443,7 +443,7 @@ def handoff(c,t):
             elif i==2:
                 c.layer(site(c.lang,True)/"signup-1920.png",0,0,876,493,r=24)
             else:
-                f0=min(337,max(0,round(t-54)))
+                f0=min(337,max(0,c.index-REEL["deliver"]-153-54))
                 with c.place(0,0,876/1920,origin=(960,540)):
                     programme(c,f0,True)
             # A corner tab belongs to the wrapping, outside the screenshot.
