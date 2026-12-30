@@ -19,8 +19,13 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "study"))
 import native
+from continuity import EDITOR_REV, NATIVE
 
-OUT = ROOT / ".cache" / "launch" / "native"
+OUT = NATIVE
+# Keep the source and outputs of the original stills intact. The later
+# update contains the Ultrahand animation in the production glass shader.
+native.REV = EDITOR_REV
+native.SOURCE = native.CACHE / ("source-"+native.REV)
 CURSORS = "crates/computer-use/src/cursor/render.rs"
 BRIEF = json.loads((ROOT/"study"/"brief.json").read_text(encoding="utf-8"))
 # Descriptive names for the ten tasks, in native palette order. A second
@@ -62,6 +67,9 @@ def cues():
             frames = [{} for _ in range(count)]
             if attachment:
                 frames[15]["attach"] = attachment
+                # A mode selected through the tray/IPC can light up on the
+                # next visible frame. Do not replay it when reopening input.
+                frames[21]["ultrahand"] = True
             # The finger accelerates through each group of English letters.
             for i, part in enumerate(parts):
                 offset = start+(stop-start)*i/(len(parts)-1)
@@ -128,6 +136,7 @@ def check(cursor_only=False, editor_only=False):
             assert data["shot"] == take["name"]
             assert [act for _,act in data["actions"]]==["Voice","Send","Stop"]
             assert data["cards"] == take["cards"]
+            assert data["light_frames"]==(69 if take["cards"] else 0)
             for frame in range(len(take["frames"])):
                 assert (OUT/take["name"]/f"{frame:04}.rgba").stat().st_size==3120*640*4
     if not editor_only:

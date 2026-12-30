@@ -35,6 +35,10 @@ fn film_editor() -> Result<()> {
         let mut maximum = 0_f32;
         let mut cards = 0;
         let mut transitions = Vec::new();
+        let mut light = activation::ActivationLight::default();
+        let mut mode = 0;
+        let start = std::time::Instant::now();
+        let mut lit = 0;
         let mut previous = None;
         for (i, cue) in take["frames"].as_array().unwrap().iter().enumerate() {
             if let Some(text) = cue["type"].as_str() {
@@ -51,6 +55,14 @@ fn film_editor() -> Result<()> {
                 last = i;
             }
             frame.seconds = i as f32 / 60.;
+            // Supply the same one-shot activation that the production
+            // tray can request. The renderer owns every light and colour.
+            if cue["ultrahand"].as_bool() == Some(true) {
+                mode = activation::ULTRAHAND;
+            }
+            let now = start + std::time::Duration::from_secs_f64(i as f64 / 60.);
+            frame.activation = light.sample(mode, true, now);
+            lit += usize::from(frame.activation > 0.);
             frame.blink = if (i-last) % 65 < 37 { 1. } else { 0. };
             line.layout(&input, &mut frame);
             if previous != Some(frame.action) {
@@ -67,7 +79,7 @@ fn film_editor() -> Result<()> {
         assert_eq!(cards, take["cards"].as_u64().unwrap() as usize);
         log.push(serde_json::json!({
             "shot": name, "max_caret": maximum, "cards": cards,
-            "size":[w,h], "actions": transitions,
+            "size":[w,h], "actions": transitions, "light_frames":lit,
         }));
         eprintln!("{name} {transitions:?} max {maximum} cards {cards}");
     }
