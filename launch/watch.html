@@ -8,6 +8,7 @@
 <link rel="icon" href="Artwork/pointer.png">
 <style>
 *{box-sizing:border-box}
+html{scrollbar-gutter:stable}
 body{margin:0;background:#eef4ff;color:#122440;font:15px/1.5 "Inter","Segoe UI Variable","Microsoft YaHei UI",system-ui,sans-serif;
  background-image:radial-gradient(ellipse 68vw 65vh at 92% 0,#dadcff75,transparent),radial-gradient(ellipse 58vw 35vh at 15% 6%,#fafdff,transparent),
  linear-gradient(122deg,#f6faff,#e1eeff 57%,#f6f3ff);background-attachment:fixed}
@@ -27,6 +28,19 @@ header{padding:17px 0 16px;justify-content:space-between}
 .screen{position:relative;width:100%;border-radius:22px;background:#e2ecfb;overflow:hidden;aspect-ratio:16/9;
  box-shadow:0 0 0 1px #ffffffdf,0 24px 62px -31px #203f8663,0 5px 13px -7px #21416e32}
 video{display:block;width:100%;height:100%;border:0}
+/* Keep browser buffering indicators and the dark transport gradient off
+   the title print. The first play transfers to native video controls. */
+#firstPlay{display:block;position:absolute;inset:0;width:100%;height:100%;padding:0;text-align:left}
+#firstPlay[hidden]{display:none}
+#firstPlay img{display:block;width:100%;height:100%;object-fit:cover}
+#firstPlay span{position:absolute;top:69%;left:7.1%;display:inline-flex;align-items:center;gap:.66em;
+ padding:.67em 1.16em;background:linear-gradient(115deg,#1552aa,#3648a8);color:white;border-radius:40px;
+ box-shadow:0 1px 0 #ffffff98 inset,0 4px 14px #1e43782b;font-size:clamp(12px,1.35vw,18px);
+ line-height:1.24;font-weight:560;letter-spacing:.01em;transition:box-shadow .2s,background .2s}
+#firstPlay span::before{content:"";width:0;height:0;border-top:.43em solid transparent;
+ border-bottom:.43em solid transparent;border-left:.7em solid currentColor}
+#firstPlay:hover span{box-shadow:0 1px 0 #ffffff98 inset,0 6px 18px #194f965c}
+#firstPlay:focus-visible{outline-offset:-5px}
 video::cue{background:#09172fd9;color:#fff;line-height:1.38;font-size:80%}
 #problem{position:absolute;bottom:15%;left:50%;transform:translateX(-50%);width:max-content;max-width:80%;border-radius:14px;background:#fff;padding:12px 21px;box-shadow:0 2px 19px #3d517b24}
 .tools{justify-content:space-between;gap:17px;flex-wrap:wrap;margin:23px 0 26px}
@@ -56,7 +70,8 @@ footer a:hover{text-decoration:underline}
  .pair{padding:3px}.pair button{padding:5px 10px;min-height:30px;font-size:13px;min-width:54px}
  .link{padding:0 11px;font-size:13px;gap:5px;min-height:36px}
  .tools{margin:19px 2px;gap:12px}.meta{gap:7px;font-size:12px}.actions{gap:6px}.jump{padding:12px 14px}}
-@media(max-width:375px){.brand small{display:none}.actions .link svg{display:none}}
+@media(max-width:425px){.actions .link svg{display:none}.actions{gap:4px}.actions .link{padding:0 9px}}
+@media(max-width:375px){.brand small{display:none}.actions .link{padding:0 6px;font-size:12px}.pair button{min-width:44px;padding:4px 6px;font-size:12px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -65,12 +80,15 @@ footer a:hover{text-decoration:underline}
 <header>
   <div class="brand"><img alt="" src="Artwork/pointer.png">CyberHand<small>0.1.0</small></div>
   <div class="pair" id="languages" role="group" aria-label="Language">
-    <button id="zh" lang="zh-CN" aria-pressed="true">中文</button>
-    <button id="en" lang="en" aria-pressed="false">English</button>
+    <!-- Keep the #en deep link separate from focusable element IDs.
+         Fragment navigation must not scroll the header out of view. -->
+    <button id="use-zh" lang="zh-CN" aria-pressed="true">中文</button>
+    <button id="use-en" lang="en" aria-pressed="false">English</button>
   </div>
 </header>
 <div class="screen">
-  <video id="movie" preload="metadata" controls playsinline poster="Artwork/CyberHand-zh-cover.jpg"></video>
+  <video id="movie" preload="metadata" playsinline poster="Artwork/CyberHand-zh-cover.jpg"></video>
+  <button id="firstPlay"><img alt=""><span></span></button>
   <div id="problem" role="alert" hidden></div>
 </div>
 <div class="tools">
@@ -95,6 +113,7 @@ footer a:hover{text-decoration:underline}
 <nav id="chapters" aria-labelledby="chapterHeading"></nav>
 <footer>
   <p id="about"></p>
+  <a id="detail" target="_blank" rel="noopener"></a>
   <a id="srt" download></a>
   <a id="poster" download></a>
 </footer>
@@ -173,7 +192,7 @@ function show(){
   const id="CyberHand-"+lang;
   const name=id+(uhd?"-4K60":"-1080p60")+".mp4";
   document.documentElement.lang=en?"en":"zh-CN";
-  press("zh",!en);press("en",en);press("hd",!uhd);press("uhd",uhd);
+  press("use-zh",!en);press("use-en",en);press("hd",!uhd);press("uhd",uhd);
   $("headline").textContent=label("周五，准时开场","Showtime on Friday");
   document.title="CyberHand · "+$("headline").textContent;
   $("size").textContent=uhd?"3840 × 2160 · 60 fps":"1920 × 1080 · 60 fps";
@@ -186,6 +205,8 @@ function show(){
   $("srt").href="Captions/"+id+".srt";
   $("poster").textContent=label("高清封面 · PNG","Cover · PNG");
   $("poster").href="Artwork/"+id+"-cover.png";
+  $("detail").textContent=label("4K 原寸细节","4K detail at 1:1");
+  $("detail").href="Proof/"+id+"-details.png";
   $("about").textContent=label(
     "原创音乐与音效，无旁白。画面采用原生输入框、实测网页和真实代码。发布会、编辑动作和 GitHub 草稿为剧情演示。",
     "Original music and sound effects, with no voice-over. The film uses native input controls, tested pages and real source code. The launch, editing gestures and GitHub draft are staged."
@@ -201,15 +222,26 @@ function show(){
     current();
   };
   movie.poster="Artwork/"+id+"-cover.jpg";
+  $("firstPlay").querySelector("img").src=movie.poster;
+  $("firstPlay").querySelector("span").textContent=label("播放影片","Watch film");
   movie.src=name;
   movie.load();
   chapters();
 }
-$("zh").onclick=()=>{if(en){en=false;show()}};
-$("en").onclick=()=>{if(!en){en=true;show()}};
+$("use-zh").onclick=()=>{if(en){en=false;show()}};
+$("use-en").onclick=()=>{if(!en){en=true;show()}};
 $("hd").onclick=()=>{if(uhd){uhd=false;show()}};
 $("uhd").onclick=()=>{if(!uhd){uhd=true;show()}};
 $("subtitles").onclick=()=>{showing=!showing;tracks()};
+$("firstPlay").onclick=()=>movie.play().catch(report);
+movie.addEventListener("playing",()=>{
+  const start=$("firstPlay");
+  if(start.hidden)return;
+  const focus=document.activeElement===start;
+  start.hidden=true;
+  movie.controls=true;
+  if(focus)movie.focus({preventScroll:true});
+});
 movie.onerror=report;
 movie.addEventListener("timeupdate",current);
 movie.addEventListener("seeked",current);
