@@ -147,6 +147,11 @@ def check(cursor_only=False, editor_only=False):
             assert (OUT/f"{key}.rgba").stat().st_size==w*h*4
         for i in range(303):
             assert (OUT/f"tip-{i:03}.rgba").stat().st_size==512**2*4
+        for i in [0,39]:
+            pixels=(OUT/f"probe-{i:03}.rgba").read_bytes()
+            assert len(pixels)==2048**2*4
+            start=(2048*1024+1024)*4
+            assert pixels[start:start+4]==bytes((245,255,255,255))
 
 
 if __name__=="__main__":
