@@ -83,6 +83,7 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
 | `model` | 空 | 主模型，写作 `服务商/模型 ID`。省略时不会借用 `exec.model` |
 | `effort` | 无 | 主模型的推理强度，只在所用模型正是 `agent.model` 时生效 |
 | `ultrahand` | `false` | 鼓励主代理主动把独立工作交给子代理并行处理。沿用当前思考强度和 `max_subagents` 上限。CLI 用 `--ultrahand` 或 `--ultrahand=false` 单次覆盖 |
+| `persistent` | `false` | 为声明支持的主模型开启[持续模式](agent-and-exec.md#模型工作目录与权限)。CLI 用 `--persistent` 或 `--persistent=false` 单次覆盖 |
 | `shell` | `true` | 是否提供 `shell` 工具。**开启时具有当前系统用户的全部权限。** `--no-shell` 可按次关闭 |
 | `shell_program` | `"auto"` | 可选 `auto`、`git-bash`、`pwsh`、`powershell`、`cmd`、`bash`、`sh`，或解释器的绝对路径（不附参数） |
 | `file_access` | `"full"` | `full` 允许文件工具访问当前用户有权操作的普通文件；`workspace` 把文件工具、Show 文件和普通交付限制在会话工作目录内 |
@@ -228,6 +229,7 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 | `input`、`output` | `["text"]` | 分别声明支持的模态：`text`、`image`、`audio`、`video`、`live_audio`、`live_video`。列表不能为空，也不能重复 |
 | `tools` | `chat`、`omni` 为 `true`，其余为 `false` | 是否支持原生工具调用 |
 | `efforts` | `[]` | 部署接受的推理强度级别 |
+| `supports_persistent` | `false` | 仅当部署支持 Responses 持续推理、托管时钟、文字输入输出和工具调用时设为 `true`。请勿将 `persistent` 写进 `efforts` |
 | `default_effort` | 见[选择模型与推理强度](#选择模型与推理强度) | 必须是 `efforts` 中的一项。设为 `null` 表示交给服务决定 |
 | `context_window` | 无 | 上下文窗口，单位 token。未声明时，压缩按 65,536 估算 |
 | `max_tokens` | 无 | 输出上限 |
@@ -287,6 +289,8 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 | --- | --- | --- | --- |
 | `model` | 沿用 `agent.model` | Harness 的主模型 | [会话与指令](harness.md#会话与指令) |
 | `efforts` | `{}` | 各模型的思考强度，例如 `{"example/main": "high"}`。写 `null` 表示使用模型的默认强度 | [会话与指令](harness.md#会话与指令) |
+| `ultrahand` | 继承 `agent.ultrahand` | 是否鼓励主代理并行协作 | [模型与思考强度](harness.md#模型与思考强度) |
+| `persistent` | 继承 `agent.persistent` | 在支持的主模型上启用持续模式。切换到其他模型时保留偏好 | [模型与思考强度](harness.md#模型与思考强度) |
 | `pinned_session` | 无 | 固定主会话的完整 UUID，首次接受任务时自动写入 | [会话与指令](harness.md#会话与指令) |
 | 14 个快捷键字段 | 见快捷键表 | `wake`、`focus`、`dismiss`、`dismiss_all`、`hide_all`、`force_stop`、`attach`、`toggle_input`、`voice_once`、`pause_recording`、`resume_recording`、`retake_recording`、`quote`、`snip`。每项为 `{"keys": [...], "interval_ms": 400}`，设为 `null` 即关闭。`quote` 与 `snip` 默认不绑定 | [快捷键与外观](harness.md#快捷键与外观) |
 | `glass_cursor` | `true` | 坐标操作使用流光主光标 | [快捷键与外观](harness.md#快捷键与外观) |

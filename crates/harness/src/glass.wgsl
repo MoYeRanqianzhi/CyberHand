@@ -262,6 +262,40 @@ fn ultrahandLight(base: vec4f, p: vec2f, d: f32, span: f32, t: f32) -> vec4f {
     return result;
 }
 
+// A single bright caustic follows the polished edge clockwise from the
+// pointer, with a longer violet wake and a fine mint reflection. Use
+// distance along the rounded rectangle, not the polar angle around its
+// center: a polar sweep races down the long edges of the text editor
+// and lingers at its ends. The path also handles taller multiline drafts.
+fn persistentLight(base: vec4f, p: vec2f, d: f32, halfSize: vec2f, radius: f32, t: f32) -> vec4f {
+    if d < -22. { return base; }
+    let flat = max(halfSize - radius, vec2f(0.));
+    let q = abs(p);
+    let arc = atan2(max(q.x - flat.x, 0.), max(q.y - flat.y, .0001)) * radius;
+    let s = min(q.x, flat.x) + arc + max(flat.y - q.y, 0.);
+    let quarter = flat.x + flat.y + 1.57079633 * radius;
+    let path = 4. * quarter;
+    let top = quarter + select(-s, s, p.x >= 0.);
+    let position = select(top, path - top, p.y > 0.) / path;
+    // Wrap the tail, including at the left seam. Its leading spark
+    // remains the same physical size on the compact voice input.
+    let head = mix(t, smoothstep(0., 1., t), .42);
+    let delta = fract(head - position + .5) - .5;
+    let fade = smoothstep(0., .10, t) * (1. - smoothstep(.80, 1., t));
+    let trail = bell(delta / select(.012, .175, delta > 0.));
+    let hue = clamp(delta * 5.6, 0., 1.);
+    let tint = mix(mix(vec3f(.12, 1., .83), vec3f(.14, .57, 1.), smoothstep(0., .52, hue)),
+                   vec3f(.80, .28, 1.), smoothstep(.34, 1., hue));
+    let core = bell((d + 1.55) / 1.05);
+    let pool = bell((d + 2.4) / 8.);
+    var result = coat(base, tint, fade * trail * (.78 * core + .22 * pool));
+    let echo = bell((d + 4.2 + 2.4 * hue) / .85) * bell((delta - .053) / .050);
+    result = coat(result, vec3f(.57, 1., .98), fade * .34 * echo);
+    let px = delta * path;
+    let spark = bell(px / 9.) * core + .6 * bell(px / 2.1) * pool;
+    return coat(result, vec3f(.94, 1., 1.), fade * min(1., spark));
+}
+
 // Fold the pointer around its shaft. The short return below the wing
 // leaves a clear notch even at the smallest desktop scale.
 fn segment(p: vec2f, a: vec2f, b: vec2f) -> f32 {
@@ -1315,7 +1349,16 @@ fn fragment(vertexIn: Vertex) -> @location(0) vec4f {
     let lens = refractDesktop(p, uv, normal, d, radius);
     var body = polishedRim(lens, p, normal, d, u.light);
     if u.activation >= 1. {
-        body = ultrahandLight(body, p, d, size.x * .5 - u.inset, fract(u.activation));
+        // Both switches can be enabled by a single reload. Compose on
+        // the same clock behind the text, never queue a second animation.
+        let modes = u32(u.activation);
+        let phase = fract(u.activation);
+        if (modes & 1u) != 0u {
+            body = ultrahandLight(body, p, d, size.x * .5 - u.inset, phase);
+        }
+        if (modes & 2u) != 0u {
+            body = persistentLight(body, p, d, halfSize, radius, phase);
+        }
     }
     // Liquid light flows in from both ends during a drag. On release
     // the wave travels left to right from the newly attached file.

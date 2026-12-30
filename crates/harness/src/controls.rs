@@ -24,6 +24,9 @@ pub struct AppSettings {
     // An omitted override follows the CLI. A temporary choice only
     // changes this in-memory copy, never another profile's effort.
     pub ultrahand: Option<bool>,
+    // The preference may outlive the selected provider. Only advertise
+    // it and activate it when the current profile declares support.
+    pub persistent: Option<bool>,
     pub idle_compact: Option<crate::context::IdleCompact>,
     pub wake: Option<Wake>,
     pub attach: Option<Wake>,
@@ -68,6 +71,7 @@ impl Default for AppSettings {
             model: None,
             efforts: BTreeMap::new(),
             ultrahand: None,
+            persistent: None,
             idle_compact: None,
             wake: Some(Wake::default()),
             attach: Some(Shortcut::Attach.preset()),
@@ -327,6 +331,7 @@ pub(super) struct LoadedModels {
     agent_model: String,
     agent_effort: Option<String>,
     ultrahand: bool,
+    persistent: bool,
     exec: Exec,
 }
 
@@ -349,6 +354,7 @@ impl LoadedModels {
         self.agent_model == config.agent.model
             && self.agent_effort == config.agent.effort
             && self.ultrahand == config.agent.ultrahand
+            && self.persistent == config.agent.persistent
             && self.exec == config.exec
             && self.models.len() == config.models.len()
             && self.models.keys().all(|id| self.check(config, id).is_ok())
@@ -538,6 +544,7 @@ impl Controls {
             agent_model: config.agent.model.clone(),
             agent_effort: config.agent.effort.clone(),
             ultrahand: config.agent.ultrahand,
+            persistent: config.agent.persistent,
             exec: config.exec.clone(),
         });
         let profiles = config
@@ -833,6 +840,19 @@ impl Controls {
         self.app.ultrahand.unwrap_or(self.loaded.ultrahand)
     }
 
+    pub fn supports_persistent(&self) -> bool {
+        self.valid()
+            && self
+                .loaded
+                .models
+                .get(&self.selected)
+                .is_some_and(|m| m.supports_persistent)
+    }
+
+    pub fn persistent(&self) -> bool {
+        self.supports_persistent() && self.app.persistent.unwrap_or(self.loaded.persistent)
+    }
+
     pub fn effective_effort(&self) -> Option<&str> {
         if self.issue.is_some() {
             return None;
@@ -874,6 +894,9 @@ impl Controls {
     fn level(&self) -> &str {
         if let Some(notice) = self.selection_notice() {
             return notice;
+        }
+        if self.persistent() {
+            return self.tr("持续模式", "Persistent");
         }
         self.effective_effort()
             .unwrap_or(self.tr("服务商默认", "Provider default"))
@@ -988,6 +1011,22 @@ impl Controls {
                 },
                 Apply(Setting::Ultrahand(!self.ultrahand()), true),
             ),
+        ]);
+        if self.supports_persistent() {
+            items.push((
+                "persistent",
+                if self.persistent() {
+                    self.tr("关闭持续模式", "Turn off persistent reasoning")
+                } else {
+                    self.tr("开启持续模式", "Turn on persistent reasoning")
+                },
+                Apply(
+                    Setting::Persistent(self.selected.clone(), !self.persistent()),
+                    true,
+                ),
+            ));
+        }
+        items.extend([
             (
                 "providers",
                 self.tr("配置渠道与模型", "Manage providers and models"),

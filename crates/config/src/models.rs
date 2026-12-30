@@ -124,6 +124,10 @@ pub struct Model {
     /// Native search depends on the deployment as well as the API family.
     #[serde(default)]
     pub web_search: bool,
+    /// The deployment implements the Responses reasoning deadline and
+    /// hosted clock. Never infer gateway features from a branded model ID.
+    #[serde(default)]
+    pub supports_persistent: bool,
     #[serde(default)]
     pub efforts: Vec<String>,
     /// Resolved per deployment. An explicit null in models.json leaves the
@@ -274,6 +278,26 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
         model.default_effort = recommended_effort(&model);
     }
     model.provider = provider.into();
+    ensure!(
+        !model.supports_persistent
+            || (model.api == Api::Language(LanguageApi::OpenaiResponses)
+                && model.tools
+                && model.input.contains(&Modality::Text)
+                && model.output.contains(&Modality::Text)),
+        "supports_persistent requires openai-responses, text input/output and tools for {}",
+        model.id
+    );
+    // The string formerly used by some clients as an effort sentinel
+    // has no wire meaning on Responses. Reject it before a user can
+    // accidentally send it as an ordinary level through any caller.
+    ensure!(
+        model.api != Api::Language(LanguageApi::OpenaiResponses)
+            || !model
+                .efforts
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case("persistent")),
+        "persistent is a mode. Set supports_persistent on the model and enable agent.persistent"
+    );
     // Realtime accepts completed recordings, still frames and local function
     // definitions. Server search and reasoning levels have no wire fields.
     if model.api == Api::Language(LanguageApi::QwenRealtime) {

@@ -394,8 +394,23 @@ impl Panel {
         // A bare mode command toggles the current choice. Explicit on/off
         // is idempotent for pasted commands. An incomplete argument must
         // never fall through to a fuzzy match for an unrelated action.
-        if name == "ultrahand" {
-            let current = c.ultrahand();
+        if matches!(name, "ultrahand" | "persistent") {
+            let persistent = name == "persistent";
+            if persistent && !c.supports_persistent() {
+                // No fuzzy fallback. A pasted command for a different
+                // profile must not end up selecting an unrelated setting.
+                let mut panel = Self::choices(
+                    c.tr("当前模型不支持持续模式", "Persistent reasoning unavailable"),
+                    vec![],
+                );
+                panel.source = Some(query.into());
+                return panel;
+            }
+            let current = if persistent {
+                c.persistent()
+            } else {
+                c.ultrahand()
+            };
             let mut rows = Vec::new();
             for enabled in [!current, current] {
                 let label = if enabled { "on" } else { "off" };
@@ -408,16 +423,30 @@ impl Panel {
                             c.tr("关闭", "Disable")
                         }
                         .into(),
-                        Command::Apply(Setting::Ultrahand(enabled), true),
+                        Command::Apply(
+                            if persistent {
+                                Setting::Persistent(c.selected.clone(), enabled)
+                            } else {
+                                Setting::Ultrahand(enabled)
+                            },
+                            true,
+                        ),
                         current == enabled,
                     ));
                 }
             }
             let mut panel = Self::choices(
-                c.tr(
-                    "Ultrahand    Enter 保存    S 仅本次",
-                    "Ultrahand    Enter Save    S This session",
-                ),
+                if persistent {
+                    c.tr(
+                        "持续模式    Enter 保存    S 仅本次",
+                        "Persistent    Enter Save    S This session",
+                    )
+                } else {
+                    c.tr(
+                        "Ultrahand    Enter 保存    S 仅本次",
+                        "Ultrahand    Enter Save    S This session",
+                    )
+                },
                 rows,
             );
             // Keep the check on the current state but preselect the
@@ -610,13 +639,18 @@ impl Panel {
     pub fn temporary_choice(&self) -> bool {
         if matches!(
             self.selected_item().and_then(|i| i.command.as_ref()),
-            Some(Command::Apply(Setting::Ultrahand(_), _))
+            Some(Command::Apply(
+                Setting::Ultrahand(_) | Setting::Persistent(..),
+                _
+            ))
         ) {
             return self.navigated
-                || self
-                    .source
-                    .as_ref()
-                    .is_none_or(|s| s.split_whitespace().next() == Some("ultrahand"));
+                || self.source.as_ref().is_none_or(|s| {
+                    matches!(
+                        s.split_whitespace().next(),
+                        Some("ultrahand" | "persistent")
+                    )
+                });
         }
         (self.navigated || self.source.is_none())
             && matches!(
@@ -1042,7 +1076,7 @@ impl Panel {
             let (name, arg) = s
                 .split_once(char::is_whitespace)
                 .map_or((s.as_str(), ""), |(n, a)| (n, a.trim()));
-            if arg.is_empty() && name == "ultrahand" {
+            if arg.is_empty() && matches!(name, "ultrahand" | "persistent") {
                 return Some(command);
             }
             if arg.is_empty() && matches!(name, "model" | "effort") {
@@ -1925,6 +1959,78 @@ mod tests {
         assert!(!c.ultrahand());
         assert_eq!(c.app.efforts["lab/a"].as_deref(), Some("max"));
         assert!(std::fs::read_to_string(app)?.contains("// retain"));
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_switch_follows_the_profile_and_keeps_ordinary_levels() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        std::fs::write(
+            home.join("models.json"),
+            r#"{"providers":{"lab":{
+            "api":"openai-responses","base_url":"http://127.0.0.1:8000/v1",
+            "models":[{"id":"a","supports_persistent":true,"efforts":["low","max"]},
+                      {"id":"b","efforts":["low"]}]
+        }}}"#,
+        )?;
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"agent":{"model":"lab/a","persistent":true,"ultrahand":true}}"#,
+        )?;
+        let app = home.join("app.jsonc");
+        std::fs::write(&app, "{ // keep this\n \"efforts\":{\"lab/a\":\"max\"}\n}")?;
+        let mut c = Controls::default();
+        c.load(home)?;
+        let offered = |c: &Controls| {
+            let visible = c
+                .commands(Task::Idle)
+                .any(|(name, _, _)| name == "persistent");
+            let setting = c
+                .settings(false)
+                .rows
+                .iter()
+                .any(|i| matches!(i.command, Some(Command::Apply(Setting::Persistent(..), _))));
+            assert_eq!(visible, setting);
+            visible
+        };
+        assert!(offered(&c) && c.persistent());
+        assert_eq!(c.effective_effort(), Some("max"));
+        let panel = Panel::query(&c, Task::Idle, "persistent");
+        assert_eq!(
+            panel.accept(),
+            Some(Command::Apply(
+                Setting::Persistent("lab/a".into(), false),
+                true
+            ))
+        );
+        assert!(panel.temporary_choice());
+        assert_eq!(
+            Panel::query(&c, Task::Idle, "persistent on").accept(),
+            Some(Command::Apply(
+                Setting::Persistent("lab/a".into(), true),
+                true
+            ))
+        );
+        assert!(
+            Panel::query(&c, Task::Idle, "persistent bad")
+                .accept()
+                .is_none()
+        );
+        c.select(&Setting::Model("lab/b".into()), None)?;
+        assert!(!offered(&c) && !c.persistent() && c.ultrahand());
+        assert!(
+            Panel::query(&c, Task::Idle, "persistent on")
+                .accept()
+                .is_none()
+        );
+        c.select(&Setting::Model("lab/a".into()), None)?;
+        assert!(offered(&c) && c.persistent());
+        Setting::Persistent("lab/a".into(), false).save(home)?;
+        c.load(home)?;
+        assert!(!c.persistent() && c.ultrahand());
+        assert_eq!(c.effective_effort(), Some("max"));
+        assert!(std::fs::read_to_string(app)?.contains("// keep this"));
         Ok(())
     }
 

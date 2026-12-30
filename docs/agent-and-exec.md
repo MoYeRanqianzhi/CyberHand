@@ -167,6 +167,10 @@ HTTP 模式按模型的 `context_window` 自动压缩，建议填入实际部署
 
 可用 `cyberhand agent --ultrahand "检查实现并独立复核测试覆盖"` 鼓励主代理并行分派适合独立完成的工作。是否分派由主代理判断。开启后仍可单独指定 `--effort`，`max_subagents` 为零时不提示分派。Harness 提供工作流工具时也会提示主代理按需使用，子代理自身不会重复收到这项提示。
 
+**持续模式**适合需要多轮执行、检查和修正的任务。确认部署支持 [Responses 持续推理](https://developers.openai.com/api/docs/guides/persistent-reasoning) 后，在模型定义中加入 `"supports_persistent": true`，再运行 `cyberhand agent --persistent "完成迁移并验证结果"`。若已配置 `agent.persistent`，可用 `--persistent=false` 单次关闭。切换到未声明能力的模型时，已保存的偏好暂停生效，显式要求开启会报错。
+
+每条新用户请求最多 24 小时，任务完成即可提前结束。主模型通过托管时钟掌握剩余时间，工具调用、重试和压缩共用原截止时间。网关未返回截止时间时，CyberHand 会在执行本地工具前报错。持续模式可能增加模型用量。它可与 Ultrahand 组合使用，保留普通思考等级供关闭后恢复。子代理、`exec`、摘要与停止报告仍按常规方式运行，单个工具原有的超时与停止操作依然有效。
+
 ```sh
 cyberhand agent --model local/vision --no-shell "核对订单金额" "@订单 明细.csv"
 cyberhand agent --model local/vision --no-shell --continue --output report.md "把差异整理成 Markdown 报告"

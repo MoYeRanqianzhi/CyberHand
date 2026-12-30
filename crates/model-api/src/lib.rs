@@ -3,6 +3,7 @@
 //! A tool is exposed only after a successful protocol-specific terminal event.
 mod content;
 mod decode;
+mod persistent;
 mod realtime;
 mod request;
 mod retry;
@@ -85,6 +86,10 @@ pub struct ToolBatch {
     pub sources: Vec<String>,
     reasoning: Vec<Value>,
     reasoning_text: String,
+    // Responses persistent continuations include interleaved clock,
+    // reasoning, text and tool items. Preserve their order in memory.
+    // Like encrypted reasoning these never enter a journal or report.
+    response_items: Vec<Value>,
 }
 
 struct Turn {
@@ -119,6 +124,11 @@ impl Exchange {
         let bytes = outputs.iter().map(String::len).sum::<usize>()
             + text.len()
             + batch.reasoning_text.len()
+            + batch
+                .response_items
+                .iter()
+                .map(|v| v.to_string().len())
+                .sum::<usize>()
             + batch
                 .reasoning
                 .iter()
@@ -268,6 +278,8 @@ pub struct Client {
     live_audio_output: bool,
     screen_request: Option<realtime::ScreenRequest>,
     effort: Option<String>,
+    supports_persistent: bool,
+    persistent: Option<Arc<persistent::Budget>>,
     max_tokens: Option<u32>,
     context_window: Option<u64>,
     // Fixed for one user request. Tool-free summaries and stop reports never
@@ -457,6 +469,9 @@ impl Client {
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(20))
+            // A long deadline need not leave a broken stream hanging for
+            // a day. Live streams refresh the idle bound on each read.
+            .read_timeout(Duration::from_secs(600))
             .timeout(Duration::from_secs(120));
         if local {
             http = http.no_proxy();
@@ -474,6 +489,8 @@ impl Client {
             live_audio_output: model.output.contains(&Modality::LiveAudio),
             screen_request: None,
             effort: effort.map(str::to_owned),
+            supports_persistent: model.supports_persistent && api == Api::OpenaiResponses,
+            persistent: None,
             max_tokens: model.max_tokens,
             context_window: model.context_window,
             parts: Vec::new(),
@@ -499,6 +516,33 @@ impl Client {
         client.search = search;
         client.parts = parts.into_iter().map(Arc::new).collect();
         Ok(client)
+    }
+
+    /// Opt one newly created lead-agent client into persistent reasoning.
+    /// Tool-free summaries and closing reports keep the ordinary level.
+    /// Do not reuse this client for a different user request.
+    pub fn enable_persistent(&mut self) -> Result<()> {
+        ensure!(
+            self.supports_persistent,
+            "model does not support persistent reasoning"
+        );
+        self.persistent
+            .get_or_insert_with(|| Arc::new(persistent::Budget::new()));
+        Ok(())
+    }
+
+    pub fn persistent(&self) -> bool {
+        self.persistent.is_some()
+    }
+
+    /// The host races the entire run against this deadline so cancellation
+    /// releases active tools as well as the model connection. Ordinary
+    /// clients allocate no timer and retain their existing turn limit.
+    pub async fn persistent_expired(&self) {
+        match &self.persistent {
+            Some(budget) => budget.expired().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// Share explicitly selected parts with conversation history without
@@ -538,13 +582,21 @@ impl Client {
         Ok(headers)
     }
 
-    async fn post(&self, session: &str, payload: Value) -> Result<reqwest::Response> {
-        let request = self
+    async fn post(
+        &self,
+        session: &str,
+        payload: Value,
+        budget: Option<&persistent::Budget>,
+    ) -> Result<reqwest::Response> {
+        let mut request = self
             .http
             .post(self.endpoint.clone())
             .headers(self.headers(session)?)
             .json(&payload);
         drop(payload);
+        if let Some(budget) = budget {
+            request = request.timeout(budget.remaining()?);
+        }
         let response = request.send().await.map_err(retry::transport)?;
         retry::check_status(response).await
     }
@@ -552,7 +604,7 @@ impl Client {
     /// Small request/response signaling messages share the same endpoint
     /// protections and body limit as ordinary inference.
     pub async fn signal(&self, session: &str, payload: Value) -> Result<Value> {
-        stream::body(self.post(session, payload).await?).await
+        stream::body(self.post(session, payload, None).await?).await
     }
 
     pub async fn stream(&self, session: &str, prompt: &Prompt<'_>) -> Result<Stream> {
@@ -577,7 +629,19 @@ impl Client {
             // every HTTP inference and nested checkpoint future.
             return Box::pin(realtime::turn(self, session, prompt, limit)).await;
         }
-        let response = self.post(session, self.payload(prompt, limit)?).await?;
-        Stream::new(self.api, response).await
+        let budget = self
+            .persistent
+            .as_ref()
+            .filter(|_| !prompt.tools.is_empty());
+        let response = self
+            .post(
+                session,
+                self.payload(prompt, limit)?,
+                budget.map(Arc::as_ref),
+            )
+            .await?;
+        let mut decoder = decode::Decoder::new(self.api);
+        decoder.persistent = budget.cloned();
+        Stream::with_decoder(decoder, response).await
     }
 }

@@ -61,6 +61,7 @@ pub(super) fn overflow(error: &Value) -> bool {
 
 pub(super) struct Decoder {
     api: Api,
+    pub(super) persistent: Option<std::sync::Arc<super::persistent::Budget>>,
     // For an exact text result a refusal or action invalidates even
     // previously received prose. A conversational turn can handle both.
     text_only: bool,
@@ -93,6 +94,7 @@ impl Decoder {
     pub fn new(api: Api) -> Self {
         Self {
             api,
+            persistent: None,
             text_only: false,
             queue: VecDeque::new(),
             finished: false,
@@ -403,6 +405,22 @@ impl Decoder {
     }
 
     fn responses(&mut self, mut v: Value, stream: bool) -> Result<()> {
+        if let Some(budget) = &self.persistent {
+            let response = if stream { &v["response"] } else { &v };
+            if response["incomplete_details"]["reason"] == "reasoning_deadline_exceeded" {
+                bail!("persistent reasoning deadline reached");
+            }
+            // A stream can break after acknowledging the deadline but
+            // before committing a tool batch. Bind retries immediately.
+            if stream && v["type"] == "response.output_item.done" {
+                budget.observe(&v["item"])?;
+            }
+            if let Some(items) = response["output"].as_array() {
+                for item in items {
+                    budget.observe(item)?;
+                }
+            }
+        }
         if stream {
             match v["type"].as_str() {
                 Some("response.refusal.delta" | "response.refusal.done") if self.text_only => {
@@ -458,7 +476,10 @@ impl Decoder {
             v["status"] == "completed" && v["error"].is_null(),
             "model response interrupted"
         );
-        let items = if let Some(output) = v["output"].as_array_mut()
+        if let Some(budget) = &self.persistent {
+            budget.validate()?;
+        }
+        let mut items = if let Some(output) = v["output"].as_array_mut()
             && !output.is_empty()
         {
             std::mem::take(output)
@@ -477,7 +498,26 @@ impl Decoder {
             items
         };
         let need_text = self.text_bytes == 0;
-        for mut item in items {
+        for item in &mut items {
+            if self.persistent.is_some() {
+                // Only assistant output and the item families we expose
+                // may be replayed. A relay must not introduce an input
+                // message or a tool receipt in the assistant sequence.
+                ensure!(
+                    matches!(
+                        item["type"].as_str(),
+                        Some(
+                            "function_call"
+                                | "reasoning_deadline"
+                                | "clock_call"
+                                | "reasoning"
+                                | "message"
+                                | "web_search_call"
+                        )
+                    ) && (item["role"].is_null() || item["role"] == "assistant"),
+                    "unexpected persistent Responses output item"
+                );
+            }
             if self.text_only {
                 ensure!(
                     matches!(item["type"].as_str(), Some("message" | "reasoning"))
@@ -513,7 +553,9 @@ impl Decoder {
                         }
                     }
                 }
-                Some("reasoning") if item["encrypted_content"].is_string() => {
+                Some("reasoning")
+                    if self.persistent.is_none() && item["encrypted_content"].is_string() =>
+                {
                     // store=false means this response's remote ID cannot be
                     // dereferenced on a later call. Replay only the payload.
                     self.batch
@@ -523,6 +565,9 @@ impl Decoder {
                 }
                 _ => {}
             }
+        }
+        if self.persistent.is_some() {
+            self.batch.response_items = items;
         }
         self.finish()
     }
@@ -938,6 +983,64 @@ mod tests {
             assert_eq!(call.name, "computer");
             assert_eq!(call.arguments, r#"{"actions":[]}"#);
             assert!(decoder.queue.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_binds_streamed_deadline_before_admitting_local_work() -> Result<()> {
+        use crate::persistent::Budget;
+        use std::sync::Arc;
+        let marker =
+            json!({"type":"reasoning_deadline","id":"rd_1","deadline":"2099-02-13T08:11:12Z"});
+        let mut decoder = Decoder::new(Api::OpenaiResponses);
+        let budget = Arc::new(Budget::new());
+        decoder.persistent = Some(budget.clone());
+        let tool = json!({"type":"function_call","name":"read","call_id":"f","arguments":"{}"});
+        decoder.consume(
+            json!({"type":"response.output_item.done","item":marker}),
+            true,
+        )?;
+        assert!(decoder.queue.is_empty());
+        // A retry after losing the first stream, or a checkpoint that
+        // drops its first exchange, must still reuse the original clock.
+        let mut body = json!({"input":[{"role":"user","content":"goal"}],"tools":[]});
+        budget.apply(&mut body)?;
+        assert_eq!(body["input"][1], marker);
+        assert_eq!(
+            body["reasoning"]["experimental"]["persistent"]["deadline"],
+            "24h"
+        );
+        assert!(budget.remaining()? <= crate::persistent::WINDOW);
+        decoder.consume(
+            json!({"type":"response.output_item.done","item":tool}),
+            true,
+        )?;
+        decoder.consume(
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+            true,
+        )?;
+        assert!(
+            matches!(decoder.queue.pop_front(),Some(Event::Done{batch,..}) if batch.response_items == [marker, tool.clone()] && batch.calls.len() == 1)
+        );
+        for item in [
+            json!({"type":"reasoning_deadline","deadline":"2099-02-14T08:11:12Z"}),
+            json!({"type":"reasoning_deadline","deadline":"24h"}),
+        ] {
+            assert!(budget.observe(&item).is_err());
+        }
+        for output in [
+            json!([tool]),
+            json!([{"type":"reasoning_deadline","deadline":"2000-01-01T00:00:00Z"},tool]),
+        ] {
+            let mut missing = Decoder::new(Api::OpenaiResponses);
+            missing.persistent = Some(Arc::new(Budget::new()));
+            assert!(
+                missing
+                    .consume(json!({"status":"completed","output":output}), false)
+                    .is_err()
+            );
+            assert!(missing.queue.is_empty());
         }
         Ok(())
     }

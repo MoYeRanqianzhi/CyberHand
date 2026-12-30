@@ -218,6 +218,9 @@ struct AgentArgs {
     /// Encourage parallel work without changing effort. Use --ultrahand=false to opt out.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     ultrahand: Option<bool>,
+    /// Use persistent reasoning on a supported Responses model. Use --persistent=false to opt out.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    persistent: Option<bool>,
     /// Resume a main conversation UUID.
     #[arg(long, conflicts_with = "resume")]
     session: Option<String>,
@@ -269,6 +272,20 @@ impl AgentArgs {
         let mut cfg = Config::read(&home)?;
         if let Some(enabled) = self.ultrahand {
             cfg.agent.ultrahand = enabled;
+        }
+        if let Some(enabled) = self.persistent {
+            // Switching away from a capable profile suspends a saved
+            // preference. An explicit request deserves a visible error.
+            let profile = options.model.as_ref().unwrap_or(&cfg.agent.model);
+            anyhow::ensure!(
+                !enabled
+                    || cfg
+                        .models
+                        .get(profile)
+                        .is_some_and(|m| m.supports_persistent),
+                "persistent mode is unavailable for {profile}. Choose a supported model with cyberhand models"
+            );
+            cfg.agent.persistent = enabled;
         }
         if let Some(smooth) = self.smooth_pointer {
             cfg.cursor.smooth = smooth;

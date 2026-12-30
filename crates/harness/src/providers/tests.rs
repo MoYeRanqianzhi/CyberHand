@@ -26,6 +26,8 @@ fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Resu
     m.set("id", "vendor/fancy".into());
     m.set("name", "中文名称".into());
     m.toggle("input", "image");
+    assert!(m.can_offer_persistent());
+    m.toggle("supports_persistent", "");
     m.toggle_effort("low");
     m.toggle_effort("high");
     m.set("default_effort", "high".into());
@@ -39,6 +41,16 @@ fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Resu
     let model = &cfg.models[name];
     assert_eq!(model.name, "中文名称");
     assert_eq!(model.language_api()?, LanguageApi::OpenaiResponses);
+    assert!(model.supports_persistent);
+    let mut changed = Form::model(&Catalog::open(home)?, "lab", Some(model));
+    assert!(changed.enabled("supports_persistent"));
+    changed.toggle("tools", "");
+    assert!(!changed.can_offer_persistent());
+    let saved = changed.fields(serde_json::json!({"supports_persistent":true}), EN)?;
+    assert!(saved.get("supports_persistent").is_none());
+    changed.toggle("tools", "");
+    changed.set("api", "openai-completions".into());
+    assert!(!changed.can_offer_persistent());
     assert_eq!(model.key(home)?.as_deref(), Some("only-in-auth"));
     assert_eq!(model.default_effort.as_deref(), Some("high"));
     assert_eq!(model.cost.as_ref().unwrap().input, Some(0.5));

@@ -24,8 +24,28 @@ impl Client {
 
     // Each retained group uses exactly the same serializer as a live
     // turn. Provider continuation blocks stay attached to the tool batch.
-    fn append_turn(&self, items: &mut Vec<Value>, turn: &super::Turn) -> Result<()> {
+    fn append_turn(
+        &self,
+        items: &mut Vec<Value>,
+        turn: &super::Turn,
+        persistent: bool,
+    ) -> Result<()> {
         let batch = &turn.batch;
+        if persistent && !batch.response_items.is_empty() {
+            // Stateless Responses continuation. Preserve the service's
+            // original order, IDs and message phases. Function outputs
+            // follow the complete sequence exactly once. A hosted clock
+            // never receives a fabricated local tool output.
+            items.extend_from_slice(&batch.response_items);
+            if batch.calls.is_empty() {
+                items.push(json!({"role":"user","content":turn.outputs[0]}));
+            }
+            for (call, output) in batch.calls.iter().zip(&turn.outputs) {
+                items
+                    .push(json!({"type":"function_call_output","call_id":call.id,"output":output}));
+            }
+            return Ok(());
+        }
         if batch.calls.is_empty() {
             // A hosted search can finish with ordinary text before the
             // model returns a local completion call. Keep that evidence
@@ -105,9 +125,14 @@ impl Client {
         Ok(())
     }
 
-    fn append(&self, items: &mut Vec<Value>, exchange: &super::Exchange) -> Result<()> {
+    fn append(
+        &self,
+        items: &mut Vec<Value>,
+        exchange: &super::Exchange,
+        persistent: bool,
+    ) -> Result<()> {
         if let Some(turn) = &exchange.turn {
-            self.append_turn(items, turn)?;
+            self.append_turn(items, turn, persistent)?;
         }
         if !exchange.input.is_empty() {
             items.push(self.message(&exchange.input));
@@ -116,19 +141,23 @@ impl Client {
     }
 
     pub(super) fn payload(&self, p: &Prompt<'_>, limit: Option<u32>) -> Result<Value> {
+        let budget = self.persistent.as_ref().filter(|_| !p.tools.is_empty());
         let mut items = vec![];
         if self.api == Api::OpenaiCompletions {
             items.push(json!({"role":"system","content":p.instructions}));
         }
         items.push(json!({"role":"user","content":p.user}));
         for exchange in p.history {
-            self.append(&mut items, exchange)?;
+            // A previous user request may have its own expired deadline.
+            // Retain its ordinary messages and function results without
+            // importing the old clock into this request's budget.
+            self.append(&mut items, exchange, false)?;
         }
         if !p.tools.is_empty() && !self.parts.is_empty() {
             items.push(self.message(&self.parts));
         }
         for exchange in p.exchanges {
-            self.append(&mut items, exchange)?;
+            self.append(&mut items, exchange, budget.is_some())?;
         }
         match p.observation {
             Some(Observation::Text(text)) => items.push(json!({"role":"user","content":text})),
@@ -178,7 +207,10 @@ impl Client {
                 body["instructions"] = json!(p.instructions);
                 body["input"] = Value::Array(items);
                 body["store"] = json!(false);
-                if let Some(level) = self.effort() {
+                if let Some(budget) = budget {
+                    budget.apply(&mut body)?;
+                    body["include"] = json!(["reasoning.encrypted_content"]);
+                } else if let Some(level) = self.effort() {
                     body["reasoning"] = json!({"effort":level});
                     body["include"] = json!(["reasoning.encrypted_content"]);
                 }

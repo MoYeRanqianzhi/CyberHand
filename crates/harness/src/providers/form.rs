@@ -150,6 +150,7 @@ impl Form {
                 "type",
                 "tools",
                 "web_search",
+                "supports_persistent",
                 "supports_skydive",
                 "input",
                 "output",
@@ -284,6 +285,15 @@ impl Form {
         self.get(key) == "true"
     }
 
+    // Eligibility follows the effective protocol, including inheritance.
+    // Users still opt in per deployment. A model name never grants it.
+    pub fn can_offer_persistent(&self) -> bool {
+        self.effective_api() == "openai-responses"
+            && self.enabled("tools")
+            && self.has_mode("input", "text")
+            && self.has_mode("output", "text")
+    }
+
     pub fn has_effort(&self, level: &str) -> bool {
         self.efforts.iter().any(|e| e == level)
     }
@@ -318,6 +328,15 @@ impl Form {
     pub fn add_custom_effort(&mut self, lang: Language) -> Result<()> {
         if let Some(draft) = &self.custom_effort {
             let level = draft.trim().to_owned();
+            ensure!(
+                self.effective_api() != "openai-responses"
+                    || !level.eq_ignore_ascii_case("persistent"),
+                "{}",
+                lang.tr(
+                    "请在模型能力中开启持续模式",
+                    "Enable persistent reasoning in model capabilities."
+                )
+            );
             ensure!(
                 !level.is_empty() && !level.chars().any(char::is_control),
                 "{}",
@@ -414,7 +433,9 @@ impl Form {
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                 ),
-                "tools" | "web_search" | "supports_skydive" => json!(s == "true"),
+                "tools" | "web_search" | "supports_skydive" | "supports_persistent" => {
+                    json!(s == "true")
+                }
                 "context_window" | "max_tokens" | "cache_ttl_minutes" => {
                     let n = s
                         .parse::<u64>()
@@ -453,6 +474,11 @@ impl Form {
                 }
                 _ => json!(s),
             };
+        }
+        // Preserve the draft while experimenting with protocols, but
+        // never leave a hidden, incompatible capability in the saved model.
+        if self.model && !self.can_offer_persistent() && raw["supports_persistent"] == true {
+            raw.as_object_mut().unwrap().remove("supports_persistent");
         }
         if changed_price {
             if cost.as_object().is_none_or(|c| c.is_empty()) {
