@@ -90,12 +90,18 @@ def fingerprint(lang,part):
         docs+=[site/"source.json",site/lang/"lamps.json",site/lang/"portraits.json",
                site/lang/"quotes.csv",HERE/"shop/lamps.js"]
         index+=list((site/lang).glob("*.png"))
-        if part=="two":sources+=["developer"]
+        if part=="two":
+            sources+=["developer"]
+            docs.append(receipt(lang,"buy"))
+            index+=list((cards("buy")/(lang+"-buy")).glob("*.rgba"))
     elif part in ("models","macro","rust","made","release"):
         sources+=["developer"]
         docs+=[ROOT/"launch"/(k+".py") for k in ("build","release_scene","test_take")]
         legacy=ROOT/".cache/launch"
         docs.append(legacy/(legacy/"source.txt").read_text().strip()/"take.json")
+        if part=="rust":
+            index+=list(NATIVE.glob("probe-*.rgba"))
+            assert len(index)==40
         roll={"models":"duet","macro":"code","made":"glass"}.get(part)
         if roll:index+=list((OPTICS/roll).glob("*.png"))
     elif part=="wall":
