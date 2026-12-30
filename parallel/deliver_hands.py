@@ -15,7 +15,8 @@ from expose import read_log,receipt,fingerprint,ready
 
 # This private release candidate and the published folder are deliberately
 # separate. A failed encode or inspection cannot replace a user's last file.
-OUT=CACHE/"delivery"
+# Leave the feedback print addressable while mastering the longer edition.
+OUT=CACHE/"extended-delivery"
 REELS=CACHE/"frames"
 from codec_preview import AAC
 

@@ -60,7 +60,7 @@ def validate_root():
     author=ROOT.resolve()
     expected=author/".cache"/"hands"
     for root,dest in ((CACHE,expected),(RELEASE,author/"release"),
-                      (CANDIDATE,expected/"delivery")):
+                      (CANDIDATE,expected/"extended-delivery")):
         if root.resolve()!=dest or root.is_symlink() or root.is_junction():
             raise ValueError(root)
     if not (author/"parallel/timeline.py").is_file():raise ValueError(author)

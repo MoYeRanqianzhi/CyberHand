@@ -1,7 +1,7 @@
 """From the last GitHub draft to a glass pointer in 1,000 frames.
 
 The digital dolly runs slightly faster up to the moment the thousands of
-small displays resolve at the start of bar 61. The glass negative then
+small displays resolve at the start of bar 73. The glass negative then
 runs at exactly one source frame per picture, avoiding either frame skips
 or a double image on the thin travelling edges. The product title catches
 the glass as it settles. The source and the moving camera agree on scale.

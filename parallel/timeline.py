@@ -18,17 +18,18 @@ CACHE = ROOT/".cache"/"hands"
 NATIVE = CACHE/("native-"+EDITOR_REV[:7])
 OUT = ROOT/"release"
 FPS, RATE, BEAT, BAR = 60, 48000, 25, 100
-FRAMES = 64*BAR
+FRAMES = 76*BAR
 SAMPLES = FRAMES*RATE//FPS
 BEATS = FRAMES//BEAT
 TITLE = {"zh":"一起动手", "en":"All Hands"}
 REEL = {
     "open":0, "paint":100, "water":250, "cut":900,
-    "show":1700, "read":1850, "guide":2050, "desk":2175, "burst":2400,
-    "stage":2625, "buy":2750, "run":2900, "crawl":3050, "compare":3250,
-    "quote":3475, "two":3650, "models":3800, "build":4225,
-    "macro":4375, "rust":4500, "made":4950, "release":5125,
-    "wall":5400, "end":FRAMES
+    "show":1700, "read":1850, "voice":2050, "sync":2275, "eight":2800,
+    "guide":3050, "desk":3175, "burst":3550, "stage":3775,
+    "buy":3950, "run":4100, "crawl":4250, "compare":4450,
+    "quote":4675, "two":4850, "models":5000, "build":5425,
+    "macro":5575, "rust":5700, "made":6150, "release":6325,
+    "wall":6600, "end":FRAMES
 }
 ORDER = list(REEL)
 REELS = {a:(REEL[a],REEL[b]) for a,b in zip(ORDER,ORDER[1:])}
