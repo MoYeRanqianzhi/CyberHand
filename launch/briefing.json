@@ -1,0 +1,13 @@
+{
+  "zh": {
+    "recording": "改到晚上八点。入场时间不变。",
+    "description": "准备发布会材料",
+    "instructions": ["时间采用 24 小时制。", "准备邀请函、网页和演示稿。", "开场片用 4K，配中文字幕。"]
+  },
+  "en": {
+    "recording": "Start at eight. Doors open as planned.",
+    "description": "Prepare the launch materials",
+    "instructions": ["Use the 12-hour clock.", "Update the invite, site and slides.", "Deliver a 4K film with English titles."]
+  },
+  "signups": [165, 295, 313, 552, 740, 786, 1160, 1420, 1740, 1866, 2070, 2480]
+}
