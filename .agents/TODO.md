@@ -1,0 +1,3 @@
+- [ ] [验证 run 的批量检查与指针测试](plan/launch-film.md#可核验的素材)
+- [ ] [检查万屏转场、文字与原创声音，导出可播放概念片](plan/launch-film.md#试片)
+- [ ] [按反馈更新长版方案和正式镜头](plan/launch-film.md#长版)

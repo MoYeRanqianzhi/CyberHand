@@ -5,3 +5,4 @@ __pycache__/
 *.mov
 *.wav
 release/
+/.agents/**/*.local.*
