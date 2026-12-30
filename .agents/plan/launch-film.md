@@ -1,6 +1,6 @@
 # 第三支宣传片续作计划
 
-2026-12-30 · 首轮试片被否决，当前先复盘与重新设计。用户明确要求中、英文分别出片。正式片名、时长、配音和交付规格尚未定。先读[创意决定 U11–U17](../../docs/creative-direction.md)、[长版分镜](../../docs/storyboard.md)和[功能依据](../../docs/features.md)。
+2026-12-30 · 正式制作中。《周五，准时开场 / Showtime on Friday》中文、英文各 165 秒，原生 UHD、HD 分发版，60 fps，器乐和拟音，无旁白。先读[制作记录](../../docs/production.md)、[创意决定 U1–U19](../../docs/creative-direction.md)和[功能依据](../../docs/features.md)。进度倒序从本页末段阅读。首轮试片不再交付。
 
 ## 从哪里继续
 
@@ -45,3 +45,11 @@
 ## 更新到 bc03fba 后
 
 主线在 2026-12-30 补入持续模式。更新原生、指针、代码回执，覆盖前述 ec46893 基线。两版持续模式分别有 69 帧单圈光带，位于“只改手机底栏，再查一次”这句。Ultrahand 的三束扫光仍放在上一个复核请求里。十处无压缩对照最大色差 0。新定向测试的干净归档为 249 项过滤。两版键声与母带已更新。中英各 6,340 帧重新生成，镜头清单同前。另有 `launch/inspect_print.py`、`launch/detail.py` 和 `launch/screening.py`，需要在正式 MP4 出片后依次执行。`--bench` 和 `--mode layout` 仅用于早期验证，不能代替正式成片。每个文件是否通过以最新输出 SHA-256 对应的记录为准。
+
+## 定剪与出片
+
+2026-12-30 已完成并检查中文和英文各 8,325 个正式无损画面，按 `negative.py` 完成除 `voice` 和 `wall` 之外的所有段。十次原生比对误差为 0。用 `mosaic.py both` 和 `check_mosaic.py` 生成并按像素核对每版 3,552 张远近分层画面，另验中心屏与第 8774 帧。两段 Cycles 拍摄 `duet` 和 `closing` 进行中，分别 450 和 405 帧，3840 × 2160，128 样本。文件逐帧换名，可按[制作顺序](../../docs/production.md)补完缺帧，不要让低密度预览进入正式母版。
+
+光学底片都齐后按 `negative.py both voice`、`negative.py both wall --capacity 480` 进行。万屏素材显存用量高，先等至少一条光学渲染结束。对应场景分开续渲，两套语言都要做。`negative.py both all --verify` 和 `check_native.py --frames` 通过后再开始正式 MP4 编码和验片。音轨、封面、说明字幕和看片页已就绪，技术试压和早期浏览器检查不等于正式验收。配乐和拟音波形已进入剪辑台画面。更动时要按来源重做。
+
+从 `launch/compare.py` 生成两套源画面对正式 4K 裁片的本地对照页。`launch/check_loupe.py` 检查实际显示像素，`launch/screening.py` 检查正片播放和切换。调用 `launch/handoff.py` 打包前须完成两次正式检查。交付链接包括原寸裁片、离线看片、两版 MP4 和发布包。保持产物本机留存，关闭计划前记下最终结果。没有对外发布、上传或推送授权。
