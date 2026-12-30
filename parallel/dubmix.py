@@ -573,6 +573,17 @@ def mix(lang):
     beat*=(1.-space*.59)[:,None]
     fx*=(1.-.988*window(n,5958,5976,5997,6000))[:,None]
     raw=music+beat+fx+keys
+    # Keep the near-field spaces distinctly quieter than the floor.
+    # The four input passes, waveform, price result and two samples of
+    # the tip each get a small fader ride. Breathing room here preserves
+    # the impact of a cut without pushing a limiter on every kick.
+    for a,b,c,d,db in [(74,104,213,251,2.7),(290,345,553,601,1.51),
+                      (1651,1703,1807,1889,2.9),(1890,1938,2114,2175,1.87),
+                      (2731,2768,2950,2996,2.36),(3466,3537,3784,3904,1.74),
+                      (4092,4171,4350,4386,2.31),(4462,4531,4782,4834,1.99),
+                      (5189,5249,5352,5402,2.72)]:
+        i,j=a*800,d*800
+        raw[i:j]*=(1.-(1.-10**(-db/20))*window(n[i:j],a,b,c,d))[:,None]
     raw*=(1.-.91*window(n,5967,5979,5999,6000))[:,None]
     # Leave a solid mono-compatible foundation and move the sides out
     # slightly during the two largest moves. Guard the cut at both ends.
