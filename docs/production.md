@@ -97,11 +97,14 @@ python launch/dub.py
 python launch/negative.py both before-wall
 python launch/check_native.py --frames
 python launch/mosaic.py both
+python launch/check_mosaic.py
 python launch/negative.py both wall
 python launch/negative.py both all --verify
 ```
 
 `launch/proof.py` 的低分辨率构图检查必须单独用 `launch/mosaic.py both --proof` 生成素材。正式出片时完全跳过这套构图素材。
+
+[万屏取材校验](../launch/check_mosaic.py)逐一读回小屏数组，按时间独立定位每一张 UHD 底片，再做同尺寸采样和逐像素比对。两版各用到 2,925 张底片，生成 64 × 48 格远屏和 8 × 60 格近屏。2026-12-30 的两次检查各有 3,552 格吻合，均未落在绘画窗口所在的区间。中心屏分别与本版第 8774 帧的全部 RGB 像素一致。每个屏幕的位置唯一，64 段拍摄内容都分配到了投影面。
 
 ### 母带与压缩
 
