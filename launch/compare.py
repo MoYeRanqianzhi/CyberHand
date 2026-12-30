@@ -9,6 +9,7 @@ from argparse import ArgumentParser
 from hashlib import sha256
 import json
 
+import numpy as np
 from PIL import Image
 
 from continuity import CACHE, ROOT, read
@@ -21,6 +22,59 @@ from negative import REELS, read_log, receipt, fingerprint, ready
 TEMPLATE=ROOT/"launch"/"loupe.html"
 ORDER=("input","footer","rust","pointer","persistent","screens")
 assert set(ORDER)==set(CUTS)
+
+
+def contrast(before,after):
+    """Measure the same adjacent pixels on both sides of the codec.
+
+    A whole-frame score gives large areas of paper and sky most of the
+    weight. Select strong transitions in the source *only* so a lost
+    stroke is still counted. Keep the sign for error measurements. A
+    dark-to-light step reversed by a one-pixel shift must not match.
+    The values are differences in 8-bit display luma, not percentages
+    of perceived sharpness and not a measurement of colour fidelity.
+    """
+    assert before.mode==after.mode=="RGB" and before.size==after.size
+    def steps(image):
+        rgb=np.asarray(image,dtype=np.float32)
+        y=.2126*rgb[:,:,0]+.7152*rgb[:,:,1]+.0722*rgb[:,:,2]
+        return np.concatenate([np.diff(y,axis=i).ravel() for i in (0,1)])
+    original=steps(before)
+    keep=np.abs(original)>=32
+    a=original[keep]
+    b=steps(after)[keep]
+    assert len(a)>0
+    error=np.abs(a-b)
+    return dict(pairs=len(a),source_mean=round(float(np.abs(a).mean()),3),
+                decoded_mean=round(float(np.abs(b).mean()),3),
+                mean_abs_error=round(float(error.mean()),3),
+                p95_abs_error=round(float(np.percentile(error,95)),3),
+                reversed_or_flat=int(np.count_nonzero(a*b<=0)))
+
+
+def edge_report(lang,manifest):
+    """Recheck the two saved PNGs during handoff, after browser testing.
+
+    Use the signed-off negative for the source rectangle and the RGB
+    digest recorded at the exact presentation time for the decoded one.
+    The viewer's 1:1 test covers display scaling, a separate question.
+    """
+    stats={}
+    for mark in manifest["crops"]:
+        key=mark["key"]
+        n,x,y,w,h,*_=CUTS[key]
+        assert (n,[x,y,w,h])==(mark["n"],mark["rect"])
+        stem=f"{n:04}-{key}"
+        with (Image.open(master_frame(lang,n)) as frame,
+              Image.open(PROOF/lang/(stem+"-source.png")) as before,
+              Image.open(PROOF/lang/(stem+".png")) as after):
+            assert before.size==(w,h)
+            assert before.tobytes()==frame.crop((x,y,x+w,y+h)).tobytes()
+            assert sha256(after.tobytes()).hexdigest()==mark["rgb_sha256"]
+            stats[key]=contrast(before,after)
+    assert set(stats)==set(CUTS)
+    return dict(units="8-bit BT.709 luma steps",source_min_abs=32,
+                neighbours=["right","below"],crops=stats)
 
 
 def pairs(lang,bench):

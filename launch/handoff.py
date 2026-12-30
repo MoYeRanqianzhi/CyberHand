@@ -12,6 +12,7 @@ from zipfile import ZipFile, ZIP_STORED
 
 from PIL import Image
 
+from compare import edge_report
 from continuity import CACHE, FPS, OUT, PRODUCT, URL, read
 from deliver import NAMES, path
 from detail import CUTS, PROOF
@@ -146,6 +147,10 @@ def certify(lang):
     assert len({item["audio"]["pcm_sha256"] for item in result})==1
     manifest=read(PROOF/lang/"frames.json")
     assert manifest["sha256"]==result[0]["sha256"] and len(manifest["crops"])==len(CUTS)
+    # These are paired 4K crops. The smaller release has a different
+    # pixel grid and its own independent full-length comparison above.
+    assert result[0]["width"]==3840
+    result[0]["edge_comparison"]=edge_report(lang,manifest)
     for name,size in [("png",(3840,2160)),("jpg",(1920,1080))]:
         with Image.open(OUT/"Artwork"/f"CyberHand-{lang}-cover.{name}") as im:
             assert im.size==size
