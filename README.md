@@ -8,6 +8,7 @@
 | --- | --- |
 | 哪些是用户明确要求，哪些只是提案，哪些方向已经放弃 | [创意与决定](docs/creative-direction.md) |
 | 每一幕干什么、观众怎么看懂、声音怎么配、超时先剪哪里 | [分镜与声音](docs/storyboard.md) |
+| 这轮 71.25 秒试片实际包含什么 | [试片镜头表](docs/concept-cut.md) |
 | 每个功能如何入镜、实现依据与版本限制 | [功能与镜头对照](docs/features.md) |
 | 如何复查 12 项网页检查和光标绘制测试 | [镜头排练与实测结果](docs/rehearsal.md) |
 | 上次做到哪一步、如何复现、还缺什么 | [续作计划](.agents/plan/launch-film.md) · [待办](.agents/TODO.md) |

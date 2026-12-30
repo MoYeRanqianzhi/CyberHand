@@ -28,12 +28,15 @@ HAND = NEW / "release" / "CyberHand-zh-1080p60.mp4"
 FPS = 60
 BEAT = 60 / 128
 BAR = 4 * BEAT
-WALL = 18 * BAR
-END = 28 * BAR
-# A new title sequence opens on the completed artwork. The program monitor
-# pulls into view after 1.4 seconds. Its controls are driven by the edit.
-EDIT = 4 * BAR
-STOP = 8 * BAR
+# Concept cut, separate from the longer production storyboard. Retain
+# one sample clock so three check ticks can also be a musical triplet.
+CREW = 4 * BAR
+EDIT = 8 * BAR
+AUDIT = 12 * BAR
+DEVELOP = 21 * BAR
+RELEASE = 26 * BAR
+WALL = 28 * BAR
+END = 38 * BAR
 # For a tiny background monitor, a two-second sweep on the time ruler
 # will be perceived more easily than an entire four-second camera move.
 W, H, STEPS = 320, 180, 64
