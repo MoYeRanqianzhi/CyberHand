@@ -17,3 +17,16 @@
 这棵独立工作树用于验证叙事、美术、配乐和结尾运镜。程序只读取提供的影片与设计素材，在本地生成动画。画面中的应用和发布操作是剧情演示。屏幕总数是美术设计，和产品的并发能力无关。
 
 成片留在本地 `release/`，不写入 Git。
+
+## 复现万屏结尾
+
+开发环境为 Windows、Python 3.12、OpenGL 4.3、Noto Sans SC 可变字体和 Consolas。按 `requirements.txt` 准备依赖。旧工程路径默认是同级 `promo-video`、`promo-film`，也可分别通过 `CYBERHAND_INK`、`CYBERHAND_HAND` 指定。使用前者的 `release/CyberHand-4K.mp4`、`release/CyberHand.mp4` 和 `assets/Manrope.ttf`，后者的 `release/CyberHand-zh-1080p60.mp4` 和 `assets/fonts/Inter.ttf`。片源只解码视频轨。字体许可保留在各自的工程中。
+
+```powershell
+python film/reels.py
+python demo/rehearse.py --cli cyberhand --stills
+python film/desks.py
+python film/engine.py --width 1920 --name wall
+```
+
+检查 `.cache/wall.jpg` 与 `.cache/offices.jpg`。万屏局部秒数用 `--at 0,3,6,11.4,14.2,17.6` 传入。图集包括 4 段旧片小画面、12 组来自本地核查的页面和 48 组自绘工作界面。共 13,411 块屏幕共享这些素材，每块有自己的位置、播放相位和光标运动。镜头后退时，屏幕表面的色彩和明度共同形成光标，最后由同一轮廓的玻璃接替。
