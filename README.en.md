@@ -11,9 +11,11 @@
 > The hand is the tool of tools.
 > — Aristotle, *De Anima*
 
-**CyberHand is an autonomous coding harness with native desktop and browser control.**
+**CyberHand aims for the desktop experience of OpenAI Skydive. Its architecture is closer to that of coding harnesses like Pi.**
 
-Describe a task in the terminal (`ch agent`) or the desktop overlay (`chh`). The built-in agent can trace a bug through a codebase, edit multiple files, run builds and tests, and use the output to refine the fix. For UI bugs, it can open the app or website, reproduce the user's steps, and verify the result.
+You can ask CyberHand to operate your computer by voice or text, or give it a coding task to handle from start to finish. The CLI (`ch agent`) and desktop overlay (`chh`) share one agent loop. The model chooses which file, shell, browser and desktop tools to use for each task.
+
+For a UI bug, the built-in agent can reproduce the user's steps in the app or browser, trace the problem through the codebase, edit multiple files, build the project, run tests and return to the UI to verify the fix.
 
 You can also give Codex, Claude Code and other agents access to CyberHand through the CLI or MCP, or embed the same Rust desktop engine in Rust, C and Python programs.
 
