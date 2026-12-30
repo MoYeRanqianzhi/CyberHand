@@ -11,9 +11,11 @@
 > The hand is the tool of tools.
 > — Aristotle, *De Anima*
 
-**A native desktop engine that gives AI agents eyes and hands.**
+**CyberHand is an autonomous coding harness with native desktop and browser control.**
 
-Models can reason, but they have no hands. CyberHand packs screen capture, keyboard and mouse input, accessibility controls and on-screen annotations into a single executable, so an agent can see clearly and act precisely, and a person can stop it at any moment. One Rust core serves every role: a CLI and MCP server for external agents such as Codex and Claude Code; Harness, a desktop overlay that hands tasks to the built-in agent at a press of Alt+X; and a library you can embed in Rust, C and Python programs.
+Describe a task in the terminal (`ch agent`) or the desktop overlay (`chh`). The built-in agent can trace a bug through a codebase, edit multiple files, run builds and tests, and use the output to refine the fix. For UI bugs, it can open the app or website, reproduce the user's steps, and verify the result.
+
+You can also give Codex, Claude Code and other agents access to CyberHand through the CLI or MCP, or embed the same Rust desktop engine in Rust, C and Python programs.
 
 [Install](#install-and-try-it)&emsp;[Highlights](#why-cyberhand)&emsp;[In action](#in-action)&emsp;[Four ways to use it](#one-core-four-ways)&emsp;[Performance](#performance-at-a-glance)&emsp;[Documentation](#documentation)
 
@@ -24,6 +26,7 @@ Models can reason, but they have no hands. CyberHand packs screen capture, keybo
 
 ## Why CyberHand
 
+- **Autonomous coding**　The main agent can delegate investigation, implementation and testing to subagents, run long shell commands in the background, and act on the results. Context compaction and resumable sessions let it pick up longer tasks. Skills and MCP connect it to your project's workflows. [Built-in agent guide](docs/agent-and-exec.md#内置-agent)
 - **One file, nothing else to install**　Screen capture (GDI and DXGI on Windows, ScreenCaptureKit on macOS, MIT-SHM on X11, PipeWire and wlroots protocols on Wayland), input injection, UI Automation, macOS Accessibility and AT-SPI are all implemented in CyberHand itself, and libjpeg-turbo with its NASM SIMD code, OpenH264 and SQLite are compiled in. Each program runs on its own, with no desktop automation tools, FFmpeg or extra codec libraries to install. CI checks every executable's dynamic dependencies and launches the CLI alone on an empty `PATH`.
 - **Milliseconds at work, near silence at rest**　When idle, CyberHand runs purely on system events: it neither captures the screen nor polls the pointer. When it acts, a persistent connection brings a full 2560×1600 Windows screenshot, JPEG encoding and file write included, down to a median of 20.38 ms. A 1280×800 X11 capture takes 1.30 ms, and a Windows pointer query 0.08 ms. Large frames are cut into 16-row bands and encoded on several threads.
 - **Measured down to the instruction**　Knuth warned that premature optimization is the root of all evil, then added: "Yet we should not pass up our opportunities in that critical 3%." Screen capture sits squarely in that 3%. So that unchanged JPEG bands can skip re-encoding, we gave the pixel check an AVX2 path, then pitted hand-written assembly against Rust intrinsics frame by frame across 15 scenarios and 19,800 frames. The assembly never won consistently, so the Rust version stayed, and we keep trying assembly on the hot paths. The [full report](docs/jpeg-avx2.md) records every number.
@@ -57,9 +60,9 @@ cyberhand use --continue annotate clear
 
 | Mode | Entry point | What it is for | Guide |
 | --- | --- | --- | --- |
-| **CLI and MCP** | `ch use`, `ch run`, `ch mcp` | Codex, Claude Code, Gemini CLI, OpenCode, Pi and other agents can take individual actions or use embedded JavaScript to observe, act and check the result. MCP returns screenshots to the current conversation. No model setup needed | [Desktop control and annotations](docs/desktop-control.md)　[Scripts](docs/run.md) |
+| **CLI and MCP** | `ch use`, `ch browser`, `ch run`, `ch mcp` | External agents can control the desktop or browser and use embedded JavaScript to observe, act and check the result. MCP returns screenshots to the current conversation. Browser tools require explicit opt-in for MCP. No model setup needed | [Desktop control and annotations](docs/desktop-control.md)　[Browser](docs/browser.md)　[Scripts](docs/run.md) |
 | **Harness desktop overlay** | `cyberhand-harness` (`chh`) | Press Alt+X to attach files, selections and screen snips. The main agent can coordinate subagents through dynamic workflows. Follow results on cards and a timeline, or talk with voice wake and full-duplex calls | [Harness guide](docs/harness.md) |
-| **Delegation and the built-in agent** | `ch exec`, `ch agent` | `exec` hands a screen task to an executor model, which can take screenshots on demand, receive a stream of JPEG frames, or watch H.264 video at a target 15 FPS over Skydive. `agent` plans on its own, runs subagents and checks the results | [Built-in agent and delegation](docs/agent-and-exec.md) |
+| **Built-in agent and delegation** | `ch agent`, `ch exec` | `agent` plans the work, edits code, runs tests and checks the result. `exec` hands a screen task to an executor model, which can take screenshots on demand, receive a stream of JPEG frames, or watch H.264 video at a target 15 FPS over Skydive | [Built-in agent and delegation](docs/agent-and-exec.md) |
 | **In-process embedding** | Rust crate, C ABI | Use the desktop from inside your own process and borrow raw BGRA frames, with no CLI, background service or model | [Rust library](crates/computer-use/README.md)&emsp;[C and Python](crates/computer-use-ffi/README.md) |
 
 > [!TIP]
@@ -119,6 +122,12 @@ ch skill install both     # optional: install the bundled agent skills offline i
 ```
 
 The catalog starts empty. In a running Harness, type `/providers` to open [model settings](docs/harness.md#渠道与模型). To edit models, credentials and shortcuts by hand, see the [configuration reference](docs/configuration.md).
+
+To try a coding task, run this from your project root. Replace `provider/model` with a model from `ch models` that supports tool calls and adapt the task to your project. Each session has its own workspace, so `$PWD` gives the agent the project's absolute path. File tools and the shell use your account's permissions by default.
+
+```sh
+ch agent --model provider/model "The project is in $PWD. Reproduce the loss of saved settings on restart, fix the bug, add a regression test, and restart the app to verify the fix."
+```
 
 ### x86-64 levels
 

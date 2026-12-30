@@ -11,9 +11,11 @@
 > 君子生非异也，善假于物也。
 > ——荀子《劝学》
 
-**为 AI Agent 打造的原生桌面操作引擎。**
+**CyberHand 是一款能自主编程、操作桌面和浏览器的 Coding Harness。**
 
-模型能思考，却没有手。CyberHand 把读屏、键鼠、无障碍控件与屏幕批注做进单个可执行文件，让 Agent 看得清、点得准，也让人随时叫得停。同一套 Rust 内核，既能以 CLI 和 MCP 服务的形式供 Codex、Claude Code 等外部 Agent 调用，也能化身桌面浮窗 Harness，按下 Alt+X 就把任务交给内置 Agent；需要时，还能直接嵌入 Rust、C 与 Python 程序。
+在命令行（`ch agent`）或桌面浮窗（`chh`）里描述需求，内置 Agent 就能自行阅读代码、定位问题、修改多个文件，构建项目、运行测试，再根据报错继续修正。遇到界面问题，它还能打开应用或网页，按用户的操作步骤复现问题，验证修复效果。
+
+你也可以让 Codex、Claude Code 等外部 Agent 通过 CLI 或 MCP 调用 CyberHand，或把同一套 Rust 桌面内核嵌入 Rust、C 和 Python 程序。
 
 [安装与试用](#安装与试用)　[核心特点](#为什么是-cyberhand)　[实机展示](#实机展示)　[四种用法](#一核四用)　[性能一览](#性能一览)　[文档导航](#文档导航)
 
@@ -24,6 +26,7 @@
 
 ## 为什么是 CyberHand
 
+- **自主编程**　主 Agent 可以分派子代理并行排查问题、编写代码和测试，在后台运行耗时的 Shell 命令，汇总结果后继续工作。长任务支持上下文压缩和会话恢复，也能通过 Skill 和 MCP 接入项目工作流。[内置 Agent 指南](docs/agent-and-exec.md#内置-agent)
 - **单文件，零依赖**　读屏（Windows GDI 与 DXGI、macOS ScreenCaptureKit、X11 MIT-SHM、Wayland PipeWire 与 wlroots 协议）、键鼠注入、UI Automation、macOS 辅助功能与 AT-SPI 全部由 CyberHand 自行实现，libjpeg-turbo（含 NASM SIMD）、OpenH264、libaom、Rust VP9 编码器与 SQLite 一并编入程序。每个程序都能独立运行，无需另装桌面自动化工具、FFmpeg 或其他编解码库；CI 会检查可执行文件的动态依赖，并在空 `PATH` 下单独启动 CLI。
 - **静如处子，动如脱兔**　空闲时全由系统事件驱动，不抓屏，也不轮询指针。一旦动手，复用长连接后，Windows 2560×1600 整屏截图（含 JPEG 编码与写盘）的中位耗时只需 20.38 ms，Linux X11 1280×800 只需 1.30 ms，Windows 指针查询更是低至 0.08 ms。大图按 16 行切段，由多个线程并行编码。
 - **天下大事，必作于细**　为了让静止画面的 JPEG 分段不必重复编码，我们给像素校验写了 AVX2 向量化路径，又在 15 种场景、19,800 帧上逐帧对照手写汇编与 Rust 内建函数。手写版没能稳定胜出，于是保留了 Rust 版；关键路径上的汇编尝试仍会继续。[完整报告](docs/jpeg-avx2.md)记下了每一组数据。
@@ -59,7 +62,7 @@ cyberhand use --continue annotate clear
 | --- | --- | --- | --- |
 | **CLI 与 MCP** | `ch use`、`ch browser`、`ch run`、`ch mcp` | 外部 Agent 可以操作桌面或浏览器，用内置 JavaScript 串起观察、操作和核验。MCP 把截图直接送回当前对话，浏览器操作需显式启用。无需配置模型 | [桌面控制与屏幕批注](docs/desktop-control.md)　[浏览器](docs/browser.md)　[脚本](docs/run.md) |
 | **桌面浮窗 Harness** | `cyberhand-harness`（`chh`） | Alt+X 唤出，引用附件、选区与截屏，用卡片和时间线查看结果。主模型能用动态工作流调度子代理。支持语音唤醒与全双工通话 | [Harness 指南](docs/harness.md) |
-| **任务委托与内置 Agent** | `ch exec`、`ch agent` | `exec` 把屏幕任务交给执行模型，可按需截图、持续发送 JPEG，或用 Skydive 推送目标 15 FPS 的 H.264 视频；`agent` 自主规划、调度子代理并核验结果 | [内置 Agent 与任务委托](docs/agent-and-exec.md) |
+| **内置 Agent 与任务委托** | `ch agent`、`ch exec` | `agent` 自主规划、修改代码、运行测试并核验结果。`exec` 把屏幕任务交给执行模型，可按需截图、持续发送 JPEG，或用 Skydive 推送目标 15 FPS 的 H.264 视频 | [内置 Agent 与任务委托](docs/agent-and-exec.md) |
 | **进程内嵌入** | Rust crate、C ABI | 在宿主进程内直接调用桌面能力、借用 BGRA 原始帧，无需 CLI、常驻服务或模型 | [Rust 库](crates/computer-use/README.md)　[C 与 Python](crates/computer-use-ffi/README.md) |
 
 > [!TIP]
@@ -119,6 +122,12 @@ ch skill install both     # 可选：把配套的 Agent Skill 离线装到 ~/.ag
 ```
 
 模型目录初始为空。已运行 Harness 时，输入 `/providers` 也能打开[渠道与模型](docs/harness.md#渠道与模型)。手动设置模型、凭据与快捷键的方法见[配置参考](docs/configuration.md)。
+
+也可以直接交给 Agent 一项编程任务。在项目根目录运行下面的命令，把 `provider/model` 换成 `ch models` 列出的支持工具调用的模型，并按需改写任务。每个会话有独立的工作目录，示例用 `$PWD` 传入项目的绝对路径。文件工具和 Shell 默认使用当前用户的权限。
+
+```sh
+ch agent --model provider/model "项目在 $PWD。应用重启后会丢失已保存的设置。请复现并修复这个问题，补上回归测试，再重启应用验证。"
+```
 
 ### x86-64 指令集
 
