@@ -74,6 +74,8 @@ Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves 
 
 Use `/ultrahand` to toggle proactive parallel work, or choose it in `/settings`. Run `chh ultrahand` to inspect and `chh ultrahand on --temporary` to enable for this session. The optional `app.json` boolean `ultrahand` overrides `agent.ultrahand`. It guides the lead agent when delegation is available, preserves effort and keeps the shared subagent limit.
 
+Check `chh status` for `supports_persistent` before offering `/persistent` or `chh persistent on --temporary`. The model must declare `supports_persistent: true` in `models.json` and implement Responses persistent reasoning with the hosted clock. The `app.json` boolean `persistent` overrides `agent.persistent`. The saved effort returns when the mode is off. Switching to an unsupported model hides the controls and pauses the preference. Mode changes apply to the next request.
+
 ```json
 {
   "agent": {"model": "example/main", "effort": "low", "shell": false},

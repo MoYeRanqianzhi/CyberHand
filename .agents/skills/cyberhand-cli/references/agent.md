@@ -33,6 +33,8 @@ The `agent` model can coordinate ordinary subagents. The native `browser` and `r
 
 Use `ch agent --ultrahand "task"` to encourage parallel delegation by the lead agent. Set `agent.ultrahand` in `config.json` to enable it by default or pass `--ultrahand=false` for one request. This preference keeps the selected reasoning level and respects `agent.max_subagents`, including zero.
 
+For a long task, check `ch models` for `supports_persistent`. Only declare this capability on an `openai-responses` deployment supporting persistent reasoning and the hosted clock. Use `ch agent --persistent "task"` or set `agent.persistent` in `config.json`. Each request has up to 24 hours across tools, retries and compaction. Usage may increase. Pass `--persistent=false` to use the saved effort. Ultrahand remains independent.
+
 - Use `read` for files, media, the session journal and skills. Use `write` or `edit` for text in an existing directory. Relative paths start in the session workspace. Absolute paths are allowed by default. For `--output`, deliver exactly one workspace file.
 - To revisit speech, read the current journal and find an event with `details.speech`. Read the same path with `"modality":"audio"` and the event's numeric `id` as `offset` to hear that recording once.
 - Use `computer_use` for ordered actions. `computer_exec` appears when `exec.model` has a valid route. Its `input` choices reflect the available modes. A text-only worker can use accessibility. Use native search or `websearch`, `webfetch` and `mcp` as configured.
