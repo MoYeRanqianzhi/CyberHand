@@ -39,3 +39,9 @@
 - 两语各十段一秒的技术抽样已由 `parallel/deliver_hands.py` 和 `screen_print.py` 验过，两个尺寸平均亮度 SSIM 约 0.996。临时样带不出片。原寸页每种语言 12 个位置，手机宽度时固定边距，保留滚动条空间。实际用 CyberHand 检查桌面、平板、3 倍手机及小屏，原寸显示运费与指针区域的整块可见内侧同解码裁片逐像素一致。播放器用 37 条字幕、12 个章节、四种尺寸实跑试片；正式版还要重新验。交付先在 `.cache/hands/delivery` 中组装，验完后更新 `release`。两版封面已在 `docs/frames/hands`，5760×3240 16 位光学拍摄，再双语分别排字。
 - 主线当前 33b0146 相较 3a9a9f2 新增 Windows 画图实跑示例（a37dccf，仓库文档含结果截图，非《双鲤》，本轮没有占用桌面运行此脚本）及 alpha.20 发布准备。原生光标源码与画面由 `git diff bc03fba..33b0146 -- crates/harness/src/pointer.rs` 核对未变。片中一直用 0.1.0，交付前再查主线变化。
 - 接下来是样例包、正式拍摄、双语编码校验和文档。发布会光学片还没有完结，先核实实际文件数与日志。按顺序跑 `expose.py both read guide desk burst stage --capacity 1450` → `editdesk.py both` → `expose.py both cut --capacity 1540` → `bank.py both` → `check_bank.py` → `expose.py both wall --capacity 480` → `expose.py both all --verify`。后续每次替换按依赖关系重做对应镜头、贴图或压制环节。
+
+## 2026-12-31 交接前核对
+
+- 样例包与实测脚本 09814d4、f764987、f317c32。样例站的两语测试包从解压目录各自用新增参数及画面短命令 `cyberhand run --file lamps.js` 各跑一遍，96 项与摄影回执完全一致，也核过默认端口。样例包携带离线画室、四页网页版演示稿、灯光素材、开场片、示例 Skill、原始数据和实测 Rust 记录。**仍需在 150 帧发布会光学片齐全后跑正式 workshop 与 check_workshop。** 4bf06b3 把工作样例和发布用 ZIP 分开，稍后按 `publish.py` 输出，`install_print.py --install` 复制后校验并保留整个旧目录。
+- 3b86d10、f317c32 修正剪辑台。测试时横移特写里的转场片遮住 T1，给它单独的进入路径及伸展动作，卡片不挡字幕。名牌分开，辅助光标变大，33 枚从三处汇聚。`check_edit.py --layout` 验证 20 主 + 33 辅助全数参与的部分有 180 帧。七个素材落位对齐，取样链最深十层，最后四层透出下一个工作。`check_edit.py` 不带参数要等真底片完成，检查两个接点并写 `assembly.json` 供发布资料取证。宣传简介按 7 段整数秒分章，播放器保留 12 处逐帧入口。
+- 新旧内容各有记录。新流程用 `parallel/`，根目录 `release/` 在完全核对前仍属旧片，不能交付。全片没有使用旧宣传片配乐、网络配乐或品牌视频，原创程序配乐使用本地 CC0 乐器单音。
