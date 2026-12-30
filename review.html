@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>CyberHand · 第二轮画面研究</title>
+<style>
+  :root{font-family:Inter,"Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;color:#10203a;background:#f9fafc;--muted:#526077;--rule:#d9e1ec;--blue:#1758b4}
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(90% 640px at 80% -6%,#dfedff 2%,transparent 88%),linear-gradient(180deg,#fff 0,#f7faff 55%,#fff 100%);font-size:16px;line-height:1.7}
+  main,header,footer{width:min(91vw,1370px);margin:auto}
+  header,footer,.row,.picker,.story,.caption{display:flex;align-items:center;justify-content:space-between;gap:18px}
+  header{height:82px;border-bottom:1px solid var(--rule)}
+  strong{font-weight:650}
+  .brand{font-size:22px;letter-spacing:-.055em;font-weight:725}
+  header .row{color:var(--muted);font-size:13px}
+  .tag{color:var(--blue);font-weight:610;font-size:13px;letter-spacing:.11em}
+  .eyebrow{color:var(--blue);font-size:13px;letter-spacing:.05em;font-weight:650}
+  h1,h2,h3,p,figure{margin:0}
+  h1{font-size:clamp(1.8rem,3.5vw,3.5rem);letter-spacing:-.045em;line-height:1.26;font-weight:670;text-wrap:balance}
+  h1 span{white-space:nowrap}
+  @media(max-width:540px){h1 span{display:block}h1{font-size:clamp(23px,7vw,32px)}}
+  h2{font-size:clamp(1.6rem,2.55vw,2.48rem);letter-spacing:-.035em;line-height:1.26;margin:14px 0 18px}
+  h3{font-size:19px;line-height:1.55;letter-spacing:-.024em}
+  p{max-width:50em;color:var(--muted)}
+  button,a,summary{-webkit-tap-highlight-color:transparent}
+  button{font:inherit;border:0;background:transparent;cursor:pointer;color:inherit;padding:0}
+  a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
+  :focus-visible{outline:3px solid #337cf8;outline-offset:4px}
+  .intro{padding:clamp(28px,4vw,60px) 0 27px;align-items:end}
+  .intro p{margin-top:12px}
+  .picker{display:inline-flex;flex-wrap:nowrap;width:max-content;max-width:100%;gap:3px;padding:4px;background:#e5ecf69c;border:1px solid #d7e2f1;border-radius:30px}
+  .picker button{border-radius:30px;padding:7px 16px;font-size:14px;color:#405169;white-space:nowrap;transition:background .14s,color .14s}
+  .picker button:hover{background:#ffffff91}
+  .picker button[aria-pressed=true]{background:#fff;color:#0c3a85;box-shadow:0 1px 4px #19306519,0 3px 12px #2035660b;font-weight:620}
+  .tabs{padding:0 0 14px;gap:6px;justify-content:start}
+  .tabs button{font-size:15px;line-height:1.7;letter-spacing:-.02em;padding:7px 18px 7px 0;color:#657188}
+  .tabs button[aria-pressed=true]{color:#0b53c4;font-weight:650}
+  .tabs button b,.step small{font-family:Consolas,monospace;font-size:13px;letter-spacing:.015em}
+  .tabs button b{margin-right:8px}
+  .frame{position:relative;width:100%;aspect-ratio:16/9;border-radius:20px;overflow:hidden;display:block;cursor:zoom-in;box-shadow:0 26px 64px -36px #233b755e,0 0 0 1px #1b41790a;background:#d9e9ff}
+  img{display:block;width:100%;height:auto}
+  .frame img{height:100%;object-fit:contain}
+  .caption{padding:20px 0 0;align-items:baseline}
+  .caption p{font-size:15px}
+  #enlarge{font-size:14px;white-space:nowrap;color:var(--blue)}
+  section,details{margin-top:76px;padding-top:42px;border-top:1px solid var(--rule)}
+  .story{align-items:start;gap:6%;margin-top:36px}
+  .story>div{flex:1}
+  .story>div:last-child{flex:1.15}
+  .step{display:grid;grid-template-columns:36px 1fr;column-gap:12px;padding:0 0 23px}
+  .step small{color:#245fae;line-height:2.4}
+  .step p{grid-column:2;margin-top:6px}
+  .still{border-radius:13px;overflow:hidden;background:#cfe2ff}
+  .step p,figcaption,.source,.editor-note{font-size:15px;color:var(--muted)}
+  figcaption{padding-top:12px}
+  .controlset{margin:28px 0 20px}
+  .controlset .picker{flex-wrap:wrap}
+  .editor-note{margin-top:14px}
+  .reader{max-width:870px}
+  .editor-note b{color:#143457}
+  .note{margin-top:22px;line-height:1.75}
+  summary{cursor:pointer;list-style:none;font-size:24px;letter-spacing:-.025em;font-weight:635;display:flex;justify-content:space-between;align-items:center}
+  summary::-webkit-details-marker{display:none}
+  summary::after{content:"+";font-size:28px;font-weight:350;color:#325679}
+  details[open] summary::after{content:"−"}
+  .archive{display:grid;grid-template-columns:1fr 1fr;gap:28px;align-items:start;margin:28px 0 58px}
+  .archive figure img{border-radius:10px}
+  .archive strong{color:#1a3457}
+  .sources{display:flex;gap:14px 30px;flex-wrap:wrap;font-size:14px}
+  footer{margin-top:68px;border-top:1px solid var(--rule);min-height:128px;color:var(--muted)}
+  dialog{padding:0;border:none;background:#0b0d15;color:white;max-width:100vw;max-height:100dvh;width:100vw;height:100dvh;margin:0;overflow:auto}
+  dialog::backdrop{background:#0b0d15}
+  dialog img{object-fit:contain;width:100%;height:100%;cursor:zoom-in}
+  dialog img.zoom{width:auto;height:auto;max-width:none;cursor:zoom-out}
+  dialog button{position:fixed;top:20px;right:20px;border-radius:28px;padding:7px 18px;background:#14243fdc;color:white;font-size:14px}
+  @media(min-width:1200px){.preview{width:min(100%,max(920px,calc((100svh - 304px) * 1.7778)));margin:auto}.intro{padding-bottom:16px}.intro,.preview .caption{gap:18px}header{height:68px}}
+  @media(max-width:920px){.intro,.story,.caption,.controlset,footer{align-items:flex-start;flex-direction:column}.intro{gap:20px}.story{gap:16px}section,details{margin-top:44px;padding-top:30px}.archive{gap:14px}footer{padding:26px 0}header{height:66px}}
+  @media(max-width:620px){.intro{padding:24px 0 11px}.intro p{font-size:14px}.frame{border-radius:12px}.tabs{justify-content:space-between;padding-bottom:8px}.tabs button{padding:6px 0;font-size:13px}.tabs button b{margin-right:4px;font-size:11px}.picker button{font-size:13px;padding:7px 11px}.controlset .picker{border-radius:15px}.controlset .picker button{padding:6px 9px}.archive{grid-template-columns:1fr;margin:18px 0 38px}.caption{gap:6px;padding-top:13px}summary{font-size:20px}header .row span:first-child{display:none}.story{font-size:15px}.editor-note{font-size:14px}.tag{font-size:12px}.step{grid-template-columns:21px 1fr}.source{font-size:13px}}
+</style>
+<header>
+  <div class="brand">CyberHand</div>
+  <div class="row"><span>2026.12.30</span><span class="tag">画面研究　02</span></div>
+</header>
+<main>
+  <div class="intro row">
+    <div>
+      <h1>谁在筹备 <span>CyberHand 的发布会？</span></h1>
+      <p>从一句任务，到写下光标的那行代码。三张静帧用于看材质、构图与双语排版。</p>
+    </div>
+    <div class="picker" role="group" aria-label="画面语言">
+      <button data-lang="zh" aria-pressed="true">中文</button><button data-lang="en" aria-pressed="false">English</button>
+    </div>
+  </div>
+  <div class="preview">
+    <div class="tabs row" role="group" aria-label="关键镜头">
+      <button data-shot="harness"><b>01</b>真实输入条</button>
+      <button data-shot="development"><b>02</b>开发自己</button>
+      <button data-shot="contact"><b>03</b>尖端微距</button>
+    </div>
+    <button class="frame" aria-label="放大当前静帧">
+      <img id="hero" src="docs/frames/harness-zh.webp" width="1920" height="1080" alt="原生中文输入条">
+    </button>
+    <div class="caption">
+      <p id="caption" aria-live="polite"></p>
+      <button id="enlarge">查看大图　↗</button>
+    </div>
+  </div>
+
+  <section>
+    <div class="eyebrow">产品外观</div>
+    <h2>原生输入条的五种状态</h2>
+    <p class="reader">输入条沿用当前产品布局。文字、图标、插入光标、附件和玻璃都由 Harness 绘制。切换语言或状态，可以直接看清文字长度、附件位置和右侧的动作。</p>
+    <div class="controlset row">
+      <div class="picker" role="group" aria-label="输入条状态">
+        <button data-state="empty">空白</button><button data-state="draft">输入</button><button data-state="running">运行</button><button data-state="steer">追加指令</button><button data-state="files">附件</button>
+      </div>
+      <div class="picker" role="group" aria-label="输入条语言">
+        <button data-lang="zh">中文</button><button data-lang="en">English</button>
+      </div>
+    </div>
+    <img id="bar" class="still" width="1872" height="384" src="docs/frames/zh-draft.webp" alt="原生文字输入">
+    <p class="editor-note" id="hint" aria-live="polite"></p>
+    <p class="source note">来自 CyberHand 源码 9448ab8 的离屏测试。每项单独取样，未运行真实模型任务。桌面底图为独立制作的光学场景。<a href="docs/native-reference.md">查看校对依据 ↗</a></p>
+  </section>
+
+  <section>
+    <div class="eyebrow">长版故事　/　约 2 分 45 秒</div>
+    <h2>让一份工作从一双手传到下一双手</h2>
+    <div class="story">
+      <div>
+        <div class="step"><small>01</small><h3>七点改到八点</h3><p>旧邀请函还写着七点。唤起输入条，把临时调整交给 CyberHand。参考图、会议录音与参考片分别决定舞台构图、准确时间和剪点。</p></div>
+        <div class="step"><small>02</small><h3>一列数据，一张图，一支开场片</h3><p>先认出三个带任务标签的光标。第一个选中报名数据做图，第二个把图放进演示稿，第三个接走这页。更多光标在外围散开。</p></div>
+        <div class="step"><small>03</small><h3>开场第一拍，镜头后退</h3><p>演示稿的曲线化成舞台光带。以为开场了，后退才看到监视器、轨道和调色台。几枚光标剪空白、对齐声轨、更新字幕，再播放同一个剪点。</p></div>
+      </div>
+      <div>
+        <div class="step"><small>04</small><h3>最后一处还写着七点</h3><p>一条 cyberhand run 命令检查三个页面、四种宽度。桌面和手机底栏同时入镜。只修漏改的手机文案，重跑后十二项都通过。人看过才确认。</p></div>
+        <div class="step"><small>05</small><h3>原来它也参与开发自己</h3><p>玻璃里的光在动，尖端稳稳停在原位。顺着这一个像素进入 pointer.rs。剪进真实改动和测试，再看 GitHub 发布页示意。画面中只写 0.1.0。</p></div>
+        <div class="step"><small>06</small><h3>从一块屏幕退到整枚光标</h3><p>先认出每块屏幕上不同的工作。镜头越退越远，彩色屏幕逐渐显出光标的全貌。看清小屏边界后，光才沿着缝隙流过，融成玻璃标志。</p></div>
+      </div>
+    </div>
+    <p class="note">音乐从发送键的回弹起步。剪辑台出现，声音收进监视器。查到漏项时少一拍，万屏显形时才给出完整低频。声音与运镜需要单独试拍。</p>
+  </section>
+
+  <details>
+    <summary>前两版和首轮试片，差距在哪里</summary>
+    <p class="note">以下是历史画面，供复盘使用。首轮试片已撤回。红船在新方案里只作为独立绘画示例短暂出现一次。</p>
+    <div class="archive" id="archive"></div>
+  </details>
+</main>
+<footer>
+  <nav class="sources" aria-label="创作文件">
+    <a href="docs/direction-review.md">导演提案</a><a href="docs/storyboard.md">长版分镜</a>
+    <a href="docs/features.md">功能依据</a><a href="docs/creative-direction.md">创意记录</a>
+  </nav>
+  <span class="source">本地静帧研究 · 中英文独立成片计划</span>
+</footer>
+<dialog id="large">
+  <img id="original" alt="静帧原图">
+  <button id="close" aria-label="关闭大图">关闭　×</button>
+</dialog>
+<script>
+  // Keep the editorial copy in Chinese. The language switch changes
+  // the material in the frames and the actual Harness reference plates.
+  const q = selector => document.querySelector(selector)
+  const shots = {
+    harness: ["原生输入条","真实输入条落在明亮的桌面上。背景光带避开文字，只在玻璃边缘显出折射。"],
+    development: ["玻璃光标与开发段标题","相同的开发文案，换成浅色摄影背景。光标是一枚有厚度的立体玻璃道具，桌面上保留折光和投影。"],
+    contact: ["光标尖端与 Rust 源码","镜头贴近光标尖端。底下是 pointer.rs 第 124 行及周围的真实源码。两种语言共用这个微距画面。"]
+  }
+  const states = {
+    empty:"空白输入。此处采用已配置原声输入的状态。",
+    draft:"文字输入。中文约 340，英文约 344。两版都在 400 个逻辑像素的可见范围里。",
+    running:"任务进行中重新打开输入条，右侧给出停止按钮。",
+    steer:"运行期间追加指令，右侧按钮随新内容切换。",
+    files:"独立的附件样本。三张图标跨在玻璃下缘，文件名由产品排版。"
+  }
+  let lang = "zh", shot = "harness", state = "draft"
+  const press = (field, value) => document.querySelectorAll("[data-"+field+"]").forEach(
+    el => el.setAttribute("aria-pressed",String(el.dataset[field]===value)))
+  const still = () => shot==="contact" ? shot : shot+"-"+lang
+  function change() {
+    press("lang",lang)
+    press("shot",shot)
+    press("state",state)
+    q("#hero").src="docs/frames/"+still()+".webp"
+    q("#hero").alt=shots[shot][0]
+    q("#caption").textContent=shots[shot][1]
+    q("#bar").src="docs/frames/"+lang+"-"+state+".webp"
+    q("#bar").alt=q("#hint").textContent=states[state]
+  }
+  document.querySelectorAll("[data-lang],[data-shot],[data-state]").forEach(el=>{
+    el.onclick=()=>{
+      lang=el.dataset.lang||lang
+      shot=el.dataset.shot||shot
+      state=el.dataset.state||state
+      change()
+    }
+  })
+  // Full-resolution PNGs stay on the workstation. A portable checkout
+  // retains its own legible 1920-wide proof even without that directory.
+  const original=q("#original"), large=q("#large")
+  function enlarge() {
+    original.className=""
+    original.onerror=()=>{
+      original.onerror=null
+      original.src=q("#hero").src
+    }
+    original.src="release/Studies/"+still()+".png"
+    original.alt=q("#hero").alt
+    large.showModal()
+    large.scrollTo(0,0)
+  }
+  q(".frame").onclick=q("#enlarge").onclick=enlarge
+  q("#close").onclick=()=>large.close()
+  original.onclick=e=>{
+    const rect=original.getBoundingClientRect()
+    const scale=Math.min(rect.width/original.naturalWidth,rect.height/original.naturalHeight)
+    const dx=(e.clientX-rect.width/2)/scale, dy=(e.clientY-rect.height/2)/scale
+    if(original.classList.toggle("zoom")) {
+      large.scrollTo((original.naturalWidth-rect.width)/2+dx,(original.naturalHeight-rect.height)/2+dy)
+    } else large.scrollTo(0,0)
+  }
+  const refs=[
+    ["ink","旧版　00:06.50","原生语音玻璃，控件和波形都从产品导出。"],
+    ["draft","撤回试片　00:04.59","三行白卡改变了产品的真实结构。"],
+    ["work","新版　00:51.50","标签说明分工，表格的选择与结果都能看清。"],
+    ["scatter","撤回试片　00:13.37","大量指针挤在一起，看不出各自抓住了什么。"],
+    ["timeline","旧版　00:29.27","焦面在操作位置上，素材有悬起、吸附和落下的过程。"],
+    ["track","撤回试片　00:18.57","同一幅画挤占了素材库、预览器和时间线。"],
+    ["dark","撤回试片　00:40.80","深色渐变和光晕盖过了光标本身的材质。"],
+    ["wall","首轮空间实验　01:03.45","保留拉远成标志的构图。近景工作内容、显形节奏与最终材质还要重做。"]
+  ]
+  for(const [id,caption,note] of refs){
+    const block=document.createElement("figure")
+    block.innerHTML='<img loading="lazy" src="docs/frames/ref-'+id+'.webp" width="1120" height="630" alt="'+caption+'"><figcaption><strong>'+caption+'</strong>　'+note+'</figcaption>'
+    q("#archive").append(block)
+  }
+  change()
+</script>
+</html>
