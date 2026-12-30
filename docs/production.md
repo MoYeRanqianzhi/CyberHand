@@ -59,7 +59,7 @@ python launch/site/rehearse.py --cli .cache/cargo/release/cyberhand.exe
 
 ### 影片里的材料与音乐
 
-[邀请函和媒体资料](../launch/arrival.py)与[表格、演示稿](../launch/sheets.py)均为本片设计。[任务材料](../launch/briefing.json)提供两版文字与同一列报名数据，最终总数为 2,480。录音画面来自本机[合成计时参考](../launch/guide.ps1)的实际包络。它只用于排画面，不混进音轨。红船只在 [relay.py](../launch/relay.py) 的独立画板出现，允许区间是 `2130 < n < 2215`，不在其他素材池中。画作来源为 `promo-video` 正片约 24.68 秒的完成态，原图单独保存在本机 `.cache/sail.png`。
+[邀请函和媒体资料](../launch/arrival.py)与[表格、演示稿](../launch/sheets.py)均为本片设计。[任务材料](../launch/briefing.json)提供两版文字与同一列报名数据，最终总数为 2,480。录音画面来自本机[合成计时参考](../launch/guide.ps1)的实际包络。它只用于排画面，不混进音轨。协作大厅为 245 条动态光标路径安排了不同的起飞时刻和落点，屏幕外的路径也计入设计数量。红船只在 [relay.py](../launch/relay.py) 的独立画板出现，允许区间是 `2130 < n < 2215`，不在其他素材池中。画作来源为 `promo-video` 正片约 24.68 秒的完成态，原图单独保存在本机 `.cache/sail.png`。
 
 [剪辑台](../launch/suite.py)的缩略图、字幕入点、播放头和监视器对齐同一组 Cycles 素材。先删掉 42 帧空白，再对齐音轨，改动时间并回放。[原始音乐](../launch/music.py)与[声源](../launch/resonance.py)没有引用现成曲目、录音和乐器样本。开场片的立体声波形每 200 个采样取一次峰值，每个视频帧对应四个波形像素。舞台和桌面各自采用不同的光照模型。模型互联一段使用 [29 根动态玻璃棱柱](../launch/duet.py)，独立光带沿着收拢的弧线传递。
 
@@ -69,11 +69,16 @@ python launch/site/rehearse.py --cli .cache/cargo/release/cyberhand.exe
 ./launch/guide.ps1
 python launch/test_take.py
 python launch/site/live_check.py
+python launch/site/check_scripts.py
 blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- duet --width 3840 --samples 128
 python launch/proof.py 135 496 1606 3062 4501 4776 7301 7489 8530 --lang both --master
 ```
 
 ### 与产品对齐
+
+两种脚本的证据不同。2026-12-30 的[复跑](../launch/site/check_scripts.py)从 `bc03fba` 的未修改归档构建 `cyberhand 0.1.0-alpha.19`，用长片的原始活动页与移动文案再执行片中命令，四份结果与 `alpha.18` 拍摄时一致。中英版各检查修复前、修复后两次，每轮 12 个页面和尺寸组合。其余浏览器工具调用数可以不同，统计的是页面组合。正式播放器和原尺寸对照测试使用 `.cache/cli-audit/release/cyberhand.exe`。
+
+第二步把原封不动的 [review.js](../launch/site/review.js) 交给同一修订的 `Script::with_workflows`。只在临时归档里加[测试宿主](../launch/site/verify_workflow.rs)，调用边界使用固定回执。用四份真实报告里的 `issues` 作输入。中英各查三条路径。唯一异常引起初核、复核各一次，空列表没有分派，初核失败时保留失败结果并跳过复核。共六种情况通过，实际启动模型和代理的次数为零。测试只验证脚本执行、参数、分流和汇总，无法证明真实模型会给出哪种回答。这一测例与片中的 Rust 光标测试在两个独立归档中编译，过滤项互不影响。
 
 [输入区域校验](../launch/check_native.py)独立按产品的显示空间预乘和整数舍入规则，将每条原生读回帧叠在 3,120 × 640 的桌面区域上。取静止的第 451、4670、5075、6321 和 6547 帧。检查范围包含文本、插入点、边缘透明度、阴影和附件。到达和离开的移动镜头有摄影快门。两种入口并排出现时，窗口随版式缩小，透明边缘使用它下方那一刻的真实合成结果。
 
@@ -132,8 +137,8 @@ python launch/deliver.py both
 python launch/inspect_print.py both
 python launch/detail.py both
 python launch/compare.py
-python launch/check_loupe.py
-python launch/screening.py
+python launch/check_loupe.py --cli .cache/cli-audit/release/cyberhand.exe
+python launch/screening.py --cli .cache/cli-audit/release/cyberhand.exe
 python launch/handoff.py
 ```
 
@@ -142,6 +147,7 @@ python launch/handoff.py
 3. [原尺寸取样](../launch/detail.py)先从正式 UHD 影片按时间戳定位，整帧还原 BT.709，再从 RGB 裁出原生输入、手机底栏、光标、Rust 代码、持续模式和小屏。四格图中每一格的像素与独立裁片相同。只有另附的分镜图缩小到每格 640 × 360。`frames.json` 记录源片散列、坐标和 RGB 散列，帧号从 0 起。
 4. [本机浏览器验收](../launch/screening.py)为 CyberHand 启动一个只提供指定文件的回环服务器，按需读取字节。运行[检查脚本](../launch/player/check-player.js)，同时覆盖 1440、820、390、320 像素四种宽度。此步骤需要能运行 `cyberhand run` 的 CLI。可以用 `--cli` 指定路径。普通观看无需服务器、CLI、模型或网络。
 5. [分发包](../launch/handoff.py)限制使用明确列出的当期影片、字幕、封面和简介，分别写 ZIP，逐项读回校验。技术样片、缓存、真实工作目录、账号和屏幕检查图片都不进入 ZIP。校验清单见 `release/SHA256SUMS.txt`。工程不上传任何文件。
+6. 同步用[取材汇总程序](../launch/evidence.py)核对上述脚本、指针、干净归档回归测试、输入框和屏幕图集。结果在 `release/Proof/takes.json`，供本地剪辑与技术复核使用。单独运行 `python launch/evidence.py` 可以在影片编码前复核这些内容。
 
 ### 查看 4K 压缩效果
 

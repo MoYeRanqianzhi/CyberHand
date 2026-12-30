@@ -21,10 +21,16 @@ from rehearse import SITE, ROOT, CACHE, Local, JS, write
 COMMAND="cyberhand run --file "+JS.name
 
 
-def take_short():
+def take_short(cli=None,output=None):
+    """Optionally repeat the four takes on a different release binary.
+
+    A separate output directory keeps the movie's actual photographic
+    record intact. The second run still compares each result with the
+    same raw capture and uses the identical no-options command.
+    """
     shoot=CACHE/(CACHE/"site.txt").read_text(encoding="utf-8").strip()
-    cli=ROOT/".cache"/"cargo"/"release"/"cyberhand.exe"
-    work=Path(mkdtemp(prefix="short-",dir=shoot))
+    if cli is None:cli=ROOT/".cache"/"cargo"/"release"/"cyberhand.exe"
+    work=Path(mkdtemp(prefix="short-",dir=shoot if output is None else output))
     env=dict(os.environ,CYBERHAND_HOME=str(work/"home"))
     env["PATH"]=str(cli.parent)+os.pathsep+env.get("PATH","")
     with ThreadingHTTPServer(("127.0.0.1",49316),Local) as server:
@@ -59,7 +65,8 @@ def take_short():
         finally:
             server.shutdown()
             thread.join()
-    (shoot/"short.txt").write_text(work.name,encoding="utf-8")
+    if output is None:(shoot/"short.txt").write_text(work.name,encoding="utf-8")
+    return work
 
 
 if __name__=="__main__":

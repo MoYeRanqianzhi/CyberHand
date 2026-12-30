@@ -15,6 +15,7 @@ from PIL import Image
 from continuity import CACHE, FPS, OUT, PRODUCT, URL, read
 from deliver import NAMES, path
 from detail import CUTS, PROOF
+from evidence import record as source_record
 from inspect_print import digest, certified
 from package import STORY
 
@@ -187,8 +188,10 @@ def finish():
     assert len({result["films"][l][0]["audio"]["pcm_sha256"] for l in TEXT})==2
     report=PROOF/"inspection.json"
     report.write_text(json.dumps(result,indent=2),encoding="utf-8")
+    sources=PROOF/"takes.json"
+    sources.write_text(json.dumps(source_record(),ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
     (OUT/"README.txt").write_text(NOTES,encoding="utf-8")
-    files=[report,PROOF/"index.html",OUT/"index.html",OUT/"README.txt",OUT/"Artwork"/"pointer.png"]
+    files=[report,sources,PROOF/"index.html",OUT/"index.html",OUT/"README.txt",OUT/"Artwork"/"pointer.png"]
     for lang in TEXT:
         files.extend([*payload(lang),*pictures(lang),pack(lang)])
     assert len(set(files))==len(files)

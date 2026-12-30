@@ -8,6 +8,8 @@
 
 2026-12-30 在 `bc03fba` 复核并补拍两种原生激活动效。Ultrahand 用在分工复核，持续模式用在修改后再查。持续模式需模型渠道声明支持持续推理和托管时钟。两种模式并非默认开启，分派与执行结果取决于模型和任务。详情见该修订下的 `docs/harness.md`、`docs/agent-and-exec.md`、`crates/harness/src/render/activation.rs` 和 `crates/harness/src/glass.wgsl`。
 
+两条片中脚本都经过[分项验证](production.md#与产品对齐)。`check-launch.js` 在本地浏览器跑过两种语言和修正前后两个状态。`review.js` 使用产品的工作流引擎，代理回执由测试宿主提供。复核动作是剧情，测试不访问模型。
+
 ## 重点安排给 run 的两次出场
 
 | 入口 | 想让观众记住的事 | 能拍的真实机制 | 不能混淆的地方 |
