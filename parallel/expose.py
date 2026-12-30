@@ -107,9 +107,12 @@ def fingerprint(lang,part):
         if roll:index+=list((OPTICS/roll).glob("*.png"))
     elif part=="wall":
         sources+=["dissolve","bank"]
-        docs+=[ROOT/"launch/finale.py",ROOT/"launch/mosaic.py",ROOT/"launch/lockup.py",
+        docs+=[HERE/"spectrum.frag",ROOT/"launch/finale.py",ROOT/"launch/lockup.py",
                ROOT/"film/geometry.py",ROOT/"film/gl/wall.vert",
-               CACHE/"wall/master"/lang/"bank.json",receipt(lang,"release")]
+               CACHE/"wall/master"/lang/"bank.json",CACHE/"wall"/("audit-"+lang+".json"),
+               receipt(lang,"release")]
+        index+=list((CACHE/"wall/master"/lang).glob("*.npy"))
+        docs+=[receipt(lang,k) for k in REELS if k!="wall"]
         index+=list((OPTICS/"closing").glob("*.png"))
     else:
         raise KeyError(part)
