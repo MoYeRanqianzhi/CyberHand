@@ -46,3 +46,26 @@ python launch/native_take.py
 python launch/native_take.py --verify
 python launch/site/rehearse.py --cli .cache/cargo/release/cyberhand.exe
 ```
+
+### 对照版本和更新后的实测
+
+- 输入框与指针动态取景改用 `ec468932d39c5e1724cdf3cef048409b2f5620f6`，完整修订号不进正片。原静帧基线 `9448ab8` 保持可查。用[测试](../launch/native_editor.rs)在复核时触发一次 Ultrahand 开启后的原生玻璃动效，中英各 69 帧，时长 1.15 秒。该模式鼓励主代理分派工作，不保证工具、并发度或时长。参见产品的 `docs/harness.md`。拍摄期间没有接听通话、访问账号或联系模型。
+- 对当前 `crates/harness/src/pointer.rs` 在两份源码逐字节比较。实现微距的绘制贴图仍来自原版。用 [test_take.py](../launch/test_take.py) 启动一份没有任何摄影测例的归档，运行片中所见的 `cargo test -p cyberhand-harness --release --lib flowing_highlights`。2026-12-30 实测一项通过，零失败，过滤 247 项。拍摄的断言就是文件第 187 行，前两次取样在第 184、185 行。现有测试检查 6 个缩放比例。测试对照画面为额外的 32 倍取景，2048 × 2048，0 和 0.65 秒的接触点 RGBA 均为 `[245, 255, 255, 255]`，有 256,805 个像素变化。不能据此反推历史作者或者商业性能。
+- 从 [live_check.py](../launch/site/live_check.py) 运行片中的短命令 `cyberhand run --file check-launch.js`。本地回环固定端口 49316，没有额外参数，四次结果和带取图参数的版本逐项相等。网页、底栏、时间文字和修复字段在 [inspect_site.py](../launch/inspect_site.py) 从同次取景读取。[review.js](../launch/site/review.js) 是按主模型 `workflow` 接口编写的分派示例，未提交给真实模型。画面把 `run.json` 明确交给 Harness。单独使用 CLI 的脚本没有工作流工具。
+- 下载地址只在 GitHub 发布草稿重演中自然露出，短版本字样由 `continuity.PRODUCT` 决定。Skydive 登录依据 `c5c80fd:README.md`，画面保留预览与授权标识。千问全双工和 DeepSeek 服务各自出现，避免把两种能力当成一个模型的默认配置。
+
+### 影片里的材料与音乐
+
+[邀请函和媒体资料](../launch/arrival.py)与[表格、演示稿](../launch/sheets.py)均为本片设计。[任务材料](../launch/briefing.json)提供两版文字与同一列报名数据，最终总数为 2,480。录音画面来自本机[合成计时参考](../launch/guide.ps1)的实际包络。它只用于排画面，不混进音轨。红船只在 [relay.py](../launch/relay.py) 的独立画板出现，允许区间是 `2130 < n < 2215`，不在其他素材池中。画作来源为 `promo-video` 正片约 24.68 秒的完成态，原图单独保存在本机 `.cache/sail.png`。
+
+[剪辑台](../launch/suite.py)的缩略图、字幕入点、播放头和监视器对齐同一组 Cycles 素材。先删掉 42 帧空白，再对齐音轨，改动时间并回放。[原始音乐](../launch/music.py)与[声源](../launch/resonance.py)没有引用现成曲目、录音和乐器样本。开场片的立体声波形每 200 个采样取一次峰值，每个视频帧对应四个波形像素。舞台和桌面各自采用不同的光照模型。模型互联一段使用 [29 根动态玻璃棱柱](../launch/duet.py)，独立光带沿着收拢的弧线传递。
+
+补充复现命令如下。短命令回放只访问本机端口。静帧校对器支持 `--lang both`、任意帧号和区间，正式取景必须加 `--master` 以拒绝替代帧。
+
+```powershell
+./launch/guide.ps1
+python launch/test_take.py
+python launch/site/live_check.py
+blender --background --factory-startup -noaudio --python-exit-code 1 --python launch/lens.py -- duet --width 3840 --samples 128
+python launch/proof.py 135 496 1606 3062 4501 4776 7301 7489 8530 --lang both --master
+```
