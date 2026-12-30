@@ -1,0 +1,9 @@
+# Python 3.12. System ffmpeg and ffprobe are used for the film master only.
+av==19.1.0
+moderngl==5.13.0
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+pillow==13.0.0
+scipy==1.18.1
+soundfile==0.14.0
+pyloudnorm==0.2.0

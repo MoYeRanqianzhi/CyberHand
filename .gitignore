@@ -1,0 +1,7 @@
+.cache/
+.venv/
+__pycache__/
+*.mp4
+*.mov
+*.wav
+release/
