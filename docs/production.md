@@ -131,6 +131,8 @@ python launch/package.py
 python launch/deliver.py both
 python launch/inspect_print.py both
 python launch/detail.py both
+python launch/compare.py
+python launch/check_loupe.py
 python launch/screening.py
 python launch/handoff.py
 ```
@@ -140,3 +142,11 @@ python launch/handoff.py
 3. [原尺寸取样](../launch/detail.py)先从正式 UHD 影片按时间戳定位，整帧还原 BT.709，再从 RGB 裁出原生输入、手机底栏、光标、Rust 代码、持续模式和小屏。四格图中每一格的像素与独立裁片相同。只有另附的分镜图缩小到每格 640 × 360。`frames.json` 记录源片散列、坐标和 RGB 散列，帧号从 0 起。
 4. [本机浏览器验收](../launch/screening.py)为 CyberHand 启动一个只提供指定文件的回环服务器，按需读取字节。运行[检查脚本](../launch/player/check-player.js)，同时覆盖 1440、820、390、320 像素四种宽度。此步骤需要能运行 `cyberhand run` 的 CLI。可以用 `--cli` 指定路径。普通观看无需服务器、CLI、模型或网络。
 5. [分发包](../launch/handoff.py)限制使用明确列出的当期影片、字幕、封面和简介，分别写 ZIP，逐项读回校验。技术样片、缓存、真实工作目录、账号和屏幕检查图片都不进入 ZIP。校验清单见 `release/SHA256SUMS.txt`。工程不上传任何文件。
+
+### 查看 4K 压缩效果
+
+打开 `release/Proof/index.html`，从输入框、手机底栏、Rust 代码、光标、持续模式和屏幕群中选一处。默认按设备像素显示，白线左边为原始合成，右边为 MP4 解码结果。拖动白线可在同一处反复对照，拖动画面或点击小图可移动。分开看时可用方向键移动，Home 和 End 到两端。适应窗口会缩放整幅图。另有 2×、4× 两档，按整数复制像素。链接尾部可用 `#en/pointer` 或 `#zh/rust` 直接打开指定语言的细节。
+
+[对照生成器](../launch/compare.py)不重新绘制控件。它分别校验无损帧回执、成片 SHA-256 和解码 RGB 记录，从相同坐标取同样大小的图。[本地对照页](../launch/loupe.html)可离线使用。浏览器可能把画布两条边各自对齐到设备像素，因而与宽度单独取整差一像素，足以让整个画布变软。页面读取实际像素尺寸，并在没有该信息时用两端分别取整的差值。
+
+[实际显示检查](../launch/check_loupe.py)通过 [CyberHand 脚本](../launch/player/check-loupe.js) 在 1440、820、390 和 320 逻辑像素宽的视口中运行，设备像素比分别为 1、1.25、3 和 1。每种视口按两种语言分别比对所有原图和解码图的可见区域。另从浏览器输出的截图定位数字笔画，比较 144 × 144 的区域与解码图，检查网页显示时有没有重新插值。截图对解码裁片的检查仅限这些环境，不能替代对影片压缩失真的检查。

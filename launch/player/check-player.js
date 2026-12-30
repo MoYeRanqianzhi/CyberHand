@@ -63,7 +63,7 @@ try {
                 check($("download").href===movie.currentSrc,"download")
                 check($("srt").href.endsWith("/CyberHand-"+lang+".srt"),"caption download")
                 check($("poster").href.endsWith("/CyberHand-"+lang+"-cover.png"),"poster download")
-                check($("detail").href.endsWith("/CyberHand-"+lang+"-details.png"),"UHD detail")
+                check($("detail").href.endsWith("/Proof/index.html#"+lang),"UHD detail")
                 const active=[...movie.textTracks].filter(t=>t.mode!=="disabled")
                 check(active.length===(subtitles?1:0),"captions")
                 if(subtitles) {

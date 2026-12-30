@@ -91,6 +91,7 @@ def inventory(dest,bench):
         art=dest/"Artwork"
         assert dest==OUT
     allow={"/index.html":dest/"index.html","/Artwork/pointer.png":art/"pointer.png"}
+    if not bench:allow["/Proof/index.html"]=dest/"Proof"/"index.html"
     for lang in ("zh","en"):
         if not bench:
             name=f"Proof/CyberHand-{lang}-details.png"

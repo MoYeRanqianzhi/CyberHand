@@ -14,7 +14,7 @@
 | 中文影片 | `release/CyberHand-zh-4K60.mp4` · `release/CyberHand-zh-1080p60.mp4` |
 | English · Showtime on Friday | `release/CyberHand-en-4K60.mp4` · `release/CyberHand-en-1080p60.mp4` |
 | 分语言打包的影片、封面、字幕与可编辑简介 | `release/Publish/` |
-| 4K 原尺寸裁片、缩略分镜、校验结果 | `release/Proof/` · `release/SHA256SUMS.txt` |
+| 原画面与 4K 成片逐像素对照、缩略分镜、校验结果 | `release/Proof/index.html` · `release/Proof/` · `release/SHA256SUMS.txt` |
 
 发布会、演示稿、剪辑台操作、主模型复核和 GitHub 草稿为剧情演示。输入框和光标由产品绘制。脚本在本机真实运行，网页、代码与定向回归测试有各自的取材记录。屏幕数量属于视觉设计。片内用 `0.1.0` 标识系列版本，没有对外发版。
 

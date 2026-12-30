@@ -52,13 +52,15 @@ NOTES="""CyberHand   /   周五，准时开场   /   Showtime on Friday
 打开 index.html 离线看片。点章节跳转，可切换语言、4K 或 1080p，按需打开说明字幕。
 每版 2 分 45 秒，60 帧每秒。中文和英文各自有本地化画面及按键声，原创器乐和音效，无旁白。
 国内外分发素材分放在 Publish 下的两个 ZIP 中。每个包带两种清晰度、封面、字幕和一份可修改的简介。
-Proof 收录从最终 4K 影片解码的原寸裁片、缩略分镜和检测记录。裁片按 100% 显示查看。
+Proof/index.html 可拖动分界线对照压缩前与 4K 成片的同一区域。1:1 按设备像素显示，还能查看四格原图。
+Proof 另收录从最终 4K 影片解码的原寸裁片、缩略分镜和检测记录。
 文件名中含 Concept 的早期试片及 Studies 目录仅供历史参考，请勿发布。
 
 Open index.html to watch offline. Switch language or resolution, jump to chapters and turn on optional captions.
 Each film runs 2:45 at 60 fps. The on-screen text and keystrokes are localized. Original score and sound effects, no voice-over.
 Publish contains one ZIP per language with both resolutions, artwork, captions and an editable description.
-Proof contains 1:1 crops from the decoded 4K movies, reduced contact sheets and inspection results.
+Open Proof/index.html to compare the original images to the decoded 4K movies at 1:1. Drag the divider to compare.
+Proof also contains the individual PNGs, contact sheets and inspection results.
 Older Concept files and the Studies directory are excluded from the publication packages.
 """
 
@@ -97,7 +99,7 @@ def pictures(lang):
     stem="CyberHand-"+lang
     root=PROOF/lang
     return [PROOF/(stem+"-details.png"),PROOF/(stem+"-overview.jpg"),root/"frames.json"]+[
-        root/f"{n:04}-{key}.png" for key,(n,*_) in CUTS.items()]
+        root/f"{n:04}-{key}{tail}.png" for key,(n,*_) in CUTS.items() for tail in ("","-source")]
 
 
 def verify_player():
@@ -115,7 +117,19 @@ def verify_player():
     stamp=(folder/"report.json").stat().st_mtime_ns
     media=[path(l,w) for l in TEXT for w in NAMES]
     assert all(file.stat().st_mtime_ns<=stamp for file in [OUT/"index.html",*media])
-    return dict(viewports=views,chapters=len(visits),caption_cues=len(STORY["descriptions"]))
+    # The one-to-one comparison lives beside the films. Require the
+    # in-browser pixel test and the independent screenshot match after
+    # the actual PNGs were generated. The test strip has its own receipts.
+    loupe=root/(root/"loupe.txt").read_text(encoding="ascii")
+    control=read(loupe/"report.json")
+    patches=read(loupe/"display.json")
+    at=(loupe/"report.json").stat().st_mtime_ns
+    assert control["status"]=="ok" and [p["width"] for p in patches]==[1440,820,390,320]
+    assert all(p["max"]==0 for p in patches)
+    assert len(control["result"])==4 and all(row["count"]==len(CUTS)*4 for row in control["result"])
+    assert all(file.stat().st_mtime_ns<=at for file in [PROOF/"index.html",*pictures("zh"),*pictures("en")])
+    return dict(viewports=views,chapters=len(visits),caption_cues=len(STORY["descriptions"]),
+                comparison=dict(crops_per_language=len(CUTS),display_patches=patches))
 
 
 def certify(lang):
@@ -174,7 +188,7 @@ def finish():
     report=PROOF/"inspection.json"
     report.write_text(json.dumps(result,indent=2),encoding="utf-8")
     (OUT/"README.txt").write_text(NOTES,encoding="utf-8")
-    files=[report,OUT/"index.html",OUT/"README.txt",OUT/"Artwork"/"pointer.png"]
+    files=[report,PROOF/"index.html",OUT/"index.html",OUT/"README.txt",OUT/"Artwork"/"pointer.png"]
     for lang in TEXT:
         files.extend([*payload(lang),*pictures(lang),pack(lang)])
     assert len(set(files))==len(files)
