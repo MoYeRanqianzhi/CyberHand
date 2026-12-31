@@ -105,6 +105,51 @@ footer a{font-weight:540}
  .tools{gap:6px}.tools select{font-size:12px;padding:6px 4px}.sidecap{padding:11px 13px}
 }
 @media print{.movie,aside,header .lang,.field button,#controls,#feedback,details{display:none}.layout{display:block}body{background:white}#fields{box-shadow:none}}
+/* Keep the playback bar below the picture. Pausing at a command must
+   leave every subtitle and the cursor visible. The native controls stay
+   available until the external ones are ready. */
+#screen{position:relative;border:1px solid #fff;border-radius:23px;background:#ffffffbf;box-shadow:0 22px 49px -27px #20386270;overflow:hidden}
+#screen video{border-radius:0;box-shadow:none;outline:none;cursor:pointer}
+#screen video:focus-visible{outline:3px solid var(--blue);outline-offset:-3px}
+#bar{border-top:1px solid #e3edfd;background:linear-gradient(105deg,#fff,#f6faffcc);padding:7px 17px 12px}
+#bar[hidden],.barline [hidden]{display:none}
+.barline{display:flex;gap:11px;align-items:center;min-height:34px}
+.barline button{display:inline-flex;width:35px;height:35px;justify-content:center;align-items:center;border-radius:50%;padding:6px;color:#144584}
+.barline button:hover{background:#e5effc}
+#play{background:linear-gradient(135deg,#176ae6,#414bd9);color:white;box-shadow:0 4px 13px -5px #1646cbcc}
+#play:hover{background:#103ead}
+.barline svg{width:20px;height:20px;flex-shrink:0;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.barline button:focus-visible{outline-offset:2px}
+#time{font-size:14px;color:#37517a;font-weight:570;line-height:1;font-variant-numeric:tabular-nums;letter-spacing:.02em}
+.space{flex:1}
+#screen .rail{accent-color:var(--blue);margin:0;padding:0;border:none;border-radius:4px;height:18px;display:block;appearance:none;background:none;cursor:pointer;--done:0%}
+#screen .rail::-webkit-slider-runnable-track{background:linear-gradient(to right,#3566ea,#0b9bc9 var(--done),#d6e2f6 var(--done));height:5px;border-radius:4px}
+#screen .rail::-webkit-slider-thumb{appearance:none;width:13px;height:13px;border-radius:50%;background:#2466dc;border:2px solid white;box-shadow:0 1px 5px #17449145;margin-top:-4px}
+#screen .rail::-moz-range-track{background:#d6e2f6;height:5px;border-radius:4px}
+#screen .rail::-moz-range-progress{background:#2369db;height:5px;border-radius:4px}
+#screen .rail::-moz-range-thumb{background:#2466dc;border:2px solid white;width:11px;height:11px;border-radius:50%}
+#screen .rail:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+#screen #seek{margin-bottom:4px}
+#screen #volume{width:74px}
+#controls{gap:8px}
+#screen:fullscreen{display:flex;flex-direction:column;background:#0b1830;justify-content:center;border-radius:0;border:0}
+#screen:fullscreen video{flex:1;height:0;min-height:0;object-fit:contain}
+#screen:fullscreen #bar{flex:none;background:#f5f8ff}
+.tools{margin:13px 0 19px}
+@media(max-width:940px){.tools{margin-bottom:3px}}
+@media(max-width:690px){
+ #screen{border-radius:15px}
+ #bar{padding:4px 10px 8px}
+ .barline{gap:5px}
+ .barline button{width:32px;height:32px}
+ #time{font-size:12px;letter-spacing:0}
+ #screen #volume{display:none}
+ #controls{gap:3px}
+ #controls select{font-size:12px;padding:5px 4px;max-width:79px}
+}
+@media(max-width:415px){#controls select{max-width:66px}#time{font-size:11px}.barline{gap:3px}}
+@media(max-width:350px){#time{display:none}}
+@media print{#screen{display:none}}
 </style>
 </head>
 <body>
@@ -118,15 +163,26 @@ footer a{font-weight:540}
 </header>
 <main class="layout">
  <div class="movie">
-  <video id="film" controls playsinline preload="metadata"></video>
-  <div id="notice" role="alert"></div>
-  <div class="line tools"><span id="credits"></span>
-   <div id="controls">
-    <select id="quality"></select>
-    <select id="speed"><option value=".75">0.75×</option><option selected value="1">1×</option>
-      <option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="1.75">1.75×</option><option value="2">2×</option></select>
+  <div id="screen">
+   <video id="film" controls playsinline preload="metadata" tabindex="0"></video>
+   <div id="bar" hidden>
+    <input type="range" class="rail" id="seek" min="0" step="0.01" max="1" value="0">
+    <div class="barline">
+     <button id="play"><svg viewBox="0 0 24 24" aria-hidden="true"><path id="playIcon" stroke="none" fill="currentColor" d="M6 4L21 12 6 20Z"/></svg></button>
+     <span id="time"></span><span class="space"></span>
+     <button id="sound"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z"/><path id="soundIcon" d="M16 8q4 4 0 8M19 5q7 7 0 14"/></svg></button>
+     <input type="range" class="rail" id="volume" min="0" step="0.02" max="1" value="1">
+     <div id="controls">
+      <select id="quality"></select>
+      <select id="speed"><option value=".75">0.75×</option><option selected value="1">1×</option>
+       <option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="1.75">1.75×</option><option value="2">2×</option></select>
+     </div>
+     <button id="expand"><svg viewBox="0 0 24 24" aria-hidden="true"><path id="expandIcon" d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/></svg></button>
+    </div>
    </div>
   </div>
+  <div id="notice" role="alert"></div>
+  <div class="line tools"><span id="credits"></span></div>
  </div>
  <aside id="outline">
   <div class="sidecap"><div class="line"><strong id="chapters"></strong><span id="length"></span><button class="outline mobile" id="fold" aria-controls="search list"></button></div>

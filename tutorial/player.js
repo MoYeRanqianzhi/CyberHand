@@ -174,6 +174,7 @@ function shortcuts(ch) {
   if (ch.id === "first") add("help", tr("遇到问题，查看排错", "Troubleshoot setup"))
 }
 function sync(t) {
+  progress(t)
   const index = Math.max(0, chapters().findLastIndex(ch => ch.start <= t + .0001))
   const ch = chapters()[index]
   if (index !== active) {
@@ -219,10 +220,15 @@ function jump(t) {
 function transcriptTime(next) {
   // A chapter and cue index refer to the same action in both editions.
   const t = video.readyState >= 1 ? video.currentTime : pending
-  const old = chapters()[active], newer = lessons[next].chapters[active]
-  const span = ch => (ch.cues[line+1]?.[0] ?? ch.end) - ch.cues[line][0]
-  const fraction = Math.min(1,Math.max(0,(t - old.cues[line][0]) / span(old)))
-  return newer.cues[line][0] + fraction * span(newer)
+  // Seeking with the native scrubber updates currentTime immediately.
+  // The timeupdate event and the highlighted row can trail it by a frame.
+  // Resolve both indexes from the actual clock even during a pending seek.
+  const i = Math.max(0, chapters().findLastIndex(ch => ch.start <= t + .0001))
+  const old = chapters()[i], newer = lessons[next].chapters[i]
+  const pos = Math.max(0, old.cues.findLastIndex(([at]) => at <= t + .0001))
+  const span = ch => (ch.cues[pos+1]?.[0] ?? ch.end) - ch.cues[pos][0]
+  const fraction = Math.min(1,Math.max(0,(t - old.cues[pos][0]) / span(old)))
+  return newer.cues[pos][0] + fraction * span(newer)
 }
 function openPrint(t, play) {
   pending = t
@@ -253,7 +259,7 @@ function language(next) {
   title("title", edition().title.replace(/^CyberHand /, ""))
   title("credits", tr("曼波  ·  AI 合成配音", "Manbo  ·  AI-generated narration"))
   title("chapters", tr("章节", "Chapters"))
-  title("length", clock(Math.round(edition().duration)))
+  title("length", clock(edition().duration))
   title("words", formats.length
     ? tr("逐句讲稿，点击重听", "Transcript · select a line to replay")
     : tr("逐句讲稿", "Transcript"))
@@ -280,6 +286,112 @@ function language(next) {
   outlineView()
   fold(outline.classList.contains("fold"))
   openPrint(t,playing)
+  icons()
+}
+
+// Browser chrome normally obscures the last line when paused. Put an
+// accessible transport just below the video so the written steps stay clear.
+const screenArea = get("screen")
+const play = get("play")
+const expand = get("expand")
+const sound = get("sound")
+const seek = get("seek")
+const volume = get("volume")
+function control(el,label) {
+  el.title = label
+  el.setAttribute("aria-label",label)
+}
+function progress(t) {
+  if (!formats.length) return
+  const end = edition().duration
+  seek.max = String(end)
+  seek.value = String(Math.max(0,Math.min(t,end)))
+  seek.style.setProperty("--done",(100*t/end)+"%")
+  const shown = clock(t)+" / "+clock(end)
+  seek.setAttribute("aria-valuetext",shown)
+  title("time",shown)
+}
+function icons() {
+  const muted = video.muted || !video.volume
+  const full = Boolean(document.fullscreenElement)
+  control(play, video.paused ? tr("播放","Play") : tr("暂停","Pause"))
+  control(sound, muted ? tr("打开声音","Unmute") : tr("静音","Mute"))
+  control(expand, full ? tr("退出全屏","Exit full screen") : tr("全屏","Full screen"))
+  control(seek,tr("播放进度","Seek"))
+  control(volume,tr("音量","Volume"))
+  get("playIcon").setAttribute("d",video.paused ? "M6 4L21 12 6 20Z" : "M6 5h4v14H6zM14 5h4v14h-4Z")
+  get("soundIcon").setAttribute("d",muted ? "M16 9l6 6m-6 0l6-6" : "M16 8q4 4 0 8M19 5q7 7 0 14")
+  get("expandIcon").setAttribute("d",full
+    ? "M9 4v5H4m16 0h-5V4M4 15h5v5m6 0v-5h5"
+    : "M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5")
+  volume.value = String(muted ? 0 : video.volume)
+  volume.style.setProperty("--done",Number(volume.value)*100+"%")
+}
+function togglePlay() {
+  if (!formats.length) return
+  if (video.paused) {
+    video.play().catch(() => {})
+  } else {
+    resume = false
+    video.pause()
+  }
+}
+function seekTo(t) {
+  pending = Math.max(0,Math.min(t,edition().duration))
+  if (video.readyState >= 1) video.currentTime = pending
+  sync(pending)
+}
+async function fullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else if (document.fullscreenEnabled) await screenArea.requestFullscreen()
+    else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen()
+  } catch {
+    flash(tr("当前窗口无法进入全屏", "Full screen is unavailable in this window."))
+  }
+}
+if (formats.length) {
+  for (const event of ["play","pause","volumechange","ended"])
+    video.addEventListener(event,icons)
+  document.addEventListener("fullscreenchange",icons)
+  play.addEventListener("click",togglePlay)
+  video.addEventListener("click",togglePlay)
+  video.addEventListener("dblclick",fullscreen)
+  volume.addEventListener("input", () => {
+    video.volume = Number(volume.value)
+    video.muted = false
+  })
+  sound.addEventListener("click", () => {
+    if (video.volume === 0) {
+      video.volume = .75
+      video.muted = false
+    } else video.muted = !video.muted
+  })
+  seek.addEventListener("input", () => seekTo(Number(seek.value)))
+  expand.hidden = !document.fullscreenEnabled && !video.webkitEnterFullscreen
+  expand.addEventListener("click",fullscreen)
+  screenArea.addEventListener("keydown", e => {
+    // Selects, native range controls and transport buttons retain their
+    // browser keyboard behaviour. Shortcuts only apply to the video itself.
+    if (e.target !== video || e.ctrlKey || e.metaKey || e.altKey) return
+    const key = e.key.toLowerCase()
+    if (key===" " || key==="k") togglePlay()
+    else if (key==="arrowleft") seekTo(video.currentTime-5)
+    else if (key==="arrowright") seekTo(video.currentTime+5)
+    else if (key==="m") sound.click()
+    else if (key==="f") fullscreen()
+    else return
+    e.preventDefault()
+  })
+  // Limit seek steps with the keyboard to one second. A pointer can still
+  // scrub in 10 ms increments, which is finer than a single movie frame.
+  seek.addEventListener("keydown", e => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return
+    seekTo(video.currentTime+(e.key==="ArrowLeft" ? -1 : 1))
+    e.preventDefault()
+  })
+  get("bar").hidden = false
+  video.controls = false
 }
 
 video.addEventListener("loadedmetadata", () => {
@@ -288,9 +400,10 @@ video.addEventListener("loadedmetadata", () => {
   if (resume) video.play().catch(() => {})
   resume = false
 })
-video.addEventListener("timeupdate", () => {
-  if (video.readyState >= 1) sync(video.currentTime)
-})
+for (const event of ["seeking", "seeked", "timeupdate"])
+  video.addEventListener(event, () => {
+    if (video.readyState >= 1) sync(video.currentTime)
+  })
 video.addEventListener("error", () => {
   const file = slug()+"-"+quality.value+"p.mp4"
   title("notice", tr("无法播放 "+file+"。把视频放在 index.html 旁边，或用系统播放器打开。",
