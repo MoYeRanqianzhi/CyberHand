@@ -48,7 +48,7 @@ impl Live {
         let _ = self.0.changed.set(Box::new(changed));
     }
 
-    fn notify(&self) {
+    pub(crate) fn notify(&self) {
         if let Some(changed) = self.0.changed.get() {
             changed();
         }

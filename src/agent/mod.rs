@@ -782,6 +782,60 @@ impl Runtime for Host {
             ui.retrying(attempt, delay);
         }
     }
+    fn reconfigure(&mut self, current: &Client) -> Option<core::Inference> {
+        let ui = self.interaction.as_ref()?;
+        let (choice, deployment) = ui.take_profile()?;
+        if choice.model == self.profile && choice.effort == self.effort {
+            return None;
+        }
+        let previous = &self.env.config.models[&self.profile];
+        let next = self.env.config.models.get(&choice.model)?;
+        // Exact catalog identity prevents a newly edited alias from being
+        // resolved through the old worker. Keep the original input contract
+        // for uploads already validated, pending questions and future steers.
+        // Other profiles are still selected for the next user request.
+        if next != deployment.as_ref()
+            || previous.provider != next.provider
+            || previous.base_url != next.base_url
+            || previous.api != next.api
+            || previous.web_search != next.web_search
+            || Part::supported_input(previous) != Part::supported_input(next)
+            || !next.tools
+            || !next.output.contains(&Modality::Text)
+            || self.live_observation.is_some()
+            || ui.live_screen.is_some()
+            || (self.profile != choice.model && ui.user_voice.is_some())
+        {
+            return None;
+        }
+        let client = current
+            .continuation(
+                next,
+                choice.effort.as_deref().or(next.default_effort.as_deref()),
+                next.key(&self.env.home).ok()?.as_deref(),
+            )
+            .ok()?;
+        self.profile = choice.model;
+        self.effort = client.effort().map(str::to_owned);
+        // The native prefix cache is keyed by model, effort and headers.
+        // This live transcript still owns every tool result, but publishing
+        // it under the original key would contaminate a later resume.
+        self.prefix = None;
+        let setup = self.setup();
+        let instructions = setup.instructions(
+            &client,
+            &self.env.root,
+            self.log.log_path(),
+            self.env.user_instructions.as_deref(),
+            &self.env.skills,
+        );
+        ui.activated(&self.profile, self.effort.as_deref());
+        Some(core::Inference {
+            client,
+            instructions,
+            tools: setup.tools(),
+        })
+    }
     fn check(&self) -> Result<()> {
         ensure!(!self.env.user_stopped(), "user_stop");
         Ok(())
@@ -1236,6 +1290,7 @@ async fn run_request(
                 if is_duplex {
                     ui.close();
                 }
+                ui.activated(&profile, client.effort());
                 let mut admission = ui.start(&env.config.models[&profile], &id)?;
                 tokio::select! {
                     biased;
@@ -1305,7 +1360,7 @@ async fn run_request(
         .unwrap_or_default();
     env.mcp_retirement.drain().await;
     let mut receipt = json!({"status":"handoff","completed":false,"reason":"user_stop","session":id,
-        "model":profile,"workspace":env.root,"files":[],"message":"Computer control stopped by the user."});
+        "model":host.profile,"effort":host.effort,"workspace":env.root,"files":[],"message":"Computer control stopped by the user."});
     if let Err(error) = restored {
         receipt["cleanup_errors"]["close_cursor"] = json!(format!("{error:#}"));
     }
@@ -1343,13 +1398,13 @@ async fn run_request(
         receipt["cleanup_errors"]["session"] = json!(error.to_string());
     }
     host.publish_prefix();
-    let model = &env.config.models[&profile];
+    let model = &env.config.models[&host.profile];
     // The parent is the only recipient. No tools, observations, child loops
     // or attachments remain active while it describes the interruption.
     let report = async {
         let client = Client::new(
             model,
-            effort.as_deref().or(model.default_effort.as_deref()),
+            host.effort.as_deref().or(model.default_effort.as_deref()),
             model.key(&env.home)?.as_deref(),
         )?;
         let history = host

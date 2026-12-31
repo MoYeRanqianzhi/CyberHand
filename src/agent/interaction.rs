@@ -311,6 +311,7 @@ impl CompactionState {
 
 struct Shared {
     activity: crate::activity::Live,
+    selection: Mutex<Selection>,
     jobs: Registry,
     model: OnceLock<(Model, String)>,
     inbox: Mutex<Inbox>,
@@ -321,6 +322,22 @@ struct Shared {
     forced: watch::Sender<bool>,
     retry: Mutex<Option<(usize, Instant)>>,
     metrics: Mutex<Option<Metrics>>,
+}
+
+/// Actual main inference profile. A picker can display its saved target
+/// separately while the last request or a tool batch is still in flight.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ActiveProfile {
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+#[derive(Default)]
+struct Selection {
+    active: Option<ActiveProfile>,
+    // Coalesce repeated choices. A sequence of menu changes should never
+    // send a prompt to every intermediate deployment along the way.
+    requested: Option<(ActiveProfile, Arc<Model>)>,
 }
 
 struct Question {
@@ -389,6 +406,17 @@ impl PendingPresentation {
 pub struct Control(Arc<Shared>);
 
 impl Control {
+    pub fn active_profile(&self) -> Option<ActiveProfile> {
+        self.0.selection.lock().unwrap().active.clone()
+    }
+
+    /// Ask the next inference to adopt this resolved profile if it can
+    /// safely continue the current conversation. The host keeps its choice
+    /// for the next user request regardless of the in-flight transport.
+    pub fn select_profile(&self, target: ActiveProfile, deployment: Arc<Model>) {
+        self.0.selection.lock().unwrap().requested = Some((target, deployment));
+    }
+
     /// Read the latest display state without admitting another message.
     pub fn activity(&self) -> Activity {
         self.0.activity.snapshot()
@@ -592,6 +620,7 @@ impl Interaction {
     ) -> (Control, Self) {
         let shared = Arc::new(Shared {
             activity: Default::default(),
+            selection: Default::default(),
             jobs: Registry::default(),
             model: OnceLock::new(),
             inbox: Mutex::default(),
@@ -624,6 +653,18 @@ impl Interaction {
 
     pub(super) fn activity(&self) -> crate::activity::Live {
         self.shared.activity.clone()
+    }
+
+    pub(super) fn activated(&self, model: &str, effort: Option<&str>) {
+        self.shared.selection.lock().unwrap().active = Some(ActiveProfile {
+            model: model.into(),
+            effort: effort.map(str::to_owned),
+        });
+        self.shared.activity.notify();
+    }
+
+    pub(super) fn take_profile(&self) -> Option<(ActiveProfile, Arc<Model>)> {
+        self.shared.selection.lock().unwrap().requested.take()
     }
 
     /// Applications with a resident reactor can keep an independent

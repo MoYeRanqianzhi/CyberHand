@@ -529,6 +529,41 @@ impl Client {
         Ok(client)
     }
 
+    /// Continue an admitted HTTP request on a compatible deployment. The
+    /// host checks model capabilities. Compare the resolved destination
+    /// and credential bytes here, without exposing headers in diagnostics.
+    /// A new connection or identity may never inherit a private tool trace.
+    pub fn continuation(
+        &self,
+        model: &Model,
+        effort: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<Self> {
+        ensure!(
+            self.screen_request.is_none() && self.api != Api::QwenRealtime,
+            "live connections keep their original model"
+        );
+        let mut next = Self::new(model, effort, key)?;
+        ensure!(
+            self.api == next.api
+                && self.endpoint == next.endpoint
+                && self.session_header == next.session_header
+                && self.headers == next.headers,
+            "a different model destination requires a new request"
+        );
+        ensure!(
+            !self.persistent() || next.supports_persistent,
+            "incompatible reasoning mode"
+        );
+        // Preserve the original budget, HTTP pool and shared media. Switching
+        // effort cannot reset the deadline or duplicate a large attachment.
+        next.persistent.clone_from(&self.persistent);
+        next.http = self.http.clone();
+        next.parts.clone_from(&self.parts);
+        next.search = model.web_search;
+        Ok(next)
+    }
+
     /// Opt one newly created lead-agent client into persistent reasoning.
     /// Tool-free summaries and closing reports keep the ordinary level.
     /// Do not reuse this client for a different user request.

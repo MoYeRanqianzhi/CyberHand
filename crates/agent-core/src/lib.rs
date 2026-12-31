@@ -114,6 +114,15 @@ pub struct Context {
     pub history: History,
 }
 
+/// A complete change to the request sent at the next inference boundary.
+/// Clients may own protocol-specific continuations, so only the host can
+/// decide whether existing turns can be reused with the selected profile.
+pub struct Inference {
+    pub client: Client,
+    pub instructions: String,
+    pub tools: Vec<Tool>,
+}
+
 /// The current observation lives for one inference request. A retry takes
 /// a new observation, never a stale frame from before compaction.
 pub enum View {
@@ -222,6 +231,12 @@ pub trait Runtime {
     /// reuse its stable prefix for out-of-band metadata (e.g. a title).
     /// Never fire on a failed attempt or advance transcript state here.
     fn first_response(&mut self, _client: &Client, _session: &str, _prompt: &Prompt<'_>) {}
+
+    /// No request or tool is in flight here. Keep existing model and
+    /// prompt by default, including for standalone execution and children.
+    fn reconfigure(&mut self, _client: &Client) -> Option<Inference> {
+        None
+    }
 
     /// An editor may request a checkpoint while inference or a tool is in
     /// flight. Consume it at a boundary before accepting the next updates.
@@ -438,17 +453,22 @@ pub async fn run<R: Runtime>(
     stats: &mut Stats,
 ) -> Result<R::Output> {
     let Context {
-        instructions,
+        mut instructions,
         request,
         local_context,
-        tools,
+        mut tools,
         history,
     } = context;
-    let budget = Budget::new(client);
-    let fixed = estimate(&instructions)
-        + estimate(&serde_json::to_string(&tools)?)
-        + client.content_tokens()
-        + 32;
+    let original = client;
+    let mut replacement: Option<Box<Client>> = None;
+    let mut budget = Budget::new(client);
+    let fixed_tokens = |client: &Client, instructions: &str, tools: &[Tool]| -> Result<u64> {
+        Ok(estimate(instructions)
+            + estimate(&serde_json::to_string(tools)?)
+            + client.content_tokens()
+            + 32)
+    };
+    let fixed = fixed_tokens(client, &instructions, &tools)?;
     let mut transcript = Transcript::new(
         history,
         request,
@@ -462,6 +482,17 @@ pub async fn run<R: Runtime>(
     let mut first = true;
     loop {
         runtime.check()?;
+        // Never split a streamed response, replay a tool, or replace the
+        // transcript to change a model. A retry is also a safe boundary.
+        if let Some(next) = runtime.reconfigure(replacement.as_deref().unwrap_or(original)) {
+            budget = Budget::new(&next.client);
+            instructions = next.instructions;
+            tools = next.tools;
+            transcript.reprice(fixed_tokens(&next.client, &instructions, &tools)?);
+            measured_view = 0;
+            replacement = Some(Box::new(next.client));
+        }
+        let client = replacement.as_deref().unwrap_or(original);
         if !recovering
             && transcript.can_checkpoint()
             && let Some(mode) = runtime.take_compaction()

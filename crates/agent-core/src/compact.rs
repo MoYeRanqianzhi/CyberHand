@@ -401,6 +401,15 @@ impl Transcript {
         self.estimated().max(self.measured)
     }
 
+    /// A provider measurement includes the previous system prompt, tool
+    /// schemas and tokenizer. Reprice only that fixed portion and preserve
+    /// every pending update, native continuation and compaction boundary.
+    pub fn reprice(&mut self, fixed: u64) {
+        self.base = self.base - self.fixed + fixed;
+        self.fixed = fixed;
+        self.measured = 0;
+    }
+
     pub fn acknowledged(&mut self) {
         self.unseen = 0;
     }

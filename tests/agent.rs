@@ -1810,6 +1810,91 @@ async fn a_queued_editor_checkpoint_waits_for_the_current_tool_boundary() -> Res
 /// is typed on the desktop. The two runs deliberately share one journal.
 #[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
+async fn interactive_selection_changes_at_request_boundaries_and_keeps_tool_results() -> Result<()>
+{
+    use cyberhand::agent::{
+        self, Message, Part,
+        interaction::{ActiveProfile, Event, Interaction},
+    };
+    let peer = Peer::new().await?;
+    let home = peer.root.path();
+    let mut config = cyberhand::config::Config::read(home)?;
+    let mut sibling = config.models["local/main"].clone();
+    sibling.id = "sibling".into();
+    sibling.context_window = Some(49152);
+    config.models.insert("local/sibling".into(), sibling);
+    let profiles = config.models.clone();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (control, ui) = Interaction::new(false, move |event| {
+        tx.send(event).map_err(|_| anyhow::anyhow!("closed"))
+    });
+    let message = |text: &str| Message {
+        content: vec![Part::Text { text: text.into() }],
+        voice: false,
+    };
+    let run = agent::run_interactive(
+        home.into(),
+        config,
+        Default::default(),
+        message("original intent"),
+        ui,
+    );
+    let model = async {
+        let Some(Event::Ready { accept, .. }) = events.recv().await else {
+            anyhow::bail!("missing admission")
+        };
+        accept.send(Ok(())).unwrap();
+        let choose = |id: &str, effort: &str| {
+            control.select_profile(
+                ActiveProfile {
+                    model: id.into(),
+                    effort: Some(effort.into()),
+                },
+                std::sync::Arc::new(profiles[id].clone()),
+            );
+        };
+        let first = peer.request().await?;
+        assert_eq!(first.body["reasoning_effort"], "low");
+        choose("local/main", "high");
+        assert_eq!(
+            control.active_profile().unwrap().effort.as_deref(),
+            Some("low")
+        );
+        first.calls(&[("read", json!({"path":"."}))]).await?;
+        let second = peer.request().await?;
+        assert_eq!(second.body["reasoning_effort"], "high");
+        assert!(second.body.to_string().contains("Reasoning effort: high"));
+        choose("local/main", "low");
+        choose("local/sibling", "high");
+        control.steer(message("additional instruction"))?;
+        second.handoff("superseded").await?;
+        let third = peer.request().await?;
+        assert_eq!(third.body["model"], "sibling");
+        assert_eq!(third.body["reasoning_effort"], "high");
+        assert!(third.body.to_string().contains("Context window: 49152"));
+        assert!(third.body.to_string().contains("original intent"));
+        assert!(third.body.to_string().contains("additional instruction"));
+        assert!(third.items().iter().any(|v| v["role"] == "tool"));
+        // Another protocol cannot accept this native continuation. Keep
+        // using the current client until the host starts its next request.
+        choose("local/response", "high");
+        third.calls(&[("read", json!({"path":"."}))]).await?;
+        let fourth = peer.request().await?;
+        assert_eq!(fourth.body["model"], "sibling");
+        fourth.handoff("done").await
+    };
+    let (report, ()) = timeout(Duration::from_secs(20), async {
+        tokio::try_join!(Box::pin(run), model)
+    })
+    .await??;
+    assert_eq!(report["model"], "local/sibling");
+    assert_eq!(report["effort"], "high");
+    assert_eq!(report["turns"], 4);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
 async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()> {
     use cyberhand::{
         agent::{
