@@ -199,7 +199,7 @@ impl Operator {
             }
             Op::Coordinate(a) => {
                 let d = self.desktop()?;
-                let caption = a.caption();
+                let caption;
                 let pulse = matches!(
                     a.gesture()?.0,
                     Action::Click { .. }
@@ -211,6 +211,7 @@ impl Operator {
                     // An anchored click ring needs the final pointer
                     // location. Do not flash it at the previous target.
                     let mut ui = self.ui.lock().await;
+                    caption = a.caption_in(ui.language);
                     let preview = pulse && ui.painter.is_none() && !d.smooth_pointer();
                     ui.show(None, &caption, preview)?;
                 }
@@ -223,7 +224,11 @@ impl Operator {
         }
     }
     pub async fn observe(&self) -> Result<Value> {
-        self.ui.lock().await.show(None, "查看控件", false)?;
+        {
+            let mut ui = self.ui.lock().await;
+            let caption = ui.language.text("查看控件", "Inspecting controls");
+            ui.show(None, caption, false)?;
+        }
         let data = self.controls()?.snapshot().await?;
         ensure!(!data.is_null(), "empty accessibility snapshot");
         Ok(data)

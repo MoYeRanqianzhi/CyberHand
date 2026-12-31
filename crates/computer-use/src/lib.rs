@@ -763,7 +763,7 @@ impl Computer {
             ui.subscribe(&labels);
         }
         if goal.is_some() {
-            ui.show(None, "准备操作", false)?;
+            ui.show(None, ui.language.text("准备操作", "Preparing"), false)?;
         }
         info["cursor"] = json!(visible);
         if visible {

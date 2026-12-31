@@ -1,7 +1,7 @@
 //! Display metadata belongs to one request. Never put it into tool results,
 //! the replayable journal, compaction input or the model's runtime status.
 use crate::session::{Session, title};
-use cyberhand_computer_use::cursor::Labels;
+use cyberhand_computer_use::cursor::{Labels, Language};
 use cyberhand_model_api::{Client, Prompt, Usage};
 use serde_json::{Value, json};
 use std::{
@@ -654,7 +654,11 @@ impl Live {
         let name = name.and_then(title::suggested_title);
         let summary = summary.and_then(title::suggested_title);
         let display = self.0.display.lock().unwrap();
-        let labels = Labels::default();
+        let labels = Labels::new(if display.chinese {
+            Language::Chinese
+        } else {
+            Language::English
+        });
         let previous = display.pointers.get(id).and_then(|p| p.name.as_deref());
         labels.set(
             name.as_deref().or(previous),

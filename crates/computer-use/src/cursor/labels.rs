@@ -21,8 +21,28 @@ struct State {
     listeners: Vec<Weak<Wake>>,
 }
 
+/// Language of the built-in gestures and fallback task subjects.
+/// Custom names, summaries and explicit session titles are never translated.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Language {
+    /// Preserve the original captions for unlabeled direct control.
+    #[default]
+    Chinese,
+    English,
+}
+
+impl Language {
+    pub(crate) fn text<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+        match self {
+            Self::Chinese => zh,
+            Self::English => en,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
+    language: Language,
     revision: AtomicU64,
     state: Mutex<State>,
 }
@@ -41,6 +61,18 @@ fn field(value: Option<&str>, limit: usize) -> Option<String> {
 }
 
 impl Labels {
+    /// Bind fallback wording to this pointer, independently of other hosts.
+    pub fn new(language: Language) -> Self {
+        Self(Arc::new(Shared {
+            language,
+            ..Default::default()
+        }))
+    }
+
+    pub(super) fn language(&self) -> Language {
+        self.0.language
+    }
+
     /// Replace all three fields together to avoid intermediate frames.
     pub fn set(&self, name: Option<&str>, title: Option<&str>, summary: Option<&str>) {
         let text = Text {

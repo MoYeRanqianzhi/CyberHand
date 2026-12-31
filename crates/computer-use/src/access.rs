@@ -127,26 +127,44 @@ pub enum Action {
 }
 
 impl Action {
-    fn args(&self) -> Result<(&str, &str, &str)> {
+    fn args(&self, language: crate::cursor::Language) -> Result<(&str, &str, &str)> {
         let (op, id, label) = match self {
             Self::Find(_) => anyhow::bail!("find does not use a control ref"),
-            Self::Read { r#ref } => ("read", r#ref, "读取控件"),
-            Self::Focus { r#ref } => ("focus", r#ref, "聚焦控件"),
-            Self::Select { r#ref } => ("select", r#ref, "选择项目"),
-            Self::Click { r#ref } => ("click", r#ref, "单击控件"),
+            Self::Read { r#ref } => ("read", r#ref, language.text("读取控件", "Reading control")),
+            Self::Focus { r#ref } => (
+                "focus",
+                r#ref,
+                language.text("聚焦控件", "Focusing control"),
+            ),
+            Self::Select { r#ref } => {
+                ("select", r#ref, language.text("选择项目", "Selecting item"))
+            }
+            Self::Click { r#ref } => (
+                "click",
+                r#ref,
+                language.text("单击控件", "Clicking control"),
+            ),
             Self::SetValue { r#ref, text } => {
                 ensure!(
                     text.len() <= READ_LIMIT && !text.contains('\0'),
                     "invalid field text"
                 );
-                ("set-value", r#ref, "填写控件")
+                (
+                    "set-value",
+                    r#ref,
+                    language.text("填写控件", "Filling control"),
+                )
             }
-            Self::Check { r#ref } => ("check", r#ref, "勾选"),
-            Self::Uncheck { r#ref } => ("uncheck", r#ref, "取消勾选"),
-            Self::Toggle { r#ref } => ("toggle", r#ref, "切换"),
-            Self::Expand { r#ref } => ("expand", r#ref, "展开"),
-            Self::Collapse { r#ref } => ("collapse", r#ref, "折叠"),
-            Self::ScrollTo { r#ref } => ("scroll-to", r#ref, "滚动到控件"),
+            Self::Check { r#ref } => ("check", r#ref, language.text("勾选", "Checking")),
+            Self::Uncheck { r#ref } => ("uncheck", r#ref, language.text("取消勾选", "Unchecking")),
+            Self::Toggle { r#ref } => ("toggle", r#ref, language.text("切换", "Toggling")),
+            Self::Expand { r#ref } => ("expand", r#ref, language.text("展开", "Expanding")),
+            Self::Collapse { r#ref } => ("collapse", r#ref, language.text("折叠", "Collapsing")),
+            Self::ScrollTo { r#ref } => (
+                "scroll-to",
+                r#ref,
+                language.text("滚动到控件", "Scrolling to control"),
+            ),
             Self::Scroll {
                 r#ref,
                 direction,
@@ -157,7 +175,11 @@ impl Action {
                         && (1..=100).contains(amount),
                     "invalid scroll direction or amount"
                 );
-                ("scroll", r#ref, "滚动控件")
+                (
+                    "scroll",
+                    r#ref,
+                    language.text("滚动控件", "Scrolling control"),
+                )
             }
         };
         let (snapshot, index) = id
@@ -181,7 +203,7 @@ impl Action {
             // records only the operation, as it does for unfiltered trees.
             return Ok(r#"{"type":"find"}"#.into());
         }
-        let (op, id, _) = self.args()?;
+        let (op, id, _) = self.args(Default::default())?;
         Ok(serde_json::json!({"type":op,"ref":id}).to_string())
     }
 }
@@ -515,7 +537,7 @@ impl Client {
             query.validate()?;
             return self.observe(Some(query.clone())).await;
         }
-        let (op, id, label) = action.args()?;
+        let (op, id, label) = action.args(ui.language)?;
         let file = crate::session::private_file(&self.index, false)?;
         let mut bytes = Vec::new();
         file.take(MAX_INDEX as u64 + 1).read_to_end(&mut bytes)?;

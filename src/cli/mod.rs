@@ -574,8 +574,18 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
                 .with_cli_badges()
                 .with_annotation_service();
             let origin = options.resolve()?;
+            // Match the standalone execution loop's English activity from
+            // the first frame, including its native gesture fallback.
+            use cyberhand_computer_use::cursor::{Labels, Language};
             let state = computer
-                .begin(&options, origin, style, Some(&task), out)
+                .begin_labeled(
+                    &options,
+                    origin,
+                    style,
+                    Some(&task),
+                    Labels::new(Language::English),
+                    out,
+                )
                 .await?;
             req.run(state, &cfg.stop, exec::StopRecipient::ExecutionModel, out)
                 .await

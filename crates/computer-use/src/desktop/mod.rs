@@ -395,41 +395,57 @@ impl Action {
         }
     }
     pub fn caption(&self) -> String {
+        self.caption_in(crate::cursor::Language::Chinese)
+    }
+
+    /// Localize the visible gesture independently of its JSON receipt.
+    /// Typed text remains private in either language.
+    pub fn caption_in(&self, language: crate::cursor::Language) -> String {
         match self {
             Self::Modified { modifiers, .. } => {
                 let Ok((action, _)) = self.gesture() else {
-                    return "组合操作".into();
+                    return language.text("组合操作", "Modified action").into();
                 };
                 let keys = modifiers
                     .iter()
                     .map(|m| m.name())
                     .collect::<Vec<_>>()
                     .join("+");
-                format!("{} + {}", keys, action.caption())
+                format!("{} + {}", keys, action.caption_in(language))
             }
-            Self::Move { .. } => "移动".into(),
+            Self::Move { .. } => language.text("移动", "Moving").into(),
             Self::Click {
                 button: Button::Right,
                 ..
-            } => "右键单击".into(),
-            Self::Click { .. } => "单击".into(),
-            Self::Double { .. } => "双击".into(),
-            Self::Drag { .. } => "拖动".into(),
-            Self::Stroke { .. } => "绘制轨迹".into(),
+            } => language.text("右键单击", "Right-clicking").into(),
+            Self::Click { .. } => language.text("单击", "Clicking").into(),
+            Self::Double { .. } => language.text("双击", "Double-clicking").into(),
+            Self::Drag { .. } => language.text("拖动", "Dragging").into(),
+            Self::Stroke { .. } => language.text("绘制轨迹", "Drawing").into(),
             Self::Scroll { dy, dx, .. } => if *dy > 0 {
-                "向下滚动"
+                language.text("向下滚动", "Scrolling down")
             } else if *dy < 0 {
-                "向上滚动"
+                language.text("向上滚动", "Scrolling up")
             } else if *dx > 0 {
-                "向右滚动"
+                language.text("向右滚动", "Scrolling right")
             } else {
-                "向左滚动"
+                language.text("向左滚动", "Scrolling left")
             }
             .into(),
-            Self::Text { text } => format!("输入 {} 个字符", text.chars().count()),
-            Self::Press { .. } => "按下快捷键".into(),
-            Self::Hold { duration_ms, .. } => format!("按住按键 {duration_ms} ms"),
-            Self::Wait { ms } => format!("等待 {ms} ms"),
+            Self::Text { text } => {
+                let n = text.chars().count();
+                match language {
+                    crate::cursor::Language::Chinese => format!("输入 {n} 个字符"),
+                    crate::cursor::Language::English if n == 1 => "Typing 1 character".into(),
+                    crate::cursor::Language::English => format!("Typing {n} characters"),
+                }
+            }
+            Self::Press { .. } => language.text("按下快捷键", "Pressing shortcut").into(),
+            Self::Hold { duration_ms, .. } => format!(
+                "{} {duration_ms} ms",
+                language.text("按住按键", "Holding key")
+            ),
+            Self::Wait { ms } => format!("{} {ms} ms", language.text("等待", "Waiting")),
         }
     }
 }
@@ -1838,6 +1854,10 @@ mod tests {
             text: "secret".into(),
         };
         assert!(!a.caption().contains("secret") && !a.summary().contains("secret"));
+        assert_eq!(
+            a.caption_in(crate::cursor::Language::English),
+            "Typing 6 characters"
+        );
         assert!(
             serde_json::from_str::<Action>(r#"{"type":"click","at":[0,1],"ref":"e1"}"#).is_err()
         )

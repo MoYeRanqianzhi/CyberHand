@@ -1,7 +1,7 @@
 //! One pointer follows the actual desktop during exclusive input. An
 //! accessibility session gets an independently positioned, colored indicator.
 mod labels;
-pub use labels::Labels;
+pub use labels::{Labels, Language};
 mod render;
 #[cfg(target_os = "linux")]
 pub(crate) use render::bgra;
@@ -108,36 +108,54 @@ pub(crate) async fn assign(home: &Path, id: &str, requested: Option<u32>) -> Res
     Ok(color)
 }
 
-fn title(task: &str) -> &'static str {
+fn title(task: &str) -> (&'static str, &'static str) {
     if task.is_empty() {
-        return "直接操作";
+        return ("直接操作", "Direct control");
     }
     let task = task.to_lowercase();
     for (label, terms) in [
-        ("整理邮件", &["邮件", "邮箱", "email", "inbox"][..]),
-        ("编辑表格", &["表格", "excel", "spreadsheet"]),
         (
-            "处理文档",
+            ("整理邮件", "Managing email"),
+            &["邮件", "邮箱", "email", "inbox"][..],
+        ),
+        (
+            ("编辑表格", "Editing spreadsheet"),
+            &["表格", "excel", "spreadsheet"],
+        ),
+        (
+            ("处理文档", "Editing document"),
             &["文档", "编辑器", "记事本", "notepad", "document"],
         ),
-        ("管理文件", &["文件", "目录", "file", "folder"]),
-        ("搜索信息", &["搜索", "查询", "search", "look up"]),
         (
-            "浏览网页",
+            ("管理文件", "Managing files"),
+            &["文件", "目录", "file", "folder"],
+        ),
+        (
+            ("搜索信息", "Searching"),
+            &["搜索", "查询", "search", "look up"],
+        ),
+        (
+            ("浏览网页", "Browsing the web"),
             &["网页", "浏览器", "网站", "browser", "website", "https://"],
         ),
-        ("操作游戏", &["游戏", "通关", "minecraft", "game"]),
         (
-            "检查界面",
+            ("操作游戏", "Playing game"),
+            &["游戏", "通关", "minecraft", "game"],
+        ),
+        (
+            ("检查界面", "Inspecting screen"),
             &["检查", "截图", "查看", "inspect", "screenshot", "verify"],
         ),
-        ("调整设置", &["设置", "配置", "settings", "configure"]),
+        (
+            ("调整设置", "Changing settings"),
+            &["设置", "配置", "settings", "configure"],
+        ),
     ] {
         if terms.iter().any(|term| task.contains(term)) {
             return label;
         }
     }
-    "桌面任务"
+    ("桌面任务", "Desktop task")
 }
 fn clean_name(s: &str) -> String {
     let name: String = s.split_whitespace().collect::<Vec<_>>().join(" ").chars()
@@ -213,6 +231,8 @@ impl Drop for Cache {
 }
 
 pub struct Overlay {
+    pub(crate) language: Language,
+    fallback: (&'static str, &'static str),
     pending: bool,
     worker: Option<Worker>,
     external: bool,
@@ -251,10 +271,17 @@ impl Overlay {
         if active && style.detail != Detail::Pointer {
             view.name = clean_name(&style.name);
         }
-        if active && matches!(style.detail, Detail::Title | Detail::Summary) {
-            view.title = title(goal).into();
-        }
+        // Keep just the two fixed subjects, never the original request.
+        // A live label source can be attached after the window is reused.
+        let fallback = if active && matches!(style.detail, Detail::Title | Detail::Summary) {
+            title(goal)
+        } else {
+            ("", "")
+        };
+        view.title = fallback.0.into();
         Ok(Self {
+            language: Language::default(),
+            fallback,
             pending: active,
             worker: None,
             external: false,
@@ -274,6 +301,8 @@ impl Overlay {
     }
 
     pub(crate) fn subscribe(&mut self, labels: &Labels) {
+        self.language = labels.language();
+        self.view.title = self.language.text(self.fallback.0, self.fallback.1).into();
         self.view.live = Some(labels.subscribe(&self.view, self.summarize, self.wake.as_ref()));
     }
 
@@ -332,7 +361,7 @@ impl Overlay {
         }
         let wake = self.wake_handle()?;
         if self.summarize {
-            self.view.summary = "等待指令".into();
+            self.view.summary = self.language.text("等待指令", "Ready").into();
         }
         self.update(Some(wake))?;
         Ok(true)
@@ -842,6 +871,34 @@ fn render_loop(
 mod tests {
     use super::*;
     #[test]
+    fn translated_subjects_and_idle_captions_do_not_override_explicit_text() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        fs::create_dir(home.path().join("sessions"))?;
+        let mut ui = Overlay::new(
+            home.path(),
+            &Uuid::new_v4().to_string(),
+            Input::Accessibility,
+            &Cursor {
+                detail: Detail::Summary,
+                ..Default::default()
+            },
+            true,
+            PALETTE[0],
+            "inspect",
+        )?;
+        let labels = Labels::new(Language::English);
+        ui.subscribe(&labels);
+        assert_eq!(ui.view.title, "Inspecting screen");
+        labels.set_title(Some("季度报表"));
+        assert!(ui.view.refresh_labels(true));
+        assert_eq!(ui.view.title, "季度报表");
+        labels.set_title(None);
+        assert!(ui.view.refresh_labels(false));
+        assert_eq!(ui.view.title, "Inspecting screen");
+        Ok(())
+    }
+
+    #[test]
     fn an_observation_without_a_target_never_spawns_a_pointer() -> Result<()> {
         let home = tempfile::tempdir()?;
         fs::create_dir(home.path().join("sessions"))?;
@@ -922,7 +979,7 @@ mod tests {
             assert!(parse_color(bad).is_err())
         }
         assert_eq!(clean_name("A\u{202e}B"), "AB");
-        assert_eq!(title("please search for secret"), "搜索信息");
+        assert_eq!(title("please search for secret"), ("搜索信息", "Searching"));
         Ok(())
     }
 }
